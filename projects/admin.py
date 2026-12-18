@@ -1,10 +1,25 @@
+from django import forms
 from django.contrib import admin
 
 from .models import Project, ValidationChecks
 
 
+class ProjectAdminForm(forms.ModelForm):
+    fork_url = forms.CharField(
+        label="Fork URL", required=False, disabled=True, help_text="Manage in Projects."
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.initial["fork_url"] = "Configured" if self.instance.fork_url else ""
+
+    def clean_fork_url(self):
+        return self.instance.fork_url
+
+
 @admin.register(Project)
 class ProjectAdmin(admin.ModelAdmin):
+    form = ProjectAdminForm
     list_display = (
         "id",
         "name",

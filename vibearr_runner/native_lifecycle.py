@@ -610,6 +610,49 @@ class NativeLifecycle:
         except APIError:
             pass
 
+    def checkout_identity(self, github, repository, branch):
+        selection = self.snapshot.get("fork")
+        identity, _ = github.repository(
+            repository_id=repository["repository_id"],
+            require_available=selection is not None,
+        )
+        if (
+            identity["repository_url"] != repository["repository_url"]
+            or identity["owner_id"] != repository["owner_id"]
+            or identity["default_branch"] != repository["default_branch"]
+        ):
+            raise NativeFailure(
+                "GitHub upstream identity changed; refresh source authority."
+            )
+        if branch == identity["default_branch"]:
+            raise NativeFailure(
+                "The task branch matches the GitHub upstream default branch."
+            )
+        frozen = self.native.get("repository_at_checkout", {}).get("fork")
+        if selection is None:
+            if frozen is not None:
+                raise ReconciliationRequired(
+                    "GitHub fork selection changed during checkout."
+                )
+            return identity, None
+        fork = github.fork(
+            frozen if frozen is not None else selection,
+            identity,
+            require_push=True,
+            branch=branch,
+            exact_name=frozen is not None,
+        )
+        return identity, fork
+
+    @staticmethod
+    def require_new_fork_branch(transport, fork, branch, directory):
+        from .native_github import fork_url
+
+        if transport.branch_head(fork_url(fork), branch, directory):
+            raise DeliveryError(
+                "The task branch already exists in the authorized GitHub fork."
+            )
+
     def context(self):
         from .native_contract import context_document
         from .native_validation import CandidateSource
@@ -627,30 +670,25 @@ class NativeLifecycle:
                 "Frozen issue context exceeds the native prompt budget."
             )
         repository = source_response["repository"]
-        repository_name = (
-            repository["repository_url"]
-            .removeprefix("https://github.com/")
-            .removesuffix(".git")
-        )
         from .native_github import NativeGitHub
 
         token = self.secret("repository")["material"]["secret"]
         github = NativeGitHub(token, read_only=True, read=self.read)
-        identity, _ = github.repository(repository_id=repository["repository_id"])
-        if (
-            identity["repository_url"] != repository["repository_url"]
-            or identity["default_branch"] != repository["default_branch"]
-        ):
-            raise NativeFailure(
-                "Repository namespace changed before checkout; refresh source authority."
-            )
         item = {**self.run["item"], "repository_url": repository["repository_url"]}
+        identity, fork = self.checkout_identity(github, repository, item["branch_name"])
+        if fork is not None and "repository_at_checkout" not in self.native:
+            self.native["repository_at_checkout"] = {**repository, "fork": fork}
+            self.save()
         manager = self.host.workspaces
+        remote = SupervisorGit(token=token, read_only=True, read=self.read)
+        if fork is not None:
+            self.require_new_fork_branch(
+                remote, fork, item["branch_name"], manager.directory
+            )
         if isinstance(manager, WorkspaceManager):
             from .native_clone import NativeClone
 
             manager.require_new_branch = True
-            remote = SupervisorGit(token=token, read=self.read)
             clone = NativeClone(self, manager, remote, item)
             manager.resume_clone = clone.recover()
             manager.remote_git = clone.command
@@ -666,20 +704,13 @@ class NativeLifecycle:
             (time.monotonic() + remaining, self.local_checkpoint, self.host.checkpoint)
         )
         try:
-            if self.issue_intake_required:
-                workspace = manager.prepare(self.run_id, item, detached=True)
-            else:
-                workspace = manager.prepare(self.run_id, item)
+            options = {"detached": True} if self.issue_intake_required else {}
+            if fork is not None:
+                options["start_from_base"] = True
+            workspace = manager.prepare(self.run_id, item, **options)
         finally:
             current_execution.reset(execution)
-        identity, _ = github.repository(repository_id=repository["repository_id"])
-        if (
-            identity["repository_url"] != repository["repository_url"]
-            or identity["default_branch"] != repository["default_branch"]
-        ):
-            raise NativeFailure(
-                "Repository namespace changed during checkout; preserve work for explicit retry."
-            )
+        self.checkout_identity(github, repository, item["branch_name"])
         self.native["workspace"] = {
             **asdict(workspace),
             "directory": str(workspace.directory),
@@ -705,7 +736,7 @@ class NativeLifecycle:
             source=source,
             repository={
                 "repository_id": repository["repository_id"],
-                "repository": repository_name,
+                "repository": identity["repository"],
                 "repository_url": workspace.repository_url,
                 "base_branch": workspace.resolved_base_branch,
                 "base_revision": workspace.base_revision,
@@ -714,6 +745,7 @@ class NativeLifecycle:
                     workspace.checkout,
                 ),
                 "branch": workspace.branch_name,
+                **({"fork": fork} if fork is not None else {}),
             },
             source_digest=candidate.digest,
             policy_digest=self.policy.digest,
@@ -726,6 +758,10 @@ class NativeLifecycle:
         pending = self.native.setdefault(
             "context_request", {"operation_id": str(uuid4()), "document": data}
         )
+        if pending["document"]["repository"] != data["repository"]:
+            raise ReconciliationRequired(
+                "Checkout differs from the original native context request."
+            )
         self.save()
         saved = self.metadata_request(
             f"/api/v1/runner/runs/{self.run_id}/contexts/",
@@ -1070,6 +1106,7 @@ class NativeLifecycle:
         source = CandidateSource.from_git(workspace.checkout, commit)
         requirements_digest = candidate_dependency_digest(source, self.selected_profile)
         repository = self.native["repository"]
+        frozen_repository = self.native["context"]["document"]["repository"]
         identity = {
             "repository_id": repository["repository_id"],
             "repository": repository["repository_url"]
@@ -1082,6 +1119,11 @@ class NativeLifecycle:
             ),
             "tree_sha": source.tree_sha,
             "commit_sha": commit,
+            **(
+                {"fork": frozen_repository["fork"]}
+                if "fork" in frozen_repository
+                else {}
+            ),
         }
         factory_data = {}
         if self.factory_enabled:

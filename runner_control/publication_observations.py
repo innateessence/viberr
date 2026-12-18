@@ -19,7 +19,7 @@ from vibearr_runner.merge_github import (
     merged_observation,
     observed,
 )
-from vibearr_runner.native_contract import digest
+from vibearr_runner.native_contract import digest, validate_workspace
 from work_queue.services import (
     ISSUE_CLOSED_CANCELLATION,
     record_verified_merge,
@@ -28,6 +28,7 @@ from work_queue.services import (
 
 from .configuration import configuration_document
 from .models import Run, RunnerIdentity
+from .native_services import validate_claimed_fork
 from .publication_services import publication_facts
 from .services import RunConflict, append_evidence, lock_controller
 from .settings_models import RunnerSettings
@@ -77,7 +78,7 @@ def reconciled_issue_closure(run, observation):
         )
         .last()
     )
-    if fact is None:
+    if fact is None or fact.payload["workspace"].get("fork") != observation.get("fork"):
         return False
     merge_time = datetime.fromisoformat(observation["merged_at"])
     if merge_time > run.cancellation_requested_at + PROVIDER_CLOCK_SKEW:
@@ -192,7 +193,9 @@ def publication(run):
         if entry.kind == "verified_delivery"
         else value["pull_request"]
     )
-    return value["workspace"], pull
+    workspace = validate_workspace(value["workspace"])
+    validate_claimed_fork(run, workspace.get("fork"))
+    return workspace, pull
 
 
 def verified_repository(client, authorization):
@@ -208,6 +211,12 @@ def verified_repository(client, authorization):
     return identity
 
 
+def verify_observed_fork(client, workspace, upstream):
+    fork = workspace.get("fork")
+    if fork is not None and client.fork(fork, upstream) != fork:
+        raise DeliveryError("Provider fork differs from the delivered publication.")
+
+
 def observe_provider(run, client, authorization):
     workspace, pull = publication(run)
     identity = verified_repository(client, authorization)
@@ -218,13 +227,16 @@ def observe_provider(run, client, authorization):
             "Provider repository differs from the delivered publication."
         )
     workspace = {**workspace, "repository": identity["repository"]}
+    verify_observed_fork(client, workspace, identity)
     raw = client.pull(workspace["repository"], pull["number"])
-    exact_pull(raw, workspace, pull["number"])
+    owner = identity["owner_id"]
+    pull_binding = {"upstream_owner_id": owner} if "fork" in workspace else {}
+    exact_pull(raw, workspace, pull["number"], **pull_binding)
     value = {
         "schema_version": 1,
         "status": "awaiting_review",
         "repository_id": workspace["repository_id"],
-        "owner_id": identity["owner_id"],
+        "owner_id": owner,
         "pull_number": pull["number"],
         "head_sha": workspace["commit_sha"],
         "base_sha": workspace["base_revision"],
@@ -232,14 +244,18 @@ def observe_provider(run, client, authorization):
         "merged_at": "",
         "merged_by": None,
     }
-    merged = merged_observation(raw, workspace, pull["number"])
+    if "fork" in workspace:
+        value["fork"] = workspace["fork"]
+    merged = merged_observation(raw, workspace, pull["number"], **pull_binding)
     if merged is None:
         if raw.get("state") not in {"open", "closed"} or raw.get("merged") is not False:
             raise DeliveryError("Provider pull request state is unavailable.")
         value["status"] = (
             "closed_unmerged" if raw["state"] == "closed" else "awaiting_review"
         )
-        verified_repository(client, authorization)
+        verify_observed_fork(
+            client, workspace, verified_repository(client, authorization)
+        )
         return value
     if (
         datetime.fromisoformat(merged["merged_at"])
@@ -271,11 +287,11 @@ def observe_provider(run, client, authorization):
     }
     confirm = client.pull(workspace["repository"], pull["number"])
     if (
-        merged_observation(confirm, workspace, pull["number"]) != merged
+        merged_observation(confirm, workspace, pull["number"], **pull_binding) != merged
         or confirm.get("merged_by") != actor
     ):
         raise DeliveryError("Provider merge changed during read-only reconciliation.")
-    verified_repository(client, authorization)
+    verify_observed_fork(client, workspace, verified_repository(client, authorization))
     value.update(
         status="merged",
         merge_sha=merged["commit_sha"],
@@ -336,6 +352,17 @@ def finish_observation(
             raise RunConflict(
                 "Current project read authorization changed during observation."
             )
+        workspace, pull = publication(run)
+        expected = {
+            "repository_id": workspace["repository_id"],
+            "owner_id": current_authorization["github_owner_id"],
+            "pull_number": pull["number"],
+            "head_sha": workspace["commit_sha"],
+            "base_sha": workspace["base_revision"],
+            "fork": workspace.get("fork"),
+        }
+        if any(observation.get(key) != value for key, value in expected.items()):
+            raise RunConflict("Observation differs from the original publication.")
         previous = run.evidence.filter(kind="publication_observation").last()
         prior = (
             None

@@ -852,6 +852,13 @@ def refresh_issue_for_launch(
         repository_metadata,
     )
     from runner_control.models import Run
+    from runner_control.native_services import (
+        authorize,
+        authorize_fork,
+        native_policy,
+        pending_publication,
+        registered,
+    )
     from runner_control.secrets import issue_source_credential
     from runner_control.services import owned_run, verify_active
 
@@ -870,7 +877,9 @@ def refresh_issue_for_launch(
             "Owned source refresh requires its runner and run identity."
         )
     if runner is not None:
-        verify_active(owned_run(runner, run_id), claim_token)
+        run = owned_run(runner, run_id)
+        verify_active(run, claim_token)
+        authorize_fork(run)
     if (
         item.source == QueueItem.Source.GITHUB
         and not item.project.issue_monitoring_enabled
@@ -879,13 +888,6 @@ def refresh_issue_for_launch(
     publication = mode == "publication"
     continuation = mode in {"continuation", "publication"}
     if mode is not None:
-        from runner_control.native_services import (
-            authorize,
-            native_policy,
-            pending_publication,
-            registered,
-        )
-
         if runner is None or owner is None:
             raise ValidationError("Native refresh requires its owned run.")
         native_policy(owner)
@@ -1036,6 +1038,7 @@ def _apply_source_refresh(
     from runner_control.models import Run
     from runner_control.native_services import (
         authorize,
+        authorize_fork,
         lock_scope,
         pending_publication,
         registered,
@@ -1081,7 +1084,9 @@ def _apply_source_refresh(
                 "Owned source refresh requires its runner and run identity."
             )
         if runner is not None:
-            verify_active(owned_run(runner, run_id), claim_token)
+            run.item = item
+            verify_active(run, claim_token)
+            authorize_fork(run)
         if item.source == QueueItem.Source.MANUAL:
             if mode is None:
                 return item.source_snapshot

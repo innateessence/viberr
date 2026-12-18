@@ -147,10 +147,23 @@ def secret_document(data, runner):
         }
         if credential.kind not in allowed.get(backend, ()):
             unavailable("The selected credential type is unsupported for its purpose.")
-        if data["scope"] == "run" and data["purpose"] == "repository":
-            from .native_services import authorize_pending_repository_grant
+        if data["scope"] == "run":
+            from .native_services import (
+                authorize_fork,
+                authorize_pending_repository_grant,
+            )
 
-            authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
+            authorize_fork(run, document)
+            if run.configuration_snapshot.get("fork") and not any(
+                entry["id"] == credential.pk
+                and entry["secret_version"] == credential.secret_version
+                for entry in run.configuration_snapshot["credential_references"]
+            ):
+                unavailable(
+                    "The run credential changed; retry with current configuration."
+                )
+            if data["purpose"] == "repository":
+                authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
         try:
             material = credential.get_secret()
             credential.validate_provider_kind()

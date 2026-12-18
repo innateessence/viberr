@@ -1,9 +1,35 @@
 from django import forms
 
 from .models import MAX_OPEN_PRS, Project, ValidationChecks
+from .validators import display_fork_url
+
+
+class ForkURLField(forms.CharField):
+    withheld = False
+
+    def bound_data(self, data, initial):
+        return initial if data is None else super().bound_data(data, initial)
+
+    def prepare_value(self, value):
+        if self.withheld:
+            return "Invalid fork URL"
+        if not value or (isinstance(value, str) and not value.strip()):
+            return ""
+        # Keep an invalid input invalid without echoing possible embedded credentials.
+        return display_fork_url(value) or "Invalid fork URL"
 
 
 class ProjectForm(forms.ModelForm):
+    fork_url = ForkURLField(
+        label="Fork URL",
+        max_length=500,
+        required=False,
+        widget=forms.URLInput(attrs={"placeholder": "https://github.com/owner/fork"}),
+        help_text=(
+            "With publication access, push branches to this existing fork and open pull requests upstream. "
+            "Leave blank to use the upstream repository for branches."
+        ),
+    )
     validation_profile = forms.ChoiceField(
         label="Checks",
         choices=ValidationChecks.choices,
@@ -49,6 +75,19 @@ class ProjectForm(forms.ModelForm):
         value = self.cleaned_data["max_open_prs"]
         return self.instance.max_open_prs if value is None else value
 
+    def clean_fork_url(self):
+        if self.add_prefix("fork_url") not in self.data:
+            return self.instance.fork_url
+        return self.cleaned_data["fork_url"]
+
+    def withhold_fork_url(self, error=None):
+        field = self.fields["fork_url"]
+        field.withheld = True
+        if error:
+            self.add_error("fork_url", error)
+        else:
+            field.help_text = "The saved fork URL is unavailable. Enter a valid fork URL or clear the field to remove it."
+
     def clean_permitted_author_ids(self):
         value = self.cleaned_data["permitted_author_ids"]
         return [] if value is None else value
@@ -58,6 +97,7 @@ class ProjectForm(forms.ModelForm):
         fields = [
             "name",
             "repository_url",
+            "fork_url",
             "base_branch",
             "credential",
             "monitored",
@@ -68,13 +108,13 @@ class ProjectForm(forms.ModelForm):
             "backfill_issues",
         ]
         labels = {
-            "repository_url": "GitHub repository URL",
+            "repository_url": "Upstream GitHub repository URL",
             "monitored": "Monitored",
             "fix_issues": "Fix issues",
             "permitted_author_ids": "Permitted GitHub author IDs",
         }
         help_texts = {
-            "repository_url": "Use an HTTPS URL, such as https://github.com/owner/repo.",
+            "repository_url": "Use the HTTPS URL of the repository you want pull requests to target.",
             "base_branch": "Leave blank to use the repository's default branch.",
             "credential": "Choose a saved credential. Manage credentials on the Credentials page.",
             "monitored": (

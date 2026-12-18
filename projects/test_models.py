@@ -32,6 +32,103 @@ class ProjectTests(TestCase):
         expected = "https://github.com/example/repo.git"
         self.assertEqual(self.project.repository_url, expected)
 
+    def test_fork_defaults_to_blank_and_pins_are_server_owned(self):
+        self.assertEqual(self.project.fork_url, "")
+        fork_project = Project.objects.create(
+            name="Forked",
+            repository_url=self.project.repository_url,
+            fork_url="https://GITHUB.com/member/repo/",
+            github_fork_repository_id=99,
+            github_fork_owner_id=42,
+            github_fork_authority_version=13,
+        )
+        fork_project.refresh_from_db()
+        self.assertEqual(fork_project.fork_url, "https://github.com/member/repo.git")
+        self.assertIsNone(fork_project.github_fork_repository_id)
+        self.assertIsNone(fork_project.github_fork_owner_id)
+        self.assertEqual(fork_project.github_fork_authority_version, 0)
+
+    def test_fork_requires_a_distinct_https_github_repository(self):
+        for invalid in (
+            "https://github.com/EXAMPLE/REPO.GIT/",
+            "http://github.com/member/repo",
+            "github.com/member/repo",
+            "https://gitlab.com/member/repo",
+            "https://token@github.com/member/repo",
+            "https://github.com/member/repo?",
+            "https://github.com/member/repo#main",
+            "https://github.com//member/repo",
+            "https://github.com/member/re\npo",
+            "https://github.com/member/repo/pulls",
+            "https://[invalid/member/repo",
+        ):
+            with self.subTest(fork_url=invalid):
+                self.project.fork_url = invalid
+                with self.assertRaises(ValidationError) as error:
+                    self.project.save(update_fields=["fork_url"])
+                self.assertIn("fork_url", error.exception.message_dict)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.fork_url, "")
+
+    def pin_fork(self):
+        self.project.fork_url = "https://github.com/member/repo"
+        self.project.save(update_fields=["fork_url"])
+        Project.objects.filter(pk=self.project.pk).update(
+            github_fork_repository_id=99, github_fork_owner_id=42
+        )
+
+    def test_stale_name_save_preserves_fork_and_hidden_identity(self):
+        stale = Project.objects.get(pk=self.project.pk)
+        self.pin_fork()
+        stale.name = "Edited name"
+        stale.save()
+        stale.refresh_from_db()
+        self.assertEqual(stale.name, "Edited name")
+        self.assertEqual(stale.fork_url, "https://github.com/member/repo.git")
+        self.assertEqual(stale.github_fork_repository_id, 99)
+        self.assertEqual(stale.github_fork_owner_id, 42)
+        self.assertEqual(stale.github_fork_authority_version, 1)
+
+    def test_partial_and_equivalent_url_saves_preserve_fork_identity(self):
+        self.pin_fork()
+        self.project.fork_url = ""
+        self.project.github_fork_repository_id = 301
+        self.project.github_fork_owner_id = 302
+        self.project.github_fork_authority_version = 17
+        self.project.save(
+            update_fields=[
+                "github_fork_repository_id",
+                "github_fork_owner_id",
+                "github_fork_authority_version",
+            ]
+        )
+        self.project.fork_url = "https://github.com/MEMBER/REPO/"
+        self.project.save(update_fields=["fork_url"])
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.fork_url, "https://github.com/member/repo.git")
+        self.assertEqual(self.project.github_fork_repository_id, 99)
+        self.assertEqual(self.project.github_fork_owner_id, 42)
+        self.assertEqual(self.project.github_fork_authority_version, 1)
+
+    def test_fork_change_and_removal_clear_pins_and_advance_authority(self):
+        self.pin_fork()
+        for version, url in enumerate(
+            (
+                "https://github.com/member/new.git",
+                "",
+                "https://github.com/member/repo.git",
+            ),
+            start=2,
+        ):
+            with self.subTest(fork_url=url):
+                self.project.fork_url = url
+                self.project.save(update_fields=["fork_url"])
+                self.project.refresh_from_db()
+                self.assertEqual(self.project.fork_url, url)
+                self.assertIsNone(self.project.github_fork_repository_id)
+                self.assertIsNone(self.project.github_fork_owner_id)
+                self.assertEqual(self.project.github_fork_authority_version, version)
+
     def test_monitoring_and_issue_fixes_default_to_false(self):
         self.assertIs(self.project.monitored, False)
         self.assertIs(self.project.fix_issues, False)
@@ -248,3 +345,35 @@ class ProjectMonitoringMigrationTests(TransactionTestCase):
                 self.assertEqual(project.backfill_issues, original.backfill_issues)
                 self.assertEqual(project.permitted_author_ids, [42])
                 self.assertEqual(project.max_open_prs, 1)
+
+
+class ProjectForkMigrationTests(TransactionTestCase):
+    def test_existing_project_migrates_with_no_fork_and_keeps_upstream_identity(self):
+        before = [("projects", "0004_project_validation_profile")]
+        after = [("projects", "0005_project_fork")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        legacy = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        original = legacy.objects.create(
+            name="Existing",
+            repository_url="https://github.com/example/repo.git",
+            github_repository_id=99,
+            github_owner_id=42,
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        migrated = executor.loader.project_state(after).apps.get_model(
+            "projects", "Project"
+        )
+        project = migrated.objects.get(pk=original.pk)
+        self.assertEqual(project.repository_url, original.repository_url)
+        self.assertEqual(project.github_repository_id, 99)
+        self.assertEqual(project.github_owner_id, 42)
+        self.assertEqual(project.fork_url, "")
+        self.assertIsNone(project.github_fork_repository_id)
+        self.assertIsNone(project.github_fork_owner_id)
+        self.assertEqual(project.github_fork_authority_version, 0)

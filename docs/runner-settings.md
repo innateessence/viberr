@@ -90,6 +90,23 @@ execution or publication under an incompatible active policy.
 `null` indicates legacy inheritance. The runner configuration reports the effective
 selection for the authenticated runner and binds it to the claimed policy digest.
 
+In **Projects**, enter the original repository in **Upstream GitHub repository URL**
+and optionally enter an existing GitHub fork in **Fork URL**. Both use HTTPS URLs.
+With a fork configured, Vibearr reads and tests against upstream, pushes its task
+branch to the fork, and opens the pull request upstream for human review. The
+selected runner publication credential needs upstream read and pull request access
+and permission to push to the fork. Issue imports use their existing credential.
+Leave **Fork URL** blank to use the upstream repository for task branches as well.
+
+Vibearr verifies that the configured repository is a fork of upstream and records
+the fork's GitHub repository and owner IDs before work starts. Changes to **Fork URL**
+apply to future work and prevent further execution and publication under the previous
+selection. `GET /api/v1/projects/` includes the normalized `fork_url` for a valid
+selection and returns `null` when the URL is blank or withheld.
+If Vibearr cannot read its stored GitHub credentials, it withholds fork URLs.
+Restore the original `VIBEARR_CREDENTIAL_KEY` if it is missing before setting or
+editing a fork URL.
+
 `GET /api/v1/runner/configuration/` requires a runner identity bearer token, not
 the ordinary queue token. It returns `runner_configuration_id`, schema_version,
 revision, global, projects, accounts, selected credential metadata, and readiness.

@@ -60,6 +60,7 @@ WORKSPACE_FIELDS = {
     "tree_sha",
     "commit_sha",
 }
+FORK_FIELDS = {"repository", "repository_id", "owner_id"}
 PROFILE_FIELDS = {
     "schema_version",
     "profile_id",
@@ -193,6 +194,20 @@ def repository(value):
     return value
 
 
+def validate_fork(value, *, upstream_id, upstream_repository, unresolved=False):
+    fields(value, FORK_FIELDS)
+    name = repository(value["repository"])
+    if name.casefold() == upstream_repository.casefold():
+        raise NativeContractError("The fork must differ from its upstream repository.")
+    if unresolved and value["repository_id"] is None and value["owner_id"] is None:
+        return value
+    positive(value["repository_id"])
+    positive(value["owner_id"])
+    if value["repository_id"] == upstream_id:
+        raise NativeContractError("The fork must have a distinct repository identity.")
+    return value
+
+
 def criteria(value):
     if not isinstance(value, list) or len(value) > 64:
         raise NativeContractError("Use at most64 acceptance criteria.")
@@ -276,20 +291,25 @@ def validate_context(value):
     if not isinstance(value["source"], dict):
         raise NativeContractError("Native context requires a frozen source snapshot.")
     selected = value["repository"]
-    fields(
-        selected,
-        {
-            "repository_id",
-            "repository",
-            "repository_url",
-            "base_branch",
-            "base_revision",
-            "base_tree_sha",
-            "branch",
-        },
-    )
+    expected_repository = {
+        "repository_id",
+        "repository",
+        "repository_url",
+        "base_branch",
+        "base_revision",
+        "base_tree_sha",
+        "branch",
+    }
+    has_fork = isinstance(selected, dict) and "fork" in selected
+    fields(selected, expected_repository | ({"fork"} if has_fork else set()))
     positive(selected["repository_id"])
     repository(selected["repository"])
+    if has_fork:
+        validate_fork(
+            selected["fork"],
+            upstream_id=selected["repository_id"],
+            upstream_repository=selected["repository"],
+        )
     if selected["repository_url"] != f"https://github.com/{selected['repository']}.git":
         raise NativeContractError(
             "Native repository URL differs from its canonical name."
@@ -453,9 +473,16 @@ def plan_document(
 
 @checked
 def validate_workspace(value):
-    fields(value, WORKSPACE_FIELDS)
+    has_fork = isinstance(value, dict) and "fork" in value
+    fields(value, WORKSPACE_FIELDS | ({"fork"} if has_fork else set()))
     positive(value["repository_id"])
     repository(value["repository"])
+    if has_fork:
+        validate_fork(
+            value["fork"],
+            upstream_id=value["repository_id"],
+            upstream_repository=value["repository"],
+        )
     branch(value["branch"])
     branch(value["base_branch"])
     if value["branch"] == value["base_branch"]:
@@ -467,7 +494,10 @@ def validate_workspace(value):
 
 def workspace_identity(value):
     validate_workspace(value)
-    return {key: value[key] for key in WORKSPACE_FIELDS - {"repository"}}
+    identity = {key: value[key] for key in WORKSPACE_FIELDS - {"repository"}}
+    if "fork" in value:
+        identity["fork"] = dict(value["fork"])
+    return identity
 
 
 @checked

@@ -1,19 +1,23 @@
 from .test_support import provision_controller
 import json
+from unittest.mock import patch
 import uuid
 
 from django.test import override_settings
 from django.urls import reverse
 
-from projects.models import ValidationChecks
+from credentials.models import APISettings, Credential
+from credentials.test_models import TEST_KEY
+from projects.models import Project, ValidationChecks
 from vibearr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
 
 from .auth import token_digest
 from .configuration import configuration_document
+from .deletion import delete_credential
 from .models import Run, RunnerIdentity
-from .settings_models import RunnerSettings
+from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .test_settings import ConfiguredProjectTestCase
 
 
@@ -63,6 +67,150 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         )
         self.assertEqual(response["Cache-Control"], "no-store")
         self.assertNotIn("encrypted-reference", response.content.decode())
+
+    def configure_fork_redaction(self, slug):
+        self.github.set_secret("selected-github-token-for-fork-redaction")
+        Credential.objects.filter(pk=self.github.pk).update(
+            encrypted_payload=self.github.encrypted_payload
+        )
+        Project.objects.filter(pk=self.project.pk).update(
+            fork_url=f"https://github.com/personal/{slug}.git"
+        )
+
+    def stored_github_token(self, secret):
+        credential = Credential(
+            name="Another GitHub token", provider="github", kind="token"
+        )
+        credential.set_secret(secret)
+        credential.save()
+        return credential
+
+    def read_unsafe_fork(self, slug):
+        response = self.client.get(reverse("runner_configuration"))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(slug, response.content.decode())
+        document = response.json()
+        configuration = next(
+            row for row in document["projects"] if row["project_id"] == self.project.pk
+        )
+        self.assertIsNone(configuration["fork"])
+        self.assertFalse(configuration["native_dispatch_available"])
+        self.assertFalse(configuration["structurally_valid"])
+        self.assertIn(
+            "invalid_fork", {error["code"] for error in configuration["errors"]}
+        )
+        return document
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_unselected_stored_token_removes_fork_and_blocks_claim(self):
+        slug = "unselected-github-token-must-stay-private"
+        self.configure_fork_redaction(slug)
+        credential = self.stored_github_token(slug)
+        waiting = enqueue_item(project=self.project, title="Unsafe fork first")
+        plain = Project.objects.create(
+            name="Plain", repository_url="https://github.com/example/plain"
+        )
+        ready = enqueue_item(project=plain, title="Safe task on another project")
+        configured = self.read_unsafe_fork(slug)
+        self.assertNotIn(
+            credential.pk, {row["id"] for row in configured["credentials"]}
+        )
+        response = self.claim(configured["revision"])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertNotIn(slug, response.content.decode())
+        self.assertEqual(response.json()["item"]["id"], ready.pk)
+        waiting.refresh_from_db()
+        self.assertEqual(waiting.status, QueueItem.Status.QUEUED)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_deselected_and_rotated_token_stays_hidden(self):
+        slug = "previous-github-token-must-stay-private"
+        self.configure_fork_redaction(slug)
+        credential = self.stored_github_token(slug)
+        runner_settings = RunnerSettings.objects.get(pk=1)
+        runner_settings.repository_credential = credential
+        runner_settings.save(update_fields=["repository_credential"])
+        self.read_unsafe_fork(slug)
+        runner_settings.repository_credential = self.github
+        runner_settings.save(update_fields=["repository_credential"])
+        self.read_unsafe_fork(slug)
+        credential.set_secret("new-github-token-for-this-credential")
+        credential.save()
+        credential.revoke()
+        self.read_unsafe_fork(slug)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_global_and_project_import_secrets_are_excluded(self):
+        slug = "import-token-must-stay-private"
+        self.configure_fork_redaction(slug)
+        credential = self.stored_github_token(slug)
+        settings = APISettings.objects.create(github_credential=credential)
+        self.read_unsafe_fork(slug)
+        settings.github_credential = None
+        settings.save(update_fields=["github_credential"])
+        Project.objects.filter(pk=self.project.pk).update(credential_id=credential.pk)
+        self.read_unsafe_fork(slug)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_unavailable_redaction_hides_an_otherwise_valid_fork(self):
+        slug = "safe-fork-slug"
+        self.configure_fork_redaction(slug)
+        self.assertEqual(
+            configuration_document()["projects"][0]["fork"]["repository"],
+            f"personal/{slug}",
+        )
+        Credential.objects.filter(pk=self.github.pk).update(
+            encrypted_payload="unreadable"
+        )
+        self.read_unsafe_fork(slug)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_retained_deleted_token_still_protects_fork_slugs(self):
+        slug = "retained-github-token-must-stay-private"
+        self.configure_fork_redaction(slug)
+        credential = self.stored_github_token(slug)
+        Run.objects.create(
+            runner=self.runner,
+            state=Run.State.COMPLETED,
+            configuration_snapshot={
+                "effective": {"repository_credential_id": credential.pk}
+            },
+        )
+        delete_credential(credential.pk)
+        self.assertFalse(Credential.objects.filter(pk=credential.pk).exists())
+        self.read_unsafe_fork(slug)
+        new_slug = "otherwise-safe-fork"
+        self.configure_fork_redaction(new_slug)
+        Credential.all_objects.filter(pk=credential.pk).update(
+            encrypted_payload="unreadable"
+        )
+        self.read_unsafe_fork(new_slug)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_dangling_credential_override_does_not_hide_an_unrelated_fork(self):
+        slug = "safe-fork-with-unrelated-dangling-override"
+        self.configure_fork_redaction(slug)
+        other = Project.objects.create(
+            name="Other", repository_url="https://github.com/example/other"
+        )
+        overrides = ProjectRunnerSettings.objects.create(project=other)
+        ProjectRunnerSettings.objects.filter(pk=overrides.pk).update(
+            overrides={"repository_credential_id": {"mode": "replace", "value": 2**30}}
+        )
+        projects = {
+            row["project_id"]: row for row in configuration_document()["projects"]
+        }
+        self.assertEqual(
+            projects[self.project.pk]["fork"]["repository"], f"personal/{slug}"
+        )
+        self.assertFalse(projects[other.pk]["structurally_valid"])
+
+    def test_configurations_without_forks_do_not_decrypt_selected_credentials(self):
+        with patch("runner_control.configuration.redact_selected_payload") as redact:
+            self.assertTrue(
+                configuration_document()["projects"][0]["native_dispatch_available"]
+            )
+        redact.assert_not_called()
 
     def test_generic_queue_token_cannot_read_configuration(self):
         response = self.client.get(

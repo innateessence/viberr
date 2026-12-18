@@ -23,7 +23,7 @@ from work_queue.services import (
     source_wait_reason,
 )
 
-from .configuration import configuration_document
+from .configuration import configuration_document, project_fork
 from .factory_native import intake_only
 from .models import Run
 from .services import RunConflict, lock_controller, owned_run, verify_active
@@ -137,6 +137,69 @@ def lock_scope(run, claim_token, *, reporting=False):
     return current, document
 
 
+def validate_claimed_fork(run, fork):
+    selection = run.configuration_snapshot.get("fork")
+    if selection is None and fork is None:
+        return
+    if (
+        selection is None
+        or fork is None
+        or fork["repository"].lower() != selection["repository"].lower()
+        or (
+            (selection["repository_id"], selection["owner_id"]) != (None, None)
+            and any(
+                fork[key] != selection[key] for key in ("repository_id", "owner_id")
+            )
+        )
+    ):
+        raise RunConflict("Native context differs from the claimed GitHub fork.")
+
+
+def authorize_fork(run, document=None):
+    if run.configuration_snapshot.get("execution_kind") != "native":
+        return
+    project = run.item.project
+    if document is not None and any(
+        entry["project_id"] == project.pk
+        and any(error["code"] == "invalid_fork" for error in entry["errors"])
+        for entry in document["projects"]
+    ):
+        raise RunConflict("The current GitHub fork or its identity is invalid.")
+    try:
+        current = project_fork(project)
+    except ValidationError:
+        raise RunConflict(
+            "The current GitHub fork or its identity is invalid."
+        ) from None
+    if (
+        run.configuration_snapshot.get("project_id", project.pk) != project.pk
+        or run.configuration_snapshot.get("fork_authority_version", 0)
+        != project.github_fork_authority_version
+    ):
+        raise RunConflict(
+            "Publication project or GitHub fork changed; retry explicitly."
+        )
+    selection = run.configuration_snapshot.get("fork")
+    if selection is not None and run.context_reference:
+        fork = latest_context(run).document["repository"].get("fork")
+        # The first verified context binds IDs while leaving the claim snapshot immutable.
+        selection = {**fork, "repository": selection["repository"]}
+    if current != selection:
+        raise RunConflict(
+            "GitHub fork selection or identity changed; retry explicitly."
+        )
+
+
+def pin_context_fork(run, fork):
+    if fork is None or run.item.project.github_fork_repository_id is not None:
+        return
+    # Called only after validating the trusted context under the live project lock.
+    Project.objects.filter(pk=run.item.project_id).update(
+        github_fork_repository_id=fork["repository_id"],
+        github_fork_owner_id=fork["owner_id"],
+    )
+
+
 def authorize(run, document=None):
     policy = native_policy(run)
     document = document or configuration_document(run.runner)
@@ -164,6 +227,7 @@ def authorize(run, document=None):
         raise RunConflict(
             "Native project or execution policy changed; retry explicitly."
         )
+    authorize_fork(run)
     effective = run.configuration_snapshot["effective"]
     current = project["effective"]
     for key in (
@@ -299,6 +363,7 @@ def context(run, context_id, context_digest):
     if entry is None:
         raise RunConflict("Native context is not an owned immutable version.")
     contract.validate_context(entry.document)
+    validate_claimed_fork(run, entry.document["repository"].get("fork"))
     return entry
 
 
@@ -307,6 +372,7 @@ def latest_context(run):
     if entry is None:
         raise RunConflict("Save a native context before execution.")
     contract.validate_context(entry.document)
+    validate_claimed_fork(run, entry.document["repository"].get("fork"))
     return entry
 
 
@@ -320,6 +386,8 @@ def check_workspace(run, value, ctx, *, current_namespace=False):
     }
     if any(value[key] != entry for key, entry in expected.items()):
         raise RunConflict("Native workspace differs from the claimed repository/base.")
+    if value.get("fork") != source.get("fork"):
+        raise RunConflict("Native workspace differs from its inspected GitHub fork.")
     if value["base_revision"] != source["base_revision"]:
         raise RunConflict("Native workspace differs from its frozen base revision.")
     if current_namespace:
@@ -347,6 +415,14 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
     ] or document["account"] != selected_account(run):
         raise RunConflict("Native context differs from the frozen policy/account.")
     selected = document["repository"]
+    fork = selected.get("fork")
+    validate_claimed_fork(run, fork)
+    if run.context_reference and fork is not None:
+        previous_fork = latest_context(run).document["repository"].get("fork")
+        if fork != previous_fork:
+            raise RunConflict(
+                "Native context cannot replace its inspected GitHub fork."
+            )
     if (
         selected["base_revision"] != base_commit
         or selected["base_branch"] != resolved_base_branch
@@ -582,6 +658,7 @@ def passing_workspace_validation(run, ctx, workspace_id, workspace):
 
 @checked
 def pending_publication(run, operation_id):
+    authorize_fork(run)
     intent = saved(run, operation_id, "native_intent").payload
     if intent["kind"] != "delivery" or str(operation_id) in resolved(run)[1]:
         raise RunConflict(
@@ -1056,13 +1133,14 @@ def validate_validation_binding(run, value):
 
 
 def validate_delivery_binding(run, value):
-    from .publication_services import workspace_entry
+    from .publication_services import owned_pull_number, workspace_entry
 
     workspace = workspace_entry(run, value["workspace_id"]).payload
     if contract.workspace_identity(
         workspace["workspace"]
     ) != contract.workspace_identity(value["workspace"]):
         raise RunConflict("Published ref differs from its owned workspace.")
+    stages = []
     for identity in value["intent_ids"]:
         intent = saved(run, identity, "native_intent").payload
         if (
@@ -1075,6 +1153,23 @@ def validate_delivery_binding(run, value):
             intent["data"]["workspace"]
         ) != contract.workspace_identity(value["workspace"]):
             raise RunConflict("Publication fact changed the expected commit.")
+        if value["workspace"].get("fork") is not None and (
+            intent["data"]["workspace"]["repository"]
+            != value["workspace"]["repository"]
+        ):
+            raise RunConflict(
+                "Publication fact changed its intended upstream repository."
+            )
+        stages.append(intent["data"]["stage"])
+    expected_stages = ["create_pr", "push"] if value["pull_request"] else ["push"]
+    if sorted(stages) != expected_stages:
+        raise RunConflict(
+            "Publication fact does not cover the exact owned delivery stages."
+        )
+    if value["pull_request"] is not None:
+        prior_number = owned_pull_number(run, value)
+        if prior_number is not None and value["pull_request"]["number"] != prior_number:
+            raise RunConflict("Publication fact cannot replace its owned pull request.")
 
 
 def validate_termination_binding(run, value):
@@ -1182,6 +1277,7 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
     elif kind == "native_agent":
         validate_agent_binding(run, value)
     elif kind == "native_workspace":
+        authorize_fork(run, document)
         validate_workspace_binding(run, value)
     elif kind == "native_validation":
         validate_validation_binding(run, value)

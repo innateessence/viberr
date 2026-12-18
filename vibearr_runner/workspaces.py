@@ -206,7 +206,9 @@ class WorkspaceManager:
             trusted_local_root.resolve() if trusted_local_root else None
         )
 
-    def prepare(self, run_id: str, item: dict, *, detached=False) -> Workspace:
+    def prepare(
+        self, run_id: str, item: dict, *, detached=False, start_from_base=False
+    ) -> Workspace:
         workspace_id = str(UUID(run_id))
         repository = item["repository_url"]
         base = item["base_branch"]
@@ -293,7 +295,7 @@ class WorkspaceManager:
                 ],
                 checkout,
             )
-            existing = (
+            existing = not start_from_base and (
                 processes.run(
                     [
                         "/usr/bin/git",
@@ -315,6 +317,8 @@ class WorkspaceManager:
                 )
             if detached:
                 git(["checkout", "--detach", revision], checkout)
+            elif start_from_base:
+                git(["checkout", "--no-track", "-B", branch, revision, "--"], checkout)
             else:
                 start = "refs/remotes/origin/" + (branch if existing else resolved)
                 current = git(["symbolic-ref", "--short", "HEAD"], checkout)

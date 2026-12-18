@@ -7,6 +7,8 @@ from uuid import uuid4
 
 from .delivery import DeliveryError, DeliveryRejected, DeliveryUnknown, SupervisorGit
 from .merge_github import MergeGitHub
+from .native_contract import validate_fork
+from .native_github import fork_url
 from .native_sessions import NativeSession
 from .native_workspace import verify_candidate_history
 from .processes import current_execution
@@ -47,13 +49,49 @@ class NativeDelivery:
 
     def identity(self, github, *, for_write=False, check_base=False):
         workspace = self.native["candidate"]["workspace"]
+        context = self.native["context"]["document"]["repository"]
+        fork = context.get("fork")
+        selected = self.host.snapshot.get("fork")
+        if (
+            (fork is None) != (selected is None)
+            or ("fork" in context and fork is None)
+            or ("fork" in workspace) != (fork is not None)
+            or workspace.get("fork") != fork
+            or self.data.get("workspace", workspace) != workspace
+        ):
+            raise ReconciliationRequired(
+                "Publication fork differs from its frozen checkout."
+            )
+        if fork is not None:
+            validate_fork(
+                selected,
+                upstream_id=workspace["repository_id"],
+                upstream_repository=workspace["repository"],
+                unresolved=True,
+            )
+            if (
+                selected["repository"].casefold() != fork["repository"].casefold()
+                or selected["repository_id"] not in (None, fork["repository_id"])
+                or selected["owner_id"] not in (None, fork["owner_id"])
+            ):
+                raise ReconciliationRequired(
+                    "Publication fork differs from the original selection."
+                )
+        checkout = self.host.workspace()
+        if (checkout.branch_name, checkout.resolved_base_branch) != (
+            workspace["branch"],
+            workspace["base_branch"],
+        ):
+            raise ReconciliationRequired(
+                "Publication refs differ from the original checkout."
+            )
         identity, _ = github.repository(
-            repository_id=workspace["repository_id"], require_push=for_write
+            repository_id=workspace["repository_id"],
+            require_push=for_write and fork is None,
+            require_available=for_write and fork is not None,
         )
         current = self.native["repository"]
-        frozen = self.native.get(
-            "repository_at_checkout", self.native["context"]["document"]["repository"]
-        )
+        frozen = self.native.get("repository_at_checkout", context)
         if (
             identity["repository_id"] != workspace["repository_id"]
             or identity["repository"] != workspace["repository"]
@@ -70,12 +108,23 @@ class NativeDelivery:
                 "Repository default branch changed; retry with a fresh task context."
             )
         if for_write or check_base:
+            if workspace["branch"] == identity["default_branch"]:
+                raise DeliveryError(
+                    "The task branch matches the GitHub upstream default branch."
+                )
             current_base = github.base_sha(workspace)
             if current_base != workspace["base_revision"]:
                 raise PublicationBaseChanged(workspace, current_base)
-        return workspace, replace(
-            self.host.workspace(), repository_url=identity["repository_url"]
-        )
+        remote_url = identity["repository_url"]
+        if fork is not None:
+            verified = github.fork(
+                fork,
+                identity,
+                require_push=for_write,
+                branch=workspace["branch"] if for_write or check_base else None,
+            )
+            remote_url = fork_url(verified)
+        return workspace, replace(checkout, repository_url=remote_url)
 
     def verify(self):
         from .native_validation import CandidateSource
@@ -286,6 +335,9 @@ class NativeDelivery:
                 )
             if not self.host.publication_dispatch_checkpoint():
                 return "wait"
+            if "fork" in workspace:
+                github, _ = self.clients()
+                _, checkout = self.identity(github, for_write=True)
             _, transport = self.clients()
 
             def mark_dispatched():
@@ -305,7 +357,14 @@ class NativeDelivery:
                 raise ReconciliationRequired(
                     "Push outcome requires read-only reconciliation of the same ref."
                 ) from None
-            if transport.observed_remote(checkout) != commit:
+            if "fork" in workspace:
+                try:
+                    self.observe_push()
+                except DeliveryError:
+                    raise ReconciliationRequired(
+                        "Fork push requires verified reconciliation of its original repository and ref."
+                    ) from None
+            elif transport.observed_remote(checkout) != commit:
                 raise ReconciliationRequired(
                     "Pushed branch is not visible; retain the same publication."
                 )
@@ -352,6 +411,7 @@ class NativeDelivery:
             workspace["commit_sha"],
             workspace["repository_id"],
             marker=marker,
+            **self.pull_binding(workspace),
         )
         if pull is not None and not (
             self.create_pending and "create_pr" in self.data["intents"]
@@ -361,10 +421,22 @@ class NativeDelivery:
             )
         return pull
 
+    def pull_binding(self, workspace):
+        if "fork" not in workspace:
+            return {}
+        return {
+            "fork": workspace["fork"],
+            "upstream_owner_id": self.native["repository"]["owner_id"],
+        }
+
     def observe_pull(self, workspace):
         with self.reconciliation_execution():
             github, _ = self.clients(reconciliation=True)
-            self.identity(github)
+            verified, _ = self.identity(github)
+            if verified != workspace:
+                raise ReconciliationRequired(
+                    "PR lookup differs from its frozen publication workspace."
+                )
             return self.find_pull(github, workspace)
 
     def pull(self, workspace):
@@ -382,12 +454,13 @@ class NativeDelivery:
             return None
         github, transport = self.clients()
         _, checkout = self.identity(github, for_write=True)
-        if transport.observed_remote(checkout) != workspace["commit_sha"]:
-            raise DeliveryError(
-                "Task branch no longer points to the independently validated commit."
-            )
+        self.require_tested_ref(transport, checkout, workspace["commit_sha"])
         if not self.host.publication_dispatch_checkpoint():
             return None
+        if "fork" in workspace:
+            github, transport = self.clients()
+            _, checkout = self.identity(github, for_write=True)
+            self.require_tested_ref(transport, checkout, workspace["commit_sha"])
         github, _ = self.clients()
         if not self.host.local_checkpoint():
             return None
@@ -402,6 +475,7 @@ class NativeDelivery:
                 workspace["commit_sha"],
                 title,
                 body,
+                **self.pull_binding(workspace),
             )
         except DeliveryUnknown:
             raise ReconciliationRequired(
@@ -411,6 +485,13 @@ class NativeDelivery:
             self.data["create_rejected"] = True
             self.host.save()
             raise
+
+    @staticmethod
+    def require_tested_ref(transport, checkout, commit):
+        if transport.observed_remote(checkout) != commit:
+            raise DeliveryError(
+                "Task branch no longer points to the independently validated commit."
+            )
 
     def report(self):
         require_human_delivery(self.host.policy)

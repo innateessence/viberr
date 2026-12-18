@@ -12,8 +12,8 @@ Live acceptance and deployment remain separate.
 | 03 | Make Projects the home screen | 02 | Done | `feature/mr-03-projects` · `8f48156` |
 | 04 | Select actionable issues | 02 | Done | `feature/mr-04-issue-selection` · `3892648` |
 | 05 | Track and limit outgoing PRs | 04 | Done | `feature/mr-05-delivery-limits` · `a62e906` |
-| 06 | Validate a second codebase | — | Done | `feature/mr-06-validation` |
-| 07 | Publish via a fork | 05, 06 | Pending | — |
+| 06 | Validate a second codebase | — | Done | `feature/mr-06-validation` · `02a5345` |
+| 07 | Publish via a fork | 05, 06 | Done | `feature/mr-07-fork-delivery` |
 | 08 | Repair our own PRs | 07 | Pending | — |
 | 09 | Share available capacity | 08 | Pending | — |
 | 10 | Discover incoming PRs | 02 | Pending | — |
@@ -140,8 +140,30 @@ worker evidence and browser captures. Project tests can be incomplete
 or misleading. Drain active work before upgrading because the installed
 recipe digest changes.
 
+### MR 07 · Publish tested changes through an authorized GitHub fork
+
+Apply projects.0005_project_fork for one optional Fork URL. The runner
+verifies and pins an existing writable fork of the upstream repository.
+Read from upstream and publish only the leased task branch to the fork.
+Keep PR creation, limits and human merge verification on upstream. Check
+fork settings against stored GitHub tokens and retained versions.
+
+Docker passed 1,198 application tests plus 94 focused checks, Django,
+migration drift, Black, Ruff, mypy, shell and workflow validation.
+The 1,069 runner and 393 executor tests had 23 skips. The 314 targeted
+tests and final 162 acceptance and delivery tests passed. Local bare Git
+repositories proved upstream remained unchanged after lost push and PR
+responses. Chromium verified navigation, deletion, stale edits and hidden
+URL correction on [desktop](screenshots/fork-delivery/projects-desktop.png)
+and [mobile](screenshots/fork-delivery/fork-mobile.png).
+
+Sol approved after fixing fork-only ref lookup, final identity checks,
+credential redaction and failed-run acceptance. Astra reviewed the complete
+diff, tests and screenshots. GitHub resolves names separately from checks.
+A concurrent rename may require operator reconciliation. Restore a missing
+credential key before editing. The existing factory base refresh still
+performs one provider lookup under lock. No live publication was run.
+
 ## Handoff
 
-Continue with MR 07 on a new branch from MR 06. Verify fork ownership,
-upstream identity, task ref and tested commit before publishing. Use local
-Git fixtures and a controlled provider. Preserve the local Compose edit.
+MR 07 passed final review. Stack MR 08 on this branch for bounded updates to existing Vibearr PRs using verified CI or maintainer feedback. Preserve the local Compose change. No deployment, live provider activity, publication or merge.

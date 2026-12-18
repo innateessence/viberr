@@ -131,6 +131,7 @@ class Host:
         )
         self.workspace_id = str(uuid4())
         self.policy = ExecutionPolicy()
+        self.snapshot = {}
         self.state = {"runner_id": 1}
         self.run = {
             "run": {"configuration_revision": "c" * 64},

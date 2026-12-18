@@ -40,24 +40,29 @@ is disabled by default. Enabling a setting does not establish a qualified worker
 account, model, browser or release. Engineering evidence is source/image/boot
 bound and cannot substitute for live selected-provider acceptance.
 
-Publication uses the tested commit and a fixed PR description. An issue fix
-includes `Fixes #N` for the verified issue in the same repository. Before each
-push or PR creation, the supervisor rechecks the owned publication intent, source,
-competing work, the project's open PR limit, and the repository and branch through
-the current publication credential. If the provider response is lost, it looks up
-the original operation and reports the verified ref or PR.
+Publication uses the tested commit and a fixed PR description. The PR targets the
+upstream repository and an issue fix includes `Fixes #N` for the verified upstream
+issue. When a project has a Fork URL, checkout still reads upstream and the task
+branch is published to the configured fork. The selected publication credential
+must read upstream, push to the fork and be authorized to open an upstream PR.
+Before each push or PR creation, the supervisor checks the owned publication
+intent, current source, competing work, the upstream open PR limit, the repository
+identities and the task branch. If the provider response is lost, it uses the frozen
+publication identity to look up the original ref or PR.
 
-GitHub creates a PR by branch name. Another repository actor can advance that
-branch between the final ref read and creation. The supervisor verifies the
-returned head and publication marker, and retains the original claim if it
-cannot verify the outcome. A retry uses the existing publication journal.
+Git and GitHub address publication by repository and branch names. A namespace
+change or branch update can race the final identity and ref checks. The
+supervisor verifies the updated ref and repository after a fork push, and the
+returned identities, head and publication marker after PR creation. It retains
+the original claim if it cannot verify the outcome. A retry uses the existing
+publication journal.
 An unconfirmed outcome can require operator reconciliation if the selected read
 credential has been revoked.
 
-Humans merge every PR. Automatic merging and deployment remain disabled until a
-separate explicit rollout. A delivered PR releases the execution slot so eligible
-work can continue while a human reviews it. Projects default to one outstanding PR
-at a time. Dependent work waits for verified human merge ancestry.
+Humans merge every PR. A delivered PR releases the execution slot so eligible work
+can continue during review. Projects default to one outstanding PR at a time.
+Dependent work waits for verified human merge ancestry. Deployment follows its own
+release process.
 
 See [settings and routing](factory-routing.md), [native conformance](native-factory-conformance.md),
 [Claude Code](native-claude-factory.md), [OpenCode](factory-opencode.md), and the
