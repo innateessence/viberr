@@ -1,12 +1,14 @@
 """One journaled publication, reconciled before any repeated mutation."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 import time
 from uuid import uuid4
 
-from .delivery import DeliveryError, DeliveryUnknown, SupervisorGit
+from .delivery import DeliveryError, DeliveryRejected, DeliveryUnknown, SupervisorGit
 from .merge_github import MergeGitHub
 from .native_sessions import NativeSession
+from .native_workspace import verify_candidate_history
 from .processes import current_execution
 from .recovery import ReconciliationRequired
 from .workspaces import git
@@ -26,31 +28,52 @@ class NativeDelivery:
 
     def clients(self, *, reconciliation=False):
         grant = self.host.secret("repository", reconciliation=reconciliation)
+        if not reconciliation:
+            configuration = self.host.snapshot
+            credential = grant["credential"]
+            reference = configuration["effective"].get("repository_credential_id")
+            if credential["id"] != reference or not any(
+                entry["id"] == reference
+                and entry["secret_version"] == credential["version"]
+                for entry in configuration.get("credential_references", ())
+            ):
+                raise DeliveryError(
+                    "Selected repository credential changed before publication."
+                )
         token = grant["material"]["secret"]
         return MergeGitHub(
             token, read_only=reconciliation, read=self.host.read
         ), SupervisorGit(token=token, read_only=reconciliation, read=self.host.read)
 
-    def identity(self, github):
+    def identity(self, github, *, for_write=False, check_base=False):
         workspace = self.native["candidate"]["workspace"]
-        identity, _ = github.repository(repository_id=workspace["repository_id"])
+        identity, _ = github.repository(
+            repository_id=workspace["repository_id"], require_push=for_write
+        )
         current = self.native["repository"]
-        if identity["repository_url"] != current["repository_url"]:
-            raise ReconciliationRequired(
-                "Repository namespace changed; refresh source authority before publication."
-            )
         frozen = self.native.get(
             "repository_at_checkout", self.native["context"]["document"]["repository"]
         )
+        if (
+            identity["repository_id"] != workspace["repository_id"]
+            or identity["repository"] != workspace["repository"]
+            or identity["repository_url"] != current["repository_url"]
+            or identity["owner_id"] != current.get("owner_id")
+            or identity["owner_id"] != frozen.get("owner_id", current.get("owner_id"))
+        ):
+            raise ReconciliationRequired(
+                "Repository namespace or owner changed; reconcile the original publication."
+            )
         expected_default = frozen.get("default_branch", frozen.get("base_branch"))
-        if identity["default_branch"] != expected_default:
+        if (for_write or check_base) and identity["default_branch"] != expected_default:
             raise DeliveryError(
                 "Repository default branch changed; retry with a fresh task context."
             )
-        current_base = github.base_sha(workspace)
-        if current_base != workspace["base_revision"]:
-            raise PublicationBaseChanged(workspace, current_base)
-        return {**workspace, "repository": identity["repository"]}, replace(
+        if for_write or check_base:
+            current_base = github.base_sha(workspace)
+            if current_base != workspace["base_revision"]:
+                raise PublicationBaseChanged(workspace, current_base)
+        return workspace, replace(
             self.host.workspace(), repository_url=identity["repository_url"]
         )
 
@@ -72,6 +95,9 @@ class NativeDelivery:
             raise DeliveryError("Publication tree differs from independent validation.")
         if git(["status", "--porcelain", "--untracked-files=all"], workspace.checkout):
             raise DeliveryError("Publication checkout contains uncommitted changes.")
+        verify_candidate_history(
+            workspace, candidate["workspace"]["base_revision"], head
+        )
         factory_delivery_barrier(self.host)
 
     def register(self, stage, workspace):
@@ -79,7 +105,13 @@ class NativeDelivery:
 
         if "publication_id" not in self.data:
             self.data["publication_id"] = str(uuid4())
-            self.host.save()
+        self.data.setdefault("workspace", workspace)
+        if self.data["workspace"] != workspace:
+            raise ReconciliationRequired(
+                "Publication namespace changed after its immutable intent."
+            )
+        self.data["marker_required"] = True
+        self.host.save()
         payload = delivery_intent(
             **self.host.context_binding(),
             publication_id=self.data["publication_id"],
@@ -91,33 +123,76 @@ class NativeDelivery:
             payload, f"publication:{self.data['publication_id']}:{stage}"
         )
         self.data.setdefault("intents", {})[stage] = identity
-        self.data.setdefault("workspace", workspace)
-        if self.data["workspace"] != workspace:
-            raise ReconciliationRequired(
-                "Publication namespace changed after its immutable intent."
-            )
         self.host.save()
         return identity
+
+    def restore_publication_metadata(self):
+        request = self.host.state.get("request") or {}
+        received = (
+            request.get("payload", {}).get("operation_id")
+            if request.get("status") == "received"
+            else None
+        )
+        changed = False
+        for key, record in self.native.get("metadata", {}).items():
+            payload = record["payload"]
+            kind = record["kind"]
+            delivery_intent = kind == "native_intent" and payload["kind"] == "delivery"
+            if kind != "native_delivery" and not delivery_intent:
+                continue
+            identity = record["operation_id"]
+            if not record.get("acknowledged") and identity == received:
+                self.host.artifact(kind, payload, key)
+            if not delivery_intent or not record.get("acknowledged"):
+                continue
+            owned = self.native.setdefault("intents", {})
+            if identity not in owned:
+                owned[identity] = payload
+                changed = True
+            information = payload["data"]
+            if information["workspace_id"] != self.native["workspace_id"]:
+                continue
+            stage = information["stage"]
+            intents = self.data.setdefault("intents", {})
+            if (
+                information["publication_id"] != self.data.get("publication_id")
+                or information["workspace"]
+                != self.data.get("workspace", information["workspace"])
+                or intents.get(stage, identity) != identity
+                or owned[identity] != payload
+            ):
+                raise ReconciliationRequired(
+                    "Acknowledged publication intent differs from its journal binding."
+                )
+            if stage not in intents:
+                intents[stage] = identity
+                self.data.setdefault("workspace", information["workspace"])
+                changed = True
+        if changed:
+            self.host.save()
 
     def fact(self, workspace, *, pull=None):
         from .native_contract import delivery_record
 
+        suffix = "pr" if pull else "push"
+        if self.native.get("publication_history"):
+            suffix = workspace["commit_sha"] + ":" + suffix
+        key = "publication-fact:" + suffix
+        intent_ids = [self.data["intents"]["push"]]
+        if pull:
+            intent_ids.append(self.data["intents"]["create_pr"])
+        previous = self.native.get("metadata", {}).get(key)
+        if previous and set(previous["payload"]["intent_ids"]) == set(intent_ids):
+            intent_ids = previous["payload"]["intent_ids"]
         payload = delivery_record(
-            intent_ids=(
-                list(self.data["intents"].values())
-                if pull
-                else [self.data["intents"]["push"]]
-            ),
+            intent_ids=intent_ids,
             workspace_id=self.native["workspace_id"],
             publication_id=self.data["publication_id"],
             workspace=workspace,
             pushed_sha=workspace["commit_sha"],
             pull_request=pull,
         )
-        suffix = "pr" if pull else "push"
-        if self.native.get("publication_history"):
-            suffix = workspace["commit_sha"] + ":" + suffix
-        self.host.artifact("native_delivery", payload, "publication-fact:" + suffix)
+        self.host.artifact("native_delivery", payload, key)
 
     def step(self):
         try:
@@ -138,38 +213,89 @@ class NativeDelivery:
         ) == "reporting_pending" or "termination" in self.native.get("metadata", {}):
             self.host.terminate()
             return self.report()
-        if not self.host.checkpoint(force_source=True):
-            return "wait"
-        self.verify()
-        github, transport = self.clients()
-        workspace, checkout = self.identity(github)
-        commit = workspace["commit_sha"]
-        self.host.status(
-            "delivery", detail="Publishing the independently validated commit."
+        if not self.data.get("checkpoint"):
+            return self.push()
+        workspace = self.data["workspace"]
+        pull = self.data.get("pull_request")
+        if pull is None:
+            pull = self.pull(workspace)
+            if pull is None:
+                return "wait"
+            self.data["pull_request"] = pull
+            self.host.save()
+        self.fact(workspace, pull=pull)
+        if self.data["checkpoint"] == "pushed":
+            self.data["checkpoint"] = "pr_verified"
+            self.host.save()
+            return "continue"
+        evidence = self.evidence(workspace, pull)
+        self.host.artifact("verified_delivery", evidence, "verified-delivery")
+        self.host.terminate()
+        self.data["checkpoint"] = "reporting_pending"
+        self.host.save()
+        return "continue"
+
+    @property
+    def create_pending(self):
+        return bool(self.data.get("create_dispatched")) and not self.data.get(
+            "create_rejected"
         )
-        self.register("push", workspace)
-        remote = transport.observed_remote(checkout)
-        previous_head = self.data.get("previous_head")
-        if remote and remote not in {commit, previous_head}:
-            raise ReconciliationRequired(
-                "Owned task branch contains an unexpected remote commit."
-            )
-        if remote != commit:
-            if self.data.get("push_dispatched"):
-                raise ReconciliationRequired(
-                    "Push response was lost and its ref is not visible; retain publication ownership."
-                )
-            if not self.host.checkpoint(force_source=True):
+
+    def push(self):
+        if self.data.get("push_dispatched"):
+            workspace = self.observe_push()
+        else:
+            if not self.data.get("intents") and not self.host.checkpoint(
+                force_source=True
+            ):
                 return "wait"
             self.verify()
-            self.identity(github)
+            github, transport = self.clients(reconciliation=True)
+            workspace, checkout = self.identity(
+                github, check_base=not self.data.get("intents")
+            )
+            commit = workspace["commit_sha"]
+            remote = transport.observed_remote(checkout)
+            if remote == commit:
+                raise ReconciliationRequired(
+                    "An unowned pre-existing task ref cannot be adopted by this run."
+                )
+            if remote and remote != self.data.get("previous_head"):
+                raise ReconciliationRequired(
+                    "Owned task branch contains an unexpected remote commit."
+                )
+            self.source_issue_number(workspace)
+            self.host.status(
+                "delivery", detail="Publishing the independently validated commit."
+            )
+            intent = self.register("push", workspace)
+            if not self.host.checkpoint(publication_intent=intent):
+                return "wait"
+            github, transport = self.clients()
+            _, checkout = self.identity(github, for_write=True)
+            if (
+                remote
+                and git(["merge-base", remote, commit], checkout.checkout) != remote
+            ):
+                raise DeliveryError(
+                    "Publication must fast-forward the previously owned task branch."
+                )
+            if transport.observed_remote(checkout) != remote:
+                raise ReconciliationRequired(
+                    "Task branch changed during push authorization."
+                )
+            if not self.host.publication_dispatch_checkpoint():
+                return "wait"
+            _, transport = self.clients()
 
-            def dispatched():
+            def mark_dispatched():
                 self.data["push_dispatched"] = True
                 self.host.save()
 
             try:
-                transport.push_once(checkout, commit, on_launch=dispatched)
+                transport.push_once(
+                    checkout, commit, expected_head=remote, on_launch=mark_dispatched
+                )
             except DeliveryError:
                 if not self.data.get("push_dispatched"):
                     raise DeliveryError(
@@ -183,70 +309,108 @@ class NativeDelivery:
                 raise ReconciliationRequired(
                     "Pushed branch is not visible; retain the same publication."
                 )
-        self.data["pushed_sha"] = commit
+        self.data["pushed_sha"] = workspace["commit_sha"]
         self.host.save()
         self.fact(workspace)
-        if not self.data.get("checkpoint"):
-            self.data["checkpoint"] = "pushed"
-            self.host.save()
-            return "continue"
+        self.data["checkpoint"] = "pushed"
+        self.host.save()
+        return "continue"
+
+    @contextmanager
+    def reconciliation_execution(self):
+        def checkpoint():
+            return not self.host.host.stop.is_set()
+
+        token = current_execution.set((time.monotonic() + 60, checkpoint, checkpoint))
+        try:
+            yield
+        finally:
+            current_execution.reset(token)
+
+    def observe_push(self):
+        with self.reconciliation_execution():
+            github, transport = self.clients(reconciliation=True)
+            workspace, checkout = self.identity(github)
+            if transport.observed_remote(checkout) != workspace["commit_sha"]:
+                raise ReconciliationRequired(
+                    "The dispatched push is not visible at the owned commit; retain publication ownership."
+                )
+        return workspace
+
+    def find_pull(self, github, workspace):
+        marker = None
+        if self.create_pending:
+            marker = (
+                self.publication_marker()
+                if self.data.get("marker_required")
+                else f"Run: `{self.host.run_id}`"
+            )
         pull = github.find_native(
             workspace["repository"],
             workspace["branch"],
             workspace["base_branch"],
-            commit,
+            workspace["commit_sha"],
             workspace["repository_id"],
+            marker=marker,
         )
-        if pull is None:
-            self.register("create_pr", workspace)
-            if self.data.get("create_dispatched"):
-                raise ReconciliationRequired(
-                    "PR creation response was lost; retain the original publication and keep looking up its identity."
-                )
-            if not self.host.checkpoint(force_source=True):
-                return "wait"
-            self.verify()
-            self.identity(github)
-            self.data["create_dispatched"] = True
-            self.host.save()
-            try:
-                pull = github.create_native(
-                    workspace["repository_id"],
-                    workspace["repository"],
-                    workspace["branch"],
-                    workspace["base_branch"],
-                    commit,
-                    self.native["context"]["document"]["source"]["title"],
-                    self.description(),
-                )
-            except DeliveryUnknown:
-                raise ReconciliationRequired(
-                    "PR creation outcome requires lookup of the same branch and commit."
-                ) from None
-            except DeliveryError:
-                self.data["create_rejected"] = True
-                self.host.save()
-                raise
-        elif "create_pr" not in self.data["intents"] and pull[
-            "number"
-        ] != self.data.get("existing_pull_number"):
+        if pull is not None and not (
+            self.create_pending and "create_pr" in self.data["intents"]
+        ):
             raise ReconciliationRequired(
                 "An unowned pre-existing PR cannot be adopted by this run."
             )
-        self.data["pull_request"] = pull
-        self.host.save()
-        self.fact(workspace, pull=pull)
-        if self.data.get("checkpoint") == "pushed":
-            self.data["checkpoint"] = "pr_verified"
-            self.host.save()
-            return "continue"
+        return pull
+
+    def observe_pull(self, workspace):
+        with self.reconciliation_execution():
+            github, _ = self.clients(reconciliation=True)
+            self.identity(github)
+            return self.find_pull(github, workspace)
+
+    def pull(self, workspace):
+        pull = self.observe_pull(workspace)
+        if pull is not None:
+            return pull
+        if self.data.get("create_dispatched"):
+            raise ReconciliationRequired(
+                "Retain the original PR publication and reconcile its outcome before retrying."
+            )
+        intent = self.register("create_pr", workspace)
         self.verify()
-        evidence = self.evidence(workspace, pull)
-        self.host.artifact("verified_delivery", evidence, "verified-delivery")
-        self.host.terminate()
-        self.data["checkpoint"] = "reporting_pending"
+        title, body = self.pull_contents(workspace)
+        if not self.host.checkpoint(publication_intent=intent):
+            return None
+        github, transport = self.clients()
+        _, checkout = self.identity(github, for_write=True)
+        if transport.observed_remote(checkout) != workspace["commit_sha"]:
+            raise DeliveryError(
+                "Task branch no longer points to the independently validated commit."
+            )
+        if not self.host.publication_dispatch_checkpoint():
+            return None
+        github, _ = self.clients()
+        if not self.host.local_checkpoint():
+            return None
+        self.data["create_dispatched"] = True
         self.host.save()
-        return "continue"
+        try:
+            return github.create_native(
+                workspace["repository_id"],
+                workspace["repository"],
+                workspace["branch"],
+                workspace["base_branch"],
+                workspace["commit_sha"],
+                title,
+                body,
+            )
+        except DeliveryUnknown:
+            raise ReconciliationRequired(
+                "PR creation outcome requires lookup of the same branch and commit."
+            ) from None
+        except DeliveryRejected:
+            self.data["create_rejected"] = True
+            self.host.save()
+            raise
 
     def report(self):
         require_human_delivery(self.host.policy)
@@ -283,29 +447,42 @@ class NativeDelivery:
         )
         return "reporting_pending"
 
-    def description(self):
-        context = self.native["context"]["document"]
-        source = context["source"]
-        issue = source.get("issue_url", "")
-        if type(source.get("issue_number")) is int and source["issue_number"] > 0:
-            repository = self.data["workspace"]["repository"]
-            issue = f"https://github.com/{repository}/issues/{source['issue_number']}"
-        lines = [
-            source["title"],
-            "",
-            f"Run: `{self.host.run_id}`",
-            f"Context: `{self.native['context']['digest']}`",
-        ]
-        if issue:
-            lines.extend(["", "Source: " + issue])
-        lines.extend(
-            ["", "Validation passed independently for the exact committed tree:"]
+    def source_issue_number(self, workspace):
+        item = self.host.run["item"]
+        if item.get("source") != "github":
+            return None
+        source = self.native["context"]["document"]["source"]
+        number = source.get("issue_number")
+        if (
+            type(number) is not int
+            or not 0 < number <= 2**63 - 1
+            or number != item.get("issue_number")
+            or source.get("repository_id") != workspace["repository_id"]
+            or item.get("github_repository_id") != workspace["repository_id"]
+        ):
+            raise DeliveryError(
+                "Publication requires the owned numeric GitHub issue identity."
+            )
+        return number
+
+    def publication_marker(self):
+        return f"<!-- vibearr-publication:{self.data['publication_id']} -->"
+
+    def pull_contents(self, workspace):
+        number = self.source_issue_number(workspace)
+        count = len(self.native["validation"]["evidence"]["checks"])
+        checks = "check" if count == 1 else "checks"
+        summary = f"Independent validation passed {count} {checks} for commit `{workspace['commit_sha'][:12]}`."
+        body = f"{summary}\n\n{self.publication_marker()}"
+        if number is None:
+            return "Apply validated changes", body
+        default_branch = self.native.get("repository_at_checkout", {}).get(
+            "default_branch"
         )
-        lines.extend(
-            "- " + entry["id"]
-            for entry in self.native["validation"]["evidence"]["checks"]
-        )
-        return "\n".join(lines)
+        if default_branch and workspace["base_branch"] != default_branch:
+            reference = f"https://github.com/{workspace['repository']}/issues/{number}"
+            body = f"Tracked in {reference}\n\n{body}"
+        return f"Resolve issue {number}", f"Fixes #{number}\n\n{body}"
 
     def evidence(self, workspace, pull):
         session = NativeSession.from_data(self.native["agent"]["session"])
@@ -339,20 +516,7 @@ class NativeDelivery:
             },
         }
 
-    def reconcile_publications(self):
-        if not self.data.get("intents"):
-            return []
-
-        def checkpoint():
-            return not self.host.host.stop.is_set()
-
-        token = current_execution.set((time.monotonic() + 60, checkpoint, checkpoint))
-        try:
-            return self._reconcile_publications()
-        finally:
-            current_execution.reset(token)
-
-    def _reconcile_publications(self):
+    def recorded_facts(self):
         facts = {}
         for record in self.native.get("metadata", {}).values():
             if record["kind"] != "native_delivery" or not record.get("acknowledged"):
@@ -362,6 +526,10 @@ class NativeDelivery:
                 intent = self.native["intents"].get(identity, {})
                 if intent.get("kind") != "delivery":
                     continue
+                if not payload["pull_request"] and facts.get(identity, {}).get(
+                    "pull_request"
+                ):
+                    continue
                 facts[identity] = {
                     "intent_id": identity,
                     "publication_id": payload["publication_id"],
@@ -370,81 +538,36 @@ class NativeDelivery:
                     "pushed_sha": payload["pushed_sha"],
                     "pull_request": payload["pull_request"],
                 }
-        expected = {
-            identity
-            for identity, value in self.native.get("intents", {}).items()
-            if value["kind"] == "delivery"
-        }
-        if expected <= facts.keys():
-            return list(facts.values())
-        if not self.data.get("intents"):
-            return []
-        if not self.data.get("push_dispatched") and not self.data.get(
-            "create_dispatched"
-        ):
-            return [
+        return facts
+
+    def reconcile_publications(self):
+        facts = self.recorded_facts()
+        intents = self.data.get("intents", {})
+        if self.data.get("push_dispatched") and intents.get("push") not in facts:
+            self.fact(self.observe_push())
+        if self.create_pending and intents.get("create_pr") not in facts:
+            workspace = self.data["workspace"]
+            pull = self.data.get("pull_request")
+            if pull is None:
+                pull = self.observe_pull(workspace)
+                if pull is None:
+                    raise ReconciliationRequired(
+                        "PR creation outcome is unknown; cancellation retains its claim and slot."
+                    )
+                self.data["pull_request"] = pull
+                self.host.save()
+            self.fact(workspace, pull=pull)
+        facts = self.recorded_facts()
+        for stage, intent_id in intents.items():
+            facts.setdefault(
+                intent_id,
                 {
-                    "intent_id": identity,
+                    "intent_id": intent_id,
                     "publication_id": self.data["publication_id"],
                     "stage": stage,
                     "state": "not_started",
                     "pushed_sha": "",
                     "pull_request": None,
-                }
-                for stage, identity in self.data["intents"].items()
-            ]
-        github, transport = self.clients(reconciliation=True)
-        workspace, checkout = self.identity(github)
-        remote = transport.observed_remote(checkout)
-        if remote not in {"", workspace["commit_sha"]}:
-            raise ReconciliationRequired(
-                "Publication remote ref changed; retain ownership."
+                },
             )
-        pull = github.find_native(
-            workspace["repository"],
-            workspace["branch"],
-            workspace["base_branch"],
-            workspace["commit_sha"],
-            workspace["repository_id"],
-        )
-        if pull and remote != workspace["commit_sha"]:
-            raise ReconciliationRequired(
-                "Observed PR has no matching current pushed ref."
-            )
-        if remote:
-            if pull:
-                self.data["pull_request"] = pull
-                self.host.save()
-            self.fact(workspace, pull=pull)
-        results = []
-        for stage, intent_id in self.data["intents"].items():
-            dispatched = self.data.get(
-                "push_dispatched" if stage == "push" else "create_dispatched"
-            )
-            if (
-                not dispatched
-                or stage == "create_pr"
-                and self.data.get("create_rejected")
-            ):
-                state, pushed, observed = "not_started", "", None
-            elif pull:
-                state, pushed, observed = "known_pr", remote, pull
-            elif remote and stage == "push":
-                state, pushed, observed = "known_push", remote, None
-            else:
-                raise ReconciliationRequired(
-                    "Publication outcome is unknown; cancellation retains its claim and slot."
-                )
-            results.append(
-                {
-                    "intent_id": intent_id,
-                    "publication_id": self.data["publication_id"],
-                    "stage": stage,
-                    "state": state,
-                    "pushed_sha": pushed,
-                    "pull_request": observed,
-                }
-            )
-        return list(facts.values()) + [
-            entry for entry in results if entry["intent_id"] not in facts
-        ]
+        return list(facts.values())

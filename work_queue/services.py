@@ -20,6 +20,7 @@ from .models import IssueDecision, MergeEvidence, QueueItem
 
 
 ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
+ISSUE_CLOSED_CANCELLATION = "GitHub issue was closed."
 ISSUE_LABEL_REASONS = (
     ({"duplicate"}, "Issue is labeled as a duplicate."),
     ({"question"}, "Issue is labeled as a question."),
@@ -238,6 +239,7 @@ def import_issue(
     ):
         # An upgrade in digest format must not invalidate an unchanged claim.
         revision = item.issue_revision
+    observed_at = timezone.now()
     values = {
         "issue_state": state,
         "issue_repository": repository,
@@ -249,7 +251,7 @@ def import_issue(
         "issue_created_at": metadata.get("created_at"),
         "issue_updated_at": metadata.get("updated_at"),
         "issue_revision": revision,
-        "issue_synced_at": timezone.now(),
+        "issue_synced_at": observed_at,
         "dependencies": dependencies,
         "requested_branch": branch,
         "selection_error": error,
@@ -270,8 +272,12 @@ def import_issue(
         Run.objects.filter(
             item=item, state=Run.State.ACTIVE, cancellation_requested_at__isnull=True
         ).update(
-            cancellation_requested_at=timezone.now(),
-            cancellation_reason="GitHub issue was closed or held.",
+            cancellation_requested_at=observed_at,
+            cancellation_reason=(
+                ISSUE_CLOSED_CANCELLATION
+                if state == "closed"
+                else "GitHub issue was held."
+            ),
         )
     return created
 
@@ -410,7 +416,7 @@ def source_wait_reason(item, *, check_issue_work=None):
     return issue_work_wait_reason(item) if check_issue_work else ""
 
 
-def issue_work_wait_reason(item):
+def issue_work_wait_reason(item, *, competing_pulls=None):
     if (
         QueueItem.objects.filter(
             github_repository_id=item.github_repository_id,
@@ -429,8 +435,9 @@ def issue_work_wait_reason(item):
     for names, reason in ISSUE_LABEL_REASONS:
         if labels & names:
             return reason
-    if item.competing_pulls:
-        return f"Open pull request #{item.competing_pulls[0]} already references this issue."
+    pulls = item.competing_pulls if competing_pulls is None else competing_pulls
+    if pulls:
+        return f"Open pull request #{pulls[0]} already references this issue."
     return ""
 
 
@@ -495,13 +502,28 @@ def reconcile_issue_selection(project, competing_pulls):
                 reset_retry_item(item)
 
 
-def claimable_items(*, source=None):
+def claimable_items(*, source=None, native=False, project_ids=None):
     queued = QueueItem.objects.filter(status=QueueItem.Status.QUEUED).select_related(
         "project"
     )
     if source is not None:
         queued = queued.filter(source=source)
-    eligible = [item.pk for item in queued if not source_wait_reason(item)]
+    if project_ids is not None:
+        queued = queued.filter(project_id__in=project_ids)
+    items = list(queued)
+    if native:
+        from runner_control.publication_services import (
+            capacity_wait_reason,
+            outstanding_project_counts,
+        )
+
+        outstanding = outstanding_project_counts(item.project for item in items)
+        items = [
+            item
+            for item in items
+            if not capacity_wait_reason(item.project, outstanding)
+        ]
+    eligible = [item.pk for item in items if not source_wait_reason(item)]
     order = Case(
         When(priority="high", then=0),
         When(priority="normal", then=1),
@@ -522,7 +544,7 @@ def claim_next(*, execution_ref="", source=None):
 
 
 @transaction.atomic
-def claim_item(item, *, execution_ref=""):
+def claim_item(item, *, execution_ref="", native=False):
     project_id = item.project_id
     project = Project.all_objects.select_for_update().get(pk=item.project_id)
     if project.deleted_at:
@@ -534,8 +556,14 @@ def claim_item(item, *, execution_ref=""):
     )
     if item.project_id != project_id or item.deleted_at:
         return None
+    item.project = project
     if item.status != QueueItem.Status.QUEUED or source_wait_reason(item):
         return None
+    if native:
+        from runner_control.publication_services import capacity_wait_reason
+
+        if capacity_wait_reason(project):
+            return None
     repository_url = item.repository_url or normalize_repository_url(
         item.project.repository_url
     )
@@ -793,24 +821,47 @@ def check_competing_work(run):
 
 
 @sensitive_variables()
+def verify_source_read_credential(selected, token, credential):
+    if (credential is not None and selected["credential"] != credential) or (
+        not constant_time_compare(selected["material"]["secret"], token)
+    ):
+        raise ValidationError(
+            "Issue credential changed during source collection; collect fresh context."
+        )
+
+
+@sensitive_variables()
 def refresh_issue_for_launch(
-    *, item_id, claim_token, token, runner=None, run_id=None, mode=None
+    *,
+    item_id,
+    claim_token,
+    token,
+    runner=None,
+    run_id=None,
+    mode=None,
+    operation_id=None,
+    credential=None,
 ):
     """Fetch without locks; apply only while the original owner is still valid."""
     from .github import (
         GitHubAPIError,
         issue_comments,
         open_pull_references,
+        open_pulls,
         read_issue,
         repository_metadata,
     )
     from runner_control.models import Run
+    from runner_control.secrets import issue_source_credential
     from runner_control.services import owned_run, verify_active
 
     if mode is not None and (
-        not isinstance(mode, str) or mode not in {"initial", "continuation"}
+        not isinstance(mode, str)
+        or mode not in {"initial", "continuation", "publication"}
     ):
-        raise ValidationError("Choose initial or continuation source mode.")
+        raise ValidationError(
+            "Choose initial, continuation or publication source mode."
+        )
     item = QueueItem.objects.select_related("project").get(pk=item_id)
     verify_source_claim(item, claim_token)
     owner = Run.objects.filter(item=item, state=Run.State.ACTIVE).first()
@@ -825,25 +876,71 @@ def refresh_issue_for_launch(
         and not item.project.issue_monitoring_enabled
     ):
         raise ValidationError(ISSUE_MONITORING_DISABLED)
-    continuation = mode == "continuation"
+    publication = mode == "publication"
+    continuation = mode in {"continuation", "publication"}
     if mode is not None:
-        from runner_control.native_services import native_policy, registered
+        from runner_control.native_services import (
+            authorize,
+            native_policy,
+            pending_publication,
+            registered,
+        )
 
-        if runner is None:
+        if runner is None or owner is None:
             raise ValidationError("Native refresh requires its owned run.")
         native_policy(owner)
-        if continuation and not registered(owner):
+        if mode == "continuation" and not registered(owner):
             raise ValidationError("Continuation requires a registered native intent.")
     expected_authority = repository_authority_state(item.project)
     expected_revision = item.issue_revision
+
+    @transaction.atomic
+    @sensitive_variables()
+    def verify_publication_read():
+        selected = issue_source_credential(runner, run_id, claim_token)
+        verify_source_read_credential(selected, token, credential)
+        run = owned_run(runner, run_id)
+        verify_repository_authority(run.item.project, expected_authority)
+        authorize(run)
+
     repository = None
     comments = None
     fresh = None
     competing_pulls = None
-    if item.source == QueueItem.Source.GITHUB:
+    fresh_open_pulls = ()
+    if publication:
+        if operation_id is None or credential is None:
+            raise ValidationError(
+                "Publication requires an owned operation and issue credential."
+            )
+        pending_publication(owner, operation_id)
+        verify_publication_read()
+    issue_source = item.source == QueueItem.Source.GITHUB
+    if issue_source or mode is not None:
         repository = repository_metadata(
-            item.project.repository_url, token, item.github_repository_id
+            item.project.repository_url,
+            token,
+            (
+                item.github_repository_id
+                if issue_source
+                else item.project.github_repository_id
+            ),
         )
+    if publication:
+        frozen_owner = (
+            owner.source_snapshot.get("repository_owner_id")
+            or owner.configuration_snapshot["source_policy"]["owner_id"]
+        )
+        if repository != {
+            "repository_id": expected_authority["github_repository_id"],
+            "owner_id": expected_authority["github_owner_id"],
+            "repository_url": expected_authority["repository_url"],
+            "default_branch": expected_authority["github_default_branch"],
+        } or frozen_owner not in {None, repository["owner_id"]}:
+            raise ValidationError(
+                "Repository identity changed; publication is blocked."
+            )
+    if issue_source and not publication:
         if not continuation and "comments" not in item.source_snapshot:
             comments = issue_comments(
                 item.project, item.issue_number, token, repository=repository
@@ -851,29 +948,43 @@ def refresh_issue_for_launch(
         fresh = read_issue(
             item.project, item.issue_number, token, repository=repository
         )
-        if mode is not None and check_competing_work(owner):
-            refs = open_pull_references(repository["repository_url"], token)
-            competing_pulls = sorted(refs.get(item.issue_number, ()))
-        collected_at_url = repository["repository_url"]
-        repository = repository_metadata(
-            item.project.repository_url, token, item.github_repository_id
+    if publication:
+        refs, fresh_open_pulls = open_pulls(
+            repository["repository_url"],
+            token,
+            before_page=verify_publication_read,
+            confirm_pages=True,
         )
-        if (
-            competing_pulls is not None
-            and repository["repository_url"] != collected_at_url
-        ):
-            raise GitHubAPIError(
-                "Repository namespace changed during source collection."
+        competing_pulls = sorted(refs.get(item.issue_number, ()))
+        if issue_source:
+            verify_publication_read()
+            fresh = read_issue(
+                item.project, item.issue_number, token, repository=repository
             )
-        if (
+    elif issue_source and mode is not None and check_competing_work(owner):
+        refs = open_pull_references(repository["repository_url"], token)
+        competing_pulls = sorted(refs.get(item.issue_number, ()))
+    if issue_source or publication:
+        if issue_source and (
             fresh["number"] != item.issue_number
             or fresh["issue_id"] != item.github_issue_id
         ):
             raise GitHubAPIError("Issue identity changed; launch is blocked.")
-    elif mode is not None:
-        repository = repository_metadata(
-            item.project.repository_url, token, item.project.github_repository_id
+        current_repository = repository_metadata(
+            item.project.repository_url, token, repository["repository_id"]
         )
+        if publication and current_repository != repository:
+            raise GitHubAPIError(
+                "Repository identity changed during publication source collection."
+            )
+        if (
+            competing_pulls is not None
+            and current_repository["repository_url"] != repository["repository_url"]
+        ):
+            raise GitHubAPIError(
+                "Repository namespace changed during source collection."
+            )
+        repository = current_repository
     return _apply_source_refresh(
         expected_authority=expected_authority,
         project_id=item.project_id,
@@ -883,11 +994,14 @@ def refresh_issue_for_launch(
         fresh=fresh,
         comments=comments,
         competing_pulls=competing_pulls,
+        fresh_open_pulls=fresh_open_pulls,
         runner=runner,
         run_id=run_id,
         mode=mode,
         expected_revision=expected_revision,
         token=token,
+        operation_id=operation_id,
+        credential=credential,
     )
 
 
@@ -909,16 +1023,32 @@ def _apply_source_refresh(
     fresh,
     comments,
     competing_pulls,
+    fresh_open_pulls,
     runner,
     run_id,
     token,
     mode=None,
     expected_revision=None,
+    operation_id=None,
+    credential=None,
 ):
     from runner_control.auth import token_digest
     from runner_control.models import Run
+    from runner_control.native_services import (
+        authorize,
+        lock_scope,
+        pending_publication,
+        registered,
+    )
+    from runner_control.publication_services import (
+        enforce_publication_capacity,
+        owned_pull_number,
+    )
+    from runner_control.secrets import issue_source_credential
     from runner_control.services import lock_controller, owned_run, verify_active
 
+    publication = mode == "publication"
+    continuation = mode in {"continuation", "publication"}
     reason = ""
     with transaction.atomic():
         lock_controller(runner)
@@ -928,28 +1058,17 @@ def _apply_source_refresh(
             if run.item_id != item_id:
                 raise ValidationError("Run does not own this source item.")
             if run.item.source == QueueItem.Source.GITHUB or mode is not None:
-                from runner_control.secrets import secret_document
-
-                selection = dict(
-                    scope="run",
-                    run_id=str(run_id),
-                    claim_token=str(claim_token),
-                    purpose="issue",
-                )
-                secret = secret_document(selection, runner)
+                secret = issue_source_credential(runner, run_id, claim_token)
                 if competing_pulls is not None:
-                    if not constant_time_compare(secret["material"]["secret"], token):
-                        raise ValidationError(
-                            "Issue credential changed during source collection; collect fresh context."
-                        )
+                    verify_source_read_credential(secret, token, credential)
             if mode is not None:
-                from runner_control.native_services import lock_scope, registered
-
                 run, _ = lock_scope(run, claim_token)
                 if mode == "continuation" and not registered(run):
                     raise ValidationError(
                         "Continuation requires a registered native intent."
                     )
+                if publication:
+                    intent = pending_publication(run, operation_id)
         project = Project.objects.select_for_update().get(pk=project_id)
         item = QueueItem.objects.select_for_update().get(pk=item_id)
         if item.project_id != project_id:
@@ -974,23 +1093,32 @@ def _apply_source_refresh(
             if reason:
                 raise ValidationError(reason)
             snapshot = dict(run.source_snapshot)
-            if mode != "continuation":
-                if (
-                    registered(run)
-                    and snapshot.get("repository_id") != repository["repository_id"]
-                ):
-                    raise ValidationError(
-                        "Native source identity is immutable after dispatch."
+            if not continuation:
+                if registered(run):
+                    if snapshot.get("repository_id") != repository["repository_id"] or (
+                        snapshot.get("repository_owner_id", repository["owner_id"])
+                        != repository["owner_id"]
+                    ):
+                        raise ValidationError(
+                            "Native source identity is immutable after dispatch."
+                        )
+                else:
+                    snapshot.update(
+                        repository_id=repository["repository_id"],
+                        repository_owner_id=repository["owner_id"],
+                        repository_default_branch=repository["default_branch"],
+                        comments=[],
                     )
-                snapshot.update(repository_id=repository["repository_id"], comments=[])
-                item.source_snapshot = snapshot
-                item.save(update_fields=["source_snapshot"])
-                run.source_snapshot = snapshot
-                run.save(update_fields=["source_snapshot", "updated_at"])
-            from runner_control.native_services import authorize
-
+                    item.source_snapshot = snapshot
+                    item.save(update_fields=["source_snapshot"])
+                    run.source_snapshot = snapshot
+                    run.save(update_fields=["source_snapshot", "updated_at"])
             run.item = item
             authorize(run)
+            if publication:
+                enforce_publication_capacity(
+                    run, intent, fresh_open_pulls=fresh_open_pulls
+                )
             return snapshot
         if not project.issue_monitoring_enabled:
             raise ValidationError(ISSUE_MONITORING_DISABLED)
@@ -1005,9 +1133,7 @@ def _apply_source_refresh(
         import_issue(
             project=project,
             repository_id=item.github_repository_id,
-            expected_revision=(
-                expected_revision if mode == "continuation" else frozen_revision
-            ),
+            expected_revision=(expected_revision if continuation else frozen_revision),
             **fresh,
         )
         project = accept_repository_observation(
@@ -1016,17 +1142,23 @@ def _apply_source_refresh(
         item.refresh_from_db()
         item.project = project
         reason = source_wait_reason(item)
-        if competing_pulls is not None and check_competing_work(owner):
+        if competing_pulls is not None and (publication or check_competing_work(owner)):
             if item.competing_pulls != competing_pulls:
                 QueueItem.objects.filter(pk=item.pk).update(
                     competing_pulls=competing_pulls
                 )
                 item.competing_pulls = competing_pulls
             if not reason:
-                reason = issue_work_wait_reason(item)
+                owned_pull = owned_pull_number(run, intent) if publication else None
+                reason = issue_work_wait_reason(
+                    item,
+                    competing_pulls=[
+                        number for number in competing_pulls if number != owned_pull
+                    ],
+                )
                 if reason:
                     save_issue_decision(item, reason)
-        if mode == "continuation":
+        if continuation:
             frozen = run.source_snapshot.get("metadata", run.source_snapshot)
             if fresh["title"] != frozen.get("title") or fresh["body"] != frozen.get(
                 "body"
@@ -1035,11 +1167,25 @@ def _apply_source_refresh(
                     reason
                     or "Issue instructions changed after claim; retry explicitly with refreshed context."
                 )
+            if publication and (
+                run.source_snapshot.get("revision") != item.issue_revision
+                or (
+                    fresh["revision"] != item.issue_revision
+                    and fresh["revision"]
+                    != normalized_issue_revision(run.source_snapshot)
+                )
+            ):
+                reason = (
+                    reason
+                    or "Issue source changed after claim; retry explicitly with refreshed context."
+                )
             if not reason:
-                from runner_control.native_services import authorize
-
                 run.item = item
                 authorize(run)
+                if publication:
+                    enforce_publication_capacity(
+                        run, intent, fresh_open_pulls=fresh_open_pulls
+                    )
                 return run.source_snapshot
         elif item.issue_revision != frozen_revision or (
             fresh["revision"] != frozen_revision
@@ -1065,8 +1211,6 @@ def _apply_source_refresh(
             )
         snapshot = item.source_snapshot
         if mode is not None and not reason:
-            from runner_control.native_services import authorize
-
             authorize(owned_run(runner, run_id))
     if reason:
         raise ValidationError(reason)

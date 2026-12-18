@@ -1,9 +1,25 @@
 from django import forms
 
-from .models import Project
+from .models import MAX_OPEN_PRS, Project
 
 
 class ProjectForm(forms.ModelForm):
+    max_open_prs = forms.IntegerField(
+        label="Maximum open pull requests",
+        min_value=1,
+        max_value=MAX_OPEN_PRS,
+        initial=1,
+        required=False,
+        help_text=(
+            "Applies to pull requests opened by Vibearr, including manual tasks. "
+            "Leave blank to keep the saved limit or use 1 for a new project."
+        ),
+    )
+
+    def clean_max_open_prs(self):
+        value = self.cleaned_data["max_open_prs"]
+        return self.instance.max_open_prs if value is None else value
+
     def clean_permitted_author_ids(self):
         value = self.cleaned_data["permitted_author_ids"]
         return [] if value is None else value
@@ -17,6 +33,7 @@ class ProjectForm(forms.ModelForm):
             "credential",
             "monitored",
             "fix_issues",
+            "max_open_prs",
             "permitted_author_ids",
             "backfill_issues",
         ]
@@ -36,7 +53,7 @@ class ProjectForm(forms.ModelForm):
             ),
             "fix_issues": (
                 "With Monitored on, Vibearr imports GitHub issues and can work on eligible ones. "
-                "Vibearr can open a pull request if the fix passes checks and the runner has publication access."
+                "A pull request requires passing checks, runner publication access and room under the open PR limit."
             ),
             "permitted_author_ids": "GitHub user IDs as JSON, for example [123]. Empty uses the repository owner ID.",
             "backfill_issues": "Allow open issues created before Monitored and Fix issues were first enabled together.",

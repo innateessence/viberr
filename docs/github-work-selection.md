@@ -31,6 +31,15 @@ require enabled, unpaused execution and structurally valid project configuration
 one invalid project cannot prevent claims for another valid project. Generic
 manual clients do not need native backend configuration.
 
+**Open pull request limit** defaults to one per project. It applies to automatic
+issue work and manual tasks claimed by the native runner. Queue shows when a
+task is waiting for room under that limit, and the runner can claim work from
+another project. Vibearr counts distinct PRs it opened for the repository,
+including publications from another configuration of the same repository and
+PRs whose current status is unknown. Generic manual HTTP clients use their own
+claim rules. An unbound project at a previously verified canonical URL counts
+the known publications for that URL while it waits for a verified repository ID.
+
 Once those source rules pass, a GitHub issue waits if it already has active work
 in Vibearr, has an assignee, or is labeled `in progress`, `in-progress`,
 `duplicate`, `question`, `design`, `needs design` or `needs-design`. An open PR
@@ -128,19 +137,50 @@ the frozen discussion. Legacy runs and manual work also support requests that
 send only `claim_token`.
 
 A new automated attempt also checks live open PRs with that credential before
-intake and at source checkpoints through the first delivery intent. Once delivery
-has started, the runner can reconcile its own PR using the existing delivery
-checks. The issue revision uses normalized provider fields shared by list and
-detail responses, including the GitHub update timestamp for discussion changes.
+intake and at source checkpoints through the first delivery intent. The issue
+revision uses normalized provider fields shared by list and detail responses,
+including the GitHub update timestamp for discussion changes.
 An assignment or competing PR first discovered during launch refresh blocks the
 claimed attempt. Use an explicit retry once the issue is clear to work on.
+
+Before each new branch push or PR creation, the runner refreshes source with
+`"mode": "publication"` and the registered delivery intent's `operation_id`.
+The app checks that the intent still owns the checked commit, the claimed
+issue and repository identity still match, and no competing PR is open.
+It reads all open PR pages to detect reopened publications, including for
+native manual tasks. When more than one page is needed, a second complete scan
+must agree on open PR numbers and issue references. Issue details are read after
+the scan. The limit uses that snapshot together with current run evidence and
+the current project limit. A final repository credential grant rechecks current
+controls, ownership and saved source state immediately before dispatch. GitHub
+can still change after its last response. Read-only recovery can record the
+outcome of a previously dispatched publication after eligibility changes.
+
+After the run releases the execution slot, the existing scheduler checks
+recorded publications for closure, reopening and human merges. A verified
+unmerged closure makes room for another publication. If a failed or cancelled
+run already recorded the PR, the scheduler still tracks that PR against the
+limit and preserves the run's outcome. A verified human merge releases
+dependencies for a successful linked issue fix. It can also release dependencies
+when GitHub closed the issue after the owned PR creation began and that closure
+triggered cancellation. The provider merge time must be at or before the
+cancellation, with a five-second allowance for clock skew.
+
+Post-delivery checks can follow a repository rename under the same verified
+owner. After a project is deleted, a replacement needs a verified binding to
+the same repository and owner and a current read credential before it can
+observe the previous project's PRs. If the replacement has no verified
+repository ID, enable **Monitored** and **Fix issues** and run an authorized issue
+sync to establish that binding. An owner transfer or unavailable read grant
+keeps unresolved PRs counted. An attempt with only an unconfirmed branch push
+needs the existing publication reconciliation before retry.
 
 A 503 means fresh context is unavailable and launch must wait. A 400 reports a
 source or eligibility change. A 409 reports an ownership conflict or cancellation.
 Changes between claim and initial launch require an explicit retry. The
 supervisor must refresh source before launching an agent and honor cancellation
 at later checkpoints.
-The Python service is `refresh_issue_for_launch(item_id, claim_token, token, runner=None, run_id=None, mode=None)`.
+The Python service is `refresh_issue_for_launch()`.
 Call it with keyword arguments and supply `runner` and `run_id` for owned runs.
 Launch requires a successful fresh read. Base SHA, model, validation profile,
 and effective policy belong in the immutable run context alongside the source

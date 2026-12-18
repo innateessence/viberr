@@ -1,12 +1,12 @@
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
-from .models import Project
+from .models import MAX_OPEN_PRS, Project
 
 
 class ProjectTests(TestCase):
@@ -36,6 +36,34 @@ class ProjectTests(TestCase):
         self.assertIs(self.project.monitored, False)
         self.assertIs(self.project.fix_issues, False)
         self.assertIsNone(self.project.enabled_at)
+
+    def test_open_pull_request_limit_defaults_to_one(self):
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.max_open_prs, 1)
+
+    def test_model_requires_a_positive_small_open_pull_request_limit(self):
+        for invalid in (0, -1, MAX_OPEN_PRS + 1):
+            with self.subTest(limit=invalid):
+                self.project.max_open_prs = invalid
+                with self.assertRaises(ValidationError) as error:
+                    self.project.save()
+                self.assertIn("max_open_prs", error.exception.message_dict)
+
+    def test_database_rejects_zero_open_pull_request_limit(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Project.objects.filter(pk=self.project.pk).update(max_open_prs=0)
+
+    def test_stale_name_save_preserves_newer_open_pull_request_limit(self):
+        self.project.max_open_prs = 4
+        self.project.save(update_fields=["max_open_prs"])
+        stale = Project.objects.get(pk=self.project.pk)
+        self.project.max_open_prs = 1
+        self.project.save(update_fields=["max_open_prs"])
+        stale.name = "Edited name"
+        stale.save()
+        stale.refresh_from_db()
+        self.assertEqual(stale.name, "Edited name")
+        self.assertEqual(stale.max_open_prs, 1)
 
     def test_first_enablement_requires_both_switches_and_survives_a_pause(self):
         self.project.fix_issues = True
@@ -174,7 +202,7 @@ class ProjectTests(TestCase):
 class ProjectMonitoringMigrationTests(TransactionTestCase):
     def test_migrates_legacy_settings_including_deleted_projects(self):
         before = [("projects", "0001_initial")]
-        after = [("projects", "0002_project_monitoring")]
+        after = [("projects", "0003_project_max_open_prs")]
         executor = MigrationExecutor(connection)
         leaves = executor.loader.graph.leaf_nodes()
         self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
@@ -219,3 +247,4 @@ class ProjectMonitoringMigrationTests(TransactionTestCase):
                 self.assertEqual(project.credential_id, original.credential_id)
                 self.assertEqual(project.backfill_issues, original.backfill_issues)
                 self.assertEqual(project.permitted_author_ids, [42])
+                self.assertEqual(project.max_open_prs, 1)

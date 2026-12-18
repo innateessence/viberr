@@ -17,4 +17,11 @@ class ProjectAdmin(admin.ModelAdmin):
     list_select_related = ("credential",)
     list_filter = ("monitored", "fix_issues")
     search_fields = ("name", "repository_url")
-    readonly_fields = ("id", "created_at", "updated_at", "monitored", "fix_issues")
+    readonly_fields = (
+        "id",
+        "created_at",
+        "updated_at",
+        "monitored",
+        "fix_issues",
+        "max_open_prs",
+    )

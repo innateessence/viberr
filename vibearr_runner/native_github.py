@@ -54,33 +54,53 @@ class NativeGitHub(GitHubDeliveryClient):
             )
         return super().request(method, path, payload)
 
-    def repository(self, *, repository_id=None, repository_url=""):
+    def repository(self, *, repository_id=None, repository_url="", require_push=False):
         path = (
             f"/repositories/{repository_id}"
             if repository_id
             else "/repos" + repository_path(repository_url)
         )
         raw = self.request("GET", path)
-        return repository_identity(raw, expected_id=repository_id), raw.get(
-            "permissions", {}
-        )
+        identity = repository_identity(raw, expected_id=repository_id)
+        permissions = raw.get("permissions", {})
+        if require_push:
+            if raw.get("archived") is not False or raw.get("disabled") is not False:
+                raise DeliveryError("GitHub repository is unavailable for publication.")
+            if not isinstance(permissions, dict) or permissions.get("push") is not True:
+                raise DeliveryError(
+                    "Selected GitHub account lacks verified repository push access."
+                )
+        return identity, permissions
 
     def pull(self, repository, number):
         if type(number) is not int or number < 1:
             raise DeliveryError("Invalid pull request number.")
         return self.request("GET", f"/repos/{repository}/pulls/{number}")
 
-    def find_native(self, repository, branch, base, commit, repository_id):
+    def find_native(
+        self, repository, branch, base, commit, repository_id, *, marker=None
+    ):
         owner = repository.split("/")[0]
         query = f"state=all&head={quote(owner + ':' + branch, safe='')}&base={quote(base, safe='')}&per_page=100"
         values = self.request("GET", f"/repos/{repository}/pulls?{query}")
         if not isinstance(values, list) or len(values) > 1:
             raise DeliveryError("Pull request lookup is ambiguous or invalid.")
-        return (
-            native_pull(values[0], repository_id, repository, branch, base, commit)
-            if values
-            else None
+        if not values:
+            return None
+        pull = native_pull(
+            values[0],
+            repository_id,
+            repository,
+            branch,
+            base,
+            commit,
+            allow_closed=marker is not None,
         )
+        if marker is not None:
+            body = values[0].get("body")
+            if not isinstance(body, str) or marker not in body.splitlines():
+                return None
+        return pull
 
     def create_native(
         self, repository_id, repository, branch, base, commit, title, body
@@ -97,6 +117,10 @@ class NativeGitHub(GitHubDeliveryClient):
             },
         )
         try:
+            if not isinstance(raw, dict) or raw.get("body") != body:
+                raise DeliveryError(
+                    "Created PR description differs from the publication request."
+                )
             return native_pull(raw, repository_id, repository, branch, base, commit)
         except DeliveryError:
             raise DeliveryUnknown(
@@ -104,10 +128,13 @@ class NativeGitHub(GitHubDeliveryClient):
             ) from None
 
 
-def native_pull(value, repository_id, repository, branch, base, commit):
+def native_pull(
+    value, repository_id, repository, branch, base, commit, *, allow_closed=False
+):
     try:
         number = value["number"]
-        if type(number) is not int or number < 1 or value["state"] != "open":
+        states = {"open", "closed"} if allow_closed else {"open"}
+        if type(number) is not int or number < 1 or value["state"] not in states:
             raise ValueError
         expected = f"https://github.com/{repository}/pull/{number}"
         valid = value["html_url"] == expected

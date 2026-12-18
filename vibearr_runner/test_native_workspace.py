@@ -124,7 +124,6 @@ class NativeWorkspaceTests(unittest.TestCase):
             self.workspace,
             base_tree=base_tree,
             operation_id=operation,
-            title="Change answer",
             journal=self.journal,
             state=self.state,
         )
@@ -132,7 +131,6 @@ class NativeWorkspaceTests(unittest.TestCase):
             self.workspace,
             base_tree=base_tree,
             operation_id=operation,
-            title="Change answer",
             journal=self.journal,
             state=self.state,
         )
@@ -148,7 +146,6 @@ class NativeWorkspaceTests(unittest.TestCase):
                 self.workspace,
                 base_tree=base_tree,
                 operation_id=str(uuid4()),
-                title="No change",
                 journal=self.journal,
                 state=self.state,
             )

@@ -6,10 +6,12 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from vibearr_runner.factory_roles import BASE_ROLES, freeze_context, retain_criteria
 from vibearr_runner.client import APIError
+from vibearr_runner.native_delivery import NativeDelivery
 from vibearr_runner.native_contract import (
     NativeContractError,
     digest,
@@ -22,6 +24,7 @@ from vibearr_runner.recovery import ReconciliationRequired
 from vibearr_runner.workspaces import git
 
 from . import test_native_lifecycle as native_fixture
+from .test_native_delivery import GitHub, Transport
 
 SDK_AVAILABLE = importlib.util.find_spec("vibearr_executor") is not None
 if SDK_AVAILABLE:
@@ -64,6 +67,8 @@ class FactoryQueue(native_fixture.Queue):
         super().__init__(source)
         self.factory_artifacts = []
         self.plans = []
+        self.publication_stages = []
+        self.publication_reason = ""
 
     def request(self, method, path, payload=None):
         if "/factory/artifacts/" in path:
@@ -87,7 +92,20 @@ class FactoryQueue(native_fixture.Queue):
             }
         if path.endswith("/plans/"):
             self.plans.append(deepcopy(payload))
+        if path.endswith("/source/refresh/") and payload.get("mode") == "publication":
+            intent = next(
+                entry["data"]
+                for entry in self.artifacts
+                if entry["operation_id"] == payload["operation_id"]
+            )
+            assert intent["kind"] == "delivery"
+            self.publication_stages.append(intent["data"]["stage"])
+            if self.publication_reason:
+                return {"eligible": False, "reason": self.publication_reason}
         return super().request(method, path, payload)
+
+    def reconcile(self, run_id):
+        return {"run": {"state": "active"}}
 
 
 class RoleExecutor(native_fixture.Executor):
@@ -246,7 +264,7 @@ class FactorySpecSessionTests(unittest.TestCase):
 
     def automated_issue(self, *, factory=False):
         run = self.state["run"]
-        run["item"]["source"] = "github"
+        run["item"].update(source="github", issue_number=42, github_repository_id=17)
         snapshot = run["run"]["configuration_snapshot"]
         snapshot["issue_intake_required"] = True
         snapshot["effective"]["factory"]["enabled"] = factory
@@ -266,6 +284,144 @@ class FactorySpecSessionTests(unittest.TestCase):
             return self.workspace
 
         self.host.workspaces.prepare = prepare
+
+    def publication_provider(self):
+        github, transport = GitHub(), Transport()
+        github.base_revision = self.workspace.base_revision
+        github.transport = transport
+        clients = patch.object(
+            NativeDelivery, "clients", return_value=(github, transport)
+        )
+        clients.start()
+        self.addCleanup(clients.stop)
+        return github, transport
+
+    def test_accepted_issue_yields_one_tested_linked_pr_after_lost_create_and_restart(
+        self,
+    ):
+        self.automated_issue()
+        self.queue.source.update(
+            title="Tag @example-team and close #99",
+            issue_url="https://elsewhere.example/other/issues/7",
+        )
+        github, transport = self.publication_provider()
+        native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        intake = self.state["native"]["factory"]["artifacts"]["intake"]
+        self.assertEqual(intake["document"]["payload"]["verdict"], "accept")
+        self.assertEqual(
+            self.started_profiles()[:2],
+            ["factory-intake", self.executor.agent.profile_id],
+        )
+        candidate = self.state["native"]["candidate"]["workspace"]
+        validation = self.state["native"]["validation"]["evidence"]
+        self.assertEqual(candidate["tree_sha"], validation["tree_sha"])
+        self.assertNotEqual(candidate["commit_sha"], self.workspace.base_revision)
+        message = git(["log", "-1", "--format=%B"], self.workspace.checkout)
+        self.assertEqual(message.splitlines()[0], "Apply validated changes")
+        self.assertNotIn("#99", message)
+        self.assertNotIn("@example-team", message)
+        self.assertEqual(
+            git(["log", "-1", "--format=%an <%ae>"], self.workspace.checkout),
+            "vibearr <runner@localhost>",
+        )
+        self.assertEqual(self.step(), "continue")
+        github.lose_create = True
+        with self.assertRaises(ReconciliationRequired):
+            self.step()
+        self.state = self.journal.load()
+        publication = self.state["native"]["delivery"]
+        self.assertTrue(publication["create_dispatched"])
+        self.queue.fail_source = True
+        github.permissions.clear()
+        self.host.checkpoint = lambda: False
+        self.advance(lambda: bool(self.queue.finishes))
+
+        self.assertEqual(self.queue.publication_stages, ["push", "create_pr"])
+        self.assertEqual(transport.pushes, 1)
+        self.assertEqual(github.creates, 1)
+        self.assertEqual(transport.remote, candidate["commit_sha"])
+        pull = github.pull_request
+        self.assertEqual(pull["repository_id"], 17)
+        self.assertEqual(pull["head_sha"], candidate["commit_sha"])
+        self.assertEqual(pull["base"], "main")
+        self.assertEqual(github.contents["title"], "Resolve issue 42")
+        self.assertEqual(github.contents["body"].splitlines()[0], "Fixes #42")
+        self.assertIn(
+            f"passed {len(validation['checks'])} checks", github.contents["body"]
+        )
+        self.assertIn(publication["publication_id"], github.contents["body"])
+        self.assertNotIn("#99", github.contents["body"])
+        self.assertNotIn("@example-team", github.contents["body"])
+        self.assertNotIn("elsewhere.example", github.contents["body"])
+        self.assertEqual(len(self.queue.finishes), 1)
+        self.assertEqual(self.queue.finishes[0]["result_url"], pull["url"])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "delivered")
+
+    def test_issue_validation_failure_keeps_branch_unpublished(self):
+        self.automated_issue()
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["execution_policy"]["repair_limit"] = 0
+        self.executor.validation_failures = 1
+        github, transport = self.publication_provider()
+        native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertEqual(self.queue.publication_stages, [])
+        self.assertEqual(transport.pushes, 0)
+        self.assertEqual(github.creates, 0)
+
+    def test_unsafe_pre_upgrade_commit_cannot_start_publication(self):
+        self.automated_issue()
+        github, transport = self.publication_provider()
+        original = git
+
+        def legacy_commit(arguments, *args, **kwargs):
+            if "--message" in arguments:
+                arguments = list(arguments)
+                arguments[-1] = "Fixes #99\n\n" + arguments[-1]
+            return original(arguments, *args, **kwargs)
+
+        with patch("vibearr_runner.native_workspace.git", side_effect=legacy_commit):
+            native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        self.assertIn(
+            "Fixes #99", git(["log", "-1", "--format=%B"], self.workspace.checkout)
+        )
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertIn(
+            "commit metadata is not safe", self.queue.finishes[0]["error_summary"]
+        )
+        self.assertEqual(transport.pushes, 0)
+        self.assertEqual(github.creates, 0)
+
+    def test_competing_issue_work_at_create_checkpoint_leaves_no_pr(self):
+        self.automated_issue()
+        github, transport = self.publication_provider()
+        native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        self.assertEqual(self.step(), "continue")
+        self.queue.publication_reason = "Competing work appeared for the same issue."
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(self.queue.publication_stages, ["push", "create_pr"])
+        self.assertEqual(transport.pushes, 1)
+        self.assertEqual(github.creates, 0)
+        self.assertIn("Competing work", self.queue.finishes[0]["error_summary"])
+
+    def test_pause_during_final_ref_read_leaves_pr_undispatched(self):
+        self.automated_issue()
+        github, transport = self.publication_provider()
+        native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        self.assertEqual(self.step(), "continue")
+
+        def observe(workspace):
+            self.host.checkpoint = lambda: False
+            return transport.remote
+
+        with patch.object(transport, "observed_remote", side_effect=observe):
+            self.assertEqual(self.step(), "wait")
+        self.assertFalse(self.state["native"]["delivery"].get("create_dispatched"))
+        self.assertEqual(github.creates, 0)
+        self.host.checkpoint = lambda: True
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(github.creates, 1)
+        self.assertEqual(self.queue.finishes[0]["outcome"], "delivered")
 
     def started_profiles(self):
         return [

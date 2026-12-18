@@ -869,6 +869,71 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         )
         self.assertEqual(replay.pk, builder.pk)
 
+    def validated_publication_request(self):
+        self.claim_issue()
+        self.save_context(self.context_document(intake_only=True))
+        self.complete_role("intake", self.intake)
+        self.save_plan(self.ordinary_plan())
+        with patch.object(self, "prepare_context"):
+            self.complete_validation()
+        intent = self.write(
+            "native_intent",
+            contract.delivery_intent(
+                **self.common(),
+                publication_id=str(uuid4()),
+                stage="push",
+                workspace_id=str(self.workspace_entry.operation_id),
+                workspace=self.workspace,
+            ),
+        )
+        return {
+            "claim_token": str(self.claim),
+            "mode": "publication",
+            "operation_id": str(intent.operation_id),
+        }
+
+    def test_publication_source_refresh_blocks_competition_after_delivery_intent(self):
+        payload = self.validated_publication_request()
+        with (
+            patch(
+                "work_queue.github.repository_metadata", return_value=self.observation
+            ),
+            patch("work_queue.github.read_issue", return_value=self.fresh_issue),
+            patch("work_queue.github.open_pulls", return_value=({}, set())) as pulls,
+        ):
+            response = self.post("runner_refresh_source", payload)
+            self.assertEqual(response.status_code, 200, response.content)
+            pulls.return_value = ({self.item.issue_number: {14}}, {14})
+            response = self.post("runner_refresh_source", payload)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("#14", str(response.json()))
+        self.assertFalse(self.run.evidence.filter(kind="native_delivery").exists())
+
+    def test_publication_reads_an_issue_held_during_open_pull_pagination(self):
+        payload = self.validated_publication_request()
+        current = dict(self.fresh_issue)
+
+        def hold_issue(*args, **kwargs):
+            current["labels"] = [*current["labels"], "vibearr:hold"]
+            current["revision"] = issue_revision(current)
+            return {}, set()
+
+        with (
+            patch(
+                "work_queue.github.repository_metadata", return_value=self.observation
+            ),
+            patch(
+                "work_queue.github.read_issue",
+                side_effect=lambda *args, **kwargs: dict(current),
+            ),
+            patch("work_queue.github.open_pulls", side_effect=hold_issue),
+        ):
+            response = self.post("runner_refresh_source", payload)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("Issue is held on GitHub", str(response.json()))
+        self.run.refresh_from_db()
+        self.assertIsNotNone(self.run.cancellation_requested_at)
+
     def test_accepted_intake_must_retain_requested_and_fit_native_plan_criteria(self):
         self.claim_issue()
         self.save_context(self.context_document(intake_only=True))

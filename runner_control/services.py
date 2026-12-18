@@ -102,11 +102,11 @@ def claim_run(
         )
     skipped_projects = set()
     while True:
-        eligible = claimable_items()
-        if manual_only:
-            eligible = eligible.filter(source=QueueItem.Source.MANUAL)
-        if project_ids is not None:
-            eligible = eligible.filter(project_id__in=project_ids)
+        eligible = claimable_items(
+            source=QueueItem.Source.MANUAL if manual_only else None,
+            native=True,
+            project_ids=project_ids,
+        )
         candidate = (
             eligible.exclude(project_id__in=skipped_projects)
             .select_related("project")
@@ -132,7 +132,7 @@ def claim_run(
         if not defaults.get("enabled", True) or defaults.get("paused", False):
             skipped_projects.add(candidate.project_id)
             continue
-        item = claim_item(candidate, execution_ref=f"runner:{run_id}")
+        item = claim_item(candidate, execution_ref=f"runner:{run_id}", native=True)
         if item is None:
             continue
         if (

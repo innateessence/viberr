@@ -440,17 +440,26 @@ class SupervisorGit:
         if self.observed_remote(workspace) != commit:
             raise DeliveryUnknown("Pushed branch could not be verified.")
 
-    def push_once(self, workspace: Workspace, commit: str, *, on_launch=None):
-        # Push itself remains a non-forced fast-forward check, including races.
+    def push_once(
+        self, workspace: Workspace, commit: str, *, expected_head=None, on_launch=None
+    ):
+        ref = "refs/heads/" + workspace.branch_name
+        # Native publication already checked ancestry and pins the ref atomically.
+        lease = (
+            []
+            if expected_head is None
+            else [f"--force-with-lease={ref}:{expected_head}"]
+        )
         launch = {} if on_launch is None else {"on_launch": on_launch}
         self.remote(
             workspace,
             [
                 "push",
                 "--porcelain",
+                *lease,
                 "--",
                 workspace.repository_url,
-                commit + ":refs/heads/" + workspace.branch_name,
+                commit + ":" + ref,
             ],
             **launch,
         )

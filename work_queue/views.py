@@ -10,6 +10,10 @@ from django.db import DatabaseError
 
 from projects.models import Project
 from runner_control.models import Run
+from runner_control.publication_services import (
+    capacity_wait_reason,
+    outstanding_project_counts,
+)
 
 from .forms import QueueItemForm
 from .models import ImportJob, QueueItem
@@ -23,7 +27,7 @@ class Index(ListView):
 
     def render_queue(self, request, form):
         items = QueueItem.objects.select_related("project")
-        queue_count = claimable_items().count()
+        queue_count = claimable_items(native=True).count()
         query = request.GET.get("q", "").strip()
         priority = request.GET.get("priority", "")
         status = request.GET.get("status", "")
@@ -66,9 +70,13 @@ class Index(ListView):
         )
         items = items.annotate(latest_run_id=Subquery(latest_run.values("pk")[:1]))
         items = list(items)
+        outstanding = outstanding_project_counts(
+            item.project for item in items if item.status == QueueItem.Status.QUEUED
+        )
         for item in items:
             item.waiting_reason = (
                 source_wait_reason(item)
+                or capacity_wait_reason(item.project, outstanding)
                 if item.status == QueueItem.Status.QUEUED
                 else ""
             )

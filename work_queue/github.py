@@ -184,9 +184,30 @@ def collect_pull_references(repository_url, pull, competing_pulls):
 
 @sensitive_variables()
 def open_pull_references(repository_url, token):
+    references, _ = open_pulls(repository_url, token)
+    return references
+
+
+@sensitive_variables()
+def open_pulls(repository_url, token, *, before_page=None, confirm_pages=False):
+    refs, numbers, pages = scan_open_pulls(repository_url, token, before_page)
+    if confirm_pages and pages > 1:
+        confirmed_refs, confirmed_numbers, _ = scan_open_pulls(
+            repository_url, token, before_page
+        )
+        if refs != confirmed_refs or numbers != confirmed_numbers:
+            raise GitHubAPIError("GitHub open pull requests changed during pagination.")
+    return refs, numbers
+
+
+@sensitive_variables()
+def scan_open_pulls(repository_url, token, before_page):
     path = urlsplit(normalize_repository_url(repository_url)).path.removesuffix(".git")
     refs = {}
+    numbers = set()
     for page in range(1, 11):
+        if before_page is not None:
+            before_page()
         pulls, headers = github_read(
             f"/repos{path}/pulls?state=open&sort=created&direction=asc&per_page=100&page={page}",
             token,
@@ -194,10 +215,15 @@ def open_pull_references(repository_url, token):
         if not isinstance(pulls, list) or len(pulls) > 100:
             raise GitHubAPIError("GitHub returned an invalid pull request list.")
         for pull in pulls:
+            if not isinstance(pull, dict) or pull.get("state") != "open":
+                raise GitHubAPIError("GitHub returned inconsistent open pull requests.")
             collect_pull_references(repository_url, pull, refs)
+            if pull["number"] in numbers:
+                raise GitHubAPIError("GitHub returned inconsistent open pull requests.")
+            numbers.add(pull["number"])
         links = headers.get("link", "")
-        if 'rel="next"' not in links and (len(pulls) < 100 or links):
-            return refs
+        if 'rel="next"' not in links and len(pulls) < 100:
+            return refs, numbers, page
     raise GitHubAPIError("Open pull requests exceed the pagination limit.")
 
 

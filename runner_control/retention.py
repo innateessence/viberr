@@ -198,8 +198,17 @@ def purge_run(run_id, now=None):
             if run.configuration_snapshot.get("execution_kind") == "native":
                 original = run.source_snapshot
                 tombstone = {"purged": True, "digest": digest(original)}
-                if run.native_outcome == "delivered":
-                    for field in ("repository_id", "issue_number"):
+                from .publication_services import publication_facts
+
+                if (
+                    run.native_outcome == "delivered"
+                    or publication_facts().filter(run=run).exists()
+                ):
+                    for field in (
+                        "repository_id",
+                        "repository_owner_id",
+                        "issue_number",
+                    ):
                         if type(original.get(field)) is int:
                             tombstone[field] = original[field]
                 elif run.native_outcome in {"needs_info", "rejected"}:

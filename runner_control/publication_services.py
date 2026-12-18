@@ -1,14 +1,149 @@
 """Read-only provider authorization and owned native publication lookups."""
 
+from collections import defaultdict
 from functools import wraps
 
+from django.db.models import OuterRef, Q, Subquery
+from django.db.models.functions import Lower
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential
+from projects.models import Project
 from vibearr_runner.delivery import DeliveryError
 from vibearr_runner.merge_github import MergeGitHub, MergeRepair, MergeWait
 
+from .models import RunEvidence
 from .services import RunConflict
+
+
+def publication_facts():
+    return RunEvidence.objects.filter(
+        Q(kind="native_delivery", payload__pull_request__number__isnull=False)
+        | Q(
+            kind="verified_delivery",
+            payload__execution_kind="native",
+            payload__delivery__mode="pull_request",
+            payload__delivery__pull_request__number__isnull=False,
+        ),
+        run__configuration_snapshot__execution_kind="native",
+    )
+
+
+def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=()):
+    outstanding = defaultdict(set)
+    if not repository_ids:
+        return outstanding
+    observation = RunEvidence.objects.filter(
+        run_id=OuterRef("run_id"), kind="publication_observation"
+    ).order_by("-pk")
+    facts = (
+        publication_facts()
+        .filter(payload__workspace__repository_id__in=repository_ids)
+        .annotate(observation=Subquery(observation.values("payload")[:1]))
+        .order_by()
+        .values_list(
+            "payload__workspace__repository_id",
+            "payload__pull_request__number",
+            "payload__delivery__pull_request__number",
+            "observation",
+            "run__native_status__publication_observation__status",
+        )
+    )
+    for (
+        repository_id,
+        native_number,
+        verified_number,
+        observed,
+        status,
+    ) in facts.iterator():
+        number = native_number or verified_number
+        if (
+            isinstance(observed, dict)
+            and observed.get("repository_id") == repository_id
+            and observed.get("pull_number") == number
+            and (
+                observed.get("status") == "merged"
+                or (
+                    observed.get("status") == "closed_unmerged"
+                    and status != "blocked"
+                    and number not in fresh_open_pulls
+                )
+            )
+        ):
+            continue
+        outstanding[repository_id].add(number)
+    return outstanding
+
+
+def outstanding_project_counts(projects, *, fresh_open_pulls=()):
+    projects = {project.pk: project for project in projects}
+    unbound = {
+        p.repository_url.lower()
+        for p in projects.values()
+        if p.github_repository_id is None
+    }
+    bound = defaultdict(set)
+    if unbound:
+        identities = (
+            Project.all_objects.annotate(canonical_url=Lower("repository_url"))
+            .filter(
+                canonical_url__in=unbound,
+                github_repository_id__isnull=False,
+                github_owner_id__isnull=False,
+            )
+            .values_list("canonical_url", "github_repository_id")
+        )
+        for url, identity in identities:
+            bound[url].add(identity)
+    repositories = {
+        project.pk: (
+            {project.github_repository_id}
+            if project.github_repository_id is not None
+            else bound[project.repository_url.lower()]
+        )
+        for project in projects.values()
+    }
+    pulls = outstanding_pull_numbers(
+        {identity for identities in repositories.values() for identity in identities},
+        fresh_open_pulls=fresh_open_pulls,
+    )
+    return {
+        project_id: sum(len(pulls[identity]) for identity in identities)
+        for project_id, identities in repositories.items()
+    }
+
+
+def capacity_wait_reason(project, outstanding=None):
+    if outstanding is None:
+        outstanding = outstanding_project_counts([project])
+    limit = project.max_open_prs
+    if outstanding.get(project.pk, 0) >= limit:
+        return (
+            f"Waiting for space within the project's open pull request limit ({limit})."
+        )
+    return ""
+
+
+def owned_pull_number(run, intent):
+    fact = run.evidence.filter(
+        kind="native_delivery",
+        payload__publication_id=intent["publication_id"],
+        payload__workspace__repository_id=intent["workspace"]["repository_id"],
+        payload__pull_request__number__isnull=False,
+    ).last()
+    return fact.payload["pull_request"]["number"] if fact else None
+
+
+def enforce_publication_capacity(run, intent, *, fresh_open_pulls=()):
+    if intent["stage"] == "push" and owned_pull_number(run, intent) is not None:
+        return
+    project = run.item.project
+    outstanding = outstanding_project_counts(
+        [project], fresh_open_pulls=fresh_open_pulls
+    )
+    reason = capacity_wait_reason(project, outstanding)
+    if reason:
+        raise RunConflict(reason)
 
 
 def provider_checked(operation):

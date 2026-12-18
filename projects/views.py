@@ -71,6 +71,7 @@ def project_edit_version(project, import_credential):
             project.updated_at.isoformat(),
             project.monitored,
             project.fix_issues,
+            project.max_open_prs,
             project.credential_id,
             bool(project.credential_id and project.credential.revoked_at),
             import_credential,
