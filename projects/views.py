@@ -3,6 +3,8 @@ from itertools import chain
 
 from django.contrib import messages
 from django.db import transaction
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_http_methods
 
 from runner_control.configuration import configuration_document
 from runner_control.plan_presentation import (
@@ -10,9 +12,7 @@ from runner_control.plan_presentation import (
     present_configuration_payload,
 )
 from runner_control.settings_forms import ProjectRunnerSettingsForm
-from runner_control.settings_models import ProjectRunnerSettings
-from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_http_methods
+from runner_control.settings_models import ProjectRunnerSettings, RunnerSettings
 
 from .forms import ProjectForm
 from .models import Project
@@ -71,17 +71,33 @@ def project_list(request):
 
 @require_http_methods(["GET", "POST"])
 def edit_project(request, pk):
-    project = get_object_or_404(Project, pk=pk)
     data = request.POST if request.method == "POST" else None
-    form = ProjectForm(data, instance=project)
-    saved = ProjectRunnerSettings.objects.filter(project=project).first()
-    runner_form = ProjectRunnerSettingsForm(data, instance=saved, prefix="runner")
-    if request.method == "POST" and form.is_valid() and runner_form.is_valid():
-        with transaction.atomic():
+    with transaction.atomic():
+        projects = Project.objects.all()
+        if data is not None:
+            RunnerSettings.objects.get_or_create(pk=1)
+            RunnerSettings.objects.select_for_update().get(pk=1)
+            projects = projects.select_for_update()
+        project = get_object_or_404(projects, pk=pk)
+        # Credential deletion can change monitoring and credential selection without updating the timestamp.
+        edit_version = (
+            f"{project.updated_at.isoformat()}:{int(project.monitored)}:"
+            f"{int(project.fix_issues)}:{project.credential_id}"
+        )
+        if data is not None and data.get("edit_version") != edit_version:
+            messages.error(
+                request,
+                "This project edit is out of date. Review the current settings and submit your changes again.",
+            )
+            return redirect("edit_project", pk=pk)
+        form = ProjectForm(data, instance=project)
+        saved = ProjectRunnerSettings.objects.filter(project=project).first()
+        runner_form = ProjectRunnerSettingsForm(data, instance=saved, prefix="runner")
+        if data is not None and form.is_valid() and runner_form.is_valid():
             form.save()
             runner_form.save(project)
-        messages.success(request, "Project updated.")
-        return redirect("project_list")
+            messages.success(request, "Project updated.")
+            return redirect("project_list")
     configuration = configuration_document()
     effective = next(
         entry
@@ -102,6 +118,7 @@ def edit_project(request, pk):
     context = {
         "form": form,
         "runner_form": runner_form,
+        "edit_version": edit_version,
         "project": present_project(project, configuration),
         "form_unavailable": form_error,
         "form_presentation_errors": (

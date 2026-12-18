@@ -1,7 +1,7 @@
 import json
 from datetime import timedelta
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
@@ -120,7 +120,8 @@ class AutoImportTests(TestCase):
         self.project = Project.objects.create(
             name="Auto",
             repository_url="https://github.com/example/auto",
-            autonomous=True,
+            monitored=True,
+            fix_issues=True,
             github_repository_id=99,
             github_owner_id=42,
             base_branch="main",
@@ -213,11 +214,24 @@ class AutoImportTests(TestCase):
         fetch.assert_called_once()
 
     @patch("work_queue.tasks.repository_issues")
-    def test_import_uses_selected_token_and_only_autonomous_projects(self, fetch):
+    def test_import_uses_selected_token_and_requires_both_switches(self, fetch):
+        Project.objects.create(
+            name="Monitored without issue fixes",
+            repository_url="https://github.com/example/monitored",
+            monitored=True,
+        )
+        Project.objects.create(
+            name="Paused with issue fixes",
+            repository_url="https://github.com/example/paused",
+            fix_issues=True,
+        )
         fetch.return_value = [issue()]
         result = import_auto_issues()
         fetch.assert_called_once_with(
-            self.project.repository_url, "selected-private-token", etags={}
+            self.project.repository_url,
+            "selected-private-token",
+            etags={},
+            before_page=ANY,
         )
         item = QueueItem.objects.get()
         self.assertEqual(item.source, QueueItem.Source.GITHUB)
@@ -336,7 +350,8 @@ class AutoImportTests(TestCase):
         other = Project.objects.create(
             name="Second",
             repository_url="https://github.com/example/second",
-            autonomous=True,
+            monitored=True,
+            fix_issues=True,
             github_repository_id=99,
             github_owner_id=42,
             base_branch="main",
@@ -415,6 +430,106 @@ class AutoImportTests(TestCase):
             self.assertEqual(import_auto_issues()["projects"], 1)
         self.assertEqual(nested[0]["projects"], 0)
         fetch.assert_called_once()
+
+    @patch("work_queue.tasks.repository_metadata")
+    def test_pause_after_project_scan_prevents_acquiring_a_lease(self, metadata):
+        def pause():
+            self.project.monitored = False
+            self.project.save(update_fields=["monitored"])
+
+        result = import_auto_issues(checkpoint=pause)
+        self.assertEqual(result["projects"], 0)
+        self.project.refresh_from_db()
+        self.assertIsNone(self.project.sync_attempt_at)
+        metadata.assert_not_called()
+
+    @patch("work_queue.tasks.repository_issues")
+    def test_pause_during_repository_lookup_discards_metadata(self, fetch):
+        def repository(url, token, identity):
+            self.project.fix_issues = False
+            self.project.save(update_fields=["fix_issues"])
+            return dict(
+                repository_id=99,
+                owner_id=777,
+                repository_url=url,
+                default_branch="main",
+            )
+
+        with patch("work_queue.tasks.repository_metadata", side_effect=repository):
+            self.assertEqual(import_auto_issues()["projects"], 0)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_owner_id, 42)
+        self.assertEqual(self.project.github_authority_version, 0)
+        self.assertIsNone(self.project.sync_lock_token)
+        fetch.assert_not_called()
+
+    @patch("work_queue.tasks.repository_issues")
+    def test_pause_then_resume_disallows_pending_issue_pages(self, fetch):
+        import_issue(project=self.project, **issue())
+
+        def stale_page(url, token, *, etags, before_page):
+            before_page()
+            self.project.monitored = False
+            self.project.save(update_fields=["monitored"])
+            self.project.monitored = True
+            self.project.save(update_fields=["monitored"])
+            etags["1"] = {"etag": "stale"}
+            return [issue(state="closed", title="Outdated reply")]
+
+        fetch.side_effect = stale_page
+        result = import_auto_issues()
+        self.assertEqual(
+            result, {"projects": 0, "created": 0, "failed": 0, "skipped": False}
+        )
+        item = QueueItem.objects.get(project=self.project)
+        self.assertEqual(item.title, "Issue 1")
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
+        self.project.refresh_from_db()
+        self.assertIsNone(self.project.sync_success_at)
+        self.assertIsNone(self.project.sync_not_before)
+        self.assertEqual(self.project.sync_etags, {})
+
+        fetch.side_effect = None
+        fetch.return_value = [issue(title="Fresh reply")]
+        self.assertEqual(import_auto_issues()["projects"], 1)
+        item.refresh_from_db()
+        self.assertEqual(item.title, "Fresh reply")
+
+    @patch("work_queue.github.github_read")
+    def test_pause_after_page_of_pull_requests_stops_pagination(self, read):
+        def first_page(path, token, etag):
+            self.assertEqual(parse_qs(urlsplit(path).query)["page"], ["1"])
+            self.project.monitored = False
+            self.project.save(update_fields=["monitored"])
+            return [{"pull_request": {}}] * 100, {"etag": '"pending-page"'}
+
+        read.side_effect = first_page
+        result = import_auto_issues()
+        read.assert_called_once()
+        self.assertEqual(result["projects"], 0)
+        self.assertEqual(result["failed"], 0)
+        self.assertFalse(QueueItem.objects.exists())
+        self.project.refresh_from_db()
+        self.assertIsNone(self.project.sync_success_at)
+        self.assertEqual(self.project.sync_etags, {})
+
+    @patch("work_queue.tasks.repository_issues")
+    def test_pausing_after_last_issue_does_not_finalize_sync(self, fetch):
+        def pages(url, token, *, etags, before_page):
+            before_page()
+            yield issue()
+            etags["1"] = {"etag": "uncommitted"}
+            self.project.monitored = False
+            self.project.save(update_fields=["monitored"])
+
+        fetch.side_effect = pages
+        result = import_auto_issues()
+        self.assertEqual(result["created"], 1)
+        self.assertEqual(result["projects"], 0)
+        self.assertIsNone(APISettings.objects.get().last_auto_sync_success_at)
+        self.project.refresh_from_db()
+        self.assertIsNone(self.project.sync_success_at)
+        self.assertEqual(self.project.sync_etags, {})
 
     @patch("work_queue.tasks.repository_issues", side_effect=GitHubAPIError("offline"))
     def test_failed_attempt_does_not_advance_success_timestamp(self, fetch):
@@ -499,7 +614,8 @@ class AutoImportTests(TestCase):
         other = Project.objects.create(
             name="Second",
             repository_url="https://github.com/example/second",
-            autonomous=True,
+            monitored=True,
+            fix_issues=True,
         )
         hostile = issue(body="Depends on: #" + "9" * 5000, author_id=1337)
         fetch.side_effect = [[hostile], [issue(2)]]

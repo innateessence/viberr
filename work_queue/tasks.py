@@ -20,6 +20,7 @@ from .services import (
     accept_repository_observation,
     repository_authority_state,
     verify_repository_authority,
+    verify_sync_lease,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,21 +53,22 @@ def import_auto_issues(scheduled=False, checkpoint=None):
     if scheduled and not claim_auto_sync(saved):
         return {"projects": 0, "created": 0, "failed": 0, "skipped": True}
     result = {"projects": 0, "created": 0, "failed": 0, "skipped": False}
-    for project in Project.objects.filter(autonomous=True).iterator():
+    monitored = Project.objects.filter(monitored=True, fix_issues=True)
+    for project in monitored.iterator():
         if checkpoint is not None:
             checkpoint()
         now = timezone.now()
         available = Q(sync_lock_until__isnull=True) | Q(sync_lock_until__lte=now)
         ready = Q(sync_not_before__isnull=True) | Q(sync_not_before__lte=now)
         lock = uuid.uuid4()
-        matching = Project.objects.filter(pk=project.pk).filter(available, ready)
+        matching = monitored.filter(pk=project.pk).filter(available, ready)
         if not matching.update(
             sync_lock_token=lock,
             sync_lock_until=now + timedelta(minutes=10),
             sync_attempt_at=now,
         ):
             continue
-        owned = Project.objects.filter(pk=project.pk, sync_lock_token=lock)
+        owned = monitored.filter(pk=project.pk, sync_lock_token=lock)
         expected_authority = repository_authority_state(project)
         try:
             repository = repository_metadata(
@@ -81,13 +83,8 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 raise GitHubAPIError("Repository identity changed.")
             with transaction.atomic():
                 current = Project.objects.select_for_update().get(pk=project.pk)
+                verify_sync_lease(current, lock)
                 verify_repository_authority(current, expected_authority)
-                if (
-                    current.sync_lock_token != lock
-                    or not current.sync_lock_until
-                    or current.sync_lock_until <= timezone.now()
-                ):
-                    raise GitHubAPIError("Project synchronization lease expired.")
                 QueueItem.objects.filter(
                     project=project,
                     source="github",
@@ -102,13 +99,21 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 )
             expected_authority = repository_authority_state(project)
             etags = project.sync_etags.copy()
-            for issue in repository_issues(project.repository_url, token, etags=etags):
+
+            def renew_sync_lease():
                 if checkpoint is not None:
                     checkpoint()
-                if not owned.filter(sync_lock_until__gt=timezone.now()).update(
-                    sync_lock_until=timezone.now() + timedelta(minutes=10)
+                observed_at = timezone.now()
+                if not owned.filter(sync_lock_until__gt=observed_at).update(
+                    sync_lock_until=observed_at + timedelta(minutes=10)
                 ):
                     raise GitHubAPIError("Project synchronization lease expired.")
+
+            for issue in repository_issues(
+                project.repository_url, token, etags=etags, before_page=renew_sync_lease
+            ):
+                if checkpoint is not None:
+                    checkpoint()
                 result["created"] += int(
                     import_issue(
                         project=project,
@@ -120,6 +125,7 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 )
             with transaction.atomic():
                 current = Project.objects.select_for_update().get(pk=project.pk)
+                verify_sync_lease(current, lock)
                 verify_repository_authority(current, expected_authority)
                 owned.update(
                     sync_success_at=timezone.now(),
@@ -130,21 +136,23 @@ def import_auto_issues(scheduled=False, checkpoint=None):
         except Project.DoesNotExist:
             continue
         except (GitHubAPIError, ValidationError) as exc:
-            logger.warning(
-                "Auto issue import failed for project %s; check API access and retry next scheduled sync.",
-                project.pk,
-            )
             retry = getattr(exc, "retry_at", None) or timezone.now() + timedelta(
                 seconds=60
             )
-            owned.update(
+            if owned.update(
                 sync_error="GitHub synchronization failed; source execution is waiting.",
                 sync_not_before=retry,
-            )
-            result["failed"] += 1
+            ):
+                logger.warning(
+                    "Auto issue import failed for project %s; check API access and retry next scheduled sync.",
+                    project.pk,
+                )
+                result["failed"] += 1
             continue
         finally:
-            owned.update(sync_lock_token=None, sync_lock_until=None)
+            Project.objects.filter(pk=project.pk, sync_lock_token=lock).update(
+                sync_lock_token=None, sync_lock_until=None
+            )
         result["projects"] += 1
     if result["projects"] and not result["failed"]:
         APISettings.objects.filter(pk=saved.pk).update(

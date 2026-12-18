@@ -106,7 +106,7 @@ def repository_metadata(repository_url, token, repository_id=None):
 
 
 @sensitive_variables()
-def repository_issues(repository_url, token, *, etags=None):
+def repository_issues(repository_url, token, *, etags=None, before_page=None):
     path = urlsplit(normalize_repository_url(repository_url)).path.removesuffix(".git")
     page = 1
     while True:
@@ -121,6 +121,8 @@ def repository_issues(repository_url, token, *, etags=None):
         )
         key = str(page)
         cached = (etags or {}).get(key, {})
+        if before_page is not None:
+            before_page()
         issues, headers = github_read(
             f"/repos{path}/issues?{query}", token, cached.get("etag", "")
         )

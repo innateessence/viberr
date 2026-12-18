@@ -57,7 +57,8 @@ def selected_project(**changes):
     values = dict(
         name="Selected",
         repository_url="https://github.com/example/repo",
-        autonomous=True,
+        monitored=True,
+        fix_issues=True,
         github_repository_id=99,
         github_owner_id=42,
         github_default_branch="main",
@@ -230,6 +231,41 @@ class WorkSelectionTests(TestCase):
         item = claim_next()
         with self.assertRaises(ValidationError):
             refresh_issue_for_launch(item_id=item.pk, claim_token="stale", token="test")
+
+    @patch("work_queue.github.repository_metadata")
+    def test_paused_project_blocks_automatic_launch_before_provider_requests(
+        self, metadata
+    ):
+        self.issue()
+        item = claim_next()
+        self.project.fix_issues = False
+        self.project.save(update_fields=["fix_issues"])
+        with self.assertRaisesMessage(ValidationError, "issue monitoring is disabled"):
+            refresh_issue_for_launch(
+                item_id=item.pk, claim_token=item.claim_token, token="test"
+            )
+        metadata.assert_not_called()
+
+    def test_pause_during_source_refresh_leaves_existing_source_unchanged(self):
+        self.issue()
+        item = claim_next()
+        before = QueueItem.objects.values().get(pk=item.pk)
+
+        def read_issue(*args, **kwargs):
+            self.project.monitored = False
+            self.project.save(update_fields=["monitored"])
+            return source_issue(state="closed", title="Outdated reply")
+
+        with patch("work_queue.github.read_issue", side_effect=read_issue):
+            with self.assertRaisesMessage(
+                ValidationError, "issue monitoring is disabled"
+            ):
+                refresh_issue_for_launch(
+                    item_id=item.pk, claim_token=item.claim_token, token="test"
+                )
+        self.assertEqual(QueueItem.objects.values().get(pk=item.pk), before)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_authority_version, 0)
 
     def test_changed_source_blocks_launch_without_rewriting_snapshot(self):
         self.issue()

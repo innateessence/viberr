@@ -19,17 +19,17 @@
   {% if projects %}
   <div class="table-scroll" tabindex="0" role="region" aria-label="Projects table">
     <table class="data-table projects-table">
-      <thead><tr><th scope="col" class="name-column">Project</th><th scope="col">Base branch</th><th scope="col">Mode</th><th scope="col">Issue discovery</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <thead><tr><th scope="col" class="name-column">Project</th><th scope="col">Base branch</th><th scope="col">Monitoring</th><th scope="col">Issue discovery</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>{% for project in projects %}<tr>
         <td><a class="cell-title" href="{% url 'edit_project' project.pk %}">{{ project.name }}</a><span class="cell-note">Project #{{ project.pk }}</span><span class="cell-note"><a href="{{ project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ project.repository_url }}</a></span>{% if project.presentation_error %}<p class="field-error" role="status">{{ project.presentation_error }}</p>{% endif %}</td>
         <td><code>{{ project.base_branch|default:"Repository default" }}</code></td>
-        <td><span class="status-pill{% if project.autonomous %} status-active{% endif %}">{{ project.autonomous|yesno:"Autonomous,Manual" }}</span></td>
-        <td>{% if project.autonomous %}<span class="cell-note">Last successful: {{ project.sync_success_at|date:"M j, H:i T"|default:"Never" }}</span><span class="cell-note">Discovery attempted: {{ project.sync_attempt_at|date:"M j, H:i T"|default:"Never" }}</span>{% if project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}{% else %}<span class="cell-note">Manual tasks only</span>{% endif %}</td>
+        <td><span class="status-pill{% if project.monitored %} status-active{% endif %}">{{ project.monitored|yesno:"On,Off" }}</span><span class="cell-note">Fix issues {{ project.fix_issues|yesno:"on,off" }}</span></td>
+        <td>{% if project.issue_monitoring_enabled %}<span class="cell-note">Last successful: {{ project.sync_success_at|date:"M j, H:i T"|default:"Never" }}</span><span class="cell-note">Discovery attempted: {{ project.sync_attempt_at|date:"M j, H:i T"|default:"Never" }}</span>{% if project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}{% else %}<span class="cell-note">Paused</span>{% endif %}</td>
         <td class="row-actions"><a href="{% url 'index' %}?project={{ project.pk }}">View queue</a><a class="button-filter" href="{% url 'edit_project' project.pk %}" aria-label="Edit {{ project.name }}">Edit</a><a class="button-remove" href="{% url 'delete_project' project.pk %}">Delete</a></td>
       </tr>{% endfor %}</tbody>
     </table>
   </div>
-  <div class="table-footer">{{ projects|length }} project{{ projects|length|pluralize }}<span>Project settings apply to future work</span></div>
+  <div class="table-footer">{{ projects|length }} project{{ projects|length|pluralize }}<span>Issue discovery requires Monitored and Fix issues</span></div>
   {% else %}<div class="empty-state">{% include "_icon.html" with name="projects" %}<h2>No projects yet.</h2><p>Add your first GitHub repository to start queuing work.</p><a class="button-primary" href="#add-project" data-open-panel="add-project">{% include "_icon.html" with name="plus" %}Add your first project</a></div>{% endif %}
 </section>
 {% endblock %}

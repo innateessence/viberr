@@ -72,7 +72,7 @@
   <div class="empty-state">
     {% include "_icon.html" with name="queue" %}
     {% if filtered %}<h2>No matching work items.</h2><p>Try another search, project, priority or status.</p><a href="{% url 'index' %}?{{ clear_filters_query }}" class="button-filter">Clear filters</a>
-    {% else %}<h2>No work items yet</h2><p>Add a task or sync issues from your autonomous projects.</p><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add your first item</a>{% endif %}
+    {% else %}<h2>No work items yet</h2><p>Add a task or sync issues from projects with Monitored and Fix issues on.</p><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add your first item</a>{% endif %}
   </div>
   {% endif %}
 </section>

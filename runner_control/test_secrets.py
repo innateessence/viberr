@@ -688,7 +688,8 @@ class SelectedSecretTests(TestCase):
 
         QueueItem.objects.filter(pk=self.item.pk).update(status="succeeded")
         Project.objects.filter(pk=self.project.pk).update(
-            autonomous=True,
+            monitored=True,
+            fix_issues=True,
             enabled_at=timezone.now() - timedelta(minutes=1),
             github_repository_id=99,
             github_owner_id=42,

@@ -117,7 +117,7 @@ def sync_issues(request):
         return redirect("index")
     messages.success(
         request,
-        "Issue sync queued for all autonomous projects. Refresh the queue shortly to see new items.",
+        "Issue sync queued for projects with Monitored and Fix issues on. Refresh the queue shortly to see new items.",
     )
     return redirect("index")
 

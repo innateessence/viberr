@@ -65,6 +65,8 @@ class ProjectAPITests(TestCase):
             "repository_url": "https://github.com/example/repo.git",
             "base_branch": "develop",
             "autonomous": False,
+            "monitored": False,
+            "fix_issues": False,
             "github_repository_id": None,
             "github_owner_id": None,
             "permitted_author_ids": [],
@@ -74,8 +76,14 @@ class ProjectAPITests(TestCase):
         response = self.client.get(reverse("api_projects"))
         self.assertEqual(response.json()["projects"], [expected])
 
-    def test_project_listing_includes_enabled_autonomous_mode(self):
-        self.project.autonomous = True
+    def test_project_listing_includes_monitoring_switches_and_legacy_value(self):
+        self.project.monitored = True
+        self.project.save()
+        project = self.client.get(reverse("api_projects")).json()["projects"][0]
+        self.assertIs(project["monitored"], True)
+        self.assertIs(project["fix_issues"], False)
+        self.assertIs(project["autonomous"], False)
+        self.project.fix_issues = True
         self.project.save()
         response = self.client.get(reverse("api_projects"))
         self.assertIs(response.json()["projects"][0]["autonomous"], True)

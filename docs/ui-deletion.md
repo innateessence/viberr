@@ -14,7 +14,8 @@ Cancel, and a CSRF-protected Delete button. Opening a page never deletes anythin
   runners and cannot be deleted.
 - Deleting a credential removes current selections and preflight grants. Runners
   selecting it are disabled and paused. Projects selecting it for imports have
-  automatic discovery disabled, preventing fallback to another import account.
+  **Monitored** turned off, preventing fallback to another import account.
+  Their **Fix issues** selection is retained for when monitoring is enabled again.
   Explicit project runner overrides are cleared. Active runs using it block
   deletion. If retained runs reference it, access is revoked and encrypted
   material and rotations remain available only for history redaction. Otherwise

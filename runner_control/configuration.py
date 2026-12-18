@@ -205,7 +205,9 @@ def project_configuration(project, defaults, overrides, credentials):
         "project_name": project.name,
         "repository_url": project.repository_url,
         "base_branch": project.base_branch,
-        "autonomous": project.autonomous,
+        "autonomous": project.issue_monitoring_enabled,
+        "monitored": project.monitored,
+        "fix_issues": project.fix_issues,
         "source_policy": {
             "repository_id": project.github_repository_id,
             "owner_id": project.github_owner_id,

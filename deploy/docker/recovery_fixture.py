@@ -44,7 +44,6 @@ def main():
             project = Project.objects.create(
                 name=NAME,
                 repository_url="https://github.com/example/backup-fixture",
-                autonomous=False,
             )
             queued = QueueItem.objects.create(
                 project=project,
@@ -81,7 +80,8 @@ def main():
         )
     project = Project.objects.get(name=NAME)
     if (
-        project.autonomous
+        project.monitored
+        or project.fix_issues
         or project.items.filter(status="queued").count() != 1
         or project.items.filter(status="succeeded").count() != 1
     ):
