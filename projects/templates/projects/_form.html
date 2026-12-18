@@ -4,10 +4,15 @@
   <div class="form-errors" role="alert">
     <p>Please check your project details.</p>
     {{ form.non_field_errors }}
+    {% for field in form %}
+      {% if field.name == 'publish_reviews' or field.name == 'file_issues' %}
+        {% for error in field.errors %}<p class="field-error"><strong>{{ field.label }}</strong> · {{ error }}</p>{% endfor %}
+      {% endif %}
+    {% endfor %}
   </div>
 {% endif %}
 {% for field in form %}
-  <div class="field{% if field.widget_type == 'checkbox' %} checkbox-field{% endif %}"{% if field.name == 'publish_reviews' %} data-review-publication{% endif %}>
+  <div class="field{% if field.widget_type == 'checkbox' %} checkbox-field{% endif %}"{% if field.name == 'publish_reviews' %} data-review-publication data-publication-workflow="review_prs"{% elif field.name == 'file_issues' %} data-analysis-publication data-publication-workflow="analyze_project"{% endif %}>
     {% if field.widget_type == "checkbox" %}
       <label class="checkbox-label" for="{{ field.id_for_label }}">
         {{ field }}
@@ -21,7 +26,9 @@
       {{ field }}
       {% if field.help_text %}<p class="field-hint" id="{{ field.auto_id }}_helptext">{{ field.help_text }}</p>{% endif %}
     {% endif %}
-    {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+    {% if field.name != 'publish_reviews' and field.name != 'file_issues' %}
+      {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+    {% endif %}
   </div>
 {% endfor %}
 <details{% if runner_form.errors %} open{% endif %}>

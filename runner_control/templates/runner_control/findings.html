@@ -25,8 +25,9 @@
   <section class="panel finding-review">
     <header class="finding-review-header">
       {% if review.analysis %}
-      <h3>Project analysis</h3>
+      <h3>{% if review.filing %}Project analysis{% else %}Private analysis{% endif %}</h3>
       <span class="finding-revision" title="{{ review.sha }}"><code>{{ review.branch }}</code> · <code>{{ review.sha|slice:':12' }}</code></span>
+      {% if review.filing %}<span>{% include "runner_control/_issue_filing.html" with filing=review.filing %}</span>{% endif %}
       {% else %}
       <h3><a href="{{ review.url }}" target="_blank" rel="noopener noreferrer">PR #{{ review.number }} {% include "_icon.html" with name="external" %}</a></h3>
       <span class="finding-revision" title="{{ review.head_sha }}">Head <code>{{ review.head_sha|slice:':12' }}</code></span>

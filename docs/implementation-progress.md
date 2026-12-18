@@ -20,8 +20,8 @@ Live acceptance and deployment remain separate.
 | 11 | Run private reviews | 10 | Done | `feature/mr-11-private-reviews` · `e266a06` |
 | 12 | Show actionable findings | 03, 11 | Done | `feature/mr-12-findings` · `bf1e2e9` |
 | 13 | Publish authorized reviews | 05, 12 | Done | `feature/mr-13-pr-feedback` · `23f206d` |
-| 14 | Analyze the base branch | 06, 09, 12 | Done | `feature/mr-14-analysis` |
-| 15 | File verified issues | 05, 14 | Pending | — |
+| 14 | Analyze the base branch | 06, 09, 12 | Done | `feature/mr-14-analysis` · `cfdc916` |
+| 15 | File verified issues | 05, 14 | Done | `feature/mr-15-issue-filing` |
 | 16 | Integrate Projects across workflows | 08, 09, 13, 15 | Pending | — |
 
 ### MR 01 · Simplify the coding runner editor
@@ -324,6 +324,40 @@ deletion and pause handling. Verification covers only the documented
 simple arithmetic and list formulas. End-to-end impact and performance
 remain unverified. No live coding, GitHub posting or deployment.
 
+### MR 15 · File verified calculation failures on GitHub when authorized
+
+Add Analyze project and a separate, default-off GitHub filing choice for
+future scans. Apply projects.0009_project_file_issues. After a verified
+private report, recheck scan evidence, authority, dismissals, issue and PR
+history, branch and permissions. Reserve one dispatch per finding and one
+per upstream repository in 24 hours. Fix issues uses ordinary discovery
+and selection. Human merging is unchanged.
+
+Docker ran 1,660 Django tests (13 skipped), 403 executor tests (21 skipped)
+and 1,219 runner tests (2 skipped). Migrations, Django checks, Black, Ruff,
+mypy, ShellCheck, actionlint and Chromium operations and deletion passed.
+Controlled fixtures recovered an accepted issue after two failed result
+requests and restart without posting again. Chromium verified the
+[settings](screenshots/issue-filing/filing-editor-desktop.png),
+[confirmed issue](screenshots/issue-filing/filing-posted-mobile.png) and
+[unconfirmed delivery](screenshots/issue-filing/filing-unknown-desktop.png).
+
+Three independent Sol reviewers and Astra approved after fixes for credential
+separation and redaction, malformed switches, pagination, last-minute access
+changes and interrupted reporting. Requires upstream push and issue access.
+Stops if six pages of 50 cannot establish complete history. Only supported
+calculation failures qualify. The posting check and GitHub write cannot be
+atomic. No live provider or external publication was used.
+
+The first combined release check exposed a packaging defect in `4d11d78`.
+The standalone runner now validates saved findings without the optional
+executor. Native work still requires a qualified worker. All 28 filing
+tests passed with the executor absent. The installed runner suite passed
+both with and without it. Docker reran 1,660 application tests, 403 executor
+tests, 1,221 runner tests, all three distribution tests and the static checks.
+The new path checks agreed with the old checks on 77,354 inputs.
+Independent Sol re-review and Astra final review passed.
+
 ## Handoff
 
-Start MR 15 from feature/mr-14-analysis. Limit GitHub issue filing to future claims with explicit authorization and a verified finding. Preserve the local docker-compose.yml change.
+Continue the Projects overview on `feature/mr-16-overview` from the corrected MR 15 tip. Verify all three workflows together, upgrade behavior and the complete Docker harness on the final candidate. Preserve the local operator change in docker-compose.yml.

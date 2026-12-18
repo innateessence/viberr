@@ -224,11 +224,12 @@ class AnalysisClaimTests(AnalysisFixture, TestCase):
         self.assertEqual(self.grant(run, "implementation").status_code, 409)
 
 
-class AnalysisEvidenceTests(AnalysisFixture, TestCase):
+class AnalysisEvidenceFixture(AnalysisFixture):
     content = "def average(values):\n    return sum(values) / len(values)\n"
 
     def setUp(self):
         super().setUp()
+        self.prepare_analysis_claim()
         self.run = self.claim_analysis()
         self.claim = self.run.item.claim_token
         installed = ValidationProfile(
@@ -285,6 +286,9 @@ class AnalysisEvidenceTests(AnalysisFixture, TestCase):
         self.live_check = self.enterContext(
             patch("runner_control.analysis_source.verify_analysis_source")
         )
+
+    def prepare_analysis_claim(self):
+        pass
 
     def post(self, name, **fields):
         return self.client.post(
@@ -410,6 +414,8 @@ class AnalysisEvidenceTests(AnalysisFixture, TestCase):
         response = self.artifact("native_termination", terminal)
         self.assertEqual(response.status_code, 200, response.content)
 
+
+class AnalysisEvidenceTests(AnalysisEvidenceFixture, TestCase):
     def test_scan_cannot_create_coding_or_publication_resources_or_proof(self):
         for kind in (
             "analysis_input",

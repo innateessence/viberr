@@ -12,7 +12,7 @@ from django.http import JsonResponse
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import selected_credential_values
-from credentials.references import snapshot_credential_ids
+from credentials.references import snapshot_redaction_credential_ids
 from vibearr_app.api import read_body
 from vibearr_executor.contracts import digest
 from vibearr_runner import native_contract
@@ -359,7 +359,7 @@ def _analysis_observation(
         token = selected["material"]["secret"]
         identity, configured_branch = _pinned_source(run)
         secrets = selected_credential_values(
-            snapshot_credential_ids(run.configuration_snapshot)
+            snapshot_redaction_credential_ids(run.configuration_snapshot)
         )
         secrets.extend([token, *request_secrets])
         _reject_selected([identity["branch"]], secrets)

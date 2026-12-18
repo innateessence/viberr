@@ -71,6 +71,14 @@ authority and credential version. Immediately before the GitHub write, the app
 must confirm that the same protected dispatch is still authorized. The worker
 continues to receive the review input and selected model account only.
 
+With **File verified issues on GitHub** enabled, the trusted runner can obtain
+the pinned repository publication token through the dedicated analysis filing
+endpoint after a successful private scan. The app checks the owned claim,
+current project and credential, and the verified, non-sensitive finding.
+The runner uses the token for upstream checks and the single issue submission.
+The token stays out of the worker, run snapshot, ordinary secrets response,
+journal and logs. [Optional GitHub issue filing](runner-settings.md#optional-github-issue-filing).
+
 Issue and PR discovery can succeed independently. A GitHub token with access to
 pull requests can keep reviews eligible when the issues endpoint is unavailable.
 Both feeds wait when GitHub rate-limits the shared import credential.

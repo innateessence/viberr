@@ -11,8 +11,7 @@ from .auth import token_digest
 from .models import ContextSnapshot, PlanVersion, Run, RunRetention
 from .services import (
     ANALYSIS_EVIDENCE,
-    REVIEW_FEEDBACK_DISPATCH,
-    REVIEW_FEEDBACK_RESULT,
+    PUBLICATION_RECEIPTS,
     RunConflict,
     is_private_run,
     lock_controller,
@@ -35,10 +34,8 @@ PRESERVED_EVIDENCE = {
     "publication_observation",
     "review_input",
     "review_report",
-    REVIEW_FEEDBACK_DISPATCH,
-    REVIEW_FEEDBACK_RESULT,
 }
-PRESERVED_EVIDENCE.update(ARTIFACT_KINDS | ANALYSIS_EVIDENCE)
+PRESERVED_EVIDENCE.update(ARTIFACT_KINDS | ANALYSIS_EVIDENCE | PUBLICATION_RECEIPTS)
 
 
 def policy(runner=None):

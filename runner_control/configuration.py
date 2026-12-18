@@ -360,6 +360,7 @@ def project_configuration(project, defaults, overrides, credentials):
         "review_dispatch_available": project.review_monitoring_enabled
         and not review_errors,
         "analyze_project": project.analyze_project,
+        "file_issues": project.file_issues,
         "analysis_errors": analysis_errors,
         "analysis_dispatch_available": project.analysis_monitoring_enabled
         and not analysis_errors,
@@ -549,9 +550,12 @@ def locked_configuration_snapshot(
             }
         )
     if analysis:
-        return document["revision"], analysis_configuration_snapshot(
-            document, effective
-        )
+        snapshot = analysis_configuration_snapshot(document, effective)
+        if effective["file_issues"]:
+            current = Project.objects.select_for_update().get(pk=project.pk)
+            if current.file_issues and current.analysis_monitoring_enabled:
+                snapshot["filing"] = issue_filing_snapshot(document, effective, current)
+        return document["revision"], snapshot
     if review:
         snapshot = review_configuration_snapshot(document, effective)
         if effective["publish_reviews"]:
@@ -632,4 +636,11 @@ def review_feedback_snapshot(document, configuration, project):
         "project_updated_at": project.updated_at.isoformat(),
         "credential_id": reference,
         "secret_version": version,
+    }
+
+
+def issue_filing_snapshot(document, configuration, project):
+    return {
+        **review_feedback_snapshot(document, configuration, project),
+        "uses_default_branch": not project.base_branch,
     }

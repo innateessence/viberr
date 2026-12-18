@@ -48,7 +48,7 @@
           </form>
           <span class="cell-note">Fix issues {{ project.fix_issues|yesno:"on,off" }}</span>
           <span class="cell-note">Review PRs {{ project.review_prs|yesno:"on,off" }}</span>
-          {% if project.analyze_project %}<span class="cell-note">Private analysis {{ project.monitored|yesno:"on,paused" }}</span>{% endif %}
+          {% if project.analyze_project %}<span class="cell-note">Analyze project {{ project.monitored|yesno:"on,paused" }}</span>{% endif %}
         </td>
         <td role="cell">
           <span class="project-cell-label" aria-hidden="true">Automatic publication</span>
@@ -59,6 +59,9 @@
           {% endif %}
           {% if project.review_prs %}
           <span class="cell-note">{% if project.publish_reviews %}{% if project.monitored %}GitHub reviews if eligible{% else %}GitHub reviews paused{% endif %}{% else %}Private PR reviews{% endif %}</span>
+          {% endif %}
+          {% if project.analyze_project %}
+          <span class="cell-note">{% if project.file_issues %}{% if not project.monitored %}GitHub issue filing paused{% elif project.analysis_sync_wait %}GitHub issue filing waiting{% else %}GitHub issues if eligible{% endif %}{% else %}Private analysis{% endif %}</span>
           {% endif %}
         </td>
         <td role="cell">
