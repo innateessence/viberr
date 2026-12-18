@@ -9,6 +9,7 @@ from django.views.generic import ListView
 from django.db import DatabaseError
 
 from projects.models import Project, ValidationChecks
+from projects.validators import normalize_repository_url
 from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.models import Run
 from runner_control.plan_presentation import (
@@ -26,6 +27,21 @@ from .services import (
     source_wait_reason,
 )
 from .import_jobs import enqueue_import
+
+
+def review_pull_url(item):
+    if (
+        not item.pull_number
+        or not item.github_repository_id
+        or item.github_repository_id != item.project.github_repository_id
+        or not item.project.github_owner_id
+    ):
+        return ""
+    try:
+        repository = normalize_repository_url(item.project.repository_url)
+    except ValidationError:
+        return ""
+    return f"{repository.removesuffix('.git')}/pull/{item.pull_number}"
 
 
 class Index(ListView):
@@ -56,7 +72,9 @@ class Index(ListView):
         if status not in QueueItem.Status.values:
             status = ""
         if query:
-            matching_text = Q(title__icontains=query) | Q(instructions__icontains=query)
+            matching_text = Q(title__icontains=query) | (
+                Q(instructions__icontains=query) & ~Q(source=QueueItem.Source.PULL)
+            )
             items = items.filter(matching_text)
         if priority:
             items = items.filter(priority=priority)
@@ -90,9 +108,26 @@ class Index(ListView):
         )
         items = list(items)
         outstanding = outstanding_project_counts(
-            item.project for item in items if item.status == QueueItem.Status.QUEUED
+            item.project
+            for item in items
+            if item.status == QueueItem.Status.QUEUED
+            and item.source != QueueItem.Source.PULL
         )
         for item in items:
+            if item.source == QueueItem.Source.PULL:
+                item.review_title = (
+                    f"Review PR #{item.pull_number}"
+                    if item.pull_number
+                    else "Review PR"
+                )
+                item.review_url = review_pull_url(item)
+                item.waiting_reason = (
+                    source_wait_reason(item)
+                    if item.status == QueueItem.Status.QUEUED
+                    else ""
+                )
+                item.runner_wait_reason = ""
+                continue
             followup = (
                 item.followup
                 if item.status == QueueItem.Status.QUEUED
@@ -132,6 +167,9 @@ class Index(ListView):
             ).count(),
             "form": form,
             "items": items,
+            "has_task_details": any(
+                item.source != QueueItem.Source.PULL for item in items
+            ),
             "queue_count": queue_count,
             "mixed_runner_waits": gate_reason == MIXED_RUNNER_WAITS,
             "query": query,

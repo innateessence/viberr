@@ -15,8 +15,8 @@ Live acceptance and deployment remain separate.
 | 06 | Validate a second codebase | — | Done | `feature/mr-06-validation` · `02a5345` |
 | 07 | Publish via a fork | 05, 06 | Done | `feature/mr-07-fork-delivery` · `92e6da3` |
 | 08 | Repair our own PRs | 07 | Done | `feature/mr-08-pr-followup` · `78a1fda` |
-| 09 | Share available capacity | 08 | Done | `feature/mr-09-scheduling` |
-| 10 | Discover incoming PRs | 02 | Pending | — |
+| 09 | Share available capacity | 08 | Done | `feature/mr-09-scheduling` · `484eff1` |
+| 10 | Discover incoming PRs | 02 | Done | `feature/mr-10-pr-discovery` |
 | 11 | Run private reviews | 10 | Pending | — |
 | 12 | Show actionable findings | 03, 11 | Pending | — |
 | 13 | Publish authorized reviews | 05, 12 | Pending | — |
@@ -212,6 +212,29 @@ can still hold work until the next poll. A held request keeps its original
 deadline, and an unconfirmed dispatch still requires reconciliation. No live
 provider or public GitHub activity.
 
+### MR 10 · Discover incoming pull requests without granting coding access
+
+Extend the existing GitHub poller and queue with fork-aware, read-only
+PR discovery. Coalesce updates, exclude our own deliveries, and withdraw
+drafts or closed PRs only after a complete scan. Preserve prior review
+outcomes and isolate review rows from coding and admin edits. Apply
+projects.0006_project_review_prs and work_queue.0004_queueitem_pull_number.
+Review PRs defaults off and stays hidden until MR 11.
+
+Docker ran 1,426 application and deployment tests with 13 skips and no
+failures. Migration drift, Django checks, Black, Ruff, mypy, ShellCheck
+and actionlint passed. Chromium covered navigation, deletion, filtering
+and five simulated GitHub syncs including a fork, three heads and draft
+transitions in [Queue](screenshots/pr-discovery/reviews-mixed-desktop.png),
+on [mobile](screenshots/pr-discovery/reviews-queue-mobile.png) and on
+[Projects](screenshots/pr-discovery/reviews-discovery-desktop.png).
+
+Both independent Sol reviewers approved the corrections. Astra passed the
+final review. Both workflows share the project lease and retry deadline.
+A full ten-page PR list waits for a complete scan, leaving existing review
+rows untouched. The original controller can still recover an owned run
+and replay its exact completion. No live review or publication.
+
 ## Handoff
 
-Start MR 10 from feature/mr-09-scheduling. Use the shared GitHub sync lease to discover open PRs, coalesce heads and keep review candidates out of coding claims. Keep the local docker-compose.yml edit untouched.
+Start MR 11 from feature/mr-10-pr-discovery. Enable private reviews through the existing runner with no repository writes or code execution. Keep the local docker-compose.yml edit untouched.

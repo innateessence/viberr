@@ -86,7 +86,12 @@ def claim_run(
     if previous is not None:
         if previous.runner_id != runner.pk:
             raise RunNotFound("Run not found.")
-        return owned_run(runner, run_id)
+        run = owned_run(runner, run_id)
+        if run.item is not None and run.item.source == QueueItem.Source.PULL:
+            raise RunConflict(
+                "Pull request reviews are unavailable through coding claims."
+            )
+        return run
     if project_ids is not None and (
         not isinstance(project_ids, list)
         or len(project_ids) > 1000

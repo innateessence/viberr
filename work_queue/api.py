@@ -88,7 +88,8 @@ def finish(request, pk):
     except ValueError:
         message = "Send the claim token returned when claiming work."
         raise ValidationError({"claim_token": message})
-    if not QueueItem.objects.filter(pk=pk).exists():
+    items = QueueItem.objects.exclude(source=QueueItem.Source.PULL)
+    if not items.filter(pk=pk).exists():
         return JsonResponse({"error": "Item not found."}, status=404)
     result = {
         "status": string_field(data, "status"),
@@ -100,5 +101,5 @@ def finish(request, pk):
         if not updated:
             message = "Item is not running under this claim."
             return JsonResponse({"error": message}, status=409)
-        item = QueueItem.objects.select_related("project").get(pk=pk)
+        item = items.select_related("project").get(pk=pk)
         return JsonResponse({"item": item_data(item)})

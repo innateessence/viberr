@@ -1,7 +1,7 @@
 from django.contrib import admin
 
 from .models import QueueItem
-from .services import requeue_items
+from .services import delete_queue_item, requeue_items
 
 
 @admin.register(QueueItem)
@@ -21,6 +21,7 @@ class QueueItemAdmin(admin.ModelAdmin):
     readonly_fields = (
         "source",
         "issue_number",
+        "pull_number",
         "issue_repository",
         "issue_state",
         "created_at",
@@ -45,13 +46,29 @@ class QueueItemAdmin(admin.ModelAdmin):
             return fields
         return (*fields, "project", "title", "instructions", "priority")
 
+    def has_change_permission(self, request, obj=None):
+        if obj is not None and obj.source == QueueItem.Source.PULL:
+            return False
+        return super().has_change_permission(request, obj)
+
     def has_delete_permission(self, request, obj=None):
         if obj and obj.status == QueueItem.Status.RUNNING:
             return False
         return super().has_delete_permission(request, obj)
 
+    def delete_model(self, request, obj):
+        if obj.source == QueueItem.Source.PULL:
+            delete_queue_item(obj)
+        else:
+            super().delete_model(request, obj)
+
     def delete_queryset(self, request, queryset):
-        queryset.exclude(status=QueueItem.Status.RUNNING).delete()
+        removable = queryset.exclude(status=QueueItem.Status.RUNNING)
+        for item in removable.filter(source=QueueItem.Source.PULL).order_by(
+            "project_id", "pk"
+        ):
+            delete_queue_item(item)
+        removable.exclude(source=QueueItem.Source.PULL).delete()
 
     @admin.action(
         permissions=["change"],

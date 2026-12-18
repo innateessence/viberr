@@ -21,6 +21,21 @@ from .models import IssueDecision, MergeEvidence, QueueItem
 
 ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
 ISSUE_CLOSED_CANCELLATION = "GitHub issue was closed."
+REVIEW_WAIT_REASON = "Waiting for private review."
+REVIEW_WITHDRAWN = "Pull request is no longer eligible for review."
+REVIEW_PULL_FIELDS = (
+    "repository_id",
+    "repository_owner_id",
+    "number",
+    "pull_id",
+    "base_ref",
+    "base_sha",
+    "head_repository_id",
+    "head_owner_id",
+    "head_ref",
+    "head_sha",
+    "draft",
+)
 ISSUE_LABEL_REASONS = (
     ({"duplicate"}, "Issue is labeled as a duplicate."),
     ({"question"}, "Issue is labeled as a question."),
@@ -113,8 +128,10 @@ def verify_repository_authority(project, expected):
     )
 
 
-def verify_sync_lease(project, token):
-    if not project.issue_monitoring_enabled:
+def verify_sync_lease(project, token, *, shared=False):
+    if shared and not project.sync_enabled:
+        raise ValidationError("Project synchronization is disabled.")
+    if not shared and not project.issue_monitoring_enabled:
         raise ValidationError(ISSUE_MONITORING_DISABLED)
     if (
         project.sync_lock_token != token
@@ -145,6 +162,18 @@ def normalized_issue_revision(snapshot):
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
+
+
+def bind_legacy_issues(project, repository):
+    QueueItem.objects.filter(
+        project=project,
+        source=QueueItem.Source.GITHUB,
+        github_repository_id__isnull=True,
+        issue_repository=project.repository_url,
+    ).update(
+        github_repository_id=repository["repository_id"],
+        issue_repository=repository["repository_url"],
+    )
 
 
 @transaction.atomic
@@ -363,6 +392,8 @@ def branch_wait_reason(item):
 def source_wait_reason(item, *, check_issue_work=None, run=None):
     if item.deleted_at or item.project.deleted_at:
         return "This work item or project was deleted."
+    if item.source == QueueItem.Source.PULL:
+        return REVIEW_WAIT_REASON
     project = item.project
     followup = None
     if item.status == QueueItem.Status.QUEUED:
@@ -523,6 +554,220 @@ def reconcile_issue_selection(project, competing_pulls):
                 reset_retry_item(item)
 
 
+def _owned_review_pulls(repository_id, numbers):
+    from runner_control.publication_services import publication_facts
+
+    facts = (
+        publication_facts()
+        .filter(payload__workspace__repository_id=repository_id)
+        .filter(
+            Q(payload__pull_request__number__in=numbers)
+            | Q(payload__delivery__pull_request__number__in=numbers)
+        )
+        .order_by()
+        .values_list(
+            "payload__pull_request__number", "payload__delivery__pull_request__number"
+        )
+    )
+    return {native or verified for native, verified in facts}
+
+
+def _review_results(items, repository_id, heads):
+    from runner_control.models import Run
+
+    runs = (
+        Run.objects.filter(
+            item_id__in=[item.pk for item in items],
+            state=Run.State.COMPLETED,
+            configuration_snapshot__review__repository_id=repository_id,
+            configuration_snapshot__review__head_sha__in=heads,
+        )
+        .filter(
+            Q(result_status=QueueItem.Status.SUCCEEDED, native_outcome="reviewed")
+            | Q(
+                result_status=QueueItem.Status.FAILED,
+                cancellation_requested_at__isnull=True,
+            )
+        )
+        .order_by("-created_at", "-pk")
+        .values_list(
+            "item_id",
+            "item__pull_number",
+            "configuration_snapshot__review__number",
+            "configuration_snapshot__review__head_sha",
+            "result_status",
+            "finished_at",
+            "claim_digest",
+        )
+    )
+    outcomes = {}
+    for (
+        item_id,
+        number,
+        reviewed_number,
+        head,
+        status,
+        finished_at,
+        claim_digest,
+    ) in runs:
+        if number == reviewed_number:
+            key = (item_id, head)
+            if key not in outcomes or (
+                status == QueueItem.Status.SUCCEEDED
+                and outcomes[key][0] == QueueItem.Status.FAILED
+            ):
+                outcomes[key] = (status, finished_at, claim_digest)
+    return outcomes
+
+
+def _reconcile_review_item(item, pull, eligible, active, outcomes, now):
+    from runner_control.auth import token_digest
+    from runner_control.models import Run
+
+    values = {}
+    if pull is not None and pull != item.source_metadata:
+        values["source_metadata"] = pull
+    if active or item.status == QueueItem.Status.RUNNING:
+        if active:
+            pinned = (
+                active.configuration_snapshot.get("review") or active.source_snapshot
+            )
+            if not eligible or (pinned and pinned != pull):
+                Run.objects.filter(
+                    pk=active.pk,
+                    state=Run.State.ACTIVE,
+                    cancellation_requested_at__isnull=True,
+                ).update(
+                    cancellation_requested_at=now,
+                    cancellation_reason=(
+                        "Pull request revision changed."
+                        if eligible
+                        else REVIEW_WITHDRAWN
+                    ),
+                )
+        values["selection_error"] = "" if eligible else REVIEW_WITHDRAWN
+    elif (
+        item.status != QueueItem.Status.CLOSED
+        or item.selection_error == REVIEW_WITHDRAWN
+    ):
+        if eligible:
+            head = pull["head_sha"]
+            status, finished_at, completed_claim = outcomes.get(
+                (item.pk, head), (QueueItem.Status.QUEUED, None, "")
+            )
+            values["selection_error"] = ""
+            if status == QueueItem.Status.QUEUED:
+                if item.status != status:
+                    values.update(_retry_values())
+            elif (
+                status != item.status
+                or head != item.source_metadata.get("head_sha")
+                or head != item.source_snapshot.get("head_sha", head)
+                or (
+                    item.claim_token
+                    and completed_claim
+                    and token_digest(str(item.claim_token)) != completed_claim
+                )
+            ):
+                values.update(
+                    _retry_values(), status=status, finished_at=finished_at or now
+                )
+        else:
+            values["selection_error"] = REVIEW_WITHDRAWN
+            if item.status == QueueItem.Status.QUEUED:
+                values.update(status=QueueItem.Status.CLOSED, finished_at=now)
+    changed = {
+        key: value for key, value in values.items() if getattr(item, key) != value
+    }
+    if changed:
+        QueueItem.objects.filter(pk=item.pk).update(**changed)
+
+
+def reconcile_review_pulls(project, pulls):
+    """Apply a complete, normalized pull scan under the authorized project lock."""
+    from runner_control.models import Run
+
+    repository_id = project.github_repository_id
+    if project.deleted_at or not project.review_monitoring_enabled:
+        raise ValidationError("Project review monitoring is disabled.")
+    if repository_id is None or project.github_owner_id is None:
+        raise ValidationError("Pull request discovery requires a verified repository.")
+    observed = {}
+    for pull in pulls:
+        number = pull["number"]
+        if (
+            pull["repository_id"] != repository_id
+            or pull["repository_owner_id"] != project.github_owner_id
+            or number in observed
+        ):
+            raise ValidationError(
+                "Pull request scan does not match the verified repository."
+            )
+        observed[number] = {field: pull[field] for field in REVIEW_PULL_FIELDS}
+
+    items = QueueItem.all_objects.filter(
+        project=project,
+        source=QueueItem.Source.PULL,
+        github_repository_id=repository_id,
+    )
+    needs_withdrawal = (
+        Q(deleted_at__isnull=True)
+        & ~Q(status=QueueItem.Status.CLOSED)
+        & (Q(status=QueueItem.Status.RUNNING) | ~Q(selection_error=REVIEW_WITHDRAWN))
+    )
+    existing = {
+        item.pull_number: item
+        for item in items.filter(Q(pull_number__in=observed) | needs_withdrawal)
+    }
+    owned = _owned_review_pulls(repository_id, observed)
+    ready = {
+        number: pull
+        for number, pull in observed.items()
+        if not pull["draft"] and number not in owned
+    }
+    active = {
+        run.item_id: run
+        for run in Run.objects.filter(
+            item_id__in=[item.pk for item in existing.values() if not item.deleted_at],
+            state=Run.State.ACTIVE,
+        )
+    }
+    outcomes = _review_results(
+        [
+            item
+            for number, item in existing.items()
+            if number in ready and not item.deleted_at
+        ],
+        repository_id,
+        {pull["head_sha"] for pull in ready.values()},
+    )
+    now = timezone.now()
+    for number, item in existing.items():
+        if not item.deleted_at:
+            _reconcile_review_item(
+                item,
+                observed.get(number),
+                number in ready,
+                active.get(item.pk),
+                outcomes,
+                now,
+            )
+    new = [
+        QueueItem(
+            project=project,
+            source=QueueItem.Source.PULL,
+            github_repository_id=repository_id,
+            pull_number=number,
+            title=f"Review PR #{number}",
+            source_metadata=pull,
+        )
+        for number, pull in ready.items()
+        if number not in existing
+    ]
+    QueueItem.objects.bulk_create(new)
+    return len(new)
+
+
 def item_capacity_wait_reason(item, outstanding=None):
     from runner_control.publication_services import capacity_wait_reason
 
@@ -546,8 +791,10 @@ def item_capacity_wait_reason(item, outstanding=None):
 
 
 def claimable_items(*, source=None, native=False, project_ids=None, manual_only=False):
-    queued = QueueItem.objects.filter(status=QueueItem.Status.QUEUED).select_related(
-        "project"
+    queued = (
+        QueueItem.objects.filter(status=QueueItem.Status.QUEUED)
+        .exclude(source=QueueItem.Source.PULL)
+        .select_related("project")
     )
     if not native or manual_only:
         queued = queued.filter(followup={})
@@ -620,7 +867,8 @@ def claim_item(item, *, execution_ref="", native=False, manual_only=False):
         return None
     item.project = project
     if (
-        item.status != QueueItem.Status.QUEUED
+        item.source == QueueItem.Source.PULL
+        or item.status != QueueItem.Status.QUEUED
         or (manual_only and (item.source != QueueItem.Source.MANUAL or item.followup))
         or (item.followup and not native)
         or source_wait_reason(item)
@@ -677,7 +925,9 @@ def sync_followup(run, followup):
 
     if run.state != Run.State.COMPLETED or run.item_id is None:
         return
-    items = QueueItem.objects.filter(pk=run.item_id)
+    items = QueueItem.objects.filter(pk=run.item_id).exclude(
+        source=QueueItem.Source.PULL
+    )
     item = items.select_for_update().first()
     if item is None or item.status == QueueItem.Status.RUNNING:
         return
@@ -791,7 +1041,9 @@ def finish_item(
             URLValidator(schemes=["http", "https"])(result_url)
     except ValidationError as exc:
         raise ValidationError({"result_url": exc.messages})
-    running = QueueItem.objects.filter(pk=item_id, status=QueueItem.Status.RUNNING)
+    running = QueueItem.objects.filter(
+        pk=item_id, status=QueueItem.Status.RUNNING
+    ).exclude(source=QueueItem.Source.PULL)
     claimed = running.filter(claim_token=claim_token)
     owned = Run.objects.filter(item_id=item_id, state=Run.State.ACTIVE)
     saved_result_url = result_url
@@ -826,8 +1078,8 @@ def native_delivery_exists(item):
     )
 
 
-def reset_retry_item(item):
-    values = {
+def _retry_values():
+    return {
         "status": QueueItem.Status.QUEUED,
         "claim_token": None,
         "started_at": None,
@@ -837,6 +1089,10 @@ def reset_retry_item(item):
         "error_summary": "",
         "source_snapshot": {},
     }
+
+
+def reset_retry_item(item):
+    values = _retry_values()
     if item.source == QueueItem.Source.GITHUB and item.source_metadata:
         values.update(
             title=item.source_metadata.get("title", item.title)[:200],
@@ -845,7 +1101,11 @@ def reset_retry_item(item):
         )
         if item.source_metadata.get("revision_version") == 2:
             values["issue_revision"] = item.source_metadata["revision"]
-    return QueueItem.objects.filter(pk=item.pk, followup={}).update(**values)
+    return (
+        QueueItem.objects.filter(pk=item.pk, followup={})
+        .exclude(source=QueueItem.Source.PULL)
+        .update(**values)
+    )
 
 
 @transaction.atomic
@@ -875,7 +1135,7 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
                 "This retry refers to an older attempt; inspect the current run."
             )
     statuses = [QueueItem.Status.RUNNING, QueueItem.Status.FAILED]
-    retryable = items.filter(status__in=statuses)
+    retryable = items.filter(status__in=statuses).exclude(source=QueueItem.Source.PULL)
     project_ids = retryable.values_list("project_id", flat=True)
     list(Project.objects.select_for_update().filter(pk__in=project_ids).order_by("pk"))
     list(retryable.select_for_update().order_by("pk"))
@@ -1138,6 +1398,8 @@ def refresh_issue_for_launch(
 
 
 def verify_source_claim(item, claim_token):
+    if item.source == QueueItem.Source.PULL:
+        raise ValidationError(REVIEW_WAIT_REASON)
     if item.status != QueueItem.Status.RUNNING or str(item.claim_token) != str(
         claim_token
     ):

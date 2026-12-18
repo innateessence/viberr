@@ -89,9 +89,9 @@ has an expiring UUID sync lease, attempt/success timestamps, conditional page
 ETags, a retry deadline, and a redacted error. Conditional responses reuse cached
 provider data; all pages are visited. Rate-limit reset and Retry-After headers
 set a minimum one-minute retry delay. Failed requests never advance success.
-Both scheduled imports and **Sync issues now** require **Monitored** and
-**Fix issues** to be on. **Sync issues now** queues an import without waiting for
-the normal interval. It respects project leases and provider backoff.
+Scheduled imports and **Sync issues now** discover issues on projects with both
+**Monitored** and **Fix issues** on. **Sync issues now** queues an import without
+waiting for the normal interval. It respects project leases and provider backoff.
 
 Import evaluates competing PRs from the same paginated GitHub issue feed. It
 applies competition changes after the full scan succeeds. The selected Settings
@@ -110,6 +110,33 @@ once it passes current selection checks. Closure never supplies merge evidence.
 Repository and author identities are numeric GitHub IDs. Known repositories are
 resolved by ID, so renames refresh canonical URLs without duplicating work. Projects are bound to that ID on their first authoritative sync. Once synchronized,
 select a different repository by creating a different project. Imported work requires a complete metadata refresh before execution. Backfill is disabled by default.
+
+## Incoming pull requests
+
+PR discovery shares the GitHub sync job, import credential and project lease.
+It requires **Monitored** and the internal **Review PRs** switch, which defaults
+to off for all projects. Editing a workflow switch revokes an in-flight lease.
+Issue discovery and its enablement timestamp still depend on **Fix issues**.
+
+Discovery checks existing open PRs, including forks, regardless of the issue
+backfill cutoff or author policy. Drafts can become eligible when marked ready.
+The sync verifies the upstream repository and owner IDs and confirms membership
+and revisions on multi-page scans. It rechecks upstream metadata by ID before
+using an empty list to retire existing PRs. PRs with deleted head repositories
+are ineligible.
+
+Incomplete PR scans preserve the last review set and leave the project sync
+success timestamp unchanged. If the issue scan and its authority checks
+succeed, issue selection still uses the current issue results. A failed issue
+scan continues to block new issue claims until a complete authorized issue
+scan succeeds, even if PR discovery completes in the meantime. The shared
+retry deadline applies to the next sync for either workflow.
+
+Each review item stores the PR number and numeric identities, the branch names
+and commit SHAs for both sides, and the draft flag. Multiple changes while
+waiting update the same queue item. Verified PRs published by Vibearr are
+excluded. Discovered review candidates wait for private review, outside the
+coding runner's issue and manual claims.
 
 ## Supervisor interfaces
 
