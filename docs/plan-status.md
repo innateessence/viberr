@@ -15,3 +15,7 @@ Live selected-provider renewal and the complete two-task human-merge acceptance
 loop remain release gates. Factory execution is disabled by default, and humans
 merge every PR. See the [release contract](vibearr-mvp.md) and
 [read-only acceptance observer](factory-acceptance.md).
+
+The [MR roadmap](project-monitoring-plan.md) breaks the remaining work into
+reviewable changes for issue fixes, incoming PR reviews and scheduled project
+analysis. See the [product overview](product-overview.md) for the intended experience.

@@ -4,6 +4,10 @@ A self-hosted *arr app for coding work with Codex, Claude Code, and OpenCode.
 Vibearr imports GitHub issues, schedules isolated work, records checks and reviews,
 and delivers pull requests for a human to merge.
 
+The [product overview](docs/product-overview.md) describes three workflows
+for spare coding capacity — fixing issues, reviewing incoming PRs and finding
+high-impact problems to file as issues. Humans make every merge decision.
+
 The stack has **four persistent containers**: `app`, `postgres`, `runner`, and
 `worker`. Test databases, candidate applications and browsers run temporarily
 inside the execution worker. No Docker daemon or host checkout is available to
