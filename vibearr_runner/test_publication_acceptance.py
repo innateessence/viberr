@@ -268,6 +268,7 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
 
     def test_profiles_install_fixed_checks_without_agent_package_egress(self):
         from vibearr_executor.compact_profiles import profiles
+        from vibearr_executor.validation_profile import STDLIB_PROFILE_ID
 
         image = "sha256:" + "d" * 64
         installed, validation = profiles(image, "c" * 64)
@@ -279,7 +280,13 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
         self.assertEqual(agent.backend_secret_env, "VIBEARR_NATIVE_CONNECTION")
         self.assertEqual(agent.database_image, image)
         checks = [value for value in installed if value.phase == "validation"]
-        self.assertEqual(len(checks), len(validation.data()["required_checks"]))
+        self.assertCountEqual(
+            checks,
+            [
+                *validation.executor_profiles(),
+                *validation.for_recipe(STDLIB_PROFILE_ID).executor_profiles(),
+            ],
+        )
         self.assertTrue(
             all(
                 not value.backend_secret_env and not value.network_hosts

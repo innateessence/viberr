@@ -24,6 +24,7 @@ from vibearr_runner.policy import ExecutionPolicy
 from vibearr_runner.recovery import ReconciliationRequired
 from vibearr_runner.workspaces import Workspace, git
 from vibearr_runner.workspaces import WorkspaceManager
+from .test_native_delivery import GitHub
 
 SDK_AVAILABLE = importlib.util.find_spec("vibearr_executor") is not None
 REPOSITORY_READ = NativeGitHub.repository
@@ -35,7 +36,7 @@ if SDK_AVAILABLE:
     )
     from vibearr_executor.artifacts import pack, unpack, result_manifest
     from vibearr_executor.contracts import canonical, digest
-    from vibearr_executor.validation_profile import ValidationProfile
+    from vibearr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 
 
 class Executor:
@@ -282,7 +283,7 @@ class Queue:
     "Native lifecycle tests require the runtime extra and Git",
 )
 class NativeLifecycleTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, stdlib=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -294,7 +295,17 @@ class NativeLifecycleTests(unittest.TestCase):
         checkout = directory / "checkout"
         checkout.mkdir(parents=True)
         git(["init", "-b", "main", str(checkout)], local=True)
-        (checkout / "requirements.txt").write_bytes(b"")
+        if stdlib:
+            (checkout / "tests").mkdir()
+            (checkout / "tests" / "test_answer.py").write_text(
+                "from unittest import TestCase\n"
+                "from answer import answer\n\n"
+                "class AnswerTests(TestCase):\n"
+                "    def test_answer(self):\n"
+                "        self.assertGreater(answer, 1)\n"
+            )
+        else:
+            (checkout / "requirements.txt").write_bytes(b"")
         (checkout / "answer.py").write_text("answer = 1\n")
         git(["add", "."], checkout)
         git(
@@ -328,10 +339,15 @@ class NativeLifecycleTests(unittest.TestCase):
             "sha256:" + "b" * 64, "sha256:" + "c" * 64, hashlib.sha256(b"").hexdigest()
         )
         self.executor = Executor(self.profile)
+        selected = (
+            self.profile.for_recipe(STDLIB_PROFILE_ID) if stdlib else self.profile
+        )
+        if stdlib:
+            self.executor.profiles.extend(selected.executor_profiles())
         policy = replace(
             ExecutionPolicy(),
             runtime_profile=self.executor.agent.profile_id,
-            validation_profile=self.profile.profile_id,
+            validation_profile=selected.profile_id,
             network_hosts=self.executor.agent.network_hosts,
         )
         item = {
@@ -716,7 +732,6 @@ class NativeLifecycleTests(unittest.TestCase):
     def test_cancel_after_pause_inside_push_preflight_finishes_without_publication(
         self,
     ):
-        from .test_native_delivery import GitHub
         from vibearr_runner import processes
         from vibearr_runner.delivery import SupervisorGit
         from vibearr_runner.native_delivery import NativeDelivery
@@ -899,3 +914,105 @@ class NativeLifecycleTests(unittest.TestCase):
                 prompt.assert_not_called()
         self.assertEqual(self.state["native"]["agent"]["request"]["prompt"], frozen)
         self.assertEqual(len(self.executor.started), 1)
+
+
+@unittest.skipUnless(
+    SDK_AVAILABLE and shutil.which("git"),
+    "Native lifecycle tests require the runtime extra and Git",
+)
+class StdlibLifecycleTests(unittest.TestCase):
+    engine = NativeLifecycleTests.engine
+    advance = NativeLifecycleTests.advance
+
+    def setUp(self):
+        NativeLifecycleTests.setUp(self, stdlib=True)
+        self.stdlib = self.profile.for_recipe(STDLIB_PROFILE_ID)
+
+    def check_artifacts(self):
+        return [
+            entry["data"]
+            for entry in self.queue.artifacts
+            if entry["kind"] == "native_validation"
+        ]
+
+    def test_exact_external_candidate_reaches_delivery_after_restart(self):
+        self.advance("validation")
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.state = self.journal.load()
+        self.advance("delivery")
+
+        self.assertEqual(self.state["native"]["phase"], "delivery")
+        candidate = self.state["native"]["candidate"]
+        self.assertEqual(
+            candidate["requirements_digest"], self.stdlib.dependency_digest
+        )
+        (validation,) = self.check_artifacts()
+        self.assertEqual(validation["state"], "passed")
+        self.assertEqual(validation["profile"]["profile_digest"], self.stdlib.digest)
+        self.assertEqual(
+            validation["tree_sha"],
+            git(["rev-parse", "HEAD^{tree}"], self.workspace.checkout),
+        )
+        (check,) = validation["checks"]
+        self.assertEqual(check["id"], "unittest")
+        receipt = check["receipt"]
+        self.assertEqual(receipt["source_digest"], candidate["source_digest"])
+        manifest = self.executor.manifests[receipt["operation_id"]]
+        (fixed,) = self.stdlib.executor_profiles()
+        self.assertEqual(manifest["profile_digest"], fixed.digest)
+        self.assertEqual(manifest["network_hosts"], [])
+        self.assertEqual(fixed.database_image, "")
+        self.assertEqual(fixed.backend_secret_env, "")
+        self.assertEqual(len(self.executor.started), 2)
+
+    def test_failed_unittest_repairs_with_a_new_receipt_for_the_same_recipe(self):
+        self.executor.validation_failures = 1
+        self.advance("delivery")
+        self.assertEqual(self.state["native"]["phase"], "delivery")
+        self.assertEqual(self.state["native"]["attempt"], 1)
+        failed, passed = self.check_artifacts()
+        self.assertEqual([failed["state"], passed["state"]], ["failed", "passed"])
+        self.assertEqual(failed["profile"], passed["profile"])
+        self.assertNotEqual(failed["source_digest"], passed["source_digest"])
+        self.assertNotEqual(
+            failed["checks"][0]["receipt"]["operation_id"],
+            passed["checks"][0]["receipt"]["operation_id"],
+        )
+
+    def test_missing_checks_in_saved_session_block_delivery(self):
+        self.advance("validation")
+        self.engine().step(self.state)
+        self.state["native"]["validation"]["session"]["operations"] = []
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertEqual(self.check_artifacts(), [])
+
+    def test_profile_substitution_in_saved_session_blocks_delivery(self):
+        self.advance("validation")
+        self.engine().step(self.state)
+        self.state["native"]["validation"]["session"][
+            "profile_digest"
+        ] = self.profile.digest
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertIn("frozen recipe", self.queue.finishes[0]["error_summary"])
+        self.assertEqual(self.check_artifacts(), [])
+
+    def test_stale_receipt_fences_the_original_claim(self):
+        self.advance("validation")
+        self.engine().step(self.state)
+        operation = self.executor.started[-1]
+        receipt = self.executor.termination_receipt
+
+        def stale(identity):
+            observed = receipt(identity)
+            if identity == operation:
+                observed["manifest_digest"] = "f" * 64
+            return observed
+
+        with patch.object(self.executor, "termination_receipt", side_effect=stale):
+            with self.assertRaisesRegex(
+                ReconciliationRequired, "presence receipt differs"
+            ):
+                self.engine().step(self.state)
+        self.assertEqual(self.check_artifacts(), [])
+        self.assertEqual(self.queue.finishes, [])

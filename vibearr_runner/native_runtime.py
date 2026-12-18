@@ -8,6 +8,7 @@ def runtime_diagnostics(policy: dict, client=None, *, validation_profile=None) -
         from vibearr_executor.client import Client, ExecutorUnavailable
         from vibearr_executor.contracts import Limits, Rejected, sha256
         from vibearr_executor import SLOT_PROTOCOL_VERSION, SLOT_QUALIFICATION_VERSION
+        from .native_validation import validation_diagnostics
 
         selected = ExecutionPolicy.from_data(policy)
         executor = client or Client.from_environment()
@@ -33,29 +34,19 @@ def runtime_diagnostics(policy: dict, client=None, *, validation_profile=None) -
             for profile in capabilities.get("profiles", [])
         }
         agent = profiles.get(selected.runtime_profile)
-        validation = profiles.get(selected.validation_profile)
-        validation_document = None
-        from vibearr_executor.validation_profile import PROFILE_ID
-
-        if selected.validation_profile == PROFILE_ID:
-            from .native_validation import validation_diagnostics
-
-            diagnostic = validation_diagnostics(
-                selected, executor, validation_profile, capabilities=capabilities
-            )
-            if not diagnostic["ready"]:
-                raise ValueError(diagnostic["reason"])
-            validation_document = diagnostic["profile"]
-            first = validation_document["executor_profiles"][0]["profile_id"]
-            validation = profiles[first]
-        if (
-            not agent
-            or agent.get("phase") != "agent"
-            or not validation
-            or validation.get("phase") != "validation"
-        ):
-            raise ValueError("Selected agent/validation profiles are not installed.")
-        for profile in (agent, validation):
+        if not agent or agent.get("phase") != "agent":
+            raise ValueError("Selected agent profile is not installed.")
+        diagnostic = validation_diagnostics(
+            selected, executor, validation_profile, capabilities=capabilities
+        )
+        if not diagnostic["ready"]:
+            raise ValueError(diagnostic["reason"])
+        validation_document = diagnostic["profile"]
+        validations = [
+            profiles[entry["profile_id"]]
+            for entry in validation_document["executor_profiles"]
+        ]
+        for profile in (agent, *validations):
             sha256(profile.get("profile_digest"))
             limits = profile["limits"]
             desired = {
@@ -76,7 +67,12 @@ def runtime_diagnostics(policy: dict, client=None, *, validation_profile=None) -
             raise ValueError(
                 "Selected agent profile requires hosts outside the configured network policy."
             )
-        if validation.get("network_hosts") or validation.get("backend_secret_env"):
+        if any(
+            profile.get("phase") != "validation"
+            or profile.get("network_hosts")
+            or profile.get("backend_secret_env")
+            for profile in validations
+        ):
             raise ValueError(
                 "Installed validation profile must be offline and credential-free."
             )
@@ -85,7 +81,7 @@ def runtime_diagnostics(policy: dict, client=None, *, validation_profile=None) -
             "native_agent_ready": False,
             "binding_digest": capabilities["binding_digest"],
             "runtime_profile": agent,
-            "validation_profile": validation_document or validation,
+            "validation_profile": validation_document,
             "reason": "Installed runtime is qualified; native adapter/authentication and lifecycle diagnostics remain separate.",
         }
     except ImportError:

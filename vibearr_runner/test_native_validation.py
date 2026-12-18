@@ -19,7 +19,11 @@ SDK_AVAILABLE = importlib.util.find_spec("vibearr_executor") is not None
 if SDK_AVAILABLE:
     from vibearr_executor.artifacts import pack, unpack, result_manifest
     from vibearr_executor.contracts import Conflict, Rejected, digest
-    from vibearr_executor.validation_profile import CHECK_IDS, ValidationProfile
+    from vibearr_executor.validation_profile import (
+        CHECK_IDS,
+        STDLIB_PROFILE_ID,
+        ValidationProfile,
+    )
 
 
 @unittest.skipUnless(
@@ -356,3 +360,32 @@ class NativeValidationTests(unittest.TestCase):
                     datetime.now(timezone.utc) + timedelta(minutes=5)
                 ).isoformat(),
             )
+
+    def test_stdlib_candidate_validation_ignores_dependency_metadata(self):
+        from vibearr_runner.validation_cli import run_candidate
+
+        stdlib = self.profile.for_recipe(STDLIB_PROFILE_ID)
+        source = CandidateSource(
+            "a" * 40,
+            "b" * 40,
+            pack(
+                {
+                    "requirements.txt": (0o644, b"candidate-package==1.0\n"),
+                    "tests/test_example.py": (0o644, b"# Test fixture\n"),
+                }
+            ),
+        )
+        client = ClientFixture(stdlib)
+        report = run_candidate(client, source, stdlib)
+        self.assertIsNone(report["dependency_provenance"])
+        self.assertEqual(report["result"]["state"], "passed")
+        self.assertEqual(
+            [entry["id"] for entry in report["result"]["validation"]["checks"]],
+            ["unittest"],
+        )
+        self.assertEqual(len(client.started), 1)
+
+    def test_stdlib_session_cannot_replace_a_vibearr_policy(self):
+        with self.assertRaisesRegex(Rejected, "frozen policy"):
+            self.prepare(profile=self.profile.for_recipe(STDLIB_PROFILE_ID))
+        self.assertEqual(self.client.manifests, {})

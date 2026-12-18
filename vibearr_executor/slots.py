@@ -30,12 +30,14 @@ from .contracts import (
 )
 from .runtime import durable
 from .secret_material import contains_secret, protection_material, redact
+from .validation_profile import STDLIB_ARGV
 from .worker import terminate_children
 
 
 PROTOCOL_VERSION = 2
 RUNTIME = "compose-slot-v2"
 MAX_ARTIFACT_STORAGE = 512 * 1024**2
+BASELINE_REQUIREMENTS = Path("/opt/validation/project-requirements.txt")
 
 
 class PreparationCancellation:
@@ -379,13 +381,13 @@ class SlotRuntime:
         data = record["manifest"]
         extract((self.artifacts / data["source_digest"]).read_bytes(), self.work)
         dependency = None
-        if profile.phase == "validation":
+        if profile.phase == "validation" and profile.argv != STDLIB_ARGV:
             requirements = self.work / "requirements.txt"
-            baseline = Path("/opt/validation/project-requirements.txt")
             if (
                 requirements.exists()
-                and baseline.exists()
-                and digest(requirements.read_bytes()) != digest(baseline.read_bytes())
+                and BASELINE_REQUIREMENTS.exists()
+                and digest(requirements.read_bytes())
+                != digest(BASELINE_REQUIREMENTS.read_bytes())
             ):
                 dependency = self.dependency_artifacts.install(
                     data["run_id"], digest(requirements.read_bytes())

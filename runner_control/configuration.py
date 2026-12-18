@@ -1,13 +1,14 @@
 import hashlib
 import json
 import os
+from dataclasses import replace
 
 from django.core.exceptions import ValidationError
 from django.forms.models import model_to_dict
 from django.db import transaction
 
 from credentials.models import Credential
-from projects.models import Project
+from projects.models import Project, ValidationChecks
 from vibearr_runner.policy import ExecutionPolicy
 from vibearr_runner.native_evidence import native_evidence_contract
 from vibearr_executor import (
@@ -21,6 +22,7 @@ from .factory_configuration import effective_factory_configuration, factory_defa
 
 
 SCHEMA_VERSION = 1
+UNSUPPORTED_CHECKS_MESSAGE = "No supported checks selected for this project."
 
 
 def settings_values(saved):
@@ -188,6 +190,11 @@ def project_configuration(project, defaults, overrides, credentials):
                 }
             )
     policy = ExecutionPolicy.from_data(effective["execution_policy"])
+    if project.validation_profile:
+        policy = replace(policy, validation_profile=project.validation_profile)
+    effective["execution_policy"] = policy.to_data()
+    checks = ValidationChecks.from_policy(policy.validation_profile)
+    checks_supported = checks != ValidationChecks.UNSUPPORTED
     if policy.delivery_mode == "merge":
         errors.append(
             {
@@ -196,16 +203,25 @@ def project_configuration(project, defaults, overrides, credentials):
                 "message": "Automatic merge is disabled; select pull-request delivery for human review.",
             }
         )
+    if not checks_supported:
+        errors = [
+            {
+                "field": "validation_profile",
+                "code": "unsupported_checks",
+                "message": UNSUPPORTED_CHECKS_MESSAGE,
+            }
+        ]
     return {
         "execution_kind": "native",
-        "execution_policy": policy.to_data(),
+        "execution_policy": effective["execution_policy"],
+        "validation_profile": checks,
         "policy_digest": policy.digest,
         "delivery_contract_version": 2,
         "project_id": project.pk,
         "project_name": project.name,
         "repository_url": project.repository_url,
         "base_branch": project.base_branch,
-        "autonomous": project.issue_monitoring_enabled,
+        "autonomous": project.issue_monitoring_enabled and checks_supported,
         "monitored": project.monitored,
         "fix_issues": project.fix_issues,
         "source_policy": {
@@ -222,9 +238,9 @@ def project_configuration(project, defaults, overrides, credentials):
         "sources": sources,
         "errors": errors,
         "structurally_valid": not errors,
-        "required_capabilities": sorted(set(capabilities)),
+        "required_capabilities": sorted(set(capabilities)) if checks_supported else [],
         "execution_ready": False,
-        "native_dispatch_available": True,
+        "native_dispatch_available": checks_supported,
     }
 
 
@@ -285,6 +301,8 @@ def _configuration_document(saved):
             for field in OVERRIDE_FIELDS
             if field.endswith("credential_id") and effective[field]
         )
+        if not project["native_dispatch_available"]:
+            continue
         for stage in ("implementation",):
             backend = effective[f"{stage}_backend"]
             reference = effective[f"{stage}_credential_id"]

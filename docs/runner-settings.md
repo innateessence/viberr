@@ -74,13 +74,30 @@ the default runner; each runner's editor shows its own effective project
 configuration. Setup/validation commands are lists of strings, executed only
 inside the configured isolated task policy.
 
+Choose **Checks** on the project editor. **Vibearr** runs its installed nine-check
+recipe. **Python 3.12 unittest** discovers tests in `tests/` for standard-library
+projects, including projects with source in `src/`. The worker runs those checks
+without third-party packages. Missing or failing tests block pull request delivery.
+New projects start with **No supported checks**, which allows issue monitoring and
+sync while native work waits for a recipe. Manual queue API access stays available.
+Existing projects can keep **Use runner settings** to inherit their assigned
+runner's validation policy. The editor previews the default runner. Selecting one
+of the three explicit options applies it to every runner for that project.
+Changing the recipe invalidates preflight for future claims and prevents further
+execution or publication under an incompatible active policy.
+
+`GET /api/v1/projects/` exposes the saved selection as `validation_profile`.
+`null` indicates legacy inheritance. The runner configuration reports the effective
+selection for the authenticated runner and binds it to the claimed policy digest.
+
 `GET /api/v1/runner/configuration/` requires a runner identity bearer token, not
 the ordinary queue token. It returns `runner_configuration_id`, schema_version,
 revision, global, projects, accounts, selected credential metadata, and readiness.
 The `global` object contains the authenticated runner's settings. Project entries
 contain effective values, sources, structural errors and required capabilities.
 No secret ciphertext/plaintext is serialized. The account inventory includes
-stage defaults and every project override. There is no import-token fallback.
+stage defaults and overrides for projects with supported checks. There is no
+import-token fallback.
 
 A canonical SHA-256 revision changes with the selected runner configuration and schedule,
 project definitions, overrides and selected credential metadata/rotation timestamps.

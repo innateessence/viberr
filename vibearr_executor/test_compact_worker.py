@@ -19,6 +19,7 @@ from .contracts import Conflict, PhaseEvidenceRejected, Rejected, canonical, dig
 from .runtime import durable
 from .slot_http import SlotServer
 from .slots import SlotRuntime
+from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 from vibearr_runner.native_cli import NativeCLIAdapter
 from vibearr_runner.native_sessions import NativeSessionError
 from vibearr_runner.policy import ExecutionPolicy, default_execution_policy
@@ -111,6 +112,46 @@ class CompactWorkerTests(unittest.TestCase):
             json.loads((self.root / "validation-profile.json").read_bytes()),
             capability["validation_profile"],
         )
+
+    def test_stdlib_manifest_binds_the_installed_recipe_and_candidate_source(self):
+        parent = ValidationProfile.parse(
+            self.runtime.capabilities()["validation_profile"]
+        )
+        selected = parent.for_recipe(STDLIB_PROFILE_ID)
+        (fixed,) = selected.executor_profiles()
+        context = {
+            "schema_version": 1,
+            "kind": "validation",
+            "tree_sha": "c" * 40,
+            "source_digest": self.manifest["source_digest"],
+            "validation_profile_digest": selected.digest,
+        }
+        manifest = {
+            **self.manifest,
+            "profile_id": fixed.profile_id,
+            "profile_digest": fixed.digest,
+            "phase": fixed.phase,
+            "limits": fixed.data()["limits"],
+            "network_hosts": [],
+        }
+        for changed in (
+            {"validation_profile_digest": parent.digest},
+            {"source_digest": "d" * 64},
+            {"dependency_provenance": {}},
+        ):
+            with (
+                self.subTest(changed=tuple(changed)),
+                self.assertRaisesRegex(Rejected, "validation context differs"),
+            ):
+                content = canonical({**context, **changed})
+                uploaded = self.runtime.upload("context", content, digest(content))
+                self.runtime.prepare({**manifest, "context_digest": uploaded["sha256"]})
+        content = canonical(context)
+        uploaded = self.runtime.upload("context", content, digest(content))
+        status = self.runtime.prepare(
+            {**manifest, "context_digest": uploaded["sha256"]}
+        )
+        self.assertEqual(status["state"], "not-started")
 
     def test_connection_scope_cannot_move_to_a_new_boot(self):
         self.runtime.prepare(self.manifest)

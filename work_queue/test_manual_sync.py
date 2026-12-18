@@ -6,7 +6,7 @@ from django.urls import reverse
 
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
-from projects.models import Project
+from projects.models import Project, ValidationChecks
 
 from .import_jobs import claim_import, run_import
 from .models import ImportJob, QueueItem
@@ -57,7 +57,11 @@ class ManualSyncTests(TestCase):
             "default_branch": "main",
         }
         Project.objects.create(
-            name="Auto", repository_url=repository, monitored=True, fix_issues=True
+            name="Auto",
+            repository_url=repository,
+            monitored=True,
+            fix_issues=True,
+            validation_profile=ValidationChecks.UNSUPPORTED,
         )
         Project.objects.create(
             name="Paused",

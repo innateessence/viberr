@@ -17,7 +17,7 @@ from credentials.test_models import TEST_KEY
 from projects.models import Project
 from vibearr_executor.artifacts import pack, result_manifest
 from vibearr_executor.contracts import canonical, digest
-from vibearr_executor.validation_profile import CHECK_IDS, ValidationProfile
+from vibearr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 from vibearr_runner import native_contract as contract
 from vibearr_executor.compact_profiles import profiles as installed_profiles
 from vibearr_executor.integrated_profiles import VERSIONS
@@ -40,6 +40,8 @@ from .test_support import CONTROLLER_SECRET, provision_controller
 
 
 class NativeProtocolMixin(ConfiguredProjectMixin):
+    project_checks = ""
+
     def setUp(self):
         super().setUp()
         for selected, value in (
@@ -58,7 +60,10 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         )
         saved.save()
         Project.objects.filter(pk=self.project.pk).update(
-            github_repository_id=123, github_owner_id=456, github_default_branch="main"
+            github_repository_id=123,
+            github_owner_id=456,
+            github_default_branch="main",
+            validation_profile=self.project_checks,
         )
         self.project.refresh_from_db()
         self.runner_token = "native-protocol-runner"
@@ -91,8 +96,11 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
                 "file.py": (0o644, b"after\n"),
             }
         )
-        self.profile = ValidationProfile(
+        self.parent_profile = ValidationProfile(
             "sha256:" + "a" * 64, "sha256:" + "b" * 64, digest(b"example==1.0\n")
+        )
+        self.profile = self.parent_profile.for_recipe(
+            self.run.configuration_snapshot["execution_policy"]["validation_profile"]
         )
         self.deadline = (timezone.now() + timedelta(seconds=120)).isoformat()
         self.worker_identity = {
@@ -128,7 +136,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             content_type="application/json",
         )
 
-    def prepare_context(self):
+    def prepare_context(self, *, validation_profile=None):
         observation = {
             "repository_id": 123,
             "owner_id": 456,
@@ -161,7 +169,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             source_digest=digest(self.original),
             policy_digest=self.run.configuration_snapshot["policy_digest"],
             account=selected_account(self.run),
-            validation_profile=self.profile,
+            validation_profile=validation_profile or self.profile,
             runtime_binding_digest=self.worker_identity["binding_digest"],
             acceptance_criteria=["Pass the independent required validation checks."],
         )
@@ -312,8 +320,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             ),
         )
 
-    def complete_validation(self):
-        self.complete_agent()
+    def validation_session(self, profile):
         attempt_id = str(uuid4())
         context_hash = digest(
             canonical(
@@ -322,12 +329,12 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
                     "kind": "validation",
                     "tree_sha": self.workspace["tree_sha"],
                     "source_digest": digest(self.changed),
-                    "validation_profile_digest": self.profile.digest,
+                    "validation_profile_digest": profile.digest,
                 }
             )
         )
         operations = []
-        for name, fixed in zip(CHECK_IDS, self.profile.executor_profiles()):
+        for name, fixed in zip(profile.check_ids, profile.executor_profiles()):
             limits = {
                 key: min(value, self.session.manifest["limits"][key])
                 for key, value in fixed.limits.__dict__.items()
@@ -346,16 +353,21 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
                 "network_hosts": [],
             }
             operations.append({"id": name, "manifest": manifest})
-        session = {
+        return {
             "schema_version": 1,
             "run_id": str(self.run.pk),
             "attempt_id": attempt_id,
-            "profile": self.profile.data(),
-            "profile_digest": self.profile.digest,
+            "profile": profile.data(),
+            "profile_digest": profile.digest,
             "tree_sha": self.workspace["tree_sha"],
             "source_digest": digest(self.changed),
             "operations": operations,
         }
+
+    def prepare_validation_result(self):
+        self.complete_agent()
+        session = self.validation_session(self.profile)
+        operations = session["operations"]
         self.validation_intent = self.write(
             "native_intent",
             contract.validation_intent(
@@ -384,17 +396,19 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             "state": "passed",
             "provenance": None,
         }
+        return contract.validation_result(
+            intent_id=str(self.validation_intent.operation_id),
+            session=session,
+            operations=observed,
+            result={
+                "state": "passed",
+                "validation": contract.validation_evidence(value),
+            },
+        )
+
+    def complete_validation(self):
         self.validation = self.write(
-            "native_validation",
-            contract.validation_result(
-                intent_id=str(self.validation_intent.operation_id),
-                session=session,
-                operations=observed,
-                result={
-                    "state": "passed",
-                    "validation": contract.validation_evidence(value),
-                },
-            ),
+            "native_validation", self.prepare_validation_result()
         )
 
     def complete_delivery(self):
@@ -1329,6 +1343,131 @@ class NativeProtocolConcurrencyTests(NativeProtocolMixin, TransactionTestCase):
         self.assertEqual(
             self.run.evidence.filter(kind="native_intent").count(),
             int(responses[0] == 200),
+        )
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class UnittestRecipeProtocolTests(NativeProtocolMixin, TestCase):
+    project_checks = STDLIB_PROFILE_ID
+
+    def setUp(self):
+        super().setUp()
+        tests = (
+            b"import unittest\n\n"
+            b"class TestExample(unittest.TestCase):\n"
+            b"    def test_value(self):\n"
+            b"        from example import VALUE\n"
+            b"        self.assertEqual(VALUE, 42)\n"
+        )
+        self.original = pack(
+            {
+                "src/example.py": (0o644, b"VALUE = 43\n"),
+                "tests/test_example.py": (0o644, tests),
+            }
+        )
+        self.changed = pack(
+            {
+                "src/example.py": (0o644, b"VALUE = 42\n"),
+                "tests/test_example.py": (0o644, tests),
+            }
+        )
+
+    def artifact(self, kind, data):
+        return self.post(
+            "runner_artifact",
+            {
+                "operation_id": str(uuid4()),
+                "claim_token": str(self.claim),
+                "kind": kind,
+                "data": data,
+            },
+        )
+
+    def publication_intent(self, workspace_id):
+        return contract.delivery_intent(
+            **self.common(),
+            publication_id=str(uuid4()),
+            stage="push",
+            workspace_id=workspace_id,
+            workspace=self.workspace,
+        )
+
+    def test_context_cannot_substitute_default_recipe(self):
+        with self.assertRaisesMessage(RunConflict, "different validation recipe"):
+            self.prepare_context(validation_profile=self.parent_profile)
+
+    def test_validation_cannot_substitute_default_recipe_or_add_dependency_proof(self):
+        self.complete_agent()
+        selected = self.validation_session(self.profile)
+        alternate = self.validation_session(self.parent_profile)
+        alternate_intent = contract.validation_intent(
+            **self.common(),
+            session=alternate,
+            workspace_id=str(self.workspace_entry.operation_id),
+        )
+        response = self.artifact("native_intent", alternate_intent)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("recipe frozen", response.json()["error"])
+        forged = contract.validation_intent(
+            **self.common(),
+            session=selected,
+            workspace_id=str(self.workspace_entry.operation_id),
+        )
+        forged["data"]["provenance"] = {"build_id": str(uuid4())}
+        response = self.artifact("native_intent", forged)
+        self.assertEqual(response.status_code, 400, response.content)
+
+    def test_only_complete_bound_unittest_receipt_authorizes_publication(self):
+        passed = self.prepare_validation_result()
+        workspace_id = str(self.workspace_entry.operation_id)
+        response = self.artifact("native_intent", self.publication_intent(workspace_id))
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("Independent validation must pass", response.json()["error"])
+
+        response = self.artifact("native_validation", {**passed, "checks": []})
+        self.assertEqual(response.status_code, 400, response.content)
+
+        stale = copy.deepcopy(passed)
+        stale["checks"][0]["receipt"]["execution_identity"]["binding_digest"] = "8" * 64
+        response = self.artifact("native_validation", stale)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertFalse(self.run.evidence.filter(kind="native_validation").exists())
+
+        response = self.artifact("native_validation", passed)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([check["id"] for check in passed["checks"]], ["unittest"])
+        response = self.artifact("native_intent", self.publication_intent(workspace_id))
+        self.assertEqual(response.status_code, 200, response.content)
+
+    def test_passing_receipt_cannot_be_reused_for_a_new_workspace_record(self):
+        self.complete_validation()
+        inspection = self.write("native_workspace", self.workspace_entry.payload)
+        response = self.artifact(
+            "native_intent", self.publication_intent(str(inspection.operation_id))
+        )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn(
+            "differs from the inspected workspace/context", response.json()["error"]
+        )
+
+    def test_switching_checks_after_claim_blocks_publication_under_old_policy(self):
+        self.complete_validation()
+        original = copy.deepcopy(self.validation.payload)
+        self.project.validation_profile = self.parent_profile.profile_id
+        self.project.save(update_fields=["validation_profile"])
+
+        response = self.artifact(
+            "native_intent",
+            self.publication_intent(str(self.workspace_entry.operation_id)),
+        )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("execution policy changed", response.json()["error"])
+        self.validation.refresh_from_db()
+        self.assertEqual(self.validation.payload, original)
+        self.run.refresh_from_db()
+        self.assertEqual(
+            self.run.configuration_snapshot["execution_policy"]["validation_profile"],
+            STDLIB_PROFILE_ID,
         )
 
 

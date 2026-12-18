@@ -1,9 +1,18 @@
 from django import forms
 
-from .models import MAX_OPEN_PRS, Project
+from .models import MAX_OPEN_PRS, Project, ValidationChecks
 
 
 class ProjectForm(forms.ModelForm):
+    validation_profile = forms.ChoiceField(
+        label="Checks",
+        choices=ValidationChecks.choices,
+        required=False,
+        help_text=(
+            "Python 3.12 unittest runs tests in tests/ without third-party packages. "
+            "Projects without supported checks can still sync issues."
+        ),
+    )
     max_open_prs = forms.IntegerField(
         label="Maximum open pull requests",
         min_value=1,
@@ -15,6 +24,26 @@ class ProjectForm(forms.ModelForm):
             "Leave blank to keep the saved limit or use 1 for a new project."
         ),
     )
+
+    def __init__(self, *args, current_checks=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk and not self.instance.validation_profile:
+            field = self.fields["validation_profile"]
+            field.choices = [("", "Use runner settings"), *ValidationChecks.choices]
+            if current_checks is not None:
+                label = ValidationChecks.from_policy(current_checks).label
+                field.help_text += f" The default runner selection is {label}."
+            self.initial["validation_profile"] = ""
+        else:
+            self.initial["validation_profile"] = (
+                self.instance.validation_profile or ValidationChecks.UNSUPPORTED
+            )
+
+    def clean_validation_profile(self):
+        selected = self.cleaned_data["validation_profile"]
+        if not self.instance.pk:
+            return selected or ValidationChecks.UNSUPPORTED
+        return selected or self.instance.validation_profile
 
     def clean_max_open_prs(self):
         value = self.cleaned_data["max_open_prs"]
@@ -33,6 +62,7 @@ class ProjectForm(forms.ModelForm):
             "credential",
             "monitored",
             "fix_issues",
+            "validation_profile",
             "max_open_prs",
             "permitted_author_ids",
             "backfill_issues",
@@ -52,7 +82,7 @@ class ProjectForm(forms.ModelForm):
                 "The runner stops active issue work at its next source check. You can still submit manual tasks."
             ),
             "fix_issues": (
-                "With Monitored on, Vibearr imports GitHub issues and can work on eligible ones. "
+                "With Monitored on, Vibearr imports GitHub issues. Supported checks enable work on eligible ones. "
                 "A pull request requires passing checks, runner publication access and room under the open PR limit."
             ),
             "permitted_author_ids": "GitHub user IDs as JSON, for example [123]. Empty uses the repository owner ID.",

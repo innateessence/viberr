@@ -4,7 +4,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
-from .models import Project
+from .models import Project, ValidationChecks
 
 
 @override_settings(VIBEARR_API_TOKEN="test-token")
@@ -67,6 +67,7 @@ class ProjectAPITests(TestCase):
             "autonomous": False,
             "monitored": False,
             "fix_issues": False,
+            "validation_profile": None,
             "max_open_prs": 1,
             "github_repository_id": None,
             "github_owner_id": None,
@@ -76,6 +77,26 @@ class ProjectAPITests(TestCase):
         }
         response = self.client.get(reverse("api_projects"))
         self.assertEqual(response.json()["projects"], [expected])
+
+    def test_project_listing_exposes_explicit_checks(self):
+        self.project.validation_profile = ValidationChecks.STDLIB
+        self.project.save()
+        unsupported = Project.objects.create(
+            name="Unsupported",
+            repository_url="https://github.com/example/unsupported",
+            validation_profile=ValidationChecks.UNSUPPORTED,
+        )
+        response = self.client.get(reverse("api_projects"))
+        projects = {
+            row["id"]: row["validation_profile"] for row in response.json()["projects"]
+        }
+        self.assertEqual(
+            projects,
+            {
+                self.project.pk: ValidationChecks.STDLIB,
+                unsupported.pk: ValidationChecks.UNSUPPORTED,
+            },
+        )
 
     def test_project_listing_includes_monitoring_switches_and_legacy_value(self):
         self.project.monitored = True

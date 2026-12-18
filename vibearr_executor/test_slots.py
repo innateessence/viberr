@@ -3,12 +3,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from .artifacts import pack
 from .contracts import Conflict, Limits, Profile, Rejected, digest
+from .local_services import browser_profile
 from .slots import SlotRuntime
+from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 
 
 class SlotManifestTests(unittest.TestCase):
@@ -79,6 +81,62 @@ class SlotManifestTests(unittest.TestCase):
             self.runtime.supply_secret(
                 self.manifest["operation_id"], "private-model-key"
             )
+
+    def test_browser_installs_transferred_dependencies_and_stdlib_ignores_them(self):
+        root = Path(self.temporary.name)
+        baseline = root / "baseline-requirements.txt"
+        baseline.write_text("six==1.16.0\n")
+        requirements = b"six==1.17.0\n"
+        source = pack({"requirements.txt": (0o644, requirements)})
+        self.runtime.upload("source", source, digest(source))
+        parent = ValidationProfile(
+            self.profile.image, self.profile.image, digest(baseline.read_bytes())
+        )
+        browser = browser_profile(parent.image, self.profile.limits)
+        (stdlib,) = parent.for_recipe(STDLIB_PROFILE_ID).executor_profiles()
+        artifact = {"sha256": "b" * 64, "requirements_digest": digest(requirements)}
+        self.runtime.database = Mock()
+        self.runtime.database.prepare.return_value = "postgresql://fixture/database"
+        for profile, dependency in ((browser, artifact), (stdlib, None)):
+            with self.subTest(profile=profile.profile_id):
+                self.runtime.profiles[profile.profile_id] = profile
+                self.runtime.work = root / (profile.profile_id + "-work")
+                self.runtime.inputs = root / (profile.profile_id + "-input")
+                self.runtime.work.mkdir()
+                self.runtime.inputs.mkdir()
+                operation = str(uuid4())
+                self.runtime.prepare(
+                    {
+                        **self.manifest,
+                        "operation_id": operation,
+                        "profile_id": profile.profile_id,
+                        "profile_digest": profile.digest,
+                        "source_digest": digest(source),
+                    }
+                )
+                with (
+                    patch.object(self.runtime, "reset"),
+                    patch("vibearr_executor.slots.os.chown"),
+                    patch("vibearr_executor.slots.BASELINE_REQUIREMENTS", baseline),
+                    patch.object(
+                        self.runtime.dependency_artifacts,
+                        "install",
+                        return_value=artifact,
+                    ) as install,
+                ):
+                    environment, _ = self.runtime.prepare_phase(
+                        operation, profile, self.runtime.record(operation)
+                    )
+                if profile == browser:
+                    install.assert_called_once_with(
+                        self.manifest["run_id"], digest(requirements)
+                    )
+                else:
+                    install.assert_not_called()
+                self.assertEqual("DATABASE_URL" in environment, profile == browser)
+                self.assertEqual(
+                    self.runtime.record(operation)["dependency_artifact"], dependency
+                )
 
     def test_start_requires_current_boot_qualification(self):
         self.runtime.prepare(self.manifest)
