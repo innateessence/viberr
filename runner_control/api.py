@@ -114,7 +114,9 @@ def identity(request):
 
 @runner_api_view("POST")
 def claim(request):
-    data = read_body(request, ["run_id", "configuration_revision", "project_ids"])
+    data = read_body(
+        request, ["run_id", "configuration_revision", "project_ids", "manual_only"]
+    )
     if "project_ids" in data and data["project_ids"] is None:
         raise ValidationError(
             {"project_ids": "Send a bounded list of positive project IDs."}
@@ -128,6 +130,7 @@ def claim(request):
             run_id=run_id,
             configuration_revision=revision,
             project_ids=data.get("project_ids"),
+            manual_only=data.get("manual_only", False),
         )
         include_claim = run.state == Run.State.ACTIVE
         return JsonResponse(response_data(run, include_claim=include_claim))

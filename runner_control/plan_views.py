@@ -4,6 +4,9 @@ from django.core.paginator import Paginator
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
 
+from credentials.models import APISettings
+from work_queue.models import IssueDecision
+
 from .models import Run, RunRetention, RunnerHealth
 from .configuration import configuration_document
 from .gate_models import RunnerGateEvidence
@@ -16,6 +19,7 @@ from .plan_presentation import (
     present_global_record,
     present_gates,
     present_configuration,
+    present_configuration_payload,
 )
 from .factory_presentation import (
     ARTIFACT_PAGE_SIZE,
@@ -49,12 +53,37 @@ def history(request):
         runs = runs.filter(state=status)
     page = Paginator(runs, 25).get_page(request.GET.get("page"))
     page.object_list = [present_run(run) for run in prepare_factory_runs(page)]
+    decisions = IssueDecision.objects.none()
+    if not status:
+        decisions = IssueDecision.objects.select_related("item__project").only(
+            "reason", "created_at", "item__project__name", "item__issue_number"
+        )
+    decision_page = Paginator(decisions, 5).get_page(request.GET.get("issue_page"))
+    if decision_page:
+        configuration = configuration_document()
+        import_reference = (
+            APISettings.objects.filter(pk=1)
+            .values_list("github_credential_id", flat=True)
+            .first()
+        )
+        if import_reference:
+            configuration["credentials"].append({"id": import_reference})
+        names, _ = present_configuration_payload(
+            configuration, [decision.item.project.name for decision in decision_page]
+        )
+        if names is None:
+            names = [
+                f"Project {decision.item.project_id}" for decision in decision_page
+            ]
+        for decision, name in zip(decision_page, names):
+            decision.project_name = name
     response = render(
         request,
         "runner_control/plan_history.html",
         {
             "runs": page,
             "page": page,
+            "decision_page": decision_page,
             "state_filter": status,
             "states": Run.State.choices,
         },

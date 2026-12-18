@@ -1,7 +1,16 @@
-<section class="panel plan-section" aria-label="Factory rounds and evidence">
-  <h2>Factory rounds and evidence</h2>
+<section class="panel plan-section" aria-labelledby="role-evidence-heading">
+  <h2 id="role-evidence-heading">{% if run.factory.intake_only %}Issue intake evidence{% else %}Factory rounds and evidence{% endif %}</h2>
   {% include "runner_control/_factory_summary.html" %}
-  {% if not run.factory.present %}<p>No factory artifacts were saved for this attempt. Legacy run evidence remains below.</p>{% endif %}
+  {% if run.native_outcome == 'needs_info' or run.native_outcome == 'rejected' %}
+    {% with intake=run.factory.intake_report %}
+      {% if intake.rationale %}
+        <h3>Intake decision</h3>
+        <p>{{ intake.rationale }}</p>
+        {% if intake.questions %}<ul>{% for question in intake.questions %}<li>{{ question }}</li>{% endfor %}</ul>{% endif %}
+      {% endif %}
+    {% endwith %}
+  {% endif %}
+  {% if not run.factory.present %}{% if run.factory.intake_only %}<p>No intake result was saved for this attempt.</p>{% else %}<p>No factory artifacts were saved for this attempt. Legacy run evidence remains below.</p>{% endif %}{% endif %}
   {% if factory_error %}<p role="status">{{ factory_error }}</p>{% endif %}
   {% for artifact in factory_artifacts %}
   <details>
@@ -21,7 +30,7 @@
     {% endif %}
   </details>
   {% empty %}{% if run.factory.present and not factory_error %}<p>No artifacts on this page.</p>{% endif %}{% endfor %}
-  <nav class="pagination" aria-label="Factory artifact pages">
+  <nav class="pagination" aria-label="{% if run.factory.intake_only %}Intake artifact pages{% else %}Factory artifact pages{% endif %}">
     {% if factory_artifacts.has_previous %}<a href="?factory_page={{ factory_artifacts.previous_page_number }}&amp;context_page={{ contexts.number }}&amp;plan_page={{ plans.number }}&amp;page={{ evidence_page.number }}">Newer artifacts</a>{% endif %}
     <span>Artifact page {{ factory_artifacts.number }} of {{ factory_artifacts.paginator.num_pages }}</span>
     {% if factory_artifacts.has_next %}<a href="?factory_page={{ factory_artifacts.next_page_number }}&amp;context_page={{ contexts.number }}&amp;plan_page={{ plans.number }}&amp;page={{ evidence_page.number }}">Older artifacts</a>{% endif %}

@@ -141,6 +141,7 @@ button:hover, .button-filter:hover, .button-secondary:hover { background: var(--
 .credentials-table { min-width: 680px; }
 .history-table { min-width: 850px; }
 .history-table .icon { width: 12px; height: 12px; }
+.issue-decisions { margin-bottom: 20px; }
 .cell-title { font-weight: 600; }
 .cell-note { display: block; margin-top: 5px; font-size: 11px; color: var(--muted); font-weight: 400; overflow-wrap: anywhere; }
 .cell-note a { color: var(--muted) !important; }

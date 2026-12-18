@@ -600,6 +600,23 @@ class FactoryRecoveryTests(unittest.TestCase):
         self.assertEqual(self.recovery.budget.data["total"], 35)
         self.assertEqual(self.recovery.data["operations"][identity]["state"], "exited")
 
+    def test_native_cleanup_charges_interrupted_ordinary_intake(self):
+        from vibearr_runner.native_lifecycle import NativeLifecycle
+
+        self.native.snapshot["issue_intake_required"] = True
+        self.native.snapshot["effective"] = {"factory": {"enabled": False}}
+        identity = self.prepare("intake")
+        self.dispatch(identity)
+        self.clock.now += 35
+        self.native.state = self.journal.load()
+        self.native.native = self.native.state["native"]
+
+        NativeLifecycle.stop_resources(self.native)
+        self.assertEqual(self.native.executor.stopped, [identity])
+        self.assertEqual(self.native.state["budgets"][self.native.run_id]["total"], 35)
+        operation = self.native.native["factory"]["recovery"]["operations"][identity]
+        self.assertEqual(operation["state"], "exited")
+
     def test_interruption_before_terminal_accounting_keeps_original_operation_pending(
         self,
     ):

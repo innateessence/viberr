@@ -9,6 +9,7 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
 
 from projects.validators import normalize_repository_url
+from vibearr_runner.issue_references import referenced_issues
 
 
 class GitHubAPIError(Exception):
@@ -106,7 +107,9 @@ def repository_metadata(repository_url, token, repository_id=None):
 
 
 @sensitive_variables()
-def repository_issues(repository_url, token, *, etags=None, before_page=None):
+def repository_issues(
+    repository_url, token, *, etags=None, before_page=None, competing_pulls=None
+):
     path = urlsplit(normalize_repository_url(repository_url)).path.removesuffix(".git")
     page = 1
     while True:
@@ -126,30 +129,79 @@ def repository_issues(repository_url, token, *, etags=None, before_page=None):
         issues, headers = github_read(
             f"/repos{path}/issues?{query}", token, cached.get("etag", "")
         )
-        if issues is None:
+        not_modified = issues is None
+        if not_modified:
             if "issues" not in cached:
                 raise GitHubAPIError(
                     "GitHub returned an uncached conditional response."
                 )
             issues = cached["issues"]
-        if not isinstance(issues, list):
+        if not isinstance(issues, list) or len(issues) > 100:
             raise GitHubAPIError("GitHub returned an invalid issue list.")
+        has_next = (
+            len(issues) == 100
+            or 'rel="next"' in headers.get("link", "")
+            or (not_modified and cached.get("has_next", False))
+        )
         for issue in issues:
             if not isinstance(issue, dict):
                 raise GitHubAPIError("GitHub returned an invalid issue.")
-            if "pull_request" not in issue:
+            if "pull_request" in issue:
+                if competing_pulls is not None:
+                    collect_pull_references(repository_url, issue, competing_pulls)
+            else:
                 yield issue_data(issue)
         if etags is not None:
             etags[key] = {
                 "etag": headers.get("etag", cached.get("etag", "")),
                 "issues": issues,
+                "has_next": has_next,
             }
-        if len(issues) < 100:
+        if not has_next:
             return
         page += 1
 
 
-def issue_data(issue):
+def collect_pull_references(repository_url, pull, competing_pulls):
+    if not isinstance(pull, dict) or pull.get("state") not in ("open", "closed"):
+        raise GitHubAPIError("GitHub returned incomplete pull request evidence.")
+    if pull["state"] == "closed":
+        return
+    number = pull.get("number")
+    title = pull.get("title")
+    body = pull.get("body")
+    if (
+        type(number) is not int
+        or not 0 < number < 2**63
+        or not isinstance(title, str)
+        or "body" not in pull
+        or (body is not None and not isinstance(body, str))
+    ):
+        raise GitHubAPIError("GitHub returned incomplete pull request evidence.")
+    for issue_number in referenced_issues(repository_url, f"{title}\n{body or ''}"):
+        competing_pulls.setdefault(issue_number, set()).add(number)
+
+
+@sensitive_variables()
+def open_pull_references(repository_url, token):
+    path = urlsplit(normalize_repository_url(repository_url)).path.removesuffix(".git")
+    refs = {}
+    for page in range(1, 11):
+        pulls, headers = github_read(
+            f"/repos{path}/pulls?state=open&sort=created&direction=asc&per_page=100&page={page}",
+            token,
+        )
+        if not isinstance(pulls, list) or len(pulls) > 100:
+            raise GitHubAPIError("GitHub returned an invalid pull request list.")
+        for pull in pulls:
+            collect_pull_references(repository_url, pull, refs)
+        links = headers.get("link", "")
+        if 'rel="next"' not in links and (len(pulls) < 100 or links):
+            return refs
+    raise GitHubAPIError("Open pull requests exceed the pagination limit.")
+
+
+def issue_data(issue, *, require_assignees=False):
     number = issue.get("number")
     title = issue.get("title")
     body = issue.get("body")
@@ -168,6 +220,20 @@ def issue_data(issue):
         author = issue["user"]["id"]
         login = issue["user"]["login"]
         labels = [label["name"] for label in issue["labels"]]
+        assignees = (
+            issue["assignees"] if require_assignees else issue.get("assignees", [])
+        )
+        assignee = issue.get("assignee")
+        if not isinstance(assignees, list):
+            raise ValueError
+        assigned_users = [*assignees, assignee] if assignee is not None else assignees
+        if not all(
+            isinstance(entry, dict)
+            and type(entry.get("id")) is int
+            and 0 < entry["id"] < 2**63
+            for entry in assigned_users
+        ):
+            raise ValueError
         created = issue["created_at"]
         updated = issue["updated_at"]
         dates = [parse_datetime(value) for value in (created, updated)]
@@ -192,13 +258,25 @@ def issue_data(issue):
         author_id=author,
         author_login=login,
         labels=labels,
+        assigned=bool(assigned_users),
         created_at=created,
         updated_at=updated,
     )
-    result["revision"] = hashlib.sha256(
-        json.dumps(issue, sort_keys=True).encode()
-    ).hexdigest()
+    result["revision"] = issue_revision(result)
+    result["revision_version"] = 2
     return result
+
+
+def issue_revision(data):
+    fields = {
+        key: data[key]
+        for key in ("number", "title", "body", "state", "issue_id", "author_id")
+    }
+    fields["assigned"] = data.get("assigned", False)
+    fields["labels"] = sorted(set(data["labels"]))
+    for key in ("created_at", "updated_at"):
+        fields[key] = parse_datetime(data[key]).astimezone(timezone.utc).isoformat()
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
 def read_issue(project, number, token, *, repository=None):
@@ -213,7 +291,7 @@ def read_issue(project, number, token, *, repository=None):
     data, _ = github_read(f"/repos{path}/issues/{number}", token)
     if not isinstance(data, dict) or "pull_request" in data:
         raise GitHubAPIError("GitHub returned invalid issue context.")
-    return issue_data(data)
+    return issue_data(data, require_assignees=True)
 
 
 def issue_comments(project, number, token, *, repository=None):

@@ -199,8 +199,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             "attempt": 0,
         }
 
-    def prepare_agent(self):
-        self.prepare_context()
+    def ordinary_intent(self):
         profiles, _ = installed_profiles(
             "sha256:" + "f" * 64, digest(b"example==1.0\n")
         )
@@ -220,7 +219,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             "deadline": self.deadline,
             "network_hosts": list(fixed.network_hosts),
         }
-        self.session = NativeSession(
+        session = NativeSession(
             "codex",
             VERSIONS["codex"],
             selected_account(self.run),
@@ -230,10 +229,13 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             manifest,
             self.worker_identity,
         )
-        self.agent_intent = self.write(
-            "native_intent",
-            contract.agent_intent(**self.common(), session=self.session),
-        )
+        return contract.agent_intent(**self.common(), session=session)
+
+    def prepare_agent(self):
+        self.prepare_context()
+        intent = self.ordinary_intent()
+        self.session = NativeSession.from_data(intent["data"]["session"])
+        self.agent_intent = self.write("native_intent", intent)
         self.intent_ids.append(str(self.agent_intent.operation_id))
 
     def observed(self, operation_id, original, changed, exit_code=0):
@@ -501,6 +503,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
     def test_native_context_and_plan_need_no_approval_or_research(self):
         self.prepare_agent()
         self.assertEqual(self.run.configuration_snapshot["execution_kind"], "native")
+        self.assertNotIn("issue_intake_required", self.run.configuration_snapshot)
         self.assertEqual(
             self.run.contexts.get().document["source"], self.run.source_snapshot
         )

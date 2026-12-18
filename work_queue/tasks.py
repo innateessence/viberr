@@ -11,6 +11,7 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings, Credential
 from projects.models import Project
+from runner_control.settings_models import RunnerSettings
 
 from .github import GitHubAPIError, repository_issues, repository_metadata
 from .models import QueueItem
@@ -18,45 +19,73 @@ from .services import (
     claim_auto_sync,
     import_issue,
     accept_repository_observation,
+    reconcile_issue_selection,
     repository_authority_state,
     verify_repository_authority,
     verify_sync_lease,
 )
 
 logger = logging.getLogger(__name__)
+SKIPPED = {"projects": 0, "created": 0, "failed": 0, "skipped": True}
+
+
+def import_credential_is_current(saved, credential):
+    return APISettings.objects.filter(
+        pk=saved.pk,
+        github_credential_id=credential.pk,
+        github_credential__secret_version=credential.secret_version,
+        github_credential__revoked_at__isnull=True,
+        github_credential__deleted_at__isnull=True,
+    ).exists()
+
+
+def verify_import_credential(saved, credential, *, lock=False):
+    if lock:
+        # Selection, rotation, and deletion use the same settings lock.
+        RunnerSettings.objects.select_for_update().get(pk=1)
+    if not import_credential_is_current(saved, credential):
+        raise GitHubAPIError(
+            "The selected GitHub import credential changed or was revoked."
+        )
 
 
 @sensitive_variables()
 def import_auto_issues(scheduled=False, checkpoint=None):
-    saved = APISettings.objects.select_related("github_credential").filter(pk=1).first()
-    credential = saved.github_credential if saved else None
-    if credential is None:
-        logger.info(
-            "Auto issue import skipped: select a GitHub API credential in Settings."
+    with transaction.atomic():
+        RunnerSettings.objects.select_for_update().filter(pk=1).first()
+        saved = (
+            APISettings.objects.select_related("github_credential").filter(pk=1).first()
         )
-        return {"projects": 0, "created": 0, "failed": 0, "skipped": True}
-    if (
-        credential.provider != Credential.Provider.GITHUB
-        or credential.kind != Credential.Kind.TOKEN
-    ):
-        logger.error(
-            "Auto issue import skipped: the selected credential must be a GitHub token."
-        )
-        return {"projects": 0, "created": 0, "failed": 0, "skipped": True}
-    try:
-        token = credential.get_secret()["secret"]
-    except (ImproperlyConfigured, ValidationError):
-        logger.error(
-            "Auto issue import skipped: unable to decrypt the selected credential."
-        )
-        return {"projects": 0, "created": 0, "failed": 0, "skipped": True}
-    if scheduled and not claim_auto_sync(saved):
-        return {"projects": 0, "created": 0, "failed": 0, "skipped": True}
+        credential = saved.github_credential if saved else None
+        if credential is None or credential.revoked_at or credential.deleted_at:
+            logger.info(
+                "Auto issue import skipped: select an available GitHub API credential in Settings."
+            )
+            return SKIPPED.copy()
+        if (
+            credential.provider != Credential.Provider.GITHUB
+            or credential.kind != Credential.Kind.TOKEN
+        ):
+            logger.error(
+                "Auto issue import skipped: the selected credential must be a GitHub token."
+            )
+            return SKIPPED.copy()
+        try:
+            token = credential.get_secret()["secret"]
+        except (ImproperlyConfigured, ValidationError):
+            logger.error(
+                "Auto issue import skipped: unable to decrypt the selected credential."
+            )
+            return SKIPPED.copy()
+        if scheduled and not claim_auto_sync(saved):
+            return SKIPPED.copy()
     result = {"projects": 0, "created": 0, "failed": 0, "skipped": False}
     monitored = Project.objects.filter(monitored=True, fix_issues=True)
     for project in monitored.iterator():
         if checkpoint is not None:
             checkpoint()
+        if not import_credential_is_current(saved, credential):
+            break
         now = timezone.now()
         available = Q(sync_lock_until__isnull=True) | Q(sync_lock_until__lte=now)
         ready = Q(sync_not_before__isnull=True) | Q(sync_not_before__lte=now)
@@ -71,6 +100,7 @@ def import_auto_issues(scheduled=False, checkpoint=None):
         owned = monitored.filter(pk=project.pk, sync_lock_token=lock)
         expected_authority = repository_authority_state(project)
         try:
+            verify_import_credential(saved, credential)
             repository = repository_metadata(
                 project.repository_url, token, project.github_repository_id
             )
@@ -82,6 +112,7 @@ def import_auto_issues(scheduled=False, checkpoint=None):
             ):
                 raise GitHubAPIError("Repository identity changed.")
             with transaction.atomic():
+                verify_import_credential(saved, credential, lock=True)
                 current = Project.objects.select_for_update().get(pk=project.pk)
                 verify_sync_lease(current, lock)
                 verify_repository_authority(current, expected_authority)
@@ -99,10 +130,12 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 )
             expected_authority = repository_authority_state(project)
             etags = project.sync_etags.copy()
+            competing_pulls = {}
 
             def renew_sync_lease():
                 if checkpoint is not None:
                     checkpoint()
+                verify_import_credential(saved, credential)
                 observed_at = timezone.now()
                 if not owned.filter(sync_lock_until__gt=observed_at).update(
                     sync_lock_until=observed_at + timedelta(minutes=10)
@@ -110,23 +143,32 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                     raise GitHubAPIError("Project synchronization lease expired.")
 
             for issue in repository_issues(
-                project.repository_url, token, etags=etags, before_page=renew_sync_lease
+                project.repository_url,
+                token,
+                etags=etags,
+                before_page=renew_sync_lease,
+                competing_pulls=competing_pulls,
             ):
                 if checkpoint is not None:
                     checkpoint()
-                result["created"] += int(
-                    import_issue(
-                        project=project,
-                        sync_lock_token=lock,
-                        expected_authority=expected_authority,
-                        repository_id=repository["repository_id"],
-                        **issue,
+                with transaction.atomic():
+                    verify_import_credential(saved, credential, lock=True)
+                    result["created"] += int(
+                        import_issue(
+                            project=project,
+                            sync_lock_token=lock,
+                            expected_authority=expected_authority,
+                            repository_id=repository["repository_id"],
+                            **issue,
+                        )
                     )
-                )
             with transaction.atomic():
+                verify_import_credential(saved, credential, lock=True)
                 current = Project.objects.select_for_update().get(pk=project.pk)
                 verify_sync_lease(current, lock)
                 verify_repository_authority(current, expected_authority)
+                current.sync_error = ""
+                reconcile_issue_selection(current, competing_pulls)
                 owned.update(
                     sync_success_at=timezone.now(),
                     sync_etags=etags,
@@ -155,9 +197,12 @@ def import_auto_issues(scheduled=False, checkpoint=None):
             )
         result["projects"] += 1
     if result["projects"] and not result["failed"]:
-        APISettings.objects.filter(pk=saved.pk).update(
-            last_auto_sync_success_at=timezone.now()
-        )
+        with transaction.atomic():
+            RunnerSettings.objects.select_for_update().get(pk=1)
+            if import_credential_is_current(saved, credential):
+                APISettings.objects.filter(pk=saved.pk).update(
+                    last_auto_sync_success_at=timezone.now()
+                )
     logger.info(
         "Issue sync finished. Projects synced: %s. New items: %s. Failed projects: %s.",
         result["projects"],

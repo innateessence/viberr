@@ -31,6 +31,24 @@ require enabled, unpaused execution and structurally valid project configuration
 one invalid project cannot prevent claims for another valid project. Generic
 manual clients do not need native backend configuration.
 
+Once those source rules pass, a GitHub issue waits if it already has active work
+in Vibearr, has an assignee, or is labeled `in progress`, `in-progress`,
+`duplicate`, `question`, `design`, `needs design` or `needs-design`. An open PR
+that names the issue in its title or body also blocks selection, including drafts.
+Vibearr recognizes `#123`, `owner/repository#123` and GitHub issue links for the
+same repository. **History** records the issue number and reason for each such
+skip. Repeated observations of the same issue revision and reason share one
+entry. Issue edits, assignment changes and PR closure or edits can remove the
+block for queued issues at the next successful sync.
+
+New native issue attempts run qualified read-only intake before creating a task
+branch or starting implementation. Intake assesses clarity, scope and signs of
+duplicate work. History retains the accepted criteria or the reason intake asks
+for information or rejects the work. A changed issue can be queued again after
+either intake outcome once current selection checks pass. Other failures use the
+explicit retry flow and delivered work retains its result. An older retained
+attempt with no saved revision information needs an explicit retry.
+
 Write dependencies and an optional branch on separate issue-body lines:
 
 ```text
@@ -58,11 +76,19 @@ Both scheduled imports and **Sync issues now** require **Monitored** and
 **Fix issues** to be on. **Sync issues now** queues an import without waiting for
 the normal interval. It respects project leases and provider backoff.
 
+Import evaluates competing PRs from the same paginated GitHub issue feed. It
+applies competition changes after the full scan succeeds. The selected Settings
+credential must still be current before every page and before provider results
+are saved. Revocation, rotation or a selection change stops that sync. The next
+attempt uses the current selected credential.
+
 Both scheduled and manual synchronization move queued issues to Closed when
 GitHub reports them closed. They remain in All work and the Closed filter, but
 leave the queued count and filter. Issues first discovered closed use the same
-status. Reopening these unexecuted issues queues them again; running, succeeded,
-and failed work keep their execution status and history. Closure never supplies merge evidence.
+status. Reopening an unexecuted issue queues it again. After an ordinary failure,
+reopening still requires an explicit retry. A reopened issue with a changed
+revision can be reconsidered after a `needs_info` or `rejected` intake verdict
+once it passes current selection checks. Closure never supplies merge evidence.
 
 Repository and author identities are numeric GitHub IDs. Known repositories are
 resolved by ID, so renames refresh canonical URLs without duplicating work. Projects are bound to that ID on their first authoritative sync. Once synchronized,
@@ -73,32 +99,52 @@ select a different repository by creating a different project. Imported work req
 `work_queue.services.source_wait_reason(item)` is the shared source policy.
 `claimable_items()` supplies ordered candidates; `claim_item()` reloads and checks
 policy under project/item locks. Imports and merge-evidence writes share the
-project lock. Stale claims cannot win a changed eligibility check.
+project lock. Stale claims cannot win a changed eligibility check. The generic
+HTTP claim endpoint serves manual work. Imported issues use native runner claims
+with the frozen intake requirement.
 
 `QueueItem.source_metadata` holds current upstream metadata. `source_snapshot`
 holds claim-time title/body, repository/issue identity, revision, and metadata.
 Title/body and the snapshot remain unchanged while running. Closed/held syncs
-request cancellation on active runs; reopening never requeues succeeded or failed work.
+request cancellation on active runs. Delivered work retains its outcome.
 Explicit retries retain branch/repository/base identity and capture the latest
 saved source instructions in a new attempt.
 
-The authenticated endpoint is:
+The authenticated source endpoint accepts this request for an initial refresh.
 
 ```text
 POST /api/v1/runner/runs/<run_id>/source/refresh/
-{"claim_token": "<UUID>"}
+{"claim_token": "<UUID>", "mode": "initial"}
 ```
 
-It uses the owned run's selected issue credential, never the import credential.
-It re-reads the issue and bounded paginated comments before initial launch,
-checks source policy and ownership again, and returns `source_snapshot`. Comments
-are saved on the first successful refresh and remain immutable afterward.
-A 503 means fresh context is unavailable and launch must wait; 400 reports changed
-source/eligibility; 409 reports ownership/cancellation conflict. Changes between
-claim and initial launch require an explicit retry. The supervisor must call this before launching an agent and honor cancellation at later checkpoints. The Python
-service is `refresh_issue_for_launch(item_id, claim_token, token, runner=None, run_id=None)` with keyword
-arguments. Owned runs must supply their runner and run ID. The HTTP request shape is unchanged. API failures never authorize launch using stale data. Base SHA, model,
-validation profile, and effective policy belong in the immutable run context alongside this source snapshot.
+The endpoint uses the owned run's selected issue credential. Imports use the
+separate Settings credential.
+New native issue attempts require `mode`. Use `initial` before the first native
+intent. The server re-reads the issue and bounded paginated comments, checks
+source policy and ownership, and returns `source_snapshot`. The first successful
+refresh freezes the comments. Use `continuation` after a native intent is
+registered. It rechecks current issue instructions and eligibility and returns
+the frozen discussion. Legacy runs and manual work also support requests that
+send only `claim_token`.
+
+A new automated attempt also checks live open PRs with that credential before
+intake and at source checkpoints through the first delivery intent. Once delivery
+has started, the runner can reconcile its own PR using the existing delivery
+checks. The issue revision uses normalized provider fields shared by list and
+detail responses, including the GitHub update timestamp for discussion changes.
+An assignment or competing PR first discovered during launch refresh blocks the
+claimed attempt. Use an explicit retry once the issue is clear to work on.
+
+A 503 means fresh context is unavailable and launch must wait. A 400 reports a
+source or eligibility change. A 409 reports an ownership conflict or cancellation.
+Changes between claim and initial launch require an explicit retry. The
+supervisor must refresh source before launching an agent and honor cancellation
+at later checkpoints.
+The Python service is `refresh_issue_for_launch(item_id, claim_token, token, runner=None, run_id=None, mode=None)`.
+Call it with keyword arguments and supply `runner` and `run_id` for owned runs.
+Launch requires a successful fresh read. Base SHA, model, validation profile,
+and effective policy belong in the immutable run context alongside the source
+snapshot.
 
 Only trusted provider reconciliation may call the keyword-only service:
 
@@ -132,7 +178,8 @@ Lock ordering is controller and runner identity (for owned transitions),
 settings/credentials (when needed), projects by ID, queue items by ID, then run
 updates. Source refresh fetches without locks, then rechecks its original runner,
 controller proof, run, credential selection, and claim before applying anything.
-Import only takes project/item locks and never acquires settings afterward.
+Import takes the settings lock before applying a provider response and releases
+it before requesting the next provider page.
 Requeue takes project/item locks before updating runs to avoid an inversion with
 source cancellation. Real PostgreSQL tests overlap imports with runner claims
 and provider refresh with requeue under bounded statement timeouts.

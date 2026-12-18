@@ -54,6 +54,7 @@ class QueueItem(models.Model):
     issue_updated_at = models.DateTimeField(null=True, blank=True, editable=False)
     issue_revision = models.CharField(max_length=64, blank=True, editable=False)
     issue_synced_at = models.DateTimeField(null=True, blank=True, editable=False)
+    competing_pulls = models.JSONField(default=list, blank=True, editable=False)
     source_metadata = models.JSONField(default=dict, blank=True, editable=False)
     source_snapshot = models.JSONField(default=dict, blank=True, editable=False)
     requested_branch = models.CharField(max_length=200, blank=True, editable=False)
@@ -124,6 +125,22 @@ class QueueItem(models.Model):
 
     def __str__(self):
         return self.title
+
+
+class IssueDecision(models.Model):
+    item = models.ForeignKey(QueueItem, on_delete=models.PROTECT)
+    revision = models.CharField(max_length=64)
+    reason = models.CharField(max_length=200)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["item", "revision", "reason"],
+                name="unique_issue_selection_decision",
+            )
+        ]
 
 
 class ImportJob(models.Model):

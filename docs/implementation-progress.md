@@ -9,8 +9,8 @@ Live acceptance and deployment remain separate.
 | --- | --- | --- | --- | --- |
 | 01 | Simplify Coding Runners | — | Done | `feature/mr-01-runner-settings` · `aa077e8` |
 | 02 | Separate monitoring from issue fixes | — | Done | `feature/mr-02-monitoring` · `a4591fb` |
-| 03 | Make Projects the home screen | 02 | Done | `feature/mr-03-projects` |
-| 04 | Select actionable issues | 02 | Pending | — |
+| 03 | Make Projects the home screen | 02 | Done | `feature/mr-03-projects` · `8f48156` |
+| 04 | Select actionable issues | 02 | Done | `feature/mr-04-issue-selection` |
 | 05 | Track and limit outgoing PRs | 04 | Pending | — |
 | 06 | Validate a second codebase | — | Pending | — |
 | 07 | Publish via a fork | 05, 06 | Pending | — |
@@ -72,6 +72,25 @@ Sol approved the revised navigation, bookmark and error handling. Astra
 approved the complete diff and captures. Publication still requires passing
 checks and a runner with GitHub access.
 
+### MR 04 · Check issue suitability before creating a task branch
+
+Apply work_queue.0002_issue_selection for competing PRs and deduplicated
+skip reasons. Preserve source rules and reconsider revised intake decisions.
+Require qualified read-only intake before the first build. Generic HTTP claims
+serve manual tasks. Run qualify-roles on every new qualified worker boot.
+
+Docker passed 1,110 application tests, migrations, Django, Black, Ruff and
+mypy. Portable suites ran 1,030 runner and 379 executor tests with 23 skips.
+All 222 final focused runner tests passed. The disposable worker passed
+restart, read-only intake and credential isolation checks. Chromium verified
+[History](screenshots/issue-selection/history-desktop.png) and
+[mobile decisions](screenshots/issue-selection/intake-mobile.png).
+
+Both Sol reviews and Astra's final review passed after corrections for
+late competition, model selection, receipt validation, retention and retries.
+Matching uses explicit references and bounded reads. Older purged issues
+without a saved revision and late conflicts after claim need explicit retry.
+
 ## Handoff
 
-Next is MR 04, including a check for revoked import credentials found during MR 03 review. Preserve the local Compose edit.
+MR 05 will add per-project PR limits and fresh publication checks to the existing delivery journal and observation loop. Preserve the local Compose edit.

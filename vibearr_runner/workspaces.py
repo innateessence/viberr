@@ -153,6 +153,41 @@ class Workspace:
             raise WorkspaceError("Workspace base revision changed.")
         return content_digest(self.checkout)
 
+    def start_task_branch(self):
+        ref = git(["rev-parse", "--symbolic-full-name", "HEAD"], self.checkout)
+        revision = git(["rev-parse", "HEAD"], self.checkout)
+        if revision != self.base_revision or ref not in {
+            "HEAD",
+            "refs/heads/" + self.branch_name,
+        }:
+            raise WorkspaceError(
+                "Accepted issue checkout differs from its inspected base."
+            )
+        if ref != "HEAD":
+            return
+        existing = git(
+            ["branch", "--list", "--format=%(objectname)", "--", self.branch_name],
+            self.checkout,
+        )
+        if existing:
+            if existing != self.base_revision:
+                raise WorkspaceError(
+                    "The local task branch differs from its inspected base."
+                )
+            git(["checkout", self.branch_name, "--"], self.checkout)
+            return
+        git(
+            [
+                "checkout",
+                "--no-track",
+                "-b",
+                self.branch_name,
+                self.base_revision,
+                "--",
+            ],
+            self.checkout,
+        )
+
 
 class WorkspaceManager:
     def __init__(
@@ -171,7 +206,7 @@ class WorkspaceManager:
             trusted_local_root.resolve() if trusted_local_root else None
         )
 
-    def prepare(self, run_id: str, item: dict) -> Workspace:
+    def prepare(self, run_id: str, item: dict, *, detached=False) -> Workspace:
         workspace_id = str(UUID(run_id))
         repository = item["repository_url"]
         base = item["base_branch"]
@@ -278,12 +313,15 @@ class WorkspaceManager:
                 raise WorkspaceError(
                     "An existing remote task branch requires publication reconciliation."
                 )
-            start = "refs/remotes/origin/" + (branch if existing else resolved)
-            current = git(["symbolic-ref", "--short", "HEAD"], checkout)
-            if current == branch:
-                git(["checkout", branch, "--"], checkout)
+            if detached:
+                git(["checkout", "--detach", revision], checkout)
             else:
-                git(["checkout", "--no-track", "-b", branch, start, "--"], checkout)
+                start = "refs/remotes/origin/" + (branch if existing else resolved)
+                current = git(["symbolic-ref", "--short", "HEAD"], checkout)
+                if current == branch:
+                    git(["checkout", branch, "--"], checkout)
+                else:
+                    git(["checkout", "--no-track", "-b", branch, start, "--"], checkout)
             workspace = Workspace(
                 workspace_id, repository, base, resolved, revision, branch, directory
             )
