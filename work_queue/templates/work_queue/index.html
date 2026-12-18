@@ -49,6 +49,9 @@
         <tr>
           <td><span class="status-pill status-{{ item.status }}">{{ item.get_status_display }}</span>{% if item.waiting_reason or item.runner_wait_reason %}<span class="cell-note warning-text">Waiting</span>{% endif %}</td>
           <td>
+            {% if item.review_title %}
+            {% if item.review_url %}<a class="cell-title" href="{{ item.review_url }}" target="_blank" rel="noopener noreferrer">{{ item.review_title }}</a>{% else %}<span class="cell-title">{{ item.review_title }}</span>{% endif %}
+            {% else %}
             <details class="item-details"><summary>{{ item.title }}</summary><div class="task-context">
               {% if item.instructions %}<p class="item-instructions">{{ item.instructions }}</p>{% else %}<p class="field-hint">No instructions provided.</p>{% endif %}
               {% if item.error_summary %}<p class="field-error">{{ item.error_summary }}</p>{% endif %}
@@ -58,6 +61,7 @@
             </div></details>
             <span class="cell-note">{% if item.issue_number %}<a href="{{ item.issue_repository|slice:':-4' }}/issues/{{ item.issue_number }}" target="_blank" rel="noopener noreferrer">{{ item.get_source_display }} #{{ item.issue_number }}</a> · {{ item.get_issue_state_display }}{% else %}{{ item.get_source_display }} · #{{ item.pk }}{% endif %}</span>
             {% if item.followup_number %}<span class="cell-note">{% if item.result_url %}<a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">Repair PR #{{ item.followup_number }}</a>{% else %}Repair PR #{{ item.followup_number }}{% endif %} · {{ item.followup_label }}</span>{% endif %}
+            {% endif %}
             {% if item.waiting_reason %}<span class="cell-note warning-text">{{ item.waiting_reason }}</span>{% endif %}
             {% if item.runner_wait_reason %}<span class="cell-note warning-text">Runner wait · {{ item.runner_wait_reason }}</span>{% endif %}
           </td>
@@ -69,7 +73,7 @@
       {% endfor %}</tbody>
     </table>
   </div>
-  <div class="table-footer">{{ items|length }} work item{{ items|length|pluralize }}<span>{% if mixed_runner_waits %}<a href="{% url 'runner_system' %}">See runner waits in System</a>{% else %}Expand a title for instructions and run details{% endif %}</span></div>
+  <div class="table-footer">{{ items|length }} work item{{ items|length|pluralize }}{% if mixed_runner_waits %}<span><a href="{% url 'runner_system' %}">See runner waits in System</a></span>{% elif has_task_details %}<span>Expand a task title for instructions and run details</span>{% endif %}</div>
   {% else %}
   <div class="empty-state">
     {% include "_icon.html" with name="queue" %}

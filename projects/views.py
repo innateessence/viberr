@@ -44,11 +44,13 @@ def present_project(project, configuration, configured):
     safe.fork_name = safe.fork_url.removeprefix("https://github.com/").removesuffix(
         ".git"
     )
-    safe.sync_error = (
-        "GitHub issue sync failed. Check issue import access and retry from Queue."
-        if project.sync_error
-        else ""
-    )
+    safe.sync_error = ""
+    if project.issue_monitoring_enabled and project.sync_error:
+        safe.sync_error = (
+            "GitHub issue sync failed. Check issue import access and retry from Queue."
+        )
+    elif project.review_monitoring_enabled and project.sync_review_failed:
+        safe.sync_error = "GitHub PR discovery failed. The next sync will retry."
     safe.presentation_error = error
     return safe
 

@@ -36,6 +36,7 @@ class Project(models.Model):
     )
     monitored = models.BooleanField(default=False)
     fix_issues = models.BooleanField(default=False)
+    review_prs = models.BooleanField(default=False)
     # An empty value preserves the original runner-specific execution policy.
     validation_profile = models.CharField(
         max_length=100, choices=ValidationChecks.choices, blank=True, default=""
@@ -70,6 +71,7 @@ class Project(models.Model):
     sync_lock_until = models.DateTimeField(null=True, blank=True, editable=False)
     sync_etags = models.JSONField(default=dict, blank=True, editable=False)
     sync_error = models.CharField(max_length=300, blank=True, editable=False)
+    sync_review_failed = models.BooleanField(default=False, editable=False)
     credential = models.ForeignKey(
         "credentials.Credential", on_delete=models.PROTECT, null=True, blank=True
     )
@@ -87,11 +89,20 @@ class Project(models.Model):
             )
         ]
 
-    _settings_fields = ("monitored", "fix_issues", "validation_profile", "max_open_prs")
+    _workflow_fields = ("monitored", "fix_issues", "review_prs")
+    _settings_fields = (*_workflow_fields, "validation_profile", "max_open_prs")
 
     @property
     def issue_monitoring_enabled(self):
         return self.monitored and self.fix_issues
+
+    @property
+    def review_monitoring_enabled(self):
+        return self.monitored and self.review_prs
+
+    @property
+    def sync_enabled(self):
+        return self.issue_monitoring_enabled or self.review_monitoring_enabled
 
     def _remember_settings_fields(self, fields):
         loaded = getattr(self, "_loaded_settings", {})
@@ -214,6 +225,10 @@ class Project(models.Model):
                     for field, loaded in getattr(self, "_loaded_settings", {}).items():
                         if getattr(self, field) == loaded:
                             setattr(self, field, getattr(previous, field))
+                else:
+                    for field in self._workflow_fields:
+                        if field not in fields:
+                            setattr(self, field, getattr(previous, field))
                 for field in self._meta.concrete_fields:
                     managed = field.name.startswith(
                         ("github_", "sync_")
@@ -232,29 +247,21 @@ class Project(models.Model):
                     )
             fields = self._save_fork_settings(previous, fields)
             self.full_clean()
-            monitoring_enabled = self.issue_monitoring_enabled
-            if previous and fields is not None:
-                monitored = (
-                    self.monitored if "monitored" in fields else previous.monitored
-                )
-                fix_issues = (
-                    self.fix_issues if "fix_issues" in fields else previous.fix_issues
-                )
-                monitoring_enabled = monitored and fix_issues
-            if monitoring_enabled and not self.enabled_at:
+            if self.issue_monitoring_enabled and not self.enabled_at:
                 self.enabled_at = timezone.now()
                 if fields is not None:
                     fields |= {"enabled_at"}
-            if (
-                previous
-                and previous.issue_monitoring_enabled
-                and not monitoring_enabled
+            if previous and any(
+                getattr(self, field) != getattr(previous, field)
+                for field in self._workflow_fields
             ):
                 self.sync_lock_token = self.sync_lock_until = None
                 if fields is not None:
+                    # A pause followed by a resume also invalidates pre-lease observations.
                     fields |= {
                         "sync_lock_token",
                         "sync_lock_until",
+                        "updated_at",
                     }
             if fields is not None:
                 kwargs["update_fields"] = fields

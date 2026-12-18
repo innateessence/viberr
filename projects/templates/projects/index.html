@@ -58,7 +58,7 @@
           <span class="project-cell-label" aria-hidden="true">Last sync</span>
           {% if project.sync_success_at %}<time datetime="{{ project.sync_success_at|date:'c' }}">{{ project.sync_success_at|date:"M j, H:i T" }}</time>{% else %}Never{% endif %}
           {% if project.sync_attempt_at %}{% if not project.sync_success_at or project.sync_attempt_at > project.sync_success_at %}<span class="cell-note">Attempted <time datetime="{{ project.sync_attempt_at|date:'c' }}">{{ project.sync_attempt_at|date:"M j, H:i T" }}</time></span>{% endif %}{% endif %}
-          {% if project.issue_monitoring_enabled and project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}
+          {% if project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}
         </td>
         <td role="cell">
           <span class="project-cell-label" aria-hidden="true">Queue</span>

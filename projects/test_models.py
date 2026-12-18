@@ -191,6 +191,35 @@ class ProjectTests(TestCase):
         self.assertTrue(stale.issue_monitoring_enabled)
         self.assertIsNotNone(stale.enabled_at)
 
+    def test_review_only_monitoring_leaves_issue_enablement_unset(self):
+        self.assertFalse(self.project.review_prs)
+        self.project.review_prs = True
+        self.project.save(update_fields=["review_prs"])
+        self.assertFalse(self.project.sync_enabled)
+        self.project.monitored = True
+        self.project.save(update_fields=["monitored"])
+        self.assertTrue(self.project.review_monitoring_enabled)
+        self.assertTrue(self.project.sync_enabled)
+        self.assertFalse(self.project.issue_monitoring_enabled)
+        self.assertIsNone(self.project.enabled_at)
+
+    def test_stale_project_edit_preserves_review_switch_and_revoked_lease(self):
+        self.project.monitored = self.project.fix_issues = True
+        self.project.save()
+        Project.objects.filter(pk=self.project.pk).update(
+            sync_lock_token=uuid4(), sync_lock_until=timezone.now()
+        )
+        stale = Project.objects.get(pk=self.project.pk)
+        self.project.review_prs = True
+        self.project.save(update_fields=["review_prs"])
+        stale.name = "Edited name"
+        stale.save()
+        stale.refresh_from_db()
+        self.assertTrue(stale.issue_monitoring_enabled)
+        self.assertTrue(stale.review_monitoring_enabled)
+        self.assertIsNone(stale.sync_lock_token)
+        self.assertIsNone(stale.sync_lock_until)
+
     def test_stale_name_edit_preserves_pause_and_retired_lease(self):
         self.project.monitored = self.project.fix_issues = True
         self.project.save()
@@ -377,3 +406,36 @@ class ProjectForkMigrationTests(TransactionTestCase):
         self.assertIsNone(project.github_fork_repository_id)
         self.assertIsNone(project.github_fork_owner_id)
         self.assertEqual(project.github_fork_authority_version, 0)
+
+
+class ProjectReviewMigrationTests(TransactionTestCase):
+    def test_review_discovery_starts_off_for_existing_projects(self):
+        before = [("projects", "0005_project_fork")]
+        after = [("projects", "0006_project_review_prs")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        legacy = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        previous = legacy.objects.create(
+            name="Existing",
+            repository_url="https://github.com/example/repo.git",
+            monitored=True,
+            fix_issues=True,
+            enabled_at=timezone.now(),
+            sync_error="Unsuccessful issue scan",
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        migrated = executor.loader.project_state(after).apps.get_model(
+            "projects", "Project"
+        )
+        project = migrated.objects.get(pk=previous.pk)
+        self.assertFalse(project.review_prs)
+        self.assertFalse(project.sync_review_failed)
+        self.assertTrue(project.monitored)
+        self.assertTrue(project.fix_issues)
+        self.assertEqual(project.enabled_at, previous.enabled_at)
+        self.assertEqual(project.sync_error, previous.sync_error)

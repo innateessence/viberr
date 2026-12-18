@@ -1,14 +1,16 @@
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from django.core.exceptions import ValidationError
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
 
-from projects.validators import normalize_repository_url
+from projects.validators import normalize_repository_url, validate_branch
 from vibearr_runner.issue_references import referenced_issues
 
 
@@ -16,6 +18,10 @@ class GitHubAPIError(Exception):
     def __init__(self, message, retry_at=None):
         super().__init__(message)
         self.retry_at = retry_at
+
+
+class GitHubRepositoryChanged(GitHubAPIError):
+    pass
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -190,20 +196,26 @@ def open_pull_references(repository_url, token):
 
 @sensitive_variables()
 def open_pulls(repository_url, token, *, before_page=None, confirm_pages=False):
-    refs, numbers, pages = scan_open_pulls(repository_url, token, before_page)
+    def scan_references():
+        refs = {}
+
+        def observe(pull):
+            collect_pull_references(repository_url, pull, refs)
+
+        numbers, pages = scan_open_pulls(repository_url, token, before_page, observe)
+        return refs, numbers, pages
+
+    refs, numbers, pages = scan_references()
     if confirm_pages and pages > 1:
-        confirmed_refs, confirmed_numbers, _ = scan_open_pulls(
-            repository_url, token, before_page
-        )
+        confirmed_refs, confirmed_numbers, _ = scan_references()
         if refs != confirmed_refs or numbers != confirmed_numbers:
             raise GitHubAPIError("GitHub open pull requests changed during pagination.")
     return refs, numbers
 
 
 @sensitive_variables()
-def scan_open_pulls(repository_url, token, before_page):
+def scan_open_pulls(repository_url, token, before_page, observe):
     path = urlsplit(normalize_repository_url(repository_url)).path.removesuffix(".git")
-    refs = {}
     numbers = set()
     for page in range(1, 11):
         if before_page is not None:
@@ -217,14 +229,112 @@ def scan_open_pulls(repository_url, token, before_page):
         for pull in pulls:
             if not isinstance(pull, dict) or pull.get("state") != "open":
                 raise GitHubAPIError("GitHub returned inconsistent open pull requests.")
-            collect_pull_references(repository_url, pull, refs)
-            if pull["number"] in numbers:
+            number = pull.get("number")
+            if type(number) is not int or not 0 < number < 2**63:
+                raise GitHubAPIError(
+                    "GitHub returned incomplete pull request evidence."
+                )
+            observe(pull)
+            if number in numbers:
                 raise GitHubAPIError("GitHub returned inconsistent open pull requests.")
-            numbers.add(pull["number"])
+            numbers.add(number)
         links = headers.get("link", "")
         if 'rel="next"' not in links and len(pulls) < 100:
-            return refs, numbers, page
+            return numbers, page
     raise GitHubAPIError("Open pull requests exceed the pagination limit.")
+
+
+def pull_revision(side):
+    ref = side["ref"]
+    sha = side["sha"]
+    if not isinstance(ref, str) or not 0 < len(ref.encode("utf-8")) <= 1024:
+        raise ValueError
+    validate_branch(ref)
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise ValueError
+    return ref, sha
+
+
+def pull_data(pull, repository):
+    try:
+        base = pull["base"]
+        head = pull["head"]
+        base_repository = base["repo"]
+        head_repository = head["repo"]
+        repository_id = base_repository["id"]
+        repository_owner_id = base_repository["owner"]["id"]
+        number = pull["number"]
+        pull_id = pull["id"]
+        draft = pull["draft"]
+        if (
+            pull["state"] != "open"
+            or type(draft) is not bool
+            or not all(
+                type(value) is int and 0 < value < 2**63
+                for value in (repository_id, repository_owner_id, number, pull_id)
+            )
+        ):
+            raise ValueError
+        if (
+            repository_id != repository["repository_id"]
+            or repository_owner_id != repository["owner_id"]
+        ):
+            raise GitHubRepositoryChanged("Pull request repository authority changed.")
+        base_ref, base_sha = pull_revision(base)
+        if head_repository is None:
+            return None
+        head_repository_id = head_repository["id"]
+        head_owner_id = head_repository["owner"]["id"]
+        if not all(
+            type(value) is int and 0 < value < 2**63
+            for value in (head_repository_id, head_owner_id)
+        ) or (
+            head_repository_id == repository_id and head_owner_id != repository_owner_id
+        ):
+            raise ValueError
+        head_ref, head_sha = pull_revision(head)
+    except (KeyError, TypeError, ValueError, ValidationError):
+        raise GitHubAPIError(
+            "GitHub returned invalid pull request identity or revision."
+        ) from None
+    return {
+        "repository_id": repository_id,
+        "repository_owner_id": repository_owner_id,
+        "number": number,
+        "pull_id": pull_id,
+        "base_ref": base_ref,
+        "base_sha": base_sha,
+        "head_repository_id": head_repository_id,
+        "head_owner_id": head_owner_id,
+        "head_ref": head_ref,
+        "head_sha": head_sha,
+        "draft": draft,
+    }
+
+
+@sensitive_variables()
+def review_pulls(repository, token, *, before_page):
+    def scan_revisions():
+        by_id = {}
+
+        def observe(pull):
+            revision = pull_data(pull, repository)
+            pull_id = pull["id"]
+            if pull_id in by_id:
+                raise GitHubAPIError("GitHub returned inconsistent open pull requests.")
+            by_id[pull_id] = (pull["number"], revision)
+
+        _, pages = scan_open_pulls(
+            repository["repository_url"], token, before_page, observe
+        )
+        return by_id, pages
+
+    pulls, pages = scan_revisions()
+    if pages > 1:
+        confirmed, _ = scan_revisions()
+        if pulls != confirmed:
+            raise GitHubAPIError("GitHub open pull requests changed during pagination.")
+    return [revision for _, revision in pulls.values() if revision is not None]
 
 
 def issue_data(issue, *, require_assignees=False):

@@ -494,6 +494,37 @@ class ProjectViewTests(TestCase):
         self.assertNotContains(response, "private-token")
         self.assertNotContains(response, "GitHub import secret")
 
+    def test_sync_hints_use_current_workflows_and_hide_provider_text(self):
+        project = Project.objects.create(**self.data, monitored=True, review_prs=True)
+        provider_detail = "GitHub metadata failure with private-token"
+        review_hint = "GitHub PR discovery failed. The next sync will retry."
+        issue_hint = (
+            "GitHub issue sync failed. Check issue import access and retry from Queue."
+        )
+        Project.objects.filter(pk=project.pk).update(
+            sync_error=provider_detail, sync_review_failed=True
+        )
+
+        response = self.client.get(self.url)
+        self.assertContains(response, review_hint)
+        self.assertNotContains(response, issue_hint)
+        self.assertNotContains(response, provider_detail)
+        self.assertNotContains(response, "private-token")
+
+        project.fix_issues = True
+        project.save(update_fields=["fix_issues"])
+        response = self.client.get(self.url)
+        self.assertContains(response, issue_hint)
+        self.assertNotContains(response, review_hint)
+        self.assertNotContains(response, "private-token")
+
+        project.monitored = False
+        project.save(update_fields=["monitored"])
+        response = self.client.get(self.url)
+        self.assertNotContains(response, issue_hint)
+        self.assertNotContains(response, review_hint)
+        self.assertNotContains(response, "private-token")
+
     def test_pending_links_include_only_queued_live_items_for_each_project(self):
         project = self.create_project()
         other = Project.objects.create(
@@ -879,6 +910,8 @@ class ProjectViewTests(TestCase):
         fields = response.context["adminform"].form.fields
         self.assertNotIn("monitored", fields)
         self.assertNotIn("fix_issues", fields)
+        self.assertNotIn("review_prs", fields)
+        self.assertNotContains(response, "Review PRs")
         self.assertNotIn("max_open_prs", fields)
         self.assertNotIn("validation_profile", fields)
         self.assertTrue(fields["fork_url"].disabled)
@@ -919,12 +952,17 @@ class ProjectViewTests(TestCase):
         )
         response = self.client.post(
             reverse("admin:projects_project_add"),
-            {**self.data, "permitted_author_ids": "[]", "_save": "Save"},
+            {
+                **self.data,
+                "permitted_author_ids": "[]",
+                "review_prs": "on",
+                "_save": "Save",
+            },
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(
-            Project.objects.get().validation_profile, ValidationChecks.UNSUPPORTED
-        )
+        project = Project.objects.get()
+        self.assertEqual(project.validation_profile, ValidationChecks.UNSUPPORTED)
+        self.assertFalse(project.review_prs)
 
     def test_edit_preserves_claimed_checkout(self):
         project = self.create_project()

@@ -99,7 +99,9 @@ and budgets. The [four Docker services](architecture.md) handle the UI,
 storage, scheduling and isolated execution. Integrations include Codex,
 Claude Code and OpenCode with an operator-provided Ollama server.
 
-Incoming PR reviews, scheduled project analysis and automatic issue filing
-are planned. The [MR roadmap](project-monitoring-plan.md)
-shows what each change delivers and how to verify it. See [release status](plan-status.md)
-for live execution requirements.
+Incoming PR discovery can record candidates in Queue with a direct link to
+the upstream pull request. Candidates appear as waiting for private review.
+The project switch and private review execution are planned for the next MR.
+The [MR roadmap](project-monitoring-plan.md) also covers scheduled project
+analysis and automatic issue filing. See [release status](plan-status.md) for
+live execution requirements.
