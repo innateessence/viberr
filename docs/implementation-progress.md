@@ -16,8 +16,8 @@ Live acceptance and deployment remain separate.
 | 07 | Publish via a fork | 05, 06 | Done | `feature/mr-07-fork-delivery` · `92e6da3` |
 | 08 | Repair our own PRs | 07 | Done | `feature/mr-08-pr-followup` · `78a1fda` |
 | 09 | Share available capacity | 08 | Done | `feature/mr-09-scheduling` · `484eff1` |
-| 10 | Discover incoming PRs | 02 | Done | `feature/mr-10-pr-discovery` |
-| 11 | Run private reviews | 10 | Pending | — |
+| 10 | Discover incoming PRs | 02 | Done | `feature/mr-10-pr-discovery` · `1dcb5f9` |
+| 11 | Run private reviews | 10 | Done | `feature/mr-11-private-reviews` |
 | 12 | Show actionable findings | 03, 11 | Pending | — |
 | 13 | Publish authorized reviews | 05, 12 | Pending | — |
 | 14 | Analyze the base branch | 06, 09, 12 | Pending | — |
@@ -235,6 +235,30 @@ A full ten-page PR list waits for a complete scan, leaving existing review
 rows untouched. The original controller can still recover an owned run
 and replay its exact completion. No live review or publication.
 
+### MR 11 · Run private pull request reviews with read-only source
+
+Enable Review PRs per monitored project. Fetch bounded, immutable text diffs
+through upstream read access, run a tool-disabled reviewer, and bind its
+private report to the claim, PR revision and qualified worker. Keep coding
+and publication out of review claims. Share runner capacity, retry only the
+selected failed revision and retain reports in History. No schema change.
+Rebuild and requalify the worker. The selected provider and model still need
+separate live acceptance, including input size and truncation checks.
+
+Docker checks passed for 1,483 Django tests (13 skips), 400 executor tests
+(21 skips), 1,152 runner tests (both skips passed in the CLI image), three isolated distribution
+installs, migration drift, Django checks, Black, Ruff, mypy, ShellCheck,
+actionlint and worker qualification across restarts. Chromium verified
+[Projects](screenshots/private-reviews/private-projects-desktop.png),
+[History](screenshots/private-reviews/private-history-desktop.png),
+[mobile review](screenshots/private-reviews/private-report-mobile.png),
+retry, operations and deletion. GitHub and model responses were fixtures.
+
+Three independent Sol reviews and Astra approved after fixes to isolation,
+package imports, patch verification, credential scope, orphaned uploads,
+replay, cancellation races and rate limits. The [review API](runner-run-api.md)
+documents text-only limits and HTTP timeouts. No live review or GitHub write.
+
 ## Handoff
 
-Start MR 11 from feature/mr-10-pr-discovery. Enable private reviews through the existing runner with no repository writes or code execution. Keep the local docker-compose.yml edit untouched.
+Start MR 12 from feature/mr-11-private-reviews. List actionable findings from current protected reports and allow local dismissal. Preserve the uncommitted docker-compose.yml edit.

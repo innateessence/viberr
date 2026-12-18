@@ -16,12 +16,14 @@ from runner_control.plan_presentation import (
     MIXED_RUNNER_WAITS,
     eligible_queue_items,
     queued_gate_wait_reason,
+    review_queue_project_ids,
 )
 from runner_control.publication_services import outstanding_project_counts
 
 from .forms import QueueItemForm
 from .models import ImportJob, QueueItem
 from .services import (
+    REVIEW_WAIT_REASON,
     delete_queue_item,
     item_capacity_wait_reason,
     source_wait_reason,
@@ -51,7 +53,8 @@ class Index(ListView):
     def render_queue(self, request, form):
         items = QueueItem.objects.select_related("project")
         projects = Project.objects.all()
-        queue_count = eligible_queue_items().count()
+        review_project_ids = review_queue_project_ids()
+        queue_count = eligible_queue_items(review_project_ids).count()
         gate_reason = ""
         if queue_count:
             gate_reason = (
@@ -112,6 +115,7 @@ class Index(ListView):
             for item in items
             if item.status == QueueItem.Status.QUEUED
             and item.source != QueueItem.Source.PULL
+            and (not item.project.review_prs or item.project.fix_issues)
         )
         for item in items:
             if item.source == QueueItem.Source.PULL:
@@ -121,12 +125,16 @@ class Index(ListView):
                     else "Review PR"
                 )
                 item.review_url = review_pull_url(item)
-                item.waiting_reason = (
-                    source_wait_reason(item)
-                    if item.status == QueueItem.Status.QUEUED
-                    else ""
-                )
                 item.runner_wait_reason = ""
+                if item.status == QueueItem.Status.QUEUED:
+                    item.waiting_reason = source_wait_reason(item)
+                    if (
+                        not item.waiting_reason
+                        and item.project_id not in review_project_ids
+                    ):
+                        item.waiting_reason = f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Coding Runners."
+                    if not item.waiting_reason:
+                        item.runner_wait_reason = gate_reason
                 continue
             followup = (
                 item.followup
@@ -144,6 +152,11 @@ class Index(ListView):
                     item.followup_label = label
             item.waiting_reason = (
                 source_wait_reason(item)
+                or (
+                    "Native coding is disabled for this review-only project."
+                    if item.project.review_prs and not item.project.fix_issues
+                    else ""
+                )
                 or (
                     UNSUPPORTED_CHECKS_MESSAGE
                     if item.project.validation_profile == ValidationChecks.UNSUPPORTED
@@ -204,12 +217,13 @@ def sync_issues(request):
     except DatabaseError:
         messages.error(
             request,
-            "Unable to start issue sync. Please try again shortly.",
+            "Unable to start GitHub sync. Please try again shortly.",
         )
         return redirect("index")
     messages.success(
         request,
-        "Issue sync queued for projects with Monitored and Fix issues on. Refresh the queue shortly to see new items.",
+        "GitHub sync queued for monitored projects with Fix issues or Review PRs enabled. "
+        "Refresh the queue shortly to see new items.",
     )
     return redirect("index")
 

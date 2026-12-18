@@ -26,6 +26,31 @@ from .factory_configuration import effective_factory_configuration, factory_defa
 
 
 SCHEMA_VERSION = 1
+REVIEW_EFFECTIVE_FIELDS = (
+    "implementation_backend",
+    "implementation_model",
+    "implementation_credential_id",
+    "issue_credential_id",
+)
+REVIEW_CONTROL_FIELDS = (
+    "enabled",
+    "paused",
+    "polling_interval_seconds",
+    "tasks_per_window",
+    "task_timeout_seconds",
+    "implementation_timeout_seconds",
+    "reserve_enabled",
+    "minimum_remaining_usage_percent",
+    "workspace_retention_days",
+    "plan_retention_days",
+    "log_retention_days",
+    "schedule_id",
+    "schedule_mode",
+    "timezone",
+    "windows",
+    "token_budget_id",
+    "token_budget",
+)
 UNSUPPORTED_CHECKS_MESSAGE = "No supported checks selected for this project."
 INVALID_FORK = {
     "field": "fork_url",
@@ -264,6 +289,17 @@ def project_configuration(project, defaults, overrides, credentials):
                     "message": "Credential type is unsupported for this backend.",
                 }
             )
+    review_errors = [
+        error for error in errors if error["field"] in REVIEW_EFFECTIVE_FIELDS
+    ]
+    if not project.github_repository_id or not project.github_owner_id:
+        review_errors.append(
+            {
+                "field": "repository_url",
+                "code": "unbound_repository",
+                "message": "Wait for GitHub synchronization to verify the repository.",
+            }
+        )
     policy = ExecutionPolicy.from_data(effective["execution_policy"])
     if project.validation_profile:
         policy = replace(policy, validation_profile=project.validation_profile)
@@ -308,6 +344,10 @@ def project_configuration(project, defaults, overrides, credentials):
         "autonomous": project.issue_monitoring_enabled and checks_supported,
         "monitored": project.monitored,
         "fix_issues": project.fix_issues,
+        "review_prs": project.review_prs,
+        "review_errors": review_errors,
+        "review_dispatch_available": project.review_monitoring_enabled
+        and not review_errors,
         "source_policy": {
             "repository_id": project.github_repository_id,
             "owner_id": project.github_owner_id,
@@ -324,7 +364,9 @@ def project_configuration(project, defaults, overrides, credentials):
         "structurally_valid": not errors,
         "required_capabilities": sorted(set(capabilities)) if checks_supported else [],
         "execution_ready": False,
-        "native_dispatch_available": checks_supported and fork_valid,
+        "native_dispatch_available": checks_supported
+        and fork_valid
+        and not (project.review_prs and not project.fix_issues),
     }
 
 
@@ -387,7 +429,9 @@ def _configuration_document(saved):
             for field in OVERRIDE_FIELDS
             if field.endswith("credential_id") and effective[field]
         )
-        if not project["native_dispatch_available"]:
+        if not (
+            project["native_dispatch_available"] or project["review_dispatch_available"]
+        ):
             continue
         for stage in ("implementation",):
             backend = effective[f"{stage}_backend"]
@@ -458,7 +502,9 @@ def effective_project_configuration(project, runner=None):
     )
 
 
-def locked_configuration_snapshot(project, expected_revision, runner=None):
+def locked_configuration_snapshot(
+    project, expected_revision, runner=None, *, review=False
+):
     # The caller owns the claim transaction; configuration writers share this lock.
     RunnerSettings.objects.get_or_create(pk=1)
     list(RunnerSettings.objects.select_for_update().filter(pk=1))
@@ -473,10 +519,21 @@ def locked_configuration_snapshot(project, expected_revision, runner=None):
     effective = next(
         entry for entry in document["projects"] if entry["project_id"] == project.pk
     )
-    if effective["errors"]:
+    errors = effective["review_errors"] if review else effective["errors"]
+    dispatch = (
+        effective["review_dispatch_available"]
+        if review
+        else effective["native_dispatch_available"]
+    )
+    if errors or not dispatch:
         raise ValidationError(
-            {"configuration": [error["message"] for error in effective["errors"]]}
+            {
+                "configuration": [error["message"] for error in errors]
+                or ["Project workflow is unavailable."]
+            }
         )
+    if review:
+        return document["revision"], review_configuration_snapshot(document, effective)
     selected = {
         value
         for key, value in effective["effective"].items()
@@ -493,3 +550,35 @@ def locked_configuration_snapshot(project, expected_revision, runner=None):
         **effective,
     }
     return document["revision"], snapshot
+
+
+def review_configuration_snapshot(document, project):
+    effective = {key: project["effective"][key] for key in REVIEW_EFFECTIVE_FIELDS}
+    selected = {
+        effective["implementation_credential_id"],
+        effective["issue_credential_id"],
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "revision": document["revision"],
+        "runner_configuration_id": document["runner_configuration_id"],
+        "credential_references": [
+            entry for entry in document["credentials"] if entry["id"] in selected
+        ],
+        "global": {key: document["global"][key] for key in REVIEW_CONTROL_FIELDS},
+        "effective": effective,
+        "source_policy": {
+            key: project["source_policy"][key] for key in ("repository_id", "owner_id")
+        },
+        **{
+            key: project[key]
+            for key in (
+                "execution_kind",
+                "execution_policy",
+                "policy_digest",
+                "project_id",
+                "project_name",
+                "repository_url",
+            )
+        },
+    }

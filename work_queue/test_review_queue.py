@@ -222,15 +222,17 @@ class ReviewQueueTests(TestCase):
                 self.assertEqual(attempted.result_status, outcome)
                 self.assertEqual(attempted.source_snapshot, revision)
 
-    def test_failed_head_stays_terminal_until_a_new_head_arrives(self):
+    def test_failed_attempt_stays_terminal_only_for_its_exact_revision(self):
         self.scan(pull())
         self.seed_run(self.item(), pull(), result=QueueItem.Status.FAILED)
-        self.scan(pull(base_sha="c" * 40))
+        self.scan(pull())
         self.assertEqual(self.item().status, QueueItem.Status.FAILED)
+        self.scan(pull(base_sha="c" * 40))
+        self.assertEqual(self.item().status, QueueItem.Status.QUEUED)
         self.scan()
         self.assertEqual(self.item().selection_error, REVIEW_WITHDRAWN)
         self.scan(pull(base_sha="c" * 40))
-        self.assertEqual(self.item().status, QueueItem.Status.FAILED)
+        self.assertEqual(self.item().status, QueueItem.Status.QUEUED)
         self.scan(pull(head_sha="d" * 40))
         item = self.item()
         self.assertEqual(item.status, QueueItem.Status.QUEUED)
@@ -357,10 +359,10 @@ class ReviewQueueTests(TestCase):
         self.assertEqual(
             claim_run(runner=self.runner, run_id=uuid4()).state, Run.State.EMPTY
         )
-        self.assertEqual(source_wait_reason(self.item()), REVIEW_WAIT_REASON)
+        self.assertEqual(source_wait_reason(self.item()), "")
 
         manual = enqueue_item(project=self.project, title="Independent manual task")
-        self.assertEqual(list(claimable_items(native=True)), [manual])
+        self.assertEqual(list(claimable_items(native=True)), [])
         self.assertEqual(claim_next(), manual)
         self.assertEqual(self.item().status, QueueItem.Status.QUEUED)
 

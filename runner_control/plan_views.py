@@ -1,11 +1,13 @@
 import json
 
 from django.core.paginator import Paginator
+from django.db.models import prefetch_related_objects
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
 
 from credentials.models import APISettings
 from work_queue.models import IssueDecision
+from work_queue.services import review_retry_available
 
 from .models import Run, RunRetention, RunnerHealth
 from .configuration import configuration_document
@@ -14,6 +16,7 @@ from .plan_api import document_data
 from .plan_presentation import (
     eligible_queue_items,
     gate_wait_reason,
+    is_review_run,
     present_run,
     report_run,
     present_payload,
@@ -23,6 +26,7 @@ from .plan_presentation import (
     present_configuration,
     present_configuration_payload,
     queued_gate_wait_reason,
+    review_report_evidence,
 )
 from .factory_presentation import (
     ARTIFACT_PAGE_SIZE,
@@ -59,7 +63,11 @@ def activity(request):
 
 @require_GET
 def history(request):
-    runs = Run.objects.select_related("item", "runner").order_by("-created_at", "-pk")
+    runs = (
+        Run.objects.select_related("item", "runner")
+        .prefetch_related(review_report_evidence())
+        .order_by("-created_at", "-pk")
+    )
     status = request.GET.get("state", "")
     if status not in Run.State.values:
         status = ""
@@ -137,7 +145,21 @@ def system(request):
 
 @require_GET
 def detail(request, run_id):
-    run = get_object_or_404(Run.objects.select_related("item", "runner"), pk=run_id)
+    run = get_object_or_404(
+        Run.objects.select_related("item__project", "runner"), pk=run_id
+    )
+    if is_review_run(run):
+        prefetch_related_objects([run], review_report_evidence())
+        response = render(
+            request,
+            "runner_control/review_detail.html",
+            {
+                "run": present_run(run),
+                "retry_review": review_retry_available(run.item, run),
+            },
+        )
+        response["Cache-Control"] = "no-store"
+        return response
     safe_run = present_run(prepare_factory_runs([run])[0])
     factory = Paginator(
         run.factory_artifacts.order_by("-sequence"), ARTIFACT_PAGE_SIZE

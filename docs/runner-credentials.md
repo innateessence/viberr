@@ -37,8 +37,8 @@ a `RunnerPreflightGrant` for that runner and credential:
 ```
 
 GitHub preflight also requires the selected `project_id`. It returns read-only
-preflight authority. An active owned run supplies its claim and a current selected
-purpose:
+preflight authority for projects available for native coding. An active owned
+run supplies its claim and a current selected purpose:
 
 ```json
 {"scope":"run","run_id":"<uuid>","claim_token":"<uuid>","purpose":"implementation"}
@@ -46,9 +46,26 @@ purpose:
 
 Run purposes are `implementation`, `issue` and `repository`. Reconciliation uses
 `scope: "reconciliation"` and permits only registered owned native work with an
-issue or repository read purpose. Selection changes, revocation, stale claims and
-foreign ownership fail closed. There is no fallback to an import credential or
-another project's account. Responses and errors are non-cacheable.
+issue or repository read purpose. Projects that permit native coding can
+reconcile with the current version of the same selected credential. A project
+that switches to private reviews only requires both a publication intent
+registered while coding was authorized and the original credential version.
+Selection changes, revocation, stale claims and foreign ownership fail closed.
+There is no fallback to an import credential or another project's account.
+Responses and errors are non-cacheable.
+
+A private PR review uses the model account preflight grant and an
+`implementation` secret scoped to the active review claim. The app uses the
+selected runner issue-read credential to fetch the pinned pull request from
+GitHub. Review code and the runner receive the verified source bundle through
+the review source endpoint. A review has no public `issue` or `repository`
+secret grant, including during reconciliation. On a review-only project, the
+GitHub preflight endpoint grants neither credential. PR discovery still uses
+the independent import credential.
+
+Issue and PR discovery can succeed independently. A GitHub token with access to
+pull requests can keep reviews eligible when the issues endpoint is unavailable.
+Both feeds wait when GitHub rate-limits the shared import credential.
 
 Successful responses contain `schema_version: 1`,
 `credential: {id, provider, kind, version}` and `material: {secret}`. OpenCode

@@ -421,7 +421,7 @@ class ProjectViewTests(TestCase):
 
     def test_monitoring_controls_default_to_off(self):
         response = self.client.get(self.url)
-        for field in ("monitored", "fix_issues"):
+        for field in ("monitored", "fix_issues", "review_prs"):
             with self.subTest(field=field):
                 self.assertFalse(response.context["form"][field].value())
                 self.assertContains(response, f'type="checkbox" name="{field}"')
@@ -439,6 +439,7 @@ class ProjectViewTests(TestCase):
         project = Project.objects.get()
         self.assertIs(project.monitored, False)
         self.assertIs(project.fix_issues, False)
+        self.assertIs(project.review_prs, False)
 
     def test_create_with_both_controls_enables_issue_monitoring(self):
         self.data.update(monitored="on", fix_issues="on")
@@ -447,11 +448,33 @@ class ProjectViewTests(TestCase):
         self.assertTrue(Project.objects.get().issue_monitoring_enabled)
 
     def test_invalid_form_preserves_monitoring_controls(self):
-        self.data.update(monitored="on", fix_issues="on", name="")
+        self.data.update(monitored="on", fix_issues="on", review_prs="on", name="")
         response = self.client.post(self.url, self.data)
         self.assertTrue(response.context["form"]["monitored"].value())
         self.assertTrue(response.context["form"]["fix_issues"].value())
+        self.assertTrue(response.context["form"]["review_prs"].value())
         self.assertFalse(Project.objects.exists())
+
+    def test_review_only_project_shows_private_reviews_without_coding_errors(self):
+        response = self.client.post(
+            self.url, {**self.data, "monitored": "on", "review_prs": "on"}, follow=True
+        )
+        project = Project.objects.get()
+        self.assertTrue(project.review_monitoring_enabled)
+        self.assertFalse(project.issue_monitoring_enabled)
+        self.assertIsNone(project.enabled_at)
+        self.assertContains(response, "Review PRs on")
+        self.assertContains(response, "Private PR reviews")
+        self.assertContains(response, "No automatic PRs")
+        self.assertNotContains(response, "No supported checks</span>")
+        response = self.client.get(reverse("edit_project", args=[project.pk]))
+        self.assertTrue(response.context["form"]["review_prs"].value())
+        self.assertContains(
+            response, "Wait for GitHub synchronization to verify the repository."
+        )
+        self.assertNotContains(
+            response, "No supported checks selected for this project."
+        )
 
     def test_list_shows_active_issue_monitoring(self):
         project = self.create_project()
@@ -899,6 +922,30 @@ class ProjectViewTests(TestCase):
         self.assertContains(response, "This project edit is out of date.")
         project.refresh_from_db()
         self.assertFalse(project.monitored)
+
+    def test_stale_form_cannot_erase_current_review_switch(self):
+        project = Project.objects.create(**self.data, monitored=True)
+        editor = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(editor).context["edit_version"]
+        Project.objects.filter(pk=project.pk).update(review_prs=True)
+
+        response = self.client.post(
+            editor,
+            {**self.data, "monitored": "on", "edit_version": edit_version},
+            follow=True,
+        )
+        self.assertContains(response, "This project edit is out of date.")
+        project.refresh_from_db()
+        self.assertTrue(project.review_monitoring_enabled)
+
+        pause_data = self.monitoring_data(project, "off")
+        self.assertRedirects(
+            self.client.post(reverse("set_monitoring", args=[project.pk]), pause_data),
+            "/",
+        )
+        project.refresh_from_db()
+        self.assertTrue(project.review_prs)
+        self.assertFalse(project.review_monitoring_enabled)
 
     def test_monitoring_and_publication_controls_are_read_only_in_django_admin(self):
         project = self.create_project()

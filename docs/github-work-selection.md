@@ -10,7 +10,7 @@ A fix can open a PR after required checks pass and the runner has publication
 access. Humans merge PRs.
 
 On **Projects**, use **Pause** or **Resume** to change monitoring. The **Fix issues**
-setting stays as configured in the project editor. The row shows the last
+and **Review PRs** settings stay as configured in the project editor. The row shows the last
 successful sync even while paused. Its pending count links to all queued work
 for that project, including items waiting for source eligibility.
 
@@ -89,9 +89,10 @@ has an expiring UUID sync lease, attempt/success timestamps, conditional page
 ETags, a retry deadline, and a redacted error. Conditional responses reuse cached
 provider data; all pages are visited. Rate-limit reset and Retry-After headers
 set a minimum one-minute retry delay. Failed requests never advance success.
-Scheduled imports and **Sync issues now** discover issues on projects with both
-**Monitored** and **Fix issues** on. **Sync issues now** queues an import without
-waiting for the normal interval. It respects project leases and provider backoff.
+Scheduled imports and **Sync GitHub now** discover issues or pull requests
+according to the workflows enabled on each monitored project. **Sync GitHub now**
+queues an import without waiting for the normal interval. It respects project
+leases and provider backoff.
 
 Import evaluates competing PRs from the same paginated GitHub issue feed. It
 applies competition changes after the full scan succeeds. The selected Settings
@@ -113,10 +114,10 @@ select a different repository by creating a different project. Imported work req
 
 ## Incoming pull requests
 
-PR discovery shares the GitHub sync job, import credential and project lease.
-It requires **Monitored** and the internal **Review PRs** switch, which defaults
-to off for all projects. Editing a workflow switch revokes an in-flight lease.
-Issue discovery and its enablement timestamp still depend on **Fix issues**.
+Enable **Monitored** and **Review PRs** in **Projects** to discover private review
+work. Review PRs starts off for all projects. PR discovery shares the GitHub sync
+job, import credential and project lease. Editing a workflow switch revokes an
+in-flight lease. Issue discovery and its enablement timestamp depend on **Fix issues**.
 
 Discovery checks existing open PRs, including forks, regardless of the issue
 backfill cutoff or author policy. Drafts can become eligible when marked ready.
@@ -125,18 +126,42 @@ and revisions on multi-page scans. It rechecks upstream metadata by ID before
 using an empty list to retire existing PRs. PRs with deleted head repositories
 are ineligible.
 
-Incomplete PR scans preserve the last review set and leave the project sync
-success timestamp unchanged. If the issue scan and its authority checks
-succeed, issue selection still uses the current issue results. A failed issue
-scan continues to block new issue claims until a complete authorized issue
-scan succeeds, even if PR discovery completes in the meantime. The shared
-retry deadline applies to the next sync for either workflow.
+After GitHub verifies the repository binding, a failure in the issue or PR feed
+holds new claims for that workflow until its next complete authorized scan. The
+other workflow can use its own successful results. An incomplete PR scan keeps
+the last review set. Shared repository or import authorization failures can
+hold both workflows. The retry deadline still applies to the next sync for
+either workflow.
 
 Each review item stores the PR number and numeric identities, the branch names
 and commit SHAs for both sides, and the draft flag. Multiple changes while
 waiting update the same queue item. Verified PRs published by Vibearr are
-excluded. Discovered review candidates wait for private review, outside the
-coding runner's issue and manual claims.
+excluded. Drafting or closing a PR removes its pending review from the queue.
+
+The runner's selected GitHub issue-read credential needs **Contents** and
+**Pull requests** read access on the upstream repository for both sides of the
+private review. Vibearr reads the three-dot comparison between the pinned base
+and head commits, checks the changed-file and patch line counts, and verifies
+UTF-8 source text against the Git blob SHA.
+A review accepts up to eight complete text patches, with limits of 96 KiB per
+blob, 128 KiB per patch and 768 KiB for the combined input. Binary, patchless and
+incomplete changes produce a reason in History.
+
+The qualified reviewer receives the verified input as inert standard input and
+uses the selected implementation model and account with tool execution disabled.
+A private review can run on a project with unsupported checks and read-only
+GitHub access. Reviews share the runner's schedule, usage reserves and single
+execution slot with coding tasks. A review-only project allows only private
+reviews through native claims. Manual HTTP and CLI claims retain their existing
+rules.
+
+Vibearr checks that the PR is still eligible and at the expected revision before
+launch and before accepting the report. **History** shows each attempt, including
+findings, clean reviews, failures and cancellations. Accepted reports stay
+private and remain tied to their original commits. An operator cancellation
+holds the unchanged revision. A new base or head can make a failed review
+eligible again. For an unchanged revision that remains eligible, open its
+latest failed attempt in **History** and choose **Retry review**.
 
 ## Supervisor interfaces
 
@@ -145,8 +170,10 @@ coding runner's issue and manual claims.
 policy under project/item locks. Imports and merge-evidence writes share the
 project lock. Stale claims cannot win a changed eligibility check. The runner
 candidate endpoint returns up to 1,000 eligible projects in native claim order.
-The claim uses that ordering within the projects that passed preflight. An
-intake-limited runner can request manual-only candidates and claims, which
+The claim uses that ordering within the projects that passed preflight. Native
+candidate polling can request `include_reviews=true` to obtain review project
+IDs separately. Native claims carry an explicit `review_project_ids` list in
+addition to `project_ids` when the reviewer can run. Manual-only coding requests
 exclude imported issues and PR follow-ups. Imported issues use native runner
 claims with the frozen intake requirement.
 

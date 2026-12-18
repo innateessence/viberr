@@ -36,7 +36,7 @@ class ProjectForm(forms.ModelForm):
         required=False,
         help_text=(
             "Python 3.12 unittest runs tests in tests/ without third-party packages. "
-            "Projects without supported checks can still sync issues."
+            "Reviews work with any checks selection."
         ),
     )
     max_open_prs = forms.IntegerField(
@@ -102,6 +102,7 @@ class ProjectForm(forms.ModelForm):
             "credential",
             "monitored",
             "fix_issues",
+            "review_prs",
             "validation_profile",
             "max_open_prs",
             "permitted_author_ids",
@@ -111,6 +112,7 @@ class ProjectForm(forms.ModelForm):
             "repository_url": "Upstream GitHub repository URL",
             "monitored": "Monitored",
             "fix_issues": "Fix issues",
+            "review_prs": "Review PRs",
             "permitted_author_ids": "Permitted GitHub author IDs",
         }
         help_texts = {
@@ -118,12 +120,16 @@ class ProjectForm(forms.ModelForm):
             "base_branch": "Leave blank to use the repository's default branch.",
             "credential": "Choose a saved credential. Manage credentials on the Credentials page.",
             "monitored": (
-                "Turn off to pause issue discovery and prevent new claims and launches for imported issues. "
-                "The runner stops active issue work at its next source check. You can still submit manual tasks."
+                "Turn off to pause discovery and new automatic work. "
+                "The runner stops active automatic work at its next source check. You can still submit manual tasks."
             ),
             "fix_issues": (
                 "With Monitored on, Vibearr imports GitHub issues. Supported checks enable work on eligible ones. "
                 "A pull request requires passing checks, runner publication access and room under the open PR limit."
+            ),
+            "review_prs": (
+                "With Monitored on, review open pull requests, including forks. Vibearr saves feedback privately "
+                "in History. Reviews use the selected implementation model and GitHub read credential."
             ),
             "permitted_author_ids": "GitHub user IDs as JSON, for example [123]. Empty uses the repository owner ID.",
             "backfill_issues": "Allow open issues created before Monitored and Fix issues were first enabled together.",
@@ -145,6 +151,12 @@ class ProjectForm(forms.ModelForm):
                 attrs={
                     "aria-labelledby": "id_fix_issues_label",
                     "aria-describedby": "id_fix_issues_helptext",
+                }
+            ),
+            "review_prs": forms.CheckboxInput(
+                attrs={
+                    "aria-labelledby": "id_review_prs_label",
+                    "aria-describedby": "id_review_prs_helptext",
                 }
             ),
         }

@@ -105,6 +105,7 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.updated_at.isoformat(),
             project.monitored,
             project.fix_issues,
+            project.review_prs,
             project.validation_profile,
             effective_checks,
             project.max_open_prs,
@@ -271,6 +272,8 @@ def edit_project(request, pk):
         "effective_unavailable": error,
         "effective_configuration": effective,
         "effective_display": display,
+        "show_coding_errors": not (project.review_prs and not project.fix_issues),
+        "show_review_errors": project.review_monitoring_enabled,
     }
     response = render(request, "projects/edit.html", context)
     response["Cache-Control"] = "no-store"

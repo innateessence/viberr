@@ -5,19 +5,22 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
 from runner_control.configuration import configuration_document
 from runner_control.gate_models import RunnerGateEvidence
 from runner_control.models import RunnerIdentity, RunnerSettings
+from runner_control.test_review_claims import ReviewClaimFixture
 
 from .models import QueueItem
+from .test_review_queue import pull, review_project
 
 
 @override_settings(VIBEARR_API_TOKEN="test-token")
 class ReviewDisplayTests(TestCase):
     @classmethod
     def setUpTestData(cls):
-        cls.project = Project.objects.create(
+        cls.project = review_project(
             name="Upstream",
             repository_url="https://github.com/example/upstream",
             monitored=True,
@@ -32,19 +35,12 @@ class ReviewDisplayTests(TestCase):
             title="Review PR #42",
             pull_number=42,
             github_repository_id=101,
-            source_metadata={
-                "repository_id": 101,
-                "repository_owner_id": 102,
-                "number": 42,
-                "pull_id": 103,
-                "base_ref": "main",
-                "base_sha": "a" * 40,
-                "head_repository_id": 104,
-                "head_owner_id": 105,
-                "head_ref": "private-fork-branch",
-                "head_sha": "b" * 40,
-                "draft": False,
-            },
+            source_metadata=pull(
+                42,
+                repository_id=101,
+                repository_owner_id=102,
+                head_ref="private-fork-branch",
+            ),
         )
 
     def api_post(self, endpoint, data, args=None):
@@ -74,7 +70,9 @@ class ReviewDisplayTests(TestCase):
             'target="_blank" rel="noopener noreferrer">Review PR #42</a>',
             html=True,
         )
-        self.assertContains(response, "Waiting for private review.")
+        self.assertContains(
+            response, "Waiting for complete pull request source context."
+        )
         self.assertContains(response, "0 eligible · 1 queued total")
         for text in (
             "private-",
@@ -93,13 +91,7 @@ class ReviewDisplayTests(TestCase):
         self.assertContains(response, "Review PR #42")
         self.assertNotContains(response, "/pull/42")
 
-    def test_review_wait_coexists_with_schedule_wait_and_queued_counts(self):
-        coding_project = Project.objects.create(
-            name="Supported",
-            repository_url="https://github.com/example/supported",
-            validation_profile=ValidationChecks.STDLIB,
-        )
-        task = QueueItem.objects.create(project=coding_project, title="Coding task")
+    def report_schedule_wait(self):
         RunnerSettings.objects.filter(pk=1).update(enabled=True)
         runner = RunnerIdentity.objects.create(name="schedule-reporter")
         checked = timezone.now()
@@ -117,6 +109,15 @@ class ReviewDisplayTests(TestCase):
                 "next_check_at": (checked + timedelta(seconds=60)).isoformat(),
             },
         )
+
+    def test_review_wait_coexists_with_schedule_wait_and_queued_counts(self):
+        coding_project = Project.objects.create(
+            name="Supported",
+            repository_url="https://github.com/example/supported",
+            validation_profile=ValidationChecks.STDLIB,
+        )
+        task = QueueItem.objects.create(project=coding_project, title="Coding task")
+        self.report_schedule_wait()
         response = self.client.get(reverse("index"), {"status": "queued"})
         self.assertContains(response, "1 eligible · 2 queued total")
         self.assertContains(response, "Waiting for private review.", count=1)
@@ -129,10 +130,38 @@ class ReviewDisplayTests(TestCase):
             rows[task.pk].runner_wait_reason, "Outside the processing schedule."
         )
 
-    def test_review_configuration_stays_hidden_in_project_editor(self):
-        response = self.client.get(reverse("edit_project", args=[self.project.pk]))
-        self.assertEqual(response.status_code, 200)
-        self.assertNotContains(response, 'name="review_prs"')
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_configured_review_is_eligible_and_shows_the_runner_wait(self):
+        login = ReviewClaimFixture.review_credential(
+            "Model", "codex", "login", "managed-subscription-login"
+        )
+        read = ReviewClaimFixture.review_credential(
+            "GitHub read", "github", "token", "review-read-secret"
+        )
+        RunnerSettings.objects.filter(pk=1).update(
+            implementation_backend="codex",
+            implementation_model="test-model",
+            implementation_credential=login,
+            issue_credential=read,
+        )
+        self.report_schedule_wait()
+        response = self.client.get(reverse("index"), {"status": "queued"})
+        self.assertContains(response, "1 eligible · 1 queued total")
+        self.assertContains(response, "Runner wait · Outside the processing schedule.")
+        self.assertNotContains(response, "No supported checks")
+        self.assertNotContains(response, "review-read-secret")
+        self.assertContains(
+            self.client.get(reverse("runner_activity")),
+            "Outside the processing schedule.",
+        )
+
+        Project.objects.filter(pk=self.project.pk).update(sync_review_failed=True)
+        response = self.client.get(reverse("index"))
+        self.assertContains(response, "0 eligible · 1 queued total")
+        self.assertContains(
+            response, "Waiting for successful pull request reconciliation."
+        )
+        self.assertNotContains(response, "Outside the processing schedule.")
 
     def test_generic_api_cannot_enqueue_claim_or_finish_a_review(self):
         response = self.api_post(

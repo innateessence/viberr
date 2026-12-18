@@ -162,6 +162,28 @@ class OperationsBrowserTests(unittest.TestCase):
         )
         self.screenshot("system-mobile-dark.png")
 
+    def test_private_review_shows_read_only_history_on_mobile(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.visit("/")
+        row = self.page.get_by_role("row").filter(has_text="Community player")
+        expect(row.get_by_text("Review PRs on", exact=True)).to_be_visible()
+        expect(row.get_by_text("Private PR reviews", exact=True)).to_be_visible()
+        row.get_by_role("link", name="View queue", exact=True).click()
+        self.page.get_by_role("link", name="Latest private review attempt").click()
+        expect(self.page.get_by_role("heading", name="Review PR #17")).to_be_visible()
+        expect(
+            self.page.get_by_text("Private review · Community player")
+        ).to_be_visible()
+        expect(self.page.get_by_text("player/playlist.py:12")).to_be_visible()
+        expect(self.page.get_by_text("b" * 40)).to_be_visible()
+        expect(
+            self.page.get_by_role("button", name="Request cancellation")
+        ).to_have_count(0)
+        self.assertLessEqual(
+            self.page.evaluate("document.documentElement.scrollWidth"), 390
+        )
+        self.screenshot("private-review-mobile.png")
+
     def test_operator_forms_send_csrf_and_task_text_is_escaped(self):
         self.visit("/activity/")
         expect(self.page.locator(".run-card script")).to_have_count(0)

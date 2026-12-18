@@ -1,0 +1,256 @@
+"""Private review dispatch and reporting under an owned runner claim."""
+
+from uuid import uuid4
+
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.utils.crypto import constant_time_compare
+from django.views.decorators.debug import sensitive_variables
+
+from credentials.redaction import redact_run_payload
+from vibearr_executor.compact_profiles import profiles
+from vibearr_executor.contracts import Manifest
+from vibearr_runner import native_contract as contract
+from vibearr_runner.native_cli import NativeCLIAdapter
+from vibearr_runner.native_conformance import validate_role_binding
+from vibearr_runner.native_sessions import NativeSession
+from vibearr_runner.review_contract import REVIEW_PROMPT, validate_review_report
+from work_queue.github import GitHubAPIError
+from work_queue.models import QueueItem
+from work_queue.services import finish_review_item
+
+from .auth import token_digest
+from .models import Run
+from .native_services import (
+    all_intents,
+    deadline_and_limits,
+    lock_scope,
+    native_policy,
+    require_termination,
+    selected_account,
+    validate_agent_binding,
+    validate_termination_binding,
+)
+from .review_authority import authorize_review
+from .services import (
+    RunConflict,
+    append_evidence,
+    complete_run,
+    json_digest,
+    lock_controller,
+    owned_run,
+    verify_active,
+)
+
+
+def review_input(run):
+    entry = run.evidence.filter(kind="review_input").first()
+    if entry is None:
+        raise RunConflict("Collect the pinned pull request source before reviewing.")
+    return entry.payload
+
+
+def bind_intent(run, document, value):
+    authorize_review(run, document)
+    data = value["data"]
+    policy = native_policy(run)
+    if (
+        value["kind"] != "agent"
+        or value["context_id"] != str(run.pk)
+        or value["policy_digest"] != policy.digest
+        or value["attempt"] != 0
+        or set(data) != {"session", "workspace_id"}
+        or data["workspace_id"] is not None
+    ):
+        raise RunConflict(
+            "A private review permits only its original reviewer operation."
+        )
+    if run.evidence.filter(kind__in=["native_intent", "native_termination"]).exists():
+        raise RunConflict("Reconcile the original review operation.")
+    source = review_input(run)
+    session = NativeSession.from_data(data["session"])
+    manifest = session.manifest
+    account = selected_account(run)
+    reference = next(
+        entry
+        for entry in run.configuration_snapshot["credential_references"]
+        if entry["id"] == account["credential_id"]
+    )
+    adapter = NativeCLIAdapter(None, account["backend"])
+    prompt_context = adapter.context(
+        account, REVIEW_PROMPT, reference["kind"], factory_role="reviewer-code"
+    )
+    profile = validate_role_binding(
+        source["role_profile"],
+        "reviewer-code",
+        runtime_binding_digest=session.runtime_binding_digest,
+        execution_identity=session.execution_identity,
+    )
+    if (
+        session.account != account
+        or session.adapter != account["backend"]
+        or session.auth_kind != reference["kind"]
+        or session.agent_version != adapter.version
+        or session.image_digest != profile["qualification"]["image_digest"]
+        or manifest["profile_id"] != profile["profile_id"]
+        or manifest["profile_digest"] != profile["profile_digest"]
+        or manifest["run_id"] != str(run.pk)
+        or manifest["context_digest"] != contract.digest(prompt_context)
+        or manifest["source_digest"] != value["context_digest"]
+        or value["context_digest"] != source["source_digest"]
+    ):
+        raise RunConflict(
+            "Review invocation differs from its pinned input or qualified worker."
+        )
+    installed = next(
+        entry
+        for entry in profiles(session.image_digest, "0" * 64)[0]
+        if entry.profile_id == "factory-reviewer-code"
+    )
+    Manifest.parse(manifest, installed)
+    if not set(manifest["network_hosts"]) <= set(policy.network_hosts):
+        raise RunConflict("Review invocation exceeds its allowed network hosts.")
+    deadline_and_limits(
+        run, manifest, installed.data()["limits"], stage="implementation"
+    )
+
+
+def bind_agent(run, value):
+    if run.evidence.filter(kind="native_agent").exists():
+        raise RunConflict(
+            "The original review operation already has a protected result."
+        )
+    validate_agent_binding(run, value)
+    if value["successful"]:
+        if "report_digest" not in value:
+            raise RunConflict("A successful private review requires a report digest.")
+        if value["receipt"]["source_digest"] != value["receipt"]["export_digest"]:
+            raise RunConflict("The read-only review source changed during execution.")
+
+
+def bind_termination(run, value):
+    if value["local_processes"] or value["publications"] or value["builds"]:
+        raise RunConflict(
+            "A private review cannot own coding or publication resources."
+        )
+    validate_termination_binding(run, value)
+    intents = all_intents(run)
+    if intents:
+        session = intents[0].payload["data"]["session"]
+        if (
+            value["operations"][0]["execution_identity"]
+            != session["execution_identity"]
+        ):
+            raise RunConflict("Review termination belongs to another worker.")
+    if run.evidence.filter(kind="native_termination").exists():
+        raise RunConflict("The review already has protected termination evidence.")
+
+
+@sensitive_variables()
+def finish_review_run(runner, run, claim_token, result, report):
+    status = result["status"]
+    outcome = result["outcome"]
+    if result["result_url"]:
+        raise ValidationError(
+            {"result_url": "Private reviews cannot record a publication URL."}
+        )
+    if status == QueueItem.Status.SUCCEEDED:
+        if outcome != "reviewed" or report is None or result["error_summary"]:
+            raise ValidationError(
+                {
+                    "review_report": "Supply a private review report for a reviewed outcome."
+                }
+            )
+        result = {**result, "review_report": report}
+        if run.state != Run.State.COMPLETED:
+            from .review_source import verify_review_source
+
+            try:
+                verify_review_source(runner, run.pk, claim_token)
+            except (RunConflict, GitHubAPIError):
+                if owned_run(runner, run.pk).state != Run.State.COMPLETED:
+                    raise
+    elif status != QueueItem.Status.FAILED:
+        raise ValidationError({"status": "Choose succeeded or failed."})
+    elif report is not None or outcome not in {"", "failed", "canceled"}:
+        raise ValidationError(
+            {"outcome": "Failed reviews record only failure or cancellation."}
+        )
+    return _complete_review(runner, run.pk, claim_token, result)
+
+
+@transaction.atomic
+@sensitive_variables()
+def _complete_review(runner, run_id, claim_token, result):
+    lock_controller(runner)
+    run = owned_run(runner, run_id)
+    if not result["outcome"]:
+        result = {
+            **result,
+            "outcome": "canceled" if run.cancellation_requested_at else "failed",
+        }
+    digest = json_digest(result)
+    if run.state == Run.State.COMPLETED:
+        if (
+            not constant_time_compare(token_digest(str(claim_token)), run.claim_digest)
+            or digest != run.finish_digest
+        ):
+            raise RunConflict(
+                "This run already completed with a different claim or result."
+            )
+        return run
+    verify_active(run, claim_token, allow_cancellation=True)
+    run, document = lock_scope(run, claim_token, reporting=True)
+    require_termination(run)
+    outcome = result["outcome"]
+    canceled = run.cancellation_requested_at is not None
+    if (
+        canceled != (outcome == "canceled")
+        or canceled
+        and not run.cancellation_confirmed_at
+    ):
+        raise RunConflict(
+            "Cancellation requires confirmed termination and a canceled result."
+        )
+    if outcome == "reviewed":
+        authorize_review(run, document)
+        _save_report(run, result["review_report"])
+    error_summary = redact_run_payload(run, result["error_summary"])
+    complete_run(run, result["status"], "", error_summary, digest, outcome)
+    if not finish_review_item(
+        item_id=run.item_id,
+        claim_token=claim_token,
+        status=run.result_status,
+        runner_run=run,
+        error_summary=error_summary,
+    ):
+        raise RunConflict("Item is not running under this claim.")
+    return owned_run(runner, run_id)
+
+
+@sensitive_variables()
+def _save_report(run, report):
+    result = run.evidence.filter(kind="native_agent", payload__successful=True).first()
+    if result is None or not all_intents(run):
+        raise RunConflict(
+            "A successful private review requires a protected reviewer result."
+        )
+    try:
+        validated = validate_review_report(report, review_input(run)["lines"])
+    except ValueError:
+        raise ValidationError(
+            {
+                "review_report": "Submit bounded findings anchored to the pinned review input."
+            }
+        ) from None
+    if redact_run_payload(run, validated) != validated:
+        raise ValidationError(
+            {
+                "review_report": "Review findings cannot contain selected credential material."
+            }
+        )
+    if result.payload.get("report_digest") != contract.digest(validated):
+        raise RunConflict(
+            "The review report differs from the protected reviewer result."
+        )
+    append_evidence(run, uuid4(), "review_report", validated)

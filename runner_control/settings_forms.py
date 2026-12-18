@@ -91,13 +91,15 @@ class RunnerSettingsForm(forms.ModelForm):
             "log_retention_days",
         ]
         labels = {
+            "issue_credential": "GitHub read credential",
             "minimum_remaining_usage_percent": "Minimum remaining usage (%) (legacy)",
             "reserve_enabled": "Enable legacy single usage reserve",
         }
         help_texts = {
+            "issue_credential": "Reads GitHub issues and private review source. Discovery uses the GitHub import credential in Settings.",
             "workspace_retention_days": "Remove only acknowledged terminal workspaces; active, waiting, and uncertain reporting remain protected.",
             "plan_retention_days": "Expire context and plan contents after this many days. Reconciliation evidence remains protected; history keeps tombstones.",
-            "log_retention_days": "Expire protected local logs and uploaded artifacts for acknowledged terminal runs. Keep delivery, validation, stage, and recovery summaries.",
+            "log_retention_days": "Expire logs and uploaded artifacts for acknowledged terminal runs. Keep private review reports and execution summaries.",
             "enabled": "Execution stays release-gated until live integration verification succeeds.",
             "paused": "Pause current work at the next safe checkpoint and prevent new claims.",
             "reserve_enabled": "Used when no token budget is assigned. Block all projects if any participating account lacks fresh allowance or is at/below the reserve.",
