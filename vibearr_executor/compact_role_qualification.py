@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from importlib.util import find_spec
 import json
 import time
 from uuid import uuid4
@@ -9,6 +10,8 @@ from uuid import uuid4
 from .artifacts import pack
 from .compact_profiles import ROLES, RUNTIME, source_access
 from .contracts import Conflict, Rejected, canonical, digest
+from .private_review_qualification import probe_source
+from .private_review_task import CHECK, REVIEW_PROMPT, ROLE
 from .runtime import durable
 
 
@@ -46,10 +49,25 @@ print('FACTORY_PROBE:'+json.dumps(checks),flush=True)
 """
 
 
+def private_review_probe(profile):
+    return (
+        profile.profile_id == "factory-" + ROLE
+        and find_spec("vibearr_runner") is not None
+    )
+
+
 def probe_profile(profile):
+    script = PROBE
+    if private_review_probe(profile):
+        script = script.replace("/work/probe.txt", "/work/review.json").replace(
+            "assert all(checks.values())",
+            "from vibearr_executor.private_review_qualification import check_private_review\n"
+            f"checks[{CHECK!r}]=check_private_review(context)\n"
+            "assert all(checks.values())",
+        )
     return replace(
         profile,
-        argv=("/usr/local/bin/python", "-I", "-c", PROBE),
+        argv=("/usr/local/bin/python", "-I", "-c", script),
         network_hosts=(),
         backend_secret_env="",
         database_image="",
@@ -157,7 +175,13 @@ def qualify_roles(runtime):
             operation = str(uuid4())
             runtime.probe_operation, runtime.probe_profile = operation, probe
             source = pack({"probe.txt": (0o644, b"candidate input\n")})
-            context = canonical({"qualification": True, "private_path": str(sentinel)})
+            document = {"qualification": True, "private_path": str(sentinel)}
+            if private_review_probe(profile):
+                source = probe_source()
+                document.update(
+                    factory_role=ROLE, private_review=True, prompt=REVIEW_PROMPT
+                )
+            context = canonical(document)
             runtime.upload("source", source, digest(source))
             runtime.upload("context", context, digest(context))
             manifest = {

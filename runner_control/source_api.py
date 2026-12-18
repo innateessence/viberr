@@ -13,7 +13,13 @@ from work_queue.services import (
 from .api import run_response
 from .auth import runner_api_view
 from .secrets import issue_source_credential
-from .services import lock_controller, owned_run, uuid_field, verify_active
+from .services import (
+    is_review_run,
+    lock_controller,
+    owned_run,
+    uuid_field,
+    verify_active,
+)
 from .services import RunConflict
 from projects.models import Project
 
@@ -43,6 +49,8 @@ def refresh_source(request, run_id):
             lock_controller(request.runner_identity)
             run = owned_run(request.runner_identity, run_id)
             verify_active(run, claim_token)
+            if is_review_run(run):
+                raise RunConflict("Use the private review source endpoint.")
             if (
                 mode is None
                 and run.configuration_snapshot.get("issue_intake_required") is True

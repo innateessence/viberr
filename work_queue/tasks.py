@@ -35,6 +35,7 @@ from .services import (
 
 logger = logging.getLogger(__name__)
 SKIPPED = {"projects": 0, "created": 0, "failed": 0, "skipped": True}
+ISSUE_SYNC_ERROR = "GitHub synchronization failed; source execution is waiting."
 
 
 def import_credential_is_current(saved, credential):
@@ -151,32 +152,50 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 if not owned.filter(
                     sync_lock_until__gt=observed_at, **expected_authority
                 ).update(sync_lock_until=observed_at + timedelta(minutes=10)):
-                    raise GitHubAPIError("Project synchronization ownership changed.")
+                    raise ValidationError("Project synchronization ownership changed.")
 
+            issue_error = None
             if project.issue_monitoring_enabled:
-                for issue in repository_issues(
-                    project.repository_url,
-                    token,
-                    etags=etags,
-                    before_page=renew_sync_lease,
-                    competing_pulls=competing_pulls,
-                ):
-                    if checkpoint is not None:
-                        checkpoint()
+                try:
+                    for issue in repository_issues(
+                        project.repository_url,
+                        token,
+                        etags=etags,
+                        before_page=renew_sync_lease,
+                        competing_pulls=competing_pulls,
+                    ):
+                        if checkpoint is not None:
+                            checkpoint()
+                        with transaction.atomic():
+                            verify_import_credential(saved, credential, lock=True)
+                            result["created"] += int(
+                                import_issue(
+                                    project=project,
+                                    sync_lock_token=lock,
+                                    expected_authority=expected_authority,
+                                    repository_id=repository["repository_id"],
+                                    **issue,
+                                )
+                            )
+                except GitHubRepositoryChanged:
+                    raise
+                except GitHubAPIError as exc:
+                    issue_error = exc
                     with transaction.atomic():
                         verify_import_credential(saved, credential, lock=True)
-                        result["created"] += int(
-                            import_issue(
-                                project=project,
-                                sync_lock_token=lock,
-                                expected_authority=expected_authority,
-                                repository_id=repository["repository_id"],
-                                **issue,
-                            )
-                        )
+                        current = Project.objects.select_for_update().get(pk=project.pk)
+                        verify_sync_lease(current, lock)
+                        verify_repository_authority(current, expected_authority)
+                        owned.update(sync_error=ISSUE_SYNC_ERROR)
             pulls = None
             review_error = None
-            if project.review_monitoring_enabled:
+            if (
+                project.review_monitoring_enabled
+                and issue_error
+                and issue_error.rate_limited
+            ):
+                review_error = issue_error
+            elif project.review_monitoring_enabled:
                 try:
                     pulls = review_pulls(
                         repository, token, before_page=renew_sync_lease
@@ -212,25 +231,28 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 verify_sync_lease(current, lock, shared=True)
                 verify_repository_authority(current, expected_authority)
                 sync_fields = {}
-                if project.issue_monitoring_enabled:
+                if project.issue_monitoring_enabled and issue_error is None:
                     verify_sync_lease(current, lock)
                     current.sync_error = ""
                     reconcile_issue_selection(current, competing_pulls)
                     sync_fields.update(sync_etags=etags, sync_error="")
-                if review_error is None:
-                    if pulls is not None and current.review_monitoring_enabled:
+                if project.review_monitoring_enabled:
+                    sync_fields["sync_review_failed"] = review_error is not None
+                    if pulls is not None and review_error is None:
                         result["created"] += reconcile_review_pulls(current, pulls)
-                        sync_fields["sync_review_failed"] = False
+                errors = [
+                    error for error in (issue_error, review_error) if error is not None
+                ]
+                now = timezone.now()
+                if errors:
                     sync_fields.update(
-                        sync_success_at=timezone.now(),
-                        sync_not_before=None,
+                        sync_not_before=max(
+                            error.retry_at or now + timedelta(seconds=60)
+                            for error in errors
+                        ),
                     )
                 else:
-                    sync_fields.update(
-                        sync_review_failed=True,
-                        sync_not_before=review_error.retry_at
-                        or timezone.now() + timedelta(seconds=60),
-                    )
+                    sync_fields.update(sync_success_at=now, sync_not_before=None)
                 owned.update(**sync_fields)
         except Project.DoesNotExist:
             continue
@@ -240,9 +262,7 @@ def import_auto_issues(scheduled=False, checkpoint=None):
             )
             failure = {"sync_not_before": retry}
             if project.issue_monitoring_enabled:
-                failure["sync_error"] = (
-                    "GitHub synchronization failed; source execution is waiting."
-                )
+                failure["sync_error"] = ISSUE_SYNC_ERROR
             if project.review_monitoring_enabled:
                 failure["sync_review_failed"] = True
             if owned.filter(sync_lock_until__gt=timezone.now()).update(**failure):
@@ -256,9 +276,9 @@ def import_auto_issues(scheduled=False, checkpoint=None):
             Project.objects.filter(pk=project.pk, sync_lock_token=lock).update(
                 sync_lock_token=None, sync_lock_until=None
             )
-        if review_error is not None:
+        if issue_error is not None or review_error is not None:
             logger.warning(
-                "GitHub PR discovery failed for project %s; retry next scheduled sync.",
+                "GitHub issue or PR discovery failed for project %s; retry next scheduled sync.",
                 project.pk,
             )
             result["failed"] += 1

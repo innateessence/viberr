@@ -18,6 +18,27 @@ work; they do not grant capabilities. Only builder profiles permit source change
 Intake, specification, review and decision profiles are read-only. Visual reviews
 also require qualified browser execution and current source-bound captures.
 
+Private pull request reviews use the qualified `reviewer-code` role with a fixed
+prompt and one immutable `review.json` file. The worker checks the review context
+and the exact archive before starting the selected model. It passes the JSON as
+data over standard input and starts the model CLI in an empty working directory
+with command execution, subagents, file tools, browser tools and connectors
+disabled. The worker's model-free role qualification checks this launch recipe
+on the current boot.
+
+The pinned Codex CLI checks `shell_tool` before registering shell handlers. The
+worker disables that gate and code mode. Codex still reports `unified_exec` as
+enabled because it selects the engine behind the shell-tool gate.
+[Pinned Codex shell tool registration](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/spec_plan.rs#L1222-L1254).
+
+Keep live private reviews disabled until the selected provider, account and
+model pass acceptance on that worker. Use complete synthetic review bundles
+with expected findings near both ends of the input. Check both a small bundle
+and one near the 768 KiB archive content limit. Confirm that the provider sees
+both findings and fails explicitly when its context cannot hold the complete
+input. The archive limit bounds transport bytes. Models and provider settings
+determine how much of that input fits their context.
+
 The effective repair allowance is bounded by both frozen execution and factory
 policy and never exceeds two. Explicit zero remains zero. Retries and resumes
 retain original deadlines, usage charges and operation identities. Unsupported

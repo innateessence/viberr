@@ -1,4 +1,4 @@
-"""The native path uses the existing controller, claim, journal and Git checkout."""
+"""The native path uses the existing controller, claim, and private journal."""
 
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -46,14 +46,13 @@ class NativeLifecycle:
         from .native_validation import (
             ValidationRunner,
             DependencyBuilder,
-            load_validation_profile,
         )
 
         self.host = host
         self.client, self.journal = host.client, host.journal
         self.executor = executor or Client.from_environment()
         self.registry = registry or NativeBackendRegistry()
-        self.profile = validation_profile or load_validation_profile()
+        self.profile = validation_profile
         self.validator = ValidationRunner(self.executor)
         self.builder = DependencyBuilder(self.executor)
         self.resources = NativeResources(self.journal.directory)
@@ -71,11 +70,14 @@ class NativeLifecycle:
         self.ready_projects = self.preflight.select(
             configuration, state, dispatch_checkpoint=dispatch_checkpoint
         )
-        reports = state.get("native_preflight", {}).get("projects", {})
-        reasons = [
-            value["reason"] for value in reports.values() if not value.get("ready")
+        preflight = state.get("native_preflight", {})
+        reports = [
+            *preflight.get("projects", {}).values(),
+            *preflight.get("reviews", {}).values(),
         ]
-        if not reasons and not self.ready_projects:
+        ready = bool(self.ready_projects or self.preflight.review_projects)
+        reasons = [value["reason"] for value in reports if not value.get("ready")]
+        if not reasons and not ready:
             accounts = state.get("native_preflight", {}).get("accounts", {})
             reasons = [
                 value.get(
@@ -88,10 +90,10 @@ class NativeLifecycle:
         if not reasons and self.preflight.intake_readiness_error:
             reasons = [self.preflight.intake_readiness_error]
         state["native_readiness_error"] = (
-            "; ".join(dict.fromkeys(reasons))[:500] if not self.ready_projects else ""
+            "; ".join(dict.fromkeys(reasons))[:500] if not ready else ""
         )
         self.journal.save(state)
-        return bool(self.ready_projects)
+        return ready
 
     def save(self):
         self.journal.save(self.state)
@@ -115,6 +117,10 @@ class NativeLifecycle:
     @property
     def snapshot(self):
         return self.run["run"]["configuration_snapshot"]
+
+    @property
+    def is_review(self):
+        return "review" in self.snapshot or self.run["item"].get("source") == "pr"
 
     @property
     def followup(self):
@@ -149,6 +155,10 @@ class NativeLifecycle:
 
     @property
     def selected_profile(self):
+        from .native_validation import load_validation_profile
+
+        if self.profile is None:
+            self.profile = load_validation_profile()
         profile = self.profile.for_recipe(self.policy.validation_profile)
         context = self.native.get("context")
         if (
@@ -620,7 +630,7 @@ class NativeLifecycle:
             state["native"] = {
                 "schema_version": 1,
                 "run_id": self.run_id,
-                "phase": "context",
+                "phase": "review" if self.is_review else "context",
                 "attempt": 0,
                 "deadline": (
                     claimed_at + timedelta(seconds=controls["task_timeout_seconds"])
@@ -655,6 +665,22 @@ class NativeLifecycle:
             (time.monotonic() + remaining, self.local_checkpoint, process_checkpoint)
         )
         try:
+            review = None
+            if self.is_review:
+                from .native_review import ReviewLifecycle
+
+                if "review" not in self.snapshot:
+                    raise NativeFailure(
+                        "Private review claim is missing its pinned identity."
+                    )
+                pending = state.get("request") or {}
+                if pending.get("status") == "pending" and (
+                    self.run["run"].get("cancellation_requested_at")
+                    or utcnow() >= datetime.fromisoformat(self.native["deadline"])
+                ):
+                    self.stop_resources()
+                review = ReviewLifecycle(self)
+                review.recover_intent()
             if (state.get("request") or {}).get("status") == "pending":
                 pending = state["request"]
                 self.metadata_request(pending["path"], pending["payload"])
@@ -668,6 +694,8 @@ class NativeLifecycle:
                 "cancellation_requested_at"
             ):
                 return self.finish_failure()
+            if review is not None:
+                return review.step()
             metadata = self.native.get("metadata", {})
             if "termination" in metadata and metadata.get("verified-delivery", {}).get(
                 "acknowledged"
@@ -742,7 +770,7 @@ class NativeLifecycle:
             self.status(
                 "waiting",
                 reason=reason[:2000],
-                validation_status=validation,
+                validation_status="not_started" if self.is_review else validation,
                 force=True,
             )
         except APIError:
@@ -1640,6 +1668,10 @@ class NativeLifecycle:
         return "reporting_pending"
 
     def stop_resources(self):
+        if self.native.get("phase") == "review":
+            if not self.resources.path(self.run_id).exists():
+                return {"operations": [], "builds": []}
+            return self.resources.reconcile(self.run_id, self.executor, stop=True)
         if self.native.get("factory") and (
             self.native["phase"] == "factory" or self.factory_enabled
         ):
@@ -1673,9 +1705,11 @@ class NativeLifecycle:
             for value in observations["operations"]
             if value["operation_id"] in expected
         ]
-        from .native_delivery import NativeDelivery
+        publications = []
+        if not self.is_review:
+            from .native_delivery import NativeDelivery
 
-        publications = NativeDelivery(self).reconcile_publications()
+            publications = NativeDelivery(self).reconcile_publications()
         build_ids = {
             value["data"]["build_id"]
             for value in self.native.get("intents", {}).values()
@@ -1700,7 +1734,9 @@ class NativeLifecycle:
                 intent_ids=list(self.native.get("intents", {})),
                 operations=operations,
                 builds=builds,
-                local_processes=self.state.get("processes", {}),
+                local_processes=(
+                    [] if self.is_review else self.state.get("processes", {})
+                ),
                 publications=publications,
             )
         except NativeContractError:

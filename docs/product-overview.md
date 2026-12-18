@@ -13,7 +13,7 @@ The plan is to let you enable any combination of these workflows.
 | Workflow | Watches | Produces |
 | --- | --- | --- |
 | **Fix issues** | Open GitHub issues | A tested pull request for each issue worth solving |
-| **Review PRs** | Open, non-draft pull requests | Actionable feedback on the latest changes |
+| **Review PRs** | Open, non-draft pull requests | Private feedback on the latest changes |
 | **Analyze project** | The codebase on a schedule | GitHub issues for verified, high-impact problems |
 
 ### 1. Fix issues
@@ -35,11 +35,10 @@ Review existing and newly opened PRs, including contributions from forks.
 Pick up drafts when they’re marked ready. If several commits arrive while
 a review is waiting, review only the latest revision.
 
-Explain what could break, where and how to verify it. Keep reviews private
-on projects you follow. On projects where you enable GitHub feedback,
-automatically post one concise review when there’s something useful to say.
-Skip routine praise, style preferences and repeat comments. A clean review
-belongs in History.
+Explain what could break, where and how to verify it. Skip routine praise,
+style preferences and repeat comments. **History** keeps private review
+attempts with the exact base and head commits, including clean reviews.
+Posting GitHub reviews is a future workflow with its own project setting.
 
 ### 3. Analyze project
 
@@ -99,9 +98,11 @@ and budgets. The [four Docker services](architecture.md) handle the UI,
 storage, scheduling and isolated execution. Integrations include Codex,
 Claude Code and OpenCode with an operator-provided Ollama server.
 
-Incoming PR discovery can record candidates in Queue with a direct link to
-the upstream pull request. Candidates appear as waiting for private review.
-The project switch and private review execution are planned for the next MR.
-The [MR roadmap](project-monitoring-plan.md) also covers scheduled project
-analysis and automatic issue filing. See [release status](plan-status.md) for
-live execution requirements.
+Turn on **Monitored** and **Review PRs** to queue private reviews, including for
+fork contributions. Select a GitHub import credential in **Settings** and an
+implementation model and GitHub read credential in **Coding Runners**. Reviews
+read the recorded diff and relevant source in isolation. They can run on projects
+without coding checks or publication access. Open **History** to see the report.
+See the [MR roadmap](project-monitoring-plan.md) for scheduled project analysis
+and automatic issue filing, and [release status](plan-status.md) for live
+execution requirements.

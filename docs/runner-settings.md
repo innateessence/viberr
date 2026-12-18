@@ -23,7 +23,8 @@ weekly and more than 0% 5-hour remains. Equality blocks work. A budget replaces
 the runner's legacy single reserve and is always enforced when assigned.
 Editing a shared budget applies to every assigned runner at its next gate. The
 runner checks current processing controls and live usage before starting each
-prompt, including an authentication probe, issue intake or a pull request repair.
+prompt, including an authentication probe, issue intake, private pull request
+review or pull request repair.
 It checks again after preparing source and reading any pull request feedback.
 An active prompt may finish while usage is blocked, subject to cancellation,
 runner controls and its existing deadlines. A prepared operation keeps its
@@ -91,6 +92,16 @@ of the three explicit options applies it to every runner for that project.
 Changing the recipe invalidates preflight for future claims and prevents further
 execution or publication under an incompatible active policy.
 
+**Review PRs** can run on monitored repositories with **No supported checks**.
+Private reviews use the selected implementation provider, account and model and
+the runner's issue-read GitHub connection. The app fetches the pinned pull request
+revision and gives the qualified read-only reviewer a bounded file containing the
+diff and relevant source. The worker disables the reviewer's tools. Reviews
+require no repository publication credential.
+They share the runner's schedule, reserves, task limit and claim slot with coding
+work. The runner verifies the current revision before the prompt and before it
+saves a private report in History.
+
 `GET /api/v1/projects/` exposes the saved selection as `validation_profile`.
 `null` indicates legacy inheritance. The runner configuration reports the effective
 selection for the authenticated runner and binds it to the claimed policy digest.
@@ -118,8 +129,8 @@ revision, global, projects, accounts, selected credential metadata, and readines
 The `global` object contains the authenticated runner's settings. Project entries
 contain effective values, sources, structural errors and required capabilities.
 No secret ciphertext/plaintext is serialized. The account inventory includes
-stage defaults and overrides for projects with supported checks. There is no
-import-token fallback.
+stage defaults and overrides for projects configured for supported coding or
+private reviews. The app uses the selected issue-read credential for review source.
 
 A canonical SHA-256 revision changes with the selected runner configuration and schedule,
 project definitions, overrides and selected credential metadata/rotation timestamps.

@@ -202,6 +202,16 @@ def require_factory_capabilities(capabilities, roles, *, browser=False):
     return selected
 
 
+def require_private_review(profile):
+    if (
+        profile["qualification"]["checks"].get("private_review_no_execution")
+        is not True
+    ):
+        raise NativeSessionError(
+            "Qualify the worker's private review tool restrictions."
+        )
+
+
 def _object(pairs):
     result = {}
     for key, value in pairs:

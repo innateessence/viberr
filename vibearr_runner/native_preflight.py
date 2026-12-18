@@ -38,6 +38,7 @@ class NativePreflight:
         self.resources = NativeResources(journal.directory)
         self.manual_only = False
         self.intake_readiness_error = ""
+        self.review_projects = []
 
     def selected_grant(self, project, purpose):
         reference = project["effective"][f"{purpose}_credential_id"]
@@ -58,12 +59,12 @@ class NativePreflight:
 
     def select(self, configuration, state, *, dispatch_checkpoint):
         from vibearr_executor.client import ExecutorUnavailable
-        from .factory_routing import require_factory_capabilities as require_factory
         from .native_conformance import require_factory_capabilities as require_roles
-        from .native_validation import validation_diagnostics
 
         data = state.setdefault("native_preflight", {"accounts": {}, "projects": {}})
         data["projects"] = {}
+        data["reviews"] = {}
+        self.review_projects = []
         self.intake_readiness_error = ""
         try:
             capabilities = self.executor.capabilities()
@@ -75,101 +76,91 @@ class NativePreflight:
         except NativeSessionError as exc:
             self.intake_readiness_error = str(exc)
         self.manual_only = bool(self.intake_readiness_error)
-        query = {"manual_only": "true"} if self.manual_only else None
+        query = {"include_reviews": "true"}
+        if self.manual_only:
+            query["manual_only"] = "true"
         candidates = self.client.request(
             "GET", "/api/v1/runner/candidates/", query=query
         )
         if candidates.get("configuration_revision") != configuration["revision"]:
             return []
-        identities = candidates.get("project_ids")
-        if not isinstance(identities, list) or any(
-            type(value) is not int or value < 1 for value in identities
-        ):
-            raise NativeSessionError("Source candidate identities are invalid.")
         self.settle_pending(
             data, state, configuration, dispatch_checkpoint=dispatch_checkpoint
         )
+        ready = self.select_projects(
+            configuration,
+            state,
+            candidates.get("project_ids"),
+            review=False,
+            dispatch_checkpoint=dispatch_checkpoint,
+        )
+        reviews = self.select_projects(
+            configuration,
+            state,
+            candidates.get("review_project_ids", []),
+            review=True,
+            dispatch_checkpoint=dispatch_checkpoint,
+        )
+        self.journal.save(state)
+        if self.pending_accounts(data):
+            return []
+        self.review_projects = reviews
+        return ready
+
+    def select_projects(
+        self, configuration, state, identities, *, review, dispatch_checkpoint
+    ):
+        from vibearr_executor.client import ExecutorUnavailable
+        from .native_conformance import require_factory_capabilities as require_roles
+        from .native_conformance import require_private_review
+
+        data = state["native_preflight"]
+        reports = data["reviews" if review else "projects"]
+        if not isinstance(identities, list) or any(
+            type(value) is not int or value < 1 for value in identities
+        ):
+            reports["candidates"] = {
+                "ready": False,
+                "reason": "Source candidate identities are invalid.",
+            }
+            return []
+
         ready = []
-        pending = False
         for project in configuration["projects"]:
             project_id = project["project_id"]
-            if project_id not in identities or project.get("errors"):
+            if project_id not in identities:
+                continue
+            if review:
+                if project.get("review_dispatch_available") is not True or project.get(
+                    "review_errors"
+                ):
+                    continue
+            elif (
+                project.get("errors")
+                or project.get("native_dispatch_available") is False
+            ):
                 continue
             report = {"ready": False, "reason": "Native preflight has not completed."}
-            data["projects"][str(project_id)] = report
+            reports[str(project_id)] = report
             try:
                 policy = ExecutionPolicy.from_data(project["execution_policy"])
-                require_human_delivery(policy)
                 capabilities = self.executor.capabilities()
-                if not self.manual_only:
-                    require_roles(capabilities, ["intake"])
-                validation = validation_diagnostics(
-                    policy, self.executor, self.profile, capabilities=capabilities
-                )
-                if validation.get("ready") is not True:
-                    raise NativeSessionError(validation["reason"])
-                require_factory(project["effective"].get("factory"), capabilities)
-                repository_grant = self.selected_grant(project, "repository")
-                report["repository"] = self.github_check(repository_grant, project)
-                self.selected_grant(project, "issue")
-                grant = self.selected_grant(project, "implementation")
-                provider = project["effective"]["implementation_backend"]
-                model = project["effective"]["implementation_model"]
-                adapter = self.registry.create(provider, self.executor)
-                key_data = [
-                    provider,
-                    grant["credential"]["id"],
-                    grant["credential"]["version"],
-                    model,
-                    policy.runtime_profile,
-                    capabilities.get("binding_digest"),
-                    capabilities.get("instance_id"),
-                ]
-                key = hashlib.sha256(json.dumps(key_data).encode()).hexdigest()
-                entry = data["accounts"].setdefault(key, {})
-                diagnostic = adapter.diagnostics(
-                    policy.to_data(), grant, model=model, proof=entry.get("proof")
-                )
-                if diagnostic.get("native_agent_ready") is True:
-                    report.update(ready=True, reason=diagnostic["reason"])
-                    ready.append(project_id)
-                    continue
-                if entry.get("proof"):
-                    self.cleanup_probe(entry)
-                    entry.clear()
-                    diagnostic = adapter.diagnostics(
-                        policy.to_data(), grant, model=model
-                    )
-                if diagnostic.get("auth_available") is not True:
-                    raise NativeSessionError(diagnostic["reason"])
-                if (
-                    entry.get("retry_at")
-                    and datetime.fromisoformat(entry["retry_at"]) > now()
-                ):
-                    raise NativeSessionError(entry["reason"])
-                if entry.get("retry_at"):
-                    failures = entry.get("failures", 0)
-                    if failures >= 3:
+                if review:
+                    reviewer = require_roles(capabilities, ["reviewer-code"])[
+                        "reviewer-code"
+                    ]
+                    require_private_review(reviewer)
+                    if capabilities.get("accepting_work") is not True:
                         raise NativeSessionError(
-                            "Authentication failed repeatedly; replace the selected credential."
+                            "Worker capacity blocks a new private review."
                         )
-                    self.cleanup_probe(entry)
-                    entry.clear()
-                    entry["failures"] = failures
-                if pending and not entry.get("session"):
-                    report["reason"] = "Another selected account diagnostic is running."
-                    continue
-                pending = self.probe(
-                    entry, adapter, project, grant, state, dispatch_checkpoint
+                else:
+                    self.check_coding_project(project, policy, capabilities, report)
+                available, reason = self.account_readiness(
+                    project, policy, capabilities, state, dispatch_checkpoint
                 )
-                report["reason"] = entry.get(
-                    "reason", "Selected account authentication is running."
-                )
-                if entry.get("proof"):
-                    report.update(
-                        ready=True,
-                        reason="Live selected-account authentication passed.",
-                    )
+                report.update(ready=available, reason=reason)
+                if available:
                     ready.append(project_id)
             except (
                 APIError,
@@ -181,11 +172,75 @@ class NativePreflight:
                 OSError,
             ) as exc:
                 report["reason"] = str(exc)[:500]
-            self.journal.save(state)
-        self.journal.save(state)
-        if pending or self.pending_accounts(data):
-            return []
         return ready
+
+    def check_coding_project(self, project, policy, capabilities, report):
+        from .factory_routing import require_factory_capabilities as require_factory
+        from .native_conformance import require_factory_capabilities as require_roles
+        from .native_validation import validation_diagnostics
+
+        require_human_delivery(policy)
+        if not self.manual_only:
+            require_roles(capabilities, ["intake"])
+        validation = validation_diagnostics(
+            policy, self.executor, self.profile, capabilities=capabilities
+        )
+        if validation.get("ready") is not True:
+            raise NativeSessionError(validation["reason"])
+        require_factory(project["effective"].get("factory"), capabilities)
+        repository = self.selected_grant(project, "repository")
+        report["repository"] = self.github_check(repository, project)
+        self.selected_grant(project, "issue")
+
+    def account_readiness(
+        self, project, policy, capabilities, state, dispatch_checkpoint
+    ):
+        grant = self.selected_grant(project, "implementation")
+        provider = project["effective"]["implementation_backend"]
+        model = project["effective"]["implementation_model"]
+        adapter = self.registry.create(provider, self.executor)
+        key_data = [
+            provider,
+            grant["credential"]["id"],
+            grant["credential"]["version"],
+            model,
+            policy.runtime_profile,
+            capabilities.get("binding_digest"),
+            capabilities.get("instance_id"),
+        ]
+        key = hashlib.sha256(json.dumps(key_data).encode()).hexdigest()
+        accounts = state["native_preflight"]["accounts"]
+        entry = accounts.setdefault(key, {})
+        diagnostic = adapter.diagnostics(
+            policy.to_data(), grant, model=model, proof=entry.get("proof")
+        )
+        if diagnostic.get("native_agent_ready") is True:
+            return True, diagnostic["reason"]
+        if entry.get("proof"):
+            self.cleanup_probe(entry)
+            entry.clear()
+            diagnostic = adapter.diagnostics(policy.to_data(), grant, model=model)
+        if diagnostic.get("auth_available") is not True:
+            raise NativeSessionError(diagnostic["reason"])
+        if entry.get("retry_at"):
+            if datetime.fromisoformat(entry["retry_at"]) > now():
+                raise NativeSessionError(entry["reason"])
+            failures = entry.get("failures", 0)
+            if failures >= 3:
+                raise NativeSessionError(
+                    "Authentication failed repeatedly; replace the selected credential."
+                )
+            self.cleanup_probe(entry)
+            entry.clear()
+            entry["failures"] = failures
+        if any(
+            other.get("pending") for other in accounts.values() if other is not entry
+        ):
+            return False, "Another selected account diagnostic is running."
+        self.probe(entry, adapter, project, grant, state, dispatch_checkpoint)
+        if entry.get("proof"):
+            return True, "Live selected-account authentication passed."
+        return False, entry.get("reason", "Selected account authentication is running.")
 
     @staticmethod
     def pending_accounts(data):

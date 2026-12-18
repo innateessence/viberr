@@ -52,7 +52,7 @@ def relay_options():
     return options
 
 
-def command(model, home, *, factory_role=None):
+def command(model, home, *, factory_role=None, private_review=False):
     component = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
     pattern = component + r"(?:/" + component + r")*(?::" + component + r")?"
     if (
@@ -67,7 +67,9 @@ def command(model, home, *, factory_role=None):
     if role is not None and (not isinstance(role, str) or role not in ROLES):
         raise ValueError("Unsupported OpenCode factory role.")
     permissions = "allow"
-    if role is not None and role != "build":
+    if private_review:
+        permissions = {"*": "deny"}
+    elif role is not None and role != "build":
         permissions = {
             "*": "deny",
             "read": "allow",
@@ -92,6 +94,8 @@ def command(model, home, *, factory_role=None):
         "permission": permissions,
         "autoupdate": False,
     }
+    if private_review:
+        config["tools"] = {"*": False}
     encoded = json.dumps(config)
     config_path = home / "opencode.json"
     descriptor = os.open(

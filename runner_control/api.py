@@ -6,6 +6,7 @@ from django.views.decorators.debug import sensitive_variables
 
 from vibearr_app.api import read_body, string_field
 from work_queue.api import item_data
+from work_queue.github import GitHubAPIError
 
 from .auth import runner_api_view
 from .models import Run
@@ -94,6 +95,10 @@ def run_response(operation):
         return JsonResponse({"error": "Run not found."}, status=404)
     except RunConflict as exc:
         return JsonResponse({"error": str(exc)}, status=409)
+    except GitHubAPIError:
+        return JsonResponse(
+            {"error": "Fresh GitHub review source is unavailable."}, status=503
+        )
 
 
 @runner_api_view("GET")
@@ -115,12 +120,20 @@ def identity(request):
 @runner_api_view("POST")
 def claim(request):
     data = read_body(
-        request, ["run_id", "configuration_revision", "project_ids", "manual_only"]
+        request,
+        [
+            "run_id",
+            "configuration_revision",
+            "project_ids",
+            "manual_only",
+            "review_project_ids",
+        ],
     )
-    if "project_ids" in data and data["project_ids"] is None:
-        raise ValidationError(
-            {"project_ids": "Send a bounded list of positive project IDs."}
-        )
+    for field in ("project_ids", "review_project_ids"):
+        if field in data and data[field] is None:
+            raise ValidationError(
+                {field: "Send a bounded list of positive project IDs."}
+            )
     run_id = uuid_field(data, "run_id")
     revision = string_field(data, "configuration_revision", max_length=64)
 
@@ -131,6 +144,7 @@ def claim(request):
             configuration_revision=revision,
             project_ids=data.get("project_ids"),
             manual_only=data.get("manual_only", False),
+            review_project_ids=data.get("review_project_ids"),
         )
         include_claim = run.state == Run.State.ACTIVE
         return JsonResponse(response_data(run, include_claim=include_claim))
@@ -218,15 +232,21 @@ def bounded_data(request, fields):
     claim = uuid_field(data, "claim_token")
     token = str(claim)
     bearer = request.headers.get("Authorization", "").split()[-1]
-    data = redact_payload(
-        data,
-        [
-            token,
-            claim.hex,
-            bearer,
-            request.headers.get("X-Vibearr-Controller-Secret", ""),
-        ],
-    )
+    secrets = [
+        token,
+        claim.hex,
+        bearer,
+        request.headers.get("X-Vibearr-Controller-Secret", ""),
+    ]
+    if "review_report" in data:
+        report = data["review_report"]
+        if not isinstance(report, dict) or redact_payload(report, secrets) != report:
+            raise ValidationError(
+                {
+                    "review_report": "Send a review report object free of runner credentials."
+                }
+            )
+    data = redact_payload(data, secrets)
     data["claim_token"] = token
     return data
 
@@ -296,7 +316,15 @@ def write_evidence(request, run_id, data, kind, payload, updates=None):
 @sensitive_variables()
 def finish(request, run_id):
     data = bounded_data(
-        request, ["claim_token", "status", "result_url", "error_summary", "outcome"]
+        request,
+        [
+            "claim_token",
+            "status",
+            "result_url",
+            "error_summary",
+            "outcome",
+            "review_report",
+        ],
     )
     token = uuid_field(data, "claim_token")
     result = {
@@ -304,6 +332,7 @@ def finish(request, run_id):
         "result_url": string_field(data, "result_url", max_length=500),
         "error_summary": string_field(data, "error_summary", max_length=8000),
         "outcome": string_field(data, "outcome", max_length=20),
+        "review_report": data.get("review_report"),
     }
 
     @sensitive_variables()

@@ -1,0 +1,195 @@
+from uuid import uuid4
+
+from django.test import TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from credentials.test_models import TEST_KEY
+from work_queue.models import QueueItem
+from work_queue.test_review_queue import pull, reconcile, review_project
+
+from .models import Run, RunEvidence, RunnerIdentity
+from .test_review_claims import ReviewClaimFixture
+
+
+class ReviewHistoryTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.project = review_project()
+        cls.revision = pull(17)
+        reconcile(cls.project.pk, cls.revision)
+        cls.item = QueueItem.objects.get(project=cls.project)
+        cls.runner = RunnerIdentity.objects.create(name="history-runner")
+
+    def review_run(
+        self, *, revision=None, outcome="reviewed", active=False, **overrides
+    ):
+        revision = revision or self.revision
+        snapshot = {
+            "execution_kind": "native",
+            "project_name": self.project.name,
+            "repository_url": self.project.repository_url,
+            "source_policy": {
+                "repository_id": self.project.github_repository_id,
+                "owner_id": self.project.github_owner_id,
+            },
+            "review": revision,
+        }
+        values = {
+            "state": Run.State.ACTIVE if active else Run.State.COMPLETED,
+            "active_slot": 1 if active else None,
+            "stage": Run.Stage.REVIEW if active else Run.Stage.FINISHED,
+            "finished_at": None if active else timezone.now(),
+            "configuration_snapshot": snapshot,
+            "source_snapshot": revision,
+            "result_status": (
+                "" if active else "succeeded" if outcome == "reviewed" else "failed"
+            ),
+            "native_outcome": "" if active else outcome,
+        }
+        return Run.objects.create(
+            item=self.item, runner=self.runner, **{**values, **overrides}
+        )
+
+    @staticmethod
+    def record_report(run, *findings):
+        return RunEvidence.objects.create(
+            run=run,
+            operation_id=uuid4(),
+            kind="review_report",
+            payload={"findings": list(findings)},
+        )
+
+    def detail(self, run):
+        return self.client.get(reverse("runner_plan_detail", args=[run.pk]))
+
+    def test_history_keeps_each_review_on_its_claimed_commits(self):
+        first = self.review_run()
+        self.record_report(first)
+        advanced = pull(17, base_sha="c" * 40, head_sha="d" * 40)
+        reconcile(self.project.pk, advanced)
+        latest = self.review_run(
+            revision=advanced,
+            outcome="failed",
+            error_summary="The diff was incomplete.",
+        )
+        response = self.client.get(reverse("runner_plan_history"))
+        self.assertEqual(
+            [run.pk for run in response.context["runs"]], [latest.pk, first.pk]
+        )
+        self.assertContains(response, "Private review", count=2)
+        self.assertContains(response, "No findings")
+        self.assertContains(response, "Failed")
+        for run, head in ((first, "b"), (latest, "d")):
+            response = self.detail(run)
+            self.assertContains(response, "Review PR #17")
+            self.assertContains(response, f"<code>{head * 40}</code>", html=True)
+            self.assertContains(response, "https://github.com/example/project/pull/17")
+        self.assertNotContains(self.detail(first), "d" * 40)
+        self.assertContains(self.detail(latest), "The diff was incomplete.")
+
+    def test_history_accepts_full_sha256_commit_ids(self):
+        revision = pull(17, base_sha="c" * 64, head_sha="d" * 64)
+        reconcile(self.project.pk, revision)
+        run = self.review_run(revision=revision)
+
+        history = self.client.get(reverse("runner_plan_history"))
+        self.assertContains(
+            history, f"<code>{revision['head_sha'][:12]}</code>", html=True
+        )
+        response = self.detail(run)
+        for key in ("base_sha", "head_sha"):
+            self.assertContains(response, f"<code>{revision[key]}</code>", html=True)
+        self.assertContains(response, "https://github.com/example/project/pull/17")
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_review_detail_renders_only_escaped_report_and_protected_identity(self):
+        credential = ReviewClaimFixture.review_credential(
+            "Read account", "github", "token", "retained-review-secret"
+        )
+        run = self.review_run(
+            native_status={"detail": "raw-model-output"},
+            result_url="https://example.invalid/untrusted-result",
+        )
+        run.configuration_snapshot["effective"] = {"issue_credential_id": credential.pk}
+        run.save(update_fields=["configuration_snapshot"])
+        self.record_report(
+            run,
+            {
+                "path": "src/example.py",
+                "line": 12,
+                "impact": "Empty input triggers a crash.",
+                "evidence": '<img src="bad" onerror="alert(1)"> retained-review-secret',
+                "sensitive": True,
+            },
+        )
+        RunEvidence.objects.create(
+            run=run,
+            operation_id=uuid4(),
+            kind="review_input",
+            payload={"lines": "private-input"},
+        )
+        response = self.detail(run)
+        self.assertContains(response, "1 finding")
+        self.assertContains(response, "src/example.py:12")
+        self.assertContains(response, "Empty input triggers a crash.")
+        self.assertContains(response, "Sensitive finding")
+        self.assertContains(response, "&lt;img")
+        self.assertEqual(response["Cache-Control"], "no-store")
+        for private in (
+            "<img src=",
+            "private-input",
+            "raw-model-output",
+            "retained-review-secret",
+            "untrusted-result",
+        ):
+            self.assertNotContains(response, private)
+
+    def test_failed_and_canceled_reviews_never_show_reports(self):
+        for outcome in ("failed", "canceled"):
+            with self.subTest(outcome=outcome):
+                run = self.review_run(outcome=outcome)
+                self.record_report(run, {"impact": "Hidden from incomplete review."})
+                response = self.detail(run)
+                self.assertContains(response, outcome.title())
+                self.assertNotContains(response, "Hidden from incomplete review.")
+                self.assertNotContains(response, "1 finding")
+                self.assertNotContains(response, "No findings")
+
+    def test_retry_control_requeues_only_the_latest_eligible_failed_review(self):
+        previous = self.review_run(outcome="failed")
+        latest = self.review_run(outcome="failed")
+        QueueItem.objects.filter(pk=self.item.pk).update(
+            status=QueueItem.Status.FAILED, source_snapshot=self.revision
+        )
+
+        self.assertNotContains(self.detail(previous), "Retry review")
+        retry_url = reverse("runner_operator_retry", args=[latest.pk])
+        response = self.detail(latest)
+        self.assertContains(response, "Retry review")
+        self.assertContains(response, f'action="{retry_url}"')
+        self.assertRedirects(
+            self.client.post(retry_url), reverse("runner_plan_detail", args=[latest.pk])
+        )
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
+        self.assertNotContains(self.detail(latest), "Retry review")
+        history = self.client.get(reverse("runner_plan_history"))
+        self.assertContains(history, "Queued again.", count=1)
+        self.assertNotContains(history, "recovery must complete before another attempt")
+
+    def test_active_review_can_be_canceled_and_ignores_untrusted_links(self):
+        run = self.review_run(active=True, native_status={"detail": "raw-model-output"})
+        run.configuration_snapshot["repository_url"] = (
+            "https://example.invalid/malicious"
+        )
+        run.save(update_fields=["configuration_snapshot"])
+        response = self.detail(run)
+        self.assertContains(response, "Request cancellation")
+        self.assertContains(response, reverse("runner_operator_cancel", args=[run.pk]))
+        self.assertNotContains(response, "example.invalid")
+        self.assertNotContains(response, "Retry review")
+        self.assertNotContains(response, "raw-model-output")
+        activity = self.client.get(reverse("runner_activity"))
+        self.assertContains(activity, "Private review")
+        self.assertNotContains(activity, "raw-model-output")

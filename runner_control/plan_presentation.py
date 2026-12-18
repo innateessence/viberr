@@ -4,19 +4,21 @@ from datetime import timedelta
 from django import forms
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from credentials.redaction import redact_run_payload, redact_selected_payload
 from credentials.references import configuration_credential_ids, snapshot_credential_ids
 from projects.models import Project, ValidationChecks
+from projects.validators import normalize_repository_url
 from vibearr_runner.policy import PolicyError
+from vibearr_runner.review_contract import git_sha
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 
-from .configuration import configuration_document
-from .models import Run, RunnerIdentity, RunnerSettings
+from .configuration import configuration_document, configuration_for_settings
+from .models import Run, RunEvidence, RunnerIdentity, RunnerSettings
 from .services import redact_payload
 from .factory_native import intake_only
 from .factory_presentation import factory_summary, publication_summary
@@ -54,11 +56,31 @@ GATE_WAIT_REASONS = (
 )
 
 
-def eligible_queue_items():
+def review_queue_project_ids():
+    if not QueueItem.objects.filter(
+        source=QueueItem.Source.PULL, status=QueueItem.Status.QUEUED
+    ).exists():
+        return set()
+    settings = RunnerSettings.objects.filter(
+        Q(pk=1) | Q(enabled=True, identity__enabled=True)
+    )
+    return {
+        project["project_id"]
+        for saved in settings
+        for project in configuration_for_settings(saved)["projects"]
+        if project["review_dispatch_available"]
+    }
+
+
+def eligible_queue_items(review_project_ids=None):
     project_ids = Project.objects.exclude(
         validation_profile=ValidationChecks.UNSUPPORTED
     ).values_list("pk", flat=True)
-    return claimable_items(native=True, project_ids=project_ids)
+    if review_project_ids is None:
+        review_project_ids = review_queue_project_ids()
+    return claimable_items(
+        native=True, project_ids=project_ids, review_project_ids=review_project_ids
+    )
 
 
 def gate_timestamp(value):
@@ -192,7 +214,92 @@ def present_configuration_payload(
         return None, REDACTION_UNAVAILABLE
 
 
+def is_review_run(run):
+    return bool(run.item_id and run.item.source == QueueItem.Source.PULL)
+
+
+def review_report_evidence():
+    return Prefetch(
+        "evidence",
+        queryset=RunEvidence.objects.filter(
+            kind="review_report",
+            run__state=Run.State.COMPLETED,
+            run__result_status=QueueItem.Status.SUCCEEDED,
+            run__native_outcome="reviewed",
+        ),
+        to_attr="review_reports",
+    )
+
+
+def review_identity(run):
+    snapshot = run.configuration_snapshot
+    pinned = snapshot.get("review")
+    source_policy = snapshot.get("source_policy")
+    if not isinstance(pinned, dict) or not isinstance(source_policy, dict):
+        return {"url": "", "base_sha": "", "head_sha": ""}
+    base, head = pinned.get("base_sha"), pinned.get("head_sha")
+    if not git_sha(base) or not git_sha(head):
+        return {"url": "", "base_sha": "", "head_sha": ""}
+    owner = pinned.get("repository_owner_id")
+    identity = {"url": "", "base_sha": base, "head_sha": head}
+    if (
+        run.item.github_repository_id
+        and pinned.get("repository_id")
+        == source_policy.get("repository_id")
+        == run.item.github_repository_id
+        and type(owner) is int
+        and owner > 0
+        and owner == source_policy.get("owner_id")
+        and type(pinned.get("number")) is int
+        and pinned["number"] == run.item.pull_number
+        and run.item.pull_number > 0
+    ):
+        try:
+            url = normalize_repository_url(snapshot.get("repository_url"))
+        except ValidationError:
+            return identity
+        identity["url"] = f"{url.removesuffix('.git')}/pull/{run.item.pull_number}"
+    return identity
+
+
+def present_review_run(run):
+    safe = copy(run)
+    safe.item = copy(run.item)
+    safe.item.title = (
+        f"Review PR #{run.item.pull_number}" if run.item.pull_number else "Review PR"
+    )
+    safe.runner = copy(run.runner)
+    safe.result_url = ""
+    identity = review_identity(run)
+    reports = getattr(run, "review_reports", ())
+    report = reports[0].payload if len(reports) == 1 else None
+    if not isinstance(report, dict) or not isinstance(report.get("findings"), list):
+        report = None
+    view, error = present_payload(
+        run,
+        {
+            **identity,
+            "project_name": run.configuration_snapshot.get("project_name")
+            or f"Project {run.item.project_id}",
+            "runner_name": run.runner.name,
+            "wait_reason": run.wait_reason,
+            "error_summary": run.error_summary,
+            "report": report,
+        },
+    )
+    safe.review = view if view is not None else {}
+    safe.review["private"] = True
+    if safe.review.get("url") != identity["url"]:
+        safe.review["url"] = ""
+    safe.runner.name = safe.review.get("runner_name", "Runner")
+    safe.wait_reason = safe.review.get("wait_reason", error)
+    safe.error_summary = safe.review.get("error_summary", "")
+    return safe
+
+
 def present_run(run):
+    if is_review_run(run):
+        return present_review_run(run)
     safe = copy(run)
     title = "Empty queue"
     if run.item_id:

@@ -218,6 +218,11 @@ class NativeCLIAdapter:
             if factory_role not in FACTORY_ROLES:
                 raise NativeSessionError("Unknown native factory role.")
             value["factory_role"] = factory_role
+        if factory_role == "reviewer-code":
+            from .review_contract import REVIEW_PROMPT
+
+            if prompt == REVIEW_PROMPT:
+                value["private_review"] = True
         if browser_capture is not None:
             from .native_conformance import validate_browser_capture
 
