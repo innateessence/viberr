@@ -48,6 +48,16 @@ def present_project(project, configuration, configured):
         ".git"
     )
     safe.sync_error = ""
+    safe.analysis_sync_wait = ""
+    if project.analysis_monitoring_enabled:
+        if project.validation_profile != ValidationChecks.STDLIB:
+            safe.analysis_sync_wait = (
+                "Select Python 3.12 unittest checks for private analysis."
+            )
+        elif project.sync_analysis_failed:
+            safe.analysis_sync_wait = (
+                "Waiting for a successful scheduled base branch sync."
+            )
     if project.issue_monitoring_enabled and project.sync_error:
         safe.sync_error = (
             "GitHub issue sync failed. Check issue import access and retry from Queue."
@@ -109,6 +119,7 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.monitored,
             project.fix_issues,
             project.review_prs,
+            project.analyze_project,
             project.publish_reviews,
             project.validation_profile,
             effective_checks,
@@ -163,7 +174,10 @@ def project_list(request):
     configured = {entry["project_id"]: entry for entry in configuration["projects"]}
     names = present_project_names({project.pk: project.name for project in projects})
     finding_counts = Counter()
-    if any(project.review_monitoring_enabled for project in projects):
+    if any(
+        project.review_monitoring_enabled or project.analysis_monitoring_enabled
+        for project in projects
+    ):
         for group in active_findings():
             finding_counts[group["project_id"]] += len(group["findings"])
     rows = []
@@ -283,8 +297,10 @@ def edit_project(request, pk):
         "effective_unavailable": error,
         "effective_configuration": effective,
         "effective_display": display,
-        "show_coding_errors": not (project.review_prs and not project.fix_issues),
+        "show_coding_errors": project.fix_issues
+        or not (project.review_prs or project.analyze_project),
         "show_review_errors": project.review_monitoring_enabled,
+        "show_analysis_errors": project.analysis_monitoring_enabled,
     }
     response = render(request, "projects/edit.html", context)
     response["Cache-Control"] = "no-store"

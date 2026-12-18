@@ -13,6 +13,7 @@ slot. Add each new task type when its workflow needs it.
 | MR 08 | Contribute through a fork and follow a PR through requested changes. |
 | MR 12 | Monitor other projects and read private PR findings without notifying anyone. |
 | MR 13 | Allow selected projects to receive concise GitHub reviews automatically. |
+| MR 14 | Scan a preconfigured Python project and inspect private findings from its base branch. |
 | MR 15 | Reproduce a bug, file an issue and, if eligible, open a linked fix automatically. |
 | MR 16 | Check a night’s work across ten projects from one screen. |
 

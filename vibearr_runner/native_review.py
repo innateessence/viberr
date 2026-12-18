@@ -23,20 +23,31 @@ from .review_contract import (
 from .workspaces import Workspace, private_directory
 
 ROLE = "reviewer-code"
-INTENT_KEY = "review-intent"
 
 
 class ReviewLifecycle:
+    workflow = "review"
+    label = "Private review"
+    active_detail = "Reviewing the pinned pull request."
+    source_mode = "bundle"
+    prompt = REVIEW_PROMPT
+    outcome = "reviewed"
+    intent_key = "review-intent"
+    validate_report = staticmethod(validate_review_report)
+
     def __init__(self, host):
         self.host = host
-        self.data = host.native.setdefault("review", {})
+        self.data = host.native.setdefault(self.workflow, {})
         self.run_id = identifier(host.run_id)
         self.executor = host.executor
         self.resources = host.resources
         self.effective = host.snapshot["effective"]
 
     def recover_intent(self):
-        record = self.host.native.get("metadata", {}).get(INTENT_KEY)
+        self.restore_intent(self.intent_key)
+
+    def restore_intent(self, key):
+        record = self.host.native.get("metadata", {}).get(key)
         if not record or record["operation_id"] in self.host.native.get("intents", {}):
             return
         request = self.host.state.get("request") or {}
@@ -44,13 +55,13 @@ class ReviewLifecycle:
             record["acknowledged"]
             or request.get("payload", {}).get("operation_id") == record["operation_id"]
         ):
-            self.host.intent(record["payload"], INTENT_KEY)
+            self.host.intent(record["payload"], key)
 
     def step(self):
         if not self.host.local_checkpoint():
             if self.host.host.stop.is_set():
                 return "wait"
-            raise NativeFailure("Private review deadline expired.")
+            raise NativeFailure(f"{self.label} deadline expired.")
         if self.data.get("finish"):
             return self.finish()
 
@@ -70,11 +81,10 @@ class ReviewLifecycle:
             self.host.save()
         if not callable(getattr(self.executor, "termination_receipt", None)):
             raise NativeFailure(
-                "Private review requires protected executor presence receipts."
+                f"{self.label} requires protected executor presence receipts."
             )
 
-        directory = private_directory(self.host.host.workspaces.directory / self.run_id)
-        workspace = Workspace(self.run_id, "", "", "", "", "", directory)
+        workspace = self.workspace()
         with workspace.locked():
             source = self.source_archive(workspace, adapter.profile)
             session = self.session(adapter, source, deadline)
@@ -87,7 +97,7 @@ class ReviewLifecycle:
                     session=session,
                     workspace_id=None,
                 ),
-                INTENT_KEY,
+                self.intent_key,
             )
             observed = adapter.reconcile(session)
             if observed["state"] == "not-started":
@@ -100,17 +110,26 @@ class ReviewLifecycle:
                         return "wait"
                     if not self.resume():
                         return "wait"
-                self.host.status("review", detail="Reviewing the pinned pull request.")
+                self.host.status("review", detail=self.active_detail)
                 return "wait"
             if (
                 observed["state"] != "exited"
                 or observed.get("descendants_terminated") is not True
             ):
                 raise ReconciliationRequired(
-                    "Private review outcome or termination is unconfirmed."
+                    f"{self.label} outcome or termination is unconfirmed."
                 )
+            if not self.report_checkpoint():
+                return "wait"
             self.collect_report(adapter, session, source, observed, intent_id)
         return self.finish()
+
+    def workspace(self):
+        directory = private_directory(self.host.host.workspaces.directory / self.run_id)
+        return Workspace(self.run_id, "", "", "", "", "", directory)
+
+    def report_checkpoint(self):
+        return True
 
     def adapter(self):
         adapter = FactoryNativeAdapter(
@@ -120,46 +139,55 @@ class ReviewLifecycle:
             ROLE,
             self.executor.capabilities(),
         )
-        require_private_review(adapter.profile)
+        require_private_review(adapter.profile, analysis=self.workflow == "analysis")
         if self.data.get("role_profile", adapter.profile) != adapter.profile:
-            raise NativeFailure("Qualified review worker changed during this claim.")
+            raise NativeFailure(
+                f"Qualified {self.workflow} worker changed during this claim."
+            )
         return adapter
 
-    def source_request(self, mode, *, role_profile=None):
-        payload = {"claim_token": self.host.token, "mode": mode}
-        if role_profile is not None:
-            payload["role_profile"] = role_profile
+    def source_request(self, mode, **fields):
+        payload = {"claim_token": self.host.token, "mode": mode, **fields}
 
         def request():
             try:
                 return self.host.client.request(
-                    "POST", f"/api/v1/runner/runs/{self.run_id}/review/source/", payload
+                    "POST",
+                    f"/api/v1/runner/runs/{self.run_id}/{self.workflow}/source/",
+                    payload,
                 )
             except (AmbiguousRequest, UnavailableError):
                 raise DeliveryReadUnavailable(
-                    "Review source is temporarily unavailable."
+                    f"{self.label} source is temporarily unavailable."
                 ) from None
             except APIError as exc:
                 if type(exc) is not APIError and not isinstance(exc, ConflictError):
                     raise
                 raise NativeFailure(
-                    "Current review authority rejected the pinned pull request. Sync and retry the current revision."
+                    f"Current {self.workflow} authority rejected the pinned source. Sync and retry the current revision."
                 ) from None
 
         try:
-            response = self.host.read("review-source:" + mode, request)
+            response = self.host.read(f"{self.workflow}-source:{mode}", request)
         except NativeReadWait:
             self.pause()
             raise
         except NativeReadExhausted:
             raise NativeFailure(
-                "GitHub review source is unavailable after three attempts. Sync and retry the current revision."
+                f"GitHub {self.workflow} source is unavailable after three attempts. Sync and retry the current revision."
             ) from None
+        if (
+            self.workflow == "analysis"
+            and response.get("eligible") is False
+            and response.get("code") == "analysis_paused"
+        ):
+            self.pause()
+            raise NativeReadWait("Waiting for native execution to resume.")
         if response.get("eligible") is not True:
             reason = response.get("reason")
             if not isinstance(reason, str) or not 0 < len(reason) <= 500:
                 reason = (
-                    "The pinned pull request could not be verified for private review."
+                    f"The pinned source could not be verified for {self.label.lower()}."
                 )
             raise NativeFailure(reason)
         return response
@@ -167,20 +195,16 @@ class ReviewLifecycle:
     def source_archive(self, workspace, profile):
         operation = self.data["operation_id"]
         if "source_digest" not in self.data:
-            response = self.source_request("bundle", role_profile=profile)
+            response = self.source_request(self.source_mode, role_profile=profile)
             try:
                 bundle = response["bundle"]
-                pinned = {key: self.host.snapshot["review"][key] for key in PULL_FIELDS}
-                if bundle["pull"] != pinned:
-                    raise ValueError
-                source = review_source(bundle)
-                lines = review_lines(bundle)
+                source, lines = self.pack_source(bundle)
                 source_digest = hashlib.sha256(source).hexdigest()
                 if source_digest != response["source_digest"]:
                     raise ValueError
             except (KeyError, TypeError, ValueError):
                 raise NativeFailure(
-                    "Review source differs from the pinned pull request or digest."
+                    f"{self.label} source differs from the pinned identity or digest."
                 ) from None
             save_artifact(workspace, operation, "input.tar", source)
             self.data.update(
@@ -190,8 +214,14 @@ class ReviewLifecycle:
         else:
             source = artifact_file(workspace, operation, "input.tar").read_bytes()
             if hashlib.sha256(source).hexdigest() != self.data["source_digest"]:
-                raise NativeFailure("The saved private review source changed.")
+                raise NativeFailure(f"The saved {self.label.lower()} source changed.")
         return source
+
+    def pack_source(self, bundle):
+        pinned = {key: self.host.snapshot["review"][key] for key in PULL_FIELDS}
+        if bundle["pull"] != pinned:
+            raise ValueError
+        return review_source(bundle), review_lines(bundle)
 
     def session(self, adapter, source, deadline):
         operation = self.data["operation_id"]
@@ -215,7 +245,7 @@ class ReviewLifecycle:
                 or reference["provider"] != account["backend"]
             ):
                 raise NativeFailure(
-                    "Private review implementation grant differs from the pinned account."
+                    f"{self.label} implementation grant differs from the pinned account."
                 )
             self.data["account"] = account
             self.host.save()
@@ -224,7 +254,7 @@ class ReviewLifecycle:
                 run_id=self.run_id,
                 operation_id=operation,
                 source=source,
-                prompt=REVIEW_PROMPT,
+                prompt=self.prompt,
                 model=account["model"],
                 policy=self.host.policy.to_data(),
                 deadline=deadline,
@@ -236,7 +266,7 @@ class ReviewLifecycle:
         session = NativeSession.from_data(self.data["session"])
         account = self.data["account"]
         context = adapter.adapter.context(
-            account, REVIEW_PROMPT, session.auth_kind, factory_role=ROLE
+            account, self.prompt, session.auth_kind, factory_role=ROLE
         )
         expected = {
             "run_id": self.run_id,
@@ -249,7 +279,7 @@ class ReviewLifecycle:
             session.manifest[key] != value for key, value in expected.items()
         ):
             raise ReconciliationRequired(
-                "Private review session differs from the immutable request."
+                f"{self.label} session differs from the immutable request."
             )
         self.resources.verify_presence(
             self.resources.load(self.run_id), operation, self.executor
@@ -257,9 +287,9 @@ class ReviewLifecycle:
         return session
 
     def verify_authority(self):
+        self.source_request("check")
         self.adapter()
         self.host.implementation_grant(self.data["account"])
-        self.source_request("check")
         self.data["source_checked_at"] = time.time()
         self.host.save()
 
@@ -304,15 +334,13 @@ class ReviewLifecycle:
             return True
 
         if adapter.start(session, before_start=before_start) is not None:
-            self.host.status(
-                "review", detail="Reviewing the pinned pull request.", force=True
-            )
+            self.host.status("review", detail=self.active_detail, force=True)
         return "wait"
 
     def collect_report(self, adapter, session, source, observed, intent_id):
         outcome = adapter.outcome(session, source)
         try:
-            report = validate_review_report(outcome["role_result"], self.data["lines"])
+            report = self.validate_report(outcome["role_result"], self.data["lines"])
         except ValueError:
             raise NativeFailure(
                 "The reviewer returned an invalid or unsafe report. Retry the current revision."
@@ -329,16 +357,22 @@ class ReviewLifecycle:
             receipt["source_digest"] != self.data["source_digest"]
             or receipt["export_digest"] != self.data["source_digest"]
         ):
-            raise NativeFailure("Private review outcome changed the read-only source.")
-        self.host.artifact("native_agent", proof, "review-agent")
+            raise NativeFailure(f"{self.label} outcome changed the read-only source.")
+        self.host.artifact("native_agent", proof, f"{self.workflow}-agent")
+        self.save_finish(report)
+
+    def save_finish(self, report):
         self.host.terminate()
+        self.prepare_finish(report)
+
+    def prepare_finish(self, report):
         self.data["finish"] = {
             "claim_token": self.host.token,
             "status": "succeeded",
-            "outcome": "reviewed",
+            "outcome": self.outcome,
             "result_url": "",
             "error_summary": "",
-            "review_report": report,
+            f"{self.workflow}_report": report,
         }
         self.host.save()
 
@@ -358,6 +392,6 @@ class ReviewLifecycle:
             if type(exc) is not APIError and not isinstance(exc, ConflictError):
                 raise
             raise NativeFailure(
-                "Current review authority rejected the report. Sync and retry the current revision."
+                f"Current {self.workflow} authority rejected the report. Sync and retry the current revision."
             ) from None
         return "reporting_pending"

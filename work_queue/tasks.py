@@ -10,12 +10,13 @@ from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings, Credential
-from projects.models import Project
+from projects.models import Project, ValidationChecks
 from runner_control.settings_models import RunnerSettings
 
 from .github import (
     GitHubAPIError,
     GitHubRepositoryChanged,
+    fetch_analysis_revision,
     repository_issues,
     repository_metadata,
     review_pulls,
@@ -26,6 +27,7 @@ from .services import (
     bind_legacy_issues,
     claim_auto_sync,
     import_issue,
+    reconcile_analysis,
     reconcile_issue_selection,
     reconcile_review_pulls,
     repository_authority_state,
@@ -56,6 +58,18 @@ def verify_import_credential(saved, credential, *, lock=False):
         raise GitHubAPIError(
             "The selected GitHub import credential changed or was revoked."
         )
+
+
+def analysis_discovery_due(project, now, *, scheduled):
+    return (
+        scheduled
+        and project.analysis_monitoring_enabled
+        and project.validation_profile == ValidationChecks.STDLIB
+        and (
+            not project.sync_analysis_not_before
+            or project.sync_analysis_not_before <= now
+        )
+    )
 
 
 @sensitive_variables()
@@ -89,9 +103,15 @@ def import_auto_issues(scheduled=False, checkpoint=None):
         if scheduled and not claim_auto_sync(saved):
             return SKIPPED.copy()
     result = {"projects": 0, "created": 0, "failed": 0, "skipped": False}
-    monitored = Project.objects.filter(monitored=True).filter(
-        Q(fix_issues=True) | Q(review_prs=True)
-    )
+    workflows = Q(fix_issues=True) | Q(review_prs=True)
+    if scheduled:
+        workflows |= Q(
+            analyze_project=True, validation_profile=ValidationChecks.STDLIB
+        ) & (
+            Q(sync_analysis_not_before__isnull=True)
+            | Q(sync_analysis_not_before__lte=timezone.now())
+        )
+    monitored = Project.objects.filter(workflows, monitored=True)
     for project in monitored.iterator():
         if checkpoint is not None:
             checkpoint()
@@ -108,6 +128,7 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 pk=project.pk,
                 fix_issues=project.fix_issues,
                 review_prs=project.review_prs,
+                analyze_project=project.analyze_project,
                 updated_at=project.updated_at,
                 **expected_authority,
             ).filter(available, ready)
@@ -118,6 +139,7 @@ def import_auto_issues(scheduled=False, checkpoint=None):
             ):
                 continue
         owned = monitored.filter(pk=project.pk, sync_lock_token=lock)
+        discover_analysis = analysis_discovery_due(project, now, scheduled=scheduled)
         try:
             verify_import_credential(saved, credential)
             repository = repository_metadata(
@@ -141,6 +163,9 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                     project=current, repository=repository, expected=expected_authority
                 )
             expected_authority = repository_authority_state(project)
+            discover_analysis = analysis_discovery_due(
+                project, timezone.now(), scheduled=scheduled
+            )
             etags = project.sync_etags.copy()
             competing_pulls = {}
 
@@ -225,6 +250,32 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                     review_error = exc
                 if checkpoint is not None:
                     checkpoint()
+            revision = None
+            analysis_error = None
+            if discover_analysis:
+                rate_limit = next(
+                    (
+                        error
+                        for error in (issue_error, review_error)
+                        if error and error.rate_limited
+                    ),
+                    None,
+                )
+                if rate_limit:
+                    analysis_error = rate_limit
+                else:
+                    try:
+                        renew_sync_lease()
+                        revision = fetch_analysis_revision(
+                            repository,
+                            project.base_branch,
+                            token=token,
+                            now=timezone.now(),
+                        )
+                    except GitHubAPIError as exc:
+                        analysis_error = exc
+                    if checkpoint is not None:
+                        checkpoint()
             with transaction.atomic():
                 verify_import_credential(saved, credential, lock=True)
                 current = Project.objects.select_for_update().get(pk=project.pk)
@@ -244,6 +295,22 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                     error for error in (issue_error, review_error) if error is not None
                 ]
                 now = timezone.now()
+                if discover_analysis:
+                    if revision is not None:
+                        try:
+                            result["created"] += reconcile_analysis(current, revision)
+                        except ValidationError:
+                            analysis_error = GitHubAPIError(
+                                "Project analysis source changed."
+                            )
+                    sync_fields.update(
+                        sync_analysis_failed=analysis_error is not None,
+                        sync_analysis_not_before=(
+                            analysis_error.retry_at or now + timedelta(seconds=60)
+                            if analysis_error
+                            else None
+                        ),
+                    )
                 if errors:
                     sync_fields.update(
                         sync_not_before=max(
@@ -252,7 +319,13 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                         ),
                     )
                 else:
-                    sync_fields.update(sync_success_at=now, sync_not_before=None)
+                    sync_fields["sync_not_before"] = None
+                    if (
+                        not analysis_error
+                        or project.issue_monitoring_enabled
+                        or project.review_monitoring_enabled
+                    ):
+                        sync_fields["sync_success_at"] = now
                 owned.update(**sync_fields)
         except Project.DoesNotExist:
             continue
@@ -265,6 +338,8 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 failure["sync_error"] = ISSUE_SYNC_ERROR
             if project.review_monitoring_enabled:
                 failure["sync_review_failed"] = True
+            if discover_analysis:
+                failure["sync_analysis_failed"] = True
             if owned.filter(sync_lock_until__gt=timezone.now()).update(**failure):
                 logger.warning(
                     "GitHub import failed for project %s; check API access and retry next scheduled sync.",
@@ -276,9 +351,13 @@ def import_auto_issues(scheduled=False, checkpoint=None):
             Project.objects.filter(pk=project.pk, sync_lock_token=lock).update(
                 sync_lock_token=None, sync_lock_until=None
             )
-        if issue_error is not None or review_error is not None:
+        if (
+            issue_error is not None
+            or review_error is not None
+            or analysis_error is not None
+        ):
             logger.warning(
-                "GitHub issue or PR discovery failed for project %s; retry next scheduled sync.",
+                "GitHub discovery failed for project %s; retry next scheduled sync.",
                 project.pk,
             )
             result["failed"] += 1

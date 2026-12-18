@@ -1,6 +1,6 @@
 import re
 import uuid
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
@@ -12,8 +12,12 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings
-from projects.models import Project
+from projects.models import Project, ValidationChecks
 from projects.validators import normalize_repository_url, validate_branch
+from vibearr_runner.analysis_contract import (
+    AnalysisContractError,
+    validate_analysis_identity,
+)
 
 from .github import issue_revision, pull_revision
 from .models import IssueDecision, MergeEvidence, QueueItem
@@ -22,6 +26,8 @@ from .models import IssueDecision, MergeEvidence, QueueItem
 ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
 ISSUE_CLOSED_CANCELLATION = "GitHub issue was closed."
 REVIEW_WAIT_REASON = "Waiting for private review."
+ANALYSIS_WAIT_REASON = "Waiting for private project analysis."
+READ_ONLY_SOURCES = (QueueItem.Source.PULL, QueueItem.Source.ANALYSIS)
 REVIEW_WITHDRAWN = "Pull request is no longer eligible for review."
 REVIEW_ID_FIELDS = (
     "repository_id",
@@ -403,6 +409,8 @@ def source_wait_reason(item, *, check_issue_work=None, run=None):
         return "This work item or project was deleted."
     if item.source == QueueItem.Source.PULL:
         return review_wait_reason(item)
+    if item.source == QueueItem.Source.ANALYSIS:
+        return analysis_wait_reason(item)
     project = item.project
     followup = None
     if item.status == QueueItem.Status.QUEUED:
@@ -851,8 +859,128 @@ def reconcile_review_pulls(project, pulls):
     return len(new)
 
 
+def _analysis_revision_matches(project, revision):
+    return (
+        revision["repository_id"] == project.github_repository_id
+        and revision["owner_id"] == project.github_owner_id
+        and revision["branch"] == (project.base_branch or project.github_default_branch)
+    )
+
+
+def analysis_wait_reason(item, *, check_schedule=True, now=None):
+    project = item.project
+    if item.deleted_at or project.deleted_at:
+        return "This work item or project was deleted."
+    if not project.analysis_monitoring_enabled:
+        return "Project analysis is disabled."
+    if project.validation_profile != ValidationChecks.STDLIB:
+        return "Project analysis requires the Python 3.12 unittest checks."
+    if project.sync_analysis_failed:
+        return "Waiting for successful base branch reconciliation."
+    try:
+        revision = validate_analysis_identity(item.source_metadata)
+    except AnalysisContractError:
+        return "Waiting for verified base branch source."
+    if (
+        not _analysis_revision_matches(project, revision)
+        or item.github_repository_id != revision["repository_id"]
+        or item.followup
+    ):
+        return "Waiting for verified base branch source."
+    if check_schedule and item.status == QueueItem.Status.QUEUED:
+        today = (now or timezone.now()).astimezone(UTC).date()
+        if item.analysis_last_claim_day and item.analysis_last_claim_day >= today:
+            return "Waiting for the next scheduled project analysis."
+        if revision["day"] != today.isoformat():
+            return "Waiting for today's scheduled base branch reconciliation."
+    return ""
+
+
+def cancel_analysis_run(project, reason):
+    """Withdraw an active scan while settings and the project are locked."""
+    from runner_control.models import Run
+    from runner_control.recovery_services import record_cancellation_request
+
+    run = Run.objects.filter(
+        item__project=project,
+        item__source=QueueItem.Source.ANALYSIS,
+        state=Run.State.ACTIVE,
+        cancellation_requested_at__isnull=True,
+    ).first()
+    if run is not None:
+        record_cancellation_request(run, reason)
+
+
+@transaction.atomic
+def reconcile_analysis(project, revision):
+    """Update the single scheduled scan under the authorized project lock."""
+    project = Project.all_objects.select_for_update().get(pk=project.pk)
+    try:
+        revision = validate_analysis_identity(revision)
+    except AnalysisContractError:
+        raise ValidationError("Project analysis source is invalid.") from None
+    if (
+        project.deleted_at
+        or not project.analysis_monitoring_enabled
+        or project.validation_profile != ValidationChecks.STDLIB
+        or not _analysis_revision_matches(project, revision)
+    ):
+        raise ValidationError("Project analysis configuration or source changed.")
+    items = QueueItem.all_objects.filter(
+        project=project, source=QueueItem.Source.ANALYSIS
+    )
+    item = items.select_for_update().first()
+    values = {
+        "source_metadata": revision,
+        "github_repository_id": revision["repository_id"],
+    }
+    if item is None:
+        items.create(
+            project=project,
+            source=QueueItem.Source.ANALYSIS,
+            title=QueueItem.Source.ANALYSIS.label,
+            priority=QueueItem.Priority.LOW,
+            **values,
+        )
+        return 1
+    if item.deleted_at or item.status == QueueItem.Status.CLOSED:
+        return 0
+    previous_day = (
+        item.source_metadata.get("day")
+        if isinstance(item.source_metadata, dict)
+        else None
+    )
+    if isinstance(previous_day, str) and revision["day"] < previous_day:
+        return 0
+    if item.status == QueueItem.Status.RUNNING:
+        if (
+            item.source_snapshot == item.source_metadata
+            and isinstance(item.source_snapshot, dict)
+            and all(
+                item.source_snapshot.get(field) == revision[field]
+                for field in ("repository_id", "owner_id", "branch", "sha")
+            )
+        ):
+            # Rollover changes the next sample only. The active run keeps its pinned input.
+            return 0
+        cancel_analysis_run(
+            project, "Base branch revision changed during project analysis."
+        )
+    elif item.status != QueueItem.Status.QUEUED and (
+        not item.analysis_last_claim_day
+        or revision["day"] > item.analysis_last_claim_day.isoformat()
+    ):
+        values.update(_retry_values())
+    changed = {
+        key: value for key, value in values.items() if getattr(item, key) != value
+    }
+    if changed:
+        items.filter(pk=item.pk).update(**changed)
+    return 0
+
+
 def item_capacity_wait_reason(item, outstanding=None):
-    if item.source == QueueItem.Source.PULL:
+    if item.source in READ_ONLY_SOURCES:
         return ""
     from runner_control.publication_services import capacity_wait_reason
 
@@ -882,19 +1010,27 @@ def claimable_items(
     project_ids=None,
     manual_only=False,
     review_project_ids=None,
+    analysis_project_ids=None,
 ):
-    coding = ~Q(source=QueueItem.Source.PULL)
+    coding = ~Q(source__in=READ_ONLY_SOURCES)
     if not native or manual_only:
         coding &= Q(followup={})
     if manual_only:
         coding &= Q(source=QueueItem.Source.MANUAL)
     if native:
-        coding &= ~Q(project__review_prs=True, project__fix_issues=False)
+        read_only_projects = Q(project__review_prs=True) | Q(
+            project__analyze_project=True
+        )
+        coding &= ~(read_only_projects & Q(project__fix_issues=False))
     if project_ids is not None:
         coding &= Q(project_id__in=project_ids)
     selection = coding
     if native and review_project_ids:
         selection |= Q(source=QueueItem.Source.PULL, project_id__in=review_project_ids)
+    if native and analysis_project_ids:
+        selection |= Q(
+            source=QueueItem.Source.ANALYSIS, project_id__in=analysis_project_ids
+        )
     queued = QueueItem.objects.filter(
         selection, status=QueueItem.Status.QUEUED
     ).select_related("project")
@@ -902,7 +1038,8 @@ def claimable_items(
         queued = queued.filter(source=source)
     items = list(queued)
     reviews = [item for item in items if item.source == QueueItem.Source.PULL]
-    items = [item for item in items if item.source != QueueItem.Source.PULL]
+    scans = [item for item in items if item.source == QueueItem.Source.ANALYSIS]
+    items = [item for item in items if item.source not in READ_ONLY_SOURCES]
     if native:
         from runner_control.publication_services import outstanding_project_counts
 
@@ -911,6 +1048,7 @@ def claimable_items(
             item for item in items if not item_capacity_wait_reason(item, outstanding)
         ]
     eligible_ids = [item.pk for item in items if not source_wait_reason(item)]
+    eligible_ids.extend(item.pk for item in scans if not analysis_wait_reason(item))
     reviews_by_repository = {}
     for item in reviews:
         reviews_by_repository.setdefault(item.github_repository_id, []).append(
@@ -965,7 +1103,13 @@ def claim_next(*, execution_ref="", source=None):
 
 @transaction.atomic
 def claim_item(
-    item, *, execution_ref="", native=False, manual_only=False, review=False
+    item,
+    *,
+    execution_ref="",
+    native=False,
+    manual_only=False,
+    review=False,
+    analysis=False,
 ):
     project_id = item.project_id
     project = Project.all_objects.select_for_update().get(pk=item.project_id)
@@ -976,18 +1120,34 @@ def claim_item(
         .select_related("project")
         .get(pk=item.pk)
     )
-    if item.project_id != project_id or item.deleted_at:
+    if (
+        item.project_id != project_id
+        or item.deleted_at
+        or item.status != QueueItem.Status.QUEUED
+    ):
         return None
     item.project = project
-    if review != (item.source == QueueItem.Source.PULL) or (review and not native):
+    if (
+        review != (item.source == QueueItem.Source.PULL)
+        or analysis != (item.source == QueueItem.Source.ANALYSIS)
+        or (review or analysis)
+        and not native
+    ):
         return None
-    if item.status != QueueItem.Status.QUEUED or source_wait_reason(item):
+    now = timezone.now()
+    reason = (
+        analysis_wait_reason(item, now=now) if analysis else source_wait_reason(item)
+    )
+    if reason:
         return None
-    if review:
+    if review or analysis:
+        schedule = (
+            {"analysis_last_claim_day": now.astimezone(UTC).date()} if analysis else {}
+        )
         QueueItem.objects.filter(pk=item.pk).update(
             status=QueueItem.Status.RUNNING,
             claim_token=uuid.uuid4(),
-            started_at=timezone.now(),
+            started_at=now,
             finished_at=None,
             branch_name="",
             execution_ref=execution_ref,
@@ -996,10 +1156,15 @@ def claim_item(
             source_snapshot=item.source_metadata,
             result_url="",
             error_summary="",
+            **schedule,
         )
         return QueueItem.objects.select_related("project").get(pk=item.pk)
     if (
-        (native and project.review_prs and not project.fix_issues)
+        (
+            native
+            and (project.review_prs or project.analyze_project)
+            and not project.fix_issues
+        )
         or (manual_only and (item.source != QueueItem.Source.MANUAL or item.followup))
         or (item.followup and not native)
     ):
@@ -1035,7 +1200,7 @@ def claim_item(
     QueueItem.objects.filter(pk=item.pk, status=QueueItem.Status.QUEUED).update(
         status=QueueItem.Status.RUNNING,
         claim_token=token,
-        started_at=timezone.now(),
+        started_at=now,
         finished_at=None,
         branch_name=branch,
         execution_ref=execution_ref,
@@ -1056,7 +1221,7 @@ def sync_followup(run, followup):
     if run.state != Run.State.COMPLETED or run.item_id is None:
         return
     items = QueueItem.objects.filter(pk=run.item_id).exclude(
-        source=QueueItem.Source.PULL
+        source__in=READ_ONLY_SOURCES
     )
     item = items.select_for_update().first()
     if item is None or item.status == QueueItem.Status.RUNNING:
@@ -1098,6 +1263,8 @@ def delete_queue_item(item):
 
     Project.all_objects.select_for_update().get(pk=item.project_id)
     current = QueueItem.objects.select_for_update().get(pk=item.pk)
+    if current.source == QueueItem.Source.ANALYSIS:
+        raise ValidationError("Pause monitoring in Projects to stop scheduled scans.")
     if (
         current.status == QueueItem.Status.RUNNING
         or Run.objects.filter(item=current, state=Run.State.ACTIVE).exists()
@@ -1173,7 +1340,7 @@ def finish_item(
         raise ValidationError({"result_url": exc.messages})
     running = QueueItem.objects.filter(
         pk=item_id, status=QueueItem.Status.RUNNING
-    ).exclude(source=QueueItem.Source.PULL)
+    ).exclude(source__in=READ_ONLY_SOURCES)
     claimed = running.filter(claim_token=claim_token)
     owned = Run.objects.filter(item_id=item_id, state=Run.State.ACTIVE)
     saved_result_url = result_url
@@ -1236,6 +1403,40 @@ def finish_review_item(*, item_id, claim_token, status, runner_run, error_summar
     return updated
 
 
+def finish_analysis_item(*, item_id, claim_token, status, runner_run, error_summary=""):
+    """Apply the terminal result for the owned, pinned analysis claim."""
+    from runner_control.auth import token_digest
+    from runner_control.models import Run
+
+    revision = runner_run.configuration_snapshot.get("analysis")
+    if (
+        runner_run.state != Run.State.COMPLETED
+        or runner_run.item_id != item_id
+        or runner_run.result_status != status
+        or not revision
+        or runner_run.source_snapshot != revision
+        or token_digest(str(claim_token)) != runner_run.claim_digest
+        or status not in (QueueItem.Status.SUCCEEDED, QueueItem.Status.FAILED)
+        or (status == QueueItem.Status.SUCCEEDED)
+        != (runner_run.native_outcome == "analyzed")
+    ):
+        return False
+    return bool(
+        QueueItem.objects.filter(
+            pk=item_id,
+            status=QueueItem.Status.RUNNING,
+            claim_token=claim_token,
+            source=QueueItem.Source.ANALYSIS,
+            source_snapshot=revision,
+        ).update(
+            status=status,
+            finished_at=runner_run.finished_at,
+            result_url="",
+            error_summary=error_summary,
+        )
+    )
+
+
 def native_delivery_exists(item):
     from runner_control.models import RunEvidence
 
@@ -1274,7 +1475,7 @@ def reset_retry_item(item):
             values["issue_revision"] = item.source_metadata["revision"]
     return (
         QueueItem.objects.filter(pk=item.pk, followup={})
-        .exclude(source=QueueItem.Source.PULL)
+        .exclude(source__in=READ_ONLY_SOURCES)
         .update(**values)
     )
 
@@ -1328,6 +1529,8 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
             raise RunConflict(
                 "This retry refers to an older attempt; inspect the current run."
             )
+        if expected.item.source == QueueItem.Source.ANALYSIS:
+            raise RunConflict("Project analysis can only run on its schedule.")
         if expected.item.source == QueueItem.Source.PULL:
             project = (
                 Project.objects.select_for_update()
@@ -1369,7 +1572,7 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
                 "This retry refers to an older attempt; inspect the current run."
             )
     statuses = [QueueItem.Status.RUNNING, QueueItem.Status.FAILED]
-    retryable = items.filter(status__in=statuses).exclude(source=QueueItem.Source.PULL)
+    retryable = items.filter(status__in=statuses).exclude(source__in=READ_ONLY_SOURCES)
     project_ids = retryable.values_list("project_id", flat=True)
     list(Project.objects.select_for_update().filter(pk__in=project_ids).order_by("pk"))
     list(retryable.select_for_update().order_by("pk"))
@@ -1632,6 +1835,8 @@ def refresh_issue_for_launch(
 def verify_source_claim(item, claim_token):
     if item.source == QueueItem.Source.PULL:
         raise ValidationError(REVIEW_WAIT_REASON)
+    if item.source == QueueItem.Source.ANALYSIS:
+        raise ValidationError(ANALYSIS_WAIT_REASON)
     if item.status != QueueItem.Status.RUNNING or str(item.claim_token) != str(
         claim_token
     ):

@@ -14,8 +14,10 @@ from .configuration import configuration_document
 from .gate_models import RunnerGateEvidence
 from .plan_api import document_data
 from .plan_presentation import (
+    analysis_report_evidence,
     eligible_queue_items,
     gate_wait_reason,
+    is_analysis_run,
     is_review_run,
     present_run,
     report_run,
@@ -66,7 +68,7 @@ def activity(request):
 def history(request):
     runs = (
         Run.objects.select_related("item", "runner")
-        .prefetch_related(review_report_evidence())
+        .prefetch_related(review_report_evidence(), analysis_report_evidence())
         .order_by("-created_at", "-pk")
     )
     status = request.GET.get("state", "")
@@ -149,6 +151,13 @@ def detail(request, run_id):
     run = get_object_or_404(
         Run.objects.select_related("item__project", "runner"), pk=run_id
     )
+    if is_analysis_run(run):
+        prefetch_related_objects([run], analysis_report_evidence())
+        response = render(
+            request, "runner_control/analysis_detail.html", {"run": present_run(run)}
+        )
+        response["Cache-Control"] = "no-store"
+        return response
     if is_review_run(run):
         prefetch_related_objects([run], review_report_evidence())
         response = render(

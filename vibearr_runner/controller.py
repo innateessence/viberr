@@ -374,6 +374,8 @@ class Controller:
             payload["project_ids"] = lifecycle.claim_project_ids
             if lifecycle.claim_review_project_ids:
                 payload["review_project_ids"] = lifecycle.claim_review_project_ids
+            if lifecycle.claim_analysis_project_ids:
+                payload["analysis_project_ids"] = lifecycle.claim_analysis_project_ids
             if lifecycle.claim_manual_only:
                 payload["manual_only"] = True
         self.journal.prepare(state, run_id, "claim", payload)

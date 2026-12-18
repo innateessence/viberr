@@ -46,6 +46,7 @@
     {% for row in effective_display %}<div class="field"><strong>{{ row.label }}</strong><p class="field-hint">{{ row.value|default:"Not configured" }}</p></div>{% endfor %}
     {% if show_coding_errors %}{% for error in effective_configuration.errors %}<p class="field-error">{{ error.field }}: {{ error.message }}</p>{% endfor %}{% endif %}
     {% if show_review_errors %}{% for error in effective_configuration.review_errors %}<p class="field-error">Review PRs · {{ error.message }}</p>{% endfor %}{% endif %}
+    {% if show_analysis_errors %}{% for error in effective_configuration.analysis_errors %}<p class="field-error">Private analysis · {{ error.message }}</p>{% endfor %}{% endif %}
   </details>
 {% endif %}
 {% if not form_unavailable %}<div class="form-actions"><button class="button-primary" type="submit">{{ submit_label }}</button></div>{% endif %}

@@ -14,6 +14,7 @@ from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.models import Run
 from runner_control.plan_presentation import (
     MIXED_RUNNER_WAITS,
+    analysis_queue_project_ids,
     eligible_queue_items,
     queued_gate_wait_reason,
     review_queue_project_ids,
@@ -54,7 +55,10 @@ class Index(ListView):
         items = QueueItem.objects.select_related("project")
         projects = Project.objects.all()
         review_project_ids = review_queue_project_ids()
-        queue_count = eligible_queue_items(review_project_ids).count()
+        analysis_project_ids = analysis_queue_project_ids()
+        queue_count = eligible_queue_items(
+            review_project_ids, analysis_project_ids
+        ).count()
         gate_reason = ""
         if queue_count:
             gate_reason = (
@@ -76,7 +80,8 @@ class Index(ListView):
             status = ""
         if query:
             matching_text = Q(title__icontains=query) | (
-                Q(instructions__icontains=query) & ~Q(source=QueueItem.Source.PULL)
+                Q(instructions__icontains=query)
+                & ~Q(source__in=(QueueItem.Source.PULL, QueueItem.Source.ANALYSIS))
             )
             items = items.filter(matching_text)
         if priority:
@@ -114,10 +119,27 @@ class Index(ListView):
             item.project
             for item in items
             if item.status == QueueItem.Status.QUEUED
-            and item.source != QueueItem.Source.PULL
-            and (not item.project.review_prs or item.project.fix_issues)
+            and item.source not in (QueueItem.Source.PULL, QueueItem.Source.ANALYSIS)
+            and (
+                item.project.fix_issues
+                or not (item.project.review_prs or item.project.analyze_project)
+            )
         )
         for item in items:
+            if item.source == QueueItem.Source.ANALYSIS:
+                item.is_analysis = True
+                if item.status == QueueItem.Status.QUEUED:
+                    item.waiting_reason = source_wait_reason(item)
+                    if (
+                        not item.waiting_reason
+                        and item.project_id not in analysis_project_ids
+                    ):
+                        item.waiting_reason = (
+                            "Check the model and GitHub read access in Coding Runners."
+                        )
+                    if not item.waiting_reason:
+                        item.runner_wait_reason = gate_reason
+                continue
             if item.source == QueueItem.Source.PULL:
                 item.review_title = (
                     f"Review PR #{item.pull_number}"
@@ -153,6 +175,11 @@ class Index(ListView):
             item.waiting_reason = (
                 source_wait_reason(item)
                 or (
+                    "Native coding requires Fix issues on this project."
+                    if item.project.analyze_project and not item.project.fix_issues
+                    else ""
+                )
+                or (
                     "Native coding is disabled for this review-only project."
                     if item.project.review_prs and not item.project.fix_issues
                     else ""
@@ -181,7 +208,8 @@ class Index(ListView):
             "form": form,
             "items": items,
             "has_task_details": any(
-                item.source != QueueItem.Source.PULL for item in items
+                item.source not in (QueueItem.Source.PULL, QueueItem.Source.ANALYSIS)
+                for item in items
             ),
             "queue_count": queue_count,
             "mixed_runner_waits": gate_reason == MIXED_RUNNER_WAITS,
@@ -233,8 +261,8 @@ def remove_item(request, pk):
     item = get_object_or_404(QueueItem, pk=pk)
     try:
         delete_queue_item(item)
-    except ValidationError:
-        messages.error(request, "Stop and requeue running work before removing it.")
+    except ValidationError as error:
+        messages.error(request, " ".join(error.messages))
         return redirect("index")
     messages.success(request, "Work item removed from your queue.")
     return redirect("index")

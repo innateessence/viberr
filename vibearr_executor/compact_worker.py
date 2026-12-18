@@ -23,7 +23,12 @@ from .contracts import Conflict, Manifest, Rejected, canonical, digest, identifi
 from .control_token import read_control_token
 from .dependency_gateway import DependencyGateway
 from .local_database import LocalDatabase
-from .private_review_task import CHECK, ROLE, private_review_requested, review_stdin
+from .private_review_task import (
+    ROLE,
+    private_isolation_qualified,
+    private_stdin,
+    private_workflow,
+)
 from .runtime import durable
 from .server import Handler
 from .slot_http import SlotServer
@@ -172,12 +177,13 @@ class CompactWorkerRuntime(SlotRuntime):
                     and document.get("factory_role") != role
                 ):
                     raise Rejected("Factory role differs from its registered profile.")
-                if private_review_requested(document, role):
+                workflow = private_workflow(document, role)
+                if workflow is not None:
                     try:
-                        review_stdin(self.artifacts / data["source_digest"])
+                        private_stdin(self.artifacts / data["source_digest"], workflow)
                     except FileNotFoundError:
                         raise Rejected(
-                            "Upload the bound private review source first."
+                            f"Upload the bound private {workflow} source first."
                         ) from None
             return super().prepare(data)
 
@@ -274,19 +280,23 @@ class CompactWorkerRuntime(SlotRuntime):
                 return super().start(operation_id)
             if self.active or self.fenced:
                 raise Conflict("Worker phase is active or fenced.")
-            if (
-                record["manifest"]["profile_id"] == "factory-" + ROLE
-                and private_review_requested(self.context(record), ROLE)
-                and not (self.qualifying and operation_id == self.probe_operation)
-            ):
-                from .compact_role_qualification import qualified_roles
+            if record["manifest"]["profile_id"] == "factory-" + ROLE:
+                workflow = private_workflow(self.context(record), ROLE)
+                if workflow is not None and not (
+                    self.qualifying and operation_id == self.probe_operation
+                ):
+                    from .compact_role_qualification import qualified_roles
 
-                roles = qualified_roles(self, self.execution_identity())
-                checks = roles.get(ROLE, {}).get("qualification", {}).get("checks", {})
-                if checks.get(CHECK) is not True:
-                    raise Rejected(
-                        "Qualify private review isolation on this worker boot."
+                    roles = qualified_roles(self, self.execution_identity())
+                    checks = (
+                        roles.get(ROLE, {}).get("qualification", {}).get("checks", {})
                     )
+                    if not private_isolation_qualified(
+                        checks, analysis=workflow == "analysis"
+                    ):
+                        raise Rejected(
+                            f"Qualify private {workflow} isolation on this worker boot."
+                        )
             self.pending_operation = operation_id
             return super().start(operation_id)
 

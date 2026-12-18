@@ -3,7 +3,7 @@
 {% block findings_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading" aria-labelledby="page-title">
-  <div><h1 id="page-title">Findings</h1><p class="subtitle">Current PR findings</p></div>
+  <div><h1 id="page-title">Findings</h1><p class="subtitle">Private findings from PR reviews and project analysis</p></div>
   <span class="queue-total">{{ total }} active finding{{ total|pluralize }}</span>
 </section>
 {% endblock %}
@@ -24,12 +24,20 @@
   {% for review in reviews %}
   <section class="panel finding-review">
     <header class="finding-review-header">
+      {% if review.analysis %}
+      <h3>Project analysis</h3>
+      <span class="finding-revision" title="{{ review.sha }}"><code>{{ review.branch }}</code> · <code>{{ review.sha|slice:':12' }}</code></span>
+      {% else %}
       <h3><a href="{{ review.url }}" target="_blank" rel="noopener noreferrer">PR #{{ review.number }} {% include "_icon.html" with name="external" %}</a></h3>
       <span class="finding-revision" title="{{ review.head_sha }}">Head <code>{{ review.head_sha|slice:':12' }}</code></span>
+      {% endif %}
       <a class="finding-history" href="{% url 'runner_plan_detail' review.run_id %}">{% include "_icon.html" with name="history" %}View in History</a>
     </header>
     {% for finding in review.findings %}
     <article class="finding" data-finding>
+      {% if review.analysis %}
+      {% include "runner_control/_analysis_finding.html" %}
+      {% else %}
       <div class="finding-location">
         <h4><a href="{{ finding.code_url }}" target="_blank" rel="noopener noreferrer" data-finding-code><code>{{ finding.code_path }}:{{ finding.line }}</code> {% include "_icon.html" with name="external" %}</a></h4>
         {% if finding.sensitive %}<span class="status-pill status-blocked" data-finding-sensitive>Sensitive finding</span>{% endif %}
@@ -38,16 +46,17 @@
         <dt>Impact</dt><dd data-finding-impact>{{ finding.impact }}</dd>
         <dt>Evidence</dt><dd data-finding-evidence>{{ finding.evidence }}</dd>
       </dl>
+      {% endif %}
       <div class="finding-actions">
-        <button class="button-filter" type="button" data-copy-finding hidden>{% include "_icon.html" with name="copy" %}Copy</button>
+        {% if not review.analysis %}<button class="button-filter" type="button" data-copy-finding hidden>{% include "_icon.html" with name="copy" %}Copy</button>{% endif %}
         <form method="post" action="{% url 'dismiss_finding' review.run_id finding.fingerprint %}">
           {% csrf_token %}
           {% if selected_project %}<input type="hidden" name="project" value="{{ selected_project }}">{% endif %}
           <button class="button-remove" type="submit">Dismiss</button>
         </form>
-        <span class="finding-copy-status" role="status" data-copy-status></span>
+        {% if not review.analysis %}<span class="finding-copy-status" role="status" data-copy-status></span>{% endif %}
       </div>
-      <label class="finding-copy-fallback" hidden><span class="sr-only">Finding text to copy</span><textarea rows="5" readonly data-copy-fallback></textarea></label>
+      {% if not review.analysis %}<label class="finding-copy-fallback" hidden><span class="sr-only">Finding text to copy</span><textarea rows="5" readonly data-copy-fallback></textarea></label>{% endif %}
     </article>
     {% endfor %}
   </section>
@@ -62,7 +71,7 @@
     <a class="button-filter" href="{% url 'findings' %}">View all findings</a>
   {% else %}
     <h2>No active findings{% if selected_project %} for this project{% endif %}</h2>
-    <p>Findings appear here after Vibearr reviews a current PR revision.</p>
+    <p>Reports appear here when a PR review or base branch scan finds something on the current revision.</p>
     {% if selected_project %}<a class="button-filter" href="{% url 'findings' %}">View all findings</a>{% else %}<a class="button-filter" href="{% url 'runner_plan_history' %}">View History</a>{% endif %}
   {% endif %}
 </section>

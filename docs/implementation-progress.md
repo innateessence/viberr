@@ -19,8 +19,8 @@ Live acceptance and deployment remain separate.
 | 10 | Discover incoming PRs | 02 | Done | `feature/mr-10-pr-discovery` · `1dcb5f9` |
 | 11 | Run private reviews | 10 | Done | `feature/mr-11-private-reviews` · `e266a06` |
 | 12 | Show actionable findings | 03, 11 | Done | `feature/mr-12-findings` · `bf1e2e9` |
-| 13 | Publish authorized reviews | 05, 12 | Done | `feature/mr-13-pr-feedback` |
-| 14 | Analyze the base branch | 06, 09, 12 | Pending | — |
+| 13 | Publish authorized reviews | 05, 12 | Done | `feature/mr-13-pr-feedback` · `23f206d` |
+| 14 | Analyze the base branch | 06, 09, 12 | Done | `feature/mr-14-analysis` |
 | 15 | File verified issues | 05, 14 | Pending | — |
 | 16 | Integrate Projects across workflows | 08, 09, 13, 15 | Pending | — |
 
@@ -299,6 +299,31 @@ A full first page of 100 reviews holds feedback. Authorization and the GitHub
 write cannot be atomic. See [review limits](runner-settings.md#optional-github-review-feedback).
 Live publishing remains untested.
 
+### MR 14 · Analyze pinned Python calculations privately
+
+Queue at most one scan per UTC day under the existing schedule and budget.
+Pin up to eight Python files to one commit. Require a qualified read-only
+reviewer and an offline check before marking a calculation reproduced.
+Keep reports in History and Findings. Analysis has no GitHub write path.
+Apply projects.0008_project_analysis and work_queue.0005_queueitem_analysis.
+The project editor switch follows in MR 15.
+
+Disposable Docker passed 1,607 Django tests (13 skipped), 403 executor
+tests (21 skipped), 1,191 runner tests (2 skipped), three distribution
+installs, migration checks, Black, Ruff, mypy, ShellCheck and actionlint.
+Worker isolation and restart checks passed. The installed check reproduced
+the empty-input crash and rejected both a corrected formula and a nonempty
+input. Chromium verified [Findings](screenshots/analysis/analysis-findings-desktop.png),
+[History](screenshots/analysis/analysis-history-mobile.png), dismissal, Queue,
+operations and deletion. After the last pause fix, 62 targeted Django tests
+and 40 portable tests passed.
+
+Three independent Sol reviewers and Astra approved after fixes to role
+qualification, reserve enforcement, calculation matching, dismissals,
+deletion and pause handling. Verification covers only the documented
+simple arithmetic and list formulas. End-to-end impact and performance
+remain unverified. No live coding, GitHub posting or deployment.
+
 ## Handoff
 
-Start MR 14 from feature/mr-13-pr-feedback. Use the established Python 3.12 worker to reproduce crashes privately and leave unmeasured claims unverified. Preserve docker-compose.yml.
+Start MR 15 from feature/mr-14-analysis. Limit GitHub issue filing to future claims with explicit authorization and a verified finding. Preserve the local docker-compose.yml change.

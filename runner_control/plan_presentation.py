@@ -1,5 +1,7 @@
+import re
 from copy import copy
 from datetime import timedelta
+from urllib.parse import quote
 from uuid import uuid5
 
 from django import forms
@@ -8,12 +10,21 @@ from django.db import transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings, Credential
 from credentials.redaction import redact_run_payload, redact_selected_payload
 from credentials.references import configuration_credential_ids, snapshot_credential_ids
 from projects.models import Project, ValidationChecks
 from projects.validators import normalize_repository_url
+from vibearr_runner.analysis_contract import (
+    MAX_ANALYSIS_BLOB,
+    MAX_ANALYSIS_FILES,
+    AnalysisContractError,
+    validate_analysis_identity,
+    validate_analysis_path,
+    validate_analysis_report,
+)
 from vibearr_runner.policy import PolicyError
 from vibearr_runner.review_contract import git_sha
 from work_queue.models import QueueItem
@@ -59,8 +70,20 @@ GATE_WAIT_REASONS = (
 
 
 def review_queue_project_ids():
+    return _read_only_queue_project_ids(
+        QueueItem.Source.PULL, "review_dispatch_available"
+    )
+
+
+def analysis_queue_project_ids():
+    return _read_only_queue_project_ids(
+        QueueItem.Source.ANALYSIS, "analysis_dispatch_available"
+    )
+
+
+def _read_only_queue_project_ids(source, dispatch_key):
     if not QueueItem.objects.filter(
-        source=QueueItem.Source.PULL, status=QueueItem.Status.QUEUED
+        source=source, status=QueueItem.Status.QUEUED
     ).exists():
         return set()
     settings = RunnerSettings.objects.filter(
@@ -70,18 +93,23 @@ def review_queue_project_ids():
         project["project_id"]
         for saved in settings
         for project in configuration_for_settings(saved)["projects"]
-        if project["review_dispatch_available"]
+        if project[dispatch_key]
     }
 
 
-def eligible_queue_items(review_project_ids=None):
+def eligible_queue_items(review_project_ids=None, analysis_project_ids=None):
     project_ids = Project.objects.exclude(
         validation_profile=ValidationChecks.UNSUPPORTED
     ).values_list("pk", flat=True)
     if review_project_ids is None:
         review_project_ids = review_queue_project_ids()
+    if analysis_project_ids is None:
+        analysis_project_ids = analysis_queue_project_ids()
     return claimable_items(
-        native=True, project_ids=project_ids, review_project_ids=review_project_ids
+        native=True,
+        project_ids=project_ids,
+        review_project_ids=review_project_ids,
+        analysis_project_ids=analysis_project_ids,
     )
 
 
@@ -258,6 +286,187 @@ def is_review_run(run):
     return bool(run.item_id and run.item.source == QueueItem.Source.PULL)
 
 
+def is_analysis_run(run):
+    return bool(run.item_id and run.item.source == QueueItem.Source.ANALYSIS)
+
+
+def analysis_report_evidence():
+    return Prefetch(
+        "evidence",
+        queryset=RunEvidence.objects.filter(
+            kind__in=("analysis_input", "analysis_report"),
+            run__state=Run.State.COMPLETED,
+            run__result_status=QueueItem.Status.SUCCEEDED,
+            run__native_outcome="analyzed",
+            run__cancellation_requested_at__isnull=True,
+        ),
+        to_attr="analysis_evidence",
+    )
+
+
+def analysis_identity(run):
+    snapshot = run.configuration_snapshot
+    if not isinstance(snapshot, dict):
+        return {}
+    try:
+        pinned = validate_analysis_identity(snapshot.get("analysis"))
+    except AnalysisContractError:
+        return {}
+    policy = snapshot.get("source_policy")
+    if (
+        snapshot.get("execution_kind") != "native"
+        or type(snapshot.get("project_id")) is not int
+        or snapshot["project_id"] != run.item.project_id
+        or run.source_snapshot != pinned
+        or not isinstance(policy, dict)
+        or any(
+            type(policy.get(key)) is not int or policy[key] != pinned[key]
+            for key in ("repository_id", "owner_id")
+        )
+    ):
+        return {}
+    try:
+        repository = normalize_repository_url(
+            snapshot.get("repository_url")
+        ).removesuffix(".git")
+    except ValidationError:
+        repository = ""
+    return {**pinned, "repository": repository}
+
+
+@sensitive_variables()
+def analysis_report(run):
+    evidence = {
+        entry.kind: entry.payload
+        for entry in getattr(run, "analysis_evidence", ())
+        if entry.operation_id == uuid5(run.pk, entry.kind)
+    }
+    source = evidence.get("analysis_input")
+    report = evidence.get("analysis_report")
+    if (
+        not isinstance(source, dict)
+        or not isinstance(source.get("source_digest"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", source["source_digest"]) is None
+        or not isinstance(source.get("files"), dict)
+        or not isinstance(report, dict)
+        or set(report) != {"finding", "verified"}
+        or type(report["verified"]) is not bool
+    ):
+        return None
+    files = source["files"]
+    if not 1 <= len(files) <= MAX_ANALYSIS_FILES:
+        return None
+    try:
+        for path, binding in files.items():
+            validate_analysis_path(path)
+            if (
+                not isinstance(binding, dict)
+                or set(binding) != {"sha", "lines"}
+                or not git_sha(binding["sha"])
+                or type(binding["lines"]) is not int
+                or not 0 <= binding["lines"] <= MAX_ANALYSIS_BLOB
+            ):
+                return None
+        finding = validate_analysis_report({"finding": report["finding"]}, files)[
+            "finding"
+        ]
+    except AnalysisContractError:
+        return None
+    if report["verified"] and (
+        finding is None
+        or finding["kind"] != "crash"
+        or finding["sensitive"]
+        or finding["probe"] is None
+    ):
+        return None
+    return {"finding": finding, "verified": report["verified"]}
+
+
+@sensitive_variables()
+def present_analysis_finding(finding, verified, identity):
+    label = (
+        "Unmeasured optimization"
+        if finding["kind"] == "optimization"
+        else "Unverified crash"
+    )
+    if verified:
+        label = "Reproduced crash"
+    status = {
+        "status_label": label,
+        "verified": verified,
+        "sensitive": finding["sensitive"],
+    }
+    if finding["sensitive"]:
+        return status
+    path = finding["path"]
+    line = finding["line"]
+    repository = identity["repository"]
+    sha = identity["sha"]
+    return {
+        **status,
+        "path": path,
+        "code_path": path,
+        "line": line,
+        "code_url": (
+            f"{repository}/blob/{sha}/{quote(path)}#L{line}" if repository else ""
+        ),
+        "impact": finding["impact"],
+        "evidence": finding["evidence"],
+        "expected": finding["expected"],
+        "function": finding["probe"]["function"] if verified else "",
+        "exception": finding["probe"]["error"] if verified else "",
+    }
+
+
+@sensitive_variables()
+def present_analysis_run(run):
+    safe = copy(run)
+    safe.item = copy(run.item)
+    safe.item.title = "Project analysis"
+    safe.runner = copy(run.runner)
+    safe.result_url = ""
+    identity = analysis_identity(run)
+    report = analysis_report(run) if identity else None
+    finding = report["finding"] if report else None
+    shown = (
+        present_analysis_finding(finding, report["verified"], identity)
+        if finding
+        else None
+    )
+    snapshot = run.configuration_snapshot
+    view, error = None, REDACTION_UNAVAILABLE
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("effective", {}), dict):
+        view, error = present_payload(
+            run,
+            {
+                "branch": identity.get("branch", ""),
+                "sha": identity.get("sha", ""),
+                "day": identity.get("day", ""),
+                "project_name": snapshot.get("project_name")
+                or f"Project {run.item.project_id}",
+                "runner_name": run.runner.name,
+                "wait_reason": run.wait_reason,
+                "error_summary": run.error_summary,
+                "finding": shown,
+            },
+        )
+    safe.analysis = view if view is not None else {}
+    safe.analysis["private"] = True
+    finding_view = safe.analysis.get("finding")
+    safe.analysis["report_available"] = (
+        view is not None
+        and report is not None
+        and (finding is None or bool(finding_view))
+    )
+    if finding_view and shown and not shown["sensitive"]:
+        if any(finding_view.get(key) != shown[key] for key in ("path", "code_url")):
+            finding_view["code_url"] = ""
+    safe.runner.name = safe.analysis.get("runner_name", "Runner")
+    safe.wait_reason = safe.analysis.get("wait_reason", error)
+    safe.error_summary = safe.analysis.get("error_summary", "")
+    return safe
+
+
 def review_report_evidence():
     return Prefetch(
         "evidence",
@@ -418,6 +627,8 @@ def present_review_run(run):
 def present_run(run):
     if is_review_run(run):
         return present_review_run(run)
+    if is_analysis_run(run):
+        return present_analysis_run(run)
     safe = copy(run)
     title = "Empty queue"
     if run.item_id:

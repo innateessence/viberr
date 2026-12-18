@@ -254,3 +254,17 @@ class ReviewContractTests(unittest.TestCase):
         wrong["profile_digest"] = wrong["qualification"]["profile_digest"] = "7" * 64
         with self.assertRaises(ValueError):
             validate_review_profile(wrong)
+
+    def test_analysis_requires_its_own_measured_isolation_check(self):
+        profile = reviewer_profile()
+        self.assertEqual(validate_review_profile(profile), profile)
+        with self.assertRaises(ValueError):
+            validate_review_profile(profile, analysis=True)
+        checks = profile["qualification"]["checks"]
+        checks["private_analysis_no_execution"] = True
+        self.assertEqual(validate_review_profile(profile), profile)
+        self.assertEqual(validate_review_profile(profile, analysis=True), profile)
+        checks["private_analysis_no_execution"] = "true"
+        for analysis in (False, True):
+            with self.subTest(analysis=analysis), self.assertRaises(ValueError):
+                validate_review_profile(profile, analysis=analysis)

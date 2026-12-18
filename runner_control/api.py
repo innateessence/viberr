@@ -8,6 +8,7 @@ from vibearr_app.api import read_body, string_field
 from work_queue.api import item_data
 from work_queue.github import GitHubAPIError
 
+from .analysis_authority import AnalysisPaused
 from .auth import runner_api_view
 from .models import Run
 from .services import (
@@ -88,17 +89,19 @@ def response_data(run, *, include_claim=False):
     return {"run": run_data(run), "item": item}
 
 
-def run_response(operation):
+def run_response(
+    operation, *, github_error="Fresh GitHub review source is unavailable."
+):
     try:
         return operation()
     except RunNotFound:
         return JsonResponse({"error": "Run not found."}, status=404)
+    except AnalysisPaused as exc:
+        return JsonResponse({"error": str(exc), "code": exc.code}, status=503)
     except RunConflict as exc:
         return JsonResponse({"error": str(exc)}, status=409)
     except GitHubAPIError:
-        return JsonResponse(
-            {"error": "Fresh GitHub review source is unavailable."}, status=503
-        )
+        return JsonResponse({"error": github_error}, status=503)
 
 
 @runner_api_view("GET")
@@ -127,9 +130,10 @@ def claim(request):
             "project_ids",
             "manual_only",
             "review_project_ids",
+            "analysis_project_ids",
         ],
     )
-    for field in ("project_ids", "review_project_ids"):
+    for field in ("project_ids", "review_project_ids", "analysis_project_ids"):
         if field in data and data[field] is None:
             raise ValidationError(
                 {field: "Send a bounded list of positive project IDs."}
@@ -145,6 +149,7 @@ def claim(request):
             project_ids=data.get("project_ids"),
             manual_only=data.get("manual_only", False),
             review_project_ids=data.get("review_project_ids"),
+            analysis_project_ids=data.get("analysis_project_ids"),
         )
         include_claim = run.state == Run.State.ACTIVE
         return JsonResponse(response_data(run, include_claim=include_claim))
@@ -238,13 +243,14 @@ def bounded_data(request, fields):
         bearer,
         request.headers.get("X-Vibearr-Controller-Secret", ""),
     ]
-    if "review_report" in data:
-        report = data["review_report"]
+    for field in ("review_report", "analysis_report"):
+        if field not in data:
+            continue
+        report = data[field]
+        label = "review" if field == "review_report" else "analysis"
         if not isinstance(report, dict) or redact_payload(report, secrets) != report:
             raise ValidationError(
-                {
-                    "review_report": "Send a review report object free of runner credentials."
-                }
+                {field: f"Send a {label} report object free of runner credentials."}
             )
     data = redact_payload(data, secrets)
     data["claim_token"] = token
@@ -324,6 +330,7 @@ def finish(request, run_id):
             "error_summary",
             "outcome",
             "review_report",
+            "analysis_report",
         ],
     )
     token = uuid_field(data, "claim_token")
@@ -333,6 +340,7 @@ def finish(request, run_id):
         "error_summary": string_field(data, "error_summary", max_length=8000),
         "outcome": string_field(data, "outcome", max_length=20),
         "review_report": data.get("review_report"),
+        "analysis_report": data.get("analysis_report"),
     }
 
     @sensitive_variables()
@@ -342,4 +350,8 @@ def finish(request, run_id):
         )
         return JsonResponse(response_data(run))
 
+    if "analysis_report" in data:
+        return run_response(
+            operation, github_error="Fresh GitHub analysis source is unavailable."
+        )
     return run_response(operation)

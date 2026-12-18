@@ -154,6 +154,7 @@ class RoleExecutor(native_fixture.Executor):
             ] = True
             if role == "reviewer-code":
                 checks["private_review_no_execution"] = True
+                checks["private_analysis_no_execution"] = True
             value["factory_roles"][role] = role_entry(
                 self, role, profile, {"receipt_digest": "f" * 64}, checks
             )

@@ -38,6 +38,7 @@ class Project(models.Model):
     fix_issues = models.BooleanField(default=False)
     review_prs = models.BooleanField(default=False)
     publish_reviews = models.BooleanField(default=False)
+    analyze_project = models.BooleanField(default=False)
     # An empty value preserves the original runner-specific execution policy.
     validation_profile = models.CharField(
         max_length=100, choices=ValidationChecks.choices, blank=True, default=""
@@ -73,6 +74,10 @@ class Project(models.Model):
     sync_etags = models.JSONField(default=dict, blank=True, editable=False)
     sync_error = models.CharField(max_length=300, blank=True, editable=False)
     sync_review_failed = models.BooleanField(default=False, editable=False)
+    sync_analysis_failed = models.BooleanField(default=False, editable=False)
+    sync_analysis_not_before = models.DateTimeField(
+        null=True, blank=True, editable=False
+    )
     credential = models.ForeignKey(
         "credentials.Credential", on_delete=models.PROTECT, null=True, blank=True
     )
@@ -94,7 +99,7 @@ class Project(models.Model):
             ),
         ]
 
-    _workflow_fields = ("monitored", "fix_issues", "review_prs")
+    _workflow_fields = ("monitored", "fix_issues", "review_prs", "analyze_project")
     _settings_fields = (
         *_workflow_fields,
         "publish_reviews",
@@ -111,8 +116,16 @@ class Project(models.Model):
         return self.monitored and self.review_prs
 
     @property
+    def analysis_monitoring_enabled(self):
+        return self.monitored and self.analyze_project
+
+    @property
     def sync_enabled(self):
-        return self.issue_monitoring_enabled or self.review_monitoring_enabled
+        return (
+            self.issue_monitoring_enabled
+            or self.review_monitoring_enabled
+            or self.analysis_monitoring_enabled
+        )
 
     def _remember_settings_fields(self, fields):
         loaded = getattr(self, "_loaded_settings", {})
@@ -269,9 +282,30 @@ class Project(models.Model):
                 self.enabled_at = timezone.now()
                 if fields is not None:
                     fields |= {"enabled_at"}
-            if previous and any(
-                getattr(self, field) != getattr(previous, field)
-                for field in self._workflow_fields
+            analysis_changed = (
+                previous is not None
+                and (self.analyze_project or previous.analyze_project)
+                and any(
+                    (fields is None or field in fields)
+                    and getattr(self, field) != getattr(previous, field)
+                    for field in (
+                        "analyze_project",
+                        "monitored",
+                        "base_branch",
+                        "validation_profile",
+                    )
+                )
+            )
+            if analysis_changed:
+                self.sync_analysis_failed = True
+                if fields is not None:
+                    fields |= {"sync_analysis_failed"}
+            if previous and (
+                analysis_changed
+                or any(
+                    getattr(self, field) != getattr(previous, field)
+                    for field in self._workflow_fields
+                )
             ):
                 self.sync_lock_token = self.sync_lock_until = None
                 if fields is not None:
@@ -284,6 +318,10 @@ class Project(models.Model):
             if fields is not None:
                 kwargs["update_fields"] = fields
             result = super().save(*args, **kwargs)
+            if analysis_changed:
+                from work_queue.services import cancel_analysis_run
+
+                cancel_analysis_run(self, "Project analysis configuration changed.")
             self._loaded_repository_url = self.repository_url
             self._loaded_fork_url = self.fork_url
             self._remember_settings_fields(fields)
