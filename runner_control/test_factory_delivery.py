@@ -4,14 +4,27 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.test import TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 
 from credentials.test_models import TEST_KEY
+from credentials.models import Credential
+from projects.models import Project
 from work_queue.models import MergeEvidence, QueueItem
-from work_queue.services import enqueue_item
+from work_queue.services import (
+    ISSUE_CLOSED_CANCELLATION,
+    accept_repository_observation,
+    claim_next,
+    enqueue_item,
+    import_issue,
+    repository_authority_state,
+)
+from work_queue.test_selection import source_issue
 
+from .deletion import delete_project
 from .factory_delivery import validate_factory_workspace
 from .models import Run
+from .native_services import candidates
 from .publication_observations import (
     claim_observation,
     finish_observation,
@@ -19,10 +32,13 @@ from .publication_observations import (
     observe_provider,
     observe_run,
     provider,
+    selected_credential,
 )
+from .publication_services import capacity_wait_reason, outstanding_pull_numbers
+from .retention import acknowledge, purge_run
 from .secrets import secret_document
 from .services import RunConflict, claim_run, finish_run
-from .settings_models import RunnerSettings
+from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .configuration import configuration_document
 from .test_native_protocol import NativeProtocolMixin
 
@@ -30,6 +46,7 @@ from .test_native_protocol import NativeProtocolMixin
 class Provider:
     def __init__(self, workspace, pull, *, merged=False, state="open"):
         self.workspace, self.reference = workspace, pull
+        self.owner_id = 456
         self.calls = []
         self.raw = {
             "number": pull["number"],
@@ -52,7 +69,12 @@ class Provider:
 
     def repository(self, **kwargs):
         self.calls.append(("GET", "/repositories/123"))
-        return {"repository_id": 123, "repository": self.workspace["repository"]}, {}
+        return {
+            "repository_id": 123,
+            "repository": self.workspace["repository"],
+            "owner_id": self.owner_id,
+            "repository_url": f"https://github.com/{self.workspace['repository']}.git",
+        }, {}
 
     def pull(self, repository, number):
         self.calls.append(("GET", f"/repos/{repository}/pulls/{number}"))
@@ -92,13 +114,13 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
         self.run.refresh_from_db()
         self.item.refresh_from_db()
         self.current_credential = self.github
-        self.auth = (self.github.pk, self.github.secret_version)
+        _, self.auth = selected_credential(self.run)
         self.provider = Provider(self.workspace, self.pull)
 
     def observe(self):
         with patch(
-            "runner_control.publication_observations.provider",
-            return_value=(self.provider, self.auth),
+            "runner_control.publication_observations.MergeGitHub",
+            return_value=self.provider,
         ):
             return observe_run(self.run.pk)
 
@@ -120,6 +142,8 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
     def test_delivery_releases_claim_and_independent_task_can_be_claimed(self):
         self.assertEqual(self.item.status, QueueItem.Status.SUCCEEDED)
         self.assertIsNone(self.run.active_slot)
+        self.project.max_open_prs = 2
+        self.project.save(update_fields=["max_open_prs"])
         independent = enqueue_item(
             project=self.project, title="Independent", instructions="Other work"
         )
@@ -130,6 +154,91 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
         )
         self.assertEqual(next_run.item_id, independent.pk)
         self.assertEqual(next_run.state, Run.State.ACTIVE)
+
+    def test_default_open_limit_skips_manual_and_automatic_native_work(self):
+        self.project.monitored = self.project.fix_issues = True
+        self.project.save()
+        import_issue(
+            project=self.project,
+            repository_id=123,
+            **source_issue(author_id=456, labels=["vibearr:priority-high"]),
+        )
+        manual = enqueue_item(project=self.project, title="Manual", priority="high")
+        other = Project.objects.create(
+            name="Independent", repository_url="https://github.com/example/independent"
+        )
+        independent = enqueue_item(project=other, title="Independent")
+        self.assertContains(
+            self.client.get(reverse("index")), "open pull request limit (1)"
+        )
+        result = candidates(self.runner)
+        self.assertEqual(result["project_ids"], [other.pk])
+        self.assertEqual(
+            candidates(self.runner, manual_only=True)["project_ids"], [other.pk]
+        )
+        run = claim_run(
+            runner=self.runner,
+            run_id=uuid4(),
+            configuration_revision=result["configuration_revision"],
+        )
+        self.assertEqual(run.item_id, independent.pk)
+        self.assertEqual(claim_next(source=QueueItem.Source.MANUAL).pk, manual.pk)
+
+    def test_limit_counts_one_pr_after_retention_and_project_deletion(self):
+        acknowledge(self.runner, self.run.pk, self.claim, self.run.finish_digest)
+        purge_run(self.run.pk, now=timezone.now() + timedelta(days=365))
+        delete_project(self.project.pk)
+        replacement = Project.objects.create(
+            name="Replacement",
+            repository_url=self.project.repository_url,
+        )
+        self.assertEqual(outstanding_pull_numbers({123}), {123: {9}})
+        self.assertIn("open pull request limit", capacity_wait_reason(replacement))
+        enqueue_item(project=replacement, title="Replacement work")
+        self.assertEqual(candidates(self.runner)["project_ids"], [])
+        self.assertIsNone(replacement.github_repository_id)
+
+    def test_verified_replacement_grant_observes_after_project_deletion_and_rename(
+        self,
+    ):
+        delete_project(self.project.pk)
+        replacement = Project.objects.create(
+            name="Replacement", repository_url="https://github.com/example/renamed"
+        )
+        credential = Credential(name="New read grant", provider="github", kind="token")
+        credential.set_secret("replacement-token")
+        credential.save()
+        ProjectRunnerSettings.objects.create(
+            project=replacement,
+            overrides={
+                "repository_credential_id": {"mode": "replace", "value": credential.pk}
+            },
+        )
+        self.github.revoke()
+        self.assertEqual(self.observe()["status"], "blocked")
+        accept_repository_observation(
+            project=replacement,
+            expected=repository_authority_state(replacement),
+            repository={
+                "repository_id": 123,
+                "owner_id": 456,
+                "repository_url": replacement.repository_url,
+                "default_branch": "main",
+            },
+        )
+        replacement.refresh_from_db()
+        self.make_due()
+        namespace = "example/renamed"
+        self.provider.workspace = {**self.workspace, "repository": namespace}
+        self.provider.raw["html_url"] = f"https://github.com/{namespace}/pull/9"
+        for side in ("base", "head"):
+            self.provider.raw[side]["repo"]["full_name"] = namespace
+        self.provider.raw["state"] = "closed"
+        selected, auth = selected_credential(self.run)
+        self.assertEqual(selected.pk, credential.pk)
+        self.assertEqual(auth["project_id"], replacement.pk)
+        self.assertEqual(self.observe()["status"], "closed_unmerged")
+        self.assertEqual(capacity_wait_reason(replacement), "")
 
     def test_current_read_provider_works_after_completion_without_claim(self):
         selected, _ = provider(self.run)
@@ -157,6 +266,24 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
         self.provider.raw["state"] = "closed"
         self.assertEqual(self.observe()["status"], "closed_unmerged")
         self.assertFalse(MergeEvidence.objects.exists())
+
+    def test_closed_pull_releases_capacity_until_reopened(self):
+        self.assertIn("open pull request limit", capacity_wait_reason(self.project))
+        self.provider.raw["state"] = "closed"
+        self.assertEqual(self.observe()["status"], "closed_unmerged")
+        self.assertEqual(capacity_wait_reason(self.project), "")
+        self.make_due()
+        self.provider.raw["state"] = "open"
+        self.assertEqual(self.observe()["status"], "awaiting_review")
+        self.assertIn("open pull request limit", capacity_wait_reason(self.project))
+
+    def test_unknown_merge_flag_keeps_capacity_occupied(self):
+        self.provider.raw["state"] = "closed"
+        self.assertEqual(self.observe()["status"], "closed_unmerged")
+        self.make_due()
+        del self.provider.raw["merged"]
+        self.assertEqual(self.observe()["status"], "blocked")
+        self.assertIn("open pull request limit", capacity_wait_reason(self.project))
 
     def test_human_merge_records_actor_time_and_verified_ancestry_once(self):
         self.issue_source()
@@ -197,6 +324,14 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
         self.assertEqual(self.observe()["status"], "blocked")
         self.assertFalse(MergeEvidence.objects.exists())
 
+    def test_null_merge_ancestry_is_reported_as_blocked(self):
+        self.provider.raw.update(merged=True, state="closed")
+        self.provider.request = lambda *args: {
+            "status": "ahead",
+            "merge_base_commit": None,
+        }
+        self.assertEqual(self.observe()["status"], "blocked")
+
     def test_current_credential_revocation_blocks_finished_claim_observation(self):
         type(self.github).objects.filter(pk=self.github.pk).update(
             revoked_at=timezone.now()
@@ -208,7 +343,7 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
 
     def test_authorization_changed_during_provider_read_cannot_commit_observation(self):
         claimed, token = claim_observation(self.run.pk, timezone.now())
-        observed = observe_provider(claimed, self.provider)
+        observed = observe_provider(claimed, self.provider, self.auth)
         type(self.github).objects.filter(pk=self.github.pk).update(
             secret_version=self.github.secret_version + 1
         )
@@ -248,14 +383,88 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
                 observe_delivered_publications()[0]["status"], "awaiting_review"
             )
 
-    def test_observer_never_resurrects_a_cancelled_run(self):
+    def test_observer_batch_prioritizes_new_deliveries_and_skips_live_leases(self):
+        now = timezone.now()
+        Run.objects.filter(pk=self.run.pk).update(
+            native_status={
+                "publication_observation": {
+                    "next_attempt_at": (now - timedelta(seconds=5)).isoformat()
+                }
+            }
+        )
+        newer = Run.objects.create(
+            runner=self.runner,
+            item=self.item,
+            state=Run.State.COMPLETED,
+            result_status="succeeded",
+            native_outcome="delivered",
+            configuration_snapshot=self.run.configuration_snapshot,
+            finished_at=now,
+        )
+        newer.evidence.create(
+            kind="verified_delivery",
+            operation_id=uuid4(),
+            payload=self.evidence,
+        )
+        with patch("runner_control.publication_observations.observe_run") as observe:
+            observe_delivered_publications(limit=1)
+            observe.assert_called_once_with(newer.pk)
+            observe.reset_mock()
+            self.assertIsNotNone(claim_observation(newer.pk, now))
+            observe_delivered_publications(limit=1)
+            observe.assert_called_once_with(self.run.pk)
+
+    def test_cancelled_publication_is_observed_without_unlocking_dependents(self):
         Run.objects.filter(pk=self.run.pk).update(
             native_outcome="canceled", result_status="failed"
         )
-        self.assertIsNone(self.observe())
-        self.assertFalse(
-            self.run.evidence.filter(kind="publication_observation").exists()
+        self.run.evidence.filter(kind="verified_delivery").delete()
+        self.issue_source()
+        self.provider.raw["state"] = "closed"
+        self.assertEqual(self.observe()["status"], "closed_unmerged")
+        self.assertEqual(capacity_wait_reason(self.project), "")
+        self.make_due()
+        self.provider.raw["merged"] = True
+        self.assertEqual(self.observe()["status"], "merged")
+        self.assertFalse(MergeEvidence.objects.exists())
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.native_outcome, "canceled")
+
+    def test_verified_merge_after_issue_closure_cancels_publication_reporting(self):
+        now = timezone.now()
+        self.issue_source()
+        self.run.evidence.filter(kind="verified_delivery").delete()
+        QueueItem.objects.filter(pk=self.item.pk).update(
+            issue_state="closed", issue_synced_at=now
         )
+        Run.objects.filter(pk=self.run.pk).update(
+            native_outcome="canceled",
+            result_status="failed",
+            cancellation_requested_at=now,
+            cancellation_reason=ISSUE_CLOSED_CANCELLATION,
+        )
+        self.provider.raw.update(merged=True, state="closed", merged_at=now.isoformat())
+        self.assertEqual(self.observe()["status"], "merged")
+        self.assertEqual(MergeEvidence.objects.get().pull_number, 9)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.native_outcome, "canceled")
+
+    def test_operator_cancel_before_later_merge_does_not_unlock_dependents(self):
+        now = timezone.now()
+        self.issue_source()
+        self.run.evidence.filter(kind="verified_delivery").delete()
+        QueueItem.objects.filter(pk=self.item.pk).update(
+            issue_state="closed", issue_synced_at=now
+        )
+        Run.objects.filter(pk=self.run.pk).update(
+            native_outcome="canceled",
+            result_status="failed",
+            cancellation_requested_at=now - timedelta(seconds=15),
+            cancellation_reason="Operator requested cancellation",
+        )
+        self.provider.raw.update(merged=True, state="closed", merged_at=now.isoformat())
+        self.assertEqual(self.observe()["status"], "merged")
+        self.assertFalse(MergeEvidence.objects.exists())
 
     def test_stale_observer_cannot_overwrite_reclaimed_lease(self):
         _, old = claim_observation(self.run.pk, timezone.now() - timedelta(minutes=3))
@@ -268,7 +477,7 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
         claimed, token = claim_observation(
             self.run.pk, timezone.now() - timedelta(minutes=3)
         )
-        observed = observe_provider(claimed, self.provider)
+        observed = observe_provider(claimed, self.provider, self.auth)
         with self.assertRaises(RunConflict):
             finish_observation(self.run.pk, token, observed, self.auth)
 
@@ -362,6 +571,8 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
         self.assertEqual(dependency_wait_reason(dependent), "")
 
     def test_active_runner_cannot_forge_trusted_observation(self):
+        self.project.max_open_prs = 2
+        self.project.save(update_fields=["max_open_prs"])
         other = enqueue_item(
             project=self.project, title="Second", instructions="Other work"
         )

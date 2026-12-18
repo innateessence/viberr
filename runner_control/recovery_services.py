@@ -1,8 +1,16 @@
 from django.db import transaction
 from django.utils import timezone
 
+from work_queue.services import ISSUE_CLOSED_CANCELLATION
+
 from .models import Run
 from .services import RunConflict, RunNotFound, lock_controller
+
+
+def requested_cancellation_reason(reason):
+    if reason == ISSUE_CLOSED_CANCELLATION:
+        return f"Requested cancellation: {reason}"
+    return reason
 
 
 @transaction.atomic
@@ -18,7 +26,7 @@ def request_cancellation(run_id, reason="Operator requested cancellation"):
         raise RunConflict("Cancellation reason must be a bounded string.")
     if run.cancellation_requested_at is None:
         run.cancellation_requested_at = timezone.now()
-        run.cancellation_reason = reason
+        run.cancellation_reason = requested_cancellation_reason(reason)
         run.save(
             update_fields=[
                 "cancellation_requested_at",

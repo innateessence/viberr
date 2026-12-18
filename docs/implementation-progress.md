@@ -10,8 +10,8 @@ Live acceptance and deployment remain separate.
 | 01 | Simplify Coding Runners | — | Done | `feature/mr-01-runner-settings` · `aa077e8` |
 | 02 | Separate monitoring from issue fixes | — | Done | `feature/mr-02-monitoring` · `a4591fb` |
 | 03 | Make Projects the home screen | 02 | Done | `feature/mr-03-projects` · `8f48156` |
-| 04 | Select actionable issues | 02 | Done | `feature/mr-04-issue-selection` |
-| 05 | Track and limit outgoing PRs | 04 | Pending | — |
+| 04 | Select actionable issues | 02 | Done | `feature/mr-04-issue-selection` · `3892648` |
+| 05 | Track and limit outgoing PRs | 04 | Done | `feature/mr-05-delivery-limits` |
 | 06 | Validate a second codebase | — | Pending | — |
 | 07 | Publish via a fork | 05, 06 | Pending | — |
 | 08 | Repair our own PRs | 07 | Pending | — |
@@ -91,6 +91,28 @@ late competition, model selection, receipt validation, retention and retries.
 Matching uses explicit references and bounded reads. Older purged issues
 without a saved revision and late conflicts after claim need explicit retry.
 
+### MR 05 · Limit outgoing pull requests and reconcile verified deliveries
+
+Apply projects.0003_project_max_open_prs for a default limit of one.
+Count outstanding Vibearr PRs across configurations of the same repository.
+Recheck permissions, work, source, capacity and the tested commit before
+writing. Use trusted commit messages and a journaled PR identity. Only
+verified human merges can satisfy issue dependencies.
+
+Docker passed 1,143 application tests, Django checks, migration drift,
+Black, Ruff and mypy. The 1,047 runner and 379 executor tests had 23 skips.
+Chromium passed six navigation tests and both deletion workflows. Confirmed
+[Projects](screenshots/delivery-limits/projects-desktop.png),
+[capacity](screenshots/delivery-limits/queue-desktop.png) and
+[mobile editing](screenshots/delivery-limits/edit-mobile.png), including
+a stale tab and a limit change.
+
+Sol approved the controller and runner after fixes to pagination, grant
+changes, repository replacement, lost acknowledgements and cancellation.
+Astra approved the final diff and browser evidence. GitHub accepts a branch
+name at PR creation. A concurrent ref change or lost access during recovery
+can require operator reconciliation. No live publication was attempted.
+
 ## Handoff
 
-MR 05 will add per-project PR limits and fresh publication checks to the existing delivery journal and observation loop. Preserve the local Compose edit.
+MR 06 adds one image-owned Python unittest recipe and clear unsupported-project handling. Keep the existing nine Vibearr checks and require independent validation of every commit. Preserve the local Compose edit.

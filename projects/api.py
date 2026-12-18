@@ -14,6 +14,7 @@ def project_data(project):
         "autonomous": project.issue_monitoring_enabled,
         "monitored": project.monitored,
         "fix_issues": project.fix_issues,
+        "max_open_prs": project.max_open_prs,
         "github_repository_id": project.github_repository_id,
         "github_owner_id": project.github_owner_id,
         "permitted_author_ids": project.permitted_author_ids,

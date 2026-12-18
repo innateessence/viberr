@@ -84,6 +84,9 @@ class NativeSupervisionTests(NativeProtocolMixin, TestCase):
         )
         repository.start()
         self.addCleanup(repository.stop)
+        open_pulls = patch("work_queue.github.github_read", return_value=([], {}))
+        open_pulls.start()
+        self.addCleanup(open_pulls.stop)
         native_repository = patch(
             "vibearr_runner.native_github.NativeGitHub.repository",
             return_value=(observation, {}),
@@ -109,18 +112,12 @@ class NativeSupervisionTests(NativeProtocolMixin, TestCase):
         github.base_revision = self.state["native"]["candidate"]["workspace"][
             "base_revision"
         ]
-        repository = self.item.repository_url.removeprefix(
+        github.repository_name = self.item.repository_url.removeprefix(
             "https://github.com/"
         ).removesuffix(".git")
-        github.repository = lambda **kwargs: (
-            {
-                "repository_id": 123,
-                "repository": repository,
-                "repository_url": self.item.repository_url,
-                "default_branch": "main",
-            },
-            {},
-        )
+        github.repository_id = 123
+        github.owner_id = 456
+        github.transport = transport
         return github, transport
 
     def test_supervisor_receipts_finish_through_real_machine_api(self):
@@ -245,3 +242,140 @@ class NativeSupervisionTests(NativeProtocolMixin, TestCase):
         self.assertEqual(self.run.result_status, "failed")
         self.assertEqual(self.run.evidence.filter(kind="native_termination").count(), 1)
         self.assertEqual(self.state["native"].get("rejected_metadata", {}), {})
+
+    def cancel_after_delivery_intent_interruption(self, interruption):
+        self.run_to("delivery")
+        github, transport = self.publication_clients()
+        with patch.object(NativeDelivery, "clients", return_value=(github, transport)):
+            with interruption:
+                with self.assertRaises(AmbiguousRequest):
+                    self.engine().step(self.state)
+            self.state = self.journal.load()
+            self.assertFalse(self.state["native"]["delivery"].get("intents"))
+            intent = self.run.evidence.get(
+                kind="native_intent", payload__kind="delivery"
+            )
+            self.run.cancellation_requested_at = self.run.created_at
+            self.run.save(update_fields=["cancellation_requested_at"])
+            self.state["run"] = response_data(self.run, include_claim=True)
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.native_outcome, "canceled")
+        self.assertIsNone(self.run.active_slot)
+        termination = self.run.evidence.get(kind="native_termination").payload
+        publication = termination["publications"][0]
+        self.assertEqual(publication["intent_id"], str(intent.operation_id))
+        self.assertEqual(publication["state"], "not_started")
+        self.assertEqual(transport.pushes, 0)
+        self.assertEqual(github.creates, 0)
+
+    def test_cancel_after_lost_delivery_intent_ack_records_owned_unstarted_intent(self):
+        original = self.host.client.request
+
+        def lose_ack(method, path, payload=None):
+            result = original(method, path, payload)
+            if (
+                path.endswith("/artifacts/")
+                and payload.get("data", {}).get("kind") == "delivery"
+            ):
+                raise AmbiguousRequest(
+                    "Fixture lost accepted publication intent response"
+                )
+            return result
+
+        self.cancel_after_delivery_intent_interruption(
+            patch.object(self.host.client, "request", side_effect=lose_ack)
+        )
+
+    def test_cancel_after_global_intent_save_repairs_missing_publication_map(self):
+        original = NativeLifecycle.intent
+
+        def interrupt(lifecycle, payload, key):
+            identity = original(lifecycle, payload, key)
+            if payload["kind"] == "delivery":
+                raise AmbiguousRequest(
+                    "Fixture stopped after saving the global intent map"
+                )
+            return identity
+
+        self.cancel_after_delivery_intent_interruption(
+            patch.object(NativeLifecycle, "intent", interrupt)
+        )
+
+    def test_cancel_after_lost_push_fact_ack_needs_no_provider_read(self):
+        self.run_to("delivery")
+        github, transport = self.publication_clients()
+        original = self.host.client.request
+
+        def lose_fact(method, path, payload=None):
+            result = original(method, path, payload)
+            if (
+                path.endswith("/artifacts/")
+                and payload.get("kind") == "native_delivery"
+            ):
+                raise AmbiguousRequest("Fixture lost accepted push fact response")
+            return result
+
+        with (
+            patch.object(NativeDelivery, "clients", return_value=(github, transport)),
+            patch.object(self.host.client, "request", side_effect=lose_fact),
+        ):
+            with self.assertRaises(AmbiguousRequest):
+                self.engine().step(self.state)
+        self.state = self.journal.load()
+        self.assertFalse(
+            self.state["native"]["metadata"]["publication-fact:push"]["acknowledged"]
+        )
+        transport.remote = ""
+        self.run.cancellation_requested_at = self.run.created_at
+        self.run.save(update_fields=["cancellation_requested_at"])
+        self.state["run"] = response_data(self.run, include_claim=True)
+        with patch.object(
+            NativeDelivery,
+            "clients",
+            side_effect=AssertionError("No provider read expected"),
+        ):
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.native_outcome, "canceled")
+        self.assertIsNone(self.run.active_slot)
+        termination = self.run.evidence.get(kind="native_termination").payload
+        publication = termination["publications"][0]
+        self.assertEqual(publication["state"], "known_push")
+        self.assertEqual(
+            publication["pushed_sha"],
+            self.state["native"]["candidate"]["workspace"]["commit_sha"],
+        )
+        self.assertEqual(transport.pushes, 1)
+        self.assertEqual(github.creates, 0)
+
+    def test_cancel_after_failed_publication_source_refresh_reconciles_outcome(self):
+        self.run_to("delivery")
+        github, transport = self.publication_clients()
+        original = self.host.client.request
+
+        def cancel_in_source_refresh(method, path, payload=None):
+            if (
+                path.endswith("/source/refresh/")
+                and payload.get("mode") == "publication"
+            ):
+                self.run.cancellation_requested_at = self.run.created_at
+                self.run.save(update_fields=["cancellation_requested_at"])
+            return original(method, path, payload)
+
+        with patch.object(NativeDelivery, "clients", return_value=(github, transport)):
+            self.assertEqual(self.engine().step(self.state), "continue")
+            with patch.object(
+                self.host.client, "request", side_effect=cancel_in_source_refresh
+            ):
+                with self.assertRaises(ConflictError):
+                    self.engine().step(self.state)
+            self.state = self.journal.load()
+            self.assertEqual(self.state["native"]["outcome"], "failed")
+            self.state["run"] = response_data(self.run, include_claim=True)
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.native_outcome, "canceled")
+        self.assertIsNone(self.run.active_slot)
+        self.assertEqual(transport.pushes, 1)
+        self.assertEqual(github.creates, 0)

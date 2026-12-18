@@ -18,7 +18,7 @@ from work_queue.services import (
 )
 from work_queue.test_selection import source_issue
 
-from .models import Project
+from .models import MAX_OPEN_PRS, Project
 
 
 class ProjectViewTests(TestCase):
@@ -87,7 +87,24 @@ class ProjectViewTests(TestCase):
         self.assertEqual(project.name, "Nightly")
         self.assertEqual(project.repository_url, self.data["repository_url"] + ".git")
         self.assertEqual(project.base_branch, "develop")
+        self.assertEqual(project.max_open_prs, 1)
         self.assertContains(response, "Project created.")
+
+    def test_create_shows_the_default_and_saves_an_explicit_open_pull_request_limit(
+        self,
+    ):
+        response = self.client.get(self.url)
+        self.assertEqual(response.context["form"]["max_open_prs"].value(), 1)
+        self.data["max_open_prs"] = "2"
+        response = self.client.post(self.url, self.data, follow=True)
+        self.assertRedirects(response, self.url)
+        self.assertEqual(Project.objects.get().max_open_prs, 2)
+        self.assertContains(response, "Limit of 2 open Vibearr PRs")
+
+    def test_invalid_open_pull_request_limits_are_rejected(self):
+        for invalid in ("0", "-1", "1.5", str(MAX_OPEN_PRS + 1)):
+            with self.subTest(limit=invalid):
+                self.assert_invalid_field("max_open_prs", invalid)
 
     def test_home_serves_projects_directly_and_can_create_a_project(self):
         response = self.client.get("/")
@@ -207,7 +224,7 @@ class ProjectViewTests(TestCase):
         )
         self.assertContains(
             response,
-            "Vibearr can open a pull request if the fix passes checks and the runner has publication access.",
+            "A pull request requires passing checks, runner publication access and room under the open PR limit.",
         )
 
     def test_create_without_monitoring_controls_saves_unmonitored_project(self):
@@ -510,6 +527,43 @@ class ProjectViewTests(TestCase):
         self.assertEqual(Project.objects.count(), 1)
         self.assertContains(response, "Project updated.")
 
+    def test_edit_saves_and_reloads_the_open_pull_request_limit(self):
+        project = self.create_project()
+        self.data["max_open_prs"] = "3"
+        self.assertRedirects(self.submit_edit(project), self.url)
+        url = reverse("edit_project", args=[project.pk])
+        response = self.client.get(url)
+        self.assertEqual(response.context["form"]["max_open_prs"].value(), 3)
+
+    def test_omitted_or_blank_open_pull_request_limit_preserves_the_saved_value(self):
+        project = Project.objects.create(**self.data, max_open_prs=3)
+        self.data["name"] = "Renamed"
+        self.assertRedirects(self.submit_edit(project), self.url)
+        project.refresh_from_db()
+        self.assertEqual(project.name, "Renamed")
+        self.assertEqual(project.max_open_prs, 3)
+
+        self.data["max_open_prs"] = ""
+        self.assertRedirects(self.submit_edit(project), self.url)
+        project.refresh_from_db()
+        self.assertEqual(project.max_open_prs, 3)
+
+    def test_stale_edit_cannot_restore_an_older_open_pull_request_limit(self):
+        project = Project.objects.create(**self.data, max_open_prs=3)
+        url = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(url).context["edit_version"]
+        Project.objects.filter(pk=project.pk).update(max_open_prs=1)
+        response = self.client.post(
+            url,
+            {**self.data, "edit_version": edit_version, "max_open_prs": "3"},
+            follow=True,
+        )
+        self.assertRedirects(response, url)
+        self.assertContains(response, "This project edit is out of date.")
+        self.assertEqual(response.context["form"]["max_open_prs"].value(), 1)
+        project.refresh_from_db()
+        self.assertEqual(project.max_open_prs, 1)
+
     def test_invalid_edit_leaves_project_unchanged(self):
         project = self.create_project()
         self.data["base_branch"] = "bad branch"
@@ -587,7 +641,7 @@ class ProjectViewTests(TestCase):
         project.refresh_from_db()
         self.assertFalse(project.monitored)
 
-    def test_monitoring_controls_are_read_only_in_django_admin(self):
+    def test_monitoring_and_publication_controls_are_read_only_in_django_admin(self):
         project = self.create_project()
         self.client.force_login(
             get_user_model().objects.create_superuser(username="admin")
@@ -597,6 +651,7 @@ class ProjectViewTests(TestCase):
         fields = response.context["adminform"].form.fields
         self.assertNotIn("monitored", fields)
         self.assertNotIn("fix_issues", fields)
+        self.assertNotIn("max_open_prs", fields)
 
     def test_edit_preserves_claimed_checkout(self):
         project = self.create_project()

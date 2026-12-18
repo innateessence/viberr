@@ -9,6 +9,7 @@ from vibearr_app.api import read_body, string_field
 from .api import response_data, run_response
 from .auth import runner_api_view, token_digest
 from .models import Run, RunnerIdentity
+from .recovery_services import requested_cancellation_reason
 from .services import RunConflict, lock_controller, owned_run, uuid_field, verify_active
 
 
@@ -66,7 +67,9 @@ def cancellation(request, run_id):
                         "Record cancellation before confirming termination."
                     )
                 run.cancellation_requested_at = timezone.now()
-                run.cancellation_reason = reason or "Cancellation requested"
+                run.cancellation_reason = (
+                    requested_cancellation_reason(reason) or "Cancellation requested"
+                )
             if confirmed:
                 from .native_services import require_termination
 

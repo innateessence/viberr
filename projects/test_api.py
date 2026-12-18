@@ -67,6 +67,7 @@ class ProjectAPITests(TestCase):
             "autonomous": False,
             "monitored": False,
             "fix_issues": False,
+            "max_open_prs": 1,
             "github_repository_id": None,
             "github_owner_id": None,
             "permitted_author_ids": [],

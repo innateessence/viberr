@@ -130,7 +130,48 @@ def recover_import(directory: Path, journal, state):
     journal.save(state)
 
 
-def commit_candidate(workspace, *, base_tree, operation_id, title, journal, state):
+def candidate_commit_message(workspace, operation_id):
+    return f"Apply validated changes\n\nVibearr-Run: {workspace.workspace_id}\nVibearr-Operation: {operation_id}"
+
+
+def verify_candidate_history(workspace, base, commit):
+    entries = (
+        git(
+            [
+                "log",
+                "--max-count=4",
+                "--format=%an%n%ae%n%cn%n%ce%n%B%x00",
+                f"{base}..{commit}",
+            ],
+            workspace.checkout,
+        )
+        .strip("\0\n")
+        .split("\0")
+    )
+    if not 1 <= len(entries) <= 3:
+        raise WorkspaceError(
+            "Publication requires the bounded candidate commit history."
+        )
+    authorship = "vibearr\nrunner@localhost\nvibearr\nrunner@localhost\n"
+    for entry in entries:
+        entry = entry.strip()
+        message = entry.removeprefix(authorship)
+        _, _, operation = message.rpartition("\nVibearr-Operation: ")
+        try:
+            valid_id = str(UUID(operation)) == operation
+        except ValueError:
+            valid_id = False
+        if (
+            not entry.startswith(authorship)
+            or not valid_id
+            or message != candidate_commit_message(workspace, operation)
+        ):
+            raise WorkspaceError(
+                "Candidate commit metadata is not safe for publication. Retry with a fresh task."
+            )
+
+
+def commit_candidate(workspace, *, base_tree, operation_id, journal, state):
     native = state["native"]
     record = native.get("commit")
     if record and record["operation_id"] != operation_id:
@@ -140,7 +181,7 @@ def commit_candidate(workspace, *, base_tree, operation_id, title, journal, stat
         record = {"operation_id": operation_id, "parent": head, "phase": "staging"}
         native["commit"] = record
         journal.save(state)
-    message = f"{title[:72]}\n\nVibearr-Run: {workspace.workspace_id}\nVibearr-Operation: {operation_id}"
+    message = candidate_commit_message(workspace, operation_id)
     if head != record["parent"]:
         valid = record.get("tree") == git(
             ["rev-parse", "HEAD^{tree}"], workspace.checkout

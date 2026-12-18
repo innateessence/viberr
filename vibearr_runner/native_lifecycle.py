@@ -153,15 +153,19 @@ class NativeLifecycle:
                 raise ReconciliationRequired(reason) from None
             raise NativeFailure(reason) from None
 
-    def refresh_source(self, mode):
+    def refresh_source(self, mode, *, operation_id=None):
         from .native_reads import NativeReadWait
+
+        request = {"claim_token": self.token, "mode": mode}
+        if operation_id is not None:
+            request["operation_id"] = operation_id
 
         def collect():
             try:
                 return self.client.request(
                     "POST",
                     f"/api/v1/runner/runs/{self.run_id}/source/refresh/",
-                    {"claim_token": self.token, "mode": mode},
+                    request,
                 )
             except SupersededSourceError:
                 raise DeliveryReadUnavailable(
@@ -325,7 +329,15 @@ class NativeLifecycle:
             self.native["deadline"]
         )
 
-    def checkpoint(self, *, force_source=False):
+    def publication_dispatch_checkpoint(self):
+        return (
+            self.local_checkpoint()
+            and self.host.checkpoint()
+            and not self.run["run"].get("cancellation_requested_at")
+            and self.local_checkpoint()
+        )
+
+    def checkpoint(self, *, force_source=False, publication_intent=None):
         self.resources.bind(self.run_id, self.executor)
         self.resources.verify_dispatched(self.run_id, self.executor)
         if not self.host.checkpoint():
@@ -335,7 +347,11 @@ class NativeLifecycle:
             return False
         if self.run["run"].get("cancellation_requested_at"):
             return False
-        if force_source or time.time() - self.native.get("source_checked_at", 0) >= 30:
+        if (
+            publication_intent is not None
+            or force_source
+            or time.time() - self.native.get("source_checked_at", 0) >= 30
+        ):
             from .native_validation import validation_diagnostics
 
             diagnostic = validation_diagnostics(
@@ -373,8 +389,13 @@ class NativeLifecycle:
                         diagnostic.get("reason")
                         or "Current native runtime is unavailable."
                     )
-            mode = "continuation" if self.native.get("intents") else "initial"
-            response = self.refresh_source(mode)
+            if publication_intent is not None:
+                response = self.refresh_source(
+                    "publication", operation_id=publication_intent
+                )
+            else:
+                mode = "continuation" if self.native.get("intents") else "initial"
+                response = self.refresh_source(mode)
             if response.get("eligible") is not True:
                 raise NativeFailure(
                     response.get("reason")
@@ -486,28 +507,32 @@ class NativeLifecycle:
             if (state.get("request") or {}).get("status") == "pending":
                 pending = state["request"]
                 self.metadata_request(pending["path"], pending["payload"])
-            if self.native.get("failure"):
-                return self.finish_failure()
-            if self.run["run"].get("cancellation_requested_at"):
-                self.native["failure"] = (
-                    self.run["run"].get("cancellation_reason")
-                    or "Canceled by operator."
-                )
-                self.native["outcome"] = "canceled"
-                self.save()
+            stage = self.native["phase"]
+            delivery = None
+            if stage == "delivery":
+                from .native_delivery import NativeDelivery
+
+                delivery = NativeDelivery(self)
+                delivery.restore_publication_metadata()
+            if self.native.get("failure") or self.run["run"].get(
+                "cancellation_requested_at"
+            ):
                 return self.finish_failure()
             metadata = self.native.get("metadata", {})
             if "termination" in metadata and metadata.get("verified-delivery", {}).get(
                 "acknowledged"
             ):
                 return self.delivery()
+            if delivery is not None:
+                if delivery.create_pending or self.local_checkpoint():
+                    with self.workspace().locked():
+                        return delivery.step()
             if not self.local_checkpoint():
                 if self.host.stop.is_set():
                     return "wait"
                 raise NativeFailure("Native task wall-clock deadline expired.")
             if not self.checkpoint():
                 return "wait"
-            stage = self.native["phase"]
             if stage == "context":
                 return self.context()
             with self.workspace().locked():
@@ -1027,7 +1052,6 @@ class NativeLifecycle:
             workspace,
             base_tree=self.native["context"]["document"]["repository"]["base_tree_sha"],
             operation_id=operation,
-            title=self.native["context"]["document"]["source"]["title"],
             journal=self.journal,
             state=self.state,
         )
@@ -1284,6 +1308,13 @@ class NativeLifecycle:
         return NativeDelivery(self).step()
 
     def finish_failure(self):
+        remote = self.run["run"]
+        if remote.get("cancellation_requested_at"):
+            self.native["failure"] = (
+                remote.get("cancellation_reason") or "Canceled by operator."
+            )
+            self.native["outcome"] = "canceled"
+            self.save()
         self.terminate()
         validation = (
             "passed"

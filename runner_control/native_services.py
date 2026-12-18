@@ -235,9 +235,11 @@ def candidates(runner, *, manual_only=False):
     valid = {
         entry["project_id"] for entry in document["projects"] if not entry["errors"]
     }
-    eligible = claimable_items().filter(project_id__in=valid)
-    if manual_only:
-        eligible = eligible.filter(source=QueueItem.Source.MANUAL)
+    eligible = claimable_items(
+        source=QueueItem.Source.MANUAL if manual_only else None,
+        native=True,
+        project_ids=valid,
+    )
     project_ids = sorted(set(eligible.values_list("project_id", flat=True)))
     return {
         "schema_version": 1,
@@ -537,6 +539,93 @@ def workspace_fact(run, operation_id, ctx):
     return entry
 
 
+def validate_publication_workspace(run, data, ctx, workspace):
+    from .factory_delivery import validate_factory_workspace
+
+    if contract.workspace_identity(data["workspace"]) != contract.workspace_identity(
+        workspace["workspace"]
+    ):
+        raise RunConflict("Native publication differs from its inspected commit.")
+    check_workspace(run, data["workspace"], ctx, current_namespace=True)
+    if (
+        workspace["workspace"]["tree_sha"]
+        == ctx.document["repository"]["base_tree_sha"]
+    ):
+        raise RunConflict("No-change native work cannot publish an empty commit.")
+    passed = run.evidence.filter(kind="native_validation").last()
+    if (
+        passed is None
+        or passed.payload["state"] != "passed"
+        or passed.payload["tree_sha"] != workspace["workspace"]["tree_sha"]
+        or passed.payload["source_digest"] != workspace["source_digest"]
+    ):
+        raise RunConflict("Independent validation must pass before publication.")
+    validate_factory_workspace(run, data["workspace"], ctx)
+
+
+@checked
+def pending_publication(run, operation_id):
+    intent = saved(run, operation_id, "native_intent").payload
+    if intent["kind"] != "delivery" or str(operation_id) in resolved(run)[1]:
+        raise RunConflict(
+            "Publication refresh requires an unresolved owned delivery intent."
+        )
+    ctx = context(run, intent["context_id"], intent["context_digest"])
+    if str(ctx.pk) != run.context_reference:
+        raise RunConflict("Native publication requires the current context.")
+    data = intent["data"]
+    workspace = workspace_fact(run, data["workspace_id"], ctx).payload
+    validate_publication_workspace(run, data, ctx, workspace)
+    return data
+
+
+def authorize_delivery(run, data):
+    from .publication_services import enforce_publication_capacity, owned_pull_number
+
+    if run.item.source == QueueItem.Source.GITHUB:
+        if run.item.issue_revision != run.source_snapshot.get("revision"):
+            raise RunConflict("Issue source changed after claim; retry explicitly.")
+        owned_pull = owned_pull_number(run, data)
+        reason = issue_work_wait_reason(
+            run.item,
+            competing_pulls=[
+                number for number in run.item.competing_pulls if number != owned_pull
+            ],
+        )
+        if reason:
+            raise RunConflict(reason)
+    enforce_publication_capacity(run, data)
+
+
+def authorize_pending_repository_grant(run, claim_token):
+    if run.configuration_snapshot.get("execution_kind") != "native":
+        return
+    intents = list(run.evidence.filter(kind="native_intent", payload__kind="delivery"))
+    if not intents:
+        return
+    _, terminal = resolved(run)
+    pending = next(
+        (entry for entry in intents if str(entry.operation_id) not in terminal), None
+    )
+    if pending is not None:
+        run, document = lock_scope(run, claim_token)
+        authorize(run, document)
+        data = pending_publication(run, pending.operation_id)
+        project = run.item.project
+        source = run.configuration_snapshot.get("source_policy", {})
+        frozen_owner = run.source_snapshot.get("repository_owner_id") or source.get(
+            "owner_id"
+        )
+        frozen_default = run.source_snapshot.get(
+            "repository_default_branch"
+        ) or source.get("default_branch")
+        if (frozen_owner and project.github_owner_id != frozen_owner) or (
+            frozen_default and project.github_default_branch != frozen_default
+        ):
+            raise RunConflict("Repository authority changed before publication.")
+        authorize_delivery(run, data)
+
+
 def failed_local_validation(run, workspace_id, attempt):
     intent = run.evidence.filter(
         kind="native_intent",
@@ -762,6 +851,7 @@ def validate_intent_binding(run, value, operation_id=None):
             if not set(data["network_hosts"]) <= set(policy.network_hosts):
                 raise RunConflict("Dependency setup requires forbidden network hosts.")
         else:
+            authorize_delivery(run, data)
             publications = [
                 entry.payload["data"]
                 for entry in all_intents(run)
@@ -803,36 +893,7 @@ def validate_intent_binding(run, value, operation_id=None):
                 raise RunConflict(
                     "Record the owned verified push before creating its pull request."
                 )
-            if contract.workspace_identity(
-                data["workspace"]
-            ) != contract.workspace_identity(workspace["workspace"]):
-                raise RunConflict(
-                    "Native publication differs from its inspected commit."
-                )
-            check_workspace(run, data["workspace"], ctx, current_namespace=True)
-            if (
-                workspace["workspace"]["tree_sha"]
-                == ctx.document["repository"]["base_tree_sha"]
-            ):
-                raise RunConflict(
-                    "No-change native work cannot publish an empty commit."
-                )
-            passed = (
-                run.evidence.filter(kind="native_validation", payload__state="passed")
-                .order_by("-pk")
-                .first()
-            )
-            if (
-                passed is None
-                or passed.payload["tree_sha"] != workspace["workspace"]["tree_sha"]
-                or passed.payload["source_digest"] != workspace["source_digest"]
-            ):
-                raise RunConflict(
-                    "Independent validation must pass before publication."
-                )
-            from .factory_delivery import validate_factory_workspace
-
-            validate_factory_workspace(run, data["workspace"], ctx)
+            validate_publication_workspace(run, data, ctx, workspace)
     require_unused_operations(run, value)
     require_prior_terminal(run, ready_build=ready_build)
 

@@ -50,6 +50,7 @@
         <td role="cell">
           <span class="project-cell-label" aria-hidden="true">Automatic publication</span>
           {% if project.issue_monitoring_enabled %}Pull requests if authorized{% else %}No automatic PRs{% endif %}
+          <span class="cell-note">Limit of {{ project.max_open_prs }} open Vibearr PR{{ project.max_open_prs|pluralize }}</span>
         </td>
         <td role="cell">
           <span class="project-cell-label" aria-hidden="true">Last sync</span>
@@ -68,5 +69,5 @@
   </div>
   {% else %}<div class="empty-state">{% include "_icon.html" with name="projects" %}<h2>No projects yet.</h2><p>Add your first GitHub repository to start queuing work.</p><a class="button-primary" href="#add-project" data-open-panel="add-project">{% include "_icon.html" with name="plus" %}Add your first project</a></div>{% endif %}
 </section>
-{% if projects %}<p class="page-note">Pull requests require passing checks and runner publication access. Manual tasks can still open pull requests while monitoring is paused.</p>{% endif %}
+{% if projects %}<p class="page-note">Pull requests require passing checks and runner publication access. Manual tasks can still open pull requests while monitoring is paused, subject to the same limit.</p>{% endif %}
 {% endblock %}

@@ -65,7 +65,7 @@ def selected_reference(data, runner, document):
         )
         if type(reference) is not int or not selected or not granted:
             unavailable("This account is not selected for runner preflight.")
-        return reference, backend
+        return reference, backend, None
     if scope not in {"run", "reconciliation"} or set(data) != {
         "scope",
         "run_id",
@@ -122,7 +122,7 @@ def selected_reference(data, runner, document):
         unavailable(
             "The run backend selection changed; stop and reconcile configuration."
         )
-    return reference, backend
+    return reference, backend, run
 
 
 @sensitive_variables()
@@ -132,7 +132,7 @@ def secret_document(data, runner):
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
         document = configuration_document(runner)
-        reference, backend = selected_reference(data, runner, document)
+        reference, backend, run = selected_reference(data, runner, document)
         credential = Credential.objects.select_for_update().filter(pk=reference).first()
         if not credential or credential.revoked_at:
             unavailable("The selected credential is missing or revoked.")
@@ -146,6 +146,10 @@ def secret_document(data, runner):
         }
         if credential.kind not in allowed.get(backend, ()):
             unavailable("The selected credential type is unsupported for its purpose.")
+        if data["scope"] == "run" and data["purpose"] == "repository":
+            from .native_services import authorize_pending_repository_grant
+
+            authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
         try:
             material = credential.get_secret()
             credential.validate_provider_kind()
@@ -178,6 +182,19 @@ def secret_document(data, runner):
         elif data["scope"] == "preflight" and data["backend"] == "github":
             result["access_mode"] = "preflight-read-only"
         return result
+
+
+@sensitive_variables()
+def issue_source_credential(runner, run_id, claim_token):
+    return secret_document(
+        {
+            "scope": "run",
+            "run_id": str(run_id),
+            "claim_token": str(claim_token),
+            "purpose": "issue",
+        },
+        runner,
+    )
 
 
 @never_cache

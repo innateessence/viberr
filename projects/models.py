@@ -1,10 +1,14 @@
 from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
 from django.utils import timezone
 
 from vibearr_app.managers import ActiveManager
 
 from .validators import normalize_repository_url, validate_branch
+
+
+MAX_OPEN_PRS = 32767
 
 
 class Project(models.Model):
@@ -20,6 +24,9 @@ class Project(models.Model):
     )
     monitored = models.BooleanField(default=False)
     fix_issues = models.BooleanField(default=False)
+    max_open_prs = models.PositiveSmallIntegerField(
+        default=1, validators=[MinValueValidator(1), MaxValueValidator(MAX_OPEN_PRS)]
+    )
     github_repository_id = models.PositiveBigIntegerField(
         null=True, blank=True, editable=False
     )
@@ -48,33 +55,39 @@ class Project(models.Model):
         ordering = ["name", "pk"]
         base_manager_name = "all_objects"
         default_manager_name = "objects"
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(max_open_prs__gte=1, max_open_prs__lte=MAX_OPEN_PRS),
+                name="projects_project_max_open_prs_valid",
+            )
+        ]
 
-    _monitoring_fields = ("monitored", "fix_issues")
+    _settings_fields = ("monitored", "fix_issues", "max_open_prs")
 
     @property
     def issue_monitoring_enabled(self):
         return self.monitored and self.fix_issues
 
-    def _remember_monitoring_fields(self, fields):
-        loaded = getattr(self, "_loaded_monitoring", {})
-        for field in self._monitoring_fields:
+    def _remember_settings_fields(self, fields):
+        loaded = getattr(self, "_loaded_settings", {})
+        for field in self._settings_fields:
             if fields is None or field in fields:
                 loaded[field] = getattr(self, field)
-        self._loaded_monitoring = loaded
+        self._loaded_settings = loaded
 
     @classmethod
     def from_db(cls, db, field_names, values):
         instance = super().from_db(db, field_names, values)
         if "repository_url" in field_names:
             instance._loaded_repository_url = instance.repository_url
-        instance._remember_monitoring_fields(field_names)
+        instance._remember_settings_fields(field_names)
         return instance
 
     def refresh_from_db(self, using=None, fields=None):
         super().refresh_from_db(using=using, fields=fields)
         if fields is None or "repository_url" in fields:
             self._loaded_repository_url = self.repository_url
-        self._remember_monitoring_fields(fields)
+        self._remember_settings_fields(fields)
 
     def clean(self):
         super().clean()
@@ -132,9 +145,7 @@ class Project(models.Model):
                 if unchanged_url:
                     self.repository_url = previous.repository_url
                 if fields is None:
-                    for field, loaded in getattr(
-                        self, "_loaded_monitoring", {}
-                    ).items():
+                    for field, loaded in getattr(self, "_loaded_settings", {}).items():
                         if getattr(self, field) == loaded:
                             setattr(self, field, getattr(previous, field))
                 for field in self._meta.concrete_fields:
@@ -180,7 +191,7 @@ class Project(models.Model):
                     }
             result = super().save(*args, **kwargs)
             self._loaded_repository_url = self.repository_url
-            self._remember_monitoring_fields(fields)
+            self._remember_settings_fields(fields)
             return result
 
     def __str__(self):
