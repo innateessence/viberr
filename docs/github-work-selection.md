@@ -9,6 +9,11 @@ Manual tasks submitted through the Queue or CLI follow their own claim rules.
 A fix can open a PR after required checks pass and the runner has publication
 access. Humans merge PRs.
 
+On **Projects**, use **Pause** or **Resume** to change monitoring. The **Fix issues**
+setting stays as configured in the project editor. The row shows the last
+successful sync even while paused. Its pending count links to all queued work
+for that project, including items waiting for source eligibility.
+
 The migration from **Autonomous** copies its previous value to both switches
 and preserves the saved `enabled_at` timestamp and publication permissions.
 `enabled_at` records when both switches were first on and survives pausing and

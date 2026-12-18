@@ -89,12 +89,14 @@ completed work and skipped items.
 
 The current app imports issues, accepts manual tasks through the UI and CLI,
 and implements the [issue-to-PR workflow](software-factory-plan.md).
+Projects is the home screen, with monitoring controls, sync history and links
+to project work in Queue.
 [Runner settings](runner-settings.md) cover providers, accounts, schedules
 and budgets. The [four Docker services](architecture.md) handle the UI,
 storage, scheduling and isolated execution. Integrations include Codex,
 Claude Code and OpenCode with an operator-provided Ollama server.
 
-The three project switches, incoming PR reviews, scheduled project analysis
-and automatic issue filing are planned. The [MR roadmap](project-monitoring-plan.md)
+Incoming PR reviews, scheduled project analysis and automatic issue filing
+are planned. The [MR roadmap](project-monitoring-plan.md)
 shows what each change delivers and how to verify it. See [release status](plan-status.md)
 for live execution requirements.
