@@ -4,11 +4,22 @@ from django.db import models, transaction
 from django.utils import timezone
 
 from vibearr_app.managers import ActiveManager
+from vibearr_executor.validation_profile import PROFILE_ID, STDLIB_PROFILE_ID
 
 from .validators import normalize_repository_url, validate_branch
 
 
 MAX_OPEN_PRS = 32767
+
+
+class ValidationChecks(models.TextChoices):
+    VIBEARR = PROFILE_ID, "Vibearr"
+    STDLIB = STDLIB_PROFILE_ID, "Python 3.12 unittest"
+    UNSUPPORTED = "unsupported", "No supported checks"
+
+    @classmethod
+    def from_policy(cls, profile_id):
+        return cls(profile_id) if profile_id in cls.values else cls.UNSUPPORTED
 
 
 class Project(models.Model):
@@ -24,6 +35,10 @@ class Project(models.Model):
     )
     monitored = models.BooleanField(default=False)
     fix_issues = models.BooleanField(default=False)
+    # An empty value preserves the original runner-specific execution policy.
+    validation_profile = models.CharField(
+        max_length=100, choices=ValidationChecks.choices, blank=True, default=""
+    )
     max_open_prs = models.PositiveSmallIntegerField(
         default=1, validators=[MinValueValidator(1), MaxValueValidator(MAX_OPEN_PRS)]
     )
@@ -62,7 +77,7 @@ class Project(models.Model):
             )
         ]
 
-    _settings_fields = ("monitored", "fix_issues", "max_open_prs")
+    _settings_fields = ("monitored", "fix_issues", "validation_profile", "max_open_prs")
 
     @property
     def issue_monitoring_enabled(self):

@@ -21,7 +21,7 @@ from runner_control.settings_models import ProjectRunnerSettings, RunnerSettings
 from work_queue.models import QueueItem
 
 from .forms import ProjectForm
-from .models import Project
+from .models import Project, ValidationChecks
 
 
 def present_project(project, configuration):
@@ -63,7 +63,7 @@ def import_credential_version():
     return credential_id, bool(revoked_at)
 
 
-def project_edit_version(project, import_credential):
+def project_edit_version(project, import_credential, effective_checks=None):
     # Credential deletion and revocation can invalidate forms without changing the project timestamp.
     return json_digest(
         [
@@ -71,6 +71,8 @@ def project_edit_version(project, import_credential):
             project.updated_at.isoformat(),
             project.monitored,
             project.fix_issues,
+            project.validation_profile,
+            effective_checks,
             project.max_open_prs,
             project.credential_id,
             bool(project.credential_id and project.credential.revoked_at),
@@ -120,6 +122,15 @@ def project_list(request):
     for project in projects:
         row = present_project(project, configuration)
         row.edit_version = project_edit_version(project, import_credential)
+        checks = project.validation_profile
+        row.checks_label = (
+            ValidationChecks.from_policy(checks).label
+            if checks
+            else "Checks from runner"
+        )
+        row.native_issue_work_available = (
+            project.issue_monitoring_enabled and checks != ValidationChecks.UNSUPPORTED
+        )
         rows.append(row)
     context = {
         "form": form,
@@ -165,14 +176,23 @@ def edit_project(request, pk):
     with transaction.atomic():
         projects = locked_projects() if data is not None else Project.objects.all()
         project = get_object_or_404(projects, pk=pk)
-        edit_version = project_edit_version(project, import_credential_version())
+        configuration = configuration_document()
+        effective = next(
+            entry
+            for entry in configuration["projects"]
+            if entry["project_id"] == project.pk
+        )
+        current_checks = effective["validation_profile"]
+        edit_version = project_edit_version(
+            project, import_credential_version(), current_checks
+        )
         if data is not None and data.get("edit_version") != edit_version:
             messages.error(
                 request,
                 "This project edit is out of date. Review the current settings and submit your changes again.",
             )
             return redirect("edit_project", pk=pk)
-        form = ProjectForm(data, instance=project)
+        form = ProjectForm(data, instance=project, current_checks=current_checks)
         saved = ProjectRunnerSettings.objects.filter(project=project).first()
         runner_form = ProjectRunnerSettingsForm(data, instance=saved, prefix="runner")
         if data is not None and form.is_valid() and runner_form.is_valid():
@@ -180,12 +200,6 @@ def edit_project(request, pk):
             runner_form.save(project)
             messages.success(request, "Project updated.")
             return redirect("project_list")
-    configuration = configuration_document()
-    effective = next(
-        entry
-        for entry in configuration["projects"]
-        if entry["project_id"] == project.pk
-    )
     safe, error = present_configuration_payload(
         configuration, effective, preserve_secret_versions=True
     )

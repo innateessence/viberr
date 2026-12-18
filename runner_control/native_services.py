@@ -552,6 +552,11 @@ def validate_publication_workspace(run, data, ctx, workspace):
         == ctx.document["repository"]["base_tree_sha"]
     ):
         raise RunConflict("No-change native work cannot publish an empty commit.")
+    passing_workspace_validation(run, ctx, data["workspace_id"], workspace)
+    validate_factory_workspace(run, data["workspace"], ctx)
+
+
+def passing_workspace_validation(run, ctx, workspace_id, workspace):
     passed = run.evidence.filter(kind="native_validation").last()
     if (
         passed is None
@@ -560,7 +565,19 @@ def validate_publication_workspace(run, data, ctx, workspace):
         or passed.payload["source_digest"] != workspace["source_digest"]
     ):
         raise RunConflict("Independent validation must pass before publication.")
-    validate_factory_workspace(run, data["workspace"], ctx)
+    intent = saved(run, passed.payload["intent_id"], "native_intent").payload
+    if (
+        intent["kind"] != "validation"
+        or intent["context_id"] != str(ctx.pk)
+        or intent["context_digest"] != ctx.digest
+        or intent["data"]["workspace_id"] != workspace_id
+        or intent["attempt"] != workspace["attempt"]
+    ):
+        raise RunConflict(
+            "Passing validation differs from the inspected workspace/context."
+        )
+    validation_profile_binding(run, passed.payload, workspace, ctx)
+    return passed.payload
 
 
 @checked
@@ -643,11 +660,16 @@ def failed_local_validation(run, workspace_id, attempt):
 
 def validation_profile_binding(run, value, workspace, ctx):
     selected = contract.profile_from_reference(value["profile"])
+    parent = contract.profile_from_reference(ctx.document["validation_profile"])
+    if (
+        selected.profile_id != parent.profile_id
+        or parent.profile_id != native_policy(run).validation_profile
+    ):
+        raise RunConflict("Validation must use the recipe frozen for this run.")
     if selected.dependency_digest != workspace["requirements_digest"]:
         raise RunConflict(
             "Validation image does not bind the committed candidate requirements."
         )
-    parent = contract.profile_from_reference(ctx.document["validation_profile"])
     proof = value.get("provenance")
     if selected.digest == parent.digest:
         if proof is not None:
@@ -655,6 +677,8 @@ def validation_profile_binding(run, value, workspace, ctx):
                 "The configured validation image cannot claim a derived build."
             )
         return None
+    if not parent.requires_dependencies:
+        raise RunConflict("This validation recipe cannot use a derived build.")
     from vibearr_executor.validation_profile import validate_dependency_provenance
 
     validate_dependency_provenance(proof, selected, parent=parent, run_id=str(run.pk))
@@ -845,6 +869,8 @@ def validate_intent_binding(run, value, operation_id=None):
                     "Dependency setup differs from its owned parent/source."
                 )
             profile = contract.profile_from_reference(data["validation_profile"])
+            if not profile.requires_dependencies:
+                raise RunConflict("This validation recipe cannot build dependencies.")
             deadline_and_limits(
                 run, data, profile.setup_profile().limits.__dict__, stage="validation"
             )
@@ -977,6 +1003,14 @@ def validate_workspace_binding(run, value):
     if value["export_digest"] != result.payload["receipt"]["export_digest"]:
         raise RunConflict("Native workspace differs from the verified agent export.")
     check_workspace(run, value["workspace"], ctx)
+    profile = contract.profile_from_reference(ctx.document["validation_profile"])
+    if (
+        not profile.requires_dependencies
+        and value["requirements_digest"] != profile.dependency_digest
+    ):
+        raise RunConflict(
+            "Workspace dependency identity differs from its validation recipe."
+        )
     generation_attempt = ctx.document.get("factory_generation", {}).get("attempt", 0)
     if value["attempt"] != generation_attempt:
         previous = workspace_fact(run, intent["data"]["workspace_id"], ctx).payload
@@ -997,6 +1031,11 @@ def validate_validation_binding(run, value):
     for key in ("run_id", "tree_sha", "source_digest", "profile", "provenance"):
         if value[key] != data[key]:
             raise RunConflict("Validation result differs from its immutable intent.")
+    ctx = context(run, intent["context_id"], intent["context_digest"])
+    workspace = workspace_fact(run, data["workspace_id"], ctx).payload
+    validation_profile_binding(run, value, workspace, ctx)
+    if len(value["checks"]) != len(data["operations"]):
+        raise RunConflict("Validation result must cover every required command.")
     for check, operation in zip(value["checks"], data["operations"]):
         receipt = check["receipt"]
         manifest = operation["manifest"]
@@ -1005,6 +1044,8 @@ def validate_validation_binding(run, value):
             check["id"] != operation["id"]
             or receipt["operation_id"] != manifest["operation_id"]
             or receipt["run_id"] != str(run.pk)
+            or receipt["execution_identity"]["binding_digest"]
+            != ctx.document["runtime_binding_digest"]
         ):
             raise RunConflict("Validation result belongs to another required command.")
         if (
@@ -1208,20 +1249,10 @@ def validate_delivery(run, value):
     }
     if value["runtime"] != expected_runtime:
         raise RunConflict("Native delivery runtime differs from its protected session.")
-    validation = next(
-        (
-            entry
-            for entry in run.evidence.filter(
-                kind="native_validation", payload__state="passed"
-            ).order_by("-pk")
-            if entry.payload["tree_sha"] == value["workspace"]["tree_sha"]
-            and entry.payload["source_digest"] == workspace.payload["source_digest"]
-        ),
-        None,
+    validation = passing_workspace_validation(
+        run, ctx, str(workspace.operation_id), workspace.payload
     )
-    if validation is None or value["validation"] != contract.validation_evidence(
-        validation.payload
-    ):
+    if value["validation"] != contract.validation_evidence(validation):
         raise RunConflict(
             "Native delivery lacks exact required committed-tree validation."
         )

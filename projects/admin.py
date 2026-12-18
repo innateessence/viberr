@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Project
+from .models import Project, ValidationChecks
 
 
 @admin.register(Project)
@@ -23,5 +23,11 @@ class ProjectAdmin(admin.ModelAdmin):
         "updated_at",
         "monitored",
         "fix_issues",
+        "validation_profile",
         "max_open_prs",
     )
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.validation_profile = ValidationChecks.UNSUPPORTED
+        super().save_model(request, obj, form, change)

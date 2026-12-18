@@ -44,6 +44,7 @@ def selected_reference(data, runner, document):
             selected = type(project_id) is int and any(
                 project["project_id"] == project_id
                 and project["execution_kind"] == "native"
+                and project["native_dispatch_available"]
                 and reference
                 in {
                     project["effective"].get("issue_credential_id"),

@@ -1,7 +1,7 @@
 """Immutable CLI and validation recipes installed in the dedicated worker."""
 
 from .contracts import Limits, Profile
-from .validation_profile import ValidationProfile
+from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 
 
 VERSIONS = {"codex": "0.169.0", "claude": "2.1.118", "opencode": "1.19.5"}
@@ -33,4 +33,5 @@ def profiles(image, requirements_digest):
         agent,
         validation.setup_profile(),
         *validation.executor_profiles(),
+        *validation.for_recipe(STDLIB_PROFILE_ID).executor_profiles(),
     ], validation

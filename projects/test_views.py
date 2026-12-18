@@ -18,7 +18,7 @@ from work_queue.services import (
 )
 from work_queue.test_selection import source_issue
 
-from .models import MAX_OPEN_PRS, Project
+from .models import MAX_OPEN_PRS, Project, ValidationChecks
 
 
 class ProjectViewTests(TestCase):
@@ -88,6 +88,7 @@ class ProjectViewTests(TestCase):
         self.assertEqual(project.repository_url, self.data["repository_url"] + ".git")
         self.assertEqual(project.base_branch, "develop")
         self.assertEqual(project.max_open_prs, 1)
+        self.assertEqual(project.validation_profile, ValidationChecks.UNSUPPORTED)
         self.assertContains(response, "Project created.")
 
     def test_create_shows_the_default_and_saves_an_explicit_open_pull_request_limit(
@@ -105,6 +106,47 @@ class ProjectViewTests(TestCase):
         for invalid in ("0", "-1", "1.5", str(MAX_OPEN_PRS + 1)):
             with self.subTest(limit=invalid):
                 self.assert_invalid_field("max_open_prs", invalid)
+
+    def test_checks_selector_has_three_image_owned_choices_and_safe_default(self):
+        response = self.client.get(self.url)
+        field = response.context["form"]["validation_profile"]
+        self.assertEqual(list(field.field.choices), ValidationChecks.choices)
+        self.assertEqual(field.value(), ValidationChecks.UNSUPPORTED)
+        self.assertContains(response, "Python 3.12 unittest")
+        self.assertContains(
+            response, "runs tests in tests/ without third-party packages"
+        )
+
+    def test_unknown_checks_cannot_be_saved(self):
+        self.assert_invalid_field("validation_profile", "custom-python")
+
+    def test_legacy_project_editor_previews_default_runner_checks(self):
+        project = self.create_project()
+        response = self.client.get(reverse("edit_project", args=[project.pk]))
+        self.assertContains(
+            response,
+            '<option value="" selected>Use runner settings</option>',
+            html=True,
+        )
+        self.assertContains(response, "The default runner selection is Vibearr.")
+
+    def test_unsupported_project_can_monitor_and_omits_automatic_publication(self):
+        self.data.update(monitored="on", fix_issues="on")
+        response = self.client.post(self.url, self.data, follow=True)
+        project = Project.objects.get()
+        self.assertTrue(project.issue_monitoring_enabled)
+        self.assertTrue(project.enabled_at)
+        self.assertEqual(
+            response.context["projects"][0].checks_label, "No supported checks"
+        )
+        self.assertContains(response, "No automatic PRs")
+        self.assertNotContains(response, "Pull requests if authorized")
+        response = self.client.get(reverse("edit_project", args=[project.pk]))
+        self.assertEqual(
+            response.context["form"]["validation_profile"].value(),
+            ValidationChecks.UNSUPPORTED,
+        )
+        self.assertContains(response, "No supported checks selected for this project.")
 
     def test_home_serves_projects_directly_and_can_create_a_project(self):
         response = self.client.get("/")
@@ -564,6 +606,27 @@ class ProjectViewTests(TestCase):
         project.refresh_from_db()
         self.assertEqual(project.max_open_prs, 1)
 
+    def test_stale_edit_cannot_restore_an_older_validation_recipe(self):
+        project = self.create_project()
+        url = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(url).context["edit_version"]
+        Project.objects.filter(pk=project.pk).update(
+            validation_profile=ValidationChecks.UNSUPPORTED
+        )
+        response = self.client.post(
+            url,
+            {
+                **self.data,
+                "edit_version": edit_version,
+                "validation_profile": ValidationChecks.VIBEARR,
+            },
+            follow=True,
+        )
+        self.assertRedirects(response, url)
+        self.assertContains(response, "This project edit is out of date.")
+        project.refresh_from_db()
+        self.assertEqual(project.validation_profile, ValidationChecks.UNSUPPORTED)
+
     def test_invalid_edit_leaves_project_unchanged(self):
         project = self.create_project()
         self.data["base_branch"] = "bad branch"
@@ -652,6 +715,20 @@ class ProjectViewTests(TestCase):
         self.assertNotIn("monitored", fields)
         self.assertNotIn("fix_issues", fields)
         self.assertNotIn("max_open_prs", fields)
+        self.assertNotIn("validation_profile", fields)
+
+    def test_project_added_in_django_admin_defaults_to_unsupported_checks(self):
+        self.client.force_login(
+            get_user_model().objects.create_superuser(username="admin")
+        )
+        response = self.client.post(
+            reverse("admin:projects_project_add"),
+            {**self.data, "permitted_author_ids": "[]", "_save": "Save"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            Project.objects.get().validation_profile, ValidationChecks.UNSUPPORTED
+        )
 
     def test_edit_preserves_claimed_checkout(self):
         project = self.create_project()

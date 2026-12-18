@@ -5,6 +5,8 @@ import uuid
 from django.test import override_settings
 from django.urls import reverse
 
+from projects.models import ValidationChecks
+from vibearr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
 
@@ -35,6 +37,22 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
             ),
             content_type="application/json",
         )
+
+    def edit_checks(self, checks):
+        url = reverse("edit_project", args=[self.project.pk])
+        edit_version = self.client.get(url).context["edit_version"]
+        response = self.client.post(
+            url,
+            {
+                "name": self.project.name,
+                "repository_url": self.project.repository_url,
+                "edit_version": edit_version,
+                "monitored": "on",
+                "fix_issues": "on",
+                "validation_profile": checks,
+            },
+        )
+        self.assertRedirects(response, reverse("project_list"))
 
     def test_configuration_authenticates_runner(self):
         response = self.client.get(reverse("runner_configuration"))
@@ -85,6 +103,144 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
             "implementation-model",
         )
         self.assertTrue(run.configuration_snapshot["monitored"])
+
+    def test_project_checks_flow_from_editor_to_frozen_claim_policy(self):
+        saved = RunnerSettings.objects.get(pk=1)
+        saved.execution_policy["cpu_limit"] = 4
+        saved.save()
+        original = configuration_document()
+        item = enqueue_item(project=self.project, title="Run the project tests")
+        self.edit_checks(ValidationChecks.STDLIB)
+
+        document = self.client.get(reverse("runner_configuration")).json()
+        effective = document["projects"][0]
+        policy = ExecutionPolicy.from_data(effective["execution_policy"])
+        self.assertEqual(effective["validation_profile"], ValidationChecks.STDLIB)
+        self.assertEqual(effective["effective"]["execution_policy"], policy.to_data())
+        self.assertEqual(policy.validation_profile, ValidationChecks.STDLIB)
+        self.assertEqual(policy.cpu_limit, 4)
+        self.assertEqual(effective["policy_digest"], policy.digest)
+        self.assertNotEqual(original["revision"], document["revision"])
+
+        self.assertEqual(self.claim(original["revision"]).status_code, 400)
+        selection = self.client.get(reverse("runner_candidates")).json()
+        self.assertEqual(selection["project_ids"], [self.project.pk])
+        response = self.claim(selection["configuration_revision"])
+        self.assertEqual(response.status_code, 200, response.content)
+        run = Run.objects.get(item=item)
+        self.assertEqual(
+            run.configuration_snapshot["execution_policy"], policy.to_data()
+        )
+        self.assertEqual(run.configuration_snapshot["policy_digest"], policy.digest)
+
+    def test_unsupported_checks_leave_only_generic_manual_work_claimable(self):
+        self.edit_checks(ValidationChecks.UNSUPPORTED)
+        item = enqueue_item(project=self.project, title="Work to run manually")
+        configuration = self.client.get(reverse("runner_configuration")).json()
+        effective = configuration["projects"][0]
+        self.assertTrue(effective["monitored"])
+        self.assertTrue(effective["fix_issues"])
+        self.assertFalse(effective["autonomous"])
+        self.assertFalse(effective["native_dispatch_available"])
+        self.assertFalse(effective["structurally_valid"])
+        self.assertEqual(effective["required_capabilities"], [])
+        self.assertEqual(effective["errors"][0]["code"], "unsupported_checks")
+        self.assertEqual(
+            self.client.get(reverse("runner_candidates")).json()["project_ids"], []
+        )
+        response = self.claim(configuration["revision"])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIsNone(response.json()["item"])
+        queue = self.client.get(reverse("index"))
+        self.assertEqual(queue.context["queue_count"], 0)
+        self.assertContains(queue, "No supported checks selected for this project.")
+
+        response = self.client.post(
+            reverse("api_claim"),
+            "{}",
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer generic-token",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["item"]["id"], item.pk)
+
+    def test_unchanged_legacy_checks_keep_assigned_runner_policy(self):
+        assigned = RunnerSettings.objects.create(name="Assigned", identity=self.runner)
+        assigned.execution_policy["validation_profile"] = ValidationChecks.STDLIB
+        assigned.save()
+        url = reverse("edit_project", args=[self.project.pk])
+        response = self.client.get(url)
+        field = response.context["form"]["validation_profile"]
+        self.assertEqual(field.value(), "")
+        self.assertIn(("", "Use runner settings"), field.field.choices)
+        self.assertIn("The default runner selection is Vibearr.", field.help_text)
+        self.edit_checks("")
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.validation_profile, "")
+        self.assertEqual(
+            configuration_document()["projects"][0]["validation_profile"],
+            ValidationChecks.VIBEARR,
+        )
+        self.assertEqual(
+            configuration_document(self.runner)["projects"][0]["validation_profile"],
+            ValidationChecks.STDLIB,
+        )
+        self.edit_checks(ValidationChecks.VIBEARR)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.validation_profile, ValidationChecks.VIBEARR)
+        self.assertEqual(
+            configuration_document(self.runner)["projects"][0]["validation_profile"],
+            ValidationChecks.VIBEARR,
+        )
+        response = self.client.get(url)
+        field = response.context["form"]["validation_profile"]
+        self.assertEqual(field.value(), ValidationChecks.VIBEARR)
+        self.assertEqual(list(field.field.choices), ValidationChecks.choices)
+
+    def test_legacy_preview_of_unsupported_checks_can_pin_unsupported_for_other_runners(
+        self,
+    ):
+        default = RunnerSettings.objects.get(pk=1)
+        default.execution_policy["validation_profile"] = "unavailable-legacy-recipe"
+        default.save()
+        RunnerSettings.objects.create(
+            name="Assigned",
+            identity=self.runner,
+            enabled=True,
+            implementation_backend="codex",
+            implementation_model=default.implementation_model,
+            implementation_credential=self.backend,
+            issue_credential=self.github,
+            repository_credential=self.github,
+            execution_policy={
+                **default.execution_policy,
+                "validation_profile": ValidationChecks.STDLIB,
+            },
+        )
+        self.project.monitored = self.project.fix_issues = True
+        self.project.save()
+        enqueue_item(project=self.project, title="Work for the assigned runner")
+        home = self.client.get(reverse("home"))
+        self.assertContains(
+            home, '<span class="cell-note">Checks from runner</span>', html=True
+        )
+        self.assertContains(home, "Pull requests if authorized")
+        queue = self.client.get(reverse("index"))
+        self.assertEqual(queue.context["queue_count"], 1)
+        self.assertNotContains(queue, "No supported checks selected for this project.")
+        self.assertEqual(
+            self.client.get(reverse("runner_candidates")).json()["project_ids"],
+            [self.project.pk],
+        )
+
+        self.edit_checks(ValidationChecks.UNSUPPORTED)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.validation_profile, ValidationChecks.UNSUPPORTED)
+        self.assertFalse(
+            configuration_document(self.runner)["projects"][0][
+                "native_dispatch_available"
+            ]
+        )
 
     def test_each_monitoring_switch_invalidates_previous_configuration_revision(self):
         item = enqueue_item(

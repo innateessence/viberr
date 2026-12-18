@@ -8,7 +8,8 @@ from django.views.decorators.http import require_POST
 from django.views.generic import ListView
 from django.db import DatabaseError
 
-from projects.models import Project
+from projects.models import Project, ValidationChecks
+from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.models import Run
 from runner_control.publication_services import (
     capacity_wait_reason,
@@ -27,12 +28,15 @@ class Index(ListView):
 
     def render_queue(self, request, form):
         items = QueueItem.objects.select_related("project")
-        queue_count = claimable_items(native=True).count()
+        projects = Project.objects.all()
+        project_ids = projects.exclude(
+            validation_profile=ValidationChecks.UNSUPPORTED
+        ).values_list("pk", flat=True)
+        queue_count = claimable_items(native=True, project_ids=project_ids).count()
         query = request.GET.get("q", "").strip()
         priority = request.GET.get("priority", "")
         status = request.GET.get("status", "")
         project = request.GET.get("project", "")
-        projects = Project.objects.all()
         if not project.isascii() or not project.isdecimal() or len(project) > 18:
             project = ""
         if project and not projects.filter(pk=project).exists():
@@ -76,6 +80,11 @@ class Index(ListView):
         for item in items:
             item.waiting_reason = (
                 source_wait_reason(item)
+                or (
+                    UNSUPPORTED_CHECKS_MESSAGE
+                    if item.project.validation_profile == ValidationChecks.UNSUPPORTED
+                    else ""
+                )
                 or capacity_wait_reason(item.project, outstanding)
                 if item.status == QueueItem.Status.QUEUED
                 else ""

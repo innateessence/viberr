@@ -1240,14 +1240,11 @@ def validate_native_artifact(kind, value):
         sha(value["tree_sha"], git=True)
         sha(value["source_digest"])
         selected = profile_from_reference(value["profile"])
-        from vibearr_executor.validation_profile import (
-            CHECK_IDS,
-            validate_dependency_provenance,
-        )
+        from vibearr_executor.validation_profile import validate_dependency_provenance
 
         if not isinstance(value["checks"], list) or [
             entry.get("id") for entry in value["checks"]
-        ] != list(CHECK_IDS):
+        ] != list(selected.check_ids):
             raise NativeContractError(
                 "Native validation requires every fixed check in order."
             )

@@ -2,7 +2,6 @@
 
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
-import hashlib
 import json
 from pathlib import Path
 import time
@@ -128,6 +127,20 @@ class NativeLifecycle:
     @property
     def policy(self):
         return ExecutionPolicy.from_data(self.snapshot["execution_policy"])
+
+    @property
+    def selected_profile(self):
+        profile = self.profile.for_recipe(self.policy.validation_profile)
+        context = self.native.get("context")
+        if (
+            context
+            and context["document"]["validation_profile"]["profile_digest"]
+            != profile.digest
+        ):
+            raise NativeFailure(
+                "Installed validation recipe differs from the frozen context."
+            )
+        return profile
 
     def secret(self, purpose, *, reconciliation=False, completion=False):
         try:
@@ -355,7 +368,7 @@ class NativeLifecycle:
             from .native_validation import validation_diagnostics
 
             diagnostic = validation_diagnostics(
-                self.policy, self.executor, self.profile
+                self.policy, self.executor, self.selected_profile
             )
             if diagnostic.get("ready") is not True:
                 raise NativeFailure(
@@ -705,7 +718,7 @@ class NativeLifecycle:
             source_digest=candidate.digest,
             policy_digest=self.policy.digest,
             account=account,
-            validation_profile=self.profile,
+            validation_profile=self.selected_profile,
             runtime_binding_digest=self.executor.capabilities()["binding_digest"],
             acceptance_criteria=criteria,
             **role_registration,
@@ -1024,9 +1037,8 @@ class NativeLifecycle:
         return "continue"
 
     def import_candidate(self):
-        from vibearr_executor.artifacts import unpack
         from .native_contract import workspace_record
-        from .native_validation import CandidateSource
+        from .native_validation import CandidateSource, candidate_dependency_digest
 
         workspace = self.workspace()
         data = self.native["agent"]
@@ -1056,11 +1068,7 @@ class NativeLifecycle:
             state=self.state,
         )
         source = CandidateSource.from_git(workspace.checkout, commit)
-        files = unpack(source.archive)
-        if "requirements.txt" not in files:
-            raise NativeFailure(
-                "The selected validation recipe requires committed requirements.txt."
-            )
+        requirements_digest = candidate_dependency_digest(source, self.selected_profile)
         repository = self.native["repository"]
         identity = {
             "repository_id": repository["repository_id"],
@@ -1090,9 +1098,7 @@ class NativeLifecycle:
             workspace=identity,
             source_digest=source.digest,
             export_digest=data["export_digest"],
-            requirements_digest=hashlib.sha256(
-                files["requirements.txt"][1]
-            ).hexdigest(),
+            requirements_digest=requirements_digest,
             **factory_data,
         )
         self.native["workspace_id"] = self.artifact(
@@ -1128,14 +1134,24 @@ class NativeLifecycle:
         if source.digest != candidate["source_digest"]:
             raise NativeFailure("Committed validation source changed.")
         data = self.native.setdefault("validation", {})
-        selected = self.profile
-        provenance = self.native.get("dependency_provenance")
-        if (
-            provenance
-            and provenance["requirements_digest"] == candidate["requirements_digest"]
-        ):
+        parent = self.selected_profile
+        selected = parent
+        provenance = None
+        cached = (
+            self.native.get("dependency_provenance")
+            if parent.requires_dependencies
+            else None
+        )
+        if cached and cached["requirements_digest"] == candidate["requirements_digest"]:
             selected = ValidationProfile.parse(self.native["dependency_profile"])
-        elif candidate["requirements_digest"] != self.profile.dependency_digest:
+            provenance = validate_dependency_provenance(
+                cached, selected, parent=parent, run_id=self.run_id
+            )
+        elif candidate["requirements_digest"] != parent.dependency_digest:
+            if not parent.requires_dependencies:
+                raise NativeFailure(
+                    "Candidate dependency binding differs from the frozen validation recipe."
+                )
             build = self.native.setdefault("dependency", {})
             if not build.get("build_id"):
                 build["build_id"] = str(uuid4())
@@ -1146,7 +1162,7 @@ class NativeLifecycle:
                     run_id=self.run_id,
                     build_id=build["build_id"],
                     source=source,
-                    profile=self.profile,
+                    profile=parent,
                     policy=self.policy,
                     deadline=self.stage_deadline("validation_timeout_seconds"),
                 )
@@ -1185,7 +1201,7 @@ class NativeLifecycle:
             provenance = validate_dependency_provenance(
                 observed["provenance"],
                 selected,
-                parent=self.profile,
+                parent=parent,
                 run_id=self.run_id,
             )
             self.native.update(
@@ -1197,9 +1213,8 @@ class NativeLifecycle:
                 data["attempt_id"] = str(uuid4())
                 self.save()
             from uuid import UUID, uuid5
-            from vibearr_executor.validation_profile import CHECK_IDS
 
-            for check_id in CHECK_IDS:
+            for check_id in selected.check_ids:
                 operation = str(uuid5(UUID(data["attempt_id"]), check_id))
                 self.resources.reserve(self.run_id, operation)
             data["session"] = self.validator.prepare(
@@ -1216,6 +1231,10 @@ class NativeLifecycle:
                 )
             self.save()
         session = data["session"]
+        if session["profile_digest"] != selected.digest:
+            raise NativeFailure(
+                "Saved validation session differs from the frozen recipe."
+            )
         payload = validation_intent(
             **self.context_binding(),
             session=session,

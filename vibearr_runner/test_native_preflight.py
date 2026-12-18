@@ -7,7 +7,6 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 from uuid import uuid4
 
 from vibearr_runner.journal import Journal
@@ -24,6 +23,7 @@ class Executor:
         self.instance, self.boot = str(uuid4()), str(uuid4())
         self.stopped = []
         self.manifests = {}
+        self.profiles = []
 
     def identity(self):
         return {
@@ -40,6 +40,11 @@ class Executor:
             "schema_version": 1,
             "qualified": True,
             "qualification_version": 1,
+            "accepting_work": True,
+            "profiles": [
+                {**profile.data(), "profile_digest": profile.digest}
+                for profile in self.profiles
+            ],
         }
 
     def stop(self, operation):
@@ -164,6 +169,11 @@ class Queue:
 )
 class NativePreflightTests(unittest.TestCase):
     def setUp(self):
+        from vibearr_executor.validation_profile import (
+            STDLIB_PROFILE_ID,
+            ValidationProfile,
+        )
+
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.journal = Journal(Path(temporary.name) / "journal")
@@ -171,6 +181,12 @@ class NativePreflightTests(unittest.TestCase):
         self.addCleanup(self.journal.__exit__)
         self.state = self.journal.load()
         self.executor, self.queue = Executor(), Queue()
+        parent = ValidationProfile("sha256:" + "a" * 64, "sha256:" + "b" * 64, "c" * 64)
+        self.stdlib = parent.for_recipe(STDLIB_PROFILE_ID)
+        self.executor.profiles = [
+            *parent.executor_profiles(),
+            *self.stdlib.executor_profiles(),
+        ]
         self.adapter = Adapter(self.journal, self.executor)
         original_prepare = self.adapter.prepare_auth_probe
 
@@ -186,7 +202,7 @@ class NativePreflightTests(unittest.TestCase):
             self.executor,
             self.journal,
             registry=registry,
-            profile=object(),
+            profile=parent,
             github_check=lambda grant, project: {"read_verified": True},
         )
         self.configuration = {
@@ -208,12 +224,6 @@ class NativePreflightTests(unittest.TestCase):
                     },
                 }
             )
-        patcher = patch(
-            "vibearr_runner.native_validation.validation_diagnostics",
-            return_value={"ready": True},
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def test_idle_queue_makes_no_secret_requests_or_paid_probe(self):
         self.queue.candidates = []
@@ -246,12 +256,30 @@ class NativePreflightTests(unittest.TestCase):
             self.assertIn("human", report["reason"])
 
     def test_eligible_projects_share_one_journaled_authentication_operation(self):
+        self.configuration["projects"][1]["execution_policy"][
+            "validation_profile"
+        ] = self.stdlib.profile_id
         self.assertEqual(self.preflight.select(self.configuration, self.state), [])
         self.assertEqual(len(self.adapter.starts), 1)
         self.adapter.state = "exited"
         self.assertEqual(self.preflight.select(self.configuration, self.state), [1, 2])
         self.assertEqual(len(self.adapter.prepared), 1)
         self.assertEqual(len(self.adapter.starts), 1)
+
+    def test_unsupported_or_uninstalled_recipe_blocks_preflight_before_secrets(self):
+        self.configuration["projects"][0]["execution_policy"][
+            "validation_profile"
+        ] = "unsupported"
+        self.configuration["projects"][1]["execution_policy"][
+            "validation_profile"
+        ] = self.stdlib.profile_id
+        self.executor.profiles.remove(self.stdlib.executor_profiles()[0])
+        self.assertEqual(self.preflight.select(self.configuration, self.state), [])
+        self.assertEqual(len(self.queue.calls), 1)
+        self.assertEqual(self.adapter.prepared, [])
+        reports = self.state["native_preflight"]["projects"]
+        self.assertIn("not installed", reports["1"]["reason"])
+        self.assertIn("every required validation", reports["2"]["reason"])
 
     def test_unknown_probe_after_restart_keeps_the_original_operation(self):
         self.preflight.select(self.configuration, self.state)

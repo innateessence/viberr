@@ -11,8 +11,8 @@ Live acceptance and deployment remain separate.
 | 02 | Separate monitoring from issue fixes | — | Done | `feature/mr-02-monitoring` · `a4591fb` |
 | 03 | Make Projects the home screen | 02 | Done | `feature/mr-03-projects` · `8f48156` |
 | 04 | Select actionable issues | 02 | Done | `feature/mr-04-issue-selection` · `3892648` |
-| 05 | Track and limit outgoing PRs | 04 | Done | `feature/mr-05-delivery-limits` |
-| 06 | Validate a second codebase | — | Pending | — |
+| 05 | Track and limit outgoing PRs | 04 | Done | `feature/mr-05-delivery-limits` · `a62e906` |
+| 06 | Validate a second codebase | — | Done | `feature/mr-06-validation` |
 | 07 | Publish via a fork | 05, 06 | Pending | — |
 | 08 | Repair our own PRs | 07 | Pending | — |
 | 09 | Share available capacity | 08 | Pending | — |
@@ -113,6 +113,35 @@ Astra approved the final diff and browser evidence. GitHub accepts a branch
 name at PR creation. A concurrent ref change or lost access during recovery
 can require operator reconciliation. No live publication was attempted.
 
+### MR 06 · Run installed Python unittest checks for other projects
+
+Apply projects.0004_project_validation_profile. New projects in the UI and
+admin default to No supported checks. Existing projects inherit runner
+settings until explicitly changed. Keep sync available and require a full
+receipt for the selected recipe and candidate before delivery. The new
+recipe discovers tests under tests/ with root and src/ imports. It has
+no database, network access or package setup.
+
+Docker passed 1,159 application tests and 173 final focused tests. The
+1,056 runner and 393 executor tests had 23 skips in total. Migrations,
+Django, Black, Ruff, mypy, shell and workflow checks passed. Chromium
+verified [Projects](screenshots/validation/projects-desktop.png),
+[mobile editing](screenshots/validation/checks-mobile.png), inherited
+and explicit choices, stale edits, navigation and deletion. The qualified
+worker passed [PyPA sampleproject](https://github.com/pypa/sampleproject/tree/621e4974ca25ce531773def586ba3ed8e736b3fc)
+offline and rejected broken and empty variants.
+The worker's Django run covered 2,776 tests with 45 skips.
+All nine Vibearr checks, packaging, worker restart and the isolated
+browser proof passed.
+
+Both Sol reviews passed after fixes to relative imports, browser
+dependencies, legacy selection and typing. Astra approved the final diff,
+worker evidence and browser captures. Project tests can be incomplete
+or misleading. Drain active work before upgrading because the installed
+recipe digest changes.
+
 ## Handoff
 
-MR 06 adds one image-owned Python unittest recipe and clear unsupported-project handling. Keep the existing nine Vibearr checks and require independent validation of every commit. Preserve the local Compose edit.
+Continue with MR 07 on a new branch from MR 06. Verify fork ownership,
+upstream identity, task ref and tested commit before publishing. Use local
+Git fixtures and a controlled provider. Preserve the local Compose edit.

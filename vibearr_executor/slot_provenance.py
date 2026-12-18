@@ -5,6 +5,10 @@ from .dependency_artifacts import MAX_DEPENDENCIES, MAX_DEPENDENCY_FILES
 
 
 def validate(value, profile, *, parent=None, run_id=None):
+    if not profile.requires_dependencies or (
+        parent is not None and parent.profile_id != profile.profile_id
+    ):
+        raise Rejected("Dependency artifacts cannot cross validation recipes.")
     expected = {
         "schema_version",
         "build_id",
