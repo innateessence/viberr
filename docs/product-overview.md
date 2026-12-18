@@ -13,7 +13,7 @@ The plan is to let you enable any combination of these workflows.
 | Workflow | Watches | Produces |
 | --- | --- | --- |
 | **Fix issues** | Open GitHub issues | A tested pull request for each issue worth solving |
-| **Review PRs** | Open, non-draft pull requests | Private feedback on the latest changes |
+| **Review PRs** | Open, non-draft pull requests | Private reports and optional GitHub review comments |
 | **Analyze project** | The codebase on a schedule | GitHub issues for verified, high-impact problems |
 
 ### 1. Fix issues
@@ -40,8 +40,10 @@ style preferences and repeat comments. **History** keeps private review
 attempts with the exact base and head commits, including clean reviews.
 **Findings** shows current feedback by project and PR, with impact, evidence
 and links to the reviewed lines. Copy a finding with its citation or dismiss
-it to clear it from the active list.
-Posting GitHub reviews is a future workflow with its own project setting.
+it to clear it from the active list. Turn on **Post reviews on GitHub** for a
+project to share eligible feedback from future reviews on its upstream PRs.
+GitHub feedback uses fixed suggestions at verified code locations. History
+keeps the full private report and shows the posting outcome.
 
 ### 3. Analyze project
 
@@ -62,8 +64,8 @@ Suppose you maintain a music server and follow a community player.
 
 - **Music server** has all three workflows enabled. Vibearr reproduces a
   crash when importing an empty playlist, files an issue and opens a linked
-  PR with a fix and a regression test. It also reviews a contributor’s PR
-  and flags a separate playback regression.
+  PR with a fix and a regression test. With **Post reviews on GitHub** enabled,
+  it also flags a separate playback regression in a contributor’s PR.
 - **Community player** has only private PR reviews enabled. Vibearr reviews
   six PRs and saves one finding without notifying the player’s contributors.
 
@@ -86,16 +88,17 @@ completed work and skipped items.
   Queue shows task eligibility and current waits. Activity shows runner waits
   from current reports, including holds on new prompts during an active task.
 - **Publication limits** keep a busy night from becoming a flood of issues,
-  comments or PRs. Recheck the latest GitHub state before publishing,
-  respect contribution guidelines and cap new posts per project. Authorized
-  actions run automatically. Vibearr never merges or enables auto-merge.
+  comments or PRs. Recheck the latest GitHub state before publishing and
+  respect contribution guidelines. GitHub review posts are capped across
+  projects that point to the same upstream repository. A human decides
+  whether to merge each pull request.
 
 ## What exists today
 
 The current app imports issues, accepts manual tasks through the UI and CLI,
 and implements the [issue-to-PR workflow](software-factory-plan.md).
 Projects is the home screen, with monitoring controls, sync history and links
-to project work in Queue and current private review findings.
+to project work in Queue and current PR findings.
 [Runner settings](runner-settings.md) cover providers, accounts, schedules
 and budgets. The [four Docker services](architecture.md) handle the UI,
 storage, scheduling and isolated execution. Integrations include Codex,
@@ -106,6 +109,8 @@ fork contributions. Select a GitHub import credential in **Settings** and an
 implementation model and GitHub read credential in **Coding Runners**. Reviews
 read the recorded diff and relevant source in isolation. They can run on projects
 without coding checks or publication access. Open **History** to see the report.
+Optional [GitHub feedback](runner-settings.md#optional-github-review-feedback)
+requires the separately selected publication credential.
 See the [MR roadmap](project-monitoring-plan.md) for scheduled project analysis
 and automatic issue filing, and [release status](plan-status.md) for live
 execution requirements.

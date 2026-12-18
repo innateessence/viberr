@@ -345,6 +345,7 @@ def project_configuration(project, defaults, overrides, credentials):
         "monitored": project.monitored,
         "fix_issues": project.fix_issues,
         "review_prs": project.review_prs,
+        "publish_reviews": project.publish_reviews,
         "review_errors": review_errors,
         "review_dispatch_available": project.review_monitoring_enabled
         and not review_errors,
@@ -533,7 +534,13 @@ def locked_configuration_snapshot(
             }
         )
     if review:
-        return document["revision"], review_configuration_snapshot(document, effective)
+        snapshot = review_configuration_snapshot(document, effective)
+        if effective["publish_reviews"]:
+            current = Project.objects.select_for_update().get(pk=project.pk)
+            snapshot["feedback"] = review_feedback_snapshot(
+                document, effective, current
+            )
+        return document["revision"], snapshot
     selected = {
         value
         for key, value in effective["effective"].items()
@@ -581,4 +588,21 @@ def review_configuration_snapshot(document, project):
                 "repository_url",
             )
         },
+    }
+
+
+def review_feedback_snapshot(document, configuration, project):
+    reference = configuration["effective"]["repository_credential_id"]
+    version = next(
+        (
+            row["secret_version"]
+            for row in document["credentials"]
+            if row["id"] == reference
+        ),
+        None,
+    )
+    return {
+        "project_updated_at": project.updated_at.isoformat(),
+        "credential_id": reference,
+        "secret_version": version,
     }

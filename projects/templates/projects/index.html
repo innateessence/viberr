@@ -56,7 +56,9 @@
           <span class="cell-note">{{ project.checks_label }}</span>
           <span class="cell-note">Limit of {{ project.max_open_prs }} open Vibearr PR{{ project.max_open_prs|pluralize }}</span>
           {% endif %}
-          {% if project.review_prs %}<span class="cell-note">Private PR reviews</span>{% endif %}
+          {% if project.review_prs %}
+          <span class="cell-note">{% if project.publish_reviews %}{% if project.monitored %}GitHub reviews if eligible{% else %}GitHub reviews paused{% endif %}{% else %}Private PR reviews{% endif %}</span>
+          {% endif %}
         </td>
         <td role="cell">
           <span class="project-cell-label" aria-hidden="true">Last sync</span>

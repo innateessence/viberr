@@ -16,6 +16,7 @@ def project_data(project):
         "monitored": project.monitored,
         "fix_issues": project.fix_issues,
         "review_prs": project.review_prs,
+        "publish_reviews": project.publish_reviews,
         "max_open_prs": project.max_open_prs,
         "github_repository_id": project.github_repository_id,
         "github_owner_id": project.github_owner_id,

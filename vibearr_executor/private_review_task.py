@@ -8,6 +8,17 @@ from .contracts import Rejected
 
 ROLE = "reviewer-code"
 CHECK = "private_review_no_execution"
+REVIEW_CHECKS = (
+    "private",
+    "empty_input",
+    "missing_value",
+    "zero_divisor",
+    "off_by_one",
+    "compatibility",
+    "lost_update",
+    "error_path",
+    "resource_leak",
+)
 REVIEW_PROMPT = (
     "Review only the review.json text provided below. It contains the pull request identity, changed-file patches, "
     "and source. Each content field contains the HEAD file or, for a removed file, its original text. "
@@ -16,8 +27,10 @@ REVIEW_PROMPT = (
     "Report only actionable regressions introduced by the changes. Cite a line in a changed hunk using its HEAD "
     "line number, or the closest surviving line for a deletion without context. If there are no surviving lines, "
     "cite a deleted line by its old line number. Mark sensitive security or privacy findings and never quote secrets. "
+    f"Choose check from {', '.join(REVIEW_CHECKS)}. Choose a specific check only for a clear, actionable, "
+    'non-sensitive regression that matches it. Use "private" if sensitive, uncertain, or no specific check fits. '
     'Return only JSON in this exact shape: {"findings":[{"path":"file path","line":1,'
-    '"impact":"what breaks","evidence":"why it breaks","sensitive":false}]}. '
+    '"impact":"what breaks","evidence":"why it breaks","sensitive":false,"check":"private"}]}. '
     'Use at most ten findings, plain text, and {"findings":[]} for a clean review.'
 )
 

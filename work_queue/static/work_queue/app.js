@@ -43,6 +43,17 @@
   window.addEventListener('hashchange', openHash);
   openHash();
 
+  document.querySelectorAll('[data-review-publication] input').forEach(function (publish) {
+    var review = publish.form.elements.review_prs;
+    if (!review) { return; }
+    function updatePublicationSwitch() {
+      publish.disabled = !review.checked;
+      if (publish.disabled) { publish.checked = false; }
+    }
+    review.addEventListener('change', updatePublicationSwitch);
+    updatePublicationSwitch();
+  });
+
   document.querySelectorAll('[data-copy-finding]').forEach(function (button) {
     var finding = button.closest('[data-finding]');
     var code = finding.querySelector('[data-finding-code]');

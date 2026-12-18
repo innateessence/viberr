@@ -1,5 +1,6 @@
 from copy import copy
 from datetime import timedelta
+from uuid import uuid5
 
 from django import forms
 from django.core.exceptions import ValidationError
@@ -20,7 +21,7 @@ from work_queue.services import claimable_items
 
 from .configuration import configuration_document, configuration_for_settings
 from .models import Run, RunEvidence, RunnerIdentity, RunnerSettings
-from .services import redact_payload
+from .services import REVIEW_FEEDBACK_DISPATCH, REVIEW_FEEDBACK_RESULT, redact_payload
 from .factory_native import intake_only
 from .factory_presentation import factory_summary, publication_summary
 
@@ -299,6 +300,84 @@ def review_identity(run):
             return identity
         identity["url"] = f"{url.removesuffix('.git')}/pull/{run.item.pull_number}"
     return identity
+
+
+REVIEW_FEEDBACK_REASONS = {
+    "clean": "The report contains no findings.",
+    "duplicate": "The revision or its actionable findings were already reviewed or dismissed.",
+    "limit": "The repository reached its GitHub review limit for the last 24 hours.",
+    "paused": "Processing is paused.",
+    "permission": "The publication account lacks the required GitHub access or authored this pull request.",
+    "rejected": "GitHub rejected the submission.",
+    "sensitive": "The report contains sensitive or potentially private content.",
+    "stale": "The pull request or publication settings changed.",
+    "unavailable": (
+        "GitHub access or review eligibility could not be verified. "
+        "Posting requires a supported check for every finding."
+    ),
+}
+REVIEW_FEEDBACK_UNKNOWN = {
+    "label": "Delivery could not be confirmed.",
+    "detail": "Check the upstream pull request on GitHub. Vibearr skips automatic retries.",
+}
+
+
+def review_feedback(run):
+    snapshot = run.configuration_snapshot
+    if (
+        not isinstance(snapshot.get("feedback"), dict)
+        or run.state != Run.State.COMPLETED
+        or run.result_status != QueueItem.Status.SUCCEEDED
+        or run.native_outcome != "reviewed"
+    ):
+        return None
+
+    operations = {
+        kind: uuid5(run.pk, kind)
+        for kind in (REVIEW_FEEDBACK_DISPATCH, REVIEW_FEEDBACK_RESULT)
+    }
+    details = {
+        entry.kind: entry.payload
+        for entry in run.evidence.filter(
+            kind__in=operations, operation_id__in=operations.values()
+        )
+        if entry.operation_id == operations[entry.kind]
+    }
+    result = details.get(REVIEW_FEEDBACK_RESULT)
+    if isinstance(result, dict):
+        outcome = result.get("outcome")
+        if outcome == "posted":
+            dispatch = details.get(REVIEW_FEEDBACK_DISPATCH)
+            pinned = snapshot.get("review")
+            review_id = result.get("review_id")
+            if (
+                set(result) == {"outcome", "review_id"}
+                and type(review_id) is int
+                and 0 < review_id < 2**63
+                and isinstance(dispatch, dict)
+                and isinstance(pinned, dict)
+                and all(
+                    key in pinned and dispatch.get(key) == pinned[key]
+                    for key in ("repository_id", "number", "head_sha")
+                )
+            ):
+                return {"label": "Posted on GitHub", "review_id": review_id}
+            return REVIEW_FEEDBACK_UNKNOWN
+        if outcome == "unknown":
+            return REVIEW_FEEDBACK_UNKNOWN
+        if (
+            set(result) == {"outcome"}
+            and isinstance(outcome, str)
+            and outcome in REVIEW_FEEDBACK_REASONS
+            and (REVIEW_FEEDBACK_DISPATCH not in details or outcome == "rejected")
+        ):
+            return {
+                "label": "Feedback held",
+                "detail": REVIEW_FEEDBACK_REASONS[outcome],
+            }
+    if REVIEW_FEEDBACK_DISPATCH in details:
+        return REVIEW_FEEDBACK_UNKNOWN
+    return {"label": "No GitHub posting outcome recorded."}
 
 
 def present_review_run(run):

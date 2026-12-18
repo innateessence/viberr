@@ -3,7 +3,7 @@
 {% block findings_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading" aria-labelledby="page-title">
-  <div><h1 id="page-title">Findings</h1><p class="subtitle">Private PR reviews</p></div>
+  <div><h1 id="page-title">Findings</h1><p class="subtitle">Current PR findings</p></div>
   <span class="queue-total">{{ total }} active finding{{ total|pluralize }}</span>
 </section>
 {% endblock %}
@@ -62,7 +62,7 @@
     <a class="button-filter" href="{% url 'findings' %}">View all findings</a>
   {% else %}
     <h2>No active findings{% if selected_project %} for this project{% endif %}</h2>
-    <p>Findings from current private PR reviews appear here.</p>
+    <p>Findings appear here after Vibearr reviews a current PR revision.</p>
     {% if selected_project %}<a class="button-filter" href="{% url 'findings' %}">View all findings</a>{% else %}<a class="button-filter" href="{% url 'runner_plan_history' %}">View History</a>{% endif %}
   {% endif %}
 </section>

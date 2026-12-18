@@ -102,9 +102,61 @@ They share the runner's schedule, reserves, task limit and claim slot with codin
 work. The runner verifies the current revision before the prompt and before it
 saves a private report in History.
 
+## Optional GitHub review feedback
+
+Turn on **Post reviews on GitHub** in **Projects** for a monitored project with
+**Review PRs** enabled. The switch defaults off and applies to future claims.
+Turning off **Review PRs** clears the switch. Pausing monitoring suspends posting.
+Enabling the switch leaves existing attempts unchanged. **Retry review** queues
+a new attempt after a failed review. That attempt uses the opt-in in effect at
+the new claim.
+
+Select a **Repository credential** in **Coding Runners** or its project override.
+The GitHub account needs push access and the token needs pull request write
+permission on the upstream repository, including when a fork supplies the PR
+branch. Missing, changed, revoked or insufficient credentials hold GitHub
+feedback while the private review can still proceed with its own credentials.
+
+Vibearr can post one comment review of up to three suggestions per PR head. Each
+suggestion uses fixed wording for its check and a verified file path and line.
+Suggestions on deleted lines identify the original side of the change. The
+model’s impact, evidence and other prose stay in the private report. Every
+finding must match a supported check for the report to qualify. The checks cover
+empty input, missing values, zero divisors, off-by-one errors, compatibility,
+lost updates, error paths and resource leaks. Clean reports and reports with any
+sensitive, potentially private or uncategorized finding stay private.
+
+Vibearr skips dismissed findings and repeats of the same check at the same
+location within a review. Across revisions of a PR, it also skips feedback
+already attempted for the same original path, check and normalized impact.
+It skips the publication account’s own PRs, stale revisions and reviews
+completed while posting is paused or outside the processing schedule. The rolling
+cap is three submissions per upstream repository in 24 hours across projects,
+including attempts with uncertain delivery. Feedback is visible to people who
+can access the GitHub PR. Only a human approves or merges.
+
+The runner checks the first page of up to 100 prior GitHub reviews. A full page
+holds posting because the lookup cannot verify the review history. Immediately
+before posting, the runner refreshes its configuration, then reads and verifies
+the current GitHub PR. The app locks the records and rechecks authorization,
+limits and dismissals against the reserved comment.
+The checks and GitHub submission are separate operations. GitHub receives the
+pinned head commit, and a late PR or settings change can still race the write.
+
+Open the review in **History** to see its GitHub posting outcome. There is one
+GitHub write attempt. After an ambiguous GitHub response, the runner can look
+for the original review on that same bounded page. The runner can retry an
+interrupted exchange with the app once. If only result reporting failed, it
+resends the exact result it already has and skips the GitHub lookup. Otherwise
+it restarts feedback preparation and uses a read-only GitHub lookup for any
+reserved submission. If delivery remains uncertain, check the upstream PR.
+
+## Repository and runner settings
+
 `GET /api/v1/projects/` exposes the saved selection as `validation_profile`.
 `null` indicates legacy inheritance. The runner configuration reports the effective
 selection for the authenticated runner and binds it to the claimed policy digest.
+The project fields `review_prs` and `publish_reviews` report the saved switches.
 
 In **Projects**, enter the original repository in **Upstream GitHub repository URL**
 and optionally enter an existing GitHub fork in **Fork URL**. Both use HTTPS URLs.

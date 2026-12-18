@@ -6,6 +6,7 @@ import re
 from vibearr_executor.artifacts import pack, safe_path
 from vibearr_executor.compact_profiles import profiles
 from vibearr_executor.contracts import Rejected, canonical
+from vibearr_executor.private_review_task import REVIEW_CHECKS
 from vibearr_executor.private_review_task import REVIEW_PROMPT as REVIEW_PROMPT
 
 from .native_conformance import validate_role_binding
@@ -449,15 +450,15 @@ def validate_review_report(report, lines):
     if not isinstance(findings, list) or len(findings) > 10:
         raise ReviewContractError("Review report must contain at most ten findings.")
     validated = []
+    fields = {"path", "line", "impact", "evidence", "sensitive"}
     for finding in findings:
-        if not isinstance(finding, dict) or set(finding) != {
-            "path",
-            "line",
-            "impact",
-            "evidence",
-            "sensitive",
-        }:
+        if not isinstance(finding, dict) or finding.keys() not in (
+            fields,
+            fields | {"check"},
+        ):
             raise ReviewContractError("Review finding has an invalid shape.")
+        if finding.get("check", "private") not in REVIEW_CHECKS:
+            raise ReviewContractError("Review finding uses an unsupported check.")
         path = validate_review_path(finding["path"])
         line = finding["line"]
         if type(line) is not int or line < 1 or type(finding["sensitive"]) is not bool:

@@ -9,7 +9,14 @@ from django.utils.crypto import constant_time_compare
 
 from .auth import token_digest
 from .models import ContextSnapshot, PlanVersion, Run, RunRetention
-from .services import RunConflict, is_review_run, lock_controller, owned_run
+from .services import (
+    REVIEW_FEEDBACK_DISPATCH,
+    REVIEW_FEEDBACK_RESULT,
+    RunConflict,
+    is_review_run,
+    lock_controller,
+    owned_run,
+)
 from .configuration import runner_settings
 from vibearr_runner.native_contract import ARTIFACT_KINDS, digest
 from work_queue.services import normalized_issue_revision
@@ -27,6 +34,8 @@ PRESERVED_EVIDENCE = {
     "publication_observation",
     "review_input",
     "review_report",
+    REVIEW_FEEDBACK_DISPATCH,
+    REVIEW_FEEDBACK_RESULT,
 }
 PRESERVED_EVIDENCE.update(ARTIFACT_KINDS)
 

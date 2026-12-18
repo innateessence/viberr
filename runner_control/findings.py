@@ -165,7 +165,7 @@ def _preimage_locations(payload, lines):
 
 
 @sensitive_variables()
-def _run_findings(run, repository, head_sha, dismissed):
+def _validated_review(run):
     inputs = [entry for entry in run.finding_evidence if entry.kind == "review_input"]
     reports = [entry for entry in run.finding_evidence if entry.kind == "review_report"]
     if (
@@ -173,26 +173,41 @@ def _run_findings(run, repository, head_sha, dismissed):
         or inputs[0].operation_id != uuid5(run.pk, "review_input")
         or len(reports) != 1
     ):
-        return []
-    try:
-        lines = _validated_lines(inputs[0].payload)
-        report = validate_review_report(reports[0].payload, lines)
-    except ReviewContractError:
-        return []
+        raise ReviewContractError("Protected review evidence is unavailable.")
+    lines = _validated_lines(inputs[0].payload)
+    report = validate_review_report(reports[0].payload, lines)
+    return report, lines, _preimage_locations(inputs[0].payload, lines)
 
-    preimages = _preimage_locations(inputs[0].payload, lines)
-    findings = {}
+
+def _finding_locations(report, lines, preimages, head_sha):
     for finding in report["findings"]:
         path = finding["path"]
         if lines[path]["side"] == "right":
-            sha, code_path = head_sha, path
+            yield finding, head_sha, path
         elif path in preimages:
             sha, code_path = preimages[path]
-        else:
-            continue
-        impact = " ".join(finding["impact"].casefold().split())
-        evidence = " ".join(finding["evidence"].casefold().split())
-        fingerprint = json_digest([path, impact, evidence])
+            yield finding, sha, code_path
+
+
+@sensitive_variables()
+def _finding_fingerprint(finding):
+    impact = " ".join(finding["impact"].casefold().split())
+    evidence = " ".join(finding["evidence"].casefold().split())
+    return json_digest([finding["path"], impact, evidence])
+
+
+@sensitive_variables()
+def _run_findings(run, repository, head_sha, dismissed):
+    try:
+        report, lines, preimages = _validated_review(run)
+    except ReviewContractError:
+        return []
+
+    findings = {}
+    for finding, sha, code_path in _finding_locations(
+        report, lines, preimages, head_sha
+    ):
+        fingerprint = _finding_fingerprint(finding)
         if fingerprint in dismissed:
             continue
         if fingerprint in findings:

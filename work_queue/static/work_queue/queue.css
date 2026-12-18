@@ -199,6 +199,7 @@ label input:not([type="checkbox"]), label textarea { margin-top: 7px; }
 .field-error, .errorlist { color: var(--danger); font-size: 12px; margin: 7px 0 0; overflow-wrap: anywhere; }
 .errorlist { padding-left: 18px; margin-bottom: 12px; }
 .checkbox-label { display: flex; gap: 11px; align-items: flex-start; cursor: pointer; }
+form:not(:has(#id_review_prs:checked)) [data-review-publication] { display: none; }
 .checkbox-copy { display: block; }
 .checkbox-copy .field-hint { margin-top: 4px; }
 .form-actions { margin-top: 20px; display: flex; align-items: center; gap: 10px; padding-top: 18px; border-top: 1px solid var(--border); }

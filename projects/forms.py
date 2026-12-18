@@ -92,6 +92,9 @@ class ProjectForm(forms.ModelForm):
         value = self.cleaned_data["permitted_author_ids"]
         return [] if value is None else value
 
+    def clean_publish_reviews(self):
+        return self.cleaned_data["review_prs"] and self.cleaned_data["publish_reviews"]
+
     class Meta:
         model = Project
         fields = [
@@ -103,6 +106,7 @@ class ProjectForm(forms.ModelForm):
             "monitored",
             "fix_issues",
             "review_prs",
+            "publish_reviews",
             "validation_profile",
             "max_open_prs",
             "permitted_author_ids",
@@ -113,6 +117,7 @@ class ProjectForm(forms.ModelForm):
             "monitored": "Monitored",
             "fix_issues": "Fix issues",
             "review_prs": "Review PRs",
+            "publish_reviews": "Post reviews on GitHub",
             "permitted_author_ids": "Permitted GitHub author IDs",
         }
         help_texts = {
@@ -128,8 +133,13 @@ class ProjectForm(forms.ModelForm):
                 "A pull request requires passing checks, runner publication access and room under the open PR limit."
             ),
             "review_prs": (
-                "With Monitored on, review open pull requests, including forks. Vibearr saves feedback privately "
+                "With Monitored on, review open pull requests, including forks. Vibearr saves a private report "
                 "in History. Reviews use the selected implementation model and GitHub read credential."
+            ),
+            "publish_reviews": (
+                "With monitoring on, future reviews can share fixed suggestions on the upstream GitHub pull request. "
+                "The full report stays private. Up to 3 suggestions per review and 3 reviews per repository "
+                "in any 24 hours."
             ),
             "permitted_author_ids": "GitHub user IDs as JSON, for example [123]. Empty uses the repository owner ID.",
             "backfill_issues": "Allow open issues created before Monitored and Fix issues were first enabled together.",
@@ -157,6 +167,12 @@ class ProjectForm(forms.ModelForm):
                 attrs={
                     "aria-labelledby": "id_review_prs_label",
                     "aria-describedby": "id_review_prs_helptext",
+                }
+            ),
+            "publish_reviews": forms.CheckboxInput(
+                attrs={
+                    "aria-labelledby": "id_publish_reviews_label",
+                    "aria-describedby": "id_publish_reviews_helptext",
                 }
             ),
         }
