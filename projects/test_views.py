@@ -1,10 +1,22 @@
-from django.contrib.auth import get_user_model
-from django.test import Client, TestCase, override_settings
-from django.urls import reverse
+from uuid import uuid4
 
-from credentials.models import Credential
+from django.contrib.auth import get_user_model
+from django.db import connection
+from django.test import Client, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
+from django.utils import timezone
+
+from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
-from work_queue.services import claim_next, enqueue_item
+from work_queue.models import QueueItem
+from work_queue.services import (
+    claim_next,
+    enqueue_item,
+    import_issue,
+    source_wait_reason,
+)
+from work_queue.test_selection import source_issue
 
 from .models import Project
 
@@ -27,6 +39,11 @@ class ProjectViewTests(TestCase):
         return self.client.post(
             url, {**self.data, "edit_version": edit_version}, **kwargs
         )
+
+    def monitoring_data(self, project, state):
+        rows = self.client.get("/").context["projects"]
+        row = next(row for row in rows if row.pk == project.pk)
+        return {"monitored": state, "edit_version": row.edit_version}
 
     @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def create_credential(self, name="GitHub work account"):
@@ -71,6 +88,40 @@ class ProjectViewTests(TestCase):
         self.assertEqual(project.repository_url, self.data["repository_url"] + ".git")
         self.assertEqual(project.base_branch, "develop")
         self.assertContains(response, "Project created.")
+
+    def test_home_serves_projects_directly_and_can_create_a_project(self):
+        response = self.client.get("/")
+        self.assertTemplateUsed(response, "projects/index.html")
+        self.assertContains(response, 'class="brand" href="/"')
+        self.assertContains(response, 'href="/" aria-current="page"')
+        self.assertContains(response, 'href="/queue/"')
+        response = self.client.post("/", self.data, follow=True)
+        self.assertRedirects(response, "/")
+        self.assertContains(response, "Project created.")
+        self.assertFalse(Project.objects.get().monitored)
+        queue = self.client.get("/queue/")
+        self.assertTemplateUsed(queue, "work_queue/index.html")
+        self.assertContains(queue, 'href="/queue/" aria-current="page"')
+
+    def test_home_preserves_legacy_queue_bookmarks(self):
+        for key in ("q", "status", "project", "priority"):
+            with self.subTest(key=key):
+                self.assertRedirects(self.client.get(f"/?{key}="), f"/queue/?{key}=")
+        project = self.create_project()
+        query = f"q=review+%26+test&status=queued&project={project.pk}&priority=high&theme=light"
+        response = self.client.get(f"/?{query}", follow=True)
+        self.assertRedirects(response, f"/queue/?{query}")
+        self.assertEqual(response.context["query"], "review & test")
+        self.assertEqual(response.context["project"], str(project.pk))
+        self.assertEqual(response.context["priority"], "high")
+        self.assertEqual(response.context["status"], "queued")
+
+    def test_theme_only_and_projects_alias_still_serve_projects_directly(self):
+        for path in ("/?theme=light", "/projects/?status=queued&theme=dark"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertTemplateUsed(response, "projects/index.html")
 
     def test_base_branch_is_optional(self):
         del self.data["base_branch"]
@@ -188,14 +239,198 @@ class ProjectViewTests(TestCase):
             response, '<span class="status-pill status-active">On</span>'
         )
         self.assertContains(response, "Fix issues on</span>")
-        self.assertContains(response, "Last successful: Never")
+        self.assertContains(response, "Last sync")
+        self.assertContains(response, "Never")
+        self.assertContains(response, "Pull requests if authorized")
+        self.assertContains(response, "passing checks and runner publication access")
+        self.assertContains(response, 'aria-label="Pause monitoring for Nightly"')
 
     def test_list_shows_paused_issue_monitoring(self):
         self.create_project()
         response = self.client.get(self.url)
-        self.assertContains(response, '<span class="status-pill">Off</span>')
+        self.assertContains(response, '<span class="status-pill">Paused</span>')
         self.assertContains(response, "Fix issues off</span>")
-        self.assertContains(response, "Paused</span>")
+        self.assertContains(response, "No automatic PRs")
+        self.assertContains(response, 'aria-label="Resume monitoring for Nightly"')
+
+    def test_sync_failure_hint_does_not_disclose_import_credentials(self):
+        credential = self.create_credential()
+        APISettings.objects.update_or_create(
+            pk=1, defaults={"github_credential": credential}
+        )
+        project = Project.objects.create(**self.data, monitored=True, fix_issues=True)
+        Project.objects.filter(pk=project.pk).update(
+            sync_error="GitHub import secret private-token"
+        )
+        response = self.client.get("/")
+        self.assertContains(
+            response,
+            "GitHub issue sync failed. Check issue import access and retry from Queue.",
+        )
+        self.assertNotContains(response, "private-token")
+        self.assertNotContains(response, "GitHub import secret")
+
+    def test_pending_links_include_only_queued_live_items_for_each_project(self):
+        project = self.create_project()
+        other = Project.objects.create(
+            name="Other", repository_url="https://github.com/example/other"
+        )
+        unqueued = Project.objects.create(
+            name="No work", repository_url="https://github.com/example/empty"
+        )
+        queued = enqueue_item(project=project, title="Manual work")
+        imported = QueueItem.objects.create(
+            project=project, title="Imported work", source=QueueItem.Source.GITHUB
+        )
+        failed = QueueItem.objects.create(
+            project=project, title="Finished attempt", status=QueueItem.Status.FAILED
+        )
+        QueueItem.objects.create(
+            project=project, title="Deleted work", deleted_at=timezone.now()
+        )
+        enqueue_item(project=other, title="Unrelated work")
+
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get("/")
+        queue_queries = [
+            query["sql"]
+            for query in queries
+            if QueueItem._meta.db_table in query["sql"]
+        ]
+        self.assertEqual(len(queue_queries), 1)
+        counts = {row.pk: row.pending_count for row in response.context["projects"]}
+        self.assertEqual(counts, {project.pk: 2, other.pk: 1, unqueued.pk: 0})
+        all_work = f"/queue/?project={project.pk}"
+        pending = all_work + "&status=queued"
+        self.assertContains(response, f'href="{all_work}"')
+        self.assertContains(response, f'href="{pending.replace("&", "&amp;")}"')
+        self.assertEqual(self.client.get(pending).context["items"], [queued, imported])
+        self.assertEqual(
+            self.client.get(all_work).context["items"], [queued, imported, failed]
+        )
+
+    def test_row_control_preserves_workflow_and_sync_history_across_pause_and_resume(
+        self,
+    ):
+        project = Project.objects.create(**self.data, fix_issues=True)
+        url = reverse("set_monitoring", args=[project.pk])
+        self.assertIsNone(project.enabled_at)
+        self.assertRedirects(
+            self.client.post(url, self.monitoring_data(project, "on")), "/"
+        )
+        project.refresh_from_db()
+        enabled_at = project.enabled_at
+        self.assertIsNotNone(enabled_at)
+        self.assertTrue(project.issue_monitoring_enabled)
+
+        now = timezone.now().replace(microsecond=0)
+        Project.objects.filter(pk=project.pk).update(
+            sync_lock_token=uuid4(),
+            sync_lock_until=now,
+            sync_success_at=now,
+            sync_attempt_at=now,
+        )
+        response = self.client.post(
+            url, self.monitoring_data(project, "off"), follow=True
+        )
+        self.assertRedirects(response, "/")
+        project.refresh_from_db()
+        self.assertFalse(project.monitored)
+        self.assertTrue(project.fix_issues)
+        self.assertIsNone(project.sync_lock_token)
+        self.assertIsNone(project.sync_lock_until)
+        self.assertEqual(project.sync_success_at, now)
+        self.assertContains(
+            response, f'<time datetime="{now.isoformat(timespec="seconds")}">'
+        )
+        self.assertContains(response, "Fix issues on")
+        self.assertContains(response, "Monitoring paused.")
+
+        self.assertRedirects(
+            self.client.post(url, self.monitoring_data(project, "on")), "/"
+        )
+        project.refresh_from_db()
+        self.assertTrue(project.issue_monitoring_enabled)
+        self.assertEqual(project.enabled_at, enabled_at)
+
+    def test_pause_still_allows_manual_claims(self):
+        project = Project.objects.create(
+            **self.data,
+            monitored=True,
+            fix_issues=True,
+            github_repository_id=99,
+            github_owner_id=42,
+        )
+        manual = enqueue_item(project=project, title="Manual work")
+        import_issue(project=project, **source_issue())
+        imported = QueueItem.objects.get(
+            project=project, source=QueueItem.Source.GITHUB
+        )
+        self.assertEqual(source_wait_reason(imported), "")
+        url = reverse("set_monitoring", args=[project.pk])
+        self.client.post(url, self.monitoring_data(project, "off"))
+        self.assertEqual(claim_next(), manual)
+        self.assertIsNone(claim_next())
+        imported.refresh_from_db()
+        self.assertEqual(imported.status, QueueItem.Status.QUEUED)
+
+    def test_repeated_and_stale_monitoring_requests_do_not_change_current_state(self):
+        project = self.create_project()
+        url = reverse("set_monitoring", args=[project.pk])
+        resume = self.monitoring_data(project, "on")
+        self.client.post(url, resume)
+        project.refresh_from_db()
+        self.assertTrue(project.monitored)
+        self.assertFalse(project.fix_issues)
+        updated_at = project.updated_at
+        self.client.post(url, resume)
+        project.refresh_from_db()
+        self.assertEqual(project.updated_at, updated_at)
+
+        self.client.post(url, self.monitoring_data(project, "off"))
+        response = self.client.post(url, resume, follow=True)
+        self.assertContains(response, "This monitoring change is out of date.")
+        project.refresh_from_db()
+        self.assertFalse(project.monitored)
+
+    def test_revoked_credentials_invalidate_monitoring_requests(self):
+        for selection in ("global", "project"):
+            with self.subTest(selection=selection):
+                credential = self.create_credential(name=selection)
+                project = self.create_project()
+                if selection == "global":
+                    APISettings.objects.update_or_create(
+                        pk=1, defaults={"github_credential": credential}
+                    )
+                else:
+                    project.credential = credential
+                    project.save()
+                resume = self.monitoring_data(project, "on")
+                credential.revoke()
+                response = self.client.post(
+                    reverse("set_monitoring", args=[project.pk]), resume, follow=True
+                )
+                self.assertContains(response, "This monitoring change is out of date.")
+                project.refresh_from_db()
+                self.assertFalse(project.monitored)
+
+    def test_monitoring_control_rejects_invalid_states_methods_and_csrf(self):
+        project = self.create_project()
+        url = reverse("set_monitoring", args=[project.pk])
+        data = self.monitoring_data(project, "on")
+        self.assertEqual(self.client.get(url, data).status_code, 405)
+        self.assertEqual(
+            Client(enforce_csrf_checks=True).post(url, data).status_code, 403
+        )
+        for invalid in ("", "toggle", ["on", "off"]):
+            with self.subTest(invalid=invalid):
+                response = self.client.post(url, {**data, "monitored": invalid})
+                self.assertEqual(response.status_code, 400)
+        response = self.client.post(url, {"monitored": "on"}, follow=True)
+        self.assertRedirects(response, "/")
+        self.assertContains(response, "This monitoring change is out of date.")
+        project.refresh_from_db()
+        self.assertFalse(project.monitored)
 
     def test_edit_form_shows_independent_monitoring_controls(self):
         project = self.create_project()
@@ -212,7 +447,7 @@ class ProjectViewTests(TestCase):
         project.refresh_from_db()
         self.assertIs(project.monitored, True)
         self.assertIs(project.fix_issues, False)
-        self.assertContains(self.client.get(self.url), "Paused</span>")
+        self.assertContains(self.client.get(self.url), "No automatic PRs")
 
     def test_edit_pauses_monitoring_without_clearing_fix_issues(self):
         project = self.create_project()

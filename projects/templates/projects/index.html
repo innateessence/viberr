@@ -3,7 +3,7 @@
 {% block projects_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading" aria-labelledby="page-title">
-  <div><h1 id="page-title">Projects</h1><p class="subtitle">Repositories, discovery and execution policy.</p></div>
+  <div><h1 id="page-title">Projects</h1></div>
   <div class="heading-actions"><span class="queue-total">{{ projects|length }} project{{ projects|length|pluralize }}</span><a class="button-primary" href="#add-project" data-open-panel="add-project">{% include "_icon.html" with name="plus" %}Add project</a></div>
 </section>
 {% endblock %}
@@ -11,25 +11,62 @@
 <details class="panel add-panel" id="add-project"{% if form.errors or runner_form.errors or form_unavailable %} open{% endif %}>
   <summary>Add a project</summary>
   <section class="composer" aria-labelledby="add-title">
-    <div class="section-heading"><div><h2 id="add-title">Add a project</h2><p>Connect a GitHub repository to queue work.</p></div><button class="icon-button close-panel" type="button" data-close-panel aria-label="Close add project">{% include "_icon.html" with name="close" %}</button></div>
-    <form method="post" action="{% url 'project_list' %}">{% include "projects/_form.html" with submit_label="Create project" %}</form>
+    <div class="section-heading"><h2 id="add-title">Add a project</h2><button class="icon-button close-panel" type="button" data-close-panel aria-label="Close add project">{% include "_icon.html" with name="close" %}</button></div>
+    <form method="post">{% include "projects/_form.html" with submit_label="Create project" %}</form>
   </section>
 </details>
-<section class="panel list-panel" aria-label="Projects">
+<section class="panel list-panel projects-panel" aria-label="Projects">
   {% if projects %}
   <div class="table-scroll" tabindex="0" role="region" aria-label="Projects table">
-    <table class="data-table projects-table">
-      <thead><tr><th scope="col" class="name-column">Project</th><th scope="col">Base branch</th><th scope="col">Monitoring</th><th scope="col">Issue discovery</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-      <tbody>{% for project in projects %}<tr>
-        <td><a class="cell-title" href="{% url 'edit_project' project.pk %}">{{ project.name }}</a><span class="cell-note">Project #{{ project.pk }}</span><span class="cell-note"><a href="{{ project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ project.repository_url }}</a></span>{% if project.presentation_error %}<p class="field-error" role="status">{{ project.presentation_error }}</p>{% endif %}</td>
-        <td><code>{{ project.base_branch|default:"Repository default" }}</code></td>
-        <td><span class="status-pill{% if project.monitored %} status-active{% endif %}">{{ project.monitored|yesno:"On,Off" }}</span><span class="cell-note">Fix issues {{ project.fix_issues|yesno:"on,off" }}</span></td>
-        <td>{% if project.issue_monitoring_enabled %}<span class="cell-note">Last successful: {{ project.sync_success_at|date:"M j, H:i T"|default:"Never" }}</span><span class="cell-note">Discovery attempted: {{ project.sync_attempt_at|date:"M j, H:i T"|default:"Never" }}</span>{% if project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}{% else %}<span class="cell-note">Paused</span>{% endif %}</td>
-        <td class="row-actions"><a href="{% url 'index' %}?project={{ project.pk }}">View queue</a><a class="button-filter" href="{% url 'edit_project' project.pk %}" aria-label="Edit {{ project.name }}">Edit</a><a class="button-remove" href="{% url 'delete_project' project.pk %}">Delete</a></td>
+    <table class="data-table projects-table" role="table">
+      <thead role="rowgroup">
+        <tr role="row">
+          <th scope="col" class="name-column" role="columnheader">Project</th>
+          <th scope="col" role="columnheader">Monitoring</th>
+          <th scope="col" role="columnheader">Automatic publication</th>
+          <th scope="col" role="columnheader">Last sync</th>
+          <th scope="col" role="columnheader">Queue</th>
+          <th scope="col" role="columnheader"><span class="sr-only">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody role="rowgroup">{% for project in projects %}<tr role="row">
+        <td class="project-name" role="cell">
+          <a class="cell-title" href="{% url 'edit_project' project.pk %}">{{ project.name }}</a>
+          {% if project.repository_url %}<span class="cell-note"><a href="{{ project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ project.repository_url }}</a></span>{% endif %}
+          <span class="cell-note">Project #{{ project.pk }} · <span class="sr-only">Base branch </span><code>{{ project.base_branch|default:"Repository default" }}</code></span>
+          {% if project.presentation_error %}<p class="field-error" role="status">{{ project.presentation_error }}</p>{% endif %}
+        </td>
+        <td role="cell">
+          <span class="project-cell-label" aria-hidden="true">Monitoring</span>
+          <span class="status-pill{% if project.monitored %} status-active{% endif %}">{{ project.monitored|yesno:"On,Paused" }}</span>
+          <form class="monitoring-action" method="post" action="{% url 'set_monitoring' project.pk %}">
+            {% csrf_token %}
+            <input type="hidden" name="edit_version" value="{{ project.edit_version }}">
+            <input type="hidden" name="monitored" value="{{ project.monitored|yesno:'off,on' }}">
+            <button type="submit" aria-label="{{ project.monitored|yesno:'Pause,Resume' }} monitoring for {{ project.name }}">{{ project.monitored|yesno:"Pause,Resume" }}</button>
+          </form>
+          <span class="cell-note">Fix issues {{ project.fix_issues|yesno:"on,off" }}</span>
+        </td>
+        <td role="cell">
+          <span class="project-cell-label" aria-hidden="true">Automatic publication</span>
+          {% if project.issue_monitoring_enabled %}Pull requests if authorized{% else %}No automatic PRs{% endif %}
+        </td>
+        <td role="cell">
+          <span class="project-cell-label" aria-hidden="true">Last sync</span>
+          {% if project.sync_success_at %}<time datetime="{{ project.sync_success_at|date:'c' }}">{{ project.sync_success_at|date:"M j, H:i T" }}</time>{% else %}Never{% endif %}
+          {% if project.sync_attempt_at %}{% if not project.sync_success_at or project.sync_attempt_at > project.sync_success_at %}<span class="cell-note">Attempted <time datetime="{{ project.sync_attempt_at|date:'c' }}">{{ project.sync_attempt_at|date:"M j, H:i T" }}</time></span>{% endif %}{% endif %}
+          {% if project.issue_monitoring_enabled and project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}
+        </td>
+        <td role="cell">
+          <span class="project-cell-label" aria-hidden="true">Queue</span>
+          <a class="cell-title pending-work" href="{% url 'index' %}?project={{ project.pk }}&amp;status={{ queued_status }}" aria-label="{{ project.pending_count }} pending work item{{ project.pending_count|pluralize }} for {{ project.name }}">{{ project.pending_count }} pending</a>
+          <span class="cell-note"><a href="{% url 'index' %}?project={{ project.pk }}">View queue</a></span>
+        </td>
+        <td class="row-actions" role="cell"><a class="button-filter" href="{% url 'edit_project' project.pk %}" aria-label="Edit {{ project.name }}">Edit</a><a class="button-remove" href="{% url 'delete_project' project.pk %}">Delete</a></td>
       </tr>{% endfor %}</tbody>
     </table>
   </div>
-  <div class="table-footer">{{ projects|length }} project{{ projects|length|pluralize }}<span>Issue discovery requires Monitored and Fix issues</span></div>
   {% else %}<div class="empty-state">{% include "_icon.html" with name="projects" %}<h2>No projects yet.</h2><p>Add your first GitHub repository to start queuing work.</p><a class="button-primary" href="#add-project" data-open-panel="add-project">{% include "_icon.html" with name="plus" %}Add your first project</a></div>{% endif %}
 </section>
+{% if projects %}<p class="page-note">Pull requests require passing checks and runner publication access. Manual tasks can still open pull requests while monitoring is paused.</p>{% endif %}
 {% endblock %}

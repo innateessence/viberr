@@ -42,20 +42,26 @@ model. Starting Vibearr never calls a paid model, starts Ollama, or downloads a 
 
 ## Configure work
 
-1. Add a project with its HTTPS GitHub repository URL and base branch.
+1. Open **Projects** on the home screen and add a project with its HTTPS GitHub
+   repository URL and base branch.
 2. To discover and work on eligible GitHub issues, select a GitHub issue-import
    credential in Settings and turn on both **Monitored** and **Fix issues** on the
-   project. New projects start with monitoring off. You can submit manual tasks
-   through the Queue or CLI at any time.
+   project. New projects start with monitoring off. Use **Pause** or **Resume**
+   in the project row to change monitoring while keeping its workflow settings.
+   You can submit manual tasks through the Queue or CLI at any time.
 3. Configure a coding runner, its schedule, provider, model and selected credentials.
    A fix that passes the required checks can open a PR when the runner has
    repository publication access. Issue-read grants and publication credentials
    are configured separately.
 4. Qualify the actual worker boot and selected account/model before enabling work.
 
-The queue, Activity, History, System and configuration pages show task progress,
-saved artifacts, delivery links and actionable failures. Configuration changes
-do not qualify an account or grant task permissions.
+Projects shows the last successful issue sync, including while paused. Follow a
+pending count to that project's queued items or choose **View queue** for all its
+work. **Queue** at `/queue/` shows work across projects. Existing filtered Queue
+bookmarks redirect there with their filters intact. Activity, History, System
+and configuration pages show task progress, saved artifacts, delivery links and
+actionable failures. Configuration changes do not qualify an account or grant
+task permissions.
 
 This is a single-user application for a private network. The browser UI has no
 login requirement. Admin access and bearer-authenticated APIs have separate

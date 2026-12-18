@@ -28,11 +28,13 @@ values, waits for PostgreSQL, migrates, and provisions the configured dedicated
 runner identity. It then supervises the web server and PostgreSQL import
 scheduler. The runner starts idle. Processing is disabled by default. Configuration alone never enables a live provider session.
 
-The UI is available at `http://127.0.0.1:7777`. Add projects, select a separate
-GitHub issue-import credential, and configure runner repository/issue credentials
-and schedules. Manual issue sync queues a durable job; its latest result appears
-on the queue page. The scheduler uses configured intervals, leases, idempotent
-imports and retry delays, independently of coding execution.
+The UI opens to **Projects** at `http://127.0.0.1:7777`. Add repositories and
+use the project rows to pause or resume monitoring, review the last successful
+sync, and open pending work. Select a separate GitHub issue-import credential
+and configure runner repository and issue credentials and schedules. Manual
+issue sync queues a durable job and shows its latest result in **Queue** at
+`/queue/`. The scheduler uses configured intervals, leases, idempotent imports
+and retry delays, independently of coding execution.
 
 ## Subscription login
 

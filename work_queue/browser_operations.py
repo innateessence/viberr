@@ -44,7 +44,7 @@ class OperationsBrowserTests(unittest.TestCase):
         self.page.screenshot(path=str(self.artifacts / name), full_page=True)
 
     def test_queue_status_navigation_preserves_filters_and_clear_keeps_status(self):
-        self.visit("/?q=queue&priority=high&status=queued")
+        self.visit("/queue/?q=queue&priority=high&status=queued")
         self.page.get_by_role("navigation", name="Filter by status").get_by_role(
             "link", name="Failed"
         ).click()
@@ -59,20 +59,30 @@ class OperationsBrowserTests(unittest.TestCase):
         self.assertEqual(
             parse_qs(urlparse(self.page.url).query), {"status": ["failed"]}
         )
-        expect(self.page.locator(".queue-item")).to_have_count(1)
+        rows = self.page.get_by_role("region", name="Work items table").locator(
+            "tbody tr"
+        )
+        expect(rows).to_have_count(1)
+        expect(
+            rows.get_by_text("Handle malformed queue filters", exact=True)
+        ).to_be_visible()
 
     def test_configuration_queue_activity_and_history_navigation(self):
         self.visit("/system/")
-        self.page.get_by_role("link", name="Configure processing", exact=True).click()
+        self.page.get_by_role("link", name="Configure runners", exact=True).click()
         expect(
-            self.page.get_by_role("heading", name="Settings", exact=True)
+            self.page.get_by_role("heading", name="Coding Runners", exact=True)
         ).to_be_visible()
         self.page.get_by_role("navigation", name="Main navigation").get_by_role(
             "link", name="Queue", exact=True
         ).click()
-        self.page.get_by_role(
-            "link", name="View latest attempt and controls"
-        ).first.click()
+        row = (
+            self.page.get_by_role("region", name="Work items table")
+            .get_by_role("row")
+            .filter(has_text="Improve queue navigation")
+        )
+        row.locator("summary").click()
+        row.get_by_role("link", name="View latest attempt and controls").click()
         expect(
             self.page.get_by_role("button", name="Request cancellation")
         ).to_be_visible()
@@ -96,7 +106,7 @@ class OperationsBrowserTests(unittest.TestCase):
         self.screenshot("history-desktop.png")
 
     def test_queue_desktop_and_mobile_fit_viewport(self):
-        self.visit("/")
+        self.visit("/queue/")
         self.screenshot("queue-desktop.png")
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.page.reload()
@@ -107,6 +117,36 @@ class OperationsBrowserTests(unittest.TestCase):
             self.page.evaluate("document.documentElement.scrollWidth"), 390
         )
         self.screenshot("queue-mobile.png")
+
+    def test_projects_home_links_to_pending_work_and_controls_monitoring(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.visit("/")
+        expect(
+            self.page.get_by_role("heading", name="Projects", exact=True)
+        ).to_be_visible()
+        project = "vibearr UI preview"
+        row = self.page.get_by_role("row").filter(has_text=project)
+        row.get_by_role("button", name=f"Resume monitoring for {project}").click()
+        row.get_by_role("button", name=f"Pause monitoring for {project}").click()
+        expect(
+            row.get_by_role("button", name=f"Resume monitoring for {project}")
+        ).to_be_visible()
+        self.assertLessEqual(
+            self.page.evaluate("document.documentElement.scrollWidth"), 390
+        )
+        row.get_by_role("link", name=f"1 pending work item for {project}").click()
+        target = urlparse(self.page.url)
+        self.assertEqual(target.path, "/queue/")
+        self.assertEqual(parse_qs(target.query)["status"], ["queued"])
+        rows = self.page.get_by_role("region", name="Work items table").locator(
+            "tbody tr"
+        )
+        expect(rows).to_have_count(1)
+        expect(
+            rows.get_by_text("Add keyboard shortcuts to the queue", exact=True)
+        ).to_be_visible()
+        self.page.get_by_role("link", name="vibearr home").click()
+        self.assertEqual(urlparse(self.page.url).path, "/")
 
     def test_system_mobile_dark_theme_and_unknown_state(self):
         self.page.set_viewport_size({"width": 390, "height": 844})

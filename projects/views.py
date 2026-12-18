@@ -3,16 +3,22 @@ from itertools import chain
 
 from django.contrib import messages
 from django.db import transaction
+from django.db.models import Count, Q
+from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_http_methods
+from django.urls import reverse
+from django.views.decorators.http import require_http_methods, require_POST
 
+from credentials.models import APISettings
 from runner_control.configuration import configuration_document
 from runner_control.plan_presentation import (
     form_presentation_error,
     present_configuration_payload,
 )
+from runner_control.services import json_digest
 from runner_control.settings_forms import ProjectRunnerSettingsForm
 from runner_control.settings_models import ProjectRunnerSettings, RunnerSettings
+from work_queue.models import QueueItem
 
 from .forms import ProjectForm
 from .models import Project
@@ -25,6 +31,11 @@ def present_project(project, configuration):
     safe.name = data[0] if data is not None else "Project content unavailable"
     safe.repository_url = data[1] if data is not None else ""
     safe.base_branch = data[2] if data is not None else ""
+    safe.sync_error = (
+        "GitHub issue sync failed. Check issue import access and retry from Queue."
+        if project.sync_error
+        else ""
+    )
     safe.presentation_error = error
     return safe
 
@@ -36,8 +47,46 @@ def present_form_errors(form, runner_form, configuration):
     return safe if safe is not None else []
 
 
+def locked_projects():
+    RunnerSettings.objects.get_or_create(pk=1)
+    RunnerSettings.objects.select_for_update().get(pk=1)
+    return Project.objects.select_for_update()
+
+
+def import_credential_version():
+    credential = (
+        APISettings.objects.filter(pk=1)
+        .values_list("github_credential_id", "github_credential__revoked_at")
+        .first()
+    )
+    credential_id, revoked_at = credential or (None, None)
+    return credential_id, bool(revoked_at)
+
+
+def project_edit_version(project, import_credential):
+    # Credential deletion and revocation can invalidate forms without changing the project timestamp.
+    return json_digest(
+        [
+            project.pk,
+            project.updated_at.isoformat(),
+            project.monitored,
+            project.fix_issues,
+            project.credential_id,
+            bool(project.credential_id and project.credential.revoked_at),
+            import_credential,
+        ]
+    )
+
+
 @require_http_methods(["GET", "POST"])
 def project_list(request):
+    route = request.resolver_match.url_name
+    if (
+        request.method == "GET"
+        and route == "home"
+        and any(key in request.GET for key in ("q", "status", "project", "priority"))
+    ):
+        return redirect(reverse("index") + "?" + request.GET.urlencode())
     form = ProjectForm(request.POST if request.method == "POST" else None)
     runner_form = ProjectRunnerSettingsForm(
         request.POST if request.method == "POST" else None, prefix="runner"
@@ -47,18 +96,35 @@ def project_list(request):
             project = form.save()
             runner_form.save(project)
         messages.success(request, "Project created. You can now add work to it.")
-        return redirect("project_list")
+        return redirect(route)
     configuration = configuration_document()
     form_error = form_presentation_error(
         form, configuration
     ) or form_presentation_error(runner_form, configuration)
-    projects = [
-        present_project(project, configuration) for project in Project.objects.all()
-    ]
+    import_credential = import_credential_version()
+    projects = (
+        Project.objects.select_related("credential")
+        .defer("credential__encrypted_payload")
+        .annotate(
+            pending_count=Count(
+                "items",
+                filter=Q(
+                    items__status=QueueItem.Status.QUEUED,
+                    items__deleted_at__isnull=True,
+                ),
+            )
+        )
+    )
+    rows = []
+    for project in projects:
+        row = present_project(project, configuration)
+        row.edit_version = project_edit_version(project, import_credential)
+        rows.append(row)
     context = {
         "form": form,
         "runner_form": runner_form,
-        "projects": projects,
+        "projects": rows,
+        "queued_status": QueueItem.Status.QUEUED,
         "form_unavailable": form_error,
         "form_presentation_errors": (
             present_form_errors(form, runner_form, configuration) if form_error else []
@@ -69,21 +135,36 @@ def project_list(request):
     return response
 
 
+@require_POST
+def set_monitoring(request, pk):
+    states = request.POST.getlist("monitored")
+    if states not in (["on"], ["off"]):
+        return HttpResponseBadRequest("Choose whether to turn monitoring on or off.")
+    monitored = states == ["on"]
+    with transaction.atomic():
+        project = get_object_or_404(locked_projects(), pk=pk)
+        edit_version = project_edit_version(project, import_credential_version())
+        if request.POST.get("edit_version") != edit_version:
+            messages.error(
+                request,
+                "This monitoring change is out of date. Use the current project controls.",
+            )
+        elif project.monitored != monitored:
+            project.monitored = monitored
+            project.save(update_fields=["monitored", "updated_at"])
+            messages.success(
+                request, "Monitoring resumed." if monitored else "Monitoring paused."
+            )
+    return redirect("home")
+
+
 @require_http_methods(["GET", "POST"])
 def edit_project(request, pk):
     data = request.POST if request.method == "POST" else None
     with transaction.atomic():
-        projects = Project.objects.all()
-        if data is not None:
-            RunnerSettings.objects.get_or_create(pk=1)
-            RunnerSettings.objects.select_for_update().get(pk=1)
-            projects = projects.select_for_update()
+        projects = locked_projects() if data is not None else Project.objects.all()
         project = get_object_or_404(projects, pk=pk)
-        # Credential deletion can change monitoring and credential selection without updating the timestamp.
-        edit_version = (
-            f"{project.updated_at.isoformat()}:{int(project.monitored)}:"
-            f"{int(project.fix_issues)}:{project.credential_id}"
-        )
+        edit_version = project_edit_version(project, import_credential_version())
         if data is not None and data.get("edit_version") != edit_version:
             messages.error(
                 request,
