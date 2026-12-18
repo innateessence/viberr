@@ -821,7 +821,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         from work_queue.services import import_issue
         from work_queue.test_selection import source_issue
 
-        self.project.autonomous = True
+        self.project.monitored = self.project.fix_issues = True
         self.project.enabled_at = timezone.now() - timedelta(days=1)
         self.project.save()
         self.item.source = "github"

@@ -16,6 +16,9 @@ from projects.validators import normalize_repository_url, validate_branch
 from .models import MergeEvidence, QueueItem
 
 
+ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
+
+
 def claim_auto_sync(saved):
     now = timezone.now()
     cutoff = now - timedelta(seconds=saved.auto_sync_interval_seconds)
@@ -101,6 +104,17 @@ def verify_repository_authority(project, expected):
     )
 
 
+def verify_sync_lease(project, token):
+    if not project.issue_monitoring_enabled:
+        raise ValidationError(ISSUE_MONITORING_DISABLED)
+    if (
+        project.sync_lock_token != token
+        or not project.sync_lock_until
+        or project.sync_lock_until <= timezone.now()
+    ):
+        raise ValidationError("Project synchronization lease expired.")
+
+
 @transaction.atomic
 def accept_repository_observation(*, project, repository, expected):
     current = Project.all_objects.select_for_update().get(pk=project.pk)
@@ -139,12 +153,8 @@ def import_issue(
         return False
     if expected_authority is not None:
         verify_repository_authority(project, expected_authority)
-    if sync_lock_token is not None and (
-        project.sync_lock_token != sync_lock_token
-        or not project.sync_lock_until
-        or project.sync_lock_until <= timezone.now()
-    ):
-        raise ValidationError("Project synchronization lease expired.")
+    if sync_lock_token is not None:
+        verify_sync_lease(project, sync_lock_token)
     repository = normalize_repository_url(project.repository_url)
     identity = {"project": project, "issue_number": number}
     repository_id = metadata.get("repository_id") or project.github_repository_id
@@ -304,8 +314,8 @@ def source_wait_reason(item):
     if item.source == QueueItem.Source.MANUAL:
         return branch_wait_reason(item)
     project = item.project
-    if not project.autonomous:
-        return "Project autonomous execution is disabled."
+    if not project.issue_monitoring_enabled:
+        return ISSUE_MONITORING_DISABLED
     if item.issue_state != QueueItem.IssueState.OPEN:
         return "Issue is closed."
     if "vibearr:hold" in item.issue_labels:
@@ -656,6 +666,11 @@ def refresh_issue_for_launch(
         )
     if runner is not None:
         verify_active(owned_run(runner, run_id), claim_token)
+    if (
+        item.source == QueueItem.Source.GITHUB
+        and not item.project.issue_monitoring_enabled
+    ):
+        raise ValidationError(ISSUE_MONITORING_DISABLED)
     continuation = mode == "continuation"
     if mode is not None:
         from runner_control.native_services import native_policy, registered
@@ -801,6 +816,8 @@ def _apply_source_refresh(
             run.item = item
             authorize(run)
             return snapshot
+        if not project.issue_monitoring_enabled:
+            raise ValidationError(ISSUE_MONITORING_DISABLED)
         if (
             not repository
             or repository["repository_id"] != item.github_repository_id

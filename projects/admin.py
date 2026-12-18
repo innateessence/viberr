@@ -10,10 +10,11 @@ class ProjectAdmin(admin.ModelAdmin):
         "name",
         "repository_url",
         "base_branch",
-        "autonomous",
+        "monitored",
+        "fix_issues",
         "credential",
     )
     list_select_related = ("credential",)
-    list_filter = ("autonomous",)
+    list_filter = ("monitored", "fix_issues")
     search_fields = ("name", "repository_url")
-    readonly_fields = ("id", "created_at", "updated_at")
+    readonly_fields = ("id", "created_at", "updated_at", "monitored", "fix_issues")

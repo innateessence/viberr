@@ -18,7 +18,8 @@ class Project(models.Model):
     base_branch = models.CharField(
         max_length=200, blank=True, validators=[validate_branch]
     )
-    autonomous = models.BooleanField(default=False)
+    monitored = models.BooleanField(default=False)
+    fix_issues = models.BooleanField(default=False)
     github_repository_id = models.PositiveBigIntegerField(
         null=True, blank=True, editable=False
     )
@@ -48,17 +49,32 @@ class Project(models.Model):
         base_manager_name = "all_objects"
         default_manager_name = "objects"
 
+    _monitoring_fields = ("monitored", "fix_issues")
+
+    @property
+    def issue_monitoring_enabled(self):
+        return self.monitored and self.fix_issues
+
+    def _remember_monitoring_fields(self, fields):
+        loaded = getattr(self, "_loaded_monitoring", {})
+        for field in self._monitoring_fields:
+            if fields is None or field in fields:
+                loaded[field] = getattr(self, field)
+        self._loaded_monitoring = loaded
+
     @classmethod
     def from_db(cls, db, field_names, values):
         instance = super().from_db(db, field_names, values)
         if "repository_url" in field_names:
             instance._loaded_repository_url = instance.repository_url
+        instance._remember_monitoring_fields(field_names)
         return instance
 
     def refresh_from_db(self, using=None, fields=None):
         super().refresh_from_db(using=using, fields=fields)
         if fields is None or "repository_url" in fields:
             self._loaded_repository_url = self.repository_url
+        self._remember_monitoring_fields(fields)
 
     def clean(self):
         super().clean()
@@ -98,6 +114,9 @@ class Project(models.Model):
     def save(self, *args, **kwargs):
         from runner_control.settings_models import RunnerSettings
 
+        fields = kwargs.get("update_fields")
+        if fields is not None:
+            fields = kwargs["update_fields"] = frozenset(fields)
         with transaction.atomic():
             RunnerSettings.objects.get_or_create(pk=1)
             RunnerSettings.objects.select_for_update().get(pk=1)
@@ -112,6 +131,12 @@ class Project(models.Model):
                 )
                 if unchanged_url:
                     self.repository_url = previous.repository_url
+                if fields is None:
+                    for field, loaded in getattr(
+                        self, "_loaded_monitoring", {}
+                    ).items():
+                        if getattr(self, field) == loaded:
+                            setattr(self, field, getattr(previous, field))
                 for field in self._meta.concrete_fields:
                     managed = field.name.startswith(
                         ("github_", "sync_")
@@ -129,14 +154,33 @@ class Project(models.Model):
                         }
                     )
             self.full_clean()
-            if self.autonomous and not self.enabled_at:
+            monitoring_enabled = self.issue_monitoring_enabled
+            if previous and fields is not None:
+                monitored = (
+                    self.monitored if "monitored" in fields else previous.monitored
+                )
+                fix_issues = (
+                    self.fix_issues if "fix_issues" in fields else previous.fix_issues
+                )
+                monitoring_enabled = monitored and fix_issues
+            if monitoring_enabled and not self.enabled_at:
                 self.enabled_at = timezone.now()
-                if kwargs.get("update_fields") is not None:
-                    kwargs["update_fields"] = set(kwargs["update_fields"]) | {
-                        "enabled_at"
+                if fields is not None:
+                    kwargs["update_fields"] = fields | {"enabled_at"}
+            if (
+                previous
+                and previous.issue_monitoring_enabled
+                and not monitoring_enabled
+            ):
+                self.sync_lock_token = self.sync_lock_until = None
+                if fields is not None:
+                    kwargs["update_fields"] = fields | {
+                        "sync_lock_token",
+                        "sync_lock_until",
                     }
             result = super().save(*args, **kwargs)
             self._loaded_repository_url = self.repository_url
+            self._remember_monitoring_fields(fields)
             return result
 
     def __str__(self):

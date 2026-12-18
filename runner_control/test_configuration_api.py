@@ -58,6 +58,8 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         )
 
     def test_claim_saves_effective_snapshot_atomically(self):
+        self.project.monitored = self.project.fix_issues = True
+        self.project.save()
         item = enqueue_item(project=self.project, title="Configured task")
         revision = configuration_document()["revision"]
         response = self.claim(revision)
@@ -69,6 +71,11 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
             "implementation-model",
         )
         self.assertFalse(run.configuration_snapshot["execution_ready"])
+        self.assertTrue(run.configuration_snapshot["monitored"])
+        self.assertTrue(run.configuration_snapshot["fix_issues"])
+        self.assertTrue(run.configuration_snapshot["autonomous"])
+        self.project.monitored = False
+        self.project.save(update_fields=["monitored"])
         saved = RunnerSettings.objects.get(pk=1)
         saved.implementation_model = "future-model"
         saved.save()
@@ -77,6 +84,28 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
             run.configuration_snapshot["effective"]["implementation_model"],
             "implementation-model",
         )
+        self.assertTrue(run.configuration_snapshot["monitored"])
+
+    def test_each_monitoring_switch_invalidates_previous_configuration_revision(self):
+        item = enqueue_item(
+            project=self.project, title="Wait for current configuration"
+        )
+        original = configuration_document()
+        self.project.monitored = True
+        self.project.save(update_fields=["monitored"])
+        monitored = configuration_document()
+        self.assertNotEqual(original["revision"], monitored["revision"])
+        self.assertFalse(monitored["projects"][0]["autonomous"])
+        self.assertEqual(self.claim(original["revision"]).status_code, 400)
+
+        self.project.fix_issues = True
+        self.project.save(update_fields=["fix_issues"])
+        fixing = configuration_document()
+        self.assertNotEqual(monitored["revision"], fixing["revision"])
+        self.assertTrue(fixing["projects"][0]["autonomous"])
+        self.assertEqual(self.claim(monitored["revision"]).status_code, 400)
+        item.refresh_from_db()
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
 
     def test_stale_preflight_never_claims_item_or_creates_run(self):
         item = enqueue_item(project=self.project, title="Wait for preflight")

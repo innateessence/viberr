@@ -19,7 +19,9 @@ class ManualSyncTests(TestCase):
 
     def test_post_enqueues_durable_manual_job(self):
         response = self.client.post(reverse("sync_issues"), follow=True)
-        self.assertContains(response, "Issue sync queued for all autonomous projects.")
+        self.assertContains(
+            response, "Issue sync queued for projects with Monitored and Fix issues on."
+        )
         self.assertFalse(ImportJob.objects.get().scheduled)
 
     def test_repeated_click_does_not_duplicate_pending_job(self):
@@ -54,7 +56,19 @@ class ManualSyncTests(TestCase):
             "repository_url": repository,
             "default_branch": "main",
         }
-        Project.objects.create(name="Auto", repository_url=repository, autonomous=True)
+        Project.objects.create(
+            name="Auto", repository_url=repository, monitored=True, fix_issues=True
+        )
+        Project.objects.create(
+            name="Paused",
+            repository_url="https://github.com/example/paused",
+            fix_issues=True,
+        )
+        Project.objects.create(
+            name="Monitored without fixes",
+            repository_url="https://github.com/example/no-fixes",
+            monitored=True,
+        )
         credential = Credential(name="Sync access", provider="github", kind="token")
         credential.set_secret("private-sync-token")
         credential.save()
@@ -75,3 +89,4 @@ class ManualSyncTests(TestCase):
         self.assertEqual(response.context["items"], [])
         self.assertEqual(response.context["queue_total"], 0)
         self.assertEqual(QueueItem.objects.get().status, QueueItem.Status.CLOSED)
+        self.assertEqual(metadata.call_count, 2)

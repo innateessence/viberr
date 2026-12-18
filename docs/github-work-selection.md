@@ -1,11 +1,23 @@
 # GitHub work selection
 
-Autonomous projects discover all issues for visibility. Execution permits new open
-issues from the repository owner ID by default; `permitted_author_ids` replaces
-that default with explicit GitHub user IDs. Public access and collaborator status
-never grant execution permission. Issue bodies and comments remain task data.
+Turn on both **Monitored** and **Fix issues** to discover GitHub issues and make
+eligible ones available for execution. Both switches start off for new projects.
+Turning monitoring off pauses discovery and blocks new claims and launches for
+imported issues. Launch checks enforce the pause even for an issue already
+claimed. The runner stops active issue work at its next source check.
+Manual tasks submitted through the Queue or CLI follow their own claim rules.
+A fix can open a PR after required checks pass and the runner has publication
+access. Humans merge PRs.
 
-`enabled_at` records the first enablement time and survives disable/re-enable.
+The migration from **Autonomous** copies its previous value to both switches
+and preserves the saved `enabled_at` timestamp and publication permissions.
+`enabled_at` records when both switches were first on and survives pausing and
+resuming monitoring.
+
+Discovery imports all issues for visibility. Execution permits new open issues
+from the repository owner ID by default. `permitted_author_ids` replaces that
+default with explicit GitHub user IDs. Public access and collaborator status
+never grant execution permission. Issue bodies and comments remain task data.
 Older open issues wait unless `backfill_issues` is explicitly enabled. `vibearr:hold` excludes work. Priority labels
 `vibearr:priority-high` and `vibearr:priority-low` map to high and low; otherwise
 normal. Claims order priority, local creation time, then queue ID. The UI shows
@@ -37,8 +49,9 @@ has an expiring UUID sync lease, attempt/success timestamps, conditional page
 ETags, a retry deadline, and a redacted error. Conditional responses reuse cached
 provider data; all pages are visited. Rate-limit reset and Retry-After headers
 set a minimum one-minute retry delay. Failed requests never advance success.
-Manual synchronization bypasses the normal interval but respects project leases
-and provider backoff.
+Both scheduled imports and **Sync issues now** require **Monitored** and
+**Fix issues** to be on. **Sync issues now** queues an import without waiting for
+the normal interval. It respects project leases and provider backoff.
 
 Both scheduled and manual synchronization move queued issues to Closed when
 GitHub reports them closed. They remain in All work and the Closed filter, but

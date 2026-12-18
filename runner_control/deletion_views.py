@@ -132,7 +132,7 @@ def credential(request, credential_id):
         kind="credential",
         saved=saved,
         cancel="credential_list",
-        description="Remove this credential from saved credentials and all current selections. Affected coding runners are disabled and paused; projects using it for issue imports have automatic imports disabled. Preflight grants are removed. Active work must be stopped first. Encrypted material needed to redact retained run history is preserved with access revoked; otherwise the secret and its saved versions are erased. This does not revoke the credential at its provider.",
+        description="Remove this credential from saved credentials and all current selections. Affected coding runners are disabled and paused. Monitoring pauses for projects using this credential for issue imports. Preflight grants are removed. Active work must be stopped first. Encrypted material needed to redact retained run history is preserved with access revoked; otherwise the secret and its saved versions are erased. This does not revoke the credential at its provider.",
         action=lambda: deletion.delete_credential(saved.pk),
     )
 
@@ -147,7 +147,7 @@ def project(request, pk):
         kind="project",
         saved=saved,
         cancel="project_list",
-        description=f"Delete this project and remove its {count} work items from the queue. Automatic imports stop. Run history and the records it needs are retained. Stop and reconcile any running work first. The remote repository and its issues are unchanged.",
+        description=f"Delete this project and remove its {count} work items from the queue. Monitoring stops. Run history and the records it needs are retained. Stop and reconcile any running work first. The remote repository and its issues are unchanged.",
         action=lambda: deletion.delete_project(saved.pk),
     )
 

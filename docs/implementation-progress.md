@@ -8,7 +8,7 @@ Live acceptance and deployment remain separate.
 | MR | Scope | Needs | Status | Branch |
 | --- | --- | --- | --- | --- |
 | 01 | Simplify Coding Runners | — | Done | `feature/mr-01-runner-settings` |
-| 02 | Separate monitoring from issue fixes | — | Pending | — |
+| 02 | Separate monitoring from issue fixes | — | Done | `feature/mr-02-monitoring` |
 | 03 | Make Projects the home screen | 02 | Pending | — |
 | 04 | Select actionable issues | 02 | Pending | — |
 | 05 | Track and limit outgoing PRs | 04 | Pending | — |
@@ -38,6 +38,23 @@ and [desktop](screenshots/runner-settings/runner-edit-desktop.png).
 Sol approved after the settings lock and invalid policy fallback fixes.
 Astra approved the complete change and browser evidence.
 
+### MR 02 · Separate project monitoring from issue fixes
+
+Apply `projects.0002_project_monitoring` to copy Autonomous into both settings.
+Keep first enablement, manual work and existing publication rights unchanged.
+Both controls default off. Pausing blocks new claims and the next source check.
+Use Projects for edits. Django admin displays these two settings read-only.
+
+Docker passed 1,030 application tests, including migrations and concurrent
+claims. The final copy passed 204 focused tests, Black, Ruff, mypy, migration
+drift, Django and two-tab Chromium checks on
+[mobile](screenshots/monitoring/project-create-mobile.png) and
+[desktop](screenshots/monitoring/project-list-desktop.png).
+
+Sol approved after stale-edit, pagination, partial-save and copy fixes.
+Astra approved the final diff and browser evidence. A sync page taking over
+ten minutes can expire its lease and be replayed on the next poll.
+
 ## Handoff
 
-Next is MR 02. Preserve the existing Compose port change outside the branch.
+Next is MR 03. Keep the local Compose edit out of the stack.
