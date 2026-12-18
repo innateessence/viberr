@@ -86,6 +86,8 @@ class Resources:
 
 
 class Native:
+    read_only = False
+
     def __init__(self, journal, clock, *, state=None):
         self.journal, self.clock = journal, clock
         self.run_id = str(uuid4()) if state is None else state["native"]["run_id"]

@@ -8,7 +8,7 @@ import sys
 
 from .integrated_profiles import VERSIONS
 from .managed_login import install_login
-from .private_review_task import private_review_requested, review_stdin
+from .private_review_task import private_stdin, private_workflow
 
 
 CODEX_DISABLED = (
@@ -111,12 +111,13 @@ def command(provider, model, home, *, factory_role=None, private_review=False):
     )
 
 
-def private_review_invocation(provider, model, home, context, source):
+def private_invocation(provider, model, home, context, source):
     role = os.environ.get("VIBEARR_FACTORY_ROLE")
-    if not private_review_requested(context, role):
-        raise ValueError("Private review context is required.")
-    prompt = review_stdin(source)
-    directory = home / "private-review"
+    workflow = private_workflow(context, role)
+    if workflow is None:
+        raise ValueError("Private reviewer context is required.")
+    prompt = private_stdin(source, workflow)
+    directory = home / f"private-{workflow}"
     directory.mkdir(mode=0o700)
     arguments = command(provider, model, home, factory_role=role, private_review=True)
     return arguments, prompt, directory
@@ -125,9 +126,7 @@ def private_review_invocation(provider, model, home, context, source):
 def main():
     context_path = Path(os.environ["VIBEARR_CONTEXT"])
     context = json.loads(context_path.read_bytes())
-    private_review = private_review_requested(
-        context, os.environ.get("VIBEARR_FACTORY_ROLE")
-    )
+    workflow = private_workflow(context, os.environ.get("VIBEARR_FACTORY_ROLE"))
     provider, model = context["adapter"], context["model"]
     if (
         provider not in VERSIONS
@@ -181,8 +180,8 @@ def main():
             VIBEARR_POSTGRES_USER="task",
             VIBEARR_POSTGRES_PASSWORD=database.password or "",
         )
-    if private_review:
-        arguments, prompt, directory = private_review_invocation(
+    if workflow is not None:
+        arguments, prompt, directory = private_invocation(
             provider, model, home, context, context_path.with_name("source.tar")
         )
     else:

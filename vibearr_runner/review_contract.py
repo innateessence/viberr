@@ -6,7 +6,10 @@ import re
 from vibearr_executor.artifacts import pack, safe_path
 from vibearr_executor.compact_profiles import profiles
 from vibearr_executor.contracts import Rejected, canonical
-from vibearr_executor.private_review_task import REVIEW_CHECKS
+from vibearr_executor.private_review_task import (
+    REVIEW_CHECKS,
+    private_isolation_qualified,
+)
 from vibearr_executor.private_review_task import REVIEW_PROMPT as REVIEW_PROMPT
 
 from .native_conformance import validate_role_binding
@@ -52,13 +55,6 @@ PROOF_FIELDS = {
     "passed",
     "checks",
     "proof_digest",
-}
-PROFILE_CHECKS = {
-    "control_paths_denied",
-    "credentials_scoped",
-    "descendants_terminated",
-    "private_review_no_execution",
-    "source_write_denied",
 }
 FILE_STATUSES = ("added", "modified", "removed", "renamed")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -123,8 +119,9 @@ def validate_review_identity(pull):
     return dict(pull)
 
 
-def validate_review_profile(profile):
-    message = "Review requires a qualified read-only reviewer-code worker profile."
+def validate_review_profile(profile, *, analysis=False):
+    workflow = "Analysis" if analysis else "Review"
+    message = f"{workflow} requires a qualified read-only reviewer-code worker profile."
     if (
         not isinstance(profile, dict)
         or set(profile) != PROFILE_FIELDS
@@ -134,12 +131,7 @@ def validate_review_profile(profile):
     proof = profile["qualification"]
     if not isinstance(proof, dict) or set(proof) != PROOF_FIELDS:
         raise ReviewContractError(message)
-    checks = proof["checks"]
-    if (
-        not isinstance(checks, dict)
-        or set(checks) != PROFILE_CHECKS
-        or any(value is not True for value in checks.values())
-    ):
+    if not private_isolation_qualified(proof["checks"], analysis=analysis):
         raise ReviewContractError(message)
     try:
         selected = validate_role_binding(

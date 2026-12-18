@@ -306,6 +306,15 @@ def project_configuration(project, defaults, overrides, credentials):
     effective["execution_policy"] = policy.to_data()
     checks = ValidationChecks.from_policy(policy.validation_profile)
     checks_supported = checks != ValidationChecks.UNSUPPORTED
+    analysis_errors = list(review_errors)
+    if project.validation_profile != ValidationChecks.STDLIB:
+        analysis_errors.append(
+            {
+                "field": "validation_profile",
+                "code": "unsupported_analysis_checks",
+                "message": "Private analysis requires the Python 3.12 unittest checks.",
+            }
+        )
     if policy.delivery_mode == "merge":
         errors.append(
             {
@@ -314,6 +323,7 @@ def project_configuration(project, defaults, overrides, credentials):
                 "message": "Automatic merge is disabled; select pull-request delivery for human review.",
             }
         )
+        analysis_errors.append(errors[-1])
     if not checks_supported:
         errors = [
             {
@@ -349,6 +359,10 @@ def project_configuration(project, defaults, overrides, credentials):
         "review_errors": review_errors,
         "review_dispatch_available": project.review_monitoring_enabled
         and not review_errors,
+        "analyze_project": project.analyze_project,
+        "analysis_errors": analysis_errors,
+        "analysis_dispatch_available": project.analysis_monitoring_enabled
+        and not analysis_errors,
         "source_policy": {
             "repository_id": project.github_repository_id,
             "owner_id": project.github_owner_id,
@@ -367,7 +381,9 @@ def project_configuration(project, defaults, overrides, credentials):
         "execution_ready": False,
         "native_dispatch_available": checks_supported
         and fork_valid
-        and not (project.review_prs and not project.fix_issues),
+        and not (
+            (project.review_prs or project.analyze_project) and not project.fix_issues
+        ),
     }
 
 
@@ -431,7 +447,9 @@ def _configuration_document(saved):
             if field.endswith("credential_id") and effective[field]
         )
         if not (
-            project["native_dispatch_available"] or project["review_dispatch_available"]
+            project["native_dispatch_available"]
+            or project["review_dispatch_available"]
+            or project["analysis_dispatch_available"]
         ):
             continue
         for stage in ("implementation",):
@@ -504,7 +522,7 @@ def effective_project_configuration(project, runner=None):
 
 
 def locked_configuration_snapshot(
-    project, expected_revision, runner=None, *, review=False
+    project, expected_revision, runner=None, *, review=False, analysis=False
 ):
     # The caller owns the claim transaction; configuration writers share this lock.
     RunnerSettings.objects.get_or_create(pk=1)
@@ -520,18 +538,19 @@ def locked_configuration_snapshot(
     effective = next(
         entry for entry in document["projects"] if entry["project_id"] == project.pk
     )
-    errors = effective["review_errors"] if review else effective["errors"]
-    dispatch = (
-        effective["review_dispatch_available"]
-        if review
-        else effective["native_dispatch_available"]
-    )
+    mode = "analysis" if analysis else "review" if review else "native"
+    errors = effective[f"{mode}_errors" if mode != "native" else "errors"]
+    dispatch = effective[f"{mode}_dispatch_available"]
     if errors or not dispatch:
         raise ValidationError(
             {
                 "configuration": [error["message"] for error in errors]
                 or ["Project workflow is unavailable."]
             }
+        )
+    if analysis:
+        return document["revision"], analysis_configuration_snapshot(
+            document, effective
         )
     if review:
         snapshot = review_configuration_snapshot(document, effective)
@@ -589,6 +608,14 @@ def review_configuration_snapshot(document, project):
             )
         },
     }
+
+
+def analysis_configuration_snapshot(document, project):
+    snapshot = review_configuration_snapshot(document, project)
+    snapshot["global"]["validation_timeout_seconds"] = document["global"][
+        "validation_timeout_seconds"
+    ]
+    return snapshot
 
 
 def review_feedback_snapshot(document, configuration, project):

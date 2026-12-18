@@ -48,11 +48,12 @@
           </form>
           <span class="cell-note">Fix issues {{ project.fix_issues|yesno:"on,off" }}</span>
           <span class="cell-note">Review PRs {{ project.review_prs|yesno:"on,off" }}</span>
+          {% if project.analyze_project %}<span class="cell-note">Private analysis {{ project.monitored|yesno:"on,paused" }}</span>{% endif %}
         </td>
         <td role="cell">
           <span class="project-cell-label" aria-hidden="true">Automatic publication</span>
           {% if project.native_issue_work_available %}Pull requests if authorized{% else %}No automatic PRs{% endif %}
-          {% if project.fix_issues or not project.review_prs %}
+          {% if project.fix_issues or not project.review_prs and not project.analyze_project %}
           <span class="cell-note">{{ project.checks_label }}</span>
           <span class="cell-note">Limit of {{ project.max_open_prs }} open Vibearr PR{{ project.max_open_prs|pluralize }}</span>
           {% endif %}
@@ -65,6 +66,7 @@
           {% if project.sync_success_at %}<time datetime="{{ project.sync_success_at|date:'c' }}">{{ project.sync_success_at|date:"M j, H:i T" }}</time>{% else %}Never{% endif %}
           {% if project.sync_attempt_at %}{% if not project.sync_success_at or project.sync_attempt_at > project.sync_success_at %}<span class="cell-note">Attempted <time datetime="{{ project.sync_attempt_at|date:'c' }}">{{ project.sync_attempt_at|date:"M j, H:i T" }}</time></span>{% endif %}{% endif %}
           {% if project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}
+          {% if project.analysis_sync_wait %}<p class="field-hint" role="status">{{ project.analysis_sync_wait }}</p>{% endif %}
         </td>
         <td role="cell">
           <span class="project-cell-label" aria-hidden="true">Work</span>

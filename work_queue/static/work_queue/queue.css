@@ -271,6 +271,8 @@ details[open]:not(.item-details):not(.add-panel) > summary { margin-bottom: 16px
 .finding-history { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; }
 .finding { padding: 14px 16px; border-top: 1px solid var(--border); }
 .finding-location h4 { min-width: 0; margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.finding-location .analysis-location { min-width: 0; margin: 0; font-size: 14px; font-weight: 600; }
+.analysis-location, .analysis-revision dd, .finding-revision { overflow-wrap: anywhere; }
 .finding-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; margin: 12px 0; font-size: 13px; line-height: 1.6; }
 .finding-details dt { color: var(--muted); font-weight: 600; }
 .finding-details dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -334,6 +336,7 @@ details[open]:not(.item-details):not(.add-panel) > summary { margin-bottom: 16px
   .finding-filter select { flex: 1 1 0; }
   .finding-details { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .finding-details dd + dt { margin-top: 6px; }
+  .queue-table .analysis-wait { max-width: min(175px, 50vw); white-space: normal; }
   .table-footer span { display: none; }
 }
 @media (forced-colors: active) {

@@ -98,7 +98,7 @@ completed work and skipped items.
 The current app imports issues, accepts manual tasks through the UI and CLI,
 and implements the [issue-to-PR workflow](software-factory-plan.md).
 Projects is the home screen, with monitoring controls, sync history and links
-to project work in Queue and current PR findings.
+to project work in Queue and current private findings.
 [Runner settings](runner-settings.md) cover providers, accounts, schedules
 and budgets. The [four Docker services](architecture.md) handle the UI,
 storage, scheduling and isolated execution. Integrations include Codex,
@@ -111,6 +111,10 @@ read the recorded diff and relevant source in isolation. They can run on project
 without coding checks or publication access. Open **History** to see the report.
 Optional [GitHub feedback](runner-settings.md#optional-github-review-feedback)
 requires the separately selected publication credential.
-See the [MR roadmap](project-monitoring-plan.md) for scheduled project analysis
-and automatic issue filing, and [release status](plan-status.md) for live
-execution requirements.
+
+[Private project analysis](runner-settings.md#private-project-analysis) can scan
+the base branch of a preconfigured, monitored Python project. History keeps
+each sampled revision and its result. Findings shows current reports with
+pinned code citations and a verification status. The project editor and GitHub
+issue filing for analysis are planned for a later release. See the
+[MR roadmap](project-monitoring-plan.md) and [release status](plan-status.md).

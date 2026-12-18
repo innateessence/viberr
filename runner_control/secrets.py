@@ -8,11 +8,11 @@ from credentials.models import Credential, RunnerPreflightGrant
 from vibearr_app.api import read_body, string_field
 from work_queue.models import QueueItem
 
+from .api import run_response
 from .auth import runner_api_view
 from .configuration import configuration_document
 from .services import (
-    RunConflict,
-    RunNotFound,
+    is_analysis_run,
     lock_controller,
     owned_run,
     uuid_field,
@@ -89,6 +89,9 @@ def selected_reference(data, runner, document):
     )
     if review and (reconciliation or purpose != "implementation"):
         unavailable("Private review grants permit the implementation purpose only.")
+    analysis = is_analysis_run(run)
+    if analysis and (reconciliation or purpose != "implementation"):
+        unavailable("Private analysis grants permit the implementation purpose only.")
     if reconciliation:
         from .native_services import registered
 
@@ -120,17 +123,25 @@ def selected_reference(data, runner, document):
         unavailable(
             "The run credential selection changed; stop and reconcile configuration."
         )
-    review_only = (
-        not review and project.get("review_prs") and not project.get("fix_issues")
+    private_only = (
+        not (review or analysis)
+        and (project.get("review_prs") or project.get("analyze_project"))
+        and not project.get("fix_issues")
     )
-    if review_only:
+    if private_only:
         if not reconciliation:
-            unavailable("This project is configured for private reviews only.")
+            unavailable(
+                "This project is configured for private analysis only."
+                if project.get("analyze_project")
+                else "This project is configured for private reviews only."
+            )
         if not run.evidence.filter(
             kind="native_intent", payload__kind="delivery"
         ).exists():
             unavailable(
-                "A review-only project can reconcile only its original registered publication."
+                "An analysis-only project can reconcile only its original registered publication."
+                if project.get("analyze_project")
+                else "A review-only project can reconcile only its original registered publication."
             )
     backend = (
         effective.get(f"{purpose}_backend") if purpose == "implementation" else "github"
@@ -142,7 +153,7 @@ def selected_reference(data, runner, document):
         unavailable(
             "The run backend selection changed; stop and reconcile configuration."
         )
-    return reference, backend, run, review_only and reconciliation
+    return reference, backend, run, private_only and reconciliation
 
 
 def validate_credential(credential, backend):
@@ -209,7 +220,14 @@ def secret_document(data, runner):
         validate_credential(credential, backend)
         if pin_reconciliation_version:
             verify_run_credential_version(run, credential)
-        if data["scope"] == "run" and (
+        if data["scope"] == "run" and is_analysis_run(run):
+            from .analysis_authority import authorize_analysis
+            from .native_services import lock_scope
+
+            run, document = lock_scope(run, uuid_field(data, "claim_token"))
+            authorize_analysis(run, document)
+            verify_run_credential_version(run, credential)
+        elif data["scope"] == "run" and (
             run.item.source == QueueItem.Source.PULL
             or "review" in run.configuration_snapshot
         ):
@@ -252,6 +270,19 @@ def review_source_credential(run, document):
 
 
 @sensitive_variables()
+def analysis_source_credential(run, document):
+    """Open the selected GitHub read token for app-side source access."""
+    from .analysis_authority import authorize_analysis
+
+    authorize_analysis(run, document)
+    reference = run.configuration_snapshot["effective"]["issue_credential_id"]
+    credential = Credential.objects.select_for_update().filter(pk=reference).first()
+    validate_credential(credential, Credential.Provider.GITHUB)
+    verify_run_credential_version(run, credential)
+    return credential_document(credential)
+
+
+@sensitive_variables()
 def issue_source_credential(runner, run_id, claim_token):
     return secret_document(
         {
@@ -280,9 +311,6 @@ def selected_secret(request):
             "purpose",
         ],
     )
-    try:
-        return JsonResponse(secret_document(data, request.runner_identity))
-    except RunNotFound:
-        return JsonResponse({"error": "Run not found."}, status=404)
-    except RunConflict as exc:
-        return JsonResponse({"error": str(exc)}, status=409)
+    return run_response(
+        lambda: JsonResponse(secret_document(data, request.runner_identity))
+    )

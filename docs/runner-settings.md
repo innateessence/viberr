@@ -151,6 +151,45 @@ resends the exact result it already has and skips the GitHub lookup. Otherwise
 it restarts feedback preparation and uses a read-only GitHub lookup for any
 reserved submission. If delivery remains uncertain, check the upstream PR.
 
+## Private project analysis
+
+Private project analysis is available for preconfigured, monitored projects
+with explicit **Python 3.12 unittest** checks. Scheduled sync uses the configured
+base branch or the confirmed default branch. It queues at most one scan claim
+per project per UTC day. New scans share the reviewer's implementation account,
+model, release qualification, schedule, reserve and single active slot. The app
+uses GitHub read access to fetch the pinned source. An explicit GitHub rate limit
+stops the current scan. Other transient source-read failures can be retried
+within the read deadline. Reports stay in Vibearr.
+
+A scan rotates through a sample of up to eight Python application files, each
+up to 64 KiB and up to 384 KiB total. Tests and common vendor and dependency
+paths are outside that sample. The source reader requires a complete GitHub
+tree within 20,000 entries and a 4 MiB response. The reviewer can report one
+candidate. A clean scan records the result for its sample in History.
+
+**Reproduced crash** means the isolated, installed check read a supported
+calculation from the pinned source, passed on its control input and observed
+the reported error twice at that calculation. It supports division-by-zero
+and index errors in a module containing only simple, unannotated top-level
+formula functions, with optional module and function docstrings. Each function
+has a single return expression. Supported formulas calculate a mean, divide two
+numeric values or return the first or last element of a numeric list. Imports,
+decorators and other statements fall outside the supported subset. The check
+reads the expression as data and evaluates it with its own fixed operations.
+The result establishes the fault in that calculation. End-to-end behavior still
+requires a separate application check. Unsupported cases and failed reproductions
+remain **Unverified crash**. If a usage reserve blocks starting the optional check,
+the scan saves the private crash report as unverified. Performance claims remain
+**Unmeasured optimization**. Sensitive reports withhold details and skip the check.
+
+**History** keeps each attempt pinned to its recorded branch and commit.
+**Findings** considers up to ten reports with findings for the last reconciled
+base-branch commit per project, with reproduced crashes first. A clean scan of
+another sample leaves earlier findings for that commit visible. Dismiss hides the same
+finding on later scans, including after a commit change. Use the source link
+to inspect the exact cited line.
+
 ## Repository and runner settings
 
 `GET /api/v1/projects/` exposes the saved selection as `validation_profile`.
