@@ -4,7 +4,7 @@
 {% block heading %}
 <section class="page-heading" aria-labelledby="page-title">
   <div><h1 id="page-title">Queue</h1><p class="subtitle">Manage work across your projects.</p></div>
-  <div class="heading-actions"><span class="queue-total">{{ queue_count }} executable · {{ queue_total }} queued total</span><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add work item</a></div>
+  <div class="heading-actions"><span class="queue-total">{{ queue_count }} eligible · {{ queue_total }} queued total</span><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add work item</a></div>
 </section>
 {% endblock %}
 {% block content %}
@@ -47,11 +47,10 @@
       <thead><tr><th scope="col">Status</th><th scope="col" class="title-column">Work item</th><th scope="col">Project</th><th scope="col">Priority</th><th scope="col">Added</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>{% for item in items %}
         <tr>
-          <td><span class="status-pill status-{{ item.status }}">{{ item.get_status_display }}</span>{% if item.waiting_reason %}<span class="cell-note warning-text">Waiting</span>{% endif %}</td>
+          <td><span class="status-pill status-{{ item.status }}">{{ item.get_status_display }}</span>{% if item.waiting_reason or item.runner_wait_reason %}<span class="cell-note warning-text">Waiting</span>{% endif %}</td>
           <td>
             <details class="item-details"><summary>{{ item.title }}</summary><div class="task-context">
               {% if item.instructions %}<p class="item-instructions">{{ item.instructions }}</p>{% else %}<p class="field-hint">No instructions provided.</p>{% endif %}
-              {% if item.waiting_reason %}<p class="notice notice-warning" role="status">{{ item.waiting_reason }}</p>{% endif %}
               {% if item.error_summary %}<p class="field-error">{{ item.error_summary }}</p>{% endif %}
               {% if item.branch_name %}<p class="field-hint">Branch: <code>{{ item.branch_name }}</code></p>{% endif %}
               {% if item.latest_run_id %}<p><a href="{% url 'runner_plan_detail' item.latest_run_id %}">View latest attempt and controls →</a></p>{% endif %}
@@ -59,6 +58,8 @@
             </div></details>
             <span class="cell-note">{% if item.issue_number %}<a href="{{ item.issue_repository|slice:':-4' }}/issues/{{ item.issue_number }}" target="_blank" rel="noopener noreferrer">{{ item.get_source_display }} #{{ item.issue_number }}</a> · {{ item.get_issue_state_display }}{% else %}{{ item.get_source_display }} · #{{ item.pk }}{% endif %}</span>
             {% if item.followup_number %}<span class="cell-note">{% if item.result_url %}<a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">Repair PR #{{ item.followup_number }}</a>{% else %}Repair PR #{{ item.followup_number }}{% endif %} · {{ item.followup_label }}</span>{% endif %}
+            {% if item.waiting_reason %}<span class="cell-note warning-text">{{ item.waiting_reason }}</span>{% endif %}
+            {% if item.runner_wait_reason %}<span class="cell-note warning-text">Runner wait · {{ item.runner_wait_reason }}</span>{% endif %}
           </td>
           <td><a href="{{ item.project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ item.project.name }}</a></td>
           <td><span class="priority priority-{{ item.priority }}" aria-label="{{ item.get_priority_display }} priority">{{ item.get_priority_display }}<span class="sr-only"> priority</span></span></td>
@@ -68,7 +69,7 @@
       {% endfor %}</tbody>
     </table>
   </div>
-  <div class="table-footer">{{ items|length }} work item{{ items|length|pluralize }}<span>Expand a title for instructions and run details</span></div>
+  <div class="table-footer">{{ items|length }} work item{{ items|length|pluralize }}<span>{% if mixed_runner_waits %}<a href="{% url 'runner_system' %}">See runner waits in System</a>{% else %}Expand a title for instructions and run details{% endif %}</span></div>
   {% else %}
   <div class="empty-state">
     {% include "_icon.html" with name="queue" %}
@@ -77,5 +78,5 @@
   </div>
   {% endif %}
 </section>
-<p class="page-note">Eligible work runs high, normal, then low priority, oldest first within each priority. Held issues and unmet dependencies wait here. Configure automatic issue imports in <a href="{% url 'api_settings' %}">Settings</a>.</p>
+<p class="page-note">Eligibility reflects task and project rules. Runner waits reflect current availability. Eligible work runs high, normal, then low priority. Within each priority, verified PR follow-ups go first and projects take turns. Configure automatic issue imports in <a href="{% url 'api_settings' %}">Settings</a>.</p>
 {% endblock %}

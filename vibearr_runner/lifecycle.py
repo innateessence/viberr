@@ -23,12 +23,16 @@ class Lifecycle:
             self._native_engine = NativeLifecycle(self)
         return self._native_engine
 
-    def ready(self, configuration, state=None):
+    def ready(
+        self, configuration, state=None, *, dispatch_checkpoint=lambda **_: False
+    ):
         if state is None:
             return False
         try:
             engine = self.native_engine()
-            allowed = engine.ready(configuration, state)
+            allowed = engine.ready(
+                configuration, state, dispatch_checkpoint=dispatch_checkpoint
+            )
             self.claim_project_ids = engine.ready_projects
             self.claim_manual_only = engine.preflight.manual_only
             return allowed
@@ -36,6 +40,13 @@ class Lifecycle:
             state["native_readiness_error"] = str(exc)[:500]
             self.journal.save(state)
             return False
+
+    def settle_preflight(self, configuration, state, *, dispatch_checkpoint):
+        data = state["native_preflight"]
+        if any(entry.get("pending") for entry in data.get("accounts", {}).values()):
+            self.native_engine().preflight.settle_pending(
+                data, state, configuration, dispatch_checkpoint=dispatch_checkpoint
+            )
 
     def suspend_owned(self, state, *, ownership_lost=False):
         from .native_resources import suspend_owned

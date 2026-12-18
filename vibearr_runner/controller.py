@@ -32,6 +32,24 @@ def processing_configuration(configuration):
     return configuration
 
 
+def budget_edit_only(previous, current):
+    previous_controls = previous["global"]
+    old_budget = previous_controls.get("token_budget")
+    new_budget = current["global"].get("token_budget")
+    return (
+        old_budget is not None
+        and new_budget is not None
+        and old_budget["id"] == new_budget["id"]
+        and old_budget != new_budget
+        and {
+            **previous,
+            "revision": current["revision"],
+            "global": {**previous_controls, "token_budget": new_budget},
+        }
+        == current
+    )
+
+
 class Controller:
     def __init__(
         self,
@@ -87,11 +105,9 @@ class Controller:
         self.journal.save(state)
         return configuration
 
-    def checkpoint(self) -> bool:
-        if self.stop.is_set():
-            return False
+    def reconcile_owned(self, run_id: str) -> bool:
         state = self.state
-        run_id = state["run"]["run"]["id"]
+        self.check_shutdown()
         remote = self.client.reconcile(run_id)
         if remote["run"]["state"] != "active":
             raise OwnershipLost("Remote run no longer owns execution.")
@@ -99,22 +115,105 @@ class Controller:
         if remote["run"].get("cancellation_requested_at"):
             self.journal.save(state)
             return False
+        return True
+
+    def checkpoint(
+        self, *, checkpoint="stage", verify_authority=None, resume=False
+    ) -> bool:
+        if self.stop.is_set():
+            return False
+        state = self.state
+        run_id = state["run"]["run"]["id"]
+        if not self.reconcile_owned(run_id):
+            return False
         self.check_shutdown()
         configuration = self.client.configuration()
+        if resume:
+            self.check_shutdown()
+            evidence = state.get("gates", {}).get("checkpoint") or {}
+            controls = configuration["global"]
+            return (
+                checkpoint == evidence.get("checkpoint") == "periodic"
+                and evidence.get("run_id") == run_id
+                and evidence.get("configuration_revision") == configuration["revision"]
+                and processing_configuration(configuration).get(
+                    "execution_ready", False
+                )
+                and controls["enabled"]
+                and not controls["paused"]
+                and self.gates.processing_window_open(configuration)
+            )
+        decision = self.gate(configuration, state, checkpoint=checkpoint, run_id=run_id)
+        active_prompt = checkpoint == "periodic"
+        if not (decision.permits_active_prompt if active_prompt else decision.allowed):
+            return False
+        if verify_authority is not None:
+            verify_authority()
+        if checkpoint in {"model", "periodic"}:
+            if not self.reconcile_owned(run_id):
+                return False
+            current = self.client.configuration()
+            if current["revision"] != configuration["revision"] and not (
+                active_prompt and budget_edit_only(configuration, current)
+            ):
+                return False
+            configuration = current
         self.check_shutdown()
-        self.gates.adapters.update(
-            self.backends.usage_adapters(configuration["accounts"])
-        )
+        if active_prompt:
+            return self.gates.processing_window_open(configuration)
+        return self.gates.current(decision)
+
+    def gate(self, configuration, state, *, checkpoint="claim", run_id=None):
+        self.check_shutdown()
+        accounts = configuration["accounts"]
+        if run_id is not None:
+            frozen = state.get("gates", {}).get("attempt_accounts", {}).get(run_id, [])
+            effective = (
+                state["run"]["run"]
+                .get("configuration_snapshot", {})
+                .get("effective", {})
+            )
+            if effective.get("implementation_backend") and effective.get(
+                "implementation_credential_id"
+            ):
+                configuration = {
+                    **configuration,
+                    "accounts": [
+                        *accounts,
+                        {
+                            "backend": effective["implementation_backend"],
+                            "credential_id": effective["implementation_credential_id"],
+                        },
+                    ],
+                }
+                accounts = configuration["accounts"]
+            accounts = [*accounts, *frozen]
+        self.gates.adapters.update(self.backends.usage_adapters(accounts))
         decision = self.gates.evaluate(
             processing_configuration(configuration),
             state,
-            checkpoint="stage",
+            checkpoint=checkpoint,
             run_id=run_id,
         )
         self.check_shutdown()
         self.client.gate_report(decision.data())
         self.check_shutdown()
-        return decision.allowed
+        return decision
+
+    def fresh_claim_gate(self, state, revision, *, verify_authority=None):
+        self.check_shutdown()
+        configuration = self.client.configuration()
+        if configuration["revision"] != revision:
+            return None
+        decision = self.gate(configuration, state)
+        if not decision.allowed:
+            return None
+        if verify_authority is not None:
+            verify_authority()
+        if self.client.configuration()["revision"] != revision:
+            return None
+        self.check_shutdown()
+        return decision if self.gates.current(decision) else None
 
     def reconcile(self, state: dict[str, Any]) -> None:
         self.check_shutdown()
@@ -170,29 +269,59 @@ class Controller:
         if acknowledge(self.journal, state):
             return "drained"
         self.check_shutdown()
-        self.gates.adapters.update(
-            self.backends.usage_adapters(configuration["accounts"])
-        )
-        decision = self.gates.evaluate(
-            processing_configuration(configuration), state, checkpoint="claim"
-        )
-        self.check_shutdown()
-        self.client.gate_report(decision.data())
-        self.check_shutdown()
+        decision = self.gate(configuration, state)
         native = isinstance(lifecycle, Lifecycle)
+        revision = configuration["revision"]
+
+        def auth_checkpoint(*, active_prompt=False, verify_authority=None):
+            if not active_prompt:
+                return (
+                    self.fresh_claim_gate(
+                        state, revision, verify_authority=verify_authority
+                    )
+                    is not None
+                )
+            self.check_shutdown()
+            current = self.client.configuration()
+            self.check_shutdown()
+            return (
+                decision.permits_active_prompt
+                and current["revision"] == revision
+                and self.gates.processing_window_open(current)
+            )
+
         ready = (
-            lifecycle.ready(configuration, state)
+            lifecycle.ready(
+                configuration,
+                state,
+                dispatch_checkpoint=auth_checkpoint,
+            )
             if native and decision.allowed
             else None
         )
         if not decision.allowed or not (
             ready if native else lifecycle.ready(configuration)
         ):
-            if not decision.allowed:
+            pending_auth = (
+                state.get("native_preflight", {}).get("accounts", {}).values()
+            )
+            if native and any(entry.get("pending") for entry in pending_auth):
+                if auth_checkpoint(active_prompt=True):
+                    if not decision.allowed:
+                        lifecycle.settle_preflight(
+                            configuration, state, dispatch_checkpoint=auth_checkpoint
+                        )
+                else:
+                    self.suspend_owned(state)
+            elif not decision.allowed and not decision.permits_active_prompt:
                 self.suspend_owned(state)
             elif native and self.maintenance and state.get("native_readiness_error"):
                 self.maintenance.blocked(state, state["native_readiness_error"])
             return "wait"
+        if native:
+            decision = self.fresh_claim_gate(state, revision)
+            if decision is None:
+                return "wait"
         self.check_shutdown()
         run_id = str(uuid4())
         self.gates.prepare_claim(state, run_id, decision)

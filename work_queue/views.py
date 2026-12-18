@@ -11,12 +11,16 @@ from django.db import DatabaseError
 from projects.models import Project, ValidationChecks
 from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.models import Run
+from runner_control.plan_presentation import (
+    MIXED_RUNNER_WAITS,
+    eligible_queue_items,
+    queued_gate_wait_reason,
+)
 from runner_control.publication_services import outstanding_project_counts
 
 from .forms import QueueItemForm
 from .models import ImportJob, QueueItem
 from .services import (
-    claimable_items,
     delete_queue_item,
     item_capacity_wait_reason,
     source_wait_reason,
@@ -31,10 +35,14 @@ class Index(ListView):
     def render_queue(self, request, form):
         items = QueueItem.objects.select_related("project")
         projects = Project.objects.all()
-        project_ids = projects.exclude(
-            validation_profile=ValidationChecks.UNSUPPORTED
-        ).values_list("pk", flat=True)
-        queue_count = claimable_items(native=True, project_ids=project_ids).count()
+        queue_count = eligible_queue_items().count()
+        gate_reason = ""
+        if queue_count:
+            gate_reason = (
+                "Waiting for the active task to finish."
+                if Run.objects.filter(active_slot=1).exists()
+                else queued_gate_wait_reason()
+            )
         query = request.GET.get("q", "").strip()
         priority = request.GET.get("priority", "")
         status = request.GET.get("status", "")
@@ -110,6 +118,11 @@ class Index(ListView):
                 if item.status == QueueItem.Status.QUEUED
                 else ""
             )
+            item.runner_wait_reason = (
+                gate_reason
+                if item.status == QueueItem.Status.QUEUED and not item.waiting_reason
+                else ""
+            )
         context = {
             "latest_import": ImportJob.objects.filter(scheduled=False)
             .order_by("-pk")
@@ -120,6 +133,7 @@ class Index(ListView):
             "form": form,
             "items": items,
             "queue_count": queue_count,
+            "mixed_runner_waits": gate_reason == MIXED_RUNNER_WAITS,
             "query": query,
             "priority": priority,
             "status": status,
@@ -132,7 +146,9 @@ class Index(ListView):
             "has_projects": projects.exists(),
             "filtered": bool(query or priority or project or status),
         }
-        return render(request, "work_queue/index.html", context)
+        response = render(request, "work_queue/index.html", context)
+        response["Cache-Control"] = "no-store"
+        return response
 
     def post(self, request, *args, **kwargs):
         form = QueueItemForm(request.POST)

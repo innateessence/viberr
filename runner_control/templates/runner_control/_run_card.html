@@ -10,6 +10,7 @@
   </dl>
   {% include "runner_control/_factory_summary.html" with compact=True %}
   {% if run.wait_reason %}<p class="notice" role="status">Waiting: {{ run.wait_reason }}</p>{% endif %}
+  {% if run.gate_wait_reason %}<p class="notice" role="status">Runner wait · {{ run.gate_wait_reason }}</p>{% endif %}
   {% if run.error_summary %}<p class="field-error">{{ run.error_summary }}</p>{% endif %}
   {% if run.native_status.detail %}<details><summary>Latest reported activity</summary><pre>{{ run.native_status.detail }}</pre></details>{% endif %}
   {% if run.cancellation_requested_at %}<p role="status">Cancellation requested. {% if run.cancellation_confirmed_at %}Termination confirmed.{% else %}Waiting for termination confirmation.{% endif %}</p>{% endif %}

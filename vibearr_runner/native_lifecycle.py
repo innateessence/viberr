@@ -67,8 +67,10 @@ class NativeLifecycle:
         self.state = None
         self.ready_projects = []
 
-    def ready(self, configuration, state):
-        self.ready_projects = self.preflight.select(configuration, state)
+    def ready(self, configuration, state, *, dispatch_checkpoint):
+        self.ready_projects = self.preflight.select(
+            configuration, state, dispatch_checkpoint=dispatch_checkpoint
+        )
         reports = state.get("native_preflight", {}).get("projects", {})
         reasons = [
             value["reason"] for value in reports.values() if not value.get("ready")
@@ -367,22 +369,71 @@ class NativeLifecycle:
             and self.local_checkpoint()
         )
 
-    def followup_dispatch_checkpoint(self):
-        if self.followup is None:
-            return True
-        self.verify_followup()
-        if not self.publication_dispatch_checkpoint():
+    def model_dispatch_checkpoint(self, deadline, *, start_issue_branch=False):
+        if not self.local_checkpoint():
             return False
-        self.secret("repository")
-        return self.local_checkpoint()
+        self.check_model_deadline(deadline)
+        if not self.checkpoint(force_source=True):
+            return False
+        if self.followup is not None:
+            self.verify_followup()
+        if start_issue_branch:
+            self.start_issue_branch()
+        if not self.local_checkpoint():
+            return False
+        self.check_model_deadline(deadline)
+        if not self.host.checkpoint(
+            checkpoint="model", verify_authority=self.verify_model_authority
+        ):
+            self.report_control_wait()
+            return False
+        self.check_model_deadline(deadline)
+        return (
+            not self.run["run"].get("cancellation_requested_at")
+            and self.local_checkpoint()
+        )
 
-    def checkpoint(self, *, force_source=False, publication_intent=None):
+    def implementation_grant(self, account):
+        grant = self.secret("implementation")
+        if (
+            grant["credential"]["id"] != account["credential_id"]
+            or grant["credential"]["version"] != account["credential_version"]
+        ):
+            raise NativeFailure(
+                "Selected native credential changed; terminate and retry with a fresh context."
+            )
+        return grant
+
+    def verify_model_authority(self):
+        if self.followup is not None:
+            self.secret("repository")
+        self.implementation_grant(self.native["context"]["document"]["account"])
+
+    def report_control_wait(self):
+        evidence = self.state.get("gates", {}).get("checkpoint") or {}
+        reasons = evidence.get("reasons", [])
+        if reasons and all(reason.startswith("usage_") for reason in reasons):
+            reason = (
+                "Waiting for fresh subscription readings above the configured reserves."
+            )
+        else:
+            reason = "Waiting for processing controls to allow this operation."
+        self.status("waiting", reason=reason)
+
+    def checkpoint(
+        self, *, force_source=False, publication_intent=None, active_prompt=False
+    ):
         self.resources.bind(self.run_id, self.executor)
         self.resources.verify_dispatched(self.run_id, self.executor)
-        if not self.host.checkpoint():
+        allowed = (
+            self.host.checkpoint(checkpoint="periodic")
+            if active_prompt
+            else self.host.checkpoint()
+        )
+        if not allowed:
             self.resources.controls(self.run_id, self.executor, pause=True)
             self.native["paused"] = True
-            self.status("waiting", reason="Processing controls paused this operation.")
+            self.report_control_wait()
             return False
         if self.run["run"].get("cancellation_requested_at"):
             return False
@@ -411,14 +462,7 @@ class NativeLifecycle:
                     )
             if self.native.get("context"):
                 account = self.native["context"]["document"]["account"]
-                grant = self.secret("implementation")
-                if (
-                    grant["credential"]["id"] != account["credential_id"]
-                    or grant["credential"]["version"] != account["credential_version"]
-                ):
-                    raise NativeFailure(
-                        "Selected native credential changed; terminate and retry with a fresh context."
-                    )
+                grant = self.implementation_grant(account)
                 adapter = self.registry.create(account["backend"], self.executor)
                 diagnostic = adapter.diagnostics(
                     self.policy.to_data(), grant, model=account["model"]
@@ -453,10 +497,70 @@ class NativeLifecycle:
             self.native["source_checked_at"] = time.time()
             self.save()
         if self.native.get("paused"):
-            self.resources.controls(self.run_id, self.executor, pause=False)
+
+            def before_resume():
+                return (
+                    self.local_checkpoint()
+                    and self.host.checkpoint(checkpoint="periodic", resume=True)
+                    and self.local_checkpoint()
+                )
+
+            resumed = self.resources.controls(
+                self.run_id,
+                self.executor,
+                pause=False,
+                before_resume=before_resume if active_prompt else None,
+            )
+            if resumed is None:
+                self.status(
+                    "waiting",
+                    reason="Waiting for processing controls to allow this operation.",
+                )
+                return False
             self.native["paused"] = False
             self.save()
         return True
+
+    def supervising_prompt(self, stage):
+        if stage == "agent":
+            return self.native.get("agent", {}).get("start_intent") is True
+        if stage != "factory":
+            return False
+        operations = (
+            self.native.get("factory", {}).get("recovery", {}).get("operations", {})
+        )
+        return any(
+            operation.get("dispatched_at") is not None
+            and operation["state"] in {"dispatching", "running", "unknown"}
+            for operation in operations.values()
+        )
+
+    @staticmethod
+    def check_model_deadline(deadline):
+        if utcnow() >= datetime.fromisoformat(deadline):
+            raise BudgetExceeded("Native model operation deadline is exhausted.")
+
+    def check_prepared_prompt_deadline(self, stage):
+        prompts = []
+        if stage == "agent":
+            agent = self.native.get("agent", {})
+            if agent.get("request") and not agent.get("start_intent"):
+                prompts.append(agent["request"])
+        elif stage == "factory":
+            records = (
+                self.native.get("factory", {}).get("recovery", {}).get("operations", {})
+            )
+            prompts.extend(
+                record
+                for record in records.values()
+                if record["state"] == "prepared"
+                and (
+                    record.get("dispatched_at") is None
+                    or record.get("verified_not_started") is True
+                )
+            )
+        for prompt in prompts:
+            self.check_model_deadline(prompt["deadline"])
 
     def suspend_owned(self, *, ownership_lost):
         from .native_resources import suspend_owned
@@ -539,14 +643,21 @@ class NativeLifecycle:
                 datetime.fromisoformat(self.native["deadline"]) - utcnow()
             ).total_seconds(),
         )
+        stage = self.native["phase"]
+        active_prompt = self.supervising_prompt(stage)
+
+        def process_checkpoint():
+            if active_prompt:
+                return self.host.checkpoint(checkpoint="periodic")
+            return self.host.checkpoint()
+
         execution = current_execution.set(
-            (time.monotonic() + remaining, self.local_checkpoint, self.host.checkpoint)
+            (time.monotonic() + remaining, self.local_checkpoint, process_checkpoint)
         )
         try:
             if (state.get("request") or {}).get("status") == "pending":
                 pending = state["request"]
                 self.metadata_request(pending["path"], pending["payload"])
-            stage = self.native["phase"]
             delivery = None
             if stage == "delivery":
                 from .native_delivery import NativeDelivery
@@ -570,7 +681,8 @@ class NativeLifecycle:
                 if self.host.stop.is_set():
                     return "wait"
                 raise NativeFailure("Native task wall-clock deadline expired.")
-            if not self.checkpoint():
+            self.check_prepared_prompt_deadline(stage)
+            if not self.checkpoint(active_prompt=active_prompt):
                 return "wait"
             if stage == "context":
                 return self.context()
@@ -1032,14 +1144,7 @@ class NativeLifecycle:
         self.resources.reserve(self.run_id, request["operation_id"])
         if not data.get("session"):
             self.require_human_dispatch()
-            grant = self.secret("implementation")
-            if (
-                grant["credential"]["id"] != account["credential_id"]
-                or grant["credential"]["version"] != account["credential_version"]
-            ):
-                raise NativeFailure(
-                    "Selected backend credential changed; retry with a new frozen context."
-                )
+            grant = self.implementation_grant(account)
             if not isinstance(request.get("prompt"), str):
                 raise ReconciliationRequired(
                     "Prepared native invocation lacks its frozen prompt; reconcile the original operation."
@@ -1068,16 +1173,23 @@ class NativeLifecycle:
         )
         observed = adapter.reconcile(session)
         if observed["state"] == "not-started":
+            if not self.local_checkpoint():
+                return "wait"
+            self.check_model_deadline(request["deadline"])
             self.require_human_dispatch()
-            if not self.checkpoint(force_source=True):
+
+            def before_start():
+                if not self.model_dispatch_checkpoint(
+                    request["deadline"], start_issue_branch=True
+                ):
+                    return False
+                data["start_intent"] = True
+                self.save()
+                self.resources.dispatch(self.run_id, session.manifest["operation_id"])
+                return True
+
+            if adapter.start(session, before_start=before_start) is None:
                 return "wait"
-            if not self.followup_dispatch_checkpoint():
-                return "wait"
-            self.start_issue_branch()
-            data["start_intent"] = True
-            self.save()
-            self.resources.dispatch(self.run_id, session.manifest["operation_id"])
-            adapter.start(session)
             self.status("implementation", force=True)
             return "running"
         if observed["state"] == "unknown":

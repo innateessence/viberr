@@ -426,7 +426,7 @@ class FactoryNativeAdapter:
     def reconcile(self, session):
         return self.inspect(session)
 
-    def start(self, session):
+    def start(self, session, *, before_start=None):
         observed = self.reconcile(session)
         if observed["state"] == "unknown":
             raise NativeSessionError(
@@ -434,7 +434,8 @@ class FactoryNativeAdapter:
             )
         if observed["state"] != "not-started":
             return observed
-        self.adapter.start(session)
+        if self.adapter.start(session, before_start=before_start) is None:
+            return None
         return self.inspect(session)
 
     def cancel(self, session):

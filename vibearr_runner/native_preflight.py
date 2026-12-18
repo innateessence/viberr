@@ -11,6 +11,7 @@ from .native_github import preflight_repository
 from .native_resources import NativeResources
 from .native_sessions import NativeBackendRegistry, NativeSession, NativeSessionError
 from .policy import ExecutionPolicy
+from .recovery import ReconciliationRequired
 from .workspaces import WorkspaceError
 from .factory_delivery import require_human_delivery
 
@@ -55,7 +56,7 @@ class NativePreflight:
             }
         return self.client.request("POST", "/api/v1/runner/secrets/", payload)
 
-    def select(self, configuration, state):
+    def select(self, configuration, state, *, dispatch_checkpoint):
         from vibearr_executor.client import ExecutorUnavailable
         from .factory_routing import require_factory_capabilities as require_factory
         from .native_conformance import require_factory_capabilities as require_roles
@@ -85,8 +86,9 @@ class NativePreflight:
             type(value) is not int or value < 1 for value in identities
         ):
             raise NativeSessionError("Source candidate identities are invalid.")
-        self.settle_pending(data, state, configuration)
-        self.controls_owned(state, pause=False)
+        self.settle_pending(
+            data, state, configuration, dispatch_checkpoint=dispatch_checkpoint
+        )
         ready = []
         pending = False
         for project in configuration["projects"]:
@@ -157,7 +159,9 @@ class NativePreflight:
                 if pending and not entry.get("session"):
                     report["reason"] = "Another selected account diagnostic is running."
                     continue
-                pending = self.probe(entry, adapter, project, grant, state)
+                pending = self.probe(
+                    entry, adapter, project, grant, state, dispatch_checkpoint
+                )
                 report["reason"] = entry.get(
                     "reason", "Selected account authentication is running."
                 )
@@ -187,7 +191,7 @@ class NativePreflight:
     def pending_accounts(data):
         return any(entry.get("pending") for entry in data["accounts"].values())
 
-    def probe(self, entry, adapter, project, grant, state):
+    def probe(self, entry, adapter, project, grant, state, dispatch_checkpoint):
         from vibearr_executor.client import ExecutorUnavailable
 
         if not entry.get("request"):
@@ -227,13 +231,45 @@ class NativePreflight:
             self.resources.verify_dispatched(session.manifest["run_id"], self.executor)
             observed = adapter.reconcile(session)
             if observed["state"] == "not-started":
-                entry["start_intent"] = True
-                self.journal.save(state)
-                self.resources.dispatch(
-                    session.manifest["run_id"], session.manifest["operation_id"]
-                )
-                adapter.start(session)
-                return True
+                if now() >= datetime.fromisoformat(entry["request"]["deadline"]):
+                    self.retire_expired_probe(entry, session, observed, state)
+                    return False
+
+                def verify_authority():
+                    credential = self.selected_grant(project, "implementation")[
+                        "credential"
+                    ]
+                    if (
+                        credential["id"] != session.account["credential_id"]
+                        or credential["version"]
+                        != session.account["credential_version"]
+                    ):
+                        raise NativeSessionError(
+                            "Selected authentication credential changed before start."
+                        )
+
+                def before_start():
+                    if not dispatch_checkpoint(verify_authority=verify_authority):
+                        entry["reason"] = (
+                            "Current processing controls are blocking authentication."
+                        )
+                        self.journal.save(state)
+                        return False
+                    if now() >= datetime.fromisoformat(entry["request"]["deadline"]):
+                        return False
+                    entry["start_intent"] = True
+                    self.journal.save(state)
+                    self.resources.dispatch(
+                        session.manifest["run_id"], session.manifest["operation_id"]
+                    )
+                    return True
+
+                result = adapter.start(session, before_start=before_start)
+                if result is None and now() >= datetime.fromisoformat(
+                    entry["request"]["deadline"]
+                ):
+                    self.retire_expired_probe(entry, session, observed, state)
+                return bool(entry.get("pending"))
             if observed["state"] in {"running", "unknown"}:
                 entry["reason"] = (
                     "Authentication operation is running or awaiting exact-operation reconciliation."
@@ -260,7 +296,46 @@ class NativePreflight:
             self.journal.save(state)
             return True
 
-    def settle_pending(self, data, state, configuration):
+    def retire_expired_probe(self, entry, session, observed, state):
+        run_id = session.manifest["run_id"]
+        operation = session.manifest["operation_id"]
+        resources = self.resources.load(run_id)
+        if observed["state"] == "not-started":
+            prepared = self.resources.verify_presence(
+                resources, operation, self.executor
+            )
+            if prepared["state"] != "not-started":
+                raise ReconciliationRequired(
+                    "Expired authentication may have started; reconcile the original operation."
+                )
+            entry["retiring_before_start"] = True
+            self.journal.save(state)
+            observed = self.executor.stop(operation)
+        proof = self.resources.verify_presence(resources, operation, self.executor)
+        result = observed.get("result", {})
+        if (
+            observed["state"] != "exited"
+            or observed.get("descendants_terminated") is not True
+            or proof["state"] != "exited"
+            or proof.get("resources_terminated") is not True
+            or result.get("operation_id") != operation
+            or result.get("run_id") != run_id
+            or result.get("canceled") is not True
+            or "started_at" not in result
+            or result["started_at"] is not None
+        ):
+            raise ReconciliationRequired(
+                "Expired authentication lacks verified termination before start."
+            )
+        self.executor.purge(operation, run_id=run_id)
+        failures = entry.get("failures", 0)
+        entry.clear()
+        if failures:
+            entry["failures"] = failures
+        self.journal.save(state)
+        self.resources.path(run_id).unlink(missing_ok=True)
+
+    def settle_pending(self, data, state, configuration, *, dispatch_checkpoint):
         from vibearr_executor.client import ExecutorUnavailable
 
         for entry in data["accounts"].values():
@@ -281,6 +356,15 @@ class NativePreflight:
                 self.resources.verify_dispatched(
                     session.manifest["run_id"], self.executor
                 )
+                deadline = datetime.fromisoformat(entry["request"]["deadline"])
+                if entry.get("retiring_before_start") or now() >= deadline:
+                    observed = self.executor.status(session.manifest["operation_id"])
+                    if (
+                        entry.get("retiring_before_start")
+                        or observed["state"] == "not-started"
+                    ):
+                        self.retire_expired_probe(entry, session, observed, state)
+                        continue
                 adapter = self.registry.create(session.adapter, self.executor)
                 current = self.executor.capabilities()
                 selected = any(
@@ -320,6 +404,18 @@ class NativePreflight:
                     )
                     continue
                 observed = adapter.reconcile(session)
+                if observed["state"] == "running":
+                    allowed = (
+                        now() < deadline
+                        and dispatch_checkpoint(active_prompt=True)
+                        and now() < deadline
+                    )
+                    paused = observed.get("paused") is True
+                    operation = session.manifest["operation_id"]
+                    if allowed and paused:
+                        self.executor.resume(operation)
+                    elif not allowed and not paused:
+                        self.executor.pause(operation)
                 if (
                     observed.get("state") != "exited"
                     or observed.get("descendants_terminated") is not True
@@ -370,14 +466,6 @@ class NativePreflight:
             )
         self.journal.save(state)
         return observations
-
-    def controls_owned(self, state, *, pause):
-        for entry in state.get("native_preflight", {}).get("accounts", {}).values():
-            if not entry.get("pending") or not entry.get("session"):
-                continue
-            self.resources.controls(
-                entry["request"]["run_id"], self.executor, pause=pause
-            )
 
     def invalidate_account(self, state, account, reason):
         for entry in state.get("native_preflight", {}).get("accounts", {}).values():

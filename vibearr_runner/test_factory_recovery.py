@@ -146,9 +146,7 @@ class Native:
     def save(self):
         self.journal.save(self.state)
 
-    def checkpoint(self, *, force_source=False):
-        if not force_source:
-            raise AssertionError("Check live ownership/source before dispatch")
+    def model_dispatch_checkpoint(self, deadline, *, start_issue_branch=False):
         return self.allowed
 
 

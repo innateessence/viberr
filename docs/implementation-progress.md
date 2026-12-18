@@ -14,8 +14,8 @@ Live acceptance and deployment remain separate.
 | 05 | Track and limit outgoing PRs | 04 | Done | `feature/mr-05-delivery-limits` · `a62e906` |
 | 06 | Validate a second codebase | — | Done | `feature/mr-06-validation` · `02a5345` |
 | 07 | Publish via a fork | 05, 06 | Done | `feature/mr-07-fork-delivery` · `92e6da3` |
-| 08 | Repair our own PRs | 07 | Done | `feature/mr-08-pr-followup` |
-| 09 | Share available capacity | 08 | Pending | — |
+| 08 | Repair our own PRs | 07 | Done | `feature/mr-08-pr-followup` · `78a1fda` |
+| 09 | Share available capacity | 08 | Done | `feature/mr-09-scheduling` |
 | 10 | Discover incoming PRs | 02 | Pending | — |
 | 11 | Run private reviews | 10 | Pending | — |
 | 12 | Show actionable findings | 03, 11 | Pending | — |
@@ -188,6 +188,30 @@ failures need an explicit PR association, which some fork runs omit.
 Changed sources or bases stop repairs. Lost read access or a deleted ref
 after a push can require manual reconciliation. No live publication.
 
+### MR 09 · Rotate eligible projects and protect new prompts at dispatch
+
+Use the existing queue and runner slot. Within each priority, prefer
+verified repairs and rotate projects by their last claim. Explain current
+waits in Queue and Activity. Recheck both usage windows, source, credentials,
+processing controls and deadlines immediately before a new native prompt.
+Supervise active work without starting a replacement when usage is blocked.
+Keep immutable operation identities and require evidence before retirement.
+No migration or configuration change.
+
+Docker passed 1,241 application tests, 112 focused application tests,
+1,131 runner and 393 worker tests (23 skips) and 596 final focused runner
+tests. Django and migration checks, Black, Ruff, mypy, ShellCheck and
+actionlint passed. Chromium covered navigation, deletion, budget and
+schedule waits, active work and held items on
+[desktop](screenshots/scheduling/schedule-queue-desktop.png) and
+[mobile](screenshots/scheduling/active-activity-mobile.png).
+
+Two independent Sol reviewers approved the scheduling, UI and runner changes
+after remediation. Astra passed final review. A change to processing controls
+can still hold work until the next poll. A held request keeps its original
+deadline, and an unconfirmed dispatch still requires reconciliation. No live
+provider or public GitHub activity.
+
 ## Handoff
 
-Stack MR 09 on this branch. Rotate equal-priority work and make budget and schedule waits visible. Keep the existing local docker-compose.yml edit untouched.
+Start MR 10 from feature/mr-09-scheduling. Use the shared GitHub sync lease to discover open PRs, coalesce heads and keep review candidates out of coding claims. Keep the local docker-compose.yml edit untouched.

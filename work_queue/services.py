@@ -5,7 +5,7 @@ from datetime import timedelta
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
 from django.db import transaction
-from django.db.models import Case, F, IntegerField, Q, When
+from django.db.models import Case, F, IntegerField, OuterRef, Q, Subquery, When
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.utils.dateparse import parse_datetime
@@ -526,11 +526,23 @@ def reconcile_issue_selection(project, competing_pulls):
 def item_capacity_wait_reason(item, outstanding=None):
     from runner_control.publication_services import capacity_wait_reason
 
-    if item.followup:
-        from runner_control.followup_services import owned_followup_pull
+    reason = capacity_wait_reason(item.project, outstanding)
+    if not reason or not item.followup:
+        return reason
+    if (
+        outstanding is not None
+        and outstanding[item.project_id] > item.project.max_open_prs
+    ):
+        return reason
 
-        return capacity_wait_reason(item.project, exempt_pull=owned_followup_pull(item))
-    return capacity_wait_reason(item.project, outstanding)
+    from runner_control.followup_services import owned_followup_pull
+
+    pull = owned_followup_pull(item)
+    return (
+        capacity_wait_reason(item.project, outstanding, exempt_pull=pull)
+        if pull
+        else reason
+    )
 
 
 def claimable_items(*, source=None, native=False, project_ids=None, manual_only=False):
@@ -545,7 +557,7 @@ def claimable_items(*, source=None, native=False, project_ids=None, manual_only=
         queued = queued.filter(source=source)
     if project_ids is not None:
         queued = queued.filter(project_id__in=project_ids)
-    items = [item for item in queued if not source_wait_reason(item)]
+    items = list(queued)
     if native:
         from runner_control.publication_services import outstanding_project_counts
 
@@ -553,14 +565,34 @@ def claimable_items(*, source=None, native=False, project_ids=None, manual_only=
         items = [
             item for item in items if not item_capacity_wait_reason(item, outstanding)
         ]
-    eligible = [item.pk for item in items]
-    order = Case(
+    eligible = queued.filter(
+        pk__in=[item.pk for item in items if not source_wait_reason(item)]
+    )
+    priority = Case(
         When(priority="high", then=0),
         When(priority="normal", then=1),
         default=2,
         output_field=IntegerField(),
     )
-    return QueueItem.objects.filter(pk__in=eligible).order_by(order, "created_at", "pk")
+    if not native:
+        return eligible.order_by(priority, "created_at", "pk")
+
+    from runner_control.models import Run
+
+    last_claim = (
+        Run.objects.filter(item__project_id=OuterRef("project_id"))
+        .exclude(state=Run.State.EMPTY)
+        .order_by("-created_at")
+        .values("created_at")[:1]
+    )
+    followup = Case(When(followup={}, then=1), default=0, output_field=IntegerField())
+    return eligible.alias(last_project_claim=Subquery(last_claim)).order_by(
+        priority,
+        followup,
+        F("last_project_claim").asc(nulls_first=True),
+        "created_at",
+        "pk",
+    )
 
 
 def claim_next(*, execution_ref="", source=None):

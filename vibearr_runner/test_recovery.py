@@ -1,4 +1,5 @@
 import copy
+from datetime import timedelta
 from pathlib import Path
 import sys
 import tempfile
@@ -12,7 +13,9 @@ from .gates import GateEvaluator
 from .journal import ControllerLocked, Journal
 from .processes import ProcessTracker, current_tracker, popen, reaped, group_alive
 from .recovery import DurableClient, RecoveryCoordinator, ReconciliationRequired
-from .test_gates import CONFIG, NOW
+from .test_gates import CONFIG, NOW, FakeUsage
+from .backend_registry import BackendRegistry
+from .gates import UsageWindow
 
 
 class Queue:
@@ -260,6 +263,161 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         controller = Controller(self.client, self.journal, gates=self.gates)
         controller.state = self.state
         self.assertFalse(controller.checkpoint())
+
+    def test_restart_checks_usage_for_current_and_frozen_accounts(self):
+        self.owned()
+        configuration = self.client.configuration_document
+        configuration["accounts"] = [{"backend": "current", "credential_id": 2}]
+        configuration["global"]["token_budget"] = {
+            "id": 1,
+            "name": "Fixture budget",
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 30,
+        }
+        current = FakeUsage(
+            [UsageWindow("weekly", 90, NOW), UsageWindow("five_hour", 90, NOW)]
+        )
+        frozen = FakeUsage(
+            [UsageWindow("weekly", 90, NOW), UsageWindow("five_hour", 30, NOW)]
+        )
+        controller = Controller(
+            self.client,
+            self.journal,
+            gates=GateEvaluator(self.journal, clock=lambda: NOW),
+            backends=BackendRegistry(
+                {"current": lambda: current, "fake": lambda: frozen}
+            ),
+        )
+        controller.state = self.journal.load()
+        self.assertFalse(controller.checkpoint(checkpoint="model"))
+        self.assertEqual([account["credential_id"] for account in frozen.calls], [1])
+        self.assertEqual([account["credential_id"] for account in current.calls], [2])
+        self.assertEqual(
+            controller.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+        )
+        self.assertTrue(controller.checkpoint(checkpoint="periodic"))
+
+        configuration["global"].update(schedule_mode="windows", windows=[])
+        self.assertFalse(controller.checkpoint(checkpoint="periodic"))
+        self.assertIn(
+            "outside_window", controller.state["gates"]["checkpoint"]["reasons"]
+        )
+        configuration["global"].update(schedule_mode="continuous", enabled=False)
+        self.assertFalse(controller.checkpoint(checkpoint="periodic"))
+        self.assertIn("disabled", controller.state["gates"]["checkpoint"]["reasons"])
+        configuration["global"]["enabled"] = True
+        self.client.remote["run"]["cancellation_requested_at"] = "now"
+        self.assertFalse(controller.checkpoint(checkpoint="periodic"))
+        self.assertEqual(sum(controller.state["gates"]["counts"].values()), 1)
+
+    def test_final_model_gate_rechecks_cancellation_after_usage_read(self):
+        self.owned()
+
+        def verify_authority():
+            self.client.remote["run"]["cancellation_requested_at"] = "now"
+
+        controller = Controller(self.client, self.journal, gates=self.gates)
+        controller.state = self.state
+        self.assertFalse(
+            controller.checkpoint(checkpoint="model", verify_authority=verify_authority)
+        )
+        self.assertEqual(self.state["run"]["run"]["cancellation_requested_at"], "now")
+
+    def test_slow_usage_failure_blocks_new_prompt_and_preserves_existing_prompt(self):
+        self.owned()
+        now = NOW
+        configuration = self.client.configuration_document
+        configuration["global"].update(reserve_enabled=True, polling_interval_seconds=1)
+
+        def timeout(account, checked):
+            nonlocal now
+            now += timedelta(seconds=5)
+            raise TimeoutError
+
+        adapter = FakeUsage()
+        adapter.read_usage = timeout
+        controller = Controller(
+            self.client,
+            self.journal,
+            gates=GateEvaluator(self.journal, clock=lambda: now),
+            backends=BackendRegistry({"fake": lambda: adapter}),
+        )
+        controller.state = self.state
+        self.assertFalse(controller.checkpoint(checkpoint="model"))
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"],
+            ["usage_unavailable", "checkpoint_expired"],
+        )
+        self.assertTrue(controller.checkpoint(checkpoint="periodic"))
+
+        configuration["global"].update(
+            schedule_mode="windows",
+            windows=[{"days": [0], "start": "22:00", "end": "23:01"}],
+        )
+        now = NOW + timedelta(seconds=58)
+        self.assertFalse(controller.checkpoint(checkpoint="periodic"))
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"],
+            ["usage_unavailable", "checkpoint_expired"],
+        )
+
+    def test_only_running_prompt_survives_a_concurrent_budget_only_edit(self):
+        self.owned()
+        configuration = self.client.configuration_document
+        controls = configuration["global"]
+        budget = {
+            "id": 1,
+            "name": "Fixture budget",
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 30,
+        }
+        adapter = FakeUsage(
+            [UsageWindow("weekly", 90, NOW), UsageWindow("five_hour", 90, NOW)]
+        )
+        controller = Controller(
+            self.client,
+            self.journal,
+            gates=GateEvaluator(self.journal, clock=lambda: NOW),
+            backends=BackendRegistry({"fake": lambda: adapter}),
+        )
+        controller.state = self.state
+        for checkpoint, replacement_id, policy_change, allowed in (
+            ("periodic", 1, False, True),
+            ("model", 1, False, False),
+            ("periodic", 1, True, False),
+            ("periodic", 2, False, False),
+        ):
+            with self.subTest(
+                checkpoint=checkpoint,
+                replacement_id=replacement_id,
+                policy_change=policy_change,
+            ):
+                configuration["revision"] = "before-read"
+                controls.update(
+                    token_budget=copy.deepcopy(budget), polling_interval_seconds=60
+                )
+
+                def read_usage(account, observed):
+                    configuration["revision"] = "after-read"
+                    controls["token_budget"] = {
+                        **budget,
+                        "id": replacement_id,
+                        "weekly_remaining_percent": 95,
+                    }
+                    if policy_change:
+                        controls["polling_interval_seconds"] = 90
+                    return adapter.reading
+
+                with patch.object(adapter, "read_usage", side_effect=read_usage):
+                    self.assertEqual(
+                        controller.checkpoint(checkpoint=checkpoint), allowed
+                    )
+                evidence = self.state["gates"]["checkpoint"]
+                self.assertEqual(evidence["configuration_revision"], "before-read")
+                self.assertEqual(evidence["token_budget"], budget)
+                self.assertFalse(
+                    controller.checkpoint(checkpoint="periodic", resume=True)
+                )
 
     def test_completed_remote_run_preserves_claim_for_reporting_ack(self):
         self.owned()
