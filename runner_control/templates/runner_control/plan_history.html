@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}History · vibearr{% endblock %}
 {% block history_current %} aria-current="page"{% endblock %}
-{% block heading %}<section class="page-heading"><div><h1>History</h1><p class="subtitle">Issue selection, execution attempts and private PR reviews.</p></div><a class="button-filter" href="{% url 'runner_activity' %}">{% include "_icon.html" with name="activity" %}Current activity</a></section>{% endblock %}
+{% block heading %}<section class="page-heading"><div><h1>History</h1><p class="subtitle">Issue selection, execution attempts and PR review reports.</p></div><a class="button-filter" href="{% url 'runner_activity' %}">{% include "_icon.html" with name="activity" %}Current activity</a></section>{% endblock %}
 {% block content %}
 {% if decision_page %}
 <section class="panel list-panel issue-decisions" aria-labelledby="issue-decisions" id="issue-selection">

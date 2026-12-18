@@ -109,6 +109,7 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.monitored,
             project.fix_issues,
             project.review_prs,
+            project.publish_reviews,
             project.validation_profile,
             effective_checks,
             project.max_open_prs,

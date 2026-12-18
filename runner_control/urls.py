@@ -11,7 +11,7 @@ from . import (
     factory_api,
 )
 
-from . import recovery_api, review_source, source_api
+from . import recovery_api, review_feedback, review_source, source_api
 
 urlpatterns = [
     path(
@@ -39,6 +39,11 @@ urlpatterns = [
         "runs/<uuid:run_id>/review/source/",
         review_source.review_source_view,
         name="runner_review_source",
+    ),
+    path(
+        "runs/<uuid:run_id>/feedback/",
+        review_feedback.feedback,
+        name="runner_feedback",
     ),
     path("health/", operations_api.health, name="runner_health"),
     path("retention/", operations_api.retention, name="runner_retention"),

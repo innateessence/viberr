@@ -26,6 +26,7 @@ from .plan_presentation import (
     present_configuration,
     present_configuration_payload,
     queued_gate_wait_reason,
+    review_feedback,
     review_report_evidence,
 )
 from .factory_presentation import (
@@ -156,6 +157,7 @@ def detail(request, run_id):
             {
                 "run": present_run(run),
                 "retry_review": review_retry_available(run.item, run),
+                "feedback": review_feedback(run),
             },
         )
         response["Cache-Control"] = "no-store"

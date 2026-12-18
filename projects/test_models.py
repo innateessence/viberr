@@ -220,6 +220,37 @@ class ProjectTests(TestCase):
         self.assertIsNone(stale.sync_lock_token)
         self.assertIsNone(stale.sync_lock_until)
 
+    def test_review_publication_opt_in_is_current_and_clears_with_review_workflow(self):
+        self.assertFalse(self.project.publish_reviews)
+        self.project.review_prs = True
+        self.project.save(update_fields=["review_prs"])
+        previous_updated_at = self.project.updated_at
+        stale = Project.objects.get(pk=self.project.pk)
+
+        self.project.publish_reviews = True
+        self.project.save(update_fields=["publish_reviews"])
+        self.assertGreater(self.project.updated_at, previous_updated_at)
+        stale.name = "Edited name"
+        stale.save()
+        self.assertTrue(stale.publish_reviews)
+
+        stale.review_prs = False
+        stale.save(update_fields=["review_prs"])
+        stale.refresh_from_db()
+        self.assertFalse(stale.publish_reviews)
+        stale.review_prs = True
+        stale.save(update_fields=["review_prs"])
+        stale.refresh_from_db()
+        self.assertFalse(stale.publish_reviews)
+
+    def test_review_publication_cannot_be_enabled_without_review_workflow(self):
+        self.project.publish_reviews = True
+        self.project.save(update_fields=["publish_reviews"])
+        self.project.refresh_from_db()
+        self.assertFalse(self.project.publish_reviews)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Project.objects.filter(pk=self.project.pk).update(publish_reviews=True)
+
     def test_stale_name_edit_preserves_pause_and_retired_lease(self):
         self.project.monitored = self.project.fix_issues = True
         self.project.save()
@@ -439,3 +470,29 @@ class ProjectReviewMigrationTests(TransactionTestCase):
         self.assertTrue(project.fix_issues)
         self.assertEqual(project.enabled_at, previous.enabled_at)
         self.assertEqual(project.sync_error, previous.sync_error)
+
+    def test_review_publication_starts_off_for_existing_review_projects(self):
+        before = [("projects", "0006_project_review_prs")]
+        after = [("projects", "0007_project_publish_reviews")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        legacy = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        previous = legacy.objects.create(
+            name="Existing reviewer",
+            repository_url="https://github.com/example/repo.git",
+            monitored=True,
+            review_prs=True,
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        migrated = executor.loader.project_state(after).apps.get_model(
+            "projects", "Project"
+        )
+        project = migrated.objects.get(pk=previous.pk)
+        self.assertTrue(project.monitored)
+        self.assertTrue(project.review_prs)
+        self.assertFalse(project.publish_reviews)

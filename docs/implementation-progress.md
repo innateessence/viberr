@@ -18,8 +18,8 @@ Live acceptance and deployment remain separate.
 | 09 | Share available capacity | 08 | Done | `feature/mr-09-scheduling` · `484eff1` |
 | 10 | Discover incoming PRs | 02 | Done | `feature/mr-10-pr-discovery` · `1dcb5f9` |
 | 11 | Run private reviews | 10 | Done | `feature/mr-11-private-reviews` · `e266a06` |
-| 12 | Show actionable findings | 03, 11 | Done | `feature/mr-12-findings` |
-| 13 | Publish authorized reviews | 05, 12 | Pending | — |
+| 12 | Show actionable findings | 03, 11 | Done | `feature/mr-12-findings` · `bf1e2e9` |
+| 13 | Publish authorized reviews | 05, 12 | Done | `feature/mr-13-pr-feedback` |
 | 14 | Analyze the base branch | 06, 09, 12 | Pending | — |
 | 15 | File verified issues | 05, 14 | Pending | — |
 | 16 | Integrate Projects across workflows | 08, 09, 13, 15 | Pending | — |
@@ -277,6 +277,28 @@ evidence-sensitive deduplication and citations for removed and renamed files.
 Old reports missing comparison paths keep those findings in History only.
 No live provider calls or GitHub publication.
 
+### MR 13 · Post one GitHub review when the project authorizes feedback
+
+Keep PR reports private by default. A future review can share up to three
+fixed, line-specific suggestions per head. Limit attempts across projects
+to three per upstream repository in 24 hours. Only the trusted runner can
+submit a COMMENT. Apply projects.0007_project_publish_reviews.
+
+Disposable Docker checks passed with 1,547 Django tests (13 skipped),
+migration drift, system checks, 400 executor tests (21 skipped), 1,170
+runner tests (2 skipped) and 72 focused tests after runner refinements.
+Worker restart, isolation, styles, types, shell and workflow checks passed.
+Chromium verified the [editor](screenshots/pr-feedback/feedback-editor-desktop.png),
+[posted review](screenshots/pr-feedback/feedback-posted-desktop.png),
+[withheld feedback](screenshots/pr-feedback/feedback-history-mobile.png),
+stale tabs, operations and deletion. GitHub and provider responses used fixtures.
+
+Two independent Sol reviewers and Astra approved after fixes for stale
+authorization, private prose, dismissal, lost receipts and duplicate posts.
+A full first page of 100 reviews holds feedback. Authorization and the GitHub
+write cannot be atomic. See [review limits](runner-settings.md#optional-github-review-feedback).
+Live publishing remains untested.
+
 ## Handoff
 
-Start MR 13 from feature/mr-12-findings. Add opt-in comment-only feedback after a successful private review, with protected dispatch, deduplication, fresh permission checks and bounded reconciliation. Preserve the unrelated docker-compose.yml edit.
+Start MR 14 from feature/mr-13-pr-feedback. Use the established Python 3.12 worker to reproduce crashes privately and leave unmeasured claims unverified. Preserve docker-compose.yml.

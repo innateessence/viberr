@@ -204,6 +204,10 @@ class ReviewContractTests(unittest.TestCase):
             review_finding(evidence='password = "example-value"'),
             review_finding(evidence="e" * 2049),
             review_finding(evidence="Invalid \ud800"),
+            review_finding(check="invented"),
+            review_finding(check="Compatibility"),
+            review_finding(check=["empty_input"]),
+            review_finding(check=None),
         ):
             with self.subTest(finding=finding), self.assertRaises(ValueError):
                 validate_review_report({"findings": [finding]}, lines)
@@ -217,6 +221,16 @@ class ReviewContractTests(unittest.TestCase):
                 },
                 lines,
             )
+
+    def test_specific_check_and_explicit_private_check_preserve_the_report(self):
+        lines = review_lines(review_bundle())
+        report = {
+            "findings": [
+                review_finding(check="empty_input"),
+                review_finding(check="private"),
+            ]
+        }
+        self.assertEqual(validate_review_report(report, lines), report)
 
     def test_profile_requires_exact_read_only_qualified_entry(self):
         profile = reviewer_profile()

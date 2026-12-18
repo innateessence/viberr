@@ -7,7 +7,7 @@
   </div>
 {% endif %}
 {% for field in form %}
-  <div class="field{% if field.widget_type == 'checkbox' %} checkbox-field{% endif %}">
+  <div class="field{% if field.widget_type == 'checkbox' %} checkbox-field{% endif %}"{% if field.name == 'publish_reviews' %} data-review-publication{% endif %}>
     {% if field.widget_type == "checkbox" %}
       <label class="checkbox-label" for="{{ field.id_for_label }}">
         {{ field }}

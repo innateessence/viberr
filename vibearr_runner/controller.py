@@ -12,8 +12,10 @@ from .client import (
 from .journal import Journal, JournalError
 from .gates import GateEvaluator
 from .backend_registry import BackendRegistry
+from .drain import requested as drain_requested
 from .recovery import RecoveryCoordinator, ReconciliationRequired
 from .lifecycle import Lifecycle
+from .review_feedback import REQUEST_TIMEOUT as FEEDBACK_TIMEOUT, publish_review
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +223,44 @@ class Controller:
             self.client, self.journal, self.gates, check_shutdown=self.check_shutdown
         ).reconcile(state)
 
+    def publish_review_feedback(self, local, configuration):
+        def allowed(*, refresh=False, unchanged=False):
+            nonlocal configuration
+            try:
+                if (
+                    self.stop.is_set()
+                    or drain_requested(self.journal.directory) is not None
+                ):
+                    return False
+                if refresh:
+                    current = self.client.request(
+                        "GET", "/api/v1/runner/configuration/", timeout=FEEDBACK_TIMEOUT
+                    )
+                    revision = current.get("revision")
+                    if (
+                        current.get("schema_version") != 1
+                        or not isinstance(revision, str)
+                        or not revision
+                        or unchanged
+                        and revision != configuration["revision"]
+                    ):
+                        return False
+                    configuration = current
+                controls = configuration["global"]
+                return (
+                    processing_configuration(configuration).get("execution_ready")
+                    is True
+                    and controls["enabled"] is True
+                    and controls["paused"] is False
+                    and self.gates.processing_window_open(configuration)
+                    and drain_requested(self.journal.directory) is None
+                    and not self.stop.is_set()
+                )
+            except (KeyError, TypeError, ValueError, OSError):
+                return False
+
+        publish_review(self.client, local, allowed)
+
     def cycle(self, state, configuration):
         self.check_shutdown()
         self.state = state
@@ -237,6 +277,7 @@ class Controller:
         local = state.get("run")
         if local:
             if local["run"]["state"] == "completed":
+                self.publish_review_feedback(local, configuration)
                 if self.completed:
                     self.completed(
                         state,

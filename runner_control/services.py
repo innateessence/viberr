@@ -22,6 +22,8 @@ from .models import Run, RunEvidence, RunnerController, RunnerIdentity
 
 MAX_EVIDENCE_BYTES = 65536
 MAX_EVIDENCE_ENTRIES = 1000
+REVIEW_FEEDBACK_DISPATCH = "review_feedback_dispatch"
+REVIEW_FEEDBACK_RESULT = "review_feedback_result"
 
 
 class RunConflict(Exception):
@@ -305,12 +307,18 @@ def record_evidence(
         raise RunConflict(
             "Publication observations are written only by trusted provider reconciliation."
         )
-    if kind in {"review_input", "review_report"}:
+    feedback_kinds = {REVIEW_FEEDBACK_DISPATCH, REVIEW_FEEDBACK_RESULT}
+    if kind in {"review_input", "review_report"} | feedback_kinds:
         raise RunConflict(
             "This evidence is written only by its dedicated trusted workflow."
         )
     lock_controller(runner)
     run = owned_run(runner, run_id)
+    if any(
+        operation_id == uuid.uuid5(run.pk, protected_kind)
+        for protected_kind in feedback_kinds
+    ):
+        raise RunConflict("This operation ID is reserved for review feedback.")
     from vibearr_runner.native_contract import ARTIFACT_KINDS, FACT_KINDS
 
     if is_review_run(run) and kind not in {

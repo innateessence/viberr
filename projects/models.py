@@ -37,6 +37,7 @@ class Project(models.Model):
     monitored = models.BooleanField(default=False)
     fix_issues = models.BooleanField(default=False)
     review_prs = models.BooleanField(default=False)
+    publish_reviews = models.BooleanField(default=False)
     # An empty value preserves the original runner-specific execution policy.
     validation_profile = models.CharField(
         max_length=100, choices=ValidationChecks.choices, blank=True, default=""
@@ -86,11 +87,20 @@ class Project(models.Model):
             models.CheckConstraint(
                 check=models.Q(max_open_prs__gte=1, max_open_prs__lte=MAX_OPEN_PRS),
                 name="projects_project_max_open_prs_valid",
-            )
+            ),
+            models.CheckConstraint(
+                check=models.Q(publish_reviews=False) | models.Q(review_prs=True),
+                name="projects_publication_requires_reviews",
+            ),
         ]
 
     _workflow_fields = ("monitored", "fix_issues", "review_prs")
-    _settings_fields = (*_workflow_fields, "validation_profile", "max_open_prs")
+    _settings_fields = (
+        *_workflow_fields,
+        "publish_reviews",
+        "validation_profile",
+        "max_open_prs",
+    )
 
     @property
     def issue_monitoring_enabled(self):
@@ -226,7 +236,7 @@ class Project(models.Model):
                         if getattr(self, field) == loaded:
                             setattr(self, field, getattr(previous, field))
                 else:
-                    for field in self._workflow_fields:
+                    for field in (*self._workflow_fields, "publish_reviews"):
                         if field not in fields:
                             setattr(self, field, getattr(previous, field))
                 for field in self._meta.concrete_fields:
@@ -246,6 +256,14 @@ class Project(models.Model):
                         }
                     )
             fields = self._save_fork_settings(previous, fields)
+            if not self.review_prs:
+                self.publish_reviews = False
+            if (
+                previous
+                and fields is not None
+                and self.publish_reviews != previous.publish_reviews
+            ):
+                fields |= {"publish_reviews", "updated_at"}
             self.full_clean()
             if self.issue_monitoring_enabled and not self.enabled_at:
                 self.enabled_at = timezone.now()

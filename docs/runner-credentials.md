@@ -63,6 +63,14 @@ secret grant, including during reconciliation. On a review-only project, the
 GitHub preflight endpoint grants neither credential. PR discovery still uses
 the independent import credential.
 
+For projects that opt in to [GitHub review feedback](runner-settings.md#optional-github-review-feedback),
+the trusted runner obtains the pinned repository publication token through the
+dedicated feedback endpoint after the private review completes. The feedback
+endpoint checks the owned claim, completed result, current publication
+authority and credential version. Immediately before the GitHub write, the app
+must confirm that the same protected dispatch is still authorized. The worker
+continues to receive the review input and selected model account only.
+
 Issue and PR discovery can succeed independently. A GitHub token with access to
 pull requests can keep reviews eligible when the issues endpoint is unavailable.
 Both feeds wait when GitHub rate-limits the shared import credential.
