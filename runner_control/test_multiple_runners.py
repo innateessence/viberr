@@ -1,19 +1,31 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Event
+from unittest import skipUnless
 from uuid import uuid4
 
-from django.test import TestCase
+from django.db import connection, transaction
+from django.test import Client, TestCase, TransactionTestCase
 from django.urls import reverse
 
 from credentials.models import APISettings
+from projects.models import Project
 from vibearr_runner.gates import schedule
+from vibearr_runner.policy import default_execution_policy
 from work_queue.services import enqueue_item
 
 from .auth import token_digest
-from .configuration import configuration_document, settings_values
+from .configuration import (
+    configuration_document,
+    configuration_for_settings,
+    runner_settings,
+    settings_values,
+)
 from .models import Run, RunnerIdentity
 from .native_services import authorize, lock_scope
 from .services import RunConflict, claim_run
+from .settings_forms import RunnerSettingsForm
 from .settings_models import RunnerSettings, RunnerSchedule
 from .test_settings import ConfiguredProjectTestCase
 from .test_support import provision_controller
@@ -21,18 +33,159 @@ from .test_support import provision_controller
 
 def form_data(saved, **changes):
     data = {}
-    for field in saved._meta.fields:
-        if field.name == "id":
-            continue
-        value = field.value_from_object(saved)
-        if field.get_internal_type() == "JSONField":
-            value = json.dumps(value)
-        data[f"runner-{field.name}"] = "" if value is None else value
+    for field in RunnerSettingsForm(instance=saved, prefix="runner"):
+        value = field.value()
+        data[field.html_name] = "" if value is None else value
     data.update({f"runner-{key}": value for key, value in changes.items()})
     return data
 
 
 class CodingRunnerConfigurationViewsTests(TestCase):
+    execution_settings = {
+        "execution_policy": {**default_execution_policy(), "repair_limit": 1},
+        "setup_commands": ["echo setup"],
+        "validation_commands": ["echo validation"],
+        "task_timeout_seconds": 1200,
+        "implementation_timeout_seconds": 900,
+        "validation_timeout_seconds": 300,
+    }
+
+    def assert_execution_controls_absent(self, response):
+        self.assertNotContains(response, "Execution & delivery")
+        self.assertNotContains(response, 'href="#execution"')
+        self.assertNotContains(response, 'id="execution"')
+        for field in self.execution_settings:
+            self.assertNotContains(response, f'name="runner-{field}"')
+            self.assertNotIn(field, response.context["runner_form"].fields)
+
+    def test_add_and_edit_omit_execution_controls(self):
+        for url in (
+            reverse("coding_runner_add"),
+            reverse("coding_runner_edit", args=[1]),
+        ):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertContains(response, "Save coding runner settings")
+                self.assert_execution_controls_absent(response)
+
+    def test_create_uses_model_defaults_when_execution_fields_are_submitted(self):
+        injected = {
+            name: json.dumps(value) for name, value in self.execution_settings.items()
+        }
+        defaults = RunnerSettings(name="New runner")
+        response = self.client.post(
+            reverse("coding_runner_add"), form_data(defaults, **injected)
+        )
+        saved = RunnerSettings.objects.get(name=defaults.name)
+        self.assertRedirects(response, reverse("coding_runner_edit", args=[saved.pk]))
+        self.assertFalse(saved.enabled)
+        for field in self.execution_settings:
+            with self.subTest(field=field):
+                self.assertEqual(getattr(saved, field), getattr(defaults, field))
+
+    def test_edit_preserves_saved_execution_settings_when_fields_are_submitted(self):
+        saved = RunnerSettings.objects.create(
+            name="Custom runner", **self.execution_settings
+        )
+        defaults = RunnerSettings()
+        injected = {
+            name: json.dumps(getattr(defaults, name))
+            for name in self.execution_settings
+        }
+        response = self.client.post(
+            reverse("coding_runner_edit", args=[saved.pk]),
+            form_data(saved, paused="on", **injected),
+        )
+        self.assertRedirects(response, reverse("coding_runner_edit", args=[saved.pk]))
+        saved.refresh_from_db()
+        self.assertTrue(saved.paused)
+        global_settings = configuration_for_settings(saved)["global"]
+        for field, value in self.execution_settings.items():
+            with self.subTest(field=field):
+                self.assertEqual(getattr(saved, field), value)
+                self.assertEqual(global_settings[field], value)
+
+    def test_invalid_visible_fields_reject_create_and_edit(self):
+        saved = RunnerSettings.objects.create(
+            name="Custom runner", **self.execution_settings
+        )
+        for url in (
+            reverse("coding_runner_add"),
+            reverse("coding_runner_edit", args=[saved.pk]),
+        ):
+            with self.subTest(url=url):
+                response = self.client.post(
+                    url,
+                    form_data(saved, name="", paused="on", setup_commands='["unclosed'),
+                )
+                self.assertFormError(
+                    response, "runner_form", "name", "This field is required."
+                )
+                self.assert_execution_controls_absent(response)
+                self.assertNotContains(response, "unclosed")
+                saved.refresh_from_db()
+                self.assertFalse(saved.paused)
+                self.assertEqual(
+                    saved.setup_commands, self.execution_settings["setup_commands"]
+                )
+        self.assertEqual(RunnerSettings.objects.count(), 2)
+
+    def test_edit_reports_invalid_saved_execution_settings(self):
+        for changes, message in (
+            (
+                {"task_timeout_seconds": 10},
+                "Stage timeout cannot exceed the task timeout.",
+            ),
+            ({"setup_commands": [""]}, "Commands must be nonempty strings"),
+        ):
+            with self.subTest(changes=changes):
+                saved = RunnerSettings.objects.create(name="Custom runner")
+                RunnerSettings.objects.filter(pk=saved.pk).update(**changes)
+                response = self.client.post(
+                    reverse("coding_runner_edit", args=[saved.pk]),
+                    form_data(saved, paused="on"),
+                )
+                self.assertContains(response, message)
+                self.assert_execution_controls_absent(response)
+                saved.refresh_from_db()
+                self.assertFalse(saved.paused)
+                for field, value in changes.items():
+                    self.assertEqual(getattr(saved, field), value)
+
+    def test_edit_with_invalid_policy_reports_configuration_unavailable(self):
+        saved = RunnerSettings.objects.create(name="Custom runner")
+        Project.objects.create(
+            name="Project", repository_url="https://github.com/example/project"
+        )
+        RunnerSettings.objects.filter(pk=saved.pk).update(execution_policy={})
+        url = reverse("coding_runner_edit", args=[saved.pk])
+        for response in (
+            self.client.get(url),
+            self.client.post(url, form_data(saved, paused="on")),
+        ):
+            self.assertContains(response, "A saved execution policy is invalid.")
+            self.assertNotContains(response, "Save coding runner settings")
+        saved.refresh_from_db()
+        self.assertFalse(saved.paused)
+        self.assertEqual(saved.execution_policy, {})
+
+    def test_list_hides_metadata_for_runner_with_invalid_policy(self):
+        saved = RunnerSettings.objects.create(name="Invalid runner private name")
+        Project.objects.create(
+            name="Project", repository_url="https://github.com/example/project"
+        )
+        RunnerSettings.objects.filter(pk=saved.pk).update(
+            execution_policy={"private": "Invalid policy private content"}
+        )
+
+        response = self.client.get(reverse("coding_runner_list"))
+
+        self.assertContains(response, "A saved execution policy is invalid.")
+        self.assertContains(response, ">Default runner</a>")
+        self.assertNotContains(response, "Invalid runner private name")
+        self.assertNotContains(response, "Invalid policy private content")
+        self.assertIn("no-store", response["Cache-Control"])
+
     def test_configuration_navigation_links_to_runner_section(self):
         response = self.client.get(reverse("api_settings"))
         self.assertContains(response, f'href="{reverse("coding_runner_list")}"')
@@ -126,6 +279,47 @@ class CodingRunnerConfigurationViewsTests(TestCase):
         self.assertFalse(RunnerSettings.objects.filter(pk=saved.pk).exists())
         identity.refresh_from_db()
         self.assertFalse(identity.enabled)
+
+
+@skipUnless(connection.vendor == "postgresql", "Requires PostgreSQL row locks")
+class CodingRunnerConfigurationConcurrencyTests(TransactionTestCase):
+    def test_edit_preserves_execution_settings_written_while_waiting_for_lock(self):
+        saved = runner_settings()
+        url = reverse("coding_runner_edit", args=[saved.pk])
+        data = form_data(saved, paused="on")
+        execution_settings = CodingRunnerConfigurationViewsTests.execution_settings
+        lock_attempted = Event()
+
+        def notify_configuration_lock(execute, sql, params, many, context):
+            if "FOR UPDATE" in sql and RunnerSettings._meta.db_table in sql:
+                lock_attempted.set()
+            return execute(sql, params, many, context)
+
+        def edit_runner():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET statement_timeout = '5s'")
+                with connection.execute_wrapper(notify_configuration_lock):
+                    return Client().post(url, data)
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                writer = RunnerSettings.objects.select_for_update().get(pk=saved.pk)
+                for field, value in execution_settings.items():
+                    setattr(writer, field, value)
+                writer.save(update_fields=execution_settings)
+                pending = pool.submit(edit_runner)
+                self.assertTrue(lock_attempted.wait(timeout=5))
+            response = pending.result(timeout=5)
+
+        self.assertRedirects(response, url, fetch_redirect_response=False)
+        saved.refresh_from_db()
+        self.assertTrue(saved.paused)
+        for field, value in execution_settings.items():
+            with self.subTest(field=field):
+                self.assertEqual(getattr(saved, field), value)
 
 
 class MultipleRunnerExecutionTests(ConfiguredProjectTestCase):

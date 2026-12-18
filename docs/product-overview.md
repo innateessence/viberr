@@ -1,0 +1,100 @@
+# Vibearr at a glance
+
+Vibearr is a self-hosted \*arr app for autonomous development on GitHub.
+Add the repositories you care about, choose what Vibearr can do on each
+one, and let it use spare Codex capacity. The goal is to take useful work
+from discovery through implementation, testing and review without asking
+you to approve each step. **Only a human can merge a pull request.**
+
+## Three workflows per project
+
+The plan is to let you enable any combination of these workflows.
+
+| Workflow | Watches | Produces |
+| --- | --- | --- |
+| **Fix issues** | Open GitHub issues | A tested pull request for each issue worth solving |
+| **Review PRs** | Open, non-draft pull requests | Actionable feedback on the latest changes |
+| **Analyze project** | The codebase on a schedule | GitHub issues for verified, high-impact problems |
+
+### 1. Fix issues
+
+Look through open issues and decide which ones have a clear, useful fix.
+Respect the project’s author, label and dependency rules. Check whether
+someone is already working on the problem or a PR already addresses it.
+Skip duplicates, questions, unclear requests and work that needs a design
+decision. Record the reason in Vibearr.
+
+For a suitable issue, implement the change, run the project’s checks, review
+the result and repair failures within the configured limits. If it passes,
+open one focused PR linked to the issue. While a human considers the PR,
+continue with independent work.
+
+### 2. Review PRs
+
+Review existing and newly opened PRs, including contributions from forks.
+Pick up drafts when they’re marked ready. If several commits arrive while
+a review is waiting, review only the latest revision.
+
+Explain what could break, where and how to verify it. Keep reviews private
+on projects you follow. On projects where you enable GitHub feedback,
+automatically post one concise review when there’s something useful to say.
+Skip routine praise, style preferences and repeat comments. A clean review
+belongs in History.
+
+### 3. Analyze project
+
+Look for important problems nobody has reported yet. Focus on failures
+such as lost data, crashes, incorrect results and measurable performance
+bottlenecks. Reproduce the bug or measure the performance impact before
+filing an issue.
+
+Check existing issues and PRs first. For each new, verified problem, file
+one issue describing the impact, evidence and expected behavior. Keep
+unconfirmed findings and suspected security vulnerabilities private.
+If **Fix issues** is also enabled, the new issue goes through the same
+selection rules as any other issue.
+
+## A night with Vibearr
+
+Suppose you maintain a music server and follow a community player.
+
+- **Music server** has all three workflows enabled. Vibearr reproduces a
+  crash when importing an empty playlist, files an issue and opens a linked
+  PR with a fix and a regression test. It also reviews a contributor’s PR
+  and flags a separate playback regression.
+- **Community player** has only private PR reviews enabled. Vibearr reviews
+  six PRs and saves one finding without notifying the player’s contributors.
+
+In the morning, open **Projects** to see what ran, what’s waiting and which
+PRs are ready for a human to merge. Follow a count to **Findings** or
+**Queue**. **Activity** shows the current task and **History** explains
+completed work and skipped items.
+
+## Configure once, run autonomously
+
+- **Projects** is the library. Choose the workflows and GitHub actions you
+  authorize for each repository. Turn monitoring off to pause automatic
+  work. Manual tasks remain available separately within project permissions.
+- **Schedules and token budgets** protect capacity for your own work.
+  For example, let Codex work overnight while reserving 30% of the five-hour
+  allowance and 40% of the weekly allowance. If either reserve is reached
+  or readings are unavailable, new prompts wait. An active prompt can finish.
+  Projects take turns when capacity is available.
+- **Publication limits** keep a busy night from becoming a flood of issues,
+  comments or PRs. Recheck the latest GitHub state before publishing,
+  respect contribution guidelines and cap new posts per project. Authorized
+  actions run automatically. Vibearr never merges or enables auto-merge.
+
+## What exists today
+
+The current app imports issues, accepts manual tasks through the UI and CLI,
+and implements the [issue-to-PR workflow](software-factory-plan.md).
+[Runner settings](runner-settings.md) cover providers, accounts, schedules
+and budgets. The [four Docker services](architecture.md) handle the UI,
+storage, scheduling and isolated execution. Integrations include Codex,
+Claude Code and OpenCode with an operator-provided Ollama server.
+
+The three project switches, incoming PR reviews, scheduled project analysis
+and automatic issue filing are planned. The [MR roadmap](project-monitoring-plan.md)
+shows what each change delivers and how to verify it. See [release status](plan-status.md)
+for live execution requirements.
