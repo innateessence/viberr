@@ -11,14 +11,16 @@ from django.db import DatabaseError
 from projects.models import Project, ValidationChecks
 from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.models import Run
-from runner_control.publication_services import (
-    capacity_wait_reason,
-    outstanding_project_counts,
-)
+from runner_control.publication_services import outstanding_project_counts
 
 from .forms import QueueItemForm
 from .models import ImportJob, QueueItem
-from .services import claimable_items, source_wait_reason, delete_queue_item
+from .services import (
+    claimable_items,
+    delete_queue_item,
+    item_capacity_wait_reason,
+    source_wait_reason,
+)
 from .import_jobs import enqueue_import
 
 
@@ -72,12 +74,31 @@ class Index(ListView):
         latest_run = Run.objects.filter(item_id=OuterRef("pk")).order_by(
             "-created_at", "-pk"
         )
-        items = items.annotate(latest_run_id=Subquery(latest_run.values("pk")[:1]))
+        items = items.annotate(
+            latest_run_id=Subquery(latest_run.values("pk")[:1]),
+            latest_followup=Subquery(
+                latest_run.values("configuration_snapshot__followup")[:1]
+            ),
+        )
         items = list(items)
         outstanding = outstanding_project_counts(
             item.project for item in items if item.status == QueueItem.Status.QUEUED
         )
         for item in items:
+            followup = (
+                item.followup
+                if item.status == QueueItem.Status.QUEUED
+                else item.latest_followup
+            )
+            if isinstance(followup, dict):
+                pull_number = followup.get("pull_number")
+                event = followup.get("event")
+                kind = event.get("kind") if isinstance(event, dict) else None
+                labels = {"review": "Changes requested", "workflow": "CI failed"}
+                label = labels.get(kind) if isinstance(kind, str) else None
+                if label and type(pull_number) is int and pull_number > 0:
+                    item.followup_number = pull_number
+                    item.followup_label = label
             item.waiting_reason = (
                 source_wait_reason(item)
                 or (
@@ -85,7 +106,7 @@ class Index(ListView):
                     if item.project.validation_profile == ValidationChecks.UNSUPPORTED
                     else ""
                 )
-                or capacity_wait_reason(item.project, outstanding)
+                or item_capacity_wait_reason(item, outstanding)
                 if item.status == QueueItem.Status.QUEUED
                 else ""
             )

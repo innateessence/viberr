@@ -19,6 +19,7 @@ from work_queue.services import (
     claimable_items,
     issue_work_wait_reason,
     native_delivery_exists,
+    normalized_issue_revision,
     reset_retry_item,
     source_wait_reason,
 )
@@ -258,7 +259,17 @@ def authorize(run, document=None):
             raise RunConflict(
                 "Native selected credential changed or was revoked; retry explicitly."
             )
-    reason = source_wait_reason(run.item)
+    followup = run.configuration_snapshot.get("followup")
+    if followup:
+        from .followup_services import authorize_followup
+
+        authorize_followup(
+            run.item,
+            followup,
+            run=run,
+            configuration={**project, "credential_references": document["credentials"]},
+        )
+    reason = source_wait_reason(run.item, run=run)
     if reason:
         raise RunConflict(reason)
     frozen = run.source_snapshot
@@ -274,6 +285,7 @@ def authorize(run, document=None):
         raise RunConflict("Issue instructions changed; retry explicitly.")
     if (
         not registered(run)
+        and not followup
         and run.item.source == "github"
         and (
             run.item.issue_revision != frozen.get("revision")
@@ -303,6 +315,7 @@ def candidates(runner, *, manual_only=False):
         source=QueueItem.Source.MANUAL if manual_only else None,
         native=True,
         project_ids=valid,
+        manual_only=manual_only,
     )
     project_ids = sorted(set(eligible.values_list("project_id", flat=True)))
     return {
@@ -335,6 +348,8 @@ def update_status(*, runner, run_id, claim_token, data):
         "repair_count"
     ] > repair_limit(run.configuration_snapshot, native_policy(run).repair_limit):
         raise RunConflict("Native repair accounting cannot reset or exceed the policy.")
+    if run.configuration_snapshot.get("followup") and value["repair_count"]:
+        raise RunConflict("Publication follow-up cannot start a local repair attempt.")
     run.native_status = value
     run.heartbeat_at = timezone.now()
     run.stage = value["stage"]
@@ -446,6 +461,23 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
         )
     if run.item.base_branch and resolved_base_branch != run.item.base_branch:
         raise RunConflict("Native context changed the frozen base branch.")
+    followup = run.configuration_snapshot.get("followup")
+    if followup:
+        pinned = followup["workspace"]
+        if (
+            base_commit != pinned["base_revision"]
+            or selected["base_tree_sha"] != pinned["tree_sha"]
+            or selected["branch"] != pinned["branch"]
+            or selected["base_branch"] != pinned["base_branch"]
+            or selected["repository_id"] != pinned["repository_id"]
+            or selected["repository_url"]
+            != f"https://github.com/{pinned['repository']}.git"
+            or fork != pinned.get("fork")
+            or registered(run)
+        ):
+            raise RunConflict(
+                "Follow-up context must preserve its pinned publication and tested tree."
+            )
     policy = native_policy(run)
     if document["validation_profile"]["profile_id"] != policy.validation_profile:
         raise RunConflict("Native context selected a different validation recipe.")
@@ -623,6 +655,7 @@ def validate_publication_workspace(run, data, ctx, workspace):
     ):
         raise RunConflict("Native publication differs from its inspected commit.")
     check_workspace(run, data["workspace"], ctx, current_namespace=True)
+    validate_followup_push(run, data)
     if (
         workspace["workspace"]["tree_sha"]
         == ctx.document["repository"]["base_tree_sha"]
@@ -630,6 +663,33 @@ def validate_publication_workspace(run, data, ctx, workspace):
         raise RunConflict("No-change native work cannot publish an empty commit.")
     passing_workspace_validation(run, ctx, data["workspace_id"], workspace)
     validate_factory_workspace(run, data["workspace"], ctx)
+
+
+def validate_followup_push(run, data):
+    followup = run.configuration_snapshot.get("followup")
+    if not followup:
+        return
+    pinned = followup["workspace"]
+    current = data["workspace"]
+    if (
+        data["stage"] != "push"
+        or any(
+            current[key] != pinned[key]
+            for key in (
+                "repository_id",
+                "repository",
+                "branch",
+                "base_branch",
+                "base_revision",
+            )
+        )
+        or current.get("fork") != pinned.get("fork")
+        or current["tree_sha"] == pinned["tree_sha"]
+        or current["commit_sha"] == pinned["commit_sha"]
+    ):
+        raise RunConflict(
+            "Follow-up publication requires one new tested commit on the original pull request branch."
+        )
 
 
 def passing_workspace_validation(run, ctx, workspace_id, workspace):
@@ -677,15 +737,13 @@ def authorize_delivery(run, data):
     from .publication_services import enforce_publication_capacity, owned_pull_number
 
     if run.item.source == QueueItem.Source.GITHUB:
-        if run.item.issue_revision != run.source_snapshot.get("revision"):
+        revisions = {run.source_snapshot.get("revision")}
+        if run.configuration_snapshot.get("followup"):
+            revisions.add(normalized_issue_revision(run.source_snapshot))
+        if run.item.issue_revision not in revisions:
             raise RunConflict("Issue source changed after claim; retry explicitly.")
         owned_pull = owned_pull_number(run, data)
-        reason = issue_work_wait_reason(
-            run.item,
-            competing_pulls=[
-                number for number in run.item.competing_pulls if number != owned_pull
-            ],
-        )
+        reason = issue_work_wait_reason(run.item, owned_pull=owned_pull)
         if reason:
             raise RunConflict(reason)
     enforce_publication_capacity(run, data)
@@ -694,16 +752,22 @@ def authorize_delivery(run, data):
 def authorize_pending_repository_grant(run, claim_token):
     if run.configuration_snapshot.get("execution_kind") != "native":
         return
+    followup = run.configuration_snapshot.get("followup")
     intents = list(run.evidence.filter(kind="native_intent", payload__kind="delivery"))
-    if not intents:
+    if not intents and not followup:
         return
     _, terminal = resolved(run)
     pending = next(
         (entry for entry in intents if str(entry.operation_id) not in terminal), None
     )
-    if pending is not None:
+    if pending is not None or followup:
         run, document = lock_scope(run, claim_token)
         authorize(run, document)
+    if pending is None and followup and run.item.source == QueueItem.Source.GITHUB:
+        reason = issue_work_wait_reason(run.item, owned_pull=followup["pull_number"])
+        if reason:
+            raise RunConflict(reason)
+    if pending is not None:
         data = pending_publication(run, pending.operation_id)
         project = run.item.project
         source = run.configuration_snapshot.get("source_policy", {})
@@ -811,8 +875,13 @@ def validate_intent_binding(run, value, operation_id=None):
     ):
         raise RunConflict("Native dispatch exceeds its frozen policy/repair limit.")
     kind, data = value["kind"], value["data"]
+    followup = run.configuration_snapshot.get("followup")
+    if followup and value["attempt"] != 0:
+        raise RunConflict("A publication follow-up permits a single build attempt.")
     if kind == "agent" and check_competing_work(run):
-        reason = issue_work_wait_reason(run.item)
+        reason = issue_work_wait_reason(
+            run.item, owned_pull=followup["pull_number"] if followup else None
+        )
         if reason:
             raise RunConflict(reason)
     if kind == "agent" and (
@@ -960,6 +1029,8 @@ def validate_intent_binding(run, value, operation_id=None):
                 for entry in all_intents(run)
                 if entry.payload["kind"] == "delivery"
             ]
+            if followup and publications:
+                raise RunConflict("Reconcile the existing follow-up push intent.")
             if any(
                 entry["publication_id"] != data["publication_id"]
                 for entry in publications
@@ -1140,6 +1211,7 @@ def validate_delivery_binding(run, value):
         workspace["workspace"]
     ) != contract.workspace_identity(value["workspace"]):
         raise RunConflict("Published ref differs from its owned workspace.")
+    followup = run.configuration_snapshot.get("followup")
     stages = []
     for identity in value["intent_ids"]:
         intent = saved(run, identity, "native_intent").payload
@@ -1160,8 +1232,14 @@ def validate_delivery_binding(run, value):
             raise RunConflict(
                 "Publication fact changed its intended upstream repository."
             )
+        if followup:
+            validate_followup_push(
+                run, {**intent["data"], "workspace": value["workspace"]}
+            )
         stages.append(intent["data"]["stage"])
-    expected_stages = ["create_pr", "push"] if value["pull_request"] else ["push"]
+    expected_stages = (
+        ["create_pr", "push"] if value["pull_request"] and not followup else ["push"]
+    )
     if sorted(stages) != expected_stages:
         raise RunConflict(
             "Publication fact does not cover the exact owned delivery stages."

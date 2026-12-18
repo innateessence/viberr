@@ -58,6 +58,7 @@
               {% if item.result_url %}<p><a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">View result {% include "_icon.html" with name="external" %}</a></p>{% endif %}
             </div></details>
             <span class="cell-note">{% if item.issue_number %}<a href="{{ item.issue_repository|slice:':-4' }}/issues/{{ item.issue_number }}" target="_blank" rel="noopener noreferrer">{{ item.get_source_display }} #{{ item.issue_number }}</a> · {{ item.get_issue_state_display }}{% else %}{{ item.get_source_display }} · #{{ item.pk }}{% endif %}</span>
+            {% if item.followup_number %}<span class="cell-note">{% if item.result_url %}<a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">Repair PR #{{ item.followup_number }}</a>{% else %}Repair PR #{{ item.followup_number }}{% endif %} · {{ item.followup_label }}</span>{% endif %}
           </td>
           <td><a href="{{ item.project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ item.project.name }}</a></td>
           <td><span class="priority priority-{{ item.priority }}" aria-label="{{ item.get_priority_display }} priority">{{ item.get_priority_display }}<span class="sr-only"> priority</span></span></td>

@@ -175,6 +175,23 @@ sync to establish that binding. An owner transfer or unavailable read grant
 keeps unresolved PRs counted. An attempt with only an unconfirmed branch push
 needs the existing publication reconciliation before retry.
 
+With **Monitored** and **Fix issues** on, the same checks also watch open,
+non-draft PRs that Vibearr delivered. A current GitHub Actions failure or a
+trusted maintainer's formal request for changes can queue one new native attempt
+for that event, subject to the original and current repair limits. This applies
+to PRs from manual submissions too. Follow-ups use the original task and the
+last verified commit. Issue-linked follow-ups still require the original issue
+to be eligible and unchanged. A follow-up can proceed when its original PR
+fills the project limit. Other Vibearr PRs still count toward the limit, and
+competing PRs can block work on the same issue.
+
+If the PR closes, becomes a draft, changes head or base, or the feedback is
+withdrawn or superseded, the pending repair stops. A repair that passes the
+required checks can fast-forward the existing branch on the same repository or
+fork. The PR link stays attached to the queue item even if the repair fails.
+Every attempted event keeps its own run in History. Human review and merge
+remain required.
+
 A 503 means fresh context is unavailable and launch must wait. A 400 reports a
 source or eligibility change. A 409 reports an ownership conflict or cancellation.
 Changes between claim and initial launch require an explicit retry. The

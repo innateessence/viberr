@@ -3,8 +3,8 @@
 from collections import defaultdict
 from functools import wraps
 
-from django.db.models import OuterRef, Q, Subquery
-from django.db.models.functions import Lower
+from django.db.models import Exists, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce, Lower
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential
@@ -29,7 +29,25 @@ def publication_facts():
     )
 
 
-def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=()):
+def canonical_publication_facts():
+    facts = publication_facts().annotate(
+        pull_number=Coalesce(
+            "payload__pull_request__number", "payload__delivery__pull_request__number"
+        )
+    )
+    newer = facts.filter(
+        run__item_id=OuterRef("run__item_id"),
+        payload__workspace__repository_id=OuterRef("payload__workspace__repository_id"),
+        pull_number=OuterRef("pull_number"),
+        run__configuration_snapshot__followup__run_id__isnull=False,
+    ).filter(
+        Q(run__created_at__gt=OuterRef("run__created_at"))
+        | Q(run__created_at=OuterRef("run__created_at"), run_id__gt=OuterRef("run_id"))
+    )
+    return facts.filter(~Exists(newer))
+
+
+def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=(), exempt_pull=None):
     outstanding = defaultdict(set)
     if not repository_ids:
         return outstanding
@@ -37,7 +55,7 @@ def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=()):
         run_id=OuterRef("run_id"), kind="publication_observation"
     ).order_by("-pk")
     facts = (
-        publication_facts()
+        canonical_publication_facts()
         .filter(payload__workspace__repository_id__in=repository_ids)
         .annotate(observation=Subquery(observation.values("payload")[:1]))
         .order_by()
@@ -59,6 +77,8 @@ def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=()):
         status,
     ) in facts.iterator():
         number = native_number or verified_number
+        if (repository_id, number) == exempt_pull:
+            continue
         if (
             isinstance(observed, dict)
             and observed.get("repository_id") == repository_id
@@ -78,7 +98,7 @@ def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=()):
     return outstanding
 
 
-def outstanding_project_counts(projects, *, fresh_open_pulls=()):
+def outstanding_project_counts(projects, *, fresh_open_pulls=(), exempt_pull=None):
     projects = {project.pk: project for project in projects}
     unbound = {
         p.repository_url.lower()
@@ -109,6 +129,7 @@ def outstanding_project_counts(projects, *, fresh_open_pulls=()):
     pulls = outstanding_pull_numbers(
         {identity for identities in repositories.values() for identity in identities},
         fresh_open_pulls=fresh_open_pulls,
+        exempt_pull=exempt_pull,
     )
     return {
         project_id: sum(len(pulls[identity]) for identity in identities)
@@ -116,9 +137,9 @@ def outstanding_project_counts(projects, *, fresh_open_pulls=()):
     }
 
 
-def capacity_wait_reason(project, outstanding=None):
-    if outstanding is None:
-        outstanding = outstanding_project_counts([project])
+def capacity_wait_reason(project, outstanding=None, *, exempt_pull=None):
+    if outstanding is None or exempt_pull is not None:
+        outstanding = outstanding_project_counts([project], exempt_pull=exempt_pull)
     limit = project.max_open_prs
     if outstanding.get(project.pk, 0) >= limit:
         return (
@@ -128,6 +149,9 @@ def capacity_wait_reason(project, outstanding=None):
 
 
 def owned_pull_number(run, intent):
+    followup = run.configuration_snapshot.get("followup")
+    if followup:
+        return followup["pull_number"]
     facts = run.evidence.filter(
         kind="native_delivery",
         payload__publication_id=intent["publication_id"],
@@ -143,11 +167,24 @@ def owned_pull_number(run, intent):
 
 
 def enforce_publication_capacity(run, intent, *, fresh_open_pulls=()):
-    if intent["stage"] == "push" and owned_pull_number(run, intent) is not None:
+    followup = run.configuration_snapshot.get("followup")
+    if followup and intent["stage"] != "push":
+        raise RunConflict("Follow-up work can only update its original pull request.")
+    if (
+        not followup
+        and intent["stage"] == "push"
+        and owned_pull_number(run, intent) is not None
+    ):
         return
     project = run.item.project
     outstanding = outstanding_project_counts(
-        [project], fresh_open_pulls=fresh_open_pulls
+        [project],
+        fresh_open_pulls=fresh_open_pulls,
+        exempt_pull=(
+            (followup["workspace"]["repository_id"], followup["pull_number"])
+            if followup
+            else None
+        ),
     )
     reason = capacity_wait_reason(project, outstanding)
     if reason:

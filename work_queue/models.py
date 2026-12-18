@@ -57,6 +57,7 @@ class QueueItem(models.Model):
     competing_pulls = models.JSONField(default=list, blank=True, editable=False)
     source_metadata = models.JSONField(default=dict, blank=True, editable=False)
     source_snapshot = models.JSONField(default=dict, blank=True, editable=False)
+    followup = models.JSONField(default=dict, blank=True, editable=False)
     requested_branch = models.CharField(max_length=200, blank=True, editable=False)
     dependencies = models.JSONField(default=list, blank=True, editable=False)
     selection_error = models.CharField(max_length=300, blank=True, editable=False)

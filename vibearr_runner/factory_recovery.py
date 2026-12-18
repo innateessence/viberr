@@ -27,7 +27,11 @@ class FactoryRecovery:
             controls["task_timeout_seconds"],
             stages,
         )
-        self.limit = repair_limit(native.snapshot, native.policy.repair_limit)
+        self.limit = (
+            0
+            if "followup" in native.snapshot
+            else repair_limit(native.snapshot, native.policy.repair_limit)
+        )
         frozen = {
             "repair_limit": self.limit,
             "deadline": native.native["deadline"],
@@ -156,6 +160,11 @@ class FactoryRecovery:
                 "Reconcile the original dispatch before retrying it."
             )
         if not self.native.checkpoint(force_source=True):
+            return False
+        if (
+            "followup" in self.native.snapshot
+            and not self.native.followup_dispatch_checkpoint()
+        ):
             return False
         frozen = record["binding"]
         if self._binding(frozen["role"], operation_id, frozen["binding"]) != frozen:
