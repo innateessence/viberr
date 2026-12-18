@@ -9,7 +9,9 @@ from django.utils import timezone
 
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
+from runner_control.models import RunnerIdentity
 from runner_control.settings_models import RunnerSettings
+from runner_control.test_findings import completed_review, finding
 from work_queue.models import QueueItem
 from work_queue.services import (
     claim_next,
@@ -17,6 +19,7 @@ from work_queue.services import (
     import_issue,
     source_wait_reason,
 )
+from work_queue.test_review_queue import pull, review_project
 from work_queue.test_selection import source_issue
 
 from .models import MAX_OPEN_PRS, Project, ValidationChecks
@@ -586,6 +589,32 @@ class ProjectViewTests(TestCase):
         self.assertEqual(
             self.client.get(all_work).context["items"], [queued, imported, failed]
         )
+
+    def test_findings_count_matches_filtered_work_and_updates_after_dismissal(self):
+        project = review_project()
+        other = self.create_project()
+        runner = RunnerIdentity.objects.create(name="review-runner")
+        run = completed_review(
+            project, runner, pull(), [finding(impact="Empty input is lost.")]
+        )
+        response = self.client.get(self.url)
+        counts = {row.pk: row.finding_count for row in response.context["projects"]}
+        self.assertEqual(counts, {project.pk: 1, other.pk: 0})
+        url = f"{reverse('findings')}?project={project.pk}"
+        self.assertContains(response, f'href="{url}"')
+        self.assertNotContains(response, "Empty input is lost.")
+        filtered = self.client.get(url)
+        self.assertContains(filtered, "Empty input is lost.")
+        selected = filtered.context["projects"][0][0]["findings"][0]
+        self.assertRedirects(
+            self.client.post(
+                reverse("dismiss_finding", args=[run.pk, selected["fingerprint"]]),
+                {"project": project.pk},
+            ),
+            url,
+        )
+        response = self.client.get(self.url)
+        self.assertContains(response, "0 findings", count=2)
 
     def test_row_control_preserves_workflow_and_sync_history_across_pause_and_resume(
         self,

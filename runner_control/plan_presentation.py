@@ -8,6 +8,7 @@ from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from credentials.models import APISettings, Credential
 from credentials.redaction import redact_run_payload, redact_selected_payload
 from credentials.references import configuration_credential_ids, snapshot_credential_ids
 from projects.models import Project, ValidationChecks
@@ -212,6 +213,44 @@ def present_configuration_payload(
         )
     except ValidationError:
         return None, REDACTION_UNAVAILABLE
+
+
+def project_presentation_configuration(configuration):
+    references = set(
+        Project.objects.exclude(credential_id=None).values_list(
+            "credential_id", flat=True
+        )
+    )
+    references.update(
+        APISettings.objects.exclude(github_credential_id=None).values_list(
+            "github_credential_id", flat=True
+        )
+    )
+    for selected in RunnerSettings.objects.values_list(
+        "implementation_credential_id",
+        "issue_credential_id",
+        "repository_credential_id",
+    ):
+        references.update(reference for reference in selected if reference is not None)
+    return {
+        **configuration,
+        "credentials": [
+            *configuration["credentials"],
+            *({"id": reference} for reference in references),
+        ],
+    }
+
+
+@transaction.atomic
+def present_project_names(names):
+    if not names:
+        return {}
+    references = set(Credential.all_objects.values_list("pk", flat=True).order_by())
+    try:
+        safe = redact_selected_payload(references, list(names.values()))
+    except ValidationError:
+        return {pk: f"Project #{pk}" for pk in names}
+    return dict(zip(names, safe))
 
 
 def is_review_run(run):

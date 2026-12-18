@@ -12,7 +12,8 @@ access. Humans merge PRs.
 On **Projects**, use **Pause** or **Resume** to change monitoring. The **Fix issues**
 and **Review PRs** settings stay as configured in the project editor. The row shows the last
 successful sync even while paused. Its pending count links to all queued work
-for that project, including items waiting for source eligibility.
+for that project, including items waiting for source eligibility. The findings
+count opens **Findings** filtered to that project.
 
 The migration from **Autonomous** copies its previous value to both switches
 and preserves the saved `enabled_at` timestamp and publication permissions.
@@ -162,6 +163,17 @@ private and remain tied to their original commits. An operator cancellation
 holds the unchanged revision. A new base or head can make a failed review
 eligible again. For an unchanged revision that remains eligible, open its
 latest failed attempt in **History** and choose **Retry review**.
+
+**Findings** groups actionable feedback from the latest eligible reviewed
+revision of each PR. Advancing the PR or closing it removes its old feedback
+from the active list. Use the code link to inspect the cited line and **Copy**
+to copy the impact, evidence and code citation as plain text. **Dismiss** hides
+findings with the same path, impact and evidence on later revisions of that PR.
+The original report stays in **History**. Sensitive findings are labeled and
+remain private.
+Links to deleted lines use the verified comparison base and original file path.
+Older reviews that lack those details keep their deleted-line findings in
+**History**.
 
 ## Supervisor interfaces
 

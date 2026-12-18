@@ -38,6 +38,9 @@ a review is waiting, review only the latest revision.
 Explain what could break, where and how to verify it. Skip routine praise,
 style preferences and repeat comments. **History** keeps private review
 attempts with the exact base and head commits, including clean reviews.
+**Findings** shows current feedback by project and PR, with impact, evidence
+and links to the reviewed lines. Copy a finding with its citation or dismiss
+it to clear it from the active list.
 Posting GitHub reviews is a future workflow with its own project setting.
 
 ### 3. Analyze project
@@ -92,7 +95,7 @@ completed work and skipped items.
 The current app imports issues, accepts manual tasks through the UI and CLI,
 and implements the [issue-to-PR workflow](software-factory-plan.md).
 Projects is the home screen, with monitoring controls, sync history and links
-to project work in Queue.
+to project work in Queue and current private review findings.
 [Runner settings](runner-settings.md) cover providers, accounts, schedules
 and budgets. The [four Docker services](architecture.md) handle the UI,
 storage, scheduling and isolated execution. Integrations include Codex,
