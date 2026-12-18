@@ -1,6 +1,5 @@
 """The pinned base-branch sample and the model's private analysis report."""
 
-from datetime import date
 import re
 
 from vibearr_executor.artifacts import pack
@@ -10,23 +9,22 @@ from vibearr_executor.private_review_task import ANALYSIS_PROMPT as ANALYSIS_PRO
 from .analysis_probe import AnalysisContractError as AnalysisContractError
 from .analysis_probe import probe_source as probe_source
 from .analysis_probe import validate_probe
-from .native_contract import branch
-from .review_contract import (
+from .finding_metadata import (
     CREDENTIAL,
     SOURCE_CREDENTIAL,
     UNSAFE_DISPLAY,
-    ReviewContractError,
-    blob_sha,
     git_sha,
-    validate_review_path,
 )
+from .finding_metadata import IDENTITY_FIELDS as IDENTITY_FIELDS
+from .finding_metadata import validate_analysis_identity as validate_analysis_identity
+from .finding_metadata import validate_analysis_path as validate_analysis_path
+from .review_contract import blob_sha
 
 
 MAX_ANALYSIS_FILES = 8
 MAX_ANALYSIS_BLOB = 64 * 1024
 MAX_ANALYSIS_TOTAL = 384 * 1024
 MAX_ANALYSIS_BUNDLE = 896 * 1024
-IDENTITY_FIELDS = {"repository_id", "owner_id", "branch", "sha", "day"}
 FINDING_FIELDS = {
     "kind",
     "path",
@@ -38,45 +36,6 @@ FINDING_FIELDS = {
     "probe",
 }
 URL = re.compile(r"\b(?:[a-z][a-z0-9+.-]*://|www\.)", re.IGNORECASE)
-
-
-def validate_analysis_identity(analysis):
-    message = (
-        "Project analysis requires a pinned repository, branch, commit and UTC day."
-    )
-    if (
-        not isinstance(analysis, dict)
-        or set(analysis) != IDENTITY_FIELDS
-        or any(
-            type(analysis[key]) is not int or not 0 < analysis[key] < 2**63
-            for key in ("repository_id", "owner_id")
-        )
-        or not git_sha(analysis["sha"])
-    ):
-        raise AnalysisContractError(message)
-    try:
-        ref = branch(analysis["branch"])
-        if date.fromisoformat(analysis["day"]).isoformat() != analysis["day"]:
-            raise ValueError
-    except (TypeError, ValueError):
-        raise AnalysisContractError(message) from None
-    if (
-        UNSAFE_DISPLAY.search(ref)
-        or CREDENTIAL.search(ref)
-        or SOURCE_CREDENTIAL.search(ref)
-    ):
-        raise AnalysisContractError(message)
-    return dict(analysis)
-
-
-def validate_analysis_path(path):
-    message = "Project analysis requires a supported Python module path."
-    if not isinstance(path, str) or not path.endswith(".py"):
-        raise AnalysisContractError(message)
-    try:
-        return validate_review_path(path)
-    except ReviewContractError:
-        raise AnalysisContractError(message) from None
 
 
 def _text_bytes(value, limit, message):

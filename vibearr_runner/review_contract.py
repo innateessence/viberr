@@ -3,15 +3,25 @@
 import hashlib
 import re
 
-from vibearr_executor.artifacts import pack, safe_path
+from vibearr_executor.artifacts import pack
 from vibearr_executor.compact_profiles import profiles
-from vibearr_executor.contracts import Rejected, canonical
+from vibearr_executor.contracts import canonical
 from vibearr_executor.private_review_task import (
     REVIEW_CHECKS,
     private_isolation_qualified,
 )
 from vibearr_executor.private_review_task import REVIEW_PROMPT as REVIEW_PROMPT
 
+from .finding_metadata import (
+    CREDENTIAL,
+    SOURCE_CREDENTIAL,
+    UNSAFE_DISPLAY,
+    ReviewContractError,
+    git_sha,
+    review_text_bytes,
+    validate_review_path,
+)
+from .finding_metadata import SHA as SHA
 from .native_conformance import validate_role_binding
 from .native_sessions import NativeSessionError
 
@@ -57,45 +67,10 @@ PROOF_FIELDS = {
     "proof_digest",
 }
 FILE_STATUSES = ("added", "modified", "removed", "renamed")
-SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 HUNK = re.compile(
     r"@@ -(\d{1,6})(?:,(\d{1,6}))? \+(\d{1,6})(?:,(\d{1,6}))? @@(?: .*)?", re.ASCII
 )
 NO_NEWLINE = "\\ No newline at end of file"
-UNSAFE_DISPLAY = re.compile(
-    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
-)
-CREDENTIAL = re.compile(
-    r"-----BEGIN [\w ]*PRIVATE KEY-----|"
-    r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|"
-    r"AKIA[A-Z0-9]{16}|ASIA[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]+|"
-    r"AIza[A-Za-z0-9_-]{35}|ya29\.[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+|"
-    r"(?:Bearer|Basic)\s+[A-Za-z0-9=+/_-]{8,})\b|"
-    r"https?://[^/\s:@]+:[^/\s@]+@|"
-    r"\b(?:password|passphrase|secret|(?:access[_-]?)?token|api[_-]?key)\b[\"']?\s*[:=]\s*"
-    r"(?:\"[^\"\n]+\"|'[^'\n]+'|[A-Za-z0-9_.+/-]{8,})",
-    re.IGNORECASE,
-)
-SOURCE_CREDENTIAL = re.compile(
-    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|"
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,}|"
-    r"sk-(?:[A-Za-z0-9]{32,}|(?:proj|svcacct|admin|ant-api\d{2})-[A-Za-z0-9_-]{24,})|"
-    r"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}|"
-    r"xox[baprs]-[A-Za-z0-9-]{20,}|ya29\.[A-Za-z0-9_-]{24,}|"
-    r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{34,}|npm_[A-Za-z0-9]{36,}|"
-    r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,})\b|"
-    r"(?i:\bauthorization[\"']?\s*[:=]\s*[\"']?"
-    r"(?:basic[ \t]+[a-z0-9+/]{8,}|bearer[ \t]+[a-z0-9._~+/-]{12,})={0,2})"
-    r"(?![A-Za-z0-9._~+/=-])|"
-    r"\b[A-Za-z][A-Za-z0-9+.-]{1,19}://"
-    r"(?:[A-Za-z0-9_~.!&()*+,;=-]|%[0-9A-Fa-f]{2})+:"
-    r"(?:[A-Za-z0-9_~.!&()*+,;=:-]|%[0-9A-Fa-f]{2})+@[A-Za-z0-9\[{]",
-    re.ASCII,
-)
-
-
-class ReviewContractError(ValueError):
-    """An invalid review document with a message safe to display."""
 
 
 def validate_review_identity(pull):
@@ -151,47 +126,12 @@ def validate_review_profile(profile, *, analysis=False):
     return selected
 
 
-def git_sha(value):
-    return isinstance(value, str) and SHA.fullmatch(value) is not None
-
-
 def blob_sha(content, size):
     blob = f"blob {len(content)}\0".encode("ascii") + content
     if size == 40:
         # GitHub's SHA-1 identifies the provider's Git object, not a credential.
         return hashlib.sha1(blob, usedforsecurity=False).hexdigest()
     return hashlib.sha256(blob).hexdigest()
-
-
-def validate_review_path(path):
-    message = "A changed file has an unsupported path."
-    if (
-        not isinstance(path, str)
-        or not 1 <= len(path) <= 512
-        or any(part.casefold() in {"", ".", "..", ".git"} for part in path.split("/"))
-        or UNSAFE_DISPLAY.search(path)
-        or CREDENTIAL.search(path)
-        or SOURCE_CREDENTIAL.search(path)
-        or "\n" in path
-        or "\t" in path
-    ):
-        raise ReviewContractError(message)
-    try:
-        return safe_path(path)
-    except (Rejected, UnicodeError):
-        raise ReviewContractError(message) from None
-
-
-def _text_bytes(value, limit, message):
-    if not isinstance(value, str) or len(value) > limit or "\x00" in value:
-        raise ReviewContractError(message)
-    try:
-        encoded = value.encode("utf-8")
-    except UnicodeError:
-        raise ReviewContractError(message) from None
-    if len(encoded) > limit:
-        raise ReviewContractError(message)
-    return encoded
 
 
 def _source_lines(content):
@@ -279,11 +219,11 @@ def _check_hunk(rows, *, old, new):
 
 def _patch_lines(file, preimage):
     patch = file["patch"]
-    _text_bytes(
+    review_text_bytes(
         patch, MAX_REVIEW_PATCH, "A changed file lacks a supported complete text patch."
     )
     content = file["content"]
-    encoded = _text_bytes(
+    encoded = review_text_bytes(
         content, MAX_REVIEW_BLOB, "A changed file is too large or is not UTF-8 text."
     )
     if SOURCE_CREDENTIAL.search(patch) or SOURCE_CREDENTIAL.search(content):
@@ -301,7 +241,7 @@ def _patch_lines(file, preimage):
         preimage = ""
     previous = None
     if preimage is not None:
-        _text_bytes(
+        review_text_bytes(
             preimage,
             MAX_REVIEW_BLOB,
             "A comparison base file is too large or is not UTF-8 text.",
@@ -467,7 +407,7 @@ def validate_review_report(report, lines):
         for field, limit in (("impact", 512), ("evidence", 2048)):
             value = finding[field]
             message = "Review finding must use bounded, readable prose without credential values."
-            _text_bytes(value, limit, message)
+            review_text_bytes(value, limit, message)
             if (
                 not value.strip()
                 or UNSAFE_DISPLAY.search(value)

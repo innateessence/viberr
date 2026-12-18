@@ -349,6 +349,15 @@ Stops if six pages of 50 cannot establish complete history. Only supported
 calculation failures qualify. The posting check and GitHub write cannot be
 atomic. No live provider or external publication was used.
 
+The first combined release check exposed a packaging defect in `4d11d78`.
+The standalone runner now validates saved findings without the optional
+executor. Native work still requires a qualified worker. All 28 filing
+tests passed with the executor absent. The installed runner suite passed
+both with and without it. Docker reran 1,660 application tests, 403 executor
+tests, 1,221 runner tests, all three distribution tests and the static checks.
+The new path checks agreed with the old checks on 77,354 inputs.
+Independent Sol re-review and Astra final review passed.
+
 ## Handoff
 
-Start MR 16 from feature/mr-15-issue-filing. Complete the Projects overview, exercise all modes across ten projects, update release guidance and run final Docker qualification. Preserve the uncommitted operator change in docker-compose.yml.
+Continue the Projects overview on `feature/mr-16-overview` from the corrected MR 15 tip. Verify all three workflows together, upgrade behavior and the complete Docker harness on the final candidate. Preserve the local operator change in docker-compose.yml.

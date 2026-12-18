@@ -10,6 +10,7 @@ from .client import AmbiguousRequest, ConflictError
 from .controller import Controller
 from .delivery import DeliveryRejected, DeliveryUnknown, GitHubDeliveryClient
 from .drain import change as change_drain
+from .finding_metadata import validate_analysis_path
 from .issue_filing import ISSUE_PAGE_LIMIT, ISSUE_PAGE_SIZE, publish_issue
 from .journal import Journal
 from .native_contract import PUBLICATION_WINDOW, digest
@@ -316,6 +317,34 @@ class IssueFilingTests(TestCase):
         self.app.local["item"]["claim_token"] = str(uuid4())
         self.attempt()
         self.assertEqual(self.requests, [])
+
+    def test_invalid_finding_paths_never_reach_github(self):
+        prefix = ("é" * 63 + "/") * 4
+        self.assertEqual(validate_analysis_path(prefix + "x.py"), prefix + "x.py")
+        for path in (
+            prefix + "xx.py",
+            "/stats/ratings.py",
+            "stats//ratings.py",
+            "stats/./ratings.py",
+            "stats/../ratings.py",
+            "stats/.GiT/ratings.py",
+            "stats\\ratings.py",
+            "stats/rat\nings.py",
+            "stats/rat\u202eings.py",
+            "stats/rat\ud800ings.py",
+            "stats/sk_live_" + "a" * 20 + ".py",
+        ):
+            with self.subTest(path=path):
+                self.reset_fixtures()
+                self.app.prepare_changes.update(
+                    match={**MATCH, "path": path},
+                    fingerprint=digest(
+                        ["crash", path, MATCH["function"], MATCH["error"]]
+                    ),
+                )
+                self.attempt()
+                self.assertEqual(self.app.calls, [("prepare", {})])
+                self.assertEqual(self.requests, [])
 
     def test_unavailable_or_stale_upstream_never_reserves_dispatch(self):
         for changes, outcome in (
@@ -643,6 +672,22 @@ class IssueFilingTests(TestCase):
         self.attempt()
         self.assertEqual(self.writes(), [])
         self.assert_outcome("posted", issue_number=17)
+        self.assertEqual(
+            self.app.calls,
+            [
+                ("prepare", {}),
+                ("result", {"outcome": "posted", "issue_number": 17}),
+            ],
+        )
+
+    def test_restart_rejects_invalid_analysis_even_when_it_matches_the_snapshot(self):
+        self.app.dispatched = ACTOR
+        invalid = {**ANALYSIS, "day": "20261001"}
+        self.app.prepare_changes["analysis"] = invalid
+        self.app.local["run"]["configuration_snapshot"]["analysis"] = invalid
+        self.attempt()
+        self.assertEqual(self.app.calls, [("prepare", {})])
+        self.assertEqual(self.requests, [])
 
     def test_restart_fails_closed_on_ambiguous_marker_wrong_actor_or_incomplete_list(
         self,

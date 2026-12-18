@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from .client import APIError, AmbiguousRequest, InvalidResponse, UnavailableError
 from .context import repository_path
 from .delivery import DeliveryError, DeliveryRejected, GitHubDeliveryClient
+from .finding_metadata import validate_analysis_identity, validate_analysis_path
 from .native_contract import (
     NativeContractError,
     PUBLICATION_WINDOW,
@@ -88,11 +89,6 @@ def similar_issue(title, body, finding):
 
 class IssueFiling:
     def __init__(self, prepared, snapshot, allowed):
-        from .analysis_contract import (
-            validate_analysis_identity,
-            validate_analysis_path,
-        )
-
         if not isinstance(prepared, dict):
             raise InvalidResponse("Issue filing preparation is invalid.")
         self.reconcile = prepared.get("status") == "reconcile"
@@ -486,7 +482,6 @@ def publish_issue(client, local, allowed):
         KeyError,
         TypeError,
         ValueError,
-        ModuleNotFoundError,
     ):
         # Dispatch evidence in the app fences any later attempt.
         return True
