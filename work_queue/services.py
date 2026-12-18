@@ -5,7 +5,7 @@ from datetime import timedelta
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
 from django.db import transaction
-from django.db.models import Case, IntegerField, Q, When
+from django.db.models import Case, F, IntegerField, Q, When
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.utils.dateparse import parse_datetime
@@ -262,7 +262,9 @@ def import_issue(
         QueueItem.objects.filter(pk=item.pk, status=QueueItem.Status.CLOSED).update(
             status=QueueItem.Status.QUEUED, finished_at=None
         )
-    queued = QueueItem.objects.filter(pk=item.pk, status=QueueItem.Status.QUEUED)
+    queued = QueueItem.objects.filter(
+        pk=item.pk, status=QueueItem.Status.QUEUED, followup={}
+    )
     queued.update(title=title[:200], instructions=body, priority=priority)
     if state == QueueItem.IssueState.CLOSED:
         queued.update(status=QueueItem.Status.CLOSED, finished_at=timezone.now())
@@ -358,14 +360,27 @@ def branch_wait_reason(item):
     return ""
 
 
-def source_wait_reason(item, *, check_issue_work=None):
+def source_wait_reason(item, *, check_issue_work=None, run=None):
     if item.deleted_at or item.project.deleted_at:
         return "This work item or project was deleted."
-    if item.status == QueueItem.Status.QUEUED and native_delivery_exists(item):
-        return "Prior native delivery requires reconciliation before another execution."
-    if item.source == QueueItem.Source.MANUAL:
-        return branch_wait_reason(item)
     project = item.project
+    followup = None
+    if item.status == QueueItem.Status.QUEUED:
+        if item.followup:
+            from runner_control.followup_services import followup_wait_reason
+
+            reason = followup_wait_reason(item)
+            if reason:
+                return reason
+            followup = item.followup
+        elif native_delivery_exists(item):
+            return "Prior native delivery requires reconciliation before another execution."
+    elif run is not None:
+        followup = run.configuration_snapshot.get("followup")
+    if item.source == QueueItem.Source.MANUAL:
+        if followup and not project.issue_monitoring_enabled:
+            return ISSUE_MONITORING_DISABLED
+        return branch_wait_reason(item)
     if not project.issue_monitoring_enabled:
         return ISSUE_MONITORING_DISABLED
     if item.issue_state != QueueItem.IssueState.OPEN:
@@ -392,14 +407,11 @@ def source_wait_reason(item, *, check_issue_work=None):
         return "Issue author is not permitted."
     if not project.backfill_issues and item.issue_created_at < project.enabled_at:
         return "Historical issue; project backfill is disabled."
-    if (
-        item.result_url
-        or MergeEvidence.objects.filter(
-            repository_id=item.github_repository_id, issue_number=item.issue_number
-        ).exists()
-    ):
+    if (item.result_url and not followup) or MergeEvidence.objects.filter(
+        repository_id=item.github_repository_id, issue_number=item.issue_number
+    ).exists():
         return "Issue already has delivery or merge evidence."
-    if item.status == QueueItem.Status.QUEUED:
+    if item.status == QueueItem.Status.QUEUED and not followup:
         from runner_control.models import RunEvidence
 
         if RunEvidence.objects.filter(
@@ -413,10 +425,14 @@ def source_wait_reason(item, *, check_issue_work=None):
         return reason
     if check_issue_work is None:
         check_issue_work = item.status == QueueItem.Status.QUEUED
-    return issue_work_wait_reason(item) if check_issue_work else ""
+    if not check_issue_work:
+        return ""
+    return issue_work_wait_reason(
+        item, owned_pull=followup["pull_number"] if followup else None
+    )
 
 
-def issue_work_wait_reason(item, *, competing_pulls=None):
+def issue_work_wait_reason(item, *, competing_pulls=None, owned_pull=None):
     if (
         QueueItem.objects.filter(
             github_repository_id=item.github_repository_id,
@@ -436,8 +452,9 @@ def issue_work_wait_reason(item, *, competing_pulls=None):
         if labels & names:
             return reason
     pulls = item.competing_pulls if competing_pulls is None else competing_pulls
-    if pulls:
-        return f"Open pull request #{pulls[0]} already references this issue."
+    competing = next((number for number in pulls if number != owned_pull), None)
+    if competing is not None:
+        return f"Open pull request #{competing} already references this issue."
     return ""
 
 
@@ -496,34 +513,47 @@ def reconcile_issue_selection(project, competing_pulls):
         if (reason or reconsider) and not source_wait_reason(
             item, check_issue_work=False
         ):
+            if item.followup:
+                reason = issue_work_wait_reason(
+                    item, owned_pull=item.followup["pull_number"]
+                )
             if reason:
                 save_issue_decision(item, reason)
             elif reconsider:
                 reset_retry_item(item)
 
 
-def claimable_items(*, source=None, native=False, project_ids=None):
+def item_capacity_wait_reason(item, outstanding=None):
+    from runner_control.publication_services import capacity_wait_reason
+
+    if item.followup:
+        from runner_control.followup_services import owned_followup_pull
+
+        return capacity_wait_reason(item.project, exempt_pull=owned_followup_pull(item))
+    return capacity_wait_reason(item.project, outstanding)
+
+
+def claimable_items(*, source=None, native=False, project_ids=None, manual_only=False):
     queued = QueueItem.objects.filter(status=QueueItem.Status.QUEUED).select_related(
         "project"
     )
+    if not native or manual_only:
+        queued = queued.filter(followup={})
+    if manual_only:
+        queued = queued.filter(source=QueueItem.Source.MANUAL)
     if source is not None:
         queued = queued.filter(source=source)
     if project_ids is not None:
         queued = queued.filter(project_id__in=project_ids)
-    items = list(queued)
+    items = [item for item in queued if not source_wait_reason(item)]
     if native:
-        from runner_control.publication_services import (
-            capacity_wait_reason,
-            outstanding_project_counts,
-        )
+        from runner_control.publication_services import outstanding_project_counts
 
         outstanding = outstanding_project_counts(item.project for item in items)
         items = [
-            item
-            for item in items
-            if not capacity_wait_reason(item.project, outstanding)
+            item for item in items if not item_capacity_wait_reason(item, outstanding)
         ]
-    eligible = [item.pk for item in items if not source_wait_reason(item)]
+    eligible = [item.pk for item in items]
     order = Case(
         When(priority="high", then=0),
         When(priority="normal", then=1),
@@ -544,7 +574,7 @@ def claim_next(*, execution_ref="", source=None):
 
 
 @transaction.atomic
-def claim_item(item, *, execution_ref="", native=False):
+def claim_item(item, *, execution_ref="", native=False, manual_only=False):
     project_id = item.project_id
     project = Project.all_objects.select_for_update().get(pk=item.project_id)
     if project.deleted_at:
@@ -557,13 +587,15 @@ def claim_item(item, *, execution_ref="", native=False):
     if item.project_id != project_id or item.deleted_at:
         return None
     item.project = project
-    if item.status != QueueItem.Status.QUEUED or source_wait_reason(item):
+    if (
+        item.status != QueueItem.Status.QUEUED
+        or (manual_only and (item.source != QueueItem.Source.MANUAL or item.followup))
+        or (item.followup and not native)
+        or source_wait_reason(item)
+    ):
         return None
-    if native:
-        from runner_control.publication_services import capacity_wait_reason
-
-        if capacity_wait_reason(project):
-            return None
+    if native and item_capacity_wait_reason(item):
+        return None
     repository_url = item.repository_url or normalize_repository_url(
         item.project.repository_url
     )
@@ -600,10 +632,52 @@ def claim_item(item, *, execution_ref="", native=False):
         repository_url=repository_url,
         base_branch=base_branch,
         source_snapshot=snapshot,
-        result_url="",
+        result_url=item.result_url if item.followup else "",
         error_summary="",
     )
     return QueueItem.objects.select_related("project").get(pk=item.pk)
+
+
+@transaction.atomic
+def sync_followup(run, followup):
+    """Apply feedback for the verified delivery under the controller and project locks."""
+    from runner_control.models import Run
+
+    if run.state != Run.State.COMPLETED or run.item_id is None:
+        return
+    items = QueueItem.objects.filter(pk=run.item_id)
+    item = items.select_for_update().first()
+    if item is None or item.status == QueueItem.Status.RUNNING:
+        return
+    if Run.objects.filter(item=item, state=Run.State.ACTIVE).exists():
+        return
+    run_id = str(run.pk)
+    pending = (
+        item.status == QueueItem.Status.QUEUED
+        and isinstance(item.followup, dict)
+        and item.followup.get("run_id") == run_id
+    )
+    if followup is None:
+        if pending:
+            status = (
+                Run.objects.filter(item=item, state=Run.State.COMPLETED)
+                .filter(
+                    result_status__in=[
+                        QueueItem.Status.SUCCEEDED,
+                        QueueItem.Status.FAILED,
+                    ]
+                )
+                .order_by("-created_at", "-pk")
+                .values_list("result_status", flat=True)
+                .first()
+            )
+            if status is not None:
+                items.update(status=status, followup={})
+        return
+    if followup["run_id"] != run_id:
+        return
+    if pending or item.status in (QueueItem.Status.SUCCEEDED, QueueItem.Status.FAILED):
+        items.update(status=QueueItem.Status.QUEUED, followup=followup)
 
 
 @transaction.atomic
@@ -688,15 +762,22 @@ def finish_item(
     running = QueueItem.objects.filter(pk=item_id, status=QueueItem.Status.RUNNING)
     claimed = running.filter(claim_token=claim_token)
     owned = Run.objects.filter(item_id=item_id, state=Run.State.ACTIVE)
-    if runner_run is None and owned.exists():
-        return 0
-    if runner_run is not None and not owned.filter(pk=runner_run.pk).exists():
-        return 0
+    saved_result_url = result_url
+    if runner_run is None:
+        if owned.exists():
+            return 0
+        claimed = claimed.filter(followup={})
+    else:
+        if not owned.filter(pk=runner_run.pk).exists():
+            return 0
+        if runner_run.configuration_snapshot.get("followup"):
+            saved_result_url = F("result_url")
     return claimed.update(
         status=status,
         finished_at=timezone.now(),
-        result_url=result_url,
+        result_url=saved_result_url,
         error_summary=error_summary,
+        followup={},
     )
 
 
@@ -732,7 +813,7 @@ def reset_retry_item(item):
         )
         if item.source_metadata.get("revision_version") == 2:
             values["issue_revision"] = item.source_metadata["revision"]
-    return QueueItem.objects.filter(pk=item.pk).update(**values)
+    return QueueItem.objects.filter(pk=item.pk, followup={}).update(**values)
 
 
 @transaction.atomic
@@ -770,6 +851,9 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
     immediate = []
     for item in retryable:
         active = Run.objects.filter(item=item, state=Run.State.ACTIVE).first()
+        if active and active.configuration_snapshot.get("followup"):
+            summary["held"] += 1
+            continue
         if active and active.evidence.filter(kind="native_intent").exists():
             now = timezone.now()
             active.retry_requested_at = active.retry_requested_at or now
@@ -812,7 +896,11 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
 
 
 def check_competing_work(run):
-    if not run or run.configuration_snapshot.get("issue_intake_required") is not True:
+    if not run:
+        return False
+    if run.configuration_snapshot.get("followup"):
+        return True
+    if run.configuration_snapshot.get("issue_intake_required") is not True:
         return False
     # Once delivery starts, live competition may include this run's own PR.
     return not run.evidence.filter(
@@ -876,15 +964,17 @@ def refresh_issue_for_launch(
         raise ValidationError(
             "Owned source refresh requires its runner and run identity."
         )
+    followup = owner.configuration_snapshot.get("followup") if owner else None
     if runner is not None:
         run = owned_run(runner, run_id)
         verify_active(run, claim_token)
         authorize_fork(run)
     if (
-        item.source == QueueItem.Source.GITHUB
-        and not item.project.issue_monitoring_enabled
-    ):
+        item.source == QueueItem.Source.GITHUB or followup
+    ) and not item.project.issue_monitoring_enabled:
         raise ValidationError(ISSUE_MONITORING_DISABLED)
+    if followup and mode is None:
+        raise ValidationError("Follow-up requires an owned native source mode.")
     publication = mode == "publication"
     continuation = mode in {"continuation", "publication"}
     if mode is not None:
@@ -928,9 +1018,11 @@ def refresh_issue_for_launch(
                 else item.project.github_repository_id
             ),
         )
-    if publication:
+    if publication or followup:
         frozen_owner = (
-            owner.source_snapshot.get("repository_owner_id")
+            followup["owner_id"]
+            if followup
+            else owner.source_snapshot.get("repository_owner_id")
             or owner.configuration_snapshot["source_policy"]["owner_id"]
         )
         if repository != {
@@ -941,8 +1033,11 @@ def refresh_issue_for_launch(
         } or frozen_owner not in {None, repository["owner_id"]}:
             raise ValidationError(
                 "Repository identity changed; publication is blocked."
+                if publication
+                else "Repository identity changed; follow-up is blocked."
             )
-    if issue_source and not publication:
+    read_issue_after_pulls = publication or bool(followup)
+    if issue_source and not read_issue_after_pulls:
         if not continuation and "comments" not in item.source_snapshot:
             comments = issue_comments(
                 item.project, item.issue_number, token, repository=repository
@@ -958,15 +1053,16 @@ def refresh_issue_for_launch(
             confirm_pages=True,
         )
         competing_pulls = sorted(refs.get(item.issue_number, ()))
-        if issue_source:
-            verify_publication_read()
-            fresh = read_issue(
-                item.project, item.issue_number, token, repository=repository
-            )
     elif issue_source and mode is not None and check_competing_work(owner):
         refs = open_pull_references(repository["repository_url"], token)
         competing_pulls = sorted(refs.get(item.issue_number, ()))
-    if issue_source or publication:
+    if issue_source and read_issue_after_pulls:
+        if publication:
+            verify_publication_read()
+        fresh = read_issue(
+            item.project, item.issue_number, token, repository=repository
+        )
+    if issue_source or publication or followup:
         if issue_source and (
             fresh["number"] != item.issue_number
             or fresh["issue_id"] != item.github_issue_id
@@ -975,9 +1071,11 @@ def refresh_issue_for_launch(
         current_repository = repository_metadata(
             item.project.repository_url, token, repository["repository_id"]
         )
-        if publication and current_repository != repository:
+        if (publication or followup) and current_repository != repository:
             raise GitHubAPIError(
                 "Repository identity changed during publication source collection."
+                if publication
+                else "Repository identity changed during follow-up source collection."
             )
         if (
             competing_pulls is not None
@@ -1053,6 +1151,8 @@ def _apply_source_refresh(
     publication = mode == "publication"
     continuation = mode in {"continuation", "publication"}
     reason = ""
+    run = None
+    followup = None
     with transaction.atomic():
         lock_controller(runner)
         if runner is not None:
@@ -1060,9 +1160,10 @@ def _apply_source_refresh(
             verify_active(run, claim_token)
             if run.item_id != item_id:
                 raise ValidationError("Run does not own this source item.")
+            followup = run.configuration_snapshot.get("followup")
             if run.item.source == QueueItem.Source.GITHUB or mode is not None:
                 secret = issue_source_credential(runner, run_id, claim_token)
-                if competing_pulls is not None:
+                if competing_pulls is not None or followup:
                     verify_source_read_credential(secret, token, credential)
             if mode is not None:
                 run, _ = lock_scope(run, claim_token)
@@ -1094,11 +1195,11 @@ def _apply_source_refresh(
                 project=project, repository=repository, expected=expected_authority
             )
             item.project = project
-            reason = branch_wait_reason(item)
+            reason = source_wait_reason(item, run=run)
             if reason:
                 raise ValidationError(reason)
             snapshot = dict(run.source_snapshot)
-            if not continuation:
+            if not continuation and not followup:
                 if registered(run):
                     if snapshot.get("repository_id") != repository["repository_id"] or (
                         snapshot.get("repository_owner_id", repository["owner_id"])
@@ -1134,11 +1235,14 @@ def _apply_source_refresh(
         ):
             raise ValidationError("Repository identity changed; launch is blocked.")
         verify_repository_authority(project, expected_authority)
-        frozen_revision = item.source_snapshot.get("revision")
+        frozen = run.source_snapshot if followup else item.source_snapshot
+        frozen_revision = frozen.get("revision")
         import_issue(
             project=project,
             repository_id=item.github_repository_id,
-            expected_revision=(expected_revision if continuation else frozen_revision),
+            expected_revision=(
+                expected_revision if continuation or followup else frozen_revision
+            ),
             **fresh,
         )
         project = accept_repository_observation(
@@ -1146,7 +1250,7 @@ def _apply_source_refresh(
         )
         item.refresh_from_db()
         item.project = project
-        reason = source_wait_reason(item)
+        reason = source_wait_reason(item, run=run)
         if competing_pulls is not None and (publication or check_competing_work(owner)):
             if item.competing_pulls != competing_pulls:
                 QueueItem.objects.filter(pk=item.pk).update(
@@ -1154,35 +1258,50 @@ def _apply_source_refresh(
                 )
                 item.competing_pulls = competing_pulls
             if not reason:
-                owned_pull = owned_pull_number(run, intent) if publication else None
+                owned_pull = None
+                if followup:
+                    owned_pull = followup["pull_number"]
+                elif publication:
+                    owned_pull = owned_pull_number(run, intent)
                 reason = issue_work_wait_reason(
                     item,
-                    competing_pulls=[
-                        number for number in competing_pulls if number != owned_pull
-                    ],
+                    competing_pulls=competing_pulls,
+                    owned_pull=owned_pull,
                 )
                 if reason:
                     save_issue_decision(item, reason)
-        if continuation:
+        if continuation or followup:
             frozen = run.source_snapshot.get("metadata", run.source_snapshot)
             if fresh["title"] != frozen.get("title") or fresh["body"] != frozen.get(
                 "body"
             ):
-                reason = (
-                    reason
-                    or "Issue instructions changed after claim; retry explicitly with refreshed context."
+                reason = reason or (
+                    "Issue instructions changed after the original delivery."
+                    if followup
+                    else "Issue instructions changed after claim; retry explicitly with refreshed context."
                 )
-            if publication and (
-                run.source_snapshot.get("revision") != item.issue_revision
-                or (
+            source_changed = False
+            if followup:
+                revisions = {
+                    frozen_revision,
+                    normalized_issue_revision(run.source_snapshot),
+                } - {None}
+                source_changed = (
+                    not {item.issue_revision, fresh["revision"]} <= revisions
+                )
+            elif publication:
+                source_changed = run.source_snapshot.get(
+                    "revision"
+                ) != item.issue_revision or (
                     fresh["revision"] != item.issue_revision
                     and fresh["revision"]
                     != normalized_issue_revision(run.source_snapshot)
                 )
-            ):
-                reason = (
-                    reason
-                    or "Issue source changed after claim; retry explicitly with refreshed context."
+            if source_changed:
+                reason = reason or (
+                    "Issue source changed after the original delivery."
+                    if followup
+                    else "Issue source changed after claim; retry explicitly with refreshed context."
                 )
             if not reason:
                 run.item = item

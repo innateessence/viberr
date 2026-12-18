@@ -13,8 +13,8 @@ Live acceptance and deployment remain separate.
 | 04 | Select actionable issues | 02 | Done | `feature/mr-04-issue-selection` · `3892648` |
 | 05 | Track and limit outgoing PRs | 04 | Done | `feature/mr-05-delivery-limits` · `a62e906` |
 | 06 | Validate a second codebase | — | Done | `feature/mr-06-validation` · `02a5345` |
-| 07 | Publish via a fork | 05, 06 | Done | `feature/mr-07-fork-delivery` |
-| 08 | Repair our own PRs | 07 | Pending | — |
+| 07 | Publish via a fork | 05, 06 | Done | `feature/mr-07-fork-delivery` · `92e6da3` |
+| 08 | Repair our own PRs | 07 | Done | `feature/mr-08-pr-followup` |
 | 09 | Share available capacity | 08 | Pending | — |
 | 10 | Discover incoming PRs | 02 | Pending | — |
 | 11 | Run private reviews | 10 | Pending | — |
@@ -164,6 +164,30 @@ A concurrent rename may require operator reconciliation. Restore a missing
 credential key before editing. The existing factory base refresh still
 performs one provider lookup under lock. No live publication was run.
 
+### MR 08 · Repair verified pull requests after a failure or requested change
+
+Apply work_queue.0003_queueitem_followup. Reuse the original issue,
+existing PR and tested branch for bounded repairs. Freeze each verified
+maintainer request or failed Actions run once, with at most two attempts
+across distinct events. Recheck permissions, feedback, source and the
+owned head before acting. After an uncertain push, reconcile by reading
+the PR. Respect provider cooldowns and never create a second PR.
+
+Docker passed 1,216 application tests, 250 focused tests and the four-service
+unit and packaging checks with 388 Django, 1,113 runner and 393 executor
+tests (36 skips). The final 131 runner tests, Black, Ruff, mypy, ShellCheck,
+actionlint, Django and migration checks passed. Bare Git fixtures covered
+same-repository and fork pushes, cancellation and restart. Browser tests
+covered navigation, deletion, capacity, pause and resume on
+[desktop](screenshots/pr-followup/repair-desktop.png) and
+[mobile](screenshots/pr-followup/queue-mobile.png).
+
+Three independent Sol reviewers approved the corrected feedback,
+authorization and recovery paths. Astra passed the final review. Actions
+failures need an explicit PR association, which some fork runs omit.
+Changed sources or bases stop repairs. Lost read access or a deleted ref
+after a push can require manual reconciliation. No live publication.
+
 ## Handoff
 
-MR 07 passed final review. Stack MR 08 on this branch for bounded updates to existing Vibearr PRs using verified CI or maintainer feedback. Preserve the local Compose change. No deployment, live provider activity, publication or merge.
+Stack MR 09 on this branch. Rotate equal-priority work and make budget and schedule waits visible. Keep the existing local docker-compose.yml edit untouched.

@@ -154,7 +154,10 @@ def secret_document(data, runner):
             )
 
             authorize_fork(run, document)
-            if run.configuration_snapshot.get("fork") and not any(
+            if (
+                run.configuration_snapshot.get("fork")
+                or run.configuration_snapshot.get("followup")
+            ) and not any(
                 entry["id"] == credential.pk
                 and entry["secret_version"] == credential.secret_version
                 for entry in run.configuration_snapshot["credential_references"]

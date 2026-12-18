@@ -152,7 +152,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             refresh_issue_for_launch(
                 item_id=self.item.pk,
                 claim_token=self.claim,
-                token="selected",
+                token=self.github.get_secret()["secret"],
                 runner=self.runner,
                 run_id=self.run.pk,
                 mode="initial",

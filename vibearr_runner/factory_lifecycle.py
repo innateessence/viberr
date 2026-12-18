@@ -268,6 +268,7 @@ class FactoryLifecycle:
                 self.configuration,
                 payload,
                 issue_fix=self.host.issue_intake_required,
+                pull_request_feedback=self.host.native.get("followup_feedback"),
             )
             deadline = self.state.setdefault(
                 "agent_deadline",
@@ -387,7 +388,9 @@ class FactoryLifecycle:
                 self.host.status("intake", force=True)
             return None
         if observed["state"] == "running":
-            events = adapter.events(session)
+            events = (
+                adapter.events(session) if "followup" not in self.host.snapshot else []
+            )
             self.host.status(
                 "intake" if role == "intake" else "implementation",
                 detail=str(events[-1])[:2000] if events else "Factory role is running.",

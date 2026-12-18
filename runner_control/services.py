@@ -100,15 +100,19 @@ def claim_run(
         raise RunConflict(
             "An active run already owns the controller; reconcile it first."
         )
-    skipped_projects = set()
+    from .followup_services import followup_wait_reason
+
+    skipped_projects, skipped_items = set(), set()
     while True:
         eligible = claimable_items(
             source=QueueItem.Source.MANUAL if manual_only else None,
             native=True,
             project_ids=project_ids,
+            manual_only=manual_only,
         )
         candidate = (
             eligible.exclude(project_id__in=skipped_projects)
+            .exclude(pk__in=skipped_items)
             .select_related("project")
             .first()
         )
@@ -132,9 +136,19 @@ def claim_run(
         if not defaults.get("enabled", True) or defaults.get("paused", False):
             skipped_projects.add(candidate.project_id)
             continue
-        item = claim_item(candidate, execution_ref=f"runner:{run_id}", native=True)
+        if candidate.followup and followup_wait_reason(candidate, snapshot):
+            skipped_items.add(candidate.pk)
+            continue
+        item = claim_item(
+            candidate,
+            execution_ref=f"runner:{run_id}",
+            native=True,
+            manual_only=manual_only,
+        )
         if item is None:
             continue
+        if item.followup:
+            snapshot["followup"] = deepcopy(item.followup)
         if (
             item.source == QueueItem.Source.GITHUB
             and snapshot.get("execution_kind") == "native"
@@ -314,9 +328,13 @@ def finish_run(
     run = owned_run(runner, run_id)
     from .native_services import registered, known_delivery_url
 
-    native = registered(run)
+    followup = run.configuration_snapshot.get("followup")
+    native = bool(followup) or registered(run)
     if native and status == QueueItem.Status.FAILED:
-        result_url = result_url or known_delivery_url(run)
+        if followup:
+            result_url = f"https://github.com/{followup['workspace']['repository']}/pull/{followup['pull_number']}"
+        else:
+            result_url = result_url or known_delivery_url(run)
     if native and not outcome:
         outcome = (
             "delivered"

@@ -59,6 +59,32 @@ publication journal.
 An unconfirmed outcome can require operator reconciliation if the selected read
 credential has been revoked.
 
+Monitored projects with Fix issues enabled can repair their own open, non-draft
+PRs when GitHub Actions reports a current CI failure or a maintainer requests
+changes in a formal review. Each current event can start one attempt. The
+original and current repair allowances bound attempts for that PR, up to two.
+The runner checks out the exact previously validated head from the repository
+that owns the branch and treats review or CI details as untrusted task data.
+The original source, validation profile and required reviews govern the repair.
+CI feedback requires upstream Actions read permission and an explicit GitHub
+association with the PR. GitHub can omit that association for fork workflows,
+so the app skips those CI events. Formal maintainer reviews remain eligible
+with the corresponding read permissions.
+
+A repair has one builder invocation followed by independent checks and any
+required reviews. Before publication the runner checks the PR, feedback and
+permissions again. If eligible, it pushes one validated child commit under a
+lease for the exact previous head, then reads the existing PR by number. An
+uncertain push is reconciled through read-only observations of that branch and
+PR. When the update is visible after cancellation, History preserves the
+delivery evidence alongside the canceled outcome.
+After three temporary transport failures, the runner waits at least 60 seconds or
+until GitHub's later retry time before reading again. The wait survives runner
+restarts. If the read credential is missing or revoked, the claim remains held
+until authorized reads can resume or an operator reconciles the outcome.
+If the task ref disappears or points to another commit before an uncertain
+push can be verified, the runner retains the claim for operator reconciliation.
+
 Humans merge every PR. A delivered PR releases the execution slot so eligible work
 can continue during review. Projects default to one outstanding PR at a time.
 Dependent work waits for verified human merge ancestry. Deployment follows its own
