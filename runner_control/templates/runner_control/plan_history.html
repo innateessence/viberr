@@ -3,9 +3,13 @@
 {% block history_current %} aria-current="page"{% endblock %}
 {% block heading %}<section class="page-heading"><div><h1>History</h1><p class="subtitle">Issue selection, execution attempts, PR reviews and project analysis.</p></div><a class="button-filter" href="{% url 'runner_activity' %}">{% include "_icon.html" with name="activity" %}Current activity</a></section>{% endblock %}
 {% block content %}
-{% if decision_page %}
+{% if decision_page or decision_selected %}
 <section class="panel list-panel issue-decisions" aria-labelledby="issue-decisions" id="issue-selection">
-  <div class="list-toolbar"><h2 id="issue-decisions">Skipped GitHub issues</h2></div>
+  <div class="list-toolbar">
+    <h2 id="issue-decisions">Skipped GitHub issues</h2>
+    {% if decision_selected %}<a href="?page={{ page.number }}&amp;state={{ state_filter|urlencode }}&amp;issue_page=1#issue-selection">Show all skipped issues</a>{% endif %}
+  </div>
+  {% if decision_page %}
   <div class="table-scroll" tabindex="0" role="region" aria-label="Issue selection decisions">
     <table class="data-table">
       <thead><tr><th scope="col">Issue</th><th scope="col">Reason</th><th scope="col">Recorded</th></tr></thead>
@@ -17,6 +21,9 @@
     </table>
   </div>
   {% if decision_page.has_other_pages %}<nav class="pagination table-footer" aria-label="Issue decision pages">{% if decision_page.has_previous %}<a href="?page={{ page.number }}&amp;state={{ state_filter|urlencode }}&amp;issue_page={{ decision_page.previous_page_number }}#issue-selection">Newer decisions</a>{% endif %}<span>Page {{ decision_page.number }} of {{ decision_page.paginator.num_pages }}</span>{% if decision_page.has_next %}<a href="?page={{ page.number }}&amp;state={{ state_filter|urlencode }}&amp;issue_page={{ decision_page.next_page_number }}#issue-selection">Older decisions</a>{% endif %}</nav>{% endif %}
+  {% else %}
+  <p class="filter-summary" role="status">This skipped issue decision is unavailable.</p>
+  {% endif %}
 </section>
 {% endif %}
 <section class="panel list-panel" aria-label="Run history">

@@ -1,24 +1,27 @@
 # Vibearr
 
-A self-hosted *arr app for coding work with Codex, Claude Code, and OpenCode.
-Vibearr imports GitHub issues, schedules isolated work, records checks and reviews,
-and delivers pull requests for a human to merge.
-
-The [product overview](docs/product-overview.md) describes three workflows
-for spare coding capacity — fixing issues, reviewing incoming PRs and finding
-high-impact problems to file as issues. Humans make every merge decision.
+A self-hosted \*arr app that fixes GitHub issues, reviews incoming pull requests,
+and scans Python projects with Codex, Claude Code or OpenCode. Vibearr schedules
+isolated work and records checks and findings. Humans decide whether to merge
+each pull request and perform every merge. See the [product overview](docs/product-overview.md).
 
 The stack has **four persistent containers**: `app`, `postgres`, `runner`, and
 `worker`. Test databases, candidate applications and browsers run temporarily
 inside the execution worker. No Docker daemon or host checkout is available to
 runtime code. See the [architecture](docs/architecture.md).
 
-![Vibearr queue](docs/images/vibearr-queue.png)
+![Vibearr Projects overview with workflow and state filters, outstanding PRs, findings, and recent activity across ten sample projects](docs/screenshots/overview/overview-all-desktop.png)
 
 ## Start with Docker
 
 Docker Engine and Compose are the runtime prerequisites. All application, Git,
 coding, migration, test, packaging, browser and recovery processes run in Docker.
+
+Existing canonical Vibearr stacks support forward upgrades. Drain and take a
+quiesced backup before upgrading, then requalify before resuming processing.
+Keep state from before the canonical schema separate. See [drain, backup and upgrade](docs/docker-operations.md#drain-backup-and-upgrade).
+
+For a fresh installation, start the stack on fresh volumes and create an admin user.
 
 ```sh
 cp .env.example .env
@@ -28,12 +31,7 @@ docker compose run --rm app python manage.py createsuperuser
 
 Open [localhost:7777](http://127.0.0.1:7777/). Fresh initialization generates
 credentials in private named volumes. The runner starts with processing disabled.
-The app supervises its web server and durable issue-import scheduler; no separate
-queue broker or scheduling service is needed.
-
-This revision uses the Vibearr database, volume and configuration names and a fresh
-initial schema. It does not migrate older installations or support legacy command,
-module, environment-variable or filesystem aliases.
+The app supervises its web server and the durable scheduler for GitHub discovery.
 
 See [Docker operations](docs/docker-operations.md) for subscription login, external
 Ollama, qualification, backup and restoration. Codex and Claude Code use selected
@@ -42,26 +40,26 @@ model. Starting Vibearr never calls a paid model, starts Ollama, or downloads a 
 
 ## Configure work
 
-1. Open **Projects** on the home screen and add a project with its HTTPS GitHub
-   repository URL and base branch.
-2. To discover and work on eligible GitHub issues, select a GitHub issue-import
-   credential in Settings and turn on both **Monitored** and **Fix issues** on the
-   project. New projects start with monitoring off. Use **Pause** or **Resume**
-   in the project row to change monitoring while keeping its workflow settings.
-   You can submit manual tasks through the Queue or CLI at any time.
-3. Configure a coding runner, its schedule, provider, model and selected credentials.
-   A fix that passes the required checks can open a PR when the runner has
-   repository publication access. Issue-read grants and publication credentials
-   are configured separately.
-4. Qualify the actual worker boot and selected account/model before enabling work.
+1. In **Projects**, add an HTTPS GitHub repository and choose its base branch.
+   New projects start with monitoring, all three workflows and optional GitHub
+   posting turned off. They default to **No supported checks**.
+2. In **Settings**, select a GitHub import credential. In **Coding Runners**,
+   select the provider, account, model, GitHub read credential and schedule.
+   Use a separate publication credential for any authorized GitHub writes.
+   See [runner settings](docs/runner-settings.md) and [credential grants](docs/runner-credentials.md).
+3. Turn on **Monitored** and the workflows you want. **Fix issues** needs supported
+   checks and publication access to deliver a PR. **Review PRs** can run privately
+   with read access. **Analyze project** needs **Python 3.12 unittest** checks.
+   Use **Pause** or **Resume** to control monitoring while keeping those choices.
+4. Keep runner processing disabled until the actual worker boot and selected
+   provider, account and model pass acceptance. See the [release requirements](docs/vibearr-mvp.md).
 
-Projects shows the last successful issue sync, including while paused. Follow a
-pending count to that project's queued items or choose **View queue** for all its
-work. **Queue** at `/queue/` shows work across projects. Existing filtered Queue
-bookmarks redirect there with their filters intact. Activity, History, System
-and configuration pages show task progress, saved artifacts, delivery links and
-actionable failures. Configuration changes do not qualify an account or grant
-task permissions.
+Use the **Projects** filters to find waiting work, projects that need attention,
+and projects with outstanding Vibearr PRs or active findings. Each row shows
+its latest recorded activity and its last successful GitHub sync. Follow the
+pending count to queued tasks, or choose **View queue** for all work on that
+project. **Queue** at `/queue/` also accepts manual tasks, as does the CLI.
+Existing filtered Queue bookmarks redirect there with their filters intact.
 
 This is a single-user application for a private network. The browser UI has no
 login requirement. Admin access and bearer-authenticated APIs have separate
@@ -94,11 +92,9 @@ budget, including an explicit zero-repair setting. New candidates require fresh
 checks and reviews. See [factory execution](docs/software-factory-plan.md) and
 [review routing](docs/factory-routing.md).
 
-**Humans merge every PR.** Automatic merging is not supported.
-Engineering qualification, fixture tests and agent
-review do not grant merge or live-provider permission. The
-[release contract](docs/vibearr-mvp.md) and [acceptance observer](docs/factory-acceptance.md)
-retain the real account/model, failure-scenario and human-merge requirements.
+Engineering qualification covers the isolated runtime. The live release gates
+include the selected account and model, failure scenarios, and two verified human
+merges. See the [release contract](docs/vibearr-mvp.md) and [acceptance observer](docs/factory-acceptance.md).
 
 ## Develop and operate
 

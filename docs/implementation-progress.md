@@ -21,8 +21,8 @@ Live acceptance and deployment remain separate.
 | 12 | Show actionable findings | 03, 11 | Done | `feature/mr-12-findings` · `bf1e2e9` |
 | 13 | Publish authorized reviews | 05, 12 | Done | `feature/mr-13-pr-feedback` · `23f206d` |
 | 14 | Analyze the base branch | 06, 09, 12 | Done | `feature/mr-14-analysis` · `cfdc916` |
-| 15 | File verified issues | 05, 14 | Done | `feature/mr-15-issue-filing` |
-| 16 | Integrate Projects across workflows | 08, 09, 13, 15 | Pending | — |
+| 15 | File verified issues | 05, 14 | Done | `feature/mr-15-issue-filing` · `7a24c82` |
+| 16 | Integrate Projects across workflows | 08, 09, 13, 15 | Done | `feature/mr-16-overview` |
 
 ### MR 01 · Simplify the coding runner editor
 
@@ -358,6 +358,47 @@ tests, 1,221 runner tests, all three distribution tests and the static checks.
 The new path checks agreed with the old checks on 77,354 inputs.
 Independent Sol re-review and Astra final review passed.
 
+### MR 16 · Show workflow status and outstanding work in Projects
+
+Filter Projects by name, repository, workflow and state. Show the latest
+run or issue decision, outstanding Vibearr PRs, findings, and a current
+reason for waiting. Keep Queue bookmarks and version-checked monitoring
+controls. Use saved evidence for links and counts. No schema change.
+
+A Docker scenario exercised all three workflows across ten projects.
+It paused a review, recovered a lost issue response without a second POST,
+sent the issue through ordinary intake, and withheld a second filing after
+access was revoked. Five runs across three of the projects used fixture
+providers and GitHub transports. The remaining projects exercised discovery
+and eligibility. No live provider sessions or external posts.
+
+Docker ran 1,689 application and deployment tests (13 skipped) and 392
+focused tests after refining the assignment and design messages. Migration
+drift, Django checks, Black, Ruff, mypy, ShellCheck and actionlint passed.
+Chromium verified [ten projects](screenshots/overview/overview-all-desktop.png),
+[outstanding PRs](screenshots/overview/overview-pulls-mobile.png),
+[combined filters](screenshots/overview/overview-filtered-mobile.png),
+[decision links](screenshots/overview/overview-selection-desktop.png),
+navigation, monitoring changes, deletion and narrow screens.
+
+A disposable PostgreSQL upgrade applied all 13 forward migrations from the
+canonical baseline. It preserved 3 projects including one archived project,
+9 queue entries, runner settings and both budget reserves. New GitHub
+posting options stayed off. The [upgrade guide](docker-operations.md#drain-backup-and-upgrade)
+covers drain failures, protected backups and restricting live acceptance.
+
+Three independent Sol reviewers and Astra approved the corrected wait
+reasons, redaction, delivery status, History links and upgrade guidance.
+Projects shows one representative reason for waiting. Use Queue for
+individual items. If redaction fails, the list hides names, branches,
+repository and PR links, while retaining counts and status. Outstanding
+PRs can include unconfirmed closures.
+
 ## Handoff
 
-Continue the Projects overview on `feature/mr-16-overview` from the corrected MR 15 tip. Verify all three workflows together, upgrade behavior and the complete Docker harness on the final candidate. Preserve the local operator change in docker-compose.yml.
+Review the unmerged branches in numerical order. The final branch is
+`feature/mr-16-overview`. Keep the Docker engineering report with its exact
+commit. Apply migrations and requalify the installed worker before any
+separately approved live acceptance. See the [release status](plan-status.md)
+for account, provider, GitHub and human merge checks. No deployment or external
+publication was performed.

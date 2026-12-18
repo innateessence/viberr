@@ -48,7 +48,7 @@ class IntakeSourceConfirmed(BaseException):
     """Stop the fixture after the controller confirms the source for intake."""
 
 
-class IssueFilingIntegrationTests(AnalysisIntegrationFixture, TestCase):
+class IssueFilingIntegrationFixture(AnalysisIntegrationFixture):
     def setUp(self):
         super().setUp()
         self.project.file_issues = True
@@ -121,9 +121,9 @@ class IssueFilingIntegrationTests(AnalysisIntegrationFixture, TestCase):
         self.assertFalse(client.read_only)
         self.assertEqual(set(payload), {"title", "body"})
         self.assertEqual(self.posts, [])
-        dispatch = Run.objects.get(item__source=QueueItem.Source.ANALYSIS).evidence.get(
-            kind=DISPATCH
-        )
+        dispatch = Run.objects.get(
+            item__project=self.project, item__source=QueueItem.Source.ANALYSIS
+        ).evidence.get(kind=DISPATCH)
         self.assertEqual(dispatch.operation_id, uuid5(dispatch.run_id, DISPATCH))
         self.assertEqual(dispatch.run.state, Run.State.COMPLETED)
         self.assertTrue(
@@ -197,6 +197,8 @@ class IssueFilingIntegrationTests(AnalysisIntegrationFixture, TestCase):
         APISettings.objects.filter(pk=1).update(last_auto_sync_at=None)
         return self.discover()
 
+
+class IssueFilingIntegrationTests(IssueFilingIntegrationFixture, TestCase):
     def test_analysis_only_stops_at_issue_and_rescan_skips_dispatched_finding(self):
         item = self.discover()
         run = self.completed_scan(item)

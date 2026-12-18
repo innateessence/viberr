@@ -1,7 +1,7 @@
 """Disposable fixtures for the Docker UI browser check; never use production data."""
 
 import os
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 
 def main():
@@ -117,10 +117,20 @@ def main():
         source_snapshot=revision,
         configuration_snapshot={
             "execution_kind": "native",
+            "project_id": review_project.pk,
             "project_name": review_project.name,
             "repository_url": review_project.repository_url,
             "review": revision,
             "source_policy": {"repository_id": 40, "owner_id": 41},
+        },
+    )
+    RunEvidence.objects.create(
+        run=run,
+        operation_id=uuid5(run.pk, "review_input"),
+        kind="review_input",
+        payload={
+            "source_digest": "f" * 64,
+            "lines": {"player/playlist.py": {"side": "right", "ranges": [[12, 12]]}},
         },
     )
     RunEvidence.objects.create(
