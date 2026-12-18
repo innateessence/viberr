@@ -180,7 +180,7 @@ def gate_wait_reason(runner, *, run_id=None):
     )
 
 
-def queued_gate_wait_reason():
+def queued_gate_wait_reason(*, no_runners=""):
     configured = Q(configuration__enabled=True)
     if RunnerSettings.objects.filter(pk=1, enabled=True).exists():
         configured |= Q(configuration__isnull=True)
@@ -198,7 +198,7 @@ def queued_gate_wait_reason():
         reasons.add(reason)
     if len(reasons) > 1:
         return MIXED_RUNNER_WAITS
-    return next(iter(reasons), "")
+    return next(iter(reasons), no_runners)
 
 
 @transaction.atomic

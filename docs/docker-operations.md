@@ -171,20 +171,32 @@ bypassed. No check starts paid agents or enables processing.
 
 ## Drain, backup and upgrade
 
-This revision uses only canonical Vibearr names and a fresh initial schema.
-Deploy it as a fresh installation rather than reusing an older database,
-private state directory or migration history. Existing installations and backups
-remain separate operator-owned state; the cleanup does not delete them.
+The forward upgrade path starts with an existing stack using canonical Vibearr
+service, volume and configuration names and the migration history through
+`projects.0001_initial`, `work_queue.0001_initial` and
+`runner_control.0002_tokenbudget_runnersettings_token_budget`. Keep databases,
+private state and backups from before that schema separate. Use fresh volumes
+for a new installation.
 
-For subsequent upgrades of this schema, drain while the trusted controller is
-running and wait for confirmed idle state before stopping services:
+Startup applies the pending forward migrations. The old **Autonomous** setting
+becomes **Monitored** and **Fix issues**, both carrying its previous value.
+On upgrade from the baseline, PR reviews, analysis and their optional GitHub
+posting switches start off.
+
+Before upgrading, drain while the trusted controller is running. Wait for
+confirmed idle state before stopping services and taking a quiesced backup.
 
 ```sh
-docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.drain on
-docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.drain wait --timeout 3600
-docker compose stop runner worker app
+docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.drain on &&
+docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.drain wait --timeout 3600 &&
+docker compose stop runner worker app &&
 bash deploy/docker/operations.sh backup --quiesced
 ```
+
+If the wait times out or fails, the chain stops before service shutdown or
+backup. Leave the drain requested and services running so the controller can
+finish or recover owned work. Check the failure and retry the chain after
+resolving it.
 
 The backup job requires the explicit flag, no running app/runner/worker services
 and no active database runs. PostgreSQL remains running for its logical dump.
@@ -193,9 +205,31 @@ encrypted connections, keys, journals, receipts and subscription login state wit
 hashes, ownership and permissions. Treat backups as credentials. A backup never
 restarts processing.
 
-Build reviewed images with `bash run.sh --build`, qualify the new boot, verify
-recovery and account readiness, then explicitly clear the drain and enable the
-intended schedules. A changed runtime invalidates prior execution evidence.
+Build reviewed images with `bash run.sh --build`. While still drained, disable
+or pause previously enabled configurations in **Configuration → Coding Runners**,
+verify recovery, and qualify the actual worker boot. Clearing the drain can
+immediately reopen claims under saved runner settings. A changed runtime invalidates
+prior execution evidence. See [qualification and readiness](#qualification-and-readiness).
+
+The live acceptance tasks use the ordinary controller, which stops taking new
+claims while drained. For separately authorized acceptance, verify readiness of
+the selected provider, account and model on the same qualified boot. Before
+clearing the drain, scope runner and queue eligibility to the designated test
+projects and jobs. Check the manual backlog, since pausing project monitoring
+still allows manual claims. Keep the drain in place if any ordinary work could
+be claimed. See [live acceptance](factory-acceptance.md).
+
+Clear the drain only for that restricted acceptance. Keep ordinary processing
+disabled throughout the exercise.
+
+```sh
+docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.drain off
+```
+
+After live acceptance passes on the upgraded stack, recheck runner, project and
+queue scope before enabling or unpausing the intended ordinary runners. If
+acceptance fails, reapply the drain and keep ordinary processing disabled.
+
 Rollback across schema changes requires the matching snapshot and images;
 automatic migration rollback is not promised. Do not blanket-prune Docker state
 or affect unrelated installations or external Ollama servers.

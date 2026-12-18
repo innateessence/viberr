@@ -1,11 +1,11 @@
 import json
+import re
 
 from django.core.paginator import Paginator
 from django.db.models import prefetch_related_objects
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
 
-from credentials.models import APISettings
 from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available
 
@@ -26,7 +26,7 @@ from .plan_presentation import (
     present_global_record,
     present_gates,
     present_configuration,
-    present_configuration_payload,
+    present_project_names,
     queued_gate_wait_reason,
     review_feedback,
     review_report_evidence,
@@ -64,6 +64,13 @@ def activity(request):
     return response
 
 
+def _decision_id(values):
+    if len(values) != 1 or not re.fullmatch(r"[0-9]{1,19}", values[0]):
+        return None
+    decision_id = int(values[0])
+    return decision_id if 0 < decision_id < 2**63 else None
+
+
 @require_GET
 def history(request):
     runs = (
@@ -78,30 +85,38 @@ def history(request):
         runs = runs.filter(state=status)
     page = Paginator(runs, 25).get_page(request.GET.get("page"))
     page.object_list = [present_run(run) for run in prepare_factory_runs(page)]
+    selection = request.GET.getlist("decision")
+    issue_page = request.GET.get("issue_page")
     decisions = IssueDecision.objects.none()
-    if not status:
+    if selection or issue_page or not status:
         decisions = IssueDecision.objects.select_related("item__project").only(
-            "reason", "created_at", "item__project__name", "item__issue_number"
+            "reason",
+            "created_at",
+            "item__project_id",
+            "item__project__name",
+            "item__issue_number",
         )
-    decision_page = Paginator(decisions, 5).get_page(request.GET.get("issue_page"))
-    if decision_page:
-        configuration = configuration_document()
-        import_reference = (
-            APISettings.objects.filter(pk=1)
-            .values_list("github_credential_id", flat=True)
-            .first()
+    if selection:
+        decision_id = _decision_id(selection)
+        decisions = (
+            decisions.filter(
+                pk=decision_id,
+                item__deleted_at__isnull=True,
+                item__project__deleted_at__isnull=True,
+            )
+            if decision_id is not None
+            else decisions.none()
         )
-        if import_reference:
-            configuration["credentials"].append({"id": import_reference})
-        names, _ = present_configuration_payload(
-            configuration, [decision.item.project.name for decision in decision_page]
-        )
-        if names is None:
-            names = [
-                f"Project {decision.item.project_id}" for decision in decision_page
-            ]
-        for decision, name in zip(decision_page, names):
-            decision.project_name = name
+        issue_page = 1
+    decision_page = Paginator(decisions, 5).get_page(issue_page)
+    names = present_project_names(
+        {
+            decision.item.project_id: decision.item.project.name
+            for decision in decision_page
+        }
+    )
+    for decision in decision_page:
+        decision.project_name = names[decision.item.project_id]
     response = render(
         request,
         "runner_control/plan_history.html",
@@ -109,6 +124,7 @@ def history(request):
             "runs": page,
             "page": page,
             "decision_page": decision_page,
+            "decision_selected": bool(selection),
             "state_filter": status,
             "states": Run.State.choices,
         },

@@ -13,8 +13,11 @@ Supported credential selections are:
 | OpenCode | External Ollama connection and installed model |
 
 GitLab, SSH keys, model API keys and uploaded subscription-session JSON are not
-supported credential types. This revision creates a fresh schema and does not
-convert older credential records.
+supported credential types. Keep credential records and private state from before
+the canonical Vibearr schema separate. For an existing canonical installation,
+take a quiesced backup that includes the stored credentials and encryption key
+before upgrading.
+See [drain, backup and upgrade](docker-operations.md#drain-backup-and-upgrade).
 
 ![Subscription login credential form](images/vibearr-connections.png)
 
