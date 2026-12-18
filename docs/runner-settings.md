@@ -2,9 +2,10 @@
 
 Open **Configuration → Coding Runners** to add, edit, or delete named runner
 configurations. Each selects one reusable schedule and has its own task-window
-limit, polling interval, pause controls, backend, credentials, execution policy,
-and retention. There is no configured limit on the number of runners or schedules. Issue import credentials
-and intervals remain on **Settings** and are independent of execution schedules.
+limit, polling interval, pause controls, backend, credentials, and retention.
+There is no configured limit on the number of runners or schedules. Issue import
+credentials and intervals remain on **Settings** and are independent of execution
+schedules.
 
 Open **Configuration → Schedules**, directly below Coding Runners, to create,
 edit, and delete named schedules. A schedule owns its processing mode, timezone,
@@ -41,6 +42,12 @@ New configurations start disabled and may be saved before an identity is
 provisioned. Saving a configuration does not start a supervisor or qualify its
 runtime; native execution still requires the registered isolated runtime and
 verified adapter described in [Docker operations](docker-operations.md).
+
+New runners use the default isolated execution policy, empty runner-level setup
+and validation command lists, and time limits of two hours per task, one hour
+for implementation, and 30 minutes for validation. The worker still runs its
+required validation checks. Editing a runner preserves its stored policy, command
+lists, and time limits. Projects can still override policy and command lists.
 
 Run one independent supervisor deployment per identity, each with its own token
 and persistent state directory. The authenticated identity automatically selects
