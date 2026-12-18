@@ -252,10 +252,11 @@ class ReviewSourceTests(ReviewClaimFixture, TestCase):
                 self.assertFalse(response.json()["eligible"])
                 self.assertFalse(self.run.evidence.exists())
 
-    def test_deleted_source_uses_one_pinned_preimage_read_and_left_anchors(self):
+    def test_deleted_source_uses_one_merge_base_read_for_its_left_anchor(self):
         old_content = "old\n"
         file = self.bundle["files"][0]
         file.update(
+            path="src/removed #.py",
             status="removed",
             blob_sha=blob_sha(old_content.encode(), 40),
             patch="@@ -1 +0,0 @@\n-old",
@@ -263,21 +264,81 @@ class ReviewSourceTests(ReviewClaimFixture, TestCase):
             content=old_content,
         )
         self.pull["additions"] = 0
-        self.stage_provider_reads()
+        comparison = review_comparison_response(self.bundle)
+        merge_base = "d" * 40
+        comparison["merge_base_commit"]["sha"] = merge_base
+        self.stage_provider_reads(comparison=comparison)
         response = self.request_source()
         self.assertEqual(response.status_code, 200, response.content)
         self.assertTrue(response.json()["eligible"])
         self.assertEqual(
             self.read.call_args_list[3].args[0],
-            f"/repositories/99/contents/{file['path']}?ref={self.bundle['pull']['base_sha']}",
+            f"/repositories/99/contents/src/removed%20%23.py?ref={merge_base}",
         )
         self.assertEqual(self.read.call_count, 5)
+        evidence = self.run.evidence.get(kind="review_input").payload
         self.assertEqual(
-            self.run.evidence.get(kind="review_input").payload["lines"],
+            evidence["lines"],
             {
                 file["path"]: {"side": "left", "ranges": [[1, 1]]},
             },
         )
+        self.assertEqual(
+            evidence["preimage_links"],
+            {"merge_base_sha": merge_base, "paths": {file["path"]: file["path"]}},
+        )
+
+    def test_empty_renamed_file_cites_verified_old_path_without_changing_bundle(self):
+        file = self.bundle["files"][0]
+        file.update(
+            path="src/empty.py",
+            previous_path="old/previous #.py",
+            status="renamed",
+            blob_sha=blob_sha(b"", 40),
+            patch="@@ -1 +0,0 @@\n-old",
+            additions=0,
+            content="",
+        )
+        self.pull["additions"] = 0
+        comparison = review_comparison_response(self.bundle)
+        merge_base = "d" * 40
+        comparison["merge_base_commit"]["sha"] = merge_base
+        self.stage_provider_reads(comparison=comparison)
+        response = self.request_source()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            response.json(),
+            {
+                "eligible": True,
+                "source_digest": hashlib.sha256(review_source(self.bundle)).hexdigest(),
+                "bundle": self.bundle,
+            },
+        )
+        self.assertEqual(
+            self.read.call_args_list[3].args[0],
+            f"/repositories/99/contents/old/previous%20%23.py?ref={merge_base}",
+        )
+        input_evidence = self.run.evidence.get(kind="review_input")
+        self.assertEqual(
+            input_evidence.payload["preimage_links"],
+            {
+                "merge_base_sha": merge_base,
+                "paths": {file["path"]: file["previous_path"]},
+            },
+        )
+        self.assertEqual(
+            input_evidence.payload["lines"],
+            {file["path"]: {"side": "left", "ranges": [[1, 1]]}},
+        )
+
+        # A claim collected before this field was added still permits its original replay.
+        legacy = dict(input_evidence.payload)
+        del legacy["preimage_links"]
+        self.run.evidence.filter(pk=input_evidence.pk).update(payload=legacy)
+        self.stage_provider_reads(comparison=comparison)
+        self.assertEqual(self.request_source().json(), response.json())
+        input_evidence.refresh_from_db()
+        self.assertEqual(input_evidence.payload, legacy)
 
     def test_file_mode_proof_rejects_nonregular_changed_or_unknown_modes(self):
         for mode_proof in (

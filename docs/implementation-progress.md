@@ -17,8 +17,8 @@ Live acceptance and deployment remain separate.
 | 08 | Repair our own PRs | 07 | Done | `feature/mr-08-pr-followup` · `78a1fda` |
 | 09 | Share available capacity | 08 | Done | `feature/mr-09-scheduling` · `484eff1` |
 | 10 | Discover incoming PRs | 02 | Done | `feature/mr-10-pr-discovery` · `1dcb5f9` |
-| 11 | Run private reviews | 10 | Done | `feature/mr-11-private-reviews` |
-| 12 | Show actionable findings | 03, 11 | Pending | — |
+| 11 | Run private reviews | 10 | Done | `feature/mr-11-private-reviews` · `e266a06` |
+| 12 | Show actionable findings | 03, 11 | Done | `feature/mr-12-findings` |
 | 13 | Publish authorized reviews | 05, 12 | Pending | — |
 | 14 | Analyze the base branch | 06, 09, 12 | Pending | — |
 | 15 | File verified issues | 05, 14 | Pending | — |
@@ -259,6 +259,24 @@ package imports, patch verification, credential scope, orphaned uploads,
 replay, cancellation races and rate limits. The [review API](runner-run-api.md)
 documents text-only limits and HTTP timeouts. No live review or GitHub write.
 
+### MR 12 · Show current PR findings with pinned citations and dismissal
+
+Link Projects to current Findings grouped by PR. Show impact, evidence
+and a citation to the reviewed head or the verified comparison base.
+Copy a citation as plain text or dismiss repeated path, impact and
+evidence without changing History. Apply runner_control.0003_findingdismissal.
+
+Disposable Docker checks passed with 1,508 Django tests (13 skipped),
+migration drift, system checks, Black, Ruff, mypy, ShellCheck and actionlint.
+Chromium verified [Projects](screenshots/findings/findings-projects-desktop.png),
+[Findings](screenshots/findings/findings-all-desktop.png), [mobile filtering](screenshots/findings/findings-filtered-mobile.png),
+copy including LAN fallback, dismissal, History, operations and deletion.
+
+Independent Sol and Astra reviews passed after fixing credential redaction,
+evidence-sensitive deduplication and citations for removed and renamed files.
+Old reports missing comparison paths keep those findings in History only.
+No live provider calls or GitHub publication.
+
 ## Handoff
 
-Start MR 12 from feature/mr-11-private-reviews. List actionable findings from current protected reports and allow local dismissal. Preserve the uncommitted docker-compose.yml edit.
+Start MR 13 from feature/mr-12-findings. Add opt-in comment-only feedback after a successful private review, with protected dispatch, deduplication, fresh permission checks and bounded reconciliation. Preserve the unrelated docker-compose.yml edit.

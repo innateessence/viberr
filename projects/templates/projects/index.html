@@ -25,7 +25,7 @@
           <th scope="col" role="columnheader">Monitoring</th>
           <th scope="col" role="columnheader">Automatic publication</th>
           <th scope="col" role="columnheader">Last sync</th>
-          <th scope="col" role="columnheader">Queue</th>
+          <th scope="col" role="columnheader">Work</th>
           <th scope="col" role="columnheader"><span class="sr-only">Actions</span></th>
         </tr>
       </thead>
@@ -65,8 +65,9 @@
           {% if project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}
         </td>
         <td role="cell">
-          <span class="project-cell-label" aria-hidden="true">Queue</span>
+          <span class="project-cell-label" aria-hidden="true">Work</span>
           <a class="cell-title pending-work" href="{% url 'index' %}?project={{ project.pk }}&amp;status={{ queued_status }}" aria-label="{{ project.pending_count }} pending work item{{ project.pending_count|pluralize }} for {{ project.name }}">{{ project.pending_count }} pending</a>
+          <a class="cell-title project-findings" href="{% url 'findings' %}?project={{ project.pk }}" aria-label="{{ project.finding_count }} active finding{{ project.finding_count|pluralize }} for {{ project.name }}">{{ project.finding_count }} finding{{ project.finding_count|pluralize }}</a>
           <span class="cell-note"><a href="{% url 'index' %}?project={{ project.pk }}">View queue</a></span>
         </td>
         <td class="row-actions" role="cell"><a class="button-filter" href="{% url 'edit_project' project.pk %}" aria-label="Edit {{ project.name }}">Edit</a><a class="button-remove" href="{% url 'delete_project' project.pk %}">Delete</a></td>

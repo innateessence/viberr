@@ -287,7 +287,7 @@ def _observe_github(identity, refs, token, *, bundle):
     pull_path = f"{upstream}/pulls/{identity['number']}"
     pull = _read_pull(read, pull_path, identity, refs)
     if not bundle:
-        return None, None
+        return None, {}
     stats = _line_counts(pull, ("changed_files", "additions", "deletions"))
     count, additions, deletions = stats
     if count == 0 or additions + deletions == 0:
@@ -323,7 +323,16 @@ def _observe_github(identity, refs, token, *, bundle):
     if _line_counts(confirmed, ("changed_files", "additions", "deletions")) != stats:
         raise ReviewSourceInvalid(SOURCE_INCOMPLETE)
     source = {"pull": identity, "files": sorted(files, key=lambda file: file["path"])}
-    return source, review_lines(source, preimages=preimages)
+    lines = review_lines(source, preimages=preimages)
+    paths = {
+        file["path"]: file["previous_path"] or file["path"]
+        for file in files
+        if lines[file["path"]]["side"] == "left"
+    }
+    anchors = {"lines": lines}
+    if paths:
+        anchors["preimage_links"] = {"merge_base_sha": merge_base, "paths": paths}
+    return source, anchors
 
 
 @sensitive_variables()
@@ -351,15 +360,15 @@ def _review_observation(
         identity, refs = _pinned_identity(run)
     failure, bundle, evidence = None, None, None
     try:
-        bundle, lines = _observe_github(
+        bundle, anchors = _observe_github(
             identity, refs, selected["material"]["secret"], bundle=profile is not None
         )
         if bundle is not None:
             source_digest = hashlib.sha256(review_source(bundle)).hexdigest()
             evidence = {
                 "source_digest": source_digest,
-                "lines": lines,
                 "role_profile": profile,
+                **anchors,
             }
     except GitHubResponseTooLarge:
         failure = ReviewSourceInvalid(SOURCE_TOO_BIG)
@@ -379,9 +388,16 @@ def _review_observation(
         if bundle is None or evidence is None:
             return {"eligible": True}
         _reject_source_secrets(current, bundle, request_secrets)
-        append_evidence(
-            current, uuid5(current.pk, "review_input"), "review_input", evidence
-        )
+        operation_id = uuid5(current.pk, "review_input")
+        if "preimage_links" in evidence:
+            legacy = {
+                key: value for key, value in evidence.items() if key != "preimage_links"
+            }
+            if current.evidence.filter(
+                operation_id=operation_id, kind="review_input", payload=legacy
+            ).exists():
+                evidence = legacy
+        append_evidence(current, operation_id, "review_input", evidence)
     return {
         "eligible": True,
         "source_digest": evidence["source_digest"],

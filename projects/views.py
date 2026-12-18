@@ -1,3 +1,4 @@
+from collections import Counter
 from copy import copy
 from itertools import chain
 
@@ -13,9 +14,11 @@ from django.views.decorators.http import require_http_methods, require_POST
 
 from credentials.models import APISettings
 from runner_control.configuration import configuration_document, redact_fork_urls
+from runner_control.findings import active_findings
 from runner_control.plan_presentation import (
     form_presentation_error,
     present_configuration_payload,
+    present_project_names,
 )
 from runner_control.services import json_digest
 from runner_control.settings_forms import ProjectRunnerSettingsForm
@@ -157,10 +160,17 @@ def project_list(request):
         )
     )
     configured = {entry["project_id"]: entry for entry in configuration["projects"]}
+    names = present_project_names({project.pk: project.name for project in projects})
+    finding_counts = Counter()
+    if any(project.review_monitoring_enabled for project in projects):
+        for group in active_findings():
+            finding_counts[group["project_id"]] += len(group["findings"])
     rows = []
     for project in projects:
         row = present_project(project, configuration, configured.get(project.pk, {}))
+        row.name = names[project.pk]
         row.edit_version = project_edit_version(project, import_credential)
+        row.finding_count = finding_counts[project.pk]
         checks = project.validation_profile
         row.checks_label = (
             ValidationChecks.from_policy(checks).label
