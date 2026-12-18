@@ -270,3 +270,31 @@ state. A conflict waits for a fresh collection; it cannot restore an old owner,
 unprotect a new default, overwrite a rename, cancel work, or finalize comments.
 Normal project edits preserve this version with the other server-owned metadata.
 Projects start at authority version zero; accepted provider observations advance it without changing author/backfill settings.
+
+## Fork publication
+
+Set **Fork URL** to publish through an existing GitHub fork. The configured
+repository remains the upstream for issue discovery, checkout, base selection,
+open PR limits, and merge evidence. The publication credential needs upstream
+read access and fork push access. Vibearr pushes the task branch to the fork
+and opens the PR in the upstream repository for human review and merge. A blank
+fork URL uses the configured repository for the task branch as well.
+
+A claim freezes the fork selection. The assigned runner verifies the fork's
+direct upstream parent and saves its numeric repository and owner IDs when it
+registers the inspected context. Later claims inherit those IDs. Changing or
+removing the URL clears the pins and stops further execution and publication
+under earlier claims, even if the old URL is restored. A fork transfer or a
+provider identity mismatch blocks writes. Retry with the intended configuration
+once the earlier run has reconciled any owned publication.
+
+If publication may already have started, recovery uses the original inspected
+fork and upstream PR identity with read-only access. After reporting completes,
+the scheduler verifies the upstream PR's exact fork, head branch and tested
+commit before recognizing closure or a human merge. Those reads continue to
+use the original route after a fork setting change. A PR whose original route
+can no longer be verified remains counted against the upstream limit.
+
+Fork URL checks cover stored GitHub tokens and their retained versions,
+including unselected tokens. Names already in Git history, PRs, or immutable
+run records remain visible there, so rotate any credential exposed in a name.

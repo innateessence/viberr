@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
+from runner_control.settings_models import RunnerSettings
 from work_queue.models import QueueItem
 from work_queue.services import (
     claim_next,
@@ -90,6 +91,170 @@ class ProjectViewTests(TestCase):
         self.assertEqual(project.max_open_prs, 1)
         self.assertEqual(project.validation_profile, ValidationChecks.UNSUPPORTED)
         self.assertContains(response, "Project created.")
+
+    def test_fork_control_is_optional_and_distinguishes_upstream_from_fork(self):
+        response = self.client.get(self.url)
+        self.assertContains(response, 'name="fork_url"', count=1)
+        self.assertContains(response, "Upstream GitHub repository URL")
+        self.assertEqual(response.context["form"]["fork_url"].value(), "")
+        self.data.update(
+            fork_url="https://github.com/member/vibearr/",
+            github_fork_repository_id="99",
+            github_fork_owner_id="42",
+        )
+        response = self.client.post(self.url, self.data, follow=True)
+        self.assertRedirects(response, self.url)
+        project = Project.objects.get()
+        self.assertEqual(project.fork_url, "https://github.com/member/vibearr.git")
+        self.assertIsNone(project.github_fork_repository_id)
+        self.assertIsNone(project.github_fork_owner_id)
+        self.assertContains(response, f'Upstream <a href="{project.repository_url}"')
+        self.assertContains(response, f'Fork <a href="{project.fork_url}"')
+
+    def test_invalid_fork_is_withheld_and_resubmission_cannot_clear_saved_fork(self):
+        project = Project.objects.create(
+            **self.data, fork_url="https://github.com/member/vibearr.git"
+        )
+        self.data["fork_url"] = "https://embedded-secret@github.com/member/vibearr"
+        response = self.submit_edit(project)
+        self.assertIn("fork_url", response.context["form"].errors)
+        self.assertNotContains(response, "embedded-secret")
+        self.data["fork_url"] = response.context["form"]["fork_url"].value()
+        self.assertTrue(self.data["fork_url"])
+        response = self.submit_edit(project)
+        self.assertIn("fork_url", response.context["form"].errors)
+        project.refresh_from_db()
+        self.assertEqual(project.fork_url, "https://github.com/member/vibearr.git")
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_credential_content_in_fork_url_remains_withheld_after_deselection(self):
+        credential = self.create_credential()
+        saved = RunnerSettings.objects.get(pk=1)
+        saved.repository_credential = credential
+        saved.save()
+        project = Project.objects.create(
+            **self.data, fork_url="https://github.com/member/private-token.git"
+        )
+        for url in (self.url, reverse("edit_project", args=[project.pk])):
+            with self.subTest(url=url):
+                self.assertNotContains(self.client.get(url), "private-token")
+        saved.repository_credential = None
+        saved.save()
+        response = self.client.get(self.url)
+        self.assertNotContains(response, "private-token")
+        self.assertContains(response, "Fork URL unavailable")
+        response = self.client.get(reverse("edit_project", args=[project.pk]))
+        self.assertNotContains(response, "private-token")
+        self.assertContains(response, "The saved fork URL is unavailable.")
+        response = self.client.post(
+            self.url, {**self.data, "fork_url": project.fork_url}
+        )
+        self.assertNotContains(response, "private-token")
+        self.assertIn("fork_url", response.context["form"].errors)
+        self.assertEqual(Project.objects.count(), 1)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_stored_import_credential_in_fork_url_can_be_corrected(self):
+        credential = self.create_credential()
+        project = Project.objects.create(
+            **self.data,
+            credential=credential,
+            fork_url="https://github.com/member/private-token.git",
+        )
+        projects = self.client.get(self.url)
+        self.assertNotContains(projects, "private-token")
+        self.assertContains(projects, "Fork URL unavailable")
+        url = reverse("edit_project", args=[project.pk])
+        response = self.client.get(url)
+        self.assertNotContains(response, "private-token")
+        self.assertContains(response, 'name="fork_url"')
+        self.assertContains(response, "The saved fork URL is unavailable.")
+        self.data.update(
+            credential=credential.pk, fork_url="https://github.com/member/repaired"
+        )
+        self.assertRedirects(self.submit_edit(project), self.url)
+        project.refresh_from_db()
+        self.assertEqual(project.credential_id, credential.pk)
+        self.assertEqual(project.fork_url, "https://github.com/member/repaired.git")
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_fork_url_containing_newly_selected_import_credential_is_hidden_and_rejected(
+        self,
+    ):
+        credential = self.create_credential()
+        self.data.update(
+            credential=credential.pk, fork_url="https://github.com/member/private-token"
+        )
+        for name in ("", "Otherwise valid"):
+            with self.subTest(name=name):
+                response = self.client.post(self.url, {**self.data, "name": name})
+                self.assertNotContains(response, "private-token")
+                self.assertContains(
+                    response,
+                    "Enter a GitHub repository URL without credential material.",
+                )
+                self.assertContains(response, 'name="fork_url"')
+                self.assertFalse(Project.objects.exists())
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_fork_url_containing_new_runner_override_credential_is_rejected(self):
+        credential = self.create_credential()
+        response = self.client.post(
+            self.url,
+            {
+                **self.data,
+                "fork_url": "https://github.com/member/private-token",
+                "runner-repository_credential_id_mode": "replace",
+                "runner-repository_credential_id": credential.pk,
+            },
+        )
+        self.assertNotContains(response, "private-token")
+        self.assertIn("fork_url", response.context["form"].errors)
+        self.assertFalse(Project.objects.exists())
+
+    def test_omitted_fork_is_preserved_and_explicit_blank_removes_it(self):
+        project = Project.objects.create(
+            **self.data, fork_url="https://github.com/member/vibearr.git"
+        )
+        Project.objects.filter(pk=project.pk).update(
+            github_fork_repository_id=99, github_fork_owner_id=42
+        )
+        self.data["name"] = ""
+        response = self.submit_edit(project)
+        self.assertEqual(response.context["form"]["fork_url"].value(), project.fork_url)
+        self.data["name"] = "Edited name"
+        self.assertRedirects(self.submit_edit(project), self.url)
+        project.refresh_from_db()
+        self.assertEqual(project.github_fork_repository_id, 99)
+        self.assertEqual(project.github_fork_owner_id, 42)
+        self.assertEqual(project.fork_url, "https://github.com/member/vibearr.git")
+        self.data["fork_url"] = ""
+        self.assertRedirects(self.submit_edit(project), self.url)
+        project.refresh_from_db()
+        self.assertEqual(project.fork_url, "")
+        self.assertIsNone(project.github_fork_repository_id)
+        self.assertIsNone(project.github_fork_owner_id)
+
+    def test_stale_fork_edit_cannot_restore_removed_fork(self):
+        project = Project.objects.create(
+            **self.data, fork_url="https://github.com/member/vibearr.git"
+        )
+        url = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(url).context["edit_version"]
+        Project.objects.filter(pk=project.pk).update(fork_url="")
+        response = self.client.post(
+            url,
+            {
+                **self.data,
+                "edit_version": edit_version,
+                "fork_url": project.fork_url,
+            },
+            follow=True,
+        )
+        self.assertRedirects(response, url)
+        self.assertContains(response, "This project edit is out of date.")
+        project.refresh_from_db()
+        self.assertEqual(project.fork_url, "")
 
     def test_create_shows_the_default_and_saves_an_explicit_open_pull_request_limit(
         self,
@@ -716,6 +881,37 @@ class ProjectViewTests(TestCase):
         self.assertNotIn("fix_issues", fields)
         self.assertNotIn("max_open_prs", fields)
         self.assertNotIn("validation_profile", fields)
+        self.assertTrue(fields["fork_url"].disabled)
+        self.assertNotIn("github_fork_repository_id", fields)
+        self.assertNotIn("github_fork_owner_id", fields)
+
+    def test_admin_cannot_clear_fork_or_set_it_as_upstream(self):
+        project = Project.objects.create(
+            **self.data, fork_url="https://github.com/member/vibearr.git"
+        )
+        self.client.force_login(
+            get_user_model().objects.create_superuser(username="admin")
+        )
+        url = reverse("admin:projects_project_change", args=[project.pk])
+        response = self.client.get(url)
+        self.assertContains(response, 'value="Configured"')
+        self.assertNotContains(response, project.fork_url)
+        response = self.client.post(
+            url,
+            {
+                **self.data,
+                "repository_url": project.fork_url,
+                "fork_url": "",
+                "permitted_author_ids": "[]",
+                "_save": "Save",
+            },
+        )
+        self.assertContains(response, "Choose a fork of the upstream repository.")
+        project.refresh_from_db()
+        self.assertEqual(
+            project.repository_url, "https://github.com/example/vibearr.git"
+        )
+        self.assertEqual(project.fork_url, "https://github.com/member/vibearr.git")
 
     def test_project_added_in_django_admin_defaults_to_unsupported_checks(self):
         self.client.force_login(

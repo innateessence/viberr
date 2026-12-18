@@ -2,15 +2,17 @@ from copy import copy
 from itertools import chain
 
 from django.contrib import messages
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
 from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_http_methods, require_POST
 
 from credentials.models import APISettings
-from runner_control.configuration import configuration_document
+from runner_control.configuration import configuration_document, redact_fork_urls
 from runner_control.plan_presentation import (
     form_presentation_error,
     present_configuration_payload,
@@ -20,17 +22,28 @@ from runner_control.settings_forms import ProjectRunnerSettingsForm
 from runner_control.settings_models import ProjectRunnerSettings, RunnerSettings
 from work_queue.models import QueueItem
 
+from .api import project_fork_url
 from .forms import ProjectForm
 from .models import Project, ValidationChecks
+from .validators import display_fork_url
 
 
-def present_project(project, configuration):
+def present_project(project, configuration, configured):
     safe = copy(project)
-    values = [project.name, project.repository_url, project.base_branch]
+    values = [
+        project.name,
+        project.repository_url,
+        project.base_branch,
+    ]
     data, error = present_configuration_payload(configuration, values)
     safe.name = data[0] if data is not None else "Project content unavailable"
     safe.repository_url = data[1] if data is not None else ""
     safe.base_branch = data[2] if data is not None else ""
+    safe.fork_url = project_fork_url(project, configured) if data is not None else ""
+    safe.fork_unavailable = bool(project.fork_url and not safe.fork_url)
+    safe.fork_name = safe.fork_url.removeprefix("https://github.com/").removesuffix(
+        ".git"
+    )
     safe.sync_error = (
         "GitHub issue sync failed. Check issue import access and retry from Queue."
         if project.sync_error
@@ -38,6 +51,25 @@ def present_project(project, configuration):
     )
     safe.presentation_error = error
     return safe
+
+
+def project_forms_valid(form, runner_form):
+    project_valid = form.is_valid()
+    runner_valid = runner_form.is_valid()
+    fork_url = display_fork_url(form["fork_url"].value())
+    if fork_url:
+        try:
+            safe = redact_fork_urls(fork_url)
+        except ValidationError:
+            form.withhold_fork_url(
+                "Credential redaction is unavailable. Check the credential key and saved GitHub credentials before saving this fork URL."
+            )
+        else:
+            if safe != fork_url:
+                form.withhold_fork_url(
+                    "Enter a GitHub repository URL without credential material."
+                )
+    return project_valid and runner_valid and not form.errors
 
 
 def present_form_errors(form, runner_form, configuration):
@@ -74,6 +106,8 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.validation_profile,
             effective_checks,
             project.max_open_prs,
+            project.fork_url,
+            project.github_fork_authority_version,
             project.credential_id,
             bool(project.credential_id and project.credential.revoked_at),
             import_credential,
@@ -82,6 +116,7 @@ def project_edit_version(project, import_credential, effective_checks=None):
 
 
 @require_http_methods(["GET", "POST"])
+@sensitive_post_parameters("fork_url")
 def project_list(request):
     route = request.resolver_match.url_name
     if (
@@ -94,13 +129,13 @@ def project_list(request):
     runner_form = ProjectRunnerSettingsForm(
         request.POST if request.method == "POST" else None, prefix="runner"
     )
-    if request.method == "POST" and form.is_valid() and runner_form.is_valid():
-        with transaction.atomic():
+    with transaction.atomic():
+        configuration = configuration_document()
+        if request.method == "POST" and project_forms_valid(form, runner_form):
             project = form.save()
             runner_form.save(project)
-        messages.success(request, "Project created. You can now add work to it.")
-        return redirect(route)
-    configuration = configuration_document()
+            messages.success(request, "Project created. You can now add work to it.")
+            return redirect(route)
     form_error = form_presentation_error(
         form, configuration
     ) or form_presentation_error(runner_form, configuration)
@@ -118,9 +153,10 @@ def project_list(request):
             )
         )
     )
+    configured = {entry["project_id"]: entry for entry in configuration["projects"]}
     rows = []
     for project in projects:
-        row = present_project(project, configuration)
+        row = present_project(project, configuration, configured.get(project.pk, {}))
         row.edit_version = project_edit_version(project, import_credential)
         checks = project.validation_profile
         row.checks_label = (
@@ -129,7 +165,9 @@ def project_list(request):
             else "Checks from runner"
         )
         row.native_issue_work_available = (
-            project.issue_monitoring_enabled and checks != ValidationChecks.UNSUPPORTED
+            project.issue_monitoring_enabled
+            and checks != ValidationChecks.UNSUPPORTED
+            and not row.fork_unavailable
         )
         rows.append(row)
     context = {
@@ -171,6 +209,7 @@ def set_monitoring(request, pk):
 
 
 @require_http_methods(["GET", "POST"])
+@sensitive_post_parameters("fork_url")
 def edit_project(request, pk):
     data = request.POST if request.method == "POST" else None
     with transaction.atomic():
@@ -195,11 +234,18 @@ def edit_project(request, pk):
         form = ProjectForm(data, instance=project, current_checks=current_checks)
         saved = ProjectRunnerSettings.objects.filter(project=project).first()
         runner_form = ProjectRunnerSettingsForm(data, instance=saved, prefix="runner")
-        if data is not None and form.is_valid() and runner_form.is_valid():
+        if (
+            data is None
+            and project.fork_url
+            and not project_fork_url(project, effective)
+        ):
+            form.withhold_fork_url()
+        if data is not None and project_forms_valid(form, runner_form):
             form.save()
             runner_form.save(project)
             messages.success(request, "Project updated.")
             return redirect("project_list")
+        displayed_project = present_project(project, configuration, effective)
     safe, error = present_configuration_payload(
         configuration, effective, preserve_secret_versions=True
     )
@@ -215,7 +261,7 @@ def edit_project(request, pk):
         "form": form,
         "runner_form": runner_form,
         "edit_version": edit_version,
-        "project": present_project(project, configuration),
+        "project": displayed_project,
         "form_unavailable": form_error,
         "form_presentation_errors": (
             present_form_errors(form, runner_form, configuration) if form_error else []

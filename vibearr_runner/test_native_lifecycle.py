@@ -380,7 +380,8 @@ class NativeLifecycleTests(unittest.TestCase):
             stop=threading.Event(),
             checkpoint=lambda: True,
             workspaces=SimpleNamespace(
-                directory=directory.parent, prepare=lambda *args: self.workspace
+                directory=directory.parent,
+                prepare=lambda *args, **kwargs: self.workspace,
             ),
         )
         self.state = self.journal.load()
@@ -412,7 +413,10 @@ class NativeLifecycleTests(unittest.TestCase):
             "vibearr_runner.native_github.NativeGitHub.repository",
             return_value=(
                 {
+                    "repository_id": 17,
+                    "repository": "owner/repo",
                     "repository_url": self.workspace.repository_url,
+                    "owner_id": 1,
                     "default_branch": "main",
                 },
                 {},
@@ -790,6 +794,40 @@ class NativeLifecycleTests(unittest.TestCase):
             git(["rev-parse", "HEAD^{tree}"], self.workspace.checkout),
             self.state["native"]["validation"]["evidence"]["tree_sha"],
         )
+
+    def test_resolved_fork_is_frozen_before_checkout_and_retained_after_restart(self):
+        fork = {"repository": "contributor/fork", "repository_id": 23, "owner_id": 7}
+        selection = {
+            "repository": "Contributor/Fork",
+            "repository_id": None,
+            "owner_id": None,
+        }
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["fork"] = selection
+        with (
+            patch.object(NativeGitHub, "fork", return_value=fork) as verify,
+            patch.object(NativeLifecycle, "require_new_fork_branch") as empty_fork,
+            patch.object(
+                self.host.workspaces, "prepare", return_value=self.workspace
+            ) as checkout,
+        ):
+            self.advance("import_candidate")
+        self.assertEqual(checkout.call_args.kwargs, {"start_from_base": True})
+        self.assertEqual(empty_fork.call_args.args[1:3], (fork, "task/native"))
+        checks = verify.call_args_list
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(checks[0].args[0], selection)
+        self.assertIs(checks[0].kwargs["exact_name"], False)
+        self.assertEqual(checks[1].args[0], fork)
+        self.assertIs(checks[1].kwargs["exact_name"], True)
+        self.state = self.journal.load()
+        self.advance("delivery")
+        native = self.state["native"]
+        repository = native["context"]["document"]["repository"]
+        self.assertEqual(repository["repository_id"], 17)
+        self.assertEqual(repository["repository_url"], self.workspace.repository_url)
+        self.assertEqual(repository["fork"], fork)
+        self.assertEqual(native["candidate"]["workspace"]["fork"], fork)
 
     def test_failed_validation_repairs_once_after_every_prior_operation_terminated(
         self,

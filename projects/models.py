@@ -6,7 +6,7 @@ from django.utils import timezone
 from vibearr_app.managers import ActiveManager
 from vibearr_executor.validation_profile import PROFILE_ID, STDLIB_PROFILE_ID
 
-from .validators import normalize_repository_url, validate_branch
+from .validators import normalize_fork_url, normalize_repository_url, validate_branch
 
 
 MAX_OPEN_PRS = 32767
@@ -30,6 +30,7 @@ class Project(models.Model):
     )
     name = models.CharField(max_length=200)
     repository_url = models.URLField(max_length=500)
+    fork_url = models.URLField(max_length=500, blank=True, default="")
     base_branch = models.CharField(
         max_length=200, blank=True, validators=[validate_branch]
     )
@@ -50,6 +51,15 @@ class Project(models.Model):
     )
     github_default_branch = models.CharField(max_length=200, blank=True, editable=False)
     github_authority_version = models.PositiveBigIntegerField(default=0, editable=False)
+    github_fork_repository_id = models.PositiveBigIntegerField(
+        null=True, blank=True, editable=False
+    )
+    github_fork_owner_id = models.PositiveBigIntegerField(
+        null=True, blank=True, editable=False
+    )
+    github_fork_authority_version = models.PositiveBigIntegerField(
+        default=0, editable=False
+    )
     permitted_author_ids = models.JSONField(default=list, blank=True)
     enabled_at = models.DateTimeField(null=True, blank=True, editable=False)
     backfill_issues = models.BooleanField(default=False)
@@ -95,6 +105,8 @@ class Project(models.Model):
         instance = super().from_db(db, field_names, values)
         if "repository_url" in field_names:
             instance._loaded_repository_url = instance.repository_url
+        if "fork_url" in field_names:
+            instance._loaded_fork_url = instance.fork_url
         instance._remember_settings_fields(field_names)
         return instance
 
@@ -102,6 +114,8 @@ class Project(models.Model):
         super().refresh_from_db(using=using, fields=fields)
         if fields is None or "repository_url" in fields:
             self._loaded_repository_url = self.repository_url
+        if fields is None or "fork_url" in fields:
+            self._loaded_fork_url = self.fork_url
         self._remember_settings_fields(fields)
 
     def clean(self):
@@ -117,6 +131,11 @@ class Project(models.Model):
             raise ValidationError({"name": "Enter a project name."})
         self.name = self.name.strip()
         self.repository_url = normalize_repository_url(self.repository_url)
+        self.fork_url = normalize_fork_url(self.fork_url)
+        if self.fork_url.casefold() == self.repository_url.casefold():
+            raise ValidationError(
+                {"fork_url": "Choose a fork of the upstream repository."}
+            )
         previous = Project.objects.filter(pk=self.pk).first()
         if (
             previous
@@ -139,12 +158,42 @@ class Project(models.Model):
                 }
             )
 
+    def _save_fork_settings(self, previous, fields):
+        if previous is None:
+            self.github_fork_repository_id = self.github_fork_owner_id = None
+            self.github_fork_authority_version = 0
+            return fields
+        loaded = getattr(self, "_loaded_fork_url", None)
+        if (
+            (fields is not None and "fork_url" not in fields)
+            or (fields is None and loaded is None)
+            or self.fork_url == loaded
+        ):
+            self.fork_url = previous.fork_url
+            return fields
+        url = normalize_fork_url(self.fork_url)
+        if url.casefold() == previous.fork_url.casefold() or (
+            loaded is not None and url.casefold() == loaded.casefold()
+        ):
+            self.fork_url = previous.fork_url
+            return fields
+        self.fork_url = url
+        self.github_fork_repository_id = self.github_fork_owner_id = None
+        self.github_fork_authority_version = previous.github_fork_authority_version + 1
+        if fields is not None:
+            return fields | {
+                "github_fork_repository_id",
+                "github_fork_owner_id",
+                "github_fork_authority_version",
+            }
+        return None
+
     def save(self, *args, **kwargs):
         from runner_control.settings_models import RunnerSettings
 
         fields = kwargs.get("update_fields")
         if fields is not None:
-            fields = kwargs["update_fields"] = frozenset(fields)
+            fields = frozenset(fields)
         with transaction.atomic():
             RunnerSettings.objects.get_or_create(pk=1)
             RunnerSettings.objects.select_for_update().get(pk=1)
@@ -157,7 +206,9 @@ class Project(models.Model):
                 unchanged_url = self.repository_url == getattr(
                     self, "_loaded_repository_url", None
                 )
-                if unchanged_url:
+                if unchanged_url or (
+                    fields is not None and "repository_url" not in fields
+                ):
                     self.repository_url = previous.repository_url
                 if fields is None:
                     for field, loaded in getattr(self, "_loaded_settings", {}).items():
@@ -179,6 +230,7 @@ class Project(models.Model):
                             "repository_url": "A synchronized repository is identified by GitHub ID. Create another project to select a different repository."
                         }
                     )
+            fields = self._save_fork_settings(previous, fields)
             self.full_clean()
             monitoring_enabled = self.issue_monitoring_enabled
             if previous and fields is not None:
@@ -192,7 +244,7 @@ class Project(models.Model):
             if monitoring_enabled and not self.enabled_at:
                 self.enabled_at = timezone.now()
                 if fields is not None:
-                    kwargs["update_fields"] = fields | {"enabled_at"}
+                    fields |= {"enabled_at"}
             if (
                 previous
                 and previous.issue_monitoring_enabled
@@ -200,12 +252,15 @@ class Project(models.Model):
             ):
                 self.sync_lock_token = self.sync_lock_until = None
                 if fields is not None:
-                    kwargs["update_fields"] = fields | {
+                    fields |= {
                         "sync_lock_token",
                         "sync_lock_until",
                     }
+            if fields is not None:
+                kwargs["update_fields"] = fields
             result = super().save(*args, **kwargs)
             self._loaded_repository_url = self.repository_url
+            self._loaded_fork_url = self.fork_url
             self._remember_settings_fields(fields)
             return result
 

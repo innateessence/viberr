@@ -6,9 +6,13 @@ from dataclasses import replace
 from django.core.exceptions import ValidationError
 from django.forms.models import model_to_dict
 from django.db import transaction
+from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential
+from credentials.redaction import redact_selected_payload
 from projects.models import Project, ValidationChecks
+from projects.validators import normalize_fork_url
+from vibearr_runner.native_contract import NativeContractError, validate_fork
 from vibearr_runner.policy import ExecutionPolicy
 from vibearr_runner.native_evidence import native_evidence_contract
 from vibearr_executor import (
@@ -23,6 +27,11 @@ from .factory_configuration import effective_factory_configuration, factory_defa
 
 SCHEMA_VERSION = 1
 UNSUPPORTED_CHECKS_MESSAGE = "No supported checks selected for this project."
+INVALID_FORK = {
+    "field": "fork_url",
+    "code": "invalid_fork",
+    "message": "The configured GitHub fork or its identity is invalid.",
+}
 
 
 def settings_values(saved):
@@ -51,6 +60,72 @@ def settings_values(saved):
     for field in ("implementation", "issue", "repository"):
         values[f"{field}_credential_id"] = values.pop(f"{field}_credential")
     return values
+
+
+def project_fork(project):
+    fork = {
+        "repository_id": project.github_fork_repository_id,
+        "owner_id": project.github_fork_owner_id,
+    }
+    if (
+        project.fork_url == ""
+        and fork["repository_id"] is None
+        and fork["owner_id"] is None
+    ):
+        return None
+    try:
+        url = normalize_fork_url(project.fork_url)
+        if url != project.fork_url:
+            raise ValidationError("Expected a normalized fork URL.")
+        return validate_fork(
+            {
+                **fork,
+                "repository": url.removeprefix("https://github.com/").removesuffix(
+                    ".git"
+                ),
+            },
+            upstream_id=project.github_repository_id,
+            upstream_repository=project.repository_url.removeprefix(
+                "https://github.com/"
+            ).removesuffix(".git"),
+            unresolved=True,
+        )
+    except (ValidationError, NativeContractError):
+        raise ValidationError(INVALID_FORK["message"]) from None
+
+
+@sensitive_variables()
+def redact_fork_urls(values):
+    """Check shared fork URLs against stored GitHub tokens under the settings lock."""
+    if not values:
+        return values
+    # A local revocation or retained deletion can leave the token valid on GitHub.
+    references = set(
+        Credential.all_objects.filter(
+            provider=Credential.Provider.GITHUB, kind=Credential.Kind.TOKEN
+        ).values_list("pk", flat=True)
+    )
+    return redact_selected_payload(references, values)
+
+
+@sensitive_variables()
+def exclude_unsafe_forks(projects):
+    configured = [entry for entry in projects if entry["fork"] is not None]
+    if not configured:
+        return
+    original = [
+        f"https://github.com/{entry['fork']['repository']}.git" for entry in configured
+    ]
+    try:
+        safe = redact_fork_urls(original)
+    except ValidationError:
+        safe = [None] * len(original)
+    for entry, before, after in zip(configured, original, safe):
+        if before != after:
+            entry.update(
+                fork=None, structurally_valid=False, native_dispatch_available=False
+            )
+            entry["errors"].append(dict(INVALID_FORK))
 
 
 def project_configuration(project, defaults, overrides, credentials):
@@ -211,6 +286,13 @@ def project_configuration(project, defaults, overrides, credentials):
                 "message": UNSUPPORTED_CHECKS_MESSAGE,
             }
         ]
+    try:
+        fork = project_fork(project)
+        fork_valid = True
+    except ValidationError:
+        fork = None
+        fork_valid = False
+        errors.append(dict(INVALID_FORK))
     return {
         "execution_kind": "native",
         "execution_policy": effective["execution_policy"],
@@ -221,6 +303,8 @@ def project_configuration(project, defaults, overrides, credentials):
         "project_name": project.name,
         "repository_url": project.repository_url,
         "base_branch": project.base_branch,
+        "fork": fork,
+        "fork_authority_version": project.github_fork_authority_version,
         "autonomous": project.issue_monitoring_enabled and checks_supported,
         "monitored": project.monitored,
         "fix_issues": project.fix_issues,
@@ -240,7 +324,7 @@ def project_configuration(project, defaults, overrides, credentials):
         "structurally_valid": not errors,
         "required_capabilities": sorted(set(capabilities)) if checks_supported else [],
         "execution_ready": False,
-        "native_dispatch_available": checks_supported,
+        "native_dispatch_available": checks_supported and fork_valid,
     }
 
 
@@ -270,6 +354,7 @@ def configuration_for_settings(saved):
         return _configuration_document(saved)
 
 
+@sensitive_variables("projects")
 def _configuration_document(saved):
     defaults = settings_values(saved)
     credential_rows = Credential.objects.values(
@@ -292,6 +377,7 @@ def _configuration_document(saved):
         )
         for project in Project.objects.all()
     ]
+    exclude_unsafe_forks(projects)
     selected = set()
     accounts = {}
     for project in projects:

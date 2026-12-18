@@ -409,19 +409,29 @@ class SupervisorGit:
             credential.close()
 
     def observed_remote(self, workspace: Workspace) -> str:
-        output = self.remote(
-            workspace,
+        return self.branch_head(
+            workspace.repository_url,
+            workspace.branch_name,
+            workspace.directory,
+            workspace.checkout,
+        )
+
+    def branch_head(self, repository_url, branch, directory, cwd=None) -> str:
+        expected = "refs/heads/" + branch
+        output = self.command(
             [
                 "ls-remote",
                 "--refs",
                 "--",
-                workspace.repository_url,
-                "refs/heads/" + workspace.branch_name,
+                repository_url,
+                expected,
             ],
+            repository_url,
+            directory,
+            cwd,
         )
         if not output:
             return ""
-        expected = "refs/heads/" + workspace.branch_name
         entries = output.splitlines()
         if len(entries) != 1 or entries[0].split()[1:] != [expected]:
             raise DeliveryError("Remote branch lookup was inconsistent.")

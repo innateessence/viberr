@@ -43,6 +43,7 @@ def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=()):
         .order_by()
         .values_list(
             "payload__workspace__repository_id",
+            "payload__workspace__fork",
             "payload__pull_request__number",
             "payload__delivery__pull_request__number",
             "observation",
@@ -51,6 +52,7 @@ def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=()):
     )
     for (
         repository_id,
+        fork,
         native_number,
         verified_number,
         observed,
@@ -60,6 +62,7 @@ def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=()):
         if (
             isinstance(observed, dict)
             and observed.get("repository_id") == repository_id
+            and observed.get("fork") == fork
             and observed.get("pull_number") == number
             and (
                 observed.get("status") == "merged"
@@ -125,12 +128,17 @@ def capacity_wait_reason(project, outstanding=None):
 
 
 def owned_pull_number(run, intent):
-    fact = run.evidence.filter(
+    facts = run.evidence.filter(
         kind="native_delivery",
         payload__publication_id=intent["publication_id"],
         payload__workspace__repository_id=intent["workspace"]["repository_id"],
         payload__pull_request__number__isnull=False,
-    ).last()
+    ).order_by("-pk")
+    fork = intent["workspace"].get("fork")
+    fact = next(
+        (entry for entry in facts if entry.payload["workspace"].get("fork") == fork),
+        None,
+    )
     return fact.payload["pull_request"]["number"] if fact else None
 
 

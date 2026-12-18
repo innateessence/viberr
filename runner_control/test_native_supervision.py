@@ -89,7 +89,15 @@ class NativeSupervisionTests(NativeProtocolMixin, TestCase):
         self.addCleanup(open_pulls.stop)
         native_repository = patch(
             "vibearr_runner.native_github.NativeGitHub.repository",
-            return_value=(observation, {}),
+            return_value=(
+                {
+                    **observation,
+                    "repository": self.item.repository_url.removeprefix(
+                        "https://github.com/"
+                    ).removesuffix(".git"),
+                },
+                {},
+            ),
         )
         native_repository.start()
         self.addCleanup(native_repository.stop)

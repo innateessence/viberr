@@ -4,6 +4,10 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
+from credentials.models import APISettings, Credential
+from credentials.test_models import TEST_KEY
+from runner_control.settings_models import RunnerSettings
+
 from .models import Project, ValidationChecks
 
 
@@ -63,6 +67,7 @@ class ProjectAPITests(TestCase):
             "id": self.project.pk,
             "name": "Example",
             "repository_url": "https://github.com/example/repo.git",
+            "fork_url": None,
             "base_branch": "develop",
             "autonomous": False,
             "monitored": False,
@@ -77,6 +82,61 @@ class ProjectAPITests(TestCase):
         }
         response = self.client.get(reverse("api_projects"))
         self.assertEqual(response.json()["projects"], [expected])
+
+    def test_project_listing_exposes_fork_url_and_keeps_fork_identity_private(self):
+        self.project.fork_url = "https://github.com/member/repo/"
+        self.project.save()
+        Project.objects.filter(pk=self.project.pk).update(
+            github_fork_repository_id=99, github_fork_owner_id=42
+        )
+        row = self.client.get(reverse("api_projects")).json()["projects"][0]
+        self.assertEqual(row["repository_url"], "https://github.com/example/repo.git")
+        self.assertEqual(row["fork_url"], "https://github.com/member/repo.git")
+        self.assertNotIn("github_fork_repository_id", row)
+        self.assertNotIn("github_fork_owner_id", row)
+        self.assertNotIn("github_fork_authority_version", row)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_project_listing_withholds_fork_url_containing_selected_credentials(self):
+        credential = Credential(name="Publication", provider="github", kind="token")
+        credential.set_secret("private-token")
+        credential.save()
+        saved = RunnerSettings.objects.get(pk=1)
+        saved.repository_credential = credential
+        saved.save()
+        self.project.fork_url = "https://github.com/member/private-token"
+        self.project.save()
+        response = self.client.get(reverse("api_projects"))
+        self.assertNotContains(response, "private-token")
+        self.assertIsNone(response.json()["projects"][0]["fork_url"])
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_project_listing_withholds_fork_urls_containing_import_only_credentials(
+        self,
+    ):
+        local = Credential(name="Project import", provider="github", kind="token")
+        local.set_secret("private-project-import")
+        local.save()
+        default = Credential(name="Default import", provider="github", kind="token")
+        default.set_secret("private-default-import")
+        default.save()
+        APISettings.objects.update_or_create(
+            pk=1, defaults={"github_credential": default}
+        )
+        self.project.credential = local
+        self.project.fork_url = "https://github.com/member/private-project-import"
+        self.project.save()
+        Project.objects.create(
+            name="Second project",
+            repository_url="https://github.com/example/second",
+            fork_url="https://github.com/member/private-default-import",
+        )
+        response = self.client.get(reverse("api_projects"))
+        self.assertNotContains(response, "private-project-import")
+        self.assertNotContains(response, "private-default-import")
+        self.assertEqual(
+            [row["fork_url"] for row in response.json()["projects"]], [None, None]
+        )
 
     def test_project_listing_exposes_explicit_checks(self):
         self.project.validation_profile = ValidationChecks.STDLIB

@@ -32,7 +32,8 @@
       <tbody role="rowgroup">{% for project in projects %}<tr role="row">
         <td class="project-name" role="cell">
           <a class="cell-title" href="{% url 'edit_project' project.pk %}">{{ project.name }}</a>
-          {% if project.repository_url %}<span class="cell-note"><a href="{{ project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ project.repository_url }}</a></span>{% endif %}
+          {% if project.repository_url %}<span class="cell-note">{% if project.fork_url or project.fork_unavailable %}Upstream {% endif %}<a href="{{ project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ project.repository_url }}</a></span>{% endif %}
+          {% if project.fork_url %}<span class="cell-note">Fork <a href="{{ project.fork_url }}" target="_blank" rel="noopener noreferrer">{{ project.fork_name }}</a></span>{% elif project.fork_unavailable %}<span class="cell-note">Fork URL unavailable</span>{% endif %}
           <span class="cell-note">Project #{{ project.pk }} · <span class="sr-only">Base branch </span><code>{{ project.base_branch|default:"Repository default" }}</code></span>
           {% if project.presentation_error %}<p class="field-error" role="status">{{ project.presentation_error }}</p>{% endif %}
         </td>
