@@ -106,6 +106,7 @@ docker compose exec -T worker python -I -m vibearr_executor.compact_worker resta
 docker compose kill -s SIGKILL worker
 docker compose up -d --wait worker runner
 docker compose exec -T -e "VIBEARR_QUALIFICATION_TARGETS=$qualification_targets" worker python -I -m vibearr_executor.compact_worker qualify
+docker compose exec -T worker python -I -m vibearr_executor.compact_worker qualify-roles
 ```
 
 The actual container must match its registered read-only image and CPU, memory,
@@ -116,6 +117,8 @@ interrupted witness must reconcile without a new execution or fabricated result.
 Every worker restart invalidates its proof and needs a fresh interrupted witness.
 Targets come from the current container networks; task DNS denial alone cannot
 prove that application, database or runner administration traffic is blocked.
+The model-free role probes qualify read-only intake for automatic issue fixes
+on the current boot, including projects with factory mode disabled.
 
 Native account/model probes run separately, only for eligible work with selected
 credentials/grants. Fixture responses, `--version`, stored auth files, and old

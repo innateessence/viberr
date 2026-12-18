@@ -35,6 +35,8 @@ class NativePreflight:
         self.profile = profile
         self.github_check = github_check
         self.resources = NativeResources(journal.directory)
+        self.manual_only = False
+        self.intake_readiness_error = ""
 
     def selected_grant(self, project, purpose):
         reference = project["effective"][f"{purpose}_credential_id"]
@@ -55,9 +57,27 @@ class NativePreflight:
 
     def select(self, configuration, state):
         from vibearr_executor.client import ExecutorUnavailable
+        from .factory_routing import require_factory_capabilities as require_factory
+        from .native_conformance import require_factory_capabilities as require_roles
         from .native_validation import validation_diagnostics
 
-        candidates = self.client.request("GET", "/api/v1/runner/candidates/")
+        data = state.setdefault("native_preflight", {"accounts": {}, "projects": {}})
+        data["projects"] = {}
+        self.intake_readiness_error = ""
+        try:
+            capabilities = self.executor.capabilities()
+        except ExecutorUnavailable as exc:
+            self.intake_readiness_error = str(exc)
+            return []
+        try:
+            require_roles(capabilities, ["intake"])
+        except NativeSessionError as exc:
+            self.intake_readiness_error = str(exc)
+        self.manual_only = bool(self.intake_readiness_error)
+        query = {"manual_only": "true"} if self.manual_only else None
+        candidates = self.client.request(
+            "GET", "/api/v1/runner/candidates/", query=query
+        )
         if candidates.get("configuration_revision") != configuration["revision"]:
             return []
         identities = candidates.get("project_ids")
@@ -65,8 +85,6 @@ class NativePreflight:
             type(value) is not int or value < 1 for value in identities
         ):
             raise NativeSessionError("Source candidate identities are invalid.")
-        data = state.setdefault("native_preflight", {"accounts": {}, "projects": {}})
-        data["projects"] = {}
         self.settle_pending(data, state, configuration)
         self.controls_owned(state, pause=False)
         ready = []
@@ -80,14 +98,15 @@ class NativePreflight:
             try:
                 policy = ExecutionPolicy.from_data(project["execution_policy"])
                 require_human_delivery(policy)
-                validation = validation_diagnostics(policy, self.executor, self.profile)
+                capabilities = self.executor.capabilities()
+                if not self.manual_only:
+                    require_roles(capabilities, ["intake"])
+                validation = validation_diagnostics(
+                    policy, self.executor, self.profile, capabilities=capabilities
+                )
                 if validation.get("ready") is not True:
                     raise NativeSessionError(validation["reason"])
-                from .factory_routing import require_factory_capabilities
-
-                require_factory_capabilities(
-                    project["effective"].get("factory"), self.executor.capabilities()
-                )
+                require_factory(project["effective"].get("factory"), capabilities)
                 repository_grant = self.selected_grant(project, "repository")
                 report["repository"] = self.github_check(repository_grant, project)
                 self.selected_grant(project, "issue")
@@ -95,7 +114,6 @@ class NativePreflight:
                 provider = project["effective"]["implementation_backend"]
                 model = project["effective"]["implementation_model"]
                 adapter = self.registry.create(provider, self.executor)
-                capabilities = self.executor.capabilities()
                 key_data = [
                     provider,
                     grant["credential"]["id"],

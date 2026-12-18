@@ -19,6 +19,7 @@ from vibearr_runner.native_contract import (
 from vibearr_runner.native_lifecycle import NativeLifecycle
 from vibearr_runner.native_sessions import NativeSessionError
 from vibearr_runner.recovery import ReconciliationRequired
+from vibearr_runner.workspaces import git
 
 from . import test_native_lifecycle as native_fixture
 
@@ -26,8 +27,8 @@ SDK_AVAILABLE = importlib.util.find_spec("vibearr_executor") is not None
 if SDK_AVAILABLE:
     from vibearr_executor.artifacts import pack, result_manifest, unpack
     from vibearr_executor.client import ExecutorUnavailable
-    from vibearr_executor.contracts import Profile
-    from vibearr_executor.integrated_profiles import ARGV
+    from vibearr_executor.compact_profiles import profiles as worker_profiles
+    from vibearr_executor.compact_role_qualification import role_entry
 
 
 RUNTIME = "compact-worker-v1"
@@ -95,19 +96,11 @@ class RoleExecutor(native_fixture.Executor):
     def __init__(self, profile):
         super().__init__(profile)
         self.boot = str(uuid4())
+        installed, _ = worker_profiles(profile.image, profile.dependency_digest)
         self.role_profiles = {
-            role: Profile(
-                "factory-" + role,
-                1,
-                self.agent.image,
-                "agent",
-                ARGV,
-                self.agent.limits,
-                self.agent.network_hosts,
-                "VIBEARR_NATIVE_CONNECTION",
-                self.agent.image,
-            )
-            for role in ROLES
+            entry.profile_id.removeprefix("factory-"): entry
+            for entry in installed
+            if entry.profile_id.startswith("factory-")
         }
         self.profiles.extend(self.role_profiles.values())
         self.results = {
@@ -133,7 +126,6 @@ class RoleExecutor(native_fixture.Executor):
         value.update(runtime=RUNTIME, worker_boot=self.boot)
         value["factory_roles"] = {}
         for role, profile in self.role_profiles.items():
-            access = "read_write" if role == "build" else "read_only"
             checks = {
                 "control_paths_denied": True,
                 "credentials_scoped": True,
@@ -142,26 +134,13 @@ class RoleExecutor(native_fixture.Executor):
             checks[
                 "candidate_write_only" if role == "build" else "source_write_denied"
             ] = True
-            value["factory_roles"][role] = {
-                "profile_id": profile.profile_id,
-                "profile_digest": profile.digest,
-                "source_access": access,
-                "qualification": {
-                    "schema_version": 1,
-                    "kind": "worker-boundary",
-                    "role": role,
-                    "source_access": access,
-                    "profile_digest": profile.digest,
-                    "image_digest": profile.image,
-                    "runtime_binding_digest": "e" * 64,
-                    "instance_id": self.instance,
-                    "worker_boot": self.boot,
-                    "passed": True,
-                    "proof_digest": "f" * 64,
-                    "checks": checks,
-                },
-            }
+            value["factory_roles"][role] = role_entry(
+                self, role, profile, {"receipt_digest": "f" * 64}, checks
+            )
         return value
+
+    def execution_identity(self):
+        return self.identity()
 
     def request(self, _path):
         return {"available": True, "login_digest": "d" * 64}
@@ -185,7 +164,10 @@ class RoleExecutor(native_fixture.Executor):
         if self.states[identity]["state"] != "not-started":
             return self.status(identity)
         manifest = self.manifests[identity]
+        if not manifest["profile_id"].startswith("factory-"):
+            return super().start(identity)
         role = manifest["profile_id"].removeprefix("factory-")
+        previous_no_change = self.no_change
         self.no_change = True
         selected = self.agent
         self.agent = self.role_profiles[role]
@@ -193,6 +175,7 @@ class RoleExecutor(native_fixture.Executor):
             super().start(identity)
         finally:
             self.agent = selected
+            self.no_change = previous_no_change
         source = self.artifacts[manifest["source_digest"]]
         if self.mutate_source:
             files = unpack(source)
@@ -261,12 +244,274 @@ class FactorySpecSessionTests(unittest.TestCase):
                 return
         self.fail("Factory fixture did not reach its expected stage.")
 
+    def automated_issue(self, *, factory=False):
+        run = self.state["run"]
+        run["item"]["source"] = "github"
+        snapshot = run["run"]["configuration_snapshot"]
+        snapshot["issue_intake_required"] = True
+        snapshot["effective"]["factory"]["enabled"] = factory
+        self.queue.source.update(
+            source="github",
+            issue_number=42,
+            repository_id=17,
+        )
+        checkout = self.workspace.checkout
+        git(["checkout", "--detach", self.workspace.base_revision], checkout)
+        git(["branch", "-D", self.workspace.branch_name], checkout)
+
+        def prepare(run_id, item, *, detached):
+            self.assertEqual(run_id, self.run_id)
+            self.assertEqual(item["branch_name"], self.workspace.branch_name)
+            self.assertTrue(detached)
+            return self.workspace
+
+        self.host.workspaces.prepare = prepare
+
+    def started_profiles(self):
+        return [
+            self.executor.manifests[identity]["profile_id"]
+            for identity in self.executor.started
+        ]
+
+    def task_branch(self):
+        return git(
+            [
+                "branch",
+                "--list",
+                "--format=%(refname:short)",
+                self.workspace.branch_name,
+            ],
+            self.workspace.checkout,
+        )
+
     def test_native_context_delegates_before_creating_a_generic_plan(self):
         self.step()
         self.assertEqual(self.state["native"]["phase"], "factory")
         self.assertNotIn("plan", self.state["native"])
         self.assertIn("factory", self.state["native"]["context"]["document"])
         self.assertEqual(self.executor.started, [])
+
+    def test_ordinary_issue_gates_branch_plan_and_builder_on_accepted_intake(self):
+        self.automated_issue()
+        self.step()
+        self.assertEqual(self.task_branch(), "")
+        document = self.state["native"]["context"]["document"]
+        self.assertEqual(set(document["factory"]["profiles"]), {"intake"})
+        self.step()
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        active = self.state["native"]["factory"]["roles"]["intake"]["session"]
+        self.assertEqual(
+            active["execution_identity"], self.executor.execution_identity()
+        )
+        self.assertEqual(
+            active["manifest"]["profile_digest"],
+            self.executor.role_profiles["intake"].digest,
+        )
+        self.assertEqual(self.task_branch(), "")
+        self.assertEqual(self.queue.plans, [])
+
+        self.advance(lambda: len(self.executor.started) == 2)
+        self.assertEqual(self.task_branch(), self.workspace.branch_name)
+        self.assertEqual(
+            self.started_profiles(), ["factory-intake", self.executor.agent.profile_id]
+        )
+        native = self.state["native"]
+        plan = native["plan"]["document"]
+        self.assertEqual(
+            plan["acceptance_criteria"], [entry["description"] for entry in CRITERIA]
+        )
+        self.assertTrue(plan["approach"].startswith(INTAKE["scope"]))
+        self.assertNotIn("factory_specification_id", plan)
+        self.assertIn(INTAKE["scope"], native["agent"]["request"]["prompt"])
+        self.assertIn(CRITERIA[1]["description"], native["agent"]["request"]["prompt"])
+
+    def test_automated_factory_uses_one_intake_then_specification_and_builder(self):
+        self.automated_issue(factory=True)
+        self.executor.results["build"] = {"summary": "Improved answer", "criteria": {}}
+        self.step()
+        self.assertEqual(
+            set(self.state["native"]["context"]["document"]["factory"]["profiles"]),
+            set(ROLES),
+        )
+        self.step()
+        self.assertEqual(self.task_branch(), "")
+        self.advance(lambda: self.state["native"]["factory"]["stage"] == "build")
+        self.assertEqual(self.task_branch(), "")
+        self.advance(lambda: len(self.executor.started) == 3)
+        self.assertEqual(
+            self.started_profiles(),
+            ["factory-intake", "factory-specification", "factory-build"],
+        )
+        self.assertEqual(self.task_branch(), self.workspace.branch_name)
+
+    def test_ordinary_issue_needing_information_finishes_without_branch_or_builder(
+        self,
+    ):
+        self.automated_issue()
+        self.executor.results["intake"].update(
+            verdict="needs_info",
+            rationale="Expected fallback behavior needs a decision.",
+            questions=["What should replace an empty answer?"],
+        )
+        self.advance(lambda: bool(self.queue.finishes))
+        result = self.queue.finishes[-1]
+        self.assertEqual(result["outcome"], "needs_info")
+        self.assertIn("Expected fallback behavior", result["error_summary"])
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.task_branch(), "")
+        self.assertEqual(self.queue.plans, [])
+
+    def test_ordinary_repair_reuses_intake_and_finishes_with_confirmed_cleanup(self):
+        self.automated_issue()
+        self.executor.validation_failures = 1
+        native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        self.assertEqual(self.state["native"]["attempt"], 1)
+        self.assertEqual(self.started_profiles().count("factory-intake"), 1)
+        self.assertEqual(
+            self.started_profiles().count(self.executor.agent.profile_id), 2
+        )
+        self.assertEqual(self.task_branch(), self.workspace.branch_name)
+        self.queue.fail_source = True
+        self.state["native"]["source_checked_at"] = 0
+        self.step()
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "failed")
+        self.assertTrue(
+            any(entry["kind"] == "native_termination" for entry in self.queue.artifacts)
+        )
+
+    def test_automated_factory_rejects_duplicate_before_creating_branch(self):
+        self.automated_issue(factory=True)
+        self.executor.results["intake"].update(
+            verdict="reject", rationale="Issue #12 already reports this bug."
+        )
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "rejected")
+        self.assertIn("Issue #12", self.queue.finishes[-1]["error_summary"])
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.task_branch(), "")
+
+    def test_missing_intake_qualification_cannot_start_or_create_a_task_branch(self):
+        self.automated_issue()
+        del self.executor.role_profiles["intake"]
+        self.host.workspaces.prepare = self.fail
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "failed")
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(self.task_branch(), "")
+
+    def test_source_change_at_builder_registration_blocks_branch_and_builder(self):
+        self.assert_competing_pull_blocks_prepared_builder(factory=False, restart=False)
+
+    def test_factory_restart_rechecks_source_before_branch_or_builder(self):
+        self.assert_competing_pull_blocks_prepared_builder(factory=True, restart=True)
+
+    def assert_competing_pull_blocks_prepared_builder(self, *, factory, restart):
+        self.automated_issue(factory=factory)
+        request = self.queue.request
+        operations = []
+        paused = False
+        reason = "Competing pull request #47 is open."
+
+        def changed_source(method, path, payload=None):
+            nonlocal paused
+            response = request(method, path, payload)
+            if (
+                payload
+                and payload.get("kind") == "native_intent"
+                and payload["data"]["kind"] == "agent"
+            ):
+                invocation = payload["data"]["data"]
+                role = invocation.get("factory", {}).get("role")
+                if role in (None, "build"):
+                    operations.append(invocation["session"]["manifest"]["operation_id"])
+                    paused = restart
+            if operations and path.endswith("/source/refresh/"):
+                return {**response, "eligible": False, "reason": reason}
+            return response
+
+        self.queue.request = changed_source
+        self.host.checkpoint = lambda: not paused
+        if restart:
+            self.advance(lambda: bool(operations))
+            self.assertEqual(
+                self.executor.status(operations[0])["state"], "not-started"
+            )
+            self.assertEqual(self.queue.finishes, [])
+            self.assertEqual(self.task_branch(), "")
+            self.state = self.journal.load()
+            paused = False
+
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(len(operations), 1)
+        self.assertEqual(self.queue.finishes[-1]["error_summary"], reason)
+        self.assertEqual(self.executor.status(operations[0])["state"], "exited")
+        expected = (
+            ["factory-intake", "factory-specification"]
+            if factory
+            else ["factory-intake"]
+        )
+        self.assertEqual(self.started_profiles(), expected)
+        self.assertEqual(self.task_branch(), "")
+
+    def test_incomplete_accepted_verdict_leaves_no_artifact_or_branch(self):
+        self.automated_issue(factory=True)
+        self.executor.results["intake"]["criteria"] = CRITERIA[1:]
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertIn(
+            "frozen requested criteria", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertEqual(self.queue.factory_artifacts, [])
+        self.assertEqual(self.queue.plans, [])
+        self.assertEqual(self.task_branch(), "")
+
+    def test_ordinary_acceptance_that_cannot_form_a_plan_leaves_no_artifact_or_branch(
+        self,
+    ):
+        self.automated_issue()
+        self.executor.results["intake"]["criteria"] = CRITERIA + [
+            {"id": f"extra-{index}", "description": f"Test example {index}."}
+            for index in range(64)
+        ]
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertIn(
+            "cannot form a native plan", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertEqual(self.queue.factory_artifacts, [])
+        self.assertEqual(self.queue.plans, [])
+        self.assertEqual(self.task_branch(), "")
+
+    def test_ordinary_issue_reconciles_lost_intake_ack_before_creating_branch(self):
+        self.automated_issue()
+        self.step()
+        self.step()
+        request = self.queue.request
+        saved = None
+        read_count = 0
+
+        def interrupted_ack(method, path, payload=None):
+            nonlocal saved, read_count
+            if method == "GET" and "/operations/" in path:
+                read_count += 1
+                if read_count == 1:
+                    raise APIError("Fixture interrupted artifact readback.")
+                return {"response": saved}
+            response = request(method, path, payload)
+            if "/factory/artifacts/" in path and saved is None:
+                saved = response
+                raise APIError("Fixture lost the saved intake response.")
+            return response
+
+        self.queue.request = interrupted_ack
+        with self.assertRaisesRegex(APIError, "interrupted artifact readback"):
+            self.step()
+        self.assertEqual(self.task_branch(), "")
+        self.state = self.journal.load()
+        self.advance(lambda: len(self.executor.started) == 2)
+        self.assertEqual(len(self.queue.factory_artifacts), 1)
+        self.assertEqual(
+            self.started_profiles(), ["factory-intake", self.executor.agent.profile_id]
+        )
+        self.assertEqual(self.task_branch(), self.workspace.branch_name)
 
     def test_manual_task_dispatches_distinct_roles_and_saves_actual_criteria(self):
         self.advance(

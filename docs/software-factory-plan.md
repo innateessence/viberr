@@ -12,6 +12,14 @@ trusted paths and intake surfaces add security and UX/UI reviewers. Missing
 required role or browser capability stops dispatch. Role settings cannot change
 the selected account, backend, executable, network policy or tool grants.
 
+Automatic issue fixes run qualified read-only intake before creating a task
+branch, with or without factory mode. Intake assesses whether the issue has a
+clear, bounded fix and records the verdict in History. Accepted issues proceed
+with the recorded criteria. A qualified intake profile is required for automatic
+issue claims. When factory mode is off, intake uses the selected implementation
+model and instructions. Run the model-free `compact_worker qualify-roles`
+step after worker boundary qualification on each boot.
+
 Contexts, plans, role outputs, routing records and round decisions are immutable
 and bound to the owning run, selected connection, configuration, specification,
 candidate and protected worker identity. A model's narrative, `passed` boolean or

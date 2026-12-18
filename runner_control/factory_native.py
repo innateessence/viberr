@@ -3,27 +3,41 @@
 from .services import RunConflict
 from vibearr_runner import native_contract as contract
 from vibearr_runner.factory_contract import repair_limit, validate_role_intent
+from vibearr_runner.factory_delivery import factory_enabled
 from vibearr_runner.factory_roles import (
     retain_criteria,
     retain_requested_criteria,
     validate_context,
+    validate_issue_intake,
 )
 from vibearr_runner.native_sessions import NativeSession
 
 
-def settings(run):
-    selected = run.configuration_snapshot["effective"].get("factory", {})
-    if selected.get("enabled") is not True or selected.get("schema_version") != 1:
+def intake_only(run):
+    snapshot = run.configuration_snapshot
+    return snapshot.get("issue_intake_required") is True and not factory_enabled(
+        snapshot
+    )
+
+
+def settings(run, *, intake=False):
+    selected = run.configuration_snapshot.get("effective", {}).get("factory", {})
+    if selected.get("schema_version") != 1 or not (
+        factory_enabled(run.configuration_snapshot) or intake and intake_only(run)
+    ):
         raise RunConflict("Factory execution is not enabled in the frozen settings.")
     return selected
 
 
 def context_binding(run, document):
-    configuration = settings(run)
+    configuration = settings(run, intake=True)
     if "factory" not in document:
         raise RunConflict("Factory execution requires frozen role registrations.")
     validate_context(
-        document["factory"], document["runtime_binding_digest"], configuration
+        document["factory"],
+        document["runtime_binding_digest"],
+        configuration,
+        intake_only=intake_only(run),
     )
 
 
@@ -215,6 +229,20 @@ def plan_binding(run, document, ctx):
         )
 
 
+def intake_plan_binding(run, document, ctx):
+    intake = latest_artifact(run, ctx, "intake", round=1).document["payload"]
+    if intake["verdict"] != "accept":
+        raise RunConflict("Native implementation requires accepted issue intake.")
+    if document != validate_issue_intake(
+        {"id": str(ctx.pk), "digest": ctx.digest, "document": ctx.document},
+        intake,
+        intake_only=True,
+    ):
+        raise RunConflict(
+            "Native plan must retain the accepted intake scope and criteria."
+        )
+
+
 def dispatch_binding(run, value, ctx, policy):
     from .native_services import (
         all_intents,
@@ -224,13 +252,13 @@ def dispatch_binding(run, value, ctx, policy):
     )
     from vibearr_runner.native_conformance import validate_role_binding
 
-    configuration = settings(run)
     descriptor = validate_role_intent(value["data"]["factory"])
     if "specification_id" not in descriptor:
         raise RunConflict(
             "New factory dispatch requires its frozen specification binding."
         )
     role, round = descriptor["role"], descriptor["round"]
+    configuration = settings(run, intake=role == "intake")
     if round != value["attempt"] + 1:
         raise RunConflict("Factory round differs from its shared repair attempt.")
     context_binding(run, ctx.document)
@@ -372,7 +400,7 @@ def dispatch_binding(run, value, ctx, policy):
 def terminal_outcome(run, outcome):
     if outcome not in {"needs_info", "rejected"}:
         return
-    settings(run)
+    settings(run, intake=True)
     expected = "needs_info" if outcome == "needs_info" else "reject"
     intake = (
         run.factory_artifacts.filter(role="intake", context_id=run.context_reference)

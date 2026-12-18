@@ -69,14 +69,23 @@ class UnifiedQueueTests(TestCase):
         self.assertNotContains(response, "<script>context</script>")
 
     def test_default_claim_processes_both_sources_oldest_first(self):
-        first = self.claim({}).json()["item"]
-        self.assertEqual(first["id"], self.imported.pk)
-        self.assertEqual(first["source"], "github")
-        self.assertEqual(first["issue_number"], 7)
-        second = self.claim({}).json()["item"]
-        self.assertEqual(second["id"], self.manual.pk)
-        self.assertEqual(second["source"], "manual")
+        first = claim_next()
+        self.assertEqual(first.pk, self.imported.pk)
+        self.assertEqual(first.source, "github")
+        self.assertEqual(first.issue_number, 7)
+        second = claim_next()
+        self.assertEqual(second.pk, self.manual.pk)
+        self.assertEqual(second.source, "manual")
+        self.assertIsNone(claim_next())
+
+    def test_generic_http_claim_leaves_imported_work_for_native_intake(self):
+        claimed = self.claim({}).json()["item"]
+        self.assertEqual(claimed["id"], self.manual.pk)
+        self.assertEqual(claimed["source"], "manual")
         self.assertIsNone(self.claim({}).json()["item"])
+        self.imported.refresh_from_db()
+        self.assertEqual(self.imported.status, QueueItem.Status.QUEUED)
+        self.assertIsNone(self.imported.claim_token)
 
     def test_earlier_manual_work_is_claimed_before_later_issue(self):
         QueueItem.objects.filter(pk=self.imported.pk).update(status="succeeded")

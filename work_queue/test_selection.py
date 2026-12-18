@@ -1,21 +1,27 @@
 import hashlib
 from datetime import timedelta
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.core.exceptions import ValidationError
+from django.db import connection, transaction
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
 from projects.models import Project
+from runner_control.auth import token_digest
+from runner_control.models import Run, RunnerIdentity, RunEvidence
 
-from .github import GitHubAPIError, issue_data
-from .models import QueueItem
+from .github import GitHubAPIError, issue_data, read_issue
+from .models import IssueDecision, QueueItem
 from .services import (
     claim_item,
     claim_next,
     enqueue_item,
     import_issue,
+    reconcile_issue_selection,
     record_verified_merge,
     refresh_issue_for_launch,
     requeue_items,
@@ -176,6 +182,94 @@ class WorkSelectionTests(TestCase):
             [claim_next().pk for _ in range(3)], [high.pk, normal.pk, low.pk]
         )
 
+    def reconcile_selection(self, competing=None):
+        with transaction.atomic():
+            project = Project.objects.select_for_update().get(pk=self.project.pk)
+            reconcile_issue_selection(project, competing or {})
+
+    def test_base_selection_rules_take_precedence_over_work_in_progress(self):
+        self.issue(1, labels=["vibearr:hold", "duplicate"], assigned=True)
+        self.issue(2, author_id=77, assigned=True)
+        self.issue(3, body="Depends on: #4", assigned=True)
+        self.reconcile_selection({1: {8}, 2: {8}, 3: {8}})
+        for number, reason in ((1, "held"), (2, "author"), (3, "Missing dependency")):
+            item = QueueItem.objects.get(issue_number=number)
+            self.assertIn(reason, source_wait_reason(item))
+        self.assertFalse(IssueDecision.objects.exists())
+
+    def test_assigned_issue_without_dependencies_skips_dependency_graph_query(self):
+        item = self.issue(assigned=True)
+        with CaptureQueriesContext(connection) as queries:
+            self.assertIn("assigned", source_wait_reason(item))
+        self.assertFalse(any('"selection_error"' in query["sql"] for query in queries))
+
+    def test_explicit_labels_are_reconsidered_after_an_issue_edit(self):
+        for number, label in enumerate(("Duplicate", "question", "needs design"), 1):
+            self.issue(number, labels=[label])
+        self.reconcile_selection()
+        self.assertEqual(IssueDecision.objects.count(), 3)
+        self.assertIsNone(claim_next())
+        fixed = self.issue(2, labels=["bug"], revision="f" * 64)
+        self.reconcile_selection()
+        self.assertEqual(claim_next().pk, fixed.pk)
+        self.assertEqual(IssueDecision.objects.count(), 3)
+
+    def finish_attempt(self, number, outcome):
+        self.issue(number)
+        item = claim_next()
+        self.assertEqual(item.issue_number, number)
+        runner, _ = RunnerIdentity.objects.get_or_create(name="intake-history")
+        run = Run.objects.create(
+            runner=runner,
+            item=item,
+            state=Run.State.COMPLETED,
+            native_outcome=outcome,
+            source_snapshot=item.source_snapshot,
+            finished_at=timezone.now(),
+        )
+        QueueItem.objects.filter(pk=item.pk).update(status=QueueItem.Status.FAILED)
+        return run
+
+    def test_only_changed_unsettled_intake_attempts_are_reconsidered(self):
+        earlier = self.finish_attempt(1, "needs_info")
+        rejected = self.finish_attempt(2, "rejected")
+        failed = self.finish_attempt(3, "failed")
+        delivered = self.finish_attempt(4, "rejected")
+        RunEvidence.objects.create(
+            run=delivered, operation_id=uuid4(), kind="native_delivery", payload={}
+        )
+        self.reconcile_selection()
+        self.assertIsNone(claim_next())
+        for number in (1, 2, 3, 4):
+            self.issue(number, body="New reproduction", revision="e" * 64)
+        self.reconcile_selection({2: {9}})
+        self.assertEqual(claim_next().pk, earlier.item_id)
+        self.assertIsNone(claim_next())
+        self.reconcile_selection()
+        self.assertEqual(claim_next().pk, rejected.item_id)
+        self.assertIsNone(claim_next())
+        earlier.refresh_from_db()
+        self.assertEqual(earlier.source_snapshot["body"], "Acceptance: tests pass")
+        self.assertEqual(earlier.native_outcome, "needs_info")
+        for run in [failed, delivered]:
+            run.item.refresh_from_db()
+            self.assertEqual(run.item.status, QueueItem.Status.FAILED)
+
+    def test_retained_intake_revision_survives_document_purge(self):
+        run = self.finish_attempt(1, "needs_info")
+        snapshot = {
+            "purged": True,
+            "revision": run.source_snapshot["revision"],
+            "revision_version": 2,
+        }
+        Run.objects.filter(pk=run.pk).update(source_snapshot=snapshot)
+        QueueItem.objects.filter(pk=run.item_id).update(source_snapshot=snapshot)
+        self.reconcile_selection()
+        self.assertIsNone(claim_next())
+        self.issue(1, body="Clarified", revision="d" * 64, revision_version=2)
+        self.reconcile_selection()
+        self.assertEqual(claim_next().pk, run.item_id)
+
     def test_branch_template_is_frozen_and_retained_on_retry(self):
         item = self.issue(body="Branch: feat/example")
         claimed = claim_next()
@@ -225,6 +319,45 @@ class WorkSelectionTests(TestCase):
             refresh_issue_for_launch(
                 item_id=item.pk, claim_token=item.claim_token, token="test"
             )
+
+    def test_fresh_competition_is_discarded_when_repository_namespace_changes(self):
+        fresh = source_issue()
+        import_issue(project=self.project, **fresh)
+        claimed = claim_next()
+        runner = RunnerIdentity.objects.create(name="rename-check")
+        run = Run.objects.create(
+            item=claimed,
+            runner=runner,
+            state=Run.State.ACTIVE,
+            active_slot=1,
+            claim_digest=token_digest(str(claimed.claim_token)),
+            configuration_snapshot={"issue_intake_required": True},
+        )
+        renamed = source_repository(
+            repository_url="https://github.com/owner/renamed.git"
+        )
+        with (
+            patch("runner_control.native_services.native_policy"),
+            patch(
+                "work_queue.github.repository_metadata",
+                side_effect=[source_repository(), renamed],
+            ),
+            patch("work_queue.github.read_issue", return_value=fresh),
+            patch("work_queue.github.open_pull_references", return_value={1: {9}}),
+        ):
+            with self.assertRaisesMessage(GitHubAPIError, "namespace changed"):
+                refresh_issue_for_launch(
+                    item_id=claimed.pk,
+                    claim_token=claimed.claim_token,
+                    token="test",
+                    runner=runner,
+                    run_id=run.pk,
+                    mode="initial",
+                )
+        claimed.refresh_from_db()
+        self.assertEqual(claimed.competing_pulls, [])
+        self.assertNotIn("comments", claimed.source_snapshot)
+        self.assertFalse(IssueDecision.objects.exists())
 
     def test_stale_claim_cannot_refresh_context(self):
         self.issue()
@@ -568,6 +701,22 @@ class SourceMetadataTests(TestCase):
 
 
 class FreshRepositoryAuthorityTests(TestCase):
+    @patch("work_queue.github.github_read")
+    def test_fresh_issue_requires_complete_assignee_evidence(self, read):
+        project = selected_project()
+        raw = dict(source_issue(), id=1001, user={"id": 42, "login": "owner"})
+        read.return_value = (raw, {})
+        with self.assertRaises(GitHubAPIError):
+            read_issue(project, 1, "test", repository=source_repository())
+        read.return_value = (dict(raw, assignees=[]), {})
+        self.assertFalse(
+            read_issue(project, 1, "test", repository=source_repository())["assigned"]
+        )
+        read.return_value = (dict(raw, assignees=[{"id": 12}]), {})
+        self.assertTrue(
+            read_issue(project, 1, "test", repository=source_repository())["assigned"]
+        )
+
     def test_real_repository_response_transfer_is_applied_before_permission(self):
         project = selected_project()
         now = timezone.now().isoformat()
@@ -579,6 +728,7 @@ class FreshRepositoryAuthorityTests(TestCase):
             state="open",
             user={"id": 42, "login": "former-owner"},
             labels=[],
+            assignees=[],
             created_at=now,
             updated_at=now,
         )

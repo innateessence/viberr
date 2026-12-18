@@ -6,8 +6,10 @@ from django.db import transaction
 
 from credentials.redaction import redact_run_payload, redact_selected_payload
 from credentials.references import configuration_credential_ids, snapshot_credential_ids
+from work_queue.models import QueueItem
 
 from .services import redact_payload
+from .factory_native import intake_only
 from .factory_presentation import factory_summary, publication_summary
 
 REDACTION_UNAVAILABLE = (
@@ -69,6 +71,20 @@ def present_configuration_payload(
 
 def present_run(run):
     safe = copy(run)
+    title = "Empty queue"
+    if run.item_id:
+        if (
+            run.source_snapshot.get("purged") is True
+            and run.item.source == QueueItem.Source.GITHUB
+        ):
+            number = run.source_snapshot.get("issue_number") or run.item.issue_number
+            title = (
+                f"Issue #{number}"
+                if type(number) is int and number > 0
+                else "GitHub issue"
+            )
+        else:
+            title = run.source_snapshot.get("title") or run.item.title
     fields = (
         "wait_reason",
         "error_summary",
@@ -78,11 +94,7 @@ def present_run(run):
         "native_outcome",
     )
     payload = [
-        (
-            (run.source_snapshot.get("title") or run.item.title)
-            if run.item_id
-            else "Empty queue"
-        ),
+        title,
         *[getattr(run, field) for field in fields],
         run.runner.name,
         getattr(run, "_factory_documents", []),
@@ -101,11 +113,17 @@ def present_run(run):
         safe.item.title = data[0] if data is not None else "Saved content unavailable"
     safe.runner = copy(run.runner)
     safe.runner.name = data[len(fields) + 1] if data is not None else "Runner"
+    required_intake = intake_only(run)
     safe.factory = (
-        factory_summary(data[len(fields) + 2], data[len(fields) + 4])
+        factory_summary(
+            data[len(fields) + 2],
+            data[len(fields) + 4],
+            intake_context=run.context_reference if required_intake else None,
+        )
         if data is not None
         else {
             "present": bool(getattr(run, "_factory_documents", [])),
+            "intake_only": required_intake,
             "unavailable": True,
             "ready": False,
         }

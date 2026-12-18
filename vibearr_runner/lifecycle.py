@@ -14,6 +14,7 @@ class Lifecycle:
         self.workspaces = workspace_manager or WorkspaceManager(
             journal.directory / "workspaces"
         )
+        self.claim_manual_only = False
 
     def native_engine(self):
         if not hasattr(self, "_native_engine"):
@@ -29,6 +30,7 @@ class Lifecycle:
             engine = self.native_engine()
             allowed = engine.ready(configuration, state)
             self.claim_project_ids = engine.ready_projects
+            self.claim_manual_only = engine.preflight.manual_only
             return allowed
         except (ImportError, OSError, ValueError) as exc:
             state["native_readiness_error"] = str(exc)[:500]

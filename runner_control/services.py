@@ -76,7 +76,11 @@ def verify_active(run, claim_token, *, allow_cancellation=False):
 
 
 @transaction.atomic
-def claim_run(*, runner, run_id, configuration_revision="", project_ids=None):
+def claim_run(
+    *, runner, run_id, configuration_revision="", project_ids=None, manual_only=False
+):
+    if type(manual_only) is not bool:
+        raise ValidationError({"manual_only": "Use a boolean manual-only selector."})
     lock_controller(runner)
     previous = Run.objects.filter(pk=run_id).first()
     if previous is not None:
@@ -99,6 +103,8 @@ def claim_run(*, runner, run_id, configuration_revision="", project_ids=None):
     skipped_projects = set()
     while True:
         eligible = claimable_items()
+        if manual_only:
+            eligible = eligible.filter(source=QueueItem.Source.MANUAL)
         if project_ids is not None:
             eligible = eligible.filter(project_id__in=project_ids)
         candidate = (
@@ -129,6 +135,19 @@ def claim_run(*, runner, run_id, configuration_revision="", project_ids=None):
         item = claim_item(candidate, execution_ref=f"runner:{run_id}")
         if item is None:
             continue
+        if (
+            item.source == QueueItem.Source.GITHUB
+            and snapshot.get("execution_kind") == "native"
+        ):
+            snapshot = {**snapshot, "issue_intake_required": True}
+            effective = deepcopy(snapshot["effective"])
+            factory = effective["factory"]
+            if factory.get("enabled") is not True:
+                factory["roles"]["intake"] = {
+                    "model": effective["implementation_model"],
+                    "instructions": effective["implementation_instructions"],
+                }
+                snapshot["effective"] = effective
         return Run.objects.create(
             id=run_id,
             runner=runner,

@@ -1,30 +1,41 @@
 """Owned API checks for pre-plan factory sessions and immutable specifications."""
 
 import copy
+import json
+from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
 
 from vibearr_runner.test_factory_spec_sessions import BASE_ROLES, RoleExecutor
+from credentials.models import APISettings
 from credentials.test_models import TEST_KEY
 from vibearr_executor.artifacts import digest, pack
 from vibearr_runner import native_contract as contract
-from vibearr_runner.factory_roles import freeze_context
+from vibearr_runner.factory_roles import freeze_context, validate_issue_intake
 from vibearr_runner.factory_routing import route
 from vibearr_runner.native_codex import CODEX_VERSION
 from vibearr_runner.native_sessions import NativeSession
+from work_queue.github import issue_revision
 from work_queue.models import QueueItem
-from work_queue.services import refresh_issue_for_launch
+from work_queue.services import enqueue_item, import_issue, refresh_issue_for_launch
+from work_queue.tasks import import_auto_issues
+from work_queue.test_selection import source_issue
 
 from . import test_native_protocol as native_fixture
 from . import test_factory_artifacts as artifact_fixture
 from .factory_native import candidate_binding, require_artifact_binding
 from .factory_services import save_artifact
+from .configuration import configuration_document
 from .native_services import selected_account, update_status
 from .plan_services import save_context, save_plan
-from .services import RunConflict, finish_run
+from .retention import acknowledge, purge_run
+from .services import RunConflict, claim_run, finish_run
+from .settings_models import ProjectRunnerSettings
 
 
 class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
@@ -75,7 +86,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
         self.run.refresh_from_db()
         self.item.refresh_from_db()
 
-    def context_document(self):
+    def context_document(self, *, intake_only=False):
         return contract.context_document(
             run_id=str(self.run.pk),
             source=self.run.source_snapshot,
@@ -94,7 +105,11 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
             validation_profile=self.profile,
             runtime_binding_digest="e" * 64,
             acceptance_criteria=[self.criterion],
-            factory=freeze_context(self.configuration, self.executor.capabilities()),
+            factory=freeze_context(
+                self.configuration,
+                self.executor.capabilities(),
+                intake_only=intake_only,
+            ),
         )
 
     def save_context(self, document=None):
@@ -144,7 +159,10 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
             "deadline": self.deadline,
             "network_hosts": list(profile.network_hosts),
         }
-        account = {**selected_account(self.run), "model": "role-model"}
+        account = {
+            **selected_account(self.run),
+            "model": self.configuration["roles"][role]["model"],
+        }
         session = NativeSession(
             "codex",
             CODEX_VERSION,
@@ -223,7 +241,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
         )
         return self.workspace_entry
 
-    def complete_role(self, role, payload, *, specification=None, workspace=None):
+    def record_role(self, role, *, specification=None, workspace=None):
         intent = self.write(
             "native_intent",
             self.role_intent(role, specification=specification, workspace=workspace),
@@ -249,12 +267,24 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 },
             ),
         )
+        return intent, result
+
+    def complete_role(self, role, payload, *, specification=None, workspace=None):
+        intent, result = self.record_role(
+            role, specification=specification, workspace=workspace
+        )
         if workspace:
             return self.save_candidate_artifact(
                 role, payload, intent=intent, result=result
             )
+        return self.save_role_document(
+            self.bootstrap_artifact(role, payload, intent, result)
+        )
+
+    def bootstrap_artifact(self, role, payload, intent, result):
+        session = NativeSession.from_data(intent.payload["data"]["session"])
         receipt = result.payload["receipt"]
-        document = {
+        return {
             "schema_version": 1,
             "run_id": str(self.run.pk),
             "operation_id": str(uuid4()),
@@ -286,6 +316,8 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 "ended_at": receipt["ended_at"],
             },
         }
+
+    def save_role_document(self, document):
         return save_artifact(
             runner=self.runner,
             run_id=self.run.pk,
@@ -571,6 +603,19 @@ class FactoryNativeTests(FactoryNativeFixture, TestCase):
             "error_summary": "What result should be returned?",
         }
         completed = finish_run(**result)
+        history = self.client.get(reverse("runner_plan_history"))
+        self.assertContains(
+            history,
+            '<span class="status-pill status-failed">Needs information</span>',
+            html=True,
+        )
+        self.assertNotContains(history, "needs_info")
+        detail = self.client.get(reverse("runner_plan_detail", args=[completed.pk]))
+        self.assertContains(detail, "Intake decision")
+        self.assertContains(detail, self.intake["rationale"])
+        self.assertContains(
+            detail, "<li>What result should be returned?</li>", html=True
+        )
         self.run.factory_artifacts.all()._raw_delete("default")
         retried = finish_run(**result)
         self.assertEqual(retried.pk, completed.pk)
@@ -601,6 +646,433 @@ class FactoryNativeTests(FactoryNativeFixture, TestCase):
         )
         with self.assertRaisesMessage(RunConflict, "Only a factory builder"):
             self.write("native_workspace", document)
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class IssueIntakeTests(FactoryNativeFixture, TestCase):
+    def setUp(self):
+        super().setUp()
+        finish_run(
+            runner=self.runner,
+            run_id=self.run.pk,
+            claim_token=self.claim,
+            status=QueueItem.Status.FAILED,
+        )
+        self.project.monitored = self.project.fix_issues = True
+        self.project.enabled_at = timezone.now() - timedelta(days=1)
+        self.project.save()
+        self.fresh_issue = source_issue(
+            author_id=456, labels=["vibearr:priority-high"], revision_version=2
+        )
+        import_issue(project=self.project, repository_id=123, **self.fresh_issue)
+        self.intake["criteria"].append(
+            {
+                "id": "specific",
+                "description": "Add a regression test for the reported failure.",
+            }
+        )
+
+    def claim_issue(self, *, full_factory=False):
+        ProjectRunnerSettings.objects.create(
+            project=self.project,
+            overrides={
+                "implementation_instructions": {
+                    "mode": "replace",
+                    "value": "Use the configured implementation instructions.",
+                },
+                "factory": {
+                    "mode": "replace",
+                    "value": {
+                        "enabled": full_factory,
+                        "roles": {
+                            "intake": {
+                                "model": "gpt-5.5",
+                                "instructions": "Use the configured factory instructions.",
+                            }
+                        },
+                    },
+                },
+            },
+        )
+        self.run = claim_run(
+            runner=self.runner,
+            run_id=uuid4(),
+            configuration_revision=configuration_document()["revision"],
+        )
+        self.item = self.run.item
+        self.claim = self.item.claim_token
+        self.configuration = self.run.configuration_snapshot["effective"]["factory"]
+        self.observation = {
+            "repository_id": 123,
+            "owner_id": 456,
+            "repository_url": self.project.repository_url,
+            "default_branch": "main",
+        }
+        with (
+            patch(
+                "work_queue.github.repository_metadata", return_value=self.observation
+            ),
+            patch("work_queue.github.read_issue", return_value=self.fresh_issue),
+            patch("work_queue.github.issue_comments", return_value=[]),
+            patch("work_queue.github.open_pull_references", return_value={}),
+        ):
+            response = self.post(
+                "runner_refresh_source",
+                {"claim_token": str(self.claim), "mode": "initial"},
+            )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.run.refresh_from_db()
+        self.item.refresh_from_db()
+
+    def ordinary_plan(self, *, criteria=None, approach=None):
+        plan = validate_issue_intake(
+            {
+                "id": str(self.context.pk),
+                "digest": self.context.digest,
+                "document": self.context.document,
+            },
+            self.intake,
+            intake_only=True,
+        )
+        if criteria is not None:
+            plan["acceptance_criteria"] = criteria
+        if approach is not None:
+            plan["approach"] = approach
+        return plan
+
+    def test_manual_only_candidates_and_claims_exclude_github_issues(self):
+        url = reverse("runner_candidates")
+        self.assertEqual(self.client.get(url).json()["project_ids"], [self.project.pk])
+        self.assertEqual(
+            self.client.get(url, {"manual_only": "true"}).json()["project_ids"], []
+        )
+        invalid = self.client.get(url, {"manual_only": "unknown"})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(set(invalid.json()), {"errors"})
+        manual = enqueue_item(
+            project=self.project, title="Manual work", instructions="Review logs."
+        )
+        self.assertEqual(
+            self.client.get(url, {"manual_only": "true"}).json()["project_ids"],
+            [self.project.pk],
+        )
+        claim_data = {
+            "run_id": str(uuid4()),
+            "project_ids": [self.project.pk],
+            "configuration_revision": configuration_document()["revision"],
+        }
+        invalid = self.client.post(
+            reverse("runner_claim"),
+            json.dumps({**claim_data, "manual_only": "true"}),
+            content_type="application/json",
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(set(invalid.json()), {"errors"})
+        claim = self.client.post(
+            reverse("runner_claim"),
+            json.dumps({**claim_data, "manual_only": True}),
+            content_type="application/json",
+        )
+        self.assertEqual(claim.status_code, 200, claim.content)
+        self.assertEqual(claim.json()["run"]["item_id"], manual.pk)
+        self.assertNotIn(
+            "issue_intake_required", claim.json()["run"]["configuration_snapshot"]
+        )
+
+    def test_ordinary_claim_requires_exact_intake_profile(self):
+        self.claim_issue()
+        self.assertIs(self.run.configuration_snapshot["issue_intake_required"], True)
+        replay = claim_run(runner=self.runner, run_id=self.run.pk, manual_only=True)
+        self.assertEqual(replay.configuration_snapshot, self.run.configuration_snapshot)
+        full_profiles = self.context_document()
+        with self.assertRaises(ValidationError):
+            self.save_context(full_profiles)
+        del full_profiles["factory"]
+        with self.assertRaisesMessage(RunConflict, "frozen role registrations"):
+            self.save_context(full_profiles)
+        context = self.save_context(self.context_document(intake_only=True))
+        self.assertEqual(set(context.document["factory"]["profiles"]), {"intake"})
+
+    def test_confirmed_intake_allows_only_scoped_ordinary_build(self):
+        self.claim_issue()
+        self.save_context(self.context_document(intake_only=True))
+        with self.assertRaisesMessage(RunConflict, "plan artifact before dispatch"):
+            self.write("native_intent", self.ordinary_intent())
+        with self.assertRaisesMessage(RunConflict, "Factory execution is not enabled"):
+            self.write("native_intent", self.role_intent("specification"))
+        frozen_intake = self.configuration["roles"]["intake"]
+        self.assertEqual(
+            frozen_intake,
+            {
+                "model": "implementation-model",
+                "instructions": "Use the configured implementation instructions.",
+            },
+        )
+        dormant = self.role_intent()
+        dormant["data"]["session"]["account"]["model"] = "gpt-5.5"
+        with self.assertRaisesMessage(
+            RunConflict, "frozen role/account/worker binding"
+        ):
+            self.write("native_intent", dormant)
+        accepted = self.complete_role("intake", self.intake)
+        self.assertEqual(
+            accepted.document["execution"]["model"], "implementation-model"
+        )
+        with self.assertRaisesMessage(
+            RunConflict, "accepted intake scope and criteria"
+        ):
+            self.save_plan(self.ordinary_plan(criteria=[self.criterion]))
+        with self.assertRaisesMessage(
+            RunConflict, "accepted intake scope and criteria"
+        ):
+            self.save_plan(self.ordinary_plan(approach="Build a different feature."))
+        plan = self.save_plan(self.ordinary_plan())
+        self.assertEqual(
+            plan.document["acceptance_criteria"],
+            [self.criterion, "Add a regression test for the reported failure."],
+        )
+        builder = self.write("native_intent", self.ordinary_intent())
+        self.assertEqual(builder.payload["attempt"], 0)
+        self.assertNotIn("factory", builder.payload["data"])
+
+    def test_issue_source_refresh_requires_mode_and_blocks_new_competing_work(self):
+        self.claim_issue()
+        without_mode = self.post(
+            "runner_refresh_source", {"claim_token": str(self.claim)}
+        )
+        self.assertEqual(without_mode.status_code, 400)
+        self.assertEqual(set(without_mode.json()), {"errors"})
+        self.save_context(self.context_document(intake_only=True))
+        self.complete_role("intake", self.intake)
+        self.save_plan(self.ordinary_plan())
+        builder = self.write("native_intent", self.ordinary_intent())
+        with (
+            patch(
+                "work_queue.github.repository_metadata", return_value=self.observation
+            ),
+            patch("work_queue.github.read_issue", return_value=self.fresh_issue),
+            patch(
+                "work_queue.github.open_pull_references",
+                return_value={self.item.issue_number: {14}},
+            ),
+        ):
+            response = self.post(
+                "runner_refresh_source",
+                {"claim_token": str(self.claim), "mode": "continuation"},
+            )
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("#14", str(response.json()))
+        with self.assertRaisesMessage(RunConflict, "#14"):
+            self.write("native_intent", self.ordinary_intent())
+        replay = self.write(
+            "native_intent", builder.payload, operation_id=builder.operation_id
+        )
+        self.assertEqual(replay.pk, builder.pk)
+
+    def test_accepted_intake_must_retain_requested_and_fit_native_plan_criteria(self):
+        self.claim_issue()
+        self.save_context(self.context_document(intake_only=True))
+        intent, result = self.record_role("intake")
+        for criteria, message in (
+            (["Unrelated criterion"], "frozen requested criteria"),
+            ([self.criterion, "a" * 4001], "bounded"),
+            (
+                [self.criterion, *[f"Criterion {index}" for index in range(64)]],
+                "acceptance criteria",
+            ),
+        ):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesMessage(ValidationError, message),
+            ):
+                payload = {**self.intake, "criteria": criteria}
+                self.save_role_document(
+                    self.bootstrap_artifact("intake", payload, intent, result)
+                )
+        self.assertFalse(self.run.factory_artifacts.exists())
+
+    def test_forged_or_replayed_receipt_cannot_authorize_issue_build(self):
+        self.claim_issue()
+        self.save_context(self.context_document(intake_only=True))
+        intent, result = self.record_role("intake")
+        document = self.bootstrap_artifact("intake", self.intake, intent, result)
+        with self.assertRaisesMessage(RunConflict, "immutable intake artifact"):
+            self.save_plan(self.ordinary_plan())
+        forged = copy.deepcopy(document)
+        forged["execution"]["prompt_digest"] = "2" * 64
+        with self.assertRaisesMessage(RunConflict, "registered role dispatch"):
+            self.save_role_document(forged)
+        forged["execution"]["result_id"] = str(uuid4())
+        with self.assertRaisesMessage(RunConflict, "saved native evidence"):
+            self.save_role_document(forged)
+        saved = self.save_role_document(document)
+        self.assertEqual(self.save_role_document(document).pk, saved.pk)
+        with self.assertRaisesMessage(RunConflict, "already has an immutable result"):
+            self.save_role_document({**document, "operation_id": str(uuid4())})
+        self.save_plan(self.ordinary_plan())
+        replay = self.ordinary_intent()
+        replay["data"]["session"]["manifest"]["operation_id"] = document["execution"][
+            "operation_id"
+        ]
+        with self.assertRaisesMessage(
+            RunConflict, "operation identity was already registered"
+        ):
+            self.write("native_intent", replay)
+
+    def test_declined_issue_has_no_builder_and_retains_its_revision(self):
+        self.claim_issue()
+        self.save_context(self.context_document(intake_only=True))
+        reason = "This is a duplicate of an existing request. <script>ignored</script>"
+        terminal = {
+            "runner": self.runner,
+            "run_id": self.run.pk,
+            "claim_token": self.claim,
+            "status": QueueItem.Status.FAILED,
+            "outcome": "rejected",
+        }
+        with self.assertRaisesMessage(RunConflict, "actual intake verdict"):
+            finish_run(**terminal)
+        self.complete_role(
+            "intake", {**self.intake, "verdict": "reject", "rationale": reason}
+        )
+        with self.assertRaisesMessage(RunConflict, "requires accepted issue intake"):
+            self.save_plan(self.ordinary_plan())
+        with self.assertRaisesMessage(RunConflict, "before releasing ownership"):
+            finish_run(**terminal)
+        self.terminate()
+        finished = finish_run(**terminal)
+        self.assertEqual(finished.native_outcome, "rejected")
+        self.assertEqual(self.run.evidence.filter(kind="native_intent").count(), 1)
+        self.assertFalse(self.run.plans.exists())
+        history = self.client.get(reverse("runner_plan_history"))
+        self.assertContains(
+            history,
+            '<span class="status-pill status-failed">Rejected</span>',
+            html=True,
+        )
+        self.assertNotContains(history, "Issue intake · Rejected")
+        detail = self.client.get(reverse("runner_plan_detail", args=[finished.pk]))
+        self.assertContains(detail, "Intake decision")
+        self.assertContains(detail, "&lt;script&gt;ignored&lt;/script&gt;")
+        self.assertNotContains(detail, "<script>ignored</script>")
+        acknowledge(self.runner, finished.pk, self.claim, finished.finish_digest)
+        purge_run(finished.pk, timezone.now() + timedelta(days=3650))
+        finished.refresh_from_db()
+        self.assertEqual(
+            finished.source_snapshot,
+            {
+                "purged": True,
+                "digest": contract.digest(self.run.source_snapshot),
+                "revision": self.fresh_issue["revision"],
+                "revision_version": 2,
+            },
+        )
+
+    def test_full_factory_claim_still_needs_specification(self):
+        self.claim_issue(full_factory=True)
+        self.assertIs(self.run.configuration_snapshot["issue_intake_required"], True)
+        with self.assertRaises(ValidationError):
+            self.save_context(self.context_document(intake_only=True))
+        self.save_context()
+        intent, result = self.record_role("intake")
+        with self.assertRaisesMessage(ValidationError, "frozen requested criteria"):
+            self.save_role_document(
+                self.bootstrap_artifact(
+                    "intake",
+                    {**self.intake, "criteria": ["Other work"]},
+                    intent,
+                    result,
+                )
+            )
+        accepted = self.save_role_document(
+            self.bootstrap_artifact("intake", self.intake, intent, result)
+        )
+        self.assertEqual(accepted.document["execution"]["model"], "gpt-5.5")
+        with self.assertRaisesMessage(RunConflict, "immutable specification artifact"):
+            self.save_plan(self.ordinary_plan())
+
+    def test_legacy_intake_reconsiders_actual_changes_after_purge_and_revision_upgrade(
+        self,
+    ):
+        self.fresh_issue.pop("revision_version")
+        import_issue(project=self.project, repository_id=123, **self.fresh_issue)
+        self.claim_issue(full_factory=True)
+        self.run.configuration_snapshot.pop("issue_intake_required")
+        self.run.save(update_fields=["configuration_snapshot"])
+        self.save_context()
+        self.complete_role("intake", {**self.intake, "verdict": "reject"})
+        self.terminate()
+        finished = finish_run(
+            runner=self.runner,
+            run_id=self.run.pk,
+            claim_token=self.claim,
+            status=QueueItem.Status.FAILED,
+            outcome="rejected",
+        )
+        acknowledge(self.runner, finished.pk, self.claim, finished.finish_digest)
+        purge_run(finished.pk, timezone.now() + timedelta(days=3650))
+        finished.refresh_from_db()
+        unchanged = {
+            **self.fresh_issue,
+            "revision_version": 2,
+            "revision": issue_revision(self.fresh_issue),
+        }
+        self.assertEqual(
+            finished.source_snapshot["revision"], self.fresh_issue["revision"]
+        )
+        self.assertEqual(
+            finished.source_snapshot["normalized_revision"], unchanged["revision"]
+        )
+        self.assertNotIn("metadata", finished.source_snapshot)
+
+        APISettings.objects.update_or_create(
+            pk=1, defaults={"github_credential": self.github}
+        )
+        revised = {
+            **unchanged,
+            "title": "Revised GitHub issue title",
+            "body": "New reproduction and expected behavior.",
+        }
+        revised["revision"] = issue_revision(revised)
+        with patch(
+            "work_queue.tasks.repository_metadata", return_value=self.observation
+        ):
+            for issue, status in (
+                (unchanged, QueueItem.Status.FAILED),
+                (revised, QueueItem.Status.QUEUED),
+            ):
+                with (
+                    self.subTest(status=status),
+                    patch("work_queue.tasks.repository_issues", return_value=[issue]),
+                ):
+                    sync = import_auto_issues()
+                    self.assertEqual(sync["projects"], 1, sync)
+                    self.assertEqual(sync["failed"], 0, sync)
+                    self.item.refresh_from_db()
+                    self.assertEqual(self.item.status, status)
+        self.assertEqual(self.item.runs.get().native_outcome, "rejected")
+        self.assertEqual(self.item.title, revised["title"])
+        detail_url = reverse("runner_plan_detail", args=[finished.pk])
+        label = f"Issue #{self.item.issue_number}"
+        history = self.client.get(reverse("runner_plan_history"))
+        self.assertContains(
+            history, f'<a class="cell-title" href="{detail_url}">{label}</a>', html=True
+        )
+        self.assertNotContains(history, revised["title"])
+        detail = self.client.get(detail_url)
+        self.assertContains(detail, f"<h1>{label}</h1>", html=True)
+        self.assertNotContains(detail, revised["title"])
+
+    def test_in_flight_github_claim_keeps_its_frozen_ordinary_contract(self):
+        self.claim_issue()
+        self.run.configuration_snapshot.pop("issue_intake_required")
+        self.run.save(update_fields=["configuration_snapshot"])
+        document = self.context_document(intake_only=True)
+        del document["factory"]
+        self.save_context(document)
+        self.save_plan(self.ordinary_plan(criteria=[self.criterion]))
+        self.write("native_intent", self.ordinary_intent())
+        self.assertFalse(self.run.factory_artifacts.exists())
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)

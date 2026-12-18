@@ -1,4 +1,5 @@
 from datetime import timedelta
+import re
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError
@@ -11,6 +12,7 @@ from .models import ContextSnapshot, PlanVersion, Run, RunRetention
 from .services import RunConflict, lock_controller, owned_run
 from .configuration import runner_settings
 from vibearr_runner.native_contract import ARTIFACT_KINDS, digest
+from work_queue.services import normalized_issue_revision
 
 PRESERVED_EVIDENCE = {
     "verified_delivery",
@@ -200,6 +202,22 @@ def purge_run(run_id, now=None):
                     for field in ("repository_id", "issue_number"):
                         if type(original.get(field)) is int:
                             tombstone[field] = original[field]
+                elif run.native_outcome in {"needs_info", "rejected"}:
+                    revision = original.get("revision")
+                    if isinstance(revision, str) and re.fullmatch(
+                        r"[a-f0-9]{64}", revision
+                    ):
+                        tombstone["revision"] = revision
+                        metadata = original.get("metadata")
+                        if (
+                            isinstance(metadata, dict)
+                            and metadata.get("revision_version") == 2
+                        ):
+                            tombstone["revision_version"] = 2
+                        else:
+                            normalized_revision = normalized_issue_revision(original)
+                            if normalized_revision:
+                                tombstone["normalized_revision"] = normalized_revision
                 Run.objects.filter(pk=run.pk).update(source_snapshot=tombstone)
                 from work_queue.models import QueueItem
 

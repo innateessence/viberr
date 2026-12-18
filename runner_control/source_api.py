@@ -1,3 +1,4 @@
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.debug import sensitive_variables
@@ -35,6 +36,13 @@ def refresh_source(request, run_id):
             lock_controller(request.runner_identity)
             run = owned_run(request.runner_identity, run_id)
             verify_active(run, claim_token)
+            if (
+                mode is None
+                and run.configuration_snapshot.get("issue_intake_required") is True
+            ):
+                raise ValidationError(
+                    {"mode": "Choose initial or continuation source mode."}
+                )
         token = ""
         if run.item.source == "github" or mode is not None:
             selection = dict(

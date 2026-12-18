@@ -73,7 +73,7 @@ def enqueue(request):
 def claim(request):
     data = read_body(request, ["execution_ref"])
     execution_ref = string_field(data, "execution_ref", max_length=200)
-    item = claim_next(execution_ref=execution_ref)
+    item = claim_next(execution_ref=execution_ref, source=QueueItem.Source.MANUAL)
     if item is None:
         return JsonResponse({"item": None})
     return JsonResponse({"item": item_data(item, include_claim=True)})

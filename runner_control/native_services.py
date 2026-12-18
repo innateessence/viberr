@@ -11,16 +11,20 @@ from credentials.redaction import redact_run_payload
 from projects.models import Project
 from vibearr_runner import native_contract as contract
 from vibearr_runner.factory_contract import repair_limit
+from vibearr_runner.factory_delivery import factory_enabled
 from vibearr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import (
+    check_competing_work,
     claimable_items,
+    issue_work_wait_reason,
     native_delivery_exists,
     reset_retry_item,
     source_wait_reason,
 )
 
 from .configuration import configuration_document
+from .factory_native import intake_only
 from .models import Run
 from .services import RunConflict, lock_controller, owned_run, verify_active
 
@@ -219,7 +223,7 @@ def authorize(run, document=None):
 
 
 @transaction.atomic
-def candidates(runner):
+def candidates(runner, *, manual_only=False):
     lock_controller(runner)
     document = configuration_document(runner)
     if not document["global"]["enabled"] or document["global"]["paused"]:
@@ -231,13 +235,10 @@ def candidates(runner):
     valid = {
         entry["project_id"] for entry in document["projects"] if not entry["errors"]
     }
-    project_ids = sorted(
-        set(
-            claimable_items()
-            .filter(project_id__in=valid)
-            .values_list("project_id", flat=True)
-        )
-    )
+    eligible = claimable_items().filter(project_id__in=valid)
+    if manual_only:
+        eligible = eligible.filter(source=QueueItem.Source.MANUAL)
+    project_ids = sorted(set(eligible.values_list("project_id", flat=True)))
     return {
         "schema_version": 1,
         "configuration_revision": document["revision"],
@@ -370,16 +371,22 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
     policy = native_policy(run)
     if document["validation_profile"]["profile_id"] != policy.validation_profile:
         raise RunConflict("Native context selected a different validation recipe.")
-    factory_enabled = (
-        run.configuration_snapshot["effective"].get("factory", {}).get("enabled")
-    )
-    if factory_enabled:
+    full_factory = factory_enabled(run.configuration_snapshot)
+    required_intake = intake_only(run)
+    if full_factory or required_intake:
         from .factory_native import context_binding
 
         context_binding(run, document)
     elif "factory" in document:
         raise RunConflict("Disabled factory execution cannot register role profiles.")
-    if registered(run):
+    has_dispatch = registered(run)
+    if "factory_generation" in document and not (full_factory and has_dispatch):
+        raise RunConflict(
+            "Only a dispatched factory context can claim a prior generation."
+        )
+    if has_dispatch:
+        if required_intake:
+            raise RunConflict("A dispatched issue intake context is immutable.")
         require_termination(run)
         previous = latest_context(run)
         for key in ("source", "policy_digest", "account", "validation_profile"):
@@ -387,12 +394,10 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
                 raise RunConflict(
                     "An active native attempt cannot rewrite frozen instructions/policy."
                 )
-        if factory_enabled:
+        if full_factory:
             from .factory_native import generation_binding
 
             generation_binding(run, document, previous)
-    elif "factory_generation" in document:
-        raise RunConflict("Initial factory context cannot claim a prior generation.")
     if not run.item.base_branch:
         QueueItem.objects.filter(pk=run.item_id, base_branch="").update(
             base_branch=resolved_base_branch
@@ -409,7 +414,7 @@ def validate_plan_binding(run, value, ctx):
         or document["context_digest"] != ctx.digest
     ):
         raise RunConflict("Native plan must reference the current immutable context.")
-    if "factory" in ctx.document:
+    if factory_enabled(run.configuration_snapshot):
         from .factory_native import plan_binding
 
         plan_binding(run, document, ctx)
@@ -417,6 +422,10 @@ def validate_plan_binding(run, value, ctx):
         raise RunConflict(
             "Ordinary native context cannot claim a factory specification."
         )
+    elif intake_only(run):
+        from .factory_native import intake_plan_binding
+
+        intake_plan_binding(run, document, ctx)
     elif document["acceptance_criteria"] != ctx.document["acceptance_criteria"]:
         raise RunConflict("Native plan must retain the frozen acceptance criteria.")
     return document
@@ -424,6 +433,16 @@ def validate_plan_binding(run, value, ctx):
 
 def all_intents(run):
     return list(run.evidence.filter(kind="native_intent"))
+
+
+def require_unused_operations(run, value):
+    existing = {
+        operation
+        for entry in all_intents(run)
+        for operation in contract.intent_operations(entry.payload)
+    }
+    if set(contract.intent_operations(value)) & existing:
+        raise RunConflict("Native operation identity was already registered.")
 
 
 def resolved(run):
@@ -592,22 +611,29 @@ def validate_intent_binding(run, value, operation_id=None):
     if plan is None and not before_plan:
         raise RunConflict("Save a native plan artifact before dispatch.")
     if plan is not None:
-        contract.validate_plan(plan.document)
+        if intake_only(run):
+            validate_plan_binding(run, plan.document, ctx)
+        else:
+            contract.validate_plan(plan.document)
     policy = authorize(run)
     if value["policy_digest"] != policy.digest or value["attempt"] > repair_limit(
         run.configuration_snapshot, policy.repair_limit
     ):
         raise RunConflict("Native dispatch exceeds its frozen policy/repair limit.")
     kind, data = value["kind"], value["data"]
-    factory_enabled = (
-        run.configuration_snapshot["effective"].get("factory", {}).get("enabled")
-    )
-    if kind == "agent" and (factory is not None or factory_enabled):
+    if kind == "agent" and check_competing_work(run):
+        reason = issue_work_wait_reason(run.item)
+        if reason:
+            raise RunConflict(reason)
+    if kind == "agent" and (
+        factory is not None or factory_enabled(run.configuration_snapshot)
+    ):
         if factory is None:
             raise RunConflict("Factory dispatch requires a typed role intent.")
         from .factory_native import dispatch_binding
 
         dispatch_binding(run, value, ctx, policy)
+        require_unused_operations(run, value)
         require_prior_terminal(run)
         return
     if kind not in {"agent", "validation", "dependency", "delivery"}:
@@ -644,13 +670,10 @@ def validate_intent_binding(run, value, operation_id=None):
             entry.payload["attempt"]
             for entry in all_intents(run)
             if entry.payload["kind"] == "agent"
+            and "factory" not in entry.payload["data"]
         ]
         expected_attempt = max(prior, default=-1) + 1
-        if value["attempt"] != expected_attempt or any(
-            entry.payload["kind"] == "agent"
-            and entry.payload["attempt"] == value["attempt"]
-            for entry in all_intents(run)
-        ):
+        if value["attempt"] != expected_attempt:
             raise RunConflict(
                 "Native agent attempts cannot skip or repeat an invocation."
             )
@@ -810,13 +833,7 @@ def validate_intent_binding(run, value, operation_id=None):
             from .factory_delivery import validate_factory_workspace
 
             validate_factory_workspace(run, data["workspace"], ctx)
-    existing = {
-        operation
-        for entry in all_intents(run)
-        for operation in contract.intent_operations(entry.payload)
-    }
-    if set(contract.intent_operations(value)) & existing:
-        raise RunConflict("Native operation identity was already registered.")
+    require_unused_operations(run, value)
     require_prior_terminal(run, ready_build=ready_build)
 
 
