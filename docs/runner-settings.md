@@ -153,14 +153,14 @@ reserved submission. If delivery remains uncertain, check the upstream PR.
 
 ## Private project analysis
 
-Private project analysis is available for preconfigured, monitored projects
-with explicit **Python 3.12 unittest** checks. Scheduled sync uses the configured
-base branch or the confirmed default branch. It queues at most one scan claim
-per project per UTC day. New scans share the reviewer's implementation account,
-model, release qualification, schedule, reserve and single active slot. The app
-uses GitHub read access to fetch the pinned source. An explicit GitHub rate limit
-stops the current scan. Other transient source-read failures can be retried
-within the read deadline. Reports stay in Vibearr.
+Turn on **Monitored** and **Analyze project** in **Projects** and select
+**Python 3.12 unittest** under **Checks**. Scheduled sync uses the configured
+base branch or the confirmed default branch. It queues at most one scan claim per
+project per UTC day. New scans share the reviewer's implementation account,
+model, release qualification, schedule, reserve and single active slot.
+The app uses GitHub read access to fetch the pinned source. An explicit GitHub
+rate limit stops the current scan. Other transient source-read failures can be
+retried within the read deadline. The full report is saved privately in Vibearr.
 
 A scan rotates through a sample of up to eight Python application files, each
 up to 64 KiB and up to 384 KiB total. Tests and common vendor and dependency
@@ -190,12 +190,65 @@ another sample leaves earlier findings for that commit visible. Dismiss hides th
 finding on later scans, including after a commit change. Use the source link
 to inspect the exact cited line.
 
+## Optional GitHub issue filing
+
+In **Projects**, turn on **File verified issues on GitHub** under **Analyze
+project**. Filing defaults off. The switch authorizes only new analysis claims.
+Turning off **Analyze project** clears the switch. Pausing monitoring or
+processing stops new filings. The trusted runner can file only after the app
+has saved a successful private scan and verified its authority again. Filing
+uses a 15-minute window after scan completion and ends when the runner
+acknowledges reporting.
+
+Select a **Repository credential** in **Coding Runners** or its project override.
+The GitHub publication account needs push access on the upstream repository,
+and the token needs permission to create issues there. The upstream repository
+must be unarchived with issues enabled. A fork credential alone is insufficient.
+Use a separate credential and token from every issue import or issue-read
+selection across projects and runner defaults. Matching token material in
+separate credential records also blocks filing.
+
+Only supported, reproduced crashes qualify. The issue uses fixed wording
+for the verified calculation failure, control and reproduction evidence,
+and expected behavior at a pinned source location. Unverified crashes,
+performance observations and sensitive findings stay private. Dismissed findings
+are ineligible. Before submitting, the runner
+rechecks the pinned upstream repository, owner and base-branch commit, and
+looks for a match in open and closed issues and open pull requests, including
+drafts. The runner reads up to six pages of 50 entries from the upstream issue
+listing. If the list continues beyond the cap or the runner cannot verify
+that it has the complete list, it holds filing. Exact markers and matching
+locations and failure descriptions help identify duplicates. Text-based
+matching can occasionally hold work with a different cause or miss a
+differently worded report. The last eligibility check and the GitHub write
+are separate operations. A late change to the branch, repository settings
+or permissions can race the issue submission.
+
+There is at most one attempt per upstream repository in a rolling 24 hours
+across projects, including rejected attempts and those with uncertain delivery.
+After an attempt is dispatched, Vibearr skips that finding on later scans even
+if its wording, line or commit changes or the GitHub issue is edited or closed.
+After an interrupted or ambiguous submission, a read-only lookup requires the
+original actor and an exact match for the marker, title and body. Vibearr never
+submits again for that finding. If two transient attempts to record the
+result fail, the runner keeps the completed claim and checks again until
+reporting succeeds or the 15-minute window closes. **History** shows the filing
+outcome and links to a confirmed issue. If delivery remains unconfirmed, check
+the upstream issues on GitHub. Current analysis findings also show the filing
+outcome for their scan.
+
+A filed issue can lead to a fix through ordinary GitHub issue discovery only
+when **Fix issues** is enabled and the issue meets the project's selection
+rules. Analysis never queues a coding task directly. Only a human merges PRs.
+[GitHub work selection](github-work-selection.md).
+
 ## Repository and runner settings
 
 `GET /api/v1/projects/` exposes the saved selection as `validation_profile`.
 `null` indicates legacy inheritance. The runner configuration reports the effective
 selection for the authenticated runner and binds it to the claimed policy digest.
-The project fields `review_prs` and `publish_reviews` report the saved switches.
+The project fields `review_prs`, `publish_reviews`, `analyze_project` and
+`file_issues` report the saved switches.
 
 In **Projects**, enter the original repository in **Upstream GitHub repository URL**
 and optionally enter an existing GitHub fork in **Fork URL**. Both use HTTPS URLs.

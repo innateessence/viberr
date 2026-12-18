@@ -24,7 +24,15 @@ MAX_EVIDENCE_BYTES = 65536
 MAX_EVIDENCE_ENTRIES = 1000
 REVIEW_FEEDBACK_DISPATCH = "review_feedback_dispatch"
 REVIEW_FEEDBACK_RESULT = "review_feedback_result"
+ISSUE_FILING_DISPATCH = "issue_filing_dispatch"
+ISSUE_FILING_RESULT = "issue_filing_result"
 ANALYSIS_EVIDENCE = {"analysis_input", "analysis_probe", "analysis_report"}
+PUBLICATION_RECEIPTS = {
+    REVIEW_FEEDBACK_DISPATCH,
+    REVIEW_FEEDBACK_RESULT,
+    ISSUE_FILING_DISPATCH,
+    ISSUE_FILING_RESULT,
+}
 
 
 class RunConflict(Exception):
@@ -342,8 +350,10 @@ def record_evidence(
         raise RunConflict(
             "Publication observations are written only by trusted provider reconciliation."
         )
-    feedback_kinds = {REVIEW_FEEDBACK_DISPATCH, REVIEW_FEEDBACK_RESULT}
-    if kind in {"review_input", "review_report"} | feedback_kinds | ANALYSIS_EVIDENCE:
+    if (
+        kind
+        in {"review_input", "review_report"} | PUBLICATION_RECEIPTS | ANALYSIS_EVIDENCE
+    ):
         raise RunConflict(
             "This evidence is written only by its dedicated trusted workflow."
         )
@@ -351,9 +361,9 @@ def record_evidence(
     run = owned_run(runner, run_id)
     if any(
         operation_id == uuid.uuid5(run.pk, protected_kind)
-        for protected_kind in feedback_kinds
+        for protected_kind in PUBLICATION_RECEIPTS
     ):
-        raise RunConflict("This operation ID is reserved for review feedback.")
+        raise RunConflict("This operation ID is reserved for optional publication.")
     if any(operation_id == uuid.uuid5(run.pk, kind) for kind in ANALYSIS_EVIDENCE):
         raise RunConflict("This operation ID is reserved for private analysis.")
     from vibearr_runner.native_contract import ARTIFACT_KINDS, FACT_KINDS

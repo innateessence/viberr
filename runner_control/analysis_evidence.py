@@ -177,6 +177,13 @@ def bind_validation(run, value):
     if run.evidence.filter(kind="native_validation").exists():
         raise RunConflict("The original analysis probe already has a protected result.")
     intent = saved(run, value["intent_id"], "native_intent").payload
+    reviewer = successful_reviewer(run)
+    validate_probe_result_binding(
+        run, value, intent, reviewer.payload if reviewer else None
+    )
+
+
+def validate_probe_result_binding(run, value, intent, reviewer):
     if intent["kind"] != "validation":
         raise RunConflict(
             "Analysis validation result does not reference a probe intent."
@@ -189,10 +196,9 @@ def bind_validation(run, value):
         raise RunConflict(
             "Analysis validation result differs from its immutable probe intent."
         )
-    reviewer = successful_reviewer(run)
     if reviewer is None:
         raise RunConflict("Analysis validation requires a protected reviewer result.")
-    worker = reviewer.payload["receipt"]["execution_identity"]
+    worker = reviewer["receipt"]["execution_identity"]
     passed = value["state"] == "passed"
     for check, operation in zip(value["checks"], data["operations"]):
         receipt = check["receipt"]

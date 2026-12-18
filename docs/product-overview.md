@@ -14,7 +14,7 @@ The plan is to let you enable any combination of these workflows.
 | --- | --- | --- |
 | **Fix issues** | Open GitHub issues | A tested pull request for each issue worth solving |
 | **Review PRs** | Open, non-draft pull requests | Private reports and optional GitHub review comments |
-| **Analyze project** | The codebase on a schedule | GitHub issues for verified, high-impact problems |
+| **Analyze project** | The base branch on a schedule | Private reports and optional GitHub issues for reproduced crashes |
 
 ### 1. Fix issues
 
@@ -47,25 +47,32 @@ keeps the full private report and shows the posting outcome.
 
 ### 3. Analyze project
 
-Look for important problems nobody has reported yet. Focus on failures
-such as lost data, crashes, incorrect results and measurable performance
-bottlenecks. Reproduce the bug or measure the performance impact before
-filing an issue.
+The goal is to surface high-impact bugs and measurable bottlenecks with evidence
+that can support a GitHub issue. Today, each scan samples Python application
+files and saves the result privately in **History**. **Findings** shows current
+reports with pinned code citations and verification status. The isolated check
+can reproduce division-by-zero and index errors in supported numeric calculations.
+Other crashes and performance observations remain unverified. Sensitive details
+are withheld.
 
-Check existing issues and PRs first. For each new, verified problem, file
-one issue describing the impact, evidence and expected behavior. Keep
-unconfirmed findings and suspected security vulnerabilities private.
-If **Fix issues** is also enabled, the new issue goes through the same
-selection rules as any other issue.
+Turn on **File verified issues on GitHub** to let the trusted runner file an
+issue for an eligible reproduced crash from a future scan. The runner checks
+open and closed issues and active PRs before posting and requires push access
+on the upstream repository. Each upstream repository gets at most one filing
+attempt per rolling 24 hours across projects. History shows the outcome next
+to the private report. With **Fix issues** enabled, a filed issue goes through
+ordinary discovery and selection before it can be picked up for a fix.
 
 ## A night with Vibearr
 
 Suppose you maintain a music server and follow a community player.
 
-- **Music server** has all three workflows enabled. Vibearr reproduces a
-  crash when importing an empty playlist, files an issue and opens a linked
-  PR with a fix and a regression test. With **Post reviews on GitHub** enabled,
-  it also flags a separate playback regression in a contributor’s PR.
+- **Music server** has all three workflows enabled and opts into **File
+  verified issues on GitHub**. The isolated check reproduces a division-by-zero
+  error in the calculation for an empty playlist. Vibearr files the issue
+  and, after it passes ordinary issue selection, opens a linked PR with a fix
+  and regression test. With **Post reviews on GitHub** enabled, it also flags
+  a separate playback regression in a contributor’s PR.
 - **Community player** has only private PR reviews enabled. Vibearr reviews
   six PRs and saves one finding without notifying the player’s contributors.
 
@@ -112,9 +119,10 @@ without coding checks or publication access. Open **History** to see the report.
 Optional [GitHub feedback](runner-settings.md#optional-github-review-feedback)
 requires the separately selected publication credential.
 
-[Private project analysis](runner-settings.md#private-project-analysis) can scan
-the base branch of a preconfigured, monitored Python project. History keeps
-each sampled revision and its result. Findings shows current reports with
-pinned code citations and a verification status. The project editor and GitHub
-issue filing for analysis are planned for a later release. See the
-[MR roadmap](project-monitoring-plan.md) and [release status](plan-status.md).
+Turn on **Monitored** and **Analyze project** in **Projects** and select
+**Python 3.12 unittest** checks to queue scheduled base-branch scans. They remain
+private unless you also turn on optional GitHub issue filing.
+[Private project analysis](runner-settings.md#private-project-analysis) ·
+[Optional GitHub issue filing](runner-settings.md#optional-github-issue-filing).
+
+See the [MR roadmap](project-monitoring-plan.md) and [release status](plan-status.md).

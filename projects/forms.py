@@ -20,6 +20,14 @@ class ForkURLField(forms.CharField):
 
 
 class ProjectForm(forms.ModelForm):
+    _workflow_switches = (
+        "monitored",
+        "fix_issues",
+        "review_prs",
+        "publish_reviews",
+        "analyze_project",
+        "file_issues",
+    )
     fork_url = ForkURLField(
         label="Fork URL",
         max_length=500,
@@ -53,6 +61,9 @@ class ProjectForm(forms.ModelForm):
 
     def __init__(self, *args, current_checks=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self._invalid_workflow_switches = []
+        if self.is_bound:
+            self._normalize_workflow_switches()
         if self.instance.pk and not self.instance.validation_profile:
             field = self.fields["validation_profile"]
             field.choices = [("", "Use runner settings"), *ValidationChecks.choices]
@@ -64,6 +75,38 @@ class ProjectForm(forms.ModelForm):
             self.initial["validation_profile"] = (
                 self.instance.validation_profile or ValidationChecks.UNSUPPORTED
             )
+
+    def _normalize_workflow_switches(self):
+        # CheckboxInput treats most non-empty submitted strings as checked.
+        data = self.data.copy()
+        for field in self._workflow_switches:
+            name = self.add_prefix(field)
+            if name not in data:
+                continue
+            values = data.getlist(name) if hasattr(data, "getlist") else [data[name]]
+            if values == ["on"]:
+                continue
+            if len(values) != 1 or str(values[0]).casefold() not in {
+                "",
+                "off",
+                "0",
+                "false",
+            }:
+                self._invalid_workflow_switches.append(field)
+            del data[name]
+        for workflow, publication in (
+            ("review_prs", "publish_reviews"),
+            ("analyze_project", "file_issues"),
+        ):
+            if self.add_prefix(workflow) not in data:
+                data.pop(self.add_prefix(publication), None)
+        self.data = data
+
+    def clean(self):
+        cleaned = super().clean()
+        for field in self._invalid_workflow_switches:
+            self.add_error(field, "Submit a single on or off value.")
+        return cleaned
 
     def clean_validation_profile(self):
         selected = self.cleaned_data["validation_profile"]
@@ -95,6 +138,9 @@ class ProjectForm(forms.ModelForm):
     def clean_publish_reviews(self):
         return self.cleaned_data["review_prs"] and self.cleaned_data["publish_reviews"]
 
+    def clean_file_issues(self):
+        return self.cleaned_data["analyze_project"] and self.cleaned_data["file_issues"]
+
     class Meta:
         model = Project
         fields = [
@@ -107,6 +153,8 @@ class ProjectForm(forms.ModelForm):
             "fix_issues",
             "review_prs",
             "publish_reviews",
+            "analyze_project",
+            "file_issues",
             "validation_profile",
             "max_open_prs",
             "permitted_author_ids",
@@ -118,6 +166,8 @@ class ProjectForm(forms.ModelForm):
             "fix_issues": "Fix issues",
             "review_prs": "Review PRs",
             "publish_reviews": "Post reviews on GitHub",
+            "analyze_project": "Analyze project",
+            "file_issues": "File verified issues on GitHub",
             "permitted_author_ids": "Permitted GitHub author IDs",
         }
         help_texts = {
@@ -140,6 +190,14 @@ class ProjectForm(forms.ModelForm):
                 "With monitoring on, future reviews can share fixed suggestions on the upstream GitHub pull request. "
                 "The full report stays private. Up to 3 suggestions per review and 3 reviews per repository "
                 "in any 24 hours."
+            ),
+            "analyze_project": (
+                "With Monitored on, scan the base branch on a schedule and save reports privately in History. "
+                "Select Python 3.12 unittest under Checks to run analysis."
+            ),
+            "file_issues": (
+                "Report eligible verified calculation failures from future scans to the upstream repository. "
+                "Requires runner publication access. Up to 1 issue per repository in any 24 hours."
             ),
             "permitted_author_ids": "GitHub user IDs as JSON, for example [123]. Empty uses the repository owner ID.",
             "backfill_issues": "Allow open issues created before Monitored and Fix issues were first enabled together.",
@@ -173,6 +231,18 @@ class ProjectForm(forms.ModelForm):
                 attrs={
                     "aria-labelledby": "id_publish_reviews_label",
                     "aria-describedby": "id_publish_reviews_helptext",
+                }
+            ),
+            "analyze_project": forms.CheckboxInput(
+                attrs={
+                    "aria-labelledby": "id_analyze_project_label",
+                    "aria-describedby": "id_analyze_project_helptext",
+                }
+            ),
+            "file_issues": forms.CheckboxInput(
+                attrs={
+                    "aria-labelledby": "id_file_issues_label",
+                    "aria-describedby": "id_file_issues_helptext",
                 }
             ),
         }

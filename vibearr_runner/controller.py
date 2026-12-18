@@ -13,6 +13,7 @@ from .journal import Journal, JournalError
 from .gates import GateEvaluator
 from .backend_registry import BackendRegistry
 from .drain import requested as drain_requested
+from .issue_filing import publish_issue
 from .recovery import RecoveryCoordinator, ReconciliationRequired
 from .lifecycle import Lifecycle
 from .review_feedback import REQUEST_TIMEOUT as FEEDBACK_TIMEOUT, publish_review
@@ -223,7 +224,7 @@ class Controller:
             self.client, self.journal, self.gates, check_shutdown=self.check_shutdown
         ).reconcile(state)
 
-    def publish_review_feedback(self, local, configuration):
+    def publication_gate(self, configuration):
         def allowed(*, refresh=False, unchanged=False):
             nonlocal configuration
             try:
@@ -259,7 +260,13 @@ class Controller:
             except (KeyError, TypeError, ValueError, OSError):
                 return False
 
-        publish_review(self.client, local, allowed)
+        return allowed
+
+    def publish_review_feedback(self, local, configuration):
+        publish_review(self.client, local, self.publication_gate(configuration))
+
+    def publish_issue_filing(self, local, configuration):
+        return publish_issue(self.client, local, self.publication_gate(configuration))
 
     def cycle(self, state, configuration):
         self.check_shutdown()
@@ -278,6 +285,8 @@ class Controller:
         if local:
             if local["run"]["state"] == "completed":
                 self.publish_review_feedback(local, configuration)
+                if not self.publish_issue_filing(local, configuration):
+                    return "publication_pending"
                 if self.completed:
                     self.completed(
                         state,
@@ -410,12 +419,18 @@ class Controller:
                 if type(poll) is not int or not 1 <= poll <= 86400:
                     raise InvalidResponse("Polling interval is invalid.")
                 delay = 1
-                self.stop.wait(
-                    0.01
-                    if result
-                    in {"continue", "claimed", "saved", "delivery_ready", "completed"}
-                    else poll
-                )
+                if result == "publication_pending":
+                    self.stop.wait(min(poll, 30))
+                elif result in {
+                    "continue",
+                    "claimed",
+                    "saved",
+                    "delivery_ready",
+                    "completed",
+                }:
+                    self.stop.wait(0.01)
+                else:
+                    self.stop.wait(poll)
             except AuthenticationError:
                 self.suspend_owned(state, ownership_lost=True)
                 raise

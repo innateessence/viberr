@@ -55,8 +55,12 @@ a small synthetic sample and one near the 896 KiB canonical JSON limit, both
 within the raw file bounds. Place the cited calculation near the end of the
 larger input to check that the provider received the complete sample. Confirm
 that the installed check succeeds on the control input and reproduces the exact
-failure twice at the pinned calculation. Confirm that each scan records only
-private results in Vibearr and leaves GitHub issues, reviews and refs unchanged.
+failure twice at the pinned calculation. With **File verified issues on
+GitHub** off, confirm that each scan records private results in Vibearr and
+leaves GitHub issues, reviews and refs unchanged. Qualify optional filing
+separately on a designated test repository. The trusted runner handles filing
+after a successful scan, using its selected publication credential. The worker
+keeps the same read-only analysis role and offline verification check.
 
 The effective repair allowance is bounded by both frozen execution and factory
 policy and never exceeds two. Explicit zero remains zero. Retries and resumes

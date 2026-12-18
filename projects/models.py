@@ -39,6 +39,7 @@ class Project(models.Model):
     review_prs = models.BooleanField(default=False)
     publish_reviews = models.BooleanField(default=False)
     analyze_project = models.BooleanField(default=False)
+    file_issues = models.BooleanField(default=False)
     # An empty value preserves the original runner-specific execution policy.
     validation_profile = models.CharField(
         max_length=100, choices=ValidationChecks.choices, blank=True, default=""
@@ -97,12 +98,17 @@ class Project(models.Model):
                 check=models.Q(publish_reviews=False) | models.Q(review_prs=True),
                 name="projects_publication_requires_reviews",
             ),
+            models.CheckConstraint(
+                check=models.Q(file_issues=False) | models.Q(analyze_project=True),
+                name="projects_filing_requires_analysis",
+            ),
         ]
 
     _workflow_fields = ("monitored", "fix_issues", "review_prs", "analyze_project")
+    _publication_fields = ("publish_reviews", "file_issues")
     _settings_fields = (
         *_workflow_fields,
-        "publish_reviews",
+        *_publication_fields,
         "validation_profile",
         "max_open_prs",
     )
@@ -249,7 +255,7 @@ class Project(models.Model):
                         if getattr(self, field) == loaded:
                             setattr(self, field, getattr(previous, field))
                 else:
-                    for field in (*self._workflow_fields, "publish_reviews"):
+                    for field in (*self._workflow_fields, *self._publication_fields):
                         if field not in fields:
                             setattr(self, field, getattr(previous, field))
                 for field in self._meta.concrete_fields:
@@ -269,14 +275,17 @@ class Project(models.Model):
                         }
                     )
             fields = self._save_fork_settings(previous, fields)
-            if not self.review_prs:
-                self.publish_reviews = False
-            if (
-                previous
-                and fields is not None
-                and self.publish_reviews != previous.publish_reviews
-            ):
-                fields |= {"publish_reviews", "updated_at"}
+            self.publish_reviews = self.review_prs and self.publish_reviews
+            self.file_issues = self.analyze_project and self.file_issues
+            if previous and fields is not None:
+                changed_publication = {
+                    field
+                    for field in self._publication_fields
+                    if getattr(self, field) != getattr(previous, field)
+                }
+                if changed_publication:
+                    # Earlier claims must lose publication authority even after a new opt-in.
+                    fields |= changed_publication | {"updated_at"}
             self.full_clean()
             if self.issue_monitoring_enabled and not self.enabled_at:
                 self.enabled_at = timezone.now()

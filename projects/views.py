@@ -52,7 +52,7 @@ def present_project(project, configuration, configured):
     if project.analysis_monitoring_enabled:
         if project.validation_profile != ValidationChecks.STDLIB:
             safe.analysis_sync_wait = (
-                "Select Python 3.12 unittest checks for private analysis."
+                "Select Python 3.12 unittest checks to run analysis."
             )
         elif project.sync_analysis_failed:
             safe.analysis_sync_wait = (
@@ -121,6 +121,7 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.review_prs,
             project.analyze_project,
             project.publish_reviews,
+            project.file_issues,
             project.validation_profile,
             effective_checks,
             project.max_open_prs,

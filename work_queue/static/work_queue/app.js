@@ -43,14 +43,15 @@
   window.addEventListener('hashchange', openHash);
   openHash();
 
-  document.querySelectorAll('[data-review-publication] input').forEach(function (publish) {
-    var review = publish.form.elements.review_prs;
-    if (!review) { return; }
+  document.querySelectorAll('[data-publication-workflow]').forEach(function (control) {
+    var publish = control.querySelector('input');
+    var workflow = publish.form.elements[control.dataset.publicationWorkflow];
+    if (!workflow) { return; }
     function updatePublicationSwitch() {
-      publish.disabled = !review.checked;
+      publish.disabled = !workflow.checked;
       if (publish.disabled) { publish.checked = false; }
     }
-    review.addEventListener('change', updatePublicationSwitch);
+    workflow.addEventListener('change', updatePublicationSwitch);
     updatePublicationSwitch();
   });
 

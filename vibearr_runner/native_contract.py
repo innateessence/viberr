@@ -1,6 +1,6 @@
 """Shared native metadata contracts; no execution or permission decisions."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 import hashlib
 import json
@@ -11,6 +11,9 @@ from uuid import UUID
 
 class NativeContractError(ValueError):
     pass
+
+
+PUBLICATION_WINDOW = timedelta(minutes=15)
 
 
 def checked(operation):

@@ -89,7 +89,7 @@ class AnalysisWorker(ReviewWorker):
         return super().start(operation)
 
 
-class AnalysisIntegrationTests(ReviewClaimFixture, TestCase):
+class AnalysisIntegrationFixture(ReviewClaimFixture):
     make_review_item = False
 
     def setUp(self):
@@ -148,9 +148,10 @@ class AnalysisIntegrationTests(ReviewClaimFixture, TestCase):
                 return_value=self.worker.profile,
             )
         )
-        self.enterContext(
+        self.github_delivery = self.enterContext(
             patch(
                 "vibearr_runner.delivery.GitHubDeliveryClient.request",
+                autospec=True,
                 side_effect=AssertionError(
                     "Analysis attempted a runner GitHub request."
                 ),
@@ -299,6 +300,8 @@ class AnalysisIntegrationTests(ReviewClaimFixture, TestCase):
         self.assertNotIn("verified", finish)
         self.assert_private_run(run)
 
+
+class AnalysisIntegrationTests(AnalysisIntegrationFixture, TestCase):
     def test_scheduled_crash_is_verified_and_committed_finish_recovers(self):
         old_task = enqueue_item(
             project=self.project,

@@ -99,13 +99,21 @@ def crash_report():
     }
 
 
-class AnalysisSourceTests(ReviewClaimFixture, TestCase):
+class AnalysisSourceFixture(ReviewClaimFixture):
     make_review_item = False
+    filing_token = ""
 
     def setUp(self):
         super().setUp()
+        if self.filing_token:
+            self.publication = self.review_credential(
+                "Analysis publication", "github", "token", self.filing_token
+            )
+            self.settings.repository_credential = self.publication
+            self.settings.save(update_fields=["repository_credential"])
         Project.objects.filter(pk=self.project.pk).update(
             analyze_project=True,
+            file_issues=bool(self.filing_token),
             review_prs=False,
             validation_profile=ValidationChecks.STDLIB,
             github_default_branch=SCANNED_BRANCH,
@@ -208,6 +216,8 @@ class AnalysisSourceTests(ReviewClaimFixture, TestCase):
         )
         self.read.reset_mock()
 
+
+class AnalysisSourceTests(AnalysisSourceFixture, TestCase):
     def test_pins_only_regular_application_source_and_replays_same_input(self):
         for path, changes in (
             ("vendor/linux.py", {}),
@@ -458,6 +468,27 @@ class AnalysisSourceTests(ReviewClaimFixture, TestCase):
         self.assertEqual(response.status_code, 409, response.content)
         self.read.assert_not_called()
         self.assertFalse(self.run.evidence.filter(kind="analysis_probe").exists())
+
+
+class AnalysisFilingSourceTests(AnalysisSourceFixture, TestCase):
+    filing_token = "fixture-publisher-breeze-441"
+
+    def test_source_rejects_the_filing_only_publication_token(self):
+        snapshot = self.run.configuration_snapshot
+        self.assertEqual(snapshot["filing"]["credential_id"], self.publication.pk)
+        self.assertNotIn("repository_credential_id", snapshot["effective"])
+        self.assertNotIn(
+            self.publication.pk,
+            {reference["id"] for reference in snapshot["credential_references"]},
+        )
+        self.set_blob(f"# {self.filing_token}\n".encode())
+
+        response = self.source()
+
+        self.assert_ineligible(response, SOURCE_SECRET)
+        self.assertIn(self.blob_path, self.read_paths())
+        self.assertNotIn(self.filing_token.encode(), response.content)
+        self.assertFalse(self.run.evidence.exists())
 
 
 class AnalysisSamplingTests(SimpleTestCase):
