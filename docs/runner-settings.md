@@ -21,14 +21,19 @@ has separate weekly and 5-hour percentages of subscription usage to keep remaini
 For example, 40% weekly and 0% 5-hour permits new work only while more than 40%
 weekly and more than 0% 5-hour remains. Equality blocks work. A budget replaces
 the runner's legacy single reserve and is always enforced when assigned.
-Editing a shared budget applies to every assigned runner at its next gate, including
-active runs before their next prompt. Existing prompts may finish. Waiting work
-keeps its identity and resumes when fresh readings pass both thresholds.
+Editing a shared budget applies to every assigned runner at its next gate. The
+runner checks current processing controls and live usage before starting each
+prompt, including an authentication probe, issue intake or a pull request repair.
+It checks again after preparing source and reading any pull request feedback.
+An active prompt may finish while usage is blocked, subject to cancellation,
+runner controls and its existing deadlines. A prepared operation keeps its
+identity and can start when fresh readings pass both thresholds within its deadline.
 
 The trusted runner reads the selected Codex or Claude subscription's live usage
 endpoint through its private controller API; login tokens never enter usage reports.
-It does not start a model to read usage. Both windows must be present and fresh;
-missing, invalid, expired, unsupported or failed readings block further work.
+Usage reads do not start a model. Both windows must be present and fresh for each
+selected account and any account retained by the original claim. Missing, invalid,
+expired, unsupported or failed readings block new prompts.
 OpenCode has no subscription quota telemetry and waits when assigned a token budget.
 Provider login expiry requires renewing the selected login. Budget changes do not
 enable processing or bypass runtime/account qualification.

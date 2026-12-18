@@ -300,6 +300,8 @@ def authorize(run, document=None):
 
 @transaction.atomic
 def candidates(runner, *, manual_only=False):
+    from .followup_services import followup_wait_reason
+
     lock_controller(runner)
     document = configuration_document(runner)
     if not document["global"]["enabled"] or document["global"]["paused"]:
@@ -309,19 +311,34 @@ def candidates(runner, *, manual_only=False):
             "project_ids": [],
         }
     valid = {
-        entry["project_id"] for entry in document["projects"] if not entry["errors"]
+        entry["project_id"]: entry
+        for entry in document["projects"]
+        if not entry["errors"]
     }
     eligible = claimable_items(
-        source=QueueItem.Source.MANUAL if manual_only else None,
         native=True,
         project_ids=valid,
         manual_only=manual_only,
     )
-    project_ids = sorted(set(eligible.values_list("project_id", flat=True)))
+    project_ids = {}
+    for item in eligible.select_related("project").iterator():
+        if item.project_id in project_ids:
+            continue
+        if item.followup and followup_wait_reason(
+            item,
+            {
+                **valid[item.project_id],
+                "credential_references": document["credentials"],
+            },
+        ):
+            continue
+        project_ids[item.project_id] = None
+        if len(project_ids) == 1000:
+            break
     return {
         "schema_version": 1,
         "configuration_revision": document["revision"],
-        "project_ids": project_ids[:1000],
+        "project_ids": list(project_ids),
     }
 
 

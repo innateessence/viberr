@@ -79,7 +79,10 @@ completed work and skipped items.
   For example, let Codex work overnight while reserving 30% of the five-hour
   allowance and 40% of the weekly allowance. If either reserve is reached
   or readings are unavailable, new prompts wait. An active prompt can finish.
-  Projects take turns when capacity is available.
+  High-priority work comes first. Within a priority, verified PR follow-ups
+  come first and projects take turns, starting with the least recently claimed.
+  Queue shows task eligibility and current waits. Activity shows runner waits
+  from current reports, including holds on new prompts during an active task.
 - **Publication limits** keep a busy night from becoming a flood of issues,
   comments or PRs. Recheck the latest GitHub state before publishing,
   respect contribution guidelines and cap new posts per project. Authorized

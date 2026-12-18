@@ -139,6 +139,7 @@ class GateTests(TestCase):
         self.token_budget()
         for windows, reason in (
             ((self.window(90, identity="weekly"),), "usage_missing"),
+            ((self.window(90, identity="five_hour"),), "usage_missing"),
             (
                 (self.window(90, identity="weekly"), self.window(90, identity="daily")),
                 "usage_invalid",
@@ -154,10 +155,31 @@ class GateTests(TestCase):
                 ),
                 "usage_stale",
             ),
+            (
+                (
+                    self.window(90, identity="weekly", reset=self.now),
+                    self.window(90, identity="five_hour"),
+                ),
+                "usage_stale",
+            ),
         ):
             with self.subTest(reason=reason):
                 self.usage(*windows)
                 self.assertEqual(self.evaluate().reasons, (reason,))
+
+    def test_budget_uses_no_cached_allowance_when_live_read_fails(self):
+        self.token_budget()
+        adapter = self.usage(
+            self.window(90, identity="weekly"), self.window(90, identity="five_hour")
+        )
+        self.claim()
+        with patch.object(
+            adapter, "read_usage", side_effect=TimeoutError("private provider data")
+        ):
+            decision = self.evaluate(checkpoint="model", run_id="run")
+        self.assertEqual(decision.reasons, ("usage_unavailable",))
+        self.assertNotIn("private provider data", str(decision.data()))
+        self.assertTrue(self.evaluate(checkpoint="model", run_id="run").allowed)
 
     def test_pause_blocks_every_checkpoint(self):
         self.claim()

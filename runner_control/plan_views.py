@@ -12,6 +12,8 @@ from .configuration import configuration_document
 from .gate_models import RunnerGateEvidence
 from .plan_api import document_data
 from .plan_presentation import (
+    eligible_queue_items,
+    gate_wait_reason,
     present_run,
     report_run,
     present_payload,
@@ -20,6 +22,7 @@ from .plan_presentation import (
     present_gates,
     present_configuration,
     present_configuration_payload,
+    queued_gate_wait_reason,
 )
 from .factory_presentation import (
     ARTIFACT_PAGE_SIZE,
@@ -31,13 +34,24 @@ from .factory_presentation import (
 
 @require_GET
 def activity(request):
-    runs = Run.objects.select_related("item", "runner").filter(state=Run.State.ACTIVE)
+    runs = Run.objects.select_related("item", "runner__gate_evidence").filter(
+        state=Run.State.ACTIVE
+    )
     page = Paginator(runs, 25).get_page(request.GET.get("page"))
-    page.object_list = [present_run(run) for run in prepare_factory_runs(page)]
+    active_runs = []
+    for run in prepare_factory_runs(page):
+        safe = present_run(run)
+        if not run.cancellation_requested_at:
+            safe.gate_wait_reason = gate_wait_reason(run.runner, run_id=str(run.pk))
+        active_runs.append(safe)
+    page.object_list = active_runs
+    queue_wait = queued_gate_wait_reason() if not active_runs else ""
+    if queue_wait and not eligible_queue_items().exists():
+        queue_wait = ""
     response = render(
         request,
         "runner_control/activity.html",
-        {"runs": page.object_list, "page": page},
+        {"runs": page.object_list, "page": page, "queue_wait_reason": queue_wait},
     )
     response["Cache-Control"] = "no-store"
     return response

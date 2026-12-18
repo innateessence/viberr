@@ -25,11 +25,19 @@ default with explicit GitHub user IDs. Public access and collaborator status
 never grant execution permission. Issue bodies and comments remain task data.
 Older open issues wait unless `backfill_issues` is explicitly enabled. `vibearr:hold` excludes work. Priority labels
 `vibearr:priority-high` and `vibearr:priority-low` map to high and low; otherwise
-normal. Claims order priority, local creation time, then queue ID. The UI shows
-queued totals separately from source-eligible executable work. Native claims also
-require enabled, unpaused execution and structurally valid project configuration;
-one invalid project cannot prevent claims for another valid project. Generic
-manual clients do not need native backend configuration.
+normal. Native claims consider high, normal, then low priority. Within each
+priority, verified PR follow-ups go first. Projects that have never had a native
+claim go ahead of those that have. The project with the oldest previous claim
+gets the next turn. When turns are tied, local queue creation time and queue ID
+decide the order. A claim counts as a turn even if the attempt fails or needs
+an explicit retry. Candidate polling, empty claims and replaying an existing
+claim leave that order intact across runner restarts and identities.
+
+The UI shows queued totals separately from work eligible under source and
+project rules. Native claims require enabled, unpaused execution and structurally
+valid project configuration. An invalid project leaves other valid projects
+available. Generic manual HTTP and CLI claims use priority, local creation time
+and queue ID, and work without a configured native backend.
 
 **Open pull request limit** defaults to one per project. It applies to automatic
 issue work and manual tasks claimed by the native runner. Queue shows when a
@@ -108,9 +116,12 @@ select a different repository by creating a different project. Imported work req
 `work_queue.services.source_wait_reason(item)` is the shared source policy.
 `claimable_items()` supplies ordered candidates; `claim_item()` reloads and checks
 policy under project/item locks. Imports and merge-evidence writes share the
-project lock. Stale claims cannot win a changed eligibility check. The generic
-HTTP claim endpoint serves manual work. Imported issues use native runner claims
-with the frozen intake requirement.
+project lock. Stale claims cannot win a changed eligibility check. The runner
+candidate endpoint returns up to 1,000 eligible projects in native claim order.
+The claim uses that ordering within the projects that passed preflight. An
+intake-limited runner can request manual-only candidates and claims, which
+exclude imported issues and PR follow-ups. Imported issues use native runner
+claims with the frozen intake requirement.
 
 `QueueItem.source_metadata` holds current upstream metadata. `source_snapshot`
 holds claim-time title/body, repository/issue identity, revision, and metadata.

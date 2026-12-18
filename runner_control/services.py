@@ -102,27 +102,13 @@ def claim_run(
         )
     from .followup_services import followup_wait_reason
 
-    skipped_projects, skipped_items = set(), set()
-    while True:
-        eligible = claimable_items(
-            source=QueueItem.Source.MANUAL if manual_only else None,
-            native=True,
-            project_ids=project_ids,
-            manual_only=manual_only,
-        )
-        candidate = (
-            eligible.exclude(project_id__in=skipped_projects)
-            .exclude(pk__in=skipped_items)
-            .select_related("project")
-            .first()
-        )
-        if candidate is None:
-            return Run.objects.create(
-                id=run_id,
-                runner=runner,
-                state=Run.State.EMPTY,
-                finished_at=timezone.now(),
-            )
+    eligible = claimable_items(
+        native=True, project_ids=project_ids, manual_only=manual_only
+    )
+    skipped_projects = set()
+    for candidate in eligible.select_related("project").iterator():
+        if candidate.project_id in skipped_projects:
+            continue
         try:
             revision, snapshot = locked_configuration_snapshot(
                 candidate.project, configuration_revision, runner
@@ -137,7 +123,6 @@ def claim_run(
             skipped_projects.add(candidate.project_id)
             continue
         if candidate.followup and followup_wait_reason(candidate, snapshot):
-            skipped_items.add(candidate.pk)
             continue
         item = claim_item(
             candidate,
@@ -173,6 +158,12 @@ def claim_run(
             source_snapshot=deepcopy(item.source_snapshot),
             claim_digest=token_digest(str(item.claim_token)),
         )
+    return Run.objects.create(
+        id=run_id,
+        runner=runner,
+        state=Run.State.EMPTY,
+        finished_at=timezone.now(),
+    )
 
 
 @transaction.atomic

@@ -416,6 +416,79 @@ class NativeFollowupTests(unittest.TestCase):
         self.assertEqual(self.executor.started, [])
         self.assertEqual(self.push_commands(), [])
 
+    def test_budget_exhausted_during_feedback_waits_on_same_repair(self):
+        self.prepare_followup()
+        self.advance("agent")
+        usage = fixture.SubscriptionGate(self)
+
+        engine = self.engine()
+        verify = engine.verify_followup
+
+        def reserve_reached():
+            feedback = verify()
+            usage.five_hour = 30
+            return feedback
+
+        with patch.object(engine, "verify_followup", side_effect=reserve_reached):
+            self.assertEqual(engine.step(self.state), "wait")
+        self.assertEqual(self.executor.started, [])
+        self.state = self.journal.load()
+        operation = self.state["native"]["agent"]["request"]["operation_id"]
+        self.assertEqual(self.state["gates"]["checkpoint"]["checkpoint"], "model")
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+        )
+
+        usage.five_hour = 31
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(self.push_commands(), [])
+
+    def test_final_repository_grant_is_checked_after_usage_reads(self):
+        self.prepare_followup()
+        self.advance("agent")
+        usage = fixture.SubscriptionGate(self)
+        engine = self.engine()
+        original_feedback = engine.verify_followup
+        original_usage = usage.read_usage
+        original_request = self.queue.request
+        feedback_read = False
+        revoked = False
+
+        def read_feedback():
+            nonlocal feedback_read
+            feedback = original_feedback()
+            feedback_read = True
+            return feedback
+
+        def read_usage(account, now):
+            nonlocal revoked
+            if feedback_read:
+                revoked = True
+            return original_usage(account, now)
+
+        def request(method, path, payload=None):
+            if (
+                revoked
+                and path.endswith("/secrets/")
+                and payload["purpose"] == "repository"
+                and payload["scope"] == "run"
+            ):
+                raise ConflictError(
+                    "Fixture withdrew repository authority during usage read"
+                )
+            return original_request(method, path, payload)
+
+        with (
+            patch.object(engine, "verify_followup", side_effect=read_feedback),
+            patch.object(usage, "read_usage", side_effect=read_usage),
+            patch.object(self.queue, "request", side_effect=request),
+        ):
+            self.assertEqual(engine.step(self.state), "reporting_pending")
+        self.assertTrue(revoked)
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+
     def test_draft_before_launch_stops_work(self):
         self.prepare_followup()
         self.draft = True

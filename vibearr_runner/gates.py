@@ -69,6 +69,13 @@ class GateDecision:
     tasks_started: int
     token_budget: dict[str, Any] | None = None
 
+    @property
+    def permits_active_prompt(self) -> bool:
+        return all(
+            reason == "checkpoint_expired" or reason.startswith("usage_")
+            for reason in self.reasons
+        )
+
     def data(self) -> dict[str, Any]:
         result = asdict(self)
         result["schema_version"] = 1
@@ -189,6 +196,13 @@ class GateEvaluator:
         self.adapters = {} if adapters is None else adapters
         self.max_usage_age_seconds = max_usage_age_seconds
 
+    def current(self, decision: GateDecision) -> bool:
+        return utc(self.clock()) < datetime.fromisoformat(decision.next_check_at)
+
+    def processing_window_open(self, configuration) -> bool:
+        interval, _ = schedule(configuration["global"], utc(self.clock()))
+        return interval is not None
+
     def evaluate(
         self,
         configuration: dict[str, Any],
@@ -299,7 +313,12 @@ class GateEvaluator:
         )
         gate["checkpoint"] = decision.data()
         if run_id:
-            self._wait(gate, run_id, decision, now)
+            waiting = (
+                None
+                if checkpoint == "periodic" and decision.permits_active_prompt
+                else decision
+            )
+            self._wait(gate, run_id, waiting, now)
         self.journal.save(state)
         return decision
 
@@ -367,6 +386,14 @@ class GateEvaluator:
         statuses = []
         seen = set()
         for window in reading.windows:
+            if (
+                not isinstance(window.window_id, str)
+                or not 1 <= len(window.window_id) <= 100
+                or not isinstance(window.unit, str)
+                or not 1 <= len(window.unit) <= 30
+            ):
+                statuses.append("invalid")
+                continue
             threshold = (
                 reserve if thresholds is None else thresholds.get(window.window_id)
             )
@@ -375,14 +402,13 @@ class GateEvaluator:
             remaining = window.remaining_percent
             status = "ready"
             if (
-                not window.window_id
-                or window.window_id in seen
+                window.window_id in seen
                 or window.unit != "percent"
                 or threshold is None
             ):
                 status = "invalid"
             elif (
-                isinstance(remaining, bool)
+                type(remaining) not in (int, float)
                 or not math.isfinite(remaining)
                 or not 0 <= remaining <= 100
             ):
@@ -425,7 +451,7 @@ class GateEvaluator:
         ):
             raise JournalError("An allowed claim checkpoint is required.")
         gate = state["gates"]
-        if utc(self.clock()) >= datetime.fromisoformat(decision.next_check_at):
+        if not self.current(decision):
             raise JournalError("The claim checkpoint has expired.")
         if gate.get("pending_claim"):
             raise JournalError("Reconcile the pending claim first.")

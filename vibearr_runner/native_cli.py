@@ -85,7 +85,7 @@ class NativeCLIAdapter:
         self.provider = provider
         self.version = VERSIONS[provider]
 
-    def start(self, session: NativeSession) -> dict:
+    def start(self, session: NativeSession, *, before_start=None) -> dict | None:
         capabilities = self.client.capabilities()
         if (
             capabilities.get("qualified") is not True
@@ -102,6 +102,8 @@ class NativeCLIAdapter:
             raise NativeSessionError(
                 "Runtime capacity blocks a new native start; reconcile the original operation."
             )
+        if before_start is not None and not before_start():
+            return None
         return self.client.start(operation)
 
     def prepare_auth_probe(self, **request) -> NativeSession:

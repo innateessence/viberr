@@ -1,13 +1,22 @@
 from copy import copy
+from datetime import timedelta
 
 from django import forms
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from credentials.redaction import redact_run_payload, redact_selected_payload
 from credentials.references import configuration_credential_ids, snapshot_credential_ids
+from projects.models import Project, ValidationChecks
+from vibearr_runner.policy import PolicyError
 from work_queue.models import QueueItem
+from work_queue.services import claimable_items
 
+from .configuration import configuration_document
+from .models import Run, RunnerIdentity, RunnerSettings
 from .services import redact_payload
 from .factory_native import intake_only
 from .factory_presentation import factory_summary, publication_summary
@@ -15,6 +24,120 @@ from .factory_presentation import factory_summary, publication_summary
 REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
 )
+MIXED_RUNNER_WAITS = "Enabled runners report different waits."
+GATE_WAIT_REASONS = (
+    (("release_disabled",), "Execution is disabled pending release qualification."),
+    (("paused",), "Processing is paused."),
+    (("outside_window",), "Outside the processing schedule."),
+    (("window_limit",), "Task limit reached for this processing window."),
+    (("capacity",), "Waiting for runner capacity."),
+    (
+        ("reconciliation_required", "resume_owned_run_first"),
+        "Runner recovery must complete before new work can start.",
+    ),
+    (
+        ("ownership_unknown", "claim_accounting_unknown"),
+        "Waiting for the runner to confirm task ownership and accounting.",
+    ),
+    (
+        (
+            "usage_missing_accounts",
+            "usage_missing",
+            "usage_unsupported",
+            "usage_unavailable",
+            "usage_invalid",
+            "usage_stale",
+        ),
+        "New prompts are on hold until usage readings are available.",
+    ),
+    (("usage_reserve",), "Token reserve reached. New prompts are on hold."),
+)
+
+
+def eligible_queue_items():
+    project_ids = Project.objects.exclude(
+        validation_profile=ValidationChecks.UNSUPPORTED
+    ).values_list("pk", flat=True)
+    return claimable_items(native=True, project_ids=project_ids)
+
+
+def gate_timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = parse_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    return parsed if parsed is not None and timezone.is_aware(parsed) else None
+
+
+def gate_wait_reason(runner, *, run_id=None):
+    evidence = getattr(runner, "gate_evidence", None)
+    if not runner.enabled or evidence is None:
+        return ""
+    report = evidence.report
+    if (
+        not isinstance(report, dict)
+        or report.get("schema_version") != 1
+        or report.get("allowed") is not False
+        or report.get("run_id") != run_id
+    ):
+        return ""
+    checkpoints = ("claim",) if run_id is None else ("stage", "model", "periodic")
+    reasons = report.get("reasons")
+    if report.get("checkpoint") not in checkpoints or not isinstance(reasons, list):
+        return ""
+    checked = gate_timestamp(report.get("checked_at"))
+    recheck = gate_timestamp(report.get("next_check_at"))
+    if not checked or not recheck or checked != evidence.checked_at:
+        return ""
+    if not checked <= timezone.now() < recheck:
+        return ""
+
+    try:
+        current = configuration_document(runner)
+    except PolicyError:
+        return ""
+    controls = current["global"]
+    if (
+        not controls["enabled"]
+        or report.get("configuration_revision") != current["revision"]
+    ):
+        return ""
+    expires = min(
+        recheck, checked + timedelta(seconds=controls["polling_interval_seconds"])
+    )
+    if timezone.now() >= expires:
+        return ""
+    return next(
+        (
+            label
+            for codes, label in GATE_WAIT_REASONS
+            if any(code in reasons for code in codes)
+        ),
+        "",
+    )
+
+
+def queued_gate_wait_reason():
+    configured = Q(configuration__enabled=True)
+    if RunnerSettings.objects.filter(pk=1, enabled=True).exists():
+        configured |= Q(configuration__isnull=True)
+    runners = (
+        RunnerIdentity.objects.filter(configured, enabled=True)
+        .select_related("gate_evidence")
+        .only("enabled", "gate_evidence__report", "gate_evidence__checked_at")
+        .order_by("pk")
+    )
+    reasons = set()
+    for runner in runners:
+        reason = gate_wait_reason(runner)
+        if not reason:
+            return ""
+        reasons.add(reason)
+    if len(reasons) > 1:
+        return MIXED_RUNNER_WAITS
+    return next(iter(reasons), "")
 
 
 @transaction.atomic
@@ -160,8 +283,6 @@ def present_global_record(entry, configuration, *, field="report", run=None):
 
 
 def report_run(evidence):
-    from .models import Run
-
     run_id = evidence.report.get("run_id")
     if not run_id:
         return None
@@ -176,13 +297,8 @@ def report_run(evidence):
 
 
 def present_gates(entries, configuration=None):
-    from django.utils import timezone
-    from django.utils.dateparse import parse_datetime
-
     result = []
     for entry in entries:
-        from .configuration import configuration_document
-
         current = (
             configuration
             if configuration is not None
