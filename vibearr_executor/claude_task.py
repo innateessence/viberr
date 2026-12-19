@@ -24,7 +24,7 @@ ALTERNATE_AUTH = (
 )
 
 
-def command(model, home, *, factory_role=None):
+def command(model, home, *, factory_role=None, private_review=False):
     role = os.environ.get("VIBEARR_FACTORY_ROLE")
     if factory_role is not None and factory_role != role:
         raise ValueError("Claude role differs from the registered worker profile.")
@@ -62,7 +62,9 @@ def command(model, home, *, factory_role=None):
         "--no-chrome",
         "--no-session-persistence",
     ]
-    if read_only:
+    if private_review:
+        arguments.extend(["--tools", "", "--agents", "{}"])
+    elif read_only:
         arguments.extend(
             ["--tools", "Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep"]
         )

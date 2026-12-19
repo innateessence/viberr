@@ -191,6 +191,120 @@ class ProjectTests(TestCase):
         self.assertTrue(stale.issue_monitoring_enabled)
         self.assertIsNotNone(stale.enabled_at)
 
+    def test_review_only_monitoring_leaves_issue_enablement_unset(self):
+        self.assertFalse(self.project.review_prs)
+        self.project.review_prs = True
+        self.project.save(update_fields=["review_prs"])
+        self.assertFalse(self.project.sync_enabled)
+        self.project.monitored = True
+        self.project.save(update_fields=["monitored"])
+        self.assertTrue(self.project.review_monitoring_enabled)
+        self.assertTrue(self.project.sync_enabled)
+        self.assertFalse(self.project.issue_monitoring_enabled)
+        self.assertIsNone(self.project.enabled_at)
+
+    def test_stale_project_edit_preserves_review_switch_and_revoked_lease(self):
+        self.project.monitored = self.project.fix_issues = True
+        self.project.save()
+        Project.objects.filter(pk=self.project.pk).update(
+            sync_lock_token=uuid4(), sync_lock_until=timezone.now()
+        )
+        stale = Project.objects.get(pk=self.project.pk)
+        self.project.review_prs = True
+        self.project.save(update_fields=["review_prs"])
+        stale.name = "Edited name"
+        stale.save()
+        stale.refresh_from_db()
+        self.assertTrue(stale.issue_monitoring_enabled)
+        self.assertTrue(stale.review_monitoring_enabled)
+        self.assertIsNone(stale.sync_lock_token)
+        self.assertIsNone(stale.sync_lock_until)
+
+    def test_review_publication_opt_in_is_current_and_clears_with_review_workflow(self):
+        self.assertFalse(self.project.publish_reviews)
+        self.project.review_prs = True
+        self.project.save(update_fields=["review_prs"])
+        previous_updated_at = self.project.updated_at
+        stale = Project.objects.get(pk=self.project.pk)
+
+        self.project.publish_reviews = True
+        self.project.save(update_fields=["publish_reviews"])
+        self.assertGreater(self.project.updated_at, previous_updated_at)
+        stale.name = "Edited name"
+        stale.save()
+        self.assertTrue(stale.publish_reviews)
+
+        stale.review_prs = False
+        stale.save(update_fields=["review_prs"])
+        stale.refresh_from_db()
+        self.assertFalse(stale.publish_reviews)
+        stale.review_prs = True
+        stale.save(update_fields=["review_prs"])
+        stale.refresh_from_db()
+        self.assertFalse(stale.publish_reviews)
+
+    def test_review_publication_cannot_be_enabled_without_review_workflow(self):
+        self.project.publish_reviews = True
+        self.project.save(update_fields=["publish_reviews"])
+        self.project.refresh_from_db()
+        self.assertFalse(self.project.publish_reviews)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Project.objects.filter(pk=self.project.pk).update(publish_reviews=True)
+
+    def test_filing_requires_analysis_in_model_and_database(self):
+        self.assertFalse(self.project.file_issues)
+        self.project.file_issues = True
+        self.project.save(update_fields=["file_issues"])
+        self.project.refresh_from_db()
+        self.assertFalse(self.project.file_issues)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Project.objects.filter(pk=self.project.pk).update(file_issues=True)
+
+    def test_filing_changes_advance_authority_without_restarting_analysis(self):
+        self.project.monitored = self.project.analyze_project = True
+        self.project.save(update_fields=["monitored", "analyze_project"])
+        Project.objects.filter(pk=self.project.pk).update(sync_analysis_failed=False)
+        for requested in (True, False):
+            with self.subTest(file_issues=requested):
+                previous_updated_at = self.project.updated_at
+                self.project.file_issues = requested
+                self.project.save(update_fields=["file_issues"])
+                self.project.refresh_from_db()
+                self.assertIs(self.project.file_issues, requested)
+                self.assertGreater(self.project.updated_at, previous_updated_at)
+                self.assertTrue(self.project.analysis_monitoring_enabled)
+                self.assertFalse(self.project.sync_analysis_failed)
+                self.assertFalse(self.project.issue_monitoring_enabled)
+                self.assertIsNone(self.project.enabled_at)
+
+    def test_stale_and_partial_saves_preserve_filing_revocation(self):
+        self.project.analyze_project = self.project.file_issues = True
+        self.project.save(update_fields=["analyze_project", "file_issues"])
+        stale = Project.objects.get(pk=self.project.pk)
+        self.project.file_issues = False
+        self.project.save(update_fields=["file_issues"])
+        stale.name = "Edited name"
+        stale.save()
+        self.assertTrue(stale.analyze_project)
+        self.assertFalse(stale.file_issues)
+
+        stale.file_issues = True
+        stale.save(update_fields=["name"])
+        stale.refresh_from_db()
+        self.assertFalse(stale.file_issues)
+
+    def test_disabling_analysis_clears_filing_opt_in_on_partial_save(self):
+        self.project.analyze_project = self.project.file_issues = True
+        self.project.save(update_fields=["analyze_project", "file_issues"])
+        self.project.analyze_project = False
+        self.project.save(update_fields=["analyze_project"])
+        self.project.refresh_from_db()
+        self.assertFalse(self.project.file_issues)
+        self.project.analyze_project = True
+        self.project.save(update_fields=["analyze_project"])
+        self.project.refresh_from_db()
+        self.assertFalse(self.project.file_issues)
+
     def test_stale_name_edit_preserves_pause_and_retired_lease(self):
         self.project.monitored = self.project.fix_issues = True
         self.project.save()
@@ -377,3 +491,93 @@ class ProjectForkMigrationTests(TransactionTestCase):
         self.assertIsNone(project.github_fork_repository_id)
         self.assertIsNone(project.github_fork_owner_id)
         self.assertEqual(project.github_fork_authority_version, 0)
+
+
+class ProjectReviewMigrationTests(TransactionTestCase):
+    def test_review_discovery_starts_off_for_existing_projects(self):
+        before = [("projects", "0005_project_fork")]
+        after = [("projects", "0006_project_review_prs")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        legacy = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        previous = legacy.objects.create(
+            name="Existing",
+            repository_url="https://github.com/example/repo.git",
+            monitored=True,
+            fix_issues=True,
+            enabled_at=timezone.now(),
+            sync_error="Unsuccessful issue scan",
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        migrated = executor.loader.project_state(after).apps.get_model(
+            "projects", "Project"
+        )
+        project = migrated.objects.get(pk=previous.pk)
+        self.assertFalse(project.review_prs)
+        self.assertFalse(project.sync_review_failed)
+        self.assertTrue(project.monitored)
+        self.assertTrue(project.fix_issues)
+        self.assertEqual(project.enabled_at, previous.enabled_at)
+        self.assertEqual(project.sync_error, previous.sync_error)
+
+    def test_review_publication_starts_off_for_existing_review_projects(self):
+        before = [("projects", "0006_project_review_prs")]
+        after = [("projects", "0007_project_publish_reviews")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        legacy = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        previous = legacy.objects.create(
+            name="Existing reviewer",
+            repository_url="https://github.com/example/repo.git",
+            monitored=True,
+            review_prs=True,
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        migrated = executor.loader.project_state(after).apps.get_model(
+            "projects", "Project"
+        )
+        project = migrated.objects.get(pk=previous.pk)
+        self.assertTrue(project.monitored)
+        self.assertTrue(project.review_prs)
+        self.assertFalse(project.publish_reviews)
+
+
+class ProjectFilingMigrationTests(TransactionTestCase):
+    def test_issue_filing_starts_off_for_existing_analysis_projects(self):
+        before = [("projects", "0008_project_analysis")]
+        after = [("projects", "0009_project_file_issues")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        legacy = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        previous = legacy.objects.create(
+            name="Existing analysis project",
+            repository_url="https://github.com/example/repo.git",
+            monitored=True,
+            analyze_project=True,
+            review_prs=True,
+            publish_reviews=True,
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        migrated = executor.loader.project_state(after).apps.get_model(
+            "projects", "Project"
+        )
+        project = migrated.objects.get(pk=previous.pk)
+        self.assertTrue(project.monitored)
+        self.assertTrue(project.analyze_project)
+        self.assertTrue(project.publish_reviews)
+        self.assertFalse(project.file_issues)

@@ -171,12 +171,19 @@ def verify_candidate_history(workspace, base, commit):
             )
 
 
-def commit_candidate(workspace, *, base_tree, operation_id, journal, state):
+def commit_candidate(
+    workspace, *, base_tree, operation_id, journal, state, expected_parent=None
+):
     native = state["native"]
     record = native.get("commit")
     if record and record["operation_id"] != operation_id:
         raise WorkspaceError("Previous candidate commit requires reconciliation.")
     head = git(["rev-parse", "HEAD"], workspace.checkout)
+    parent = record["parent"] if record is not None else head
+    if expected_parent is not None and parent != expected_parent:
+        raise WorkspaceError(
+            "The repair candidate does not start from the validated pull request head."
+        )
     if record is None:
         record = {"operation_id": operation_id, "parent": head, "phase": "staging"}
         native["commit"] = record

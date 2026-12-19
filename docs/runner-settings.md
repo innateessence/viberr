@@ -21,14 +21,38 @@ has separate weekly and 5-hour percentages of subscription usage to keep remaini
 For example, 40% weekly and 0% 5-hour permits new work only while more than 40%
 weekly and more than 0% 5-hour remains. Equality blocks work. A budget replaces
 the runner's legacy single reserve and is always enforced when assigned.
-Editing a shared budget applies to every assigned runner at its next gate, including
-active runs before their next prompt. Existing prompts may finish. Waiting work
-keeps its identity and resumes when fresh readings pass both thresholds.
+Editing a shared budget applies to every assigned runner at its next gate. The
+runner checks current processing controls and live usage before starting each
+prompt, including an authentication probe, issue intake, private pull request
+review or pull request repair.
+It checks again after preparing source and reading any pull request feedback.
+An active prompt may finish while usage is blocked, subject to cancellation,
+runner controls and its existing deadlines. A prepared operation keeps its
+identity and can start when fresh readings pass both thresholds within its deadline.
+
+**Drain tokens at** sets how many hours before each account’s provider-reported
+weekly reset the lower **Drain target (%)** takes effect. New budgets in the
+editor start at 24 hours and 5% remaining. Use 1–167 hours to drain or 0 hours
+to turn draining off. Existing budgets start with draining off. The target can
+be as low as 0% and must be at or below the usual weekly reserve while draining
+is enabled. New prompts wait when usage remaining reaches the target. A prompt
+already running may finish below the target. The 5-hour reserve applies throughout,
+including across a 5-hour reset. Fresh readings after the weekly reset restore
+the usual weekly reserve.
+
+The runner can take eligible tasks one at a time past its task-window limit
+while all participating accounts are in their weekly drain periods. Every
+claim counts toward the window limit when normal processing resumes. Pauses,
+processing schedules, project limits, and publication rules still apply.
+**Activity** shows each account's drain state from saved runner reports. Drain
+details appear after the first report for a budget with draining enabled. If no
+valid reset times are available, the runner retries on its usual polling interval.
 
 The trusted runner reads the selected Codex or Claude subscription's live usage
 endpoint through its private controller API; login tokens never enter usage reports.
-It does not start a model to read usage. Both windows must be present and fresh;
-missing, invalid, expired, unsupported or failed readings block further work.
+Usage reads do not start a model. Both windows must be present and fresh for each
+selected account and any account retained by the original claim. Missing, invalid,
+expired, unsupported or failed readings block new prompts.
 OpenCode has no subscription quota telemetry and waits when assigned a token budget.
 Provider login expiry requires renewing the selected login. Budget changes do not
 enable processing or bypass runtime/account qualification.
@@ -86,9 +110,163 @@ of the three explicit options applies it to every runner for that project.
 Changing the recipe invalidates preflight for future claims and prevents further
 execution or publication under an incompatible active policy.
 
+**Review PRs** can run on monitored repositories with **No supported checks**.
+Private reviews use the selected implementation provider, account and model and
+the runner's issue-read GitHub connection. The app fetches the pinned pull request
+revision and gives the qualified read-only reviewer a bounded file containing the
+diff and relevant source. The worker disables the reviewer's tools. Reviews
+require no repository publication credential.
+They share the runner's schedule, reserves, task limit and claim slot with coding
+work. The runner verifies the current revision before the prompt and before it
+saves a private report in History.
+
+## Optional GitHub review feedback
+
+Turn on **Post reviews on GitHub** in **Projects** for a monitored project with
+**Review PRs** enabled. The switch defaults off and applies to future claims.
+Turning off **Review PRs** clears the switch. Pausing monitoring suspends posting.
+Enabling the switch leaves existing attempts unchanged. **Retry review** queues
+a new attempt after a failed review. That attempt uses the opt-in in effect at
+the new claim.
+
+Select a **Repository credential** in **Coding Runners** or its project override.
+The GitHub account needs push access and the token needs pull request write
+permission on the upstream repository, including when a fork supplies the PR
+branch. Missing, changed, revoked or insufficient credentials hold GitHub
+feedback while the private review can still proceed with its own credentials.
+
+Vibearr can post one comment review of up to three suggestions per PR head. Each
+suggestion uses fixed wording for its check and a verified file path and line.
+Suggestions on deleted lines identify the original side of the change. The
+model’s impact, evidence and other prose stay in the private report. Every
+finding must match a supported check for the report to qualify. The checks cover
+empty input, missing values, zero divisors, off-by-one errors, compatibility,
+lost updates, error paths and resource leaks. Clean reports and reports with any
+sensitive, potentially private or uncategorized finding stay private.
+
+Vibearr skips dismissed findings and repeats of the same check at the same
+location within a review. Across revisions of a PR, it also skips feedback
+already attempted for the same original path, check and normalized impact.
+It skips the publication account’s own PRs, stale revisions and reviews
+completed while posting is paused or outside the processing schedule. The rolling
+cap is three submissions per upstream repository in 24 hours across projects,
+including attempts with uncertain delivery. Feedback is visible to people who
+can access the GitHub PR. Only a human approves or merges.
+
+The runner checks the first page of up to 100 prior GitHub reviews. A full page
+holds posting because the lookup cannot verify the review history. Immediately
+before posting, the runner refreshes its configuration, then reads and verifies
+the current GitHub PR. The app locks the records and rechecks authorization,
+limits and dismissals against the reserved comment.
+The checks and GitHub submission are separate operations. GitHub receives the
+pinned head commit, and a late PR or settings change can still race the write.
+
+Open the review in **History** to see its GitHub posting outcome. There is one
+GitHub write attempt. After an ambiguous GitHub response, the runner can look
+for the original review on that same bounded page. The runner can retry an
+interrupted exchange with the app once. If only result reporting failed, it
+resends the exact result it already has and skips the GitHub lookup. Otherwise
+it restarts feedback preparation and uses a read-only GitHub lookup for any
+reserved submission. If delivery remains uncertain, check the upstream PR.
+
+## Private project analysis
+
+Turn on **Monitored** and **Analyze project** in **Projects** and select
+**Python 3.12 unittest** under **Checks**. Scheduled sync uses the configured
+base branch or the confirmed default branch. It queues at most one scan claim per
+project per UTC day. New scans share the reviewer's implementation account,
+model, release qualification, schedule, reserve and single active slot.
+The app uses GitHub read access to fetch the pinned source. An explicit GitHub
+rate limit stops the current scan. Other transient source-read failures can be
+retried within the read deadline. The full report is saved privately in Vibearr.
+
+A scan rotates through a sample of up to eight Python application files, each
+up to 64 KiB and up to 384 KiB total. Tests and common vendor and dependency
+paths are outside that sample. The source reader requires a complete GitHub
+tree within 20,000 entries and a 4 MiB response. The reviewer can report one
+candidate. A clean scan records the result for its sample in History.
+
+**Reproduced crash** means the isolated, installed check read a supported
+calculation from the pinned source, passed on its control input and observed
+the reported error twice at that calculation. It supports division-by-zero
+and index errors in a module containing only simple, unannotated top-level
+formula functions, with optional module and function docstrings. Each function
+has a single return expression. Supported formulas calculate a mean, divide two
+numeric values or return the first or last element of a numeric list. Imports,
+decorators and other statements fall outside the supported subset. The check
+reads the expression as data and evaluates it with its own fixed operations.
+The result establishes the fault in that calculation. End-to-end behavior still
+requires a separate application check. Unsupported cases and failed reproductions
+remain **Unverified crash**. If a usage reserve blocks starting the optional check,
+the scan saves the private crash report as unverified. Performance claims remain
+**Unmeasured optimization**. Sensitive reports withhold details and skip the check.
+
+**History** keeps each attempt pinned to its recorded branch and commit.
+**Findings** considers up to ten reports with findings for the last reconciled
+base-branch commit per project, with reproduced crashes first. A clean scan of
+another sample leaves earlier findings for that commit visible. Dismiss hides the same
+finding on later scans, including after a commit change. Use the source link
+to inspect the exact cited line.
+
+## Optional GitHub issue filing
+
+In **Projects**, turn on **File verified issues on GitHub** under **Analyze
+project**. Filing defaults off. The switch authorizes only new analysis claims.
+Turning off **Analyze project** clears the switch. Pausing monitoring or
+processing stops new filings. The trusted runner can file only after the app
+has saved a successful private scan and verified its authority again. Filing
+uses a 15-minute window after scan completion and ends when the runner
+acknowledges reporting.
+
+Select a **Repository credential** in **Coding Runners** or its project override.
+The GitHub publication account needs push access on the upstream repository,
+and the token needs permission to create issues there. The upstream repository
+must be unarchived with issues enabled. A fork credential alone is insufficient.
+Use a separate credential and token from every issue import or issue-read
+selection across projects and runner defaults. Matching token material in
+separate credential records also blocks filing.
+
+Only supported, reproduced crashes qualify. The issue uses fixed wording
+for the verified calculation failure, control and reproduction evidence,
+and expected behavior at a pinned source location. Unverified crashes,
+performance observations and sensitive findings stay private. Dismissed findings
+are ineligible. Before submitting, the runner
+rechecks the pinned upstream repository, owner and base-branch commit, and
+looks for a match in open and closed issues and open pull requests, including
+drafts. The runner reads up to six pages of 50 entries from the upstream issue
+listing. If the list continues beyond the cap or the runner cannot verify
+that it has the complete list, it holds filing. Exact markers and matching
+locations and failure descriptions help identify duplicates. Text-based
+matching can occasionally hold work with a different cause or miss a
+differently worded report. The last eligibility check and the GitHub write
+are separate operations. A late change to the branch, repository settings
+or permissions can race the issue submission.
+
+There is at most one attempt per upstream repository in a rolling 24 hours
+across projects, including rejected attempts and those with uncertain delivery.
+After an attempt is dispatched, Vibearr skips that finding on later scans even
+if its wording, line or commit changes or the GitHub issue is edited or closed.
+After an interrupted or ambiguous submission, a read-only lookup requires the
+original actor and an exact match for the marker, title and body. Vibearr never
+submits again for that finding. If two transient attempts to record the
+result fail, the runner keeps the completed claim and checks again until
+reporting succeeds or the 15-minute window closes. **History** shows the filing
+outcome and links to a confirmed issue. If delivery remains unconfirmed, check
+the upstream issues on GitHub. Current analysis findings also show the filing
+outcome for their scan.
+
+A filed issue can lead to a fix through ordinary GitHub issue discovery only
+when **Fix issues** is enabled and the issue meets the project's selection
+rules. Analysis never queues a coding task directly. Only a human merges PRs.
+[GitHub work selection](github-work-selection.md).
+
+## Repository and runner settings
+
 `GET /api/v1/projects/` exposes the saved selection as `validation_profile`.
 `null` indicates legacy inheritance. The runner configuration reports the effective
 selection for the authenticated runner and binds it to the claimed policy digest.
+The project fields `review_prs`, `publish_reviews`, `analyze_project` and
+`file_issues` report the saved switches.
 
 In **Projects**, enter the original repository in **Upstream GitHub repository URL**
 and optionally enter an existing GitHub fork in **Fork URL**. Both use HTTPS URLs.
@@ -113,10 +291,10 @@ revision, global, projects, accounts, selected credential metadata, and readines
 The `global` object contains the authenticated runner's settings. Project entries
 contain effective values, sources, structural errors and required capabilities.
 No secret ciphertext/plaintext is serialized. The account inventory includes
-stage defaults and overrides for projects with supported checks. There is no
-import-token fallback.
+stage defaults and overrides for projects configured for supported coding or
+private reviews. The app uses the selected issue-read credential for review source.
 
-A canonical SHA-256 revision changes with the selected runner configuration and schedule,
+A canonical SHA-256 revision changes with the selected runner configuration, schedule and token budget,
 project definitions, overrides and selected credential metadata/rotation timestamps.
 Edits to an unassigned schedule, another runner, or the import interval do not alter it. Claim preflight
 supplies that revision. Inside the claim transaction,

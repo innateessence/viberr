@@ -19,6 +19,7 @@ from work_queue.services import (
     claimable_items,
     issue_work_wait_reason,
     native_delivery_exists,
+    normalized_issue_revision,
     reset_retry_item,
     source_wait_reason,
 )
@@ -26,7 +27,15 @@ from work_queue.services import (
 from .configuration import configuration_document, project_fork
 from .factory_native import intake_only
 from .models import Run
-from .services import RunConflict, lock_controller, owned_run, verify_active
+from .services import (
+    RunConflict,
+    is_analysis_run,
+    is_review_run,
+    lock_controller,
+    owned_run,
+    verify_active,
+)
+from .settings_models import RunnerSettings
 
 
 def checked(operation):
@@ -106,7 +115,13 @@ def selected_account(run):
 
 
 def lock_scope(run, claim_token, *, reporting=False):
-    document = configuration_document(run.runner)
+    analysis = is_analysis_run(run)
+    document = None
+    if analysis:
+        RunnerSettings.objects.get_or_create(pk=1)
+        RunnerSettings.objects.select_for_update().get(pk=1)
+    else:
+        document = configuration_document(run.runner)
     project_ids = {
         run.item.project_id,
         run.configuration_snapshot.get("project_id", run.item.project_id),
@@ -126,14 +141,16 @@ def lock_scope(run, claim_token, *, reporting=False):
         .filter(pk__in=project_ids)
         .order_by("pk")
     }
-    item = QueueItem.objects.select_for_update().get(pk=run.item_id)
+    item = QueueItem.all_objects.select_for_update().get(pk=run.item_id)
     current = Run.objects.select_for_update().get(pk=run.pk)
-    if item.project_id not in projects:
+    if item.deleted_at or item.project_id not in projects:
         raise RunConflict("Project changed during native authorization.")
     item.project = projects[item.project_id]
     current.item = item
     verify_active(current, claim_token, allow_cancellation=reporting)
     native_policy(current)
+    if document is None:
+        document = configuration_document(run.runner)
     return current, document
 
 
@@ -201,6 +218,10 @@ def pin_context_fork(run, fork):
 
 
 def authorize(run, document=None):
+    if is_review_run(run):
+        raise RunConflict("Private reviews cannot start coding or publication.")
+    if is_analysis_run(run):
+        raise RunConflict("Private analysis cannot start coding or publication.")
     policy = native_policy(run)
     document = document or configuration_document(run.runner)
     if run.configuration_snapshot.get("runner_configuration_id", 1) != document.get(
@@ -218,7 +239,12 @@ def authorize(run, document=None):
         ),
         None,
     )
-    if project is None or project["errors"]:
+    if (
+        project is None
+        or project["errors"]
+        or (project.get("review_prs") or project.get("analyze_project"))
+        and not project.get("fix_issues")
+    ):
         raise RunConflict("Native project configuration is unavailable.")
     if (
         project["project_id"] != run.configuration_snapshot["project_id"]
@@ -258,7 +284,17 @@ def authorize(run, document=None):
             raise RunConflict(
                 "Native selected credential changed or was revoked; retry explicitly."
             )
-    reason = source_wait_reason(run.item)
+    followup = run.configuration_snapshot.get("followup")
+    if followup:
+        from .followup_services import authorize_followup
+
+        authorize_followup(
+            run.item,
+            followup,
+            run=run,
+            configuration={**project, "credential_references": document["credentials"]},
+        )
+    reason = source_wait_reason(run.item, run=run)
     if reason:
         raise RunConflict(reason)
     frozen = run.source_snapshot
@@ -274,6 +310,7 @@ def authorize(run, document=None):
         raise RunConflict("Issue instructions changed; retry explicitly.")
     if (
         not registered(run)
+        and not followup
         and run.item.source == "github"
         and (
             run.item.issue_revision != frozen.get("revision")
@@ -287,29 +324,83 @@ def authorize(run, document=None):
 
 
 @transaction.atomic
-def candidates(runner, *, manual_only=False):
+def candidates(
+    runner, *, manual_only=False, include_reviews=False, include_analysis=False
+):
+    from .followup_services import followup_wait_reason
+
     lock_controller(runner)
     document = configuration_document(runner)
-    if not document["global"]["enabled"] or document["global"]["paused"]:
-        return {
-            "schema_version": 1,
-            "configuration_revision": document["revision"],
-            "project_ids": [],
-        }
-    valid = {
-        entry["project_id"] for entry in document["projects"] if not entry["errors"]
-    }
-    eligible = claimable_items(
-        source=QueueItem.Source.MANUAL if manual_only else None,
-        native=True,
-        project_ids=valid,
-    )
-    project_ids = sorted(set(eligible.values_list("project_id", flat=True)))
-    return {
+    response = {
         "schema_version": 1,
         "configuration_revision": document["revision"],
-        "project_ids": project_ids[:1000],
+        "project_ids": [],
     }
+    if include_reviews:
+        response["review_project_ids"] = []
+    if include_analysis:
+        response["analysis_project_ids"] = []
+    if not document["global"]["enabled"] or document["global"]["paused"]:
+        return response
+    valid = {
+        entry["project_id"]: entry
+        for entry in document["projects"]
+        if entry["native_dispatch_available"] and not entry["errors"]
+    }
+    review_projects = (
+        {
+            entry["project_id"]
+            for entry in document["projects"]
+            if entry["review_dispatch_available"]
+        }
+        if include_reviews
+        else set()
+    )
+    analysis_projects = (
+        {
+            entry["project_id"]
+            for entry in document["projects"]
+            if entry["analysis_dispatch_available"]
+        }
+        if include_analysis
+        else set()
+    )
+    eligible = claimable_items(
+        native=True,
+        project_ids=valid,
+        manual_only=manual_only,
+        review_project_ids=review_projects,
+        analysis_project_ids=analysis_projects,
+    )
+    project_ids = {}
+    review_project_ids = {}
+    analysis_project_ids = {}
+    for item in eligible.select_related("project").iterator():
+        if item.source == QueueItem.Source.PULL:
+            if len(review_project_ids) < 1000:
+                review_project_ids[item.project_id] = None
+            continue
+        if item.source == QueueItem.Source.ANALYSIS:
+            if len(analysis_project_ids) < 1000:
+                analysis_project_ids[item.project_id] = None
+            continue
+        if item.project_id in project_ids or len(project_ids) == 1000:
+            continue
+        if item.followup and followup_wait_reason(
+            item,
+            {
+                **valid[item.project_id],
+                "credential_references": document["credentials"],
+            },
+        ):
+            continue
+        project_ids[item.project_id] = None
+    response["project_ids"] = list(project_ids)
+    if include_reviews:
+        response["review_project_ids"] = list(review_project_ids)
+    if include_analysis:
+        response["analysis_project_ids"] = list(analysis_project_ids)
+    return response
 
 
 @transaction.atomic
@@ -320,6 +411,18 @@ def update_status(*, runner, run_id, claim_token, data):
     verify_active(run, claim_token, allow_cancellation=True)
     native_policy(run)
     value = contract.status_document(**data)
+    if is_review_run(run) and (
+        value["stage"] not in {"claimed", "review", "waiting"}
+        or value["repair_count"] != 0
+        or value["validation_status"] != "not_started"
+    ):
+        raise RunConflict(
+            "Private reviews cannot enter coding stages or count repair attempts."
+        )
+    if is_analysis_run(run):
+        from .analysis_evidence import validate_status
+
+        validate_status(run, value)
     value = redact_run_payload(run, value)
     contract.status_document(**value)
     previous = run.native_status
@@ -335,6 +438,8 @@ def update_status(*, runner, run_id, claim_token, data):
         "repair_count"
     ] > repair_limit(run.configuration_snapshot, native_policy(run).repair_limit):
         raise RunConflict("Native repair accounting cannot reset or exceed the policy.")
+    if run.configuration_snapshot.get("followup") and value["repair_count"]:
+        raise RunConflict("Publication follow-up cannot start a local repair attempt.")
     run.native_status = value
     run.heartbeat_at = timezone.now()
     run.stage = value["stage"]
@@ -446,6 +551,23 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
         )
     if run.item.base_branch and resolved_base_branch != run.item.base_branch:
         raise RunConflict("Native context changed the frozen base branch.")
+    followup = run.configuration_snapshot.get("followup")
+    if followup:
+        pinned = followup["workspace"]
+        if (
+            base_commit != pinned["base_revision"]
+            or selected["base_tree_sha"] != pinned["tree_sha"]
+            or selected["branch"] != pinned["branch"]
+            or selected["base_branch"] != pinned["base_branch"]
+            or selected["repository_id"] != pinned["repository_id"]
+            or selected["repository_url"]
+            != f"https://github.com/{pinned['repository']}.git"
+            or fork != pinned.get("fork")
+            or registered(run)
+        ):
+            raise RunConflict(
+                "Follow-up context must preserve its pinned publication and tested tree."
+            )
     policy = native_policy(run)
     if document["validation_profile"]["profile_id"] != policy.validation_profile:
         raise RunConflict("Native context selected a different validation recipe.")
@@ -623,6 +745,7 @@ def validate_publication_workspace(run, data, ctx, workspace):
     ):
         raise RunConflict("Native publication differs from its inspected commit.")
     check_workspace(run, data["workspace"], ctx, current_namespace=True)
+    validate_followup_push(run, data)
     if (
         workspace["workspace"]["tree_sha"]
         == ctx.document["repository"]["base_tree_sha"]
@@ -630,6 +753,33 @@ def validate_publication_workspace(run, data, ctx, workspace):
         raise RunConflict("No-change native work cannot publish an empty commit.")
     passing_workspace_validation(run, ctx, data["workspace_id"], workspace)
     validate_factory_workspace(run, data["workspace"], ctx)
+
+
+def validate_followup_push(run, data):
+    followup = run.configuration_snapshot.get("followup")
+    if not followup:
+        return
+    pinned = followup["workspace"]
+    current = data["workspace"]
+    if (
+        data["stage"] != "push"
+        or any(
+            current[key] != pinned[key]
+            for key in (
+                "repository_id",
+                "repository",
+                "branch",
+                "base_branch",
+                "base_revision",
+            )
+        )
+        or current.get("fork") != pinned.get("fork")
+        or current["tree_sha"] == pinned["tree_sha"]
+        or current["commit_sha"] == pinned["commit_sha"]
+    ):
+        raise RunConflict(
+            "Follow-up publication requires one new tested commit on the original pull request branch."
+        )
 
 
 def passing_workspace_validation(run, ctx, workspace_id, workspace):
@@ -677,15 +827,13 @@ def authorize_delivery(run, data):
     from .publication_services import enforce_publication_capacity, owned_pull_number
 
     if run.item.source == QueueItem.Source.GITHUB:
-        if run.item.issue_revision != run.source_snapshot.get("revision"):
+        revisions = {run.source_snapshot.get("revision")}
+        if run.configuration_snapshot.get("followup"):
+            revisions.add(normalized_issue_revision(run.source_snapshot))
+        if run.item.issue_revision not in revisions:
             raise RunConflict("Issue source changed after claim; retry explicitly.")
         owned_pull = owned_pull_number(run, data)
-        reason = issue_work_wait_reason(
-            run.item,
-            competing_pulls=[
-                number for number in run.item.competing_pulls if number != owned_pull
-            ],
-        )
+        reason = issue_work_wait_reason(run.item, owned_pull=owned_pull)
         if reason:
             raise RunConflict(reason)
     enforce_publication_capacity(run, data)
@@ -694,16 +842,22 @@ def authorize_delivery(run, data):
 def authorize_pending_repository_grant(run, claim_token):
     if run.configuration_snapshot.get("execution_kind") != "native":
         return
+    followup = run.configuration_snapshot.get("followup")
     intents = list(run.evidence.filter(kind="native_intent", payload__kind="delivery"))
-    if not intents:
+    if not intents and not followup:
         return
     _, terminal = resolved(run)
     pending = next(
         (entry for entry in intents if str(entry.operation_id) not in terminal), None
     )
-    if pending is not None:
+    if pending is not None or followup:
         run, document = lock_scope(run, claim_token)
         authorize(run, document)
+    if pending is None and followup and run.item.source == QueueItem.Source.GITHUB:
+        reason = issue_work_wait_reason(run.item, owned_pull=followup["pull_number"])
+        if reason:
+            raise RunConflict(reason)
+    if pending is not None:
         data = pending_publication(run, pending.operation_id)
         project = run.item.project
         source = run.configuration_snapshot.get("source_policy", {})
@@ -811,8 +965,13 @@ def validate_intent_binding(run, value, operation_id=None):
     ):
         raise RunConflict("Native dispatch exceeds its frozen policy/repair limit.")
     kind, data = value["kind"], value["data"]
+    followup = run.configuration_snapshot.get("followup")
+    if followup and value["attempt"] != 0:
+        raise RunConflict("A publication follow-up permits a single build attempt.")
     if kind == "agent" and check_competing_work(run):
-        reason = issue_work_wait_reason(run.item)
+        reason = issue_work_wait_reason(
+            run.item, owned_pull=followup["pull_number"] if followup else None
+        )
         if reason:
             raise RunConflict(reason)
     if kind == "agent" and (
@@ -960,6 +1119,8 @@ def validate_intent_binding(run, value, operation_id=None):
                 for entry in all_intents(run)
                 if entry.payload["kind"] == "delivery"
             ]
+            if followup and publications:
+                raise RunConflict("Reconcile the existing follow-up push intent.")
             if any(
                 entry["publication_id"] != data["publication_id"]
                 for entry in publications
@@ -1140,6 +1301,7 @@ def validate_delivery_binding(run, value):
         workspace["workspace"]
     ) != contract.workspace_identity(value["workspace"]):
         raise RunConflict("Published ref differs from its owned workspace.")
+    followup = run.configuration_snapshot.get("followup")
     stages = []
     for identity in value["intent_ids"]:
         intent = saved(run, identity, "native_intent").payload
@@ -1160,8 +1322,14 @@ def validate_delivery_binding(run, value):
             raise RunConflict(
                 "Publication fact changed its intended upstream repository."
             )
+        if followup:
+            validate_followup_push(
+                run, {**intent["data"], "workspace": value["workspace"]}
+            )
         stages.append(intent["data"]["stage"])
-    expected_stages = ["create_pr", "push"] if value["pull_request"] else ["push"]
+    expected_stages = (
+        ["create_pr", "push"] if value["pull_request"] and not followup else ["push"]
+    )
     if sorted(stages) != expected_stages:
         raise RunConflict(
             "Publication fact does not cover the exact owned delivery stages."
@@ -1268,13 +1436,32 @@ def require_termination(run):
 def bind_artifact(run, claim_token, kind, value, operation_id=None):
     contract.validate_native_artifact(kind, value)
     run, document = lock_scope(run, claim_token, reporting=kind != "native_intent")
-    if kind == "native_intent":
+    if is_analysis_run(run):
+        from .analysis_evidence import bind_artifact as bind_analysis_artifact
+
+        bind_analysis_artifact(run, document, kind, value)
+    elif is_review_run(run):
+        from .review_evidence import bind_agent, bind_intent, bind_termination
+
+        if kind == "native_intent":
+            bind_intent(run, document, value)
+        elif kind == "native_agent":
+            bind_agent(run, value)
+        elif kind == "native_termination":
+            bind_termination(run, value)
+        else:
+            raise RunConflict(
+                "Private reviews accept only reviewer operation evidence."
+            )
+    elif kind == "native_intent":
         from .factory_delivery import validate_delivery_policy
 
         validate_delivery_policy(run, value)
         authorize(run, document)
         validate_intent_binding(run, value, operation_id)
     elif kind == "native_agent":
+        if "report_digest" in value:
+            raise RunConflict("Only private workflows can bind a report digest.")
         validate_agent_binding(run, value)
     elif kind == "native_workspace":
         authorize_fork(run, document)

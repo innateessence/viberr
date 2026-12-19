@@ -86,6 +86,8 @@ class Resources:
 
 
 class Native:
+    read_only = False
+
     def __init__(self, journal, clock, *, state=None):
         self.journal, self.clock = journal, clock
         self.run_id = str(uuid4()) if state is None else state["native"]["run_id"]
@@ -146,9 +148,7 @@ class Native:
     def save(self):
         self.journal.save(self.state)
 
-    def checkpoint(self, *, force_source=False):
-        if not force_source:
-            raise AssertionError("Check live ownership/source before dispatch")
+    def model_dispatch_checkpoint(self, deadline, *, start_issue_branch=False):
         return self.allowed
 
 

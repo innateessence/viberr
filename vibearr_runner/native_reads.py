@@ -28,16 +28,23 @@ class ReadAttempt:
         self.no_launch_confirmed = not self.was_started
 
 
-def read(host, key, operation):
+def read(host, key, operation, *, cooldown=0):
     identity = hashlib.sha256(key.encode()).hexdigest()
     records = host.native.setdefault("transport_reads", {})
     record = records.setdefault(identity, {"attempts": 0, "retry_at": 0})
-    if record["attempts"] >= 3:
+    if record["attempts"] >= 3 and not cooldown:
         raise NativeReadExhausted("Remote read failed after three bounded attempts.")
-    if time.time() < record["retry_at"]:
+    now = time.time()
+    if now < record["retry_at"]:
         raise NativeReadWait("Waiting for remote read backoff or GitHub rate limit.")
+    if record["attempts"] >= 3:
+        record.update(attempts=0, retry_at=0)
     previous_attempts = record["attempts"]
+    previous_retry_at = record["retry_at"]
     record["attempts"] += 1
+    if cooldown and record["attempts"] >= 3:
+        # Persist the cooldown before an interrupted read can leave its third attempt unresolved.
+        record["retry_at"] = now + cooldown
     host.save()
     attempt = ReadAttempt()
     token = current_read_attempt.set(attempt)
@@ -52,11 +59,11 @@ def read(host, key, operation):
             raise DeliveryError(
                 "Git read could not launch; inspect the runner transport."
             ) from None
-        record["retry_at"] = max(
-            time.time() + 2 ** (record["attempts"] - 1), exc.retry_at
-        )
+        exhausted = record["attempts"] >= 3
+        delay = cooldown if exhausted and cooldown else 2 ** (record["attempts"] - 1)
+        record["retry_at"] = max(record["retry_at"], time.time() + delay, exc.retry_at)
         host.save()
-        if record["attempts"] >= 3:
+        if exhausted and not cooldown:
             raise NativeReadExhausted(
                 "Remote read failed after three bounded attempts."
             ) from None
@@ -66,7 +73,7 @@ def read(host, key, operation):
     finally:
         current_read_attempt.reset(token)
         if attempt.no_launch_confirmed:
-            record["attempts"] = previous_attempts
+            record.update(attempts=previous_attempts, retry_at=previous_retry_at)
             host.save()
     del records[identity]
     host.save()

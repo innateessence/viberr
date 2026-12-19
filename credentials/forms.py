@@ -12,7 +12,7 @@ class APISettingsForm(forms.ModelForm):
         min_value=60,
         max_value=86400,
         label="Auto sync interval (seconds)",
-        help_text="Default 60 seconds. Sync issues now queues an import without waiting for this interval.",
+        help_text="Default 60 seconds. Sync GitHub now queues an import without waiting for this interval.",
     )
 
     class Meta:
@@ -25,7 +25,7 @@ class APISettingsForm(forms.ModelForm):
             "github_credential": "GitHub API credential",
         }
         help_texts = {
-            "github_credential": "Imports GitHub issues for projects with Monitored and Fix issues on.",
+            "github_credential": "Discovers GitHub issues and pull requests for enabled workflows on monitored projects.",
         }
 
 

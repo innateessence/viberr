@@ -268,6 +268,7 @@ class FactoryLifecycle:
                 self.configuration,
                 payload,
                 issue_fix=self.host.issue_intake_required,
+                pull_request_feedback=self.host.native.get("followup_feedback"),
             )
             deadline = self.state.setdefault(
                 "agent_deadline",
@@ -375,19 +376,26 @@ class FactoryLifecycle:
         self.recovery().observe_role(request["operation_id"], observed)
         if observed["state"] == "not-started":
             self.host.require_human_dispatch()
-            if not self.recovery().before_dispatch(request["operation_id"]):
+
+            def before_start():
+                if not self.recovery().before_dispatch(
+                    request["operation_id"], start_issue_branch=role == "build"
+                ):
+                    return False
+                data["start_intent"] = True
+                self.host.save()
+                self.host.resources.dispatch(self.host.run_id, request["operation_id"])
+                return True
+
+            if adapter.start(session, before_start=before_start) is None:
                 return None
-            if role == "build":
-                self.host.start_issue_branch()
-            data["start_intent"] = True
-            self.host.save()
-            self.host.resources.dispatch(self.host.run_id, request["operation_id"])
-            adapter.start(session)
             if role == "intake":
                 self.host.status("intake", force=True)
             return None
         if observed["state"] == "running":
-            events = adapter.events(session)
+            events = (
+                adapter.events(session) if "followup" not in self.host.snapshot else []
+            )
             self.host.status(
                 "intake" if role == "intake" else "implementation",
                 detail=str(events[-1])[:2000] if events else "Factory role is running.",
