@@ -2,7 +2,6 @@
 
 import hashlib
 import re
-from datetime import timedelta
 from unicodedata import normalize
 from uuid import uuid5
 
@@ -18,7 +17,6 @@ from credentials.models import APISettings, Credential
 from credentials.redaction import selected_credential_values
 from projects.models import Project
 from projects.validators import normalize_repository_url
-from vibearr_app.api import read_body
 from vibearr_runner.gates import schedule
 from vibearr_runner.native_contract import digest as native_digest
 from vibearr_runner.review_contract import ReviewContractError
@@ -34,7 +32,17 @@ from .findings import (
     _finding_locations,
     _validated_review,
 )
-from .models import FindingDismissal, Run, RunEvidence, RunRetention
+from .models import FindingDismissal, Run, RunEvidence
+from .publication_requests import (
+    POSSIBLY_PRIVATE,
+    PUBLIC_PATH,
+    REPOSITORY_WINDOW,
+    positive_id,
+    protected,
+    publication_request,
+    publication_window,
+    valid_digest,
+)
 from .review_authority import authorize_review_configuration
 from .services import (
     REVIEW_FEEDBACK_DISPATCH,
@@ -45,18 +53,13 @@ from .services import (
     lock_controller,
     owned_run,
     redact_payload,
-    uuid_field,
 )
 
-DISPATCH_WINDOW = timedelta(minutes=15)
-REPOSITORY_WINDOW = timedelta(hours=24)
 REPOSITORY_LIMIT = 3
 MAX_FINDINGS = 3
 RECEIPT_IDENTITY = ("repository_id", "number", "head_sha")
-HEX_DIGEST = re.compile(r"[a-f0-9]{64}")
 BEFORE_DISPATCH = {"unavailable", "stale", "permission", "duplicate", "paused"}
 AFTER_DISPATCH = {"posted", "unknown", "rejected"}
-PUBLIC_PATH = re.compile(r"[A-Za-z0-9_./+ -]{1,200}")
 PUBLIC_HINTS = {
     "empty_input": "Check that the code handles empty input before accessing its contents.",
     "missing_value": "Check that missing input is handled before using the value.",
@@ -67,90 +70,22 @@ PUBLIC_HINTS = {
     "error_path": "Check that failure paths return an error and leave state consistent.",
     "resource_leak": "Check that the resource is released on success and failure paths.",
 }
-POSSIBLY_PRIVATE = re.compile(
-    r"[`@<>\r\n\t]|://|\bwww\.|\[[^\]]*\]\s*\(|\[\s*(?:redacted|removed)\s*\]|"
-    r"\b[\w.-]+\.(?:internal|local|localhost|corp)\b|\b(?:\d{1,3}\.){3}\d{1,3}\b|"
-    r"(?:^|\s)(?:~|/home|/root|/tmp|/var|/etc|/run|[A-Za-z]:)[/\\]|"
-    r"(?:^|[\s/])\.(?:env|ssh)(?:\b|$)|\b(?:id_rsa|id_ed25519)\b|"
-    r"\b(?:passwords?|credentials?|secrets?|passphrases?|private key|access token|api key|"
-    r"personal data|customer data|internal only|confidential|sensitive data|exploit\w*|"
-    r"vulnerabilit\w*|(?:auth|authentication|authorization) bypass|"
-    r"(?:sql|command) injection|remote code execution)\b|"
-    r"\b(?:curl|wget|sudo|chmod|chown|rm|bash|sh|powershell|python3?|git|docker|npm|pip)\s+"
-    r"(?:[-./]|(?:clone|push|fetch|checkout|reset|run|exec|install)\b)|"
-    r"\b(?:run|execute|invoke|copy|paste)\s+(?:this command|the following)\b|"
-    r"(?:^|\s)(?:[$#]>?|>)\s+\S|\$\(|&&|\|\|",
-    re.IGNORECASE,
-)
-
-
-def valid_digest(value):
-    return isinstance(value, str) and HEX_DIGEST.fullmatch(value) is not None
-
-
-def positive_id(value):
-    return type(value) is int and 0 < value < 2**63
 
 
 @runner_api_view("POST")
 @sensitive_variables()
 def feedback(request, run_id):
-    required = {"action", "claim_token", "finish_digest"}
-    try:
-        if len(request.body) > 2048:
-            raise ValidationError("Request exceeds the review feedback size limit.")
-        data = read_body(
-            request, required | {"digest", "actor_id", "outcome", "review_id"}
-        )
-    except ValidationError:
-        raise ValidationError(
-            {"body": "Send a bounded review feedback request."}
-        ) from None
-    claim = uuid_field(data, "claim_token")
-    if not valid_digest(data.get("finish_digest")):
-        raise ValidationError({"finish_digest": "Send the completed result digest."})
-    action = data.get("action")
-    if action in ("dispatch", "confirm"):
-        required |= {"digest", "actor_id"}
-        if not valid_digest(data.get("digest")) or not positive_id(
-            data.get("actor_id")
-        ):
-            raise ValidationError(
-                {"digest": "Send the prepared digest and a positive actor ID."}
-            )
-    elif action == "result":
-        required.add("outcome")
-        outcome = data.get("outcome")
-        if (
-            not isinstance(outcome, str)
-            or outcome not in BEFORE_DISPATCH | AFTER_DISPATCH
-        ):
-            raise ValidationError({"outcome": "Send a supported review outcome."})
-        if outcome == "posted":
-            required.add("review_id")
-            if not positive_id(data.get("review_id")):
-                raise ValidationError({"review_id": "Send a positive review ID."})
-    elif action != "prepare":
-        raise ValidationError(
-            {"action": "Choose prepare, dispatch, confirm or result."}
-        )
-    if set(data) != required:
-        raise ValidationError({"body": "Send only the fields for the selected action."})
-    request_secrets = [
-        str(claim),
-        claim.hex,
-        request.headers["Authorization"].split()[-1],
-        request.headers.get("X-Vibearr-Controller-Secret", ""),
-    ]
+    claim, data, request_secrets = publication_request(
+        request,
+        label="review feedback",
+        number_field="review_id",
+        outcomes=BEFORE_DISPATCH | AFTER_DISPATCH,
+    )
     return run_response(
         lambda: JsonResponse(
             _feedback(request.runner_identity, run_id, claim, data, request_secrets)
         )
     )
-
-
-def _protected(run, kind):
-    return run.evidence.filter(kind=kind, operation_id=uuid5(run.pk, kind)).first()
 
 
 def _done(run=None, outcome=None, review_id=None):
@@ -162,17 +97,6 @@ def _done(run=None, outcome=None, review_id=None):
             run, uuid5(run.pk, REVIEW_FEEDBACK_RESULT), REVIEW_FEEDBACK_RESULT, payload
         )
     return {"status": "done"}
-
-
-def _feedback_window(run):
-    now = timezone.now()
-    return bool(
-        run.finished_at
-        and now - DISPATCH_WINDOW <= run.finished_at <= now
-        and not RunRetention.objects.filter(
-            run=run, reporting_acknowledged_at__isnull=False
-        ).exists()
-    )
 
 
 def _current_revision(run, claim):
@@ -431,11 +355,11 @@ def _feedback(runner, run_id, claim, data, request_secrets):
         or snapshot.get("execution_kind") != "native"
         or not snapshot.get("review")
         or not snapshot.get("feedback")
-        or not _feedback_window(run)
-        or _protected(run, REVIEW_FEEDBACK_RESULT)
+        or not publication_window(run)
+        or protected(run, REVIEW_FEEDBACK_RESULT)
     ):
         return _done()
-    prior = _protected(run, REVIEW_FEEDBACK_DISPATCH)
+    prior = protected(run, REVIEW_FEEDBACK_DISPATCH)
     pull = snapshot["review"]
     if prior and (
         not isinstance(prior.payload, dict)
@@ -473,7 +397,7 @@ def _feedback(runner, run_id, claim, data, request_secrets):
         .removesuffix(".git")
     )
     if prior and action == "prepare":
-        if not _feedback_window(run):
+        if not publication_window(run):
             return _done()
         if not valid_digest(prior.payload.get("digest")) or not positive_id(
             prior.payload.get("actor_id")
@@ -498,7 +422,7 @@ def _feedback(runner, run_id, claim, data, request_secrets):
     if reason:
         return _done(run, "unknown" if prior else reason)
     digest = hashlib.sha256(body.encode()).hexdigest()
-    if not _feedback_window(run):
+    if not publication_window(run):
         return _done()
     if _posting_paused(document["global"], project):
         return _done(run, "unknown" if prior else "paused")

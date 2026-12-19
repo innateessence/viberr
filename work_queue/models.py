@@ -16,6 +16,7 @@ class QueueItem(models.Model):
         MANUAL = "manual", "Manual"
         GITHUB = "github", "GitHub issue"
         PULL = "pr", "GitHub pull request"
+        ANALYSIS = "scan", "Project analysis"
 
     class IssueState(models.TextChoices):
         OPEN = "open", "Open"
@@ -59,6 +60,7 @@ class QueueItem(models.Model):
     competing_pulls = models.JSONField(default=list, blank=True, editable=False)
     source_metadata = models.JSONField(default=dict, blank=True, editable=False)
     source_snapshot = models.JSONField(default=dict, blank=True, editable=False)
+    analysis_last_claim_day = models.DateField(null=True, blank=True, editable=False)
     followup = models.JSONField(default=dict, blank=True, editable=False)
     requested_branch = models.CharField(max_length=200, blank=True, editable=False)
     dependencies = models.JSONField(default=list, blank=True, editable=False)
@@ -88,6 +90,11 @@ class QueueItem(models.Model):
         base_manager_name = "all_objects"
         default_manager_name = "objects"
         constraints = [
+            models.UniqueConstraint(
+                fields=["project"],
+                condition=models.Q(source="scan"),
+                name="unique_project_analysis",
+            ),
             models.UniqueConstraint(
                 fields=["project", "github_repository_id", "pull_number"],
                 name="unique_project_github_pull",

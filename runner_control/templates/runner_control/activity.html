@@ -4,6 +4,29 @@
 {% block heading %}<section class="page-heading"><div><p class="eyebrow">BACKGROUND WORK</p><h1>Activity</h1><p class="subtitle">Current stages, waits and the latest reported progress.</p></div><a class="button-filter" href="{% url 'runner_activity' %}">Refresh activity</a></section>{% endblock %}
 {% block content %}
 <p class="field-hint">A snapshot of saved runner reports. Refresh to see updates; private worker logs remain in the worker.</p>
-<div class="queue-items activity-items">{% for run in runs %}{% include "runner_control/_run_card.html" %}{% empty %}<section class="panel empty-state"><p class="eyebrow">NOTHING RUNNING</p><h2>No active work</h2>{% if queue_wait_reason %}<p role="status">Runner wait · {{ queue_wait_reason }}</p>{% else %}<p>Open Queue to see pending tasks and any task-specific waits.</p>{% endif %}<div class="inline-actions"><a href="{% url 'index' %}">Open queue</a><a href="{% url 'runner_system' %}">Check system</a></div></section>{% endfor %}</div>
+<div class="queue-items activity-items">{% for run in runs %}{% include "runner_control/_run_card.html" %}{% empty %}<section class="panel empty-state"><p class="eyebrow">NOTHING RUNNING</p><h2>No active work</h2>{% if queue_wait_reason %}<p role="status">Runner wait · {{ queue_wait_reason }}</p>{% else %}<p>Open Queue to see pending tasks and any task-specific waits.</p>{% endif %}<div class="inline-actions"><a href="{% url 'index' %}">Open queue</a><a href="{% url 'runner_system' %}">Check system</a></div></section>{% endfor %}
+{% if drain_reports %}
+<section class="panel plan-section" aria-labelledby="activity-token-budgets">
+  <h2 id="activity-token-budgets">Token budgets</h2>
+  {% for evidence in drain_reports %}
+    <article aria-label="{{ evidence.runner.name }} token budget">
+      <h3>{{ evidence.runner.name }}</h3>
+      {% if evidence.presentation_error %}<p role="status">{{ evidence.presentation_error }}</p>
+      {% elif evidence.configuration_changed %}<p>Budget changed. Waiting for a new report.</p>
+      {% elif evidence.stale %}<p>Report expired. Waiting for fresh usage readings.</p>
+      {% else %}
+        {% with budget=evidence.report.token_budget %}
+        <p>{% if budget.id %}<a href="{% url 'token_budget_edit' budget.id %}">{{ budget.name }}</a>{% else %}{{ budget.name }}{% endif %} · Usual weekly reserve {{ budget.weekly_remaining_percent }}% · 5-hour reserve {{ budget.five_hour_remaining_percent }}% · {{ budget.drain_remaining_percent }}% target {{ budget.drain_at_hours }}h before reset</p>
+        {% endwith %}
+        {% for reading in evidence.report.readings %}
+          <p>{{ reading.backend }} · Credential {{ reading.credential_id|default_if_none:"unselected" }}</p>
+          {% include "runner_control/_weekly_drain_status.html" %}
+        {% empty %}<p>Waiting for usage readings.</p>{% endfor %}
+      {% endif %}
+    </article>
+  {% endfor %}
+</section>
+{% endif %}
+</div>
 {% if page.paginator.num_pages > 1 %}<nav class="pagination" aria-label="Activity pages">{% if page.has_previous %}<a href="?page={{ page.previous_page_number }}">Previous attempts</a>{% endif %}<span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a href="?page={{ page.next_page_number }}">More attempts</a>{% endif %}</nav>{% endif %}
 {% endblock %}

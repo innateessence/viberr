@@ -119,10 +119,10 @@ class NativeReviewTests(TestCase):
         self.bundle = review_bundle()
         self.report = {"findings": []}
         self.queue = ReviewQueue(self.bundle)
-        profile = ValidationProfile(
+        self.profile = ValidationProfile(
             "sha256:" + "a" * 64, "sha256:" + "b" * 64, "c" * 64
         )
-        self.executor = RoleExecutor(profile)
+        self.executor = RoleExecutor(self.profile)
         self.executor.role_profiles = {
             "reviewer-code": self.executor.role_profiles["reviewer-code"]
         }
@@ -203,7 +203,12 @@ class NativeReviewTests(TestCase):
         self.assertEqual(self.host.claim_review_project_ids, [7])
         self.assertTrue(self.host.claim_manual_only)
         self.assertEqual(
-            self.queue.calls[0][3], {"include_reviews": "true", "manual_only": "true"}
+            self.queue.calls[0][3],
+            {
+                "include_reviews": "true",
+                "include_analysis": "true",
+                "manual_only": "true",
+            },
         )
         self.assertEqual(len(self.executor.started), 1)
         self.assertEqual(

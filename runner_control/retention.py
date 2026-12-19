@@ -10,10 +10,10 @@ from django.utils.crypto import constant_time_compare
 from .auth import token_digest
 from .models import ContextSnapshot, PlanVersion, Run, RunRetention
 from .services import (
-    REVIEW_FEEDBACK_DISPATCH,
-    REVIEW_FEEDBACK_RESULT,
+    ANALYSIS_EVIDENCE,
+    PUBLICATION_RECEIPTS,
     RunConflict,
-    is_review_run,
+    is_private_run,
     lock_controller,
     owned_run,
 )
@@ -34,10 +34,8 @@ PRESERVED_EVIDENCE = {
     "publication_observation",
     "review_input",
     "review_report",
-    REVIEW_FEEDBACK_DISPATCH,
-    REVIEW_FEEDBACK_RESULT,
 }
-PRESERVED_EVIDENCE.update(ARTIFACT_KINDS)
+PRESERVED_EVIDENCE.update(ARTIFACT_KINDS | ANALYSIS_EVIDENCE | PUBLICATION_RECEIPTS)
 
 
 def policy(runner=None):
@@ -208,7 +206,7 @@ def purge_run(run_id, now=None):
             retention.documents_removed_at = now
             if run.configuration_snapshot.get(
                 "execution_kind"
-            ) == "native" and not is_review_run(run):
+            ) == "native" and not is_private_run(run):
                 original = run.source_snapshot
                 tombstone = {"purged": True, "digest": digest(original)}
                 from .publication_services import publication_facts

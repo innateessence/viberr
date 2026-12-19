@@ -13,8 +13,11 @@ Supported credential selections are:
 | OpenCode | External Ollama connection and installed model |
 
 GitLab, SSH keys, model API keys and uploaded subscription-session JSON are not
-supported credential types. This revision creates a fresh schema and does not
-convert older credential records.
+supported credential types. Keep credential records and private state from before
+the canonical Vibearr schema separate. For an existing canonical installation,
+take a quiesced backup that includes the stored credentials and encryption key
+before upgrading.
+See [drain, backup and upgrade](docker-operations.md#drain-backup-and-upgrade).
 
 ![Subscription login credential form](images/vibearr-connections.png)
 
@@ -70,6 +73,14 @@ endpoint checks the owned claim, completed result, current publication
 authority and credential version. Immediately before the GitHub write, the app
 must confirm that the same protected dispatch is still authorized. The worker
 continues to receive the review input and selected model account only.
+
+With **File verified issues on GitHub** enabled, the trusted runner can obtain
+the pinned repository publication token through the dedicated analysis filing
+endpoint after a successful private scan. The app checks the owned claim,
+current project and credential, and the verified, non-sensitive finding.
+The runner uses the token for upstream checks and the single issue submission.
+The token stays out of the worker, run snapshot, ordinary secrets response,
+journal and logs. [Optional GitHub issue filing](runner-settings.md#optional-github-issue-filing).
 
 Issue and PR discovery can succeed independently. A GitHub token with access to
 pull requests can keep reviews eligible when the issues endpoint is unavailable.

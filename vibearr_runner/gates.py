@@ -13,6 +13,10 @@ from .journal import Journal, JournalError
 AccountKey = tuple[str, int | None]
 
 
+class CheckpointExpired(JournalError):
+    pass
+
+
 def utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         raise ValueError("An aware clock is required.")
@@ -71,8 +75,13 @@ class GateDecision:
 
     @property
     def permits_active_prompt(self) -> bool:
+        ignorable = {"checkpoint_expired"}
+        hours = (self.token_budget or {}).get("drain_at_hours")
+        if type(hours) is int and 1 <= hours <= 167:
+            # A preflight prompt can still be running when the drain's cap exception ends.
+            ignorable.add("window_limit")
         return all(
-            reason == "checkpoint_expired" or reason.startswith("usage_")
+            reason in ignorable or reason.startswith("usage_")
             for reason in self.reasons
         )
 
@@ -197,7 +206,11 @@ class GateEvaluator:
         self.max_usage_age_seconds = max_usage_age_seconds
 
     def current(self, decision: GateDecision) -> bool:
-        return utc(self.clock()) < datetime.fromisoformat(decision.next_check_at)
+        return (
+            datetime.fromisoformat(decision.checked_at)
+            <= utc(self.clock())
+            < datetime.fromisoformat(decision.next_check_at)
+        )
 
     def processing_window_open(self, configuration) -> bool:
         interval, _ = schedule(configuration["global"], utc(self.clock()))
@@ -263,8 +276,6 @@ class GateEvaluator:
         ):
             reasons.append("capacity")
         started = 0 if interval is None else gate["counts"].get(interval.id, 0)
-        if checkpoint == "claim" and started >= controls["tasks_per_window"]:
-            reasons.append("window_limit")
         usage_configuration = {
             **configuration,
             "accounts": list(configuration["accounts"]),
@@ -275,12 +286,24 @@ class GateEvaluator:
             original_accounts = gate.get("attempt_accounts", {}).get(run_id, [])
             usage_configuration["accounts"].extend(original_accounts)
         readings, usage_reasons = self._usage(usage_configuration, now)
+        all_draining = bool(readings) and all(
+            reading.get("weekly_drain", {}).get("active") for reading in readings
+        )
+        if (
+            checkpoint == "claim"
+            and started >= controls["tasks_per_window"]
+            and not all_draining
+        ):
+            reasons.append("window_limit")
         reasons.extend(usage_reasons)
         poll = timedelta(seconds=controls["polling_interval_seconds"])
         next_check = now + poll
         if next_boundary is not None:
             next_check = min(next_check, next_boundary)
         for reading in readings:
+            drain = reading.get("weekly_drain")
+            if drain and not drain["active"]:
+                next_check = min(next_check, datetime.fromisoformat(drain["starts_at"]))
             for window in reading["windows"]:
                 expiry = datetime.fromisoformat(window["observed_at"]) + timedelta(
                     seconds=self.max_usage_age_seconds
@@ -293,7 +316,7 @@ class GateEvaluator:
                     next_check = min(
                         next_check, datetime.fromisoformat(window["reset_at"])
                     )
-        if utc(self.clock()) >= next_check:
+        if not now <= utc(self.clock()) < next_check:
             reasons.append("checkpoint_expired")
         decision = GateDecision(
             not reasons,
@@ -335,6 +358,17 @@ class GateEvaluator:
                 "five_hour": budget["five_hour_remaining_percent"],
             }
         )
+        drain_hours, drain_target = 0, 0
+        if budget is not None:
+            hours = budget.get("drain_at_hours")
+            target = budget.get("drain_remaining_percent")
+            if (
+                type(hours) is int
+                and 1 <= hours <= 167
+                and type(target) is int
+                and 0 <= target <= min(100, budget["weekly_remaining_percent"])
+            ):
+                drain_hours, drain_target = hours, target
         reports = []
         reasons = []
         accounts = configuration["accounts"]
@@ -360,7 +394,16 @@ class GateEvaluator:
                 continue
             try:
                 reading = adapter.read_usage(account, now)
-                self._reading(report, reading, utc(self.clock()), reserve, thresholds)
+                valid = self._reading(
+                    report,
+                    reading,
+                    utc(self.clock()),
+                    reserve,
+                    thresholds,
+                    drain_enabled=bool(drain_hours),
+                )
+                if valid and drain_hours:
+                    self._apply_weekly_drain(report, now, drain_hours, drain_target)
             except Exception:
                 # Provider errors never become an unlimited allowance or leak provider text.
                 report["status"] = "unavailable"
@@ -376,13 +419,15 @@ class GateEvaluator:
         now: datetime,
         reserve: float,
         thresholds=None,
-    ):
+        *,
+        drain_enabled=False,
+    ) -> bool:
         if not reading.supported:
             report["status"] = "unsupported"
-            return
+            return False
         if not reading.windows:
             report["status"] = "missing"
-            return
+            return False
         statuses = []
         seen = set()
         for window in reading.windows:
@@ -437,9 +482,37 @@ class GateEvaluator:
             )
         if thresholds is not None and not set(thresholds).issubset(seen):
             statuses.append("missing")
-        report["status"] = next(
-            (status for status in statuses if status != "ready"), "ready"
+        unusable = next(
+            (status for status in statuses if status not in {"ready", "reserve"}), None
         )
+        report["status"] = (
+            unusable
+            if drain_enabled and unusable
+            else next((status for status in statuses if status != "ready"), "ready")
+        )
+        return unusable is None
+
+    def _apply_weekly_drain(self, report, checked_at, hours, target):
+        windows = {window["window_id"]: window for window in report["windows"]}
+        if any(window["reset_at"] is None for window in windows.values()):
+            return
+        weekly = windows["weekly"]
+        reset = datetime.fromisoformat(weekly["reset_at"])
+        start = reset - timedelta(hours=hours)
+        active = start <= checked_at < reset
+        report["weekly_drain"] = {"starts_at": stamp(start), "active": active}
+        if active:
+            weekly["status"] = (
+                "ready" if weekly["remaining_percent"] > target else "reserve"
+            )
+            report["status"] = next(
+                (
+                    window["status"]
+                    for window in windows.values()
+                    if window["status"] != "ready"
+                ),
+                "ready",
+            )
 
     def prepare_claim(
         self, state: dict[str, Any], run_id: str, decision: GateDecision
@@ -452,7 +525,7 @@ class GateEvaluator:
             raise JournalError("An allowed claim checkpoint is required.")
         gate = state["gates"]
         if not self.current(decision):
-            raise JournalError("The claim checkpoint has expired.")
+            raise CheckpointExpired("The claim checkpoint has expired.")
         if gate.get("pending_claim"):
             raise JournalError("Reconcile the pending claim first.")
         if gate.get("checkpoint") != decision.data():

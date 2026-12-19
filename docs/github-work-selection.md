@@ -178,6 +178,15 @@ Links to deleted lines use the verified comparison base and original file path.
 Older reviews that lack those details keep their deleted-line findings in
 **History**.
 
+## Issues filed by project analysis
+
+An issue filed through **File verified issues on GitHub** enters the ordinary
+GitHub issue feed. Its existence does not queue a coding task. **Monitored**
+and **Fix issues** must both be on for automatic issue discovery and claims,
+and the project's normal author, hold, backfill, dependency, intake and
+competing-work rules still apply. Any resulting PR requires a human merge.
+[Optional GitHub issue filing](runner-settings.md#optional-github-issue-filing).
+
 ## Supervisor interfaces
 
 `work_queue.services.source_wait_reason(item)` is the shared source policy.

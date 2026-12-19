@@ -74,8 +74,13 @@ class NativeLifecycle:
         reports = [
             *preflight.get("projects", {}).values(),
             *preflight.get("reviews", {}).values(),
+            *preflight.get("analyses", {}).values(),
         ]
-        ready = bool(self.ready_projects or self.preflight.review_projects)
+        ready = bool(
+            self.ready_projects
+            or self.preflight.review_projects
+            or self.preflight.analysis_projects
+        )
         reasons = [value["reason"] for value in reports if not value.get("ready")]
         if not reasons and not ready:
             accounts = state.get("native_preflight", {}).get("accounts", {})
@@ -121,6 +126,14 @@ class NativeLifecycle:
     @property
     def is_review(self):
         return "review" in self.snapshot or self.run["item"].get("source") == "pr"
+
+    @property
+    def is_analysis(self):
+        return "analysis" in self.snapshot or self.run["item"].get("source") == "scan"
+
+    @property
+    def read_only(self):
+        return self.is_review or self.is_analysis
 
     @property
     def followup(self):
@@ -172,6 +185,10 @@ class NativeLifecycle:
         return profile
 
     def secret(self, purpose, *, reconciliation=False, completion=False):
+        if self.is_analysis and purpose != "implementation":
+            raise NativeFailure(
+                "Project analysis grants only the selected implementation credential."
+            )
         try:
             return self.client.request(
                 "POST",
@@ -627,10 +644,13 @@ class NativeLifecycle:
         if "native" not in state:
             controls = self.snapshot["global"]
             claimed_at = datetime.fromisoformat(self.run["run"]["created_at"])
+            phase = "context"
+            if self.read_only:
+                phase = "analysis" if self.is_analysis else "review"
             state["native"] = {
                 "schema_version": 1,
                 "run_id": self.run_id,
-                "phase": "review" if self.is_review else "context",
+                "phase": phase,
                 "attempt": 0,
                 "deadline": (
                     claimed_at + timedelta(seconds=controls["task_timeout_seconds"])
@@ -665,13 +685,18 @@ class NativeLifecycle:
             (time.monotonic() + remaining, self.local_checkpoint, process_checkpoint)
         )
         try:
-            review = None
-            if self.is_review:
-                from .native_review import ReviewLifecycle
-
-                if "review" not in self.snapshot:
+            private_workflow = None
+            if self.read_only:
+                identity = "analysis" if self.is_analysis else "review"
+                if identity not in self.snapshot or (
+                    self.is_analysis and self.is_review
+                ):
                     raise NativeFailure(
-                        "Private review claim is missing its pinned identity."
+                        "Read-only claim has an invalid pinned identity."
+                    )
+                if stage != identity:
+                    raise ReconciliationRequired(
+                        "Read-only journal has an invalid lifecycle phase."
                     )
                 pending = state.get("request") or {}
                 if pending.get("status") == "pending" and (
@@ -679,8 +704,15 @@ class NativeLifecycle:
                     or utcnow() >= datetime.fromisoformat(self.native["deadline"])
                 ):
                     self.stop_resources()
-                review = ReviewLifecycle(self)
-                review.recover_intent()
+                if self.is_analysis:
+                    from .native_analysis import AnalysisLifecycle
+
+                    private_workflow = AnalysisLifecycle(self)
+                else:
+                    from .native_review import ReviewLifecycle
+
+                    private_workflow = ReviewLifecycle(self)
+                private_workflow.recover_intent()
             if (state.get("request") or {}).get("status") == "pending":
                 pending = state["request"]
                 self.metadata_request(pending["path"], pending["payload"])
@@ -694,8 +726,8 @@ class NativeLifecycle:
                 "cancellation_requested_at"
             ):
                 return self.finish_failure()
-            if review is not None:
-                return review.step()
+            if private_workflow is not None:
+                return private_workflow.step()
             metadata = self.native.get("metadata", {})
             if "termination" in metadata and metadata.get("verified-delivery", {}).get(
                 "acknowledged"
@@ -770,7 +802,7 @@ class NativeLifecycle:
             self.status(
                 "waiting",
                 reason=reason[:2000],
-                validation_status="not_started" if self.is_review else validation,
+                validation_status="not_started" if self.read_only else validation,
                 force=True,
             )
         except APIError:
@@ -1668,7 +1700,7 @@ class NativeLifecycle:
         return "reporting_pending"
 
     def stop_resources(self):
-        if self.native.get("phase") == "review":
+        if self.read_only:
             if not self.resources.path(self.run_id).exists():
                 return {"operations": [], "builds": []}
             return self.resources.reconcile(self.run_id, self.executor, stop=True)
@@ -1706,7 +1738,7 @@ class NativeLifecycle:
             if value["operation_id"] in expected
         ]
         publications = []
-        if not self.is_review:
+        if not self.read_only:
             from .native_delivery import NativeDelivery
 
             publications = NativeDelivery(self).reconcile_publications()
@@ -1735,7 +1767,7 @@ class NativeLifecycle:
                 operations=operations,
                 builds=builds,
                 local_processes=(
-                    [] if self.is_review else self.state.get("processes", {})
+                    [] if self.read_only else self.state.get("processes", {})
                 ),
                 publications=publications,
             )

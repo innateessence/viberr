@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from django.core.exceptions import ValidationError
@@ -193,6 +193,38 @@ def repository_metadata(repository_url, token, repository_id=None):
         "owner_id": owner,
         "repository_url": url,
         "default_branch": branch,
+    }
+
+
+@sensitive_variables()
+def fetch_analysis_revision(repository, branch, *, token, now=None):
+    branch = branch or repository["default_branch"]
+    try:
+        if not isinstance(branch, str) or not 0 < len(branch) <= 200:
+            raise ValueError
+        validate_branch(branch)
+        encoded = quote(branch, safe="")
+    except (ValueError, ValidationError):
+        raise GitHubAPIError("Project analysis base branch is invalid.") from None
+    repository_id = repository["repository_id"]
+    payload, _ = github_read(f"/repositories/{repository_id}/branches/{encoded}", token)
+    try:
+        if payload["name"] != branch:
+            raise ValueError
+        _, sha = pull_revision({"ref": branch, "sha": payload["commit"]["sha"]})
+    except (KeyError, TypeError, ValueError, ValidationError):
+        raise GitHubAPIError(
+            "GitHub returned invalid project analysis branch metadata."
+        ) from None
+    return {
+        "repository_id": repository_id,
+        "owner_id": repository["owner_id"],
+        "branch": branch,
+        "sha": sha,
+        "day": (now or datetime.now(timezone.utc))
+        .astimezone(timezone.utc)
+        .date()
+        .isoformat(),
     }
 
 

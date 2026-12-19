@@ -19,10 +19,10 @@ Live acceptance and deployment remain separate.
 | 10 | Discover incoming PRs | 02 | Done | `feature/mr-10-pr-discovery` · `1dcb5f9` |
 | 11 | Run private reviews | 10 | Done | `feature/mr-11-private-reviews` · `e266a06` |
 | 12 | Show actionable findings | 03, 11 | Done | `feature/mr-12-findings` · `bf1e2e9` |
-| 13 | Publish authorized reviews | 05, 12 | Done | `feature/mr-13-pr-feedback` |
-| 14 | Analyze the base branch | 06, 09, 12 | Pending | — |
-| 15 | File verified issues | 05, 14 | Pending | — |
-| 16 | Integrate Projects across workflows | 08, 09, 13, 15 | Pending | — |
+| 13 | Publish authorized reviews | 05, 12 | Done | `feature/mr-13-pr-feedback` · `23f206d` |
+| 14 | Analyze the base branch | 06, 09, 12 | Done | `feature/mr-14-analysis` · `cfdc916` |
+| 15 | File verified issues | 05, 14 | Done | `feature/mr-15-issue-filing` · `7a24c82` |
+| 16 | Integrate Projects across workflows | 08, 09, 13, 15 | Done | `feature/mr-16-overview` |
 
 ### MR 01 · Simplify the coding runner editor
 
@@ -299,6 +299,106 @@ A full first page of 100 reviews holds feedback. Authorization and the GitHub
 write cannot be atomic. See [review limits](runner-settings.md#optional-github-review-feedback).
 Live publishing remains untested.
 
+### MR 14 · Analyze pinned Python calculations privately
+
+Queue at most one scan per UTC day under the existing schedule and budget.
+Pin up to eight Python files to one commit. Require a qualified read-only
+reviewer and an offline check before marking a calculation reproduced.
+Keep reports in History and Findings. Analysis has no GitHub write path.
+Apply projects.0008_project_analysis and work_queue.0005_queueitem_analysis.
+The project editor switch follows in MR 15.
+
+Disposable Docker passed 1,607 Django tests (13 skipped), 403 executor
+tests (21 skipped), 1,191 runner tests (2 skipped), three distribution
+installs, migration checks, Black, Ruff, mypy, ShellCheck and actionlint.
+Worker isolation and restart checks passed. The installed check reproduced
+the empty-input crash and rejected both a corrected formula and a nonempty
+input. Chromium verified [Findings](screenshots/analysis/analysis-findings-desktop.png),
+[History](screenshots/analysis/analysis-history-mobile.png), dismissal, Queue,
+operations and deletion. After the last pause fix, 62 targeted Django tests
+and 40 portable tests passed.
+
+Three independent Sol reviewers and Astra approved after fixes to role
+qualification, reserve enforcement, calculation matching, dismissals,
+deletion and pause handling. Verification covers only the documented
+simple arithmetic and list formulas. End-to-end impact and performance
+remain unverified. No live coding, GitHub posting or deployment.
+
+### MR 15 · File verified calculation failures on GitHub when authorized
+
+Add Analyze project and a separate, default-off GitHub filing choice for
+future scans. Apply projects.0009_project_file_issues. After a verified
+private report, recheck scan evidence, authority, dismissals, issue and PR
+history, branch and permissions. Reserve one dispatch per finding and one
+per upstream repository in 24 hours. Fix issues uses ordinary discovery
+and selection. Human merging is unchanged.
+
+Docker ran 1,660 Django tests (13 skipped), 403 executor tests (21 skipped)
+and 1,219 runner tests (2 skipped). Migrations, Django checks, Black, Ruff,
+mypy, ShellCheck, actionlint and Chromium operations and deletion passed.
+Controlled fixtures recovered an accepted issue after two failed result
+requests and restart without posting again. Chromium verified the
+[settings](screenshots/issue-filing/filing-editor-desktop.png),
+[confirmed issue](screenshots/issue-filing/filing-posted-mobile.png) and
+[unconfirmed delivery](screenshots/issue-filing/filing-unknown-desktop.png).
+
+Three independent Sol reviewers and Astra approved after fixes for credential
+separation and redaction, malformed switches, pagination, last-minute access
+changes and interrupted reporting. Requires upstream push and issue access.
+Stops if six pages of 50 cannot establish complete history. Only supported
+calculation failures qualify. The posting check and GitHub write cannot be
+atomic. No live provider or external publication was used.
+
+The first combined release check exposed a packaging defect in `4d11d78`.
+The standalone runner now validates saved findings without the optional
+executor. Native work still requires a qualified worker. All 28 filing
+tests passed with the executor absent. The installed runner suite passed
+both with and without it. Docker reran 1,660 application tests, 403 executor
+tests, 1,221 runner tests, all three distribution tests and the static checks.
+The new path checks agreed with the old checks on 77,354 inputs.
+Independent Sol re-review and Astra final review passed.
+
+### MR 16 · Show workflow status and outstanding work in Projects
+
+Filter Projects by name, repository, workflow and state. Show the latest
+run or issue decision, outstanding Vibearr PRs, findings, and a current
+reason for waiting. Keep Queue bookmarks and version-checked monitoring
+controls. Use saved evidence for links and counts. No schema change.
+
+A Docker scenario exercised all three workflows across ten projects.
+It paused a review, recovered a lost issue response without a second POST,
+sent the issue through ordinary intake, and withheld a second filing after
+access was revoked. Five runs across three of the projects used fixture
+providers and GitHub transports. The remaining projects exercised discovery
+and eligibility. No live provider sessions or external posts.
+
+Docker ran 1,689 application and deployment tests (13 skipped) and 392
+focused tests after refining the assignment and design messages. Migration
+drift, Django checks, Black, Ruff, mypy, ShellCheck and actionlint passed.
+Chromium verified [ten projects](screenshots/overview/overview-all-desktop.png),
+[outstanding PRs](screenshots/overview/overview-pulls-mobile.png),
+[combined filters](screenshots/overview/overview-filtered-mobile.png),
+[decision links](screenshots/overview/overview-selection-desktop.png),
+navigation, monitoring changes, deletion and narrow screens.
+
+A disposable PostgreSQL upgrade applied all 13 forward migrations from the
+canonical baseline. It preserved 3 projects including one archived project,
+9 queue entries, runner settings and both budget reserves. New GitHub
+posting options stayed off. The [upgrade guide](docker-operations.md#drain-backup-and-upgrade)
+covers drain failures, protected backups and restricting live acceptance.
+
+Three independent Sol reviewers and Astra approved the corrected wait
+reasons, redaction, delivery status, History links and upgrade guidance.
+Projects shows one representative reason for waiting. Use Queue for
+individual items. If redaction fails, the list hides names, branches,
+repository and PR links, while retaining counts and status. Outstanding
+PRs can include unconfirmed closures.
+
 ## Handoff
 
-Start MR 14 from feature/mr-13-pr-feedback. Use the established Python 3.12 worker to reproduce crashes privately and leave unmeasured claims unverified. Preserve docker-compose.yml.
+Review the unmerged branches in numerical order. The final branch is
+`feature/mr-16-overview`. Keep the Docker engineering report with its exact
+commit. Apply migrations and requalify the installed worker before any
+separately approved live acceptance. See the [release status](plan-status.md)
+for account, provider, GitHub and human merge checks. No deployment or external
+publication was performed.

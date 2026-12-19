@@ -3,6 +3,7 @@ from datetime import timedelta
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from uuid import uuid4
 from unittest.mock import patch
@@ -114,6 +115,51 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         self.assertEqual(len(claims), 1)
         self.assertEqual(sum(self.state["gates"]["counts"].values()), 1)
 
+    def test_no_claim_is_sent_when_weekly_drain_ends_while_persisting_intent(self):
+        config = self.client.configuration_document
+        now = NOW
+        reset = NOW + timedelta(seconds=1)
+        self.gates.clock = lambda: now
+        self.gates.adapters[("fake", 1)] = FakeUsage(
+            [
+                UsageWindow("weekly", 20, now, reset),
+                UsageWindow("five_hour", 70, now, now + timedelta(hours=1)),
+            ]
+        )
+        config["global"]["token_budget"] = {
+            "id": 1,
+            "name": "Weekly reserve",
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 0,
+            "drain_at_hours": 24,
+            "drain_remaining_percent": 5,
+        }
+        controller = Controller(
+            self.client,
+            self.journal,
+            gates=self.gates,
+            lifecycle_factory=lambda *args, **kwargs: SimpleNamespace(
+                ready=lambda config: True
+            ),
+        )
+        prepare = self.journal.prepare
+
+        def slow_prepare(*args):
+            nonlocal now
+            prepare(*args)
+            now = reset
+
+        with patch.object(self.journal, "prepare", side_effect=slow_prepare) as intent:
+            self.assertEqual(controller.cycle(self.state, config), "wait")
+        intent.assert_called_once()
+        self.assertFalse(
+            any(path.endswith("/runs/claim/") for _, path, _ in self.client.calls)
+        )
+        recovered = self.journal.load()
+        self.assertIsNone(recovered["operation"])
+        self.assertIsNone(recovered["gates"]["pending_claim"])
+        self.assertEqual(recovered["gates"]["counts"], {})
+
     def test_uncommitted_claim_is_not_replayed_when_current_controls_close(self):
         self.pending_claim()
         original = copy.deepcopy(self.state["operation"])
@@ -134,6 +180,37 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
             self.recovery.reconcile(self.state)
         self.assertIn("outside_window", self.state["gates"]["checkpoint"]["reasons"])
         self.assertEqual(self.client.calls, [])
+
+    def test_uncommitted_claim_cannot_retry_after_weekly_drain_expires(self):
+        self.pending_claim()
+        now = NOW
+        reset = now + timedelta(seconds=1)
+        self.gates.clock = lambda: now
+        self.gates.adapters[("fake", 1)] = FakeUsage(
+            [
+                UsageWindow("weekly", 20, now, reset),
+                UsageWindow("five_hour", 70, now, now + timedelta(hours=1)),
+            ]
+        )
+        self.client.configuration_document["global"]["token_budget"] = {
+            "id": 1,
+            "name": "Weekly reserve",
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 0,
+            "drain_at_hours": 24,
+            "drain_remaining_percent": 5,
+        }
+
+        def delayed_report(report):
+            nonlocal now
+            self.assertTrue(report["allowed"])
+            now = reset
+
+        with patch.object(self.client, "gate_report", side_effect=delayed_report):
+            with self.assertRaisesRegex(ReconciliationRequired, "processing gates"):
+                self.recovery.reconcile(self.state)
+        self.assertEqual(self.client.calls, [])
+        self.assertEqual(self.state["gates"]["pending_claim"]["run_id"], self.run_id)
 
     def test_uncommitted_claim_requires_current_and_original_account_usage(self):
         from .gates import UsageReading, UsageWindow

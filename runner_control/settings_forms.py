@@ -111,16 +111,56 @@ class RunnerSettingsForm(forms.ModelForm):
 
 
 class TokenBudgetForm(forms.ModelForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for name in ("drain_at_hours", "drain_remaining_percent"):
+            self.fields[name].required = False
+
+    def clean(self):
+        data = super().clean()
+        saved_hours = self.instance.drain_at_hours if self.instance.pk else 0
+        hours = data.get("drain_at_hours")
+        target = data.get("drain_remaining_percent")
+        if hours is None and "drain_at_hours" in data:
+            if self.add_prefix("drain_at_hours") in self.data:
+                self.add_error(
+                    "drain_at_hours",
+                    "Enter hours before reset or 0 to turn off weekly draining.",
+                )
+            else:
+                data["drain_at_hours"] = saved_hours
+        if target is None and "drain_remaining_percent" in data:
+            if data.get("drain_at_hours") and (
+                not saved_hours
+                or self.add_prefix("drain_remaining_percent") in self.data
+            ):
+                self.add_error(
+                    "drain_remaining_percent", "Enter a weekly drain target."
+                )
+            else:
+                data["drain_remaining_percent"] = self.instance.drain_remaining_percent
+        return data
+
     class Meta:
         model = TokenBudget
-        fields = ["name", "weekly_remaining_percent", "five_hour_remaining_percent"]
+        fields = [
+            "name",
+            "weekly_remaining_percent",
+            "five_hour_remaining_percent",
+            "drain_at_hours",
+            "drain_remaining_percent",
+        ]
         labels = {
             "weekly_remaining_percent": "Weekly usage remaining (%)",
             "five_hour_remaining_percent": "5-hour usage remaining (%)",
+            "drain_at_hours": "Drain tokens at",
+            "drain_remaining_percent": "Drain target (%)",
         }
         help_texts = {
-            "weekly_remaining_percent": "Wait before new work when weekly usage remaining is at or below this percentage.",
-            "five_hour_remaining_percent": "Zero permits work until the 5-hour allowance is exhausted. Both thresholds must pass.",
+            "weekly_remaining_percent": "Weekly reserve outside the drain period.",
+            "five_hour_remaining_percent": "Enter 0 to use the full 5-hour allowance.",
+            "drain_at_hours": "Hours before the account’s weekly reset (1–167). Enter 0 to turn off weekly draining.",
+            "drain_remaining_percent": "Weekly usage to keep during the drain. Enter 0 to use the full weekly allowance.",
         }
 
 

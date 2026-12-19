@@ -12,7 +12,10 @@ from vibearr_executor.compact_profiles import profiles
 from vibearr_executor.contracts import Manifest
 from vibearr_runner import native_contract as contract
 from vibearr_runner.native_cli import NativeCLIAdapter
-from vibearr_runner.native_conformance import validate_role_binding
+from vibearr_runner.native_conformance import (
+    require_private_review,
+    validate_role_binding,
+)
 from vibearr_runner.native_sessions import NativeSession
 from vibearr_runner.review_contract import REVIEW_PROMPT, validate_review_report
 from work_queue.github import GitHubAPIError
@@ -36,6 +39,7 @@ from .services import (
     RunConflict,
     append_evidence,
     complete_run,
+    is_analysis_run,
     json_digest,
     lock_controller,
     owned_run,
@@ -67,8 +71,11 @@ def bind_intent(run, document, value):
         )
     if run.evidence.filter(kind__in=["native_intent", "native_termination"]).exists():
         raise RunConflict("Reconcile the original review operation.")
-    source = review_input(run)
-    session = NativeSession.from_data(data["session"])
+    bind_reviewer_session(run, value, review_input(run), policy, REVIEW_PROMPT)
+
+
+def bind_reviewer_session(run, value, source, policy, prompt, *, analysis=False):
+    session = NativeSession.from_data(value["data"]["session"])
     manifest = session.manifest
     account = selected_account(run)
     reference = next(
@@ -78,7 +85,7 @@ def bind_intent(run, document, value):
     )
     adapter = NativeCLIAdapter(None, account["backend"])
     prompt_context = adapter.context(
-        account, REVIEW_PROMPT, reference["kind"], factory_role="reviewer-code"
+        account, prompt, reference["kind"], factory_role="reviewer-code"
     )
     profile = validate_role_binding(
         source["role_profile"],
@@ -86,6 +93,8 @@ def bind_intent(run, document, value):
         runtime_binding_digest=session.runtime_binding_digest,
         execution_identity=session.execution_identity,
     )
+    if analysis:
+        require_private_review(profile, analysis=True)
     if (
         session.account != account
         or session.adapter != account["backend"]
@@ -176,12 +185,12 @@ def finish_review_run(runner, run, claim_token, result, report):
         raise ValidationError(
             {"outcome": "Failed reviews record only failure or cancellation."}
         )
-    return _complete_review(runner, run.pk, claim_token, result)
+    return complete_private_run(runner, run.pk, claim_token, result)
 
 
 @transaction.atomic
 @sensitive_variables()
-def _complete_review(runner, run_id, claim_token, result):
+def complete_private_run(runner, run_id, claim_token, result):
     lock_controller(runner)
     run = owned_run(runner, run_id)
     if not result["outcome"]:
@@ -215,9 +224,20 @@ def _complete_review(runner, run_id, claim_token, result):
     if outcome == "reviewed":
         authorize_review(run, document)
         _save_report(run, result["review_report"])
+    if outcome == "analyzed":
+        from .analysis_authority import authorize_analysis
+        from .analysis_evidence import save_report
+
+        authorize_analysis(run, document)
+        save_report(run, result["analysis_report"])
+    finish_item = finish_review_item
+    if is_analysis_run(run):
+        from work_queue.services import finish_analysis_item
+
+        finish_item = finish_analysis_item
     error_summary = redact_run_payload(run, result["error_summary"])
     complete_run(run, result["status"], "", error_summary, digest, outcome)
-    if not finish_review_item(
+    if not finish_item(
         item_id=run.item_id,
         claim_token=claim_token,
         status=run.result_status,
