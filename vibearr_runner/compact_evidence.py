@@ -194,19 +194,28 @@ def fixed_probe(record, worker, case, *, reconciled=False):
 
 def validate_payload(name, payload, source, worker, images, containers=None):
     if name == "trusted_validation":
-        from vibearr_executor.validation_profile import CHECK_IDS, ValidationProfile
+        from vibearr_executor.validation_profile import (
+            CHECK_IDS,
+            PROFILE_ID,
+            ValidationProfile,
+        )
         from vibearr_executor.contracts import Manifest
 
         report = payload["report"]
         checks = report["result"]["validation"]["checks"]
         profile = ValidationProfile.parse(report["profile"])
-        expected = dict(zip(CHECK_IDS, profile.executor_profiles()))
-        if report["commit_sha"] != source or report["result"]["state"] != "passed":
+        if (
+            profile.profile_id != PROFILE_ID
+            or report["commit_sha"] != source
+            or report["result"]["state"] != "passed"
+        ):
             raise ValueError
+        expected = dict(zip(CHECK_IDS, profile.executor_profiles()))
         if report["result"]["validation"]["image_digest"] != images["worker"]:
             raise ValueError
         if (
             profile.image != images["worker"]
+            or report["result"]["validation"]["profile_id"] != PROFILE_ID
             or report["result"]["validation"]["profile_digest"] != profile.digest
         ):
             raise ValueError

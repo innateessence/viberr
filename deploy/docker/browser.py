@@ -49,15 +49,20 @@ async def main():
             page = await context.new_page()
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("requestfailed", lambda request: requests.append(request.url))
-            response = await page.goto(BASE + "/?theme=light", wait_until="networkidle")
+            response = await page.goto(BASE + "/", wait_until="networkidle")
+            if response is None or response.status != 200 or page.url != BASE + "/":
+                raise RuntimeError(
+                    "The Docker application did not serve its Projects home page."
+                )
+            await page.get_by_role("heading", name="Projects", exact=True).wait_for()
+            response = await page.goto(
+                BASE + "/queue/?theme=light", wait_until="networkidle"
+            )
             if response is None or response.status != 200:
                 raise RuntimeError(
                     "The Docker application did not serve its queue page."
                 )
-            heading = page.locator("main h1").first
-            await heading.wait_for()
-            if not (await heading.inner_text()).strip():
-                raise RuntimeError("The queue page is missing its main heading.")
+            await page.get_by_role("heading", name="Queue", exact=True).wait_for()
             style = await context.request.get(BASE + "/static/work_queue/queue.css")
             if style.status != 200 or "text/css" not in style.headers.get(
                 "content-type", ""

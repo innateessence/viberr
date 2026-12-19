@@ -1,9 +1,12 @@
 from copy import deepcopy
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from django.test import TestCase, override_settings
 
 from credentials.test_models import TEST_KEY
+from projects.models import Project
+from vibearr_runner import native_contract as contract
 from vibearr_runner.test_factory_delivery import review_chain
 from vibearr_runner.factory_routing import default_configuration, route
 from vibearr_runner.native_contract import digest
@@ -12,7 +15,9 @@ from .factory_delivery import validate_factory_workspace
 from .factory_models import FactoryArtifact
 from .models import Run
 from .plan_models import PlanVersion
+from .secrets import secret_document
 from .services import RunConflict
+from .settings_models import RunnerSettings
 from .test_native_protocol import NativeProtocolMixin
 
 
@@ -172,3 +177,193 @@ class ServerFactoryPublicationTests(NativeProtocolMixin, TestCase):
         self.replace_fixture(self.records[-2], document)
         with self.assertRaises(RunConflict):
             self.check()
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class PublicationSourceFenceTests(NativeProtocolMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.complete_validation()
+        self.repository = {
+            "repository_id": 123,
+            "owner_id": 456,
+            "repository_url": self.project.repository_url,
+            "default_branch": "main",
+        }
+        self.intent = contract.delivery_intent(
+            **self.common(),
+            publication_id=str(uuid4()),
+            stage="push",
+            workspace_id=str(self.workspace_entry.operation_id),
+            workspace=self.workspace,
+        )
+
+    def saved_pull(self, *, closed=False, run=None):
+        run = run or Run.objects.create(
+            runner=self.runner,
+            item=self.item,
+            state=Run.State.COMPLETED,
+            configuration_snapshot=self.run.configuration_snapshot,
+        )
+        number = 42
+        run.evidence.create(
+            operation_id=uuid4(),
+            kind="native_delivery",
+            payload={
+                "workspace": self.workspace,
+                "publication_id": self.intent["data"]["publication_id"],
+                "pull_request": {"repository_id": 123, "number": number},
+            },
+        )
+        if closed:
+            run.evidence.create(
+                operation_id=uuid4(),
+                kind="publication_observation",
+                payload={
+                    "repository_id": 123,
+                    "pull_number": number,
+                    "status": "closed_unmerged",
+                },
+            )
+        return number
+
+    def refresh(self, operation_id):
+        return self.post(
+            "runner_refresh_source",
+            {
+                "claim_token": str(self.claim),
+                "mode": "publication",
+                "operation_id": str(operation_id),
+            },
+        )
+
+    def test_refresh_requires_owned_unresolved_delivery_intent(self):
+        with patch("work_queue.github.repository_metadata") as repository:
+            response = self.refresh(self.validation_intent.operation_id)
+        self.assertEqual(response.status_code, 409, response.content)
+        repository.assert_not_called()
+
+    def test_new_intent_rechecks_capacity_under_publication_lock(self):
+        self.saved_pull()
+        with self.assertRaisesMessage(RunConflict, "open pull request limit"):
+            self.write("native_intent", self.intent)
+
+    def test_write_fence_ignores_unrelated_pr_but_detects_our_reopened_pr(self):
+        closed = self.saved_pull(closed=True)
+        operation = self.write("native_intent", self.intent)
+        unrelated = {"number": 78, "title": "Other work", "body": "", "state": "open"}
+        with (
+            patch(
+                "work_queue.github.repository_metadata", return_value=self.repository
+            ),
+            patch("work_queue.github.github_read") as read,
+        ):
+            read.return_value = [unrelated], {}
+            response = self.refresh(operation.operation_id)
+            self.assertEqual(response.status_code, 200, response.content)
+            read.side_effect = [
+                ([unrelated], {"link": 'rel="next"'}),
+                ([{**unrelated, "number": closed}], {}),
+            ] * 2
+            response = self.refresh(operation.operation_id)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("open pull request limit", response.json()["error"])
+        self.assertIn("page=2", read.call_args.args[0])
+
+    def test_changed_open_pull_pages_block_the_write_fence(self):
+        closed = self.saved_pull(closed=True)
+        operation = self.write("native_intent", self.intent)
+        pull = {"number": 78, "title": "Other work", "body": "", "state": "open"}
+        with (
+            patch(
+                "work_queue.github.repository_metadata", return_value=self.repository
+            ),
+            patch("work_queue.github.github_read") as read,
+        ):
+            read.side_effect = [
+                ([pull], {"link": 'rel="next"'}),
+                ([], {}),
+                ([pull, {**pull, "number": closed}], {}),
+            ]
+            response = self.refresh(operation.operation_id)
+        self.assertEqual(response.status_code, 503, response.content)
+
+    def test_final_write_check_uses_updated_limit(self):
+        self.saved_pull()
+        self.project.max_open_prs = 2
+        self.project.save(update_fields=["max_open_prs"])
+        operation = self.write("native_intent", self.intent)
+
+        def lower_limit(*args):
+            self.project.max_open_prs = 1
+            self.project.save(update_fields=["max_open_prs"])
+            return [], {}
+
+        with (
+            patch(
+                "work_queue.github.repository_metadata", return_value=self.repository
+            ),
+            patch("work_queue.github.github_read", side_effect=lower_limit),
+        ):
+            response = self.refresh(operation.operation_id)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("open pull request limit", response.json()["error"])
+
+    def test_credential_change_stops_pagination_even_when_material_is_unchanged(self):
+        operation = self.write("native_intent", self.intent)
+
+        def rotate(*args):
+            type(self.github).objects.filter(pk=self.github.pk).update(
+                secret_version=self.github.secret_version + 1
+            )
+            return [], {"link": 'rel="next"'}
+
+        with (
+            patch(
+                "work_queue.github.repository_metadata", return_value=self.repository
+            ),
+            patch("work_queue.github.github_read", side_effect=rotate) as read,
+        ):
+            response = self.refresh(operation.operation_id)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("Issue credential changed", str(response.json()))
+        read.assert_called_once()
+
+    def test_changed_repository_owner_blocks_before_open_pull_scan(self):
+        operation = self.write("native_intent", self.intent)
+        with (
+            patch(
+                "work_queue.github.repository_metadata",
+                return_value={**self.repository, "owner_id": 7},
+            ),
+            patch("work_queue.github.github_read") as read,
+        ):
+            response = self.refresh(operation.operation_id)
+        self.assertEqual(response.status_code, 400, response.content)
+        read.assert_not_called()
+
+    def repository_selection(self):
+        return {
+            "scope": "run",
+            "run_id": str(self.run.pk),
+            "claim_token": str(self.claim),
+            "purpose": "repository",
+        }
+
+    def test_last_repository_grant_checks_pause_and_keeps_reconciliation_readable(self):
+        self.write("native_intent", self.intent)
+        selection = self.repository_selection()
+        self.assertEqual(
+            secret_document(selection, self.runner)["credential"]["id"], self.github.pk
+        )
+        RunnerSettings.objects.filter(pk=1).update(paused=True)
+        with self.assertRaisesMessage(RunConflict, "disabled or paused"):
+            secret_document(selection, self.runner)
+        read = secret_document({**selection, "scope": "reconciliation"}, self.runner)
+        self.assertEqual(read["access_mode"], "reconciliation-read-only")
+
+    def test_last_repository_grant_rejects_changed_default_branch(self):
+        self.write("native_intent", self.intent)
+        Project.objects.filter(pk=self.project.pk).update(github_default_branch="trunk")
+        with self.assertRaisesMessage(RunConflict, "Repository authority changed"):
+            secret_document(self.repository_selection(), self.runner)

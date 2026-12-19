@@ -8,13 +8,21 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from .native_validation import CandidateSource, ValidationRunner
+from .native_validation import (
+    CandidateSource,
+    ValidationRunner,
+    candidate_dependency_digest,
+)
 from .policy import ExecutionPolicy
 
 
 def run_candidate(client, source, profile, *, run_id=None, state=None, deadline=None):
     from vibearr_executor.contracts import canonical
-    from vibearr_executor.validation_profile import PACKAGE_HOSTS, ValidationProfile
+    from vibearr_executor.validation_profile import (
+        PACKAGE_HOSTS,
+        ValidationProfile,
+        validate_dependency_provenance,
+    )
 
     run_id = run_id or str(uuid4())
     deadline = (
@@ -22,13 +30,7 @@ def run_candidate(client, source, profile, *, run_id=None, state=None, deadline=
     )
     policy = replace(ExecutionPolicy(), validation_profile=profile.profile_id)
     provenance = None
-    from vibearr_executor.artifacts import unpack
-    from vibearr_executor.contracts import digest
-
-    requirements = unpack(source.archive).get("requirements.txt")
-    if requirements is None:
-        raise RuntimeError("Candidate requirements are missing.")
-    if digest(requirements[1]) != profile.dependency_digest:
+    if candidate_dependency_digest(source, profile) != profile.dependency_digest:
         build_id = str(uuid4())
         request = {
             "schema_version": 1,
@@ -49,8 +51,11 @@ def run_candidate(client, source, profile, *, run_id=None, state=None, deadline=
             if state:
                 (state / "build-status.json").write_bytes(canonical(observed))
             if observed["state"] == "ready":
-                profile = ValidationProfile.parse(observed["profile"])
-                provenance = observed["provenance"]
+                built = ValidationProfile.parse(observed["profile"])
+                provenance = validate_dependency_provenance(
+                    observed["provenance"], built, parent=profile, run_id=run_id
+                )
+                profile = built
                 break
             if observed["state"] in {"failed", "unknown", "canceled"}:
                 raise RuntimeError(

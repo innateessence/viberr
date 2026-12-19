@@ -113,7 +113,14 @@ class GitHubDeliveryClient:
         self.opener = build_opener(ProxyHandler({}), NoRedirects())
         self.request_lock = threading.Lock()
 
-    def request(self, method: str, path: str, payload: dict | None = None):
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        include_pagination: bool = False,
+    ):
         numeric_repository = method == "GET" and re.fullmatch(
             r"/repositories/[1-9][0-9]*", path
         )
@@ -125,6 +132,8 @@ class GitHubDeliveryClient:
             )
             or "#" in path
             or "\n" in path
+            or include_pagination
+            and method != "GET"
         ):
             raise DeliveryError("Invalid GitHub API path.")
         if self.read_only and method != "GET":
@@ -154,7 +163,11 @@ class GitHubDeliveryClient:
 
         def send():
             try:
-                outcome.append(self.send(request, method, deadline))
+                outcome.append(
+                    self.send(
+                        request, method, deadline, include_pagination=include_pagination
+                    )
+                )
             except Exception as exc:
                 outcome.append(exc)
             finally:
@@ -176,7 +189,14 @@ class GitHubDeliveryClient:
             "GitHub response unavailable; reconcile delivery before retrying."
         ) from None
 
-    def send(self, request: Request, method: str, deadline: float):
+    def send(
+        self,
+        request: Request,
+        method: str,
+        deadline: float,
+        *,
+        include_pagination: bool = False,
+    ):
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
                 if method == "DELETE" and response.status == 204:
@@ -184,6 +204,11 @@ class GitHubDeliveryClient:
                 if (
                     response.status not in {200, 201}
                     or response.headers.get_content_type() != "application/json"
+                    or include_pagination
+                    and (
+                        response.status != 200
+                        or response.headers.get("Content-Range") is not None
+                    )
                 ):
                     raise ValueError
                 raw = bytearray()
@@ -194,7 +219,13 @@ class GitHubDeliveryClient:
                         raise ValueError
                     if not chunk:
                         break
-                return json.loads(raw)
+                value = json.loads(raw)
+                if include_pagination:
+                    content_length = response.headers.get("Content-Length")
+                    if content_length is not None and int(content_length) != len(raw):
+                        raise ValueError
+                    return value, tuple(response.headers.get_all("Link", ()))
+                return value
         except HTTPError as exc:
             status = exc.code
             retry_at = github_retry_at(exc.headers)
@@ -409,19 +440,29 @@ class SupervisorGit:
             credential.close()
 
     def observed_remote(self, workspace: Workspace) -> str:
-        output = self.remote(
-            workspace,
+        return self.branch_head(
+            workspace.repository_url,
+            workspace.branch_name,
+            workspace.directory,
+            workspace.checkout,
+        )
+
+    def branch_head(self, repository_url, branch, directory, cwd=None) -> str:
+        expected = "refs/heads/" + branch
+        output = self.command(
             [
                 "ls-remote",
                 "--refs",
                 "--",
-                workspace.repository_url,
-                "refs/heads/" + workspace.branch_name,
+                repository_url,
+                expected,
             ],
+            repository_url,
+            directory,
+            cwd,
         )
         if not output:
             return ""
-        expected = "refs/heads/" + workspace.branch_name
         entries = output.splitlines()
         if len(entries) != 1 or entries[0].split()[1:] != [expected]:
             raise DeliveryError("Remote branch lookup was inconsistent.")
@@ -440,17 +481,26 @@ class SupervisorGit:
         if self.observed_remote(workspace) != commit:
             raise DeliveryUnknown("Pushed branch could not be verified.")
 
-    def push_once(self, workspace: Workspace, commit: str, *, on_launch=None):
-        # Push itself remains a non-forced fast-forward check, including races.
+    def push_once(
+        self, workspace: Workspace, commit: str, *, expected_head=None, on_launch=None
+    ):
+        ref = "refs/heads/" + workspace.branch_name
+        # Native publication already checked ancestry and pins the ref atomically.
+        lease = (
+            []
+            if expected_head is None
+            else [f"--force-with-lease={ref}:{expected_head}"]
+        )
         launch = {} if on_launch is None else {"on_launch": on_launch}
         self.remote(
             workspace,
             [
                 "push",
                 "--porcelain",
+                *lease,
                 "--",
                 workspace.repository_url,
-                commit + ":refs/heads/" + workspace.branch_name,
+                commit + ":" + ref,
             ],
             **launch,
         )

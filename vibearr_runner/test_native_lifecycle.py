@@ -1,7 +1,7 @@
 import base64
 from copy import deepcopy
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import json
@@ -17,6 +17,9 @@ from urllib.error import URLError
 from uuid import uuid4
 
 from vibearr_runner.client import ConflictError, SupersededSourceError
+from vibearr_runner.controller import Controller
+from vibearr_runner.backend_registry import BackendRegistry
+from vibearr_runner.gates import GateEvaluator, UsageReading, UsageWindow
 from vibearr_runner.journal import Journal
 from vibearr_runner.native_lifecycle import NativeLifecycle
 from vibearr_runner.native_github import NativeGitHub
@@ -24,6 +27,8 @@ from vibearr_runner.policy import ExecutionPolicy
 from vibearr_runner.recovery import ReconciliationRequired
 from vibearr_runner.workspaces import Workspace, git
 from vibearr_runner.workspaces import WorkspaceManager
+from .test_native_delivery import GitHub
+from .test_gates import CONFIG, NOW
 
 SDK_AVAILABLE = importlib.util.find_spec("vibearr_executor") is not None
 REPOSITORY_READ = NativeGitHub.repository
@@ -35,7 +40,7 @@ if SDK_AVAILABLE:
     )
     from vibearr_executor.artifacts import pack, unpack, result_manifest
     from vibearr_executor.contracts import canonical, digest
-    from vibearr_executor.validation_profile import ValidationProfile
+    from vibearr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 
 
 class Executor:
@@ -277,12 +282,62 @@ class Queue:
         return {}
 
 
+class SubscriptionGate:
+    def __init__(self, fixture, *, clock=lambda: datetime.now(timezone.utc)):
+        self.weekly, self.five_hour = 90, 90
+        self.configuration = deepcopy(CONFIG)
+        self.configuration["accounts"] = [{"backend": "codex", "credential_id": 1}]
+        self.configuration["global"]["token_budget"] = {
+            "id": 1,
+            "name": "Fixture budget",
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 30,
+        }
+        queue = fixture.queue
+        queue.configuration = lambda: deepcopy(self.configuration)
+        queue.gate_report = Mock()
+        queue.reconcile = lambda _run_id: {"run": deepcopy(fixture.state["run"]["run"])}
+        fixture.state["run"]["run"]["state"] = "active"
+        gates = GateEvaluator(
+            fixture.journal, clock=clock, adapters={("codex", 1): self}
+        )
+        decision = gates.evaluate(self.configuration, fixture.state)
+        gates.prepare_claim(fixture.state, fixture.run_id, decision)
+        gates.record_claim(fixture.state, fixture.run_id)
+        controller = Controller(
+            queue,
+            fixture.journal,
+            stop=fixture.host.stop,
+            gates=gates,
+            backends=BackendRegistry({"codex": lambda: self}),
+        )
+
+        def checkpoint(**kwargs):
+            controller.state = fixture.state
+            return controller.checkpoint(**kwargs)
+
+        fixture.host.checkpoint = checkpoint
+
+    def read_usage(self, account, now):
+        return UsageReading(
+            True,
+            tuple(
+                UsageWindow(window, remaining, now, now + timedelta(hours=1))
+                for window, remaining in (
+                    ("weekly", self.weekly),
+                    ("five_hour", self.five_hour),
+                )
+                if remaining is not None
+            ),
+        )
+
+
 @unittest.skipUnless(
     SDK_AVAILABLE and shutil.which("git"),
     "Native lifecycle tests require the runtime extra and Git",
 )
 class NativeLifecycleTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, stdlib=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -294,7 +349,17 @@ class NativeLifecycleTests(unittest.TestCase):
         checkout = directory / "checkout"
         checkout.mkdir(parents=True)
         git(["init", "-b", "main", str(checkout)], local=True)
-        (checkout / "requirements.txt").write_bytes(b"")
+        if stdlib:
+            (checkout / "tests").mkdir()
+            (checkout / "tests" / "test_answer.py").write_text(
+                "from unittest import TestCase\n"
+                "from answer import answer\n\n"
+                "class AnswerTests(TestCase):\n"
+                "    def test_answer(self):\n"
+                "        self.assertGreater(answer, 1)\n"
+            )
+        else:
+            (checkout / "requirements.txt").write_bytes(b"")
         (checkout / "answer.py").write_text("answer = 1\n")
         git(["add", "."], checkout)
         git(
@@ -328,10 +393,15 @@ class NativeLifecycleTests(unittest.TestCase):
             "sha256:" + "b" * 64, "sha256:" + "c" * 64, hashlib.sha256(b"").hexdigest()
         )
         self.executor = Executor(self.profile)
+        selected = (
+            self.profile.for_recipe(STDLIB_PROFILE_ID) if stdlib else self.profile
+        )
+        if stdlib:
+            self.executor.profiles.extend(selected.executor_profiles())
         policy = replace(
             ExecutionPolicy(),
             runtime_profile=self.executor.agent.profile_id,
-            validation_profile=self.profile.profile_id,
+            validation_profile=selected.profile_id,
             network_hosts=self.executor.agent.network_hosts,
         )
         item = {
@@ -358,13 +428,22 @@ class NativeLifecycleTests(unittest.TestCase):
                 },
             }
         )
+
+        def allow_checkpoint(*, verify_authority=None, **_):
+            if verify_authority is not None and not self.state["run"]["run"].get(
+                "cancellation_requested_at"
+            ):
+                verify_authority()
+            return True
+
         self.host = SimpleNamespace(
             client=self.queue,
             journal=self.journal,
             stop=threading.Event(),
-            checkpoint=lambda: True,
+            checkpoint=allow_checkpoint,
             workspaces=SimpleNamespace(
-                directory=directory.parent, prepare=lambda *args: self.workspace
+                directory=directory.parent,
+                prepare=lambda *args, **kwargs: self.workspace,
             ),
         )
         self.state = self.journal.load()
@@ -396,7 +475,10 @@ class NativeLifecycleTests(unittest.TestCase):
             "vibearr_runner.native_github.NativeGitHub.repository",
             return_value=(
                 {
+                    "repository_id": 17,
+                    "repository": "owner/repo",
                     "repository_url": self.workspace.repository_url,
+                    "owner_id": 1,
                     "default_branch": "main",
                 },
                 {},
@@ -409,6 +491,166 @@ class NativeLifecycleTests(unittest.TestCase):
         return NativeLifecycle(
             self.host, executor=self.executor, validation_profile=self.profile
         )
+
+    def test_final_model_checkpoint_waits_after_source_refresh_and_reuses_request(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self)
+        original = self.queue.request
+
+        def refresh(method, path, payload=None):
+            if path.endswith("/source/refresh/") and self.state["native"].get(
+                "agent", {}
+            ).get("intent_id"):
+                usage.weekly = 40
+            return original(method, path, payload)
+
+        with patch.object(self.queue, "request", side_effect=refresh):
+            self.assertEqual(self.engine().step(self.state), "wait")
+        self.assertEqual(self.executor.started, [])
+        self.state = self.journal.load()
+        operation = self.state["native"]["agent"]["request"]["operation_id"]
+        self.assertEqual(self.state["gates"]["checkpoint"]["checkpoint"], "model")
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+        )
+        self.assertEqual(self.executor.status(operation)["state"], "not-started")
+
+        usage.weekly, usage.five_hour = 41, 30
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.assertEqual(self.executor.started, [])
+        usage.five_hour = 31
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(sum(self.state["gates"]["counts"].values()), 1)
+
+    def test_running_prompt_reaches_its_receipt_with_a_missing_window(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self)
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        complete = self.executor.status(operation)
+        self.executor.states[operation] = {
+            "operation_id": operation,
+            "state": "running",
+        }
+        self.executor.pause = Mock()
+        self.executor.resume = Mock()
+        self.state = self.journal.load()
+        usage.five_hour = None
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.executor.pause.assert_not_called()
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_missing"]
+        )
+
+        usage.configuration["global"]["paused"] = True
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+        usage.configuration["global"]["paused"] = False
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.executor.resume.assert_called_once_with(operation)
+
+        self.executor.states[operation] = complete
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.assertEqual(self.state["native"]["phase"], "import_candidate")
+        self.assertEqual(self.executor.started, [operation])
+
+    def test_controls_close_during_worker_prepare_and_the_waiting_prompt_expires(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self)
+        original = self.executor.prepare
+        observations = []
+
+        def prepare(manifest):
+            result = original(manifest)
+            observations.append(manifest["operation_id"])
+            if len(observations) == 3:
+                usage.weekly = 40
+            return result
+
+        with patch.object(self.executor, "prepare", side_effect=prepare):
+            self.assertEqual(self.engine().step(self.state), "wait")
+        self.assertEqual(len(observations), 3)
+        self.assertEqual(self.executor.started, [])
+        self.state = self.journal.load()
+        request = self.state["native"]["agent"]["request"]
+        expired = datetime.fromisoformat(request["deadline"]) + timedelta(seconds=1)
+        with patch("vibearr_runner.native_lifecycle.utcnow", return_value=expired):
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertIn("deadline", self.queue.finishes[0]["error_summary"])
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(sum(self.state["gates"]["counts"].values()), 1)
+
+    def test_dispatched_but_unstarted_prompt_expires_while_usage_blocks_restart(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self)
+        with patch.object(self.executor, "start", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.engine().step(self.state)
+        self.state = self.journal.load()
+        request = self.state["native"]["agent"]["request"]
+        operation = request["operation_id"]
+        self.assertIn(
+            operation, self.engine().resources.load(self.run_id)["dispatched"]
+        )
+        self.assertEqual(
+            self.executor.termination_receipt(operation)["state"], "not-started"
+        )
+
+        usage.weekly = None
+        expired = datetime.fromisoformat(request["deadline"]) + timedelta(seconds=1)
+        with patch("vibearr_runner.native_lifecycle.utcnow", return_value=expired):
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertIn("deadline", self.queue.finishes[0]["error_summary"])
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(sum(self.state["gates"]["counts"].values()), 1)
+
+    def test_paused_prompt_does_not_resume_if_window_closes_during_source_read(self):
+        self.advance("agent")
+        now = NOW
+        usage = SubscriptionGate(self, clock=lambda: now)
+        controls = usage.configuration["global"]
+        controls.update(
+            schedule_mode="windows",
+            windows=[{"days": [0], "start": "22:00", "end": "23:01"}],
+        )
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        self.executor.states[operation] = {
+            "operation_id": operation,
+            "state": "running",
+        }
+        self.executor.pause = Mock()
+        self.executor.resume = Mock()
+        controls["paused"] = True
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+        controls["paused"] = False
+        usage.five_hour = None
+        self.state["native"]["source_checked_at"] = 0
+        original = self.queue.request
+        statuses = []
+
+        def refresh(method, path, payload=None):
+            nonlocal now
+            if path.endswith("/source/refresh/"):
+                now = NOW + timedelta(minutes=1)
+            if path.endswith("/native/status/"):
+                statuses.append(payload)
+            return original(method, path, payload)
+
+        with patch.object(self.queue, "request", side_effect=refresh):
+            self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.resume.assert_not_called()
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_missing"]
+        )
+        self.assertEqual(
+            statuses[-1]["wait_reason"],
+            "Waiting for processing controls to allow this operation.",
+        )
+        self.assertTrue(self.state["native"]["paused"])
+        self.assertEqual(self.executor.started, [operation])
 
     def superseded_source(self):
         original = self.queue.request
@@ -716,7 +958,6 @@ class NativeLifecycleTests(unittest.TestCase):
     def test_cancel_after_pause_inside_push_preflight_finishes_without_publication(
         self,
     ):
-        from .test_native_delivery import GitHub
         from vibearr_runner import processes
         from vibearr_runner.delivery import SupervisorGit
         from vibearr_runner.native_delivery import NativeDelivery
@@ -775,6 +1016,40 @@ class NativeLifecycleTests(unittest.TestCase):
             git(["rev-parse", "HEAD^{tree}"], self.workspace.checkout),
             self.state["native"]["validation"]["evidence"]["tree_sha"],
         )
+
+    def test_resolved_fork_is_frozen_before_checkout_and_retained_after_restart(self):
+        fork = {"repository": "contributor/fork", "repository_id": 23, "owner_id": 7}
+        selection = {
+            "repository": "Contributor/Fork",
+            "repository_id": None,
+            "owner_id": None,
+        }
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["fork"] = selection
+        with (
+            patch.object(NativeGitHub, "fork", return_value=fork) as verify,
+            patch.object(NativeLifecycle, "require_new_fork_branch") as empty_fork,
+            patch.object(
+                self.host.workspaces, "prepare", return_value=self.workspace
+            ) as checkout,
+        ):
+            self.advance("import_candidate")
+        self.assertEqual(checkout.call_args.kwargs, {"start_from_base": True})
+        self.assertEqual(empty_fork.call_args.args[1:3], (fork, "task/native"))
+        checks = verify.call_args_list
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(checks[0].args[0], selection)
+        self.assertIs(checks[0].kwargs["exact_name"], False)
+        self.assertEqual(checks[1].args[0], fork)
+        self.assertIs(checks[1].kwargs["exact_name"], True)
+        self.state = self.journal.load()
+        self.advance("delivery")
+        native = self.state["native"]
+        repository = native["context"]["document"]["repository"]
+        self.assertEqual(repository["repository_id"], 17)
+        self.assertEqual(repository["repository_url"], self.workspace.repository_url)
+        self.assertEqual(repository["fork"], fork)
+        self.assertEqual(native["candidate"]["workspace"]["fork"], fork)
 
     def test_failed_validation_repairs_once_after_every_prior_operation_terminated(
         self,
@@ -899,3 +1174,105 @@ class NativeLifecycleTests(unittest.TestCase):
                 prompt.assert_not_called()
         self.assertEqual(self.state["native"]["agent"]["request"]["prompt"], frozen)
         self.assertEqual(len(self.executor.started), 1)
+
+
+@unittest.skipUnless(
+    SDK_AVAILABLE and shutil.which("git"),
+    "Native lifecycle tests require the runtime extra and Git",
+)
+class StdlibLifecycleTests(unittest.TestCase):
+    engine = NativeLifecycleTests.engine
+    advance = NativeLifecycleTests.advance
+
+    def setUp(self):
+        NativeLifecycleTests.setUp(self, stdlib=True)
+        self.stdlib = self.profile.for_recipe(STDLIB_PROFILE_ID)
+
+    def check_artifacts(self):
+        return [
+            entry["data"]
+            for entry in self.queue.artifacts
+            if entry["kind"] == "native_validation"
+        ]
+
+    def test_exact_external_candidate_reaches_delivery_after_restart(self):
+        self.advance("validation")
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.state = self.journal.load()
+        self.advance("delivery")
+
+        self.assertEqual(self.state["native"]["phase"], "delivery")
+        candidate = self.state["native"]["candidate"]
+        self.assertEqual(
+            candidate["requirements_digest"], self.stdlib.dependency_digest
+        )
+        (validation,) = self.check_artifacts()
+        self.assertEqual(validation["state"], "passed")
+        self.assertEqual(validation["profile"]["profile_digest"], self.stdlib.digest)
+        self.assertEqual(
+            validation["tree_sha"],
+            git(["rev-parse", "HEAD^{tree}"], self.workspace.checkout),
+        )
+        (check,) = validation["checks"]
+        self.assertEqual(check["id"], "unittest")
+        receipt = check["receipt"]
+        self.assertEqual(receipt["source_digest"], candidate["source_digest"])
+        manifest = self.executor.manifests[receipt["operation_id"]]
+        (fixed,) = self.stdlib.executor_profiles()
+        self.assertEqual(manifest["profile_digest"], fixed.digest)
+        self.assertEqual(manifest["network_hosts"], [])
+        self.assertEqual(fixed.database_image, "")
+        self.assertEqual(fixed.backend_secret_env, "")
+        self.assertEqual(len(self.executor.started), 2)
+
+    def test_failed_unittest_repairs_with_a_new_receipt_for_the_same_recipe(self):
+        self.executor.validation_failures = 1
+        self.advance("delivery")
+        self.assertEqual(self.state["native"]["phase"], "delivery")
+        self.assertEqual(self.state["native"]["attempt"], 1)
+        failed, passed = self.check_artifacts()
+        self.assertEqual([failed["state"], passed["state"]], ["failed", "passed"])
+        self.assertEqual(failed["profile"], passed["profile"])
+        self.assertNotEqual(failed["source_digest"], passed["source_digest"])
+        self.assertNotEqual(
+            failed["checks"][0]["receipt"]["operation_id"],
+            passed["checks"][0]["receipt"]["operation_id"],
+        )
+
+    def test_missing_checks_in_saved_session_block_delivery(self):
+        self.advance("validation")
+        self.engine().step(self.state)
+        self.state["native"]["validation"]["session"]["operations"] = []
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertEqual(self.check_artifacts(), [])
+
+    def test_profile_substitution_in_saved_session_blocks_delivery(self):
+        self.advance("validation")
+        self.engine().step(self.state)
+        self.state["native"]["validation"]["session"][
+            "profile_digest"
+        ] = self.profile.digest
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertIn("frozen recipe", self.queue.finishes[0]["error_summary"])
+        self.assertEqual(self.check_artifacts(), [])
+
+    def test_stale_receipt_fences_the_original_claim(self):
+        self.advance("validation")
+        self.engine().step(self.state)
+        operation = self.executor.started[-1]
+        receipt = self.executor.termination_receipt
+
+        def stale(identity):
+            observed = receipt(identity)
+            if identity == operation:
+                observed["manifest_digest"] = "f" * 64
+            return observed
+
+        with patch.object(self.executor, "termination_receipt", side_effect=stale):
+            with self.assertRaisesRegex(
+                ReconciliationRequired, "presence receipt differs"
+            ):
+                self.engine().step(self.state)
+        self.assertEqual(self.check_artifacts(), [])
+        self.assertEqual(self.queue.finishes, [])
