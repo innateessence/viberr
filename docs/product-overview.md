@@ -114,9 +114,10 @@ issues and posting outcomes.
 The three workflows share one active task slot. High-priority work goes first.
 Within each priority, verified PR follow-ups go first, then projects take turns
 starting with the least recently claimed. Schedules and token budgets govern new
-prompts. If either configured reserve is reached or usage readings are unavailable,
-new prompts wait. An active prompt can finish within its existing controls and
-deadline. [Runner settings](runner-settings.md).
+prompts. New prompts wait at either applicable reserve or when usage readings are
+unavailable. Optional weekly draining lowers an account’s weekly reserve before
+its reset and keeps the 5-hour reserve in force. An active prompt can finish
+within its existing controls and deadline. [Runner settings](runner-settings.md).
 
 Start with one project and keep processing disabled until the worker boot and
 selected provider, account and model pass acceptance. See the [setup guide](../README.md#configure-work),

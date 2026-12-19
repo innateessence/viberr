@@ -55,10 +55,24 @@ def activity(request):
     queue_wait = queued_gate_wait_reason() if not active_runs else ""
     if queue_wait and not eligible_queue_items().exists():
         queue_wait = ""
+    drain_reports = present_gates(
+        RunnerGateEvidence.objects.filter(
+            runner__enabled=True, report__token_budget__drain_at_hours__gt=0
+        )
+        .select_related("runner")
+        .order_by("runner_id")
+    )
     response = render(
         request,
         "runner_control/activity.html",
-        {"runs": page.object_list, "page": page, "queue_wait_reason": queue_wait},
+        {
+            "runs": page.object_list,
+            "page": page,
+            "queue_wait_reason": queue_wait,
+            "drain_reports": [
+                report for report in drain_reports if report.weekly_drain_configured
+            ],
+        },
     )
     response["Cache-Control"] = "no-store"
     return response

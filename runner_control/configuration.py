@@ -75,6 +75,8 @@ def settings_values(saved):
             "name": budget.name,
             "weekly_remaining_percent": budget.weekly_remaining_percent,
             "five_hour_remaining_percent": budget.five_hour_remaining_percent,
+            "drain_at_hours": budget.drain_at_hours,
+            "drain_remaining_percent": budget.drain_remaining_percent,
         }
         values["reserve_enabled"] = True
     schedule = (
