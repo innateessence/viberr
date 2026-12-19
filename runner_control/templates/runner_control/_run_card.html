@@ -1,18 +1,20 @@
 <article class="panel queue-item run-card">
-  <div class="item-meta"><span class="status-pill status-{{ run.state }}">{{ run.get_state_display }}</span><span>{{ run.get_stage_display }}</span></div>
+  <div class="item-meta"><span class="status-pill status-{{ run.state }}">{{ run.get_state_display }}</span><span>{% if run.analysis.private and run.stage == 'review' %}Analysis{% else %}{{ run.get_stage_display }}{% endif %}</span></div>
   <h2><a href="{% url 'runner_plan_detail' run.pk %}">{{ run.item.title|default:"Empty queue" }}</a></h2>
-  <p class="item-project">{{ run.runner.name }} · Started {{ run.created_at|date:"M j, H:i T" }} · {{ run.created_at|timesince }} ago<br><code>{{ run.pk }}</code></p>
+  <p class="item-project">{% if run.analysis.private %}Private analysis{% if run.analysis.project_name %} · {{ run.analysis.project_name }}{% endif %} · {% elif run.review.private %}Private review · {% endif %}{{ run.runner.name }} · Started {{ run.created_at|date:"M j, H:i T" }} · {{ run.created_at|timesince }} ago<br><code>{{ run.pk }}</code></p>
   <dl class="run-facts">
-    <div><dt>Outcome</dt><dd>{{ run.native_outcome|default:run.result_status|default:"In progress" }}</dd></div>
+    <div><dt>Outcome</dt><dd>{% if run.analysis.private %}{% include "runner_control/_analysis_outcome.html" %}{% elif run.review.private %}{% include "runner_control/_review_outcome.html" %}{% else %}{{ run.native_outcome|default:run.result_status|default:"In progress" }}{% endif %}</dd></div>
+    {% if not run.review.private and not run.analysis.private %}
     <div><dt>Validation</dt><dd>{{ run.native_status.validation_status|default:"Not reported" }}</dd></div>
     <div><dt>Repair attempts</dt><dd>{{ run.native_status.repair_count|default:0 }}</dd></div>
+    {% endif %}
     <div><dt>Last heartbeat</dt><dd>{% if run.heartbeat_at %}{{ run.heartbeat_at|timesince }} ago{% else %}Not reported{% endif %}</dd></div>
   </dl>
-  {% include "runner_control/_factory_summary.html" with compact=True %}
+  {% if not run.review.private and not run.analysis.private %}{% include "runner_control/_factory_summary.html" with compact=True %}{% endif %}
   {% if run.wait_reason %}<p class="notice" role="status">Waiting: {{ run.wait_reason }}</p>{% endif %}
   {% if run.gate_wait_reason %}<p class="notice" role="status">Runner wait · {{ run.gate_wait_reason }}</p>{% endif %}
   {% if run.error_summary %}<p class="field-error">{{ run.error_summary }}</p>{% endif %}
-  {% if run.native_status.detail %}<details><summary>Latest reported activity</summary><pre>{{ run.native_status.detail }}</pre></details>{% endif %}
+  {% if not run.review.private and not run.analysis.private and run.native_status.detail %}<details><summary>Latest reported activity</summary><pre>{{ run.native_status.detail }}</pre></details>{% endif %}
   {% if run.cancellation_requested_at %}<p role="status">Cancellation requested. {% if run.cancellation_confirmed_at %}Termination confirmed.{% else %}Waiting for termination confirmation.{% endif %}</p>{% endif %}
   {% if run.retry_requested_at %}<p role="status">Retry requested; recovery must complete before another attempt.</p>{% endif %}
   <div class="item-footer"><a href="{% url 'runner_plan_detail' run.pk %}">Details, evidence and controls →</a>{% if run.result_url %}<a href="{{ run.result_url }}" rel="noreferrer">View pull request</a>{% endif %}</div>

@@ -37,6 +37,9 @@ class Project(models.Model):
     monitored = models.BooleanField(default=False)
     fix_issues = models.BooleanField(default=False)
     review_prs = models.BooleanField(default=False)
+    publish_reviews = models.BooleanField(default=False)
+    analyze_project = models.BooleanField(default=False)
+    file_issues = models.BooleanField(default=False)
     # An empty value preserves the original runner-specific execution policy.
     validation_profile = models.CharField(
         max_length=100, choices=ValidationChecks.choices, blank=True, default=""
@@ -72,6 +75,10 @@ class Project(models.Model):
     sync_etags = models.JSONField(default=dict, blank=True, editable=False)
     sync_error = models.CharField(max_length=300, blank=True, editable=False)
     sync_review_failed = models.BooleanField(default=False, editable=False)
+    sync_analysis_failed = models.BooleanField(default=False, editable=False)
+    sync_analysis_not_before = models.DateTimeField(
+        null=True, blank=True, editable=False
+    )
     credential = models.ForeignKey(
         "credentials.Credential", on_delete=models.PROTECT, null=True, blank=True
     )
@@ -86,11 +93,25 @@ class Project(models.Model):
             models.CheckConstraint(
                 check=models.Q(max_open_prs__gte=1, max_open_prs__lte=MAX_OPEN_PRS),
                 name="projects_project_max_open_prs_valid",
-            )
+            ),
+            models.CheckConstraint(
+                check=models.Q(publish_reviews=False) | models.Q(review_prs=True),
+                name="projects_publication_requires_reviews",
+            ),
+            models.CheckConstraint(
+                check=models.Q(file_issues=False) | models.Q(analyze_project=True),
+                name="projects_filing_requires_analysis",
+            ),
         ]
 
-    _workflow_fields = ("monitored", "fix_issues", "review_prs")
-    _settings_fields = (*_workflow_fields, "validation_profile", "max_open_prs")
+    _workflow_fields = ("monitored", "fix_issues", "review_prs", "analyze_project")
+    _publication_fields = ("publish_reviews", "file_issues")
+    _settings_fields = (
+        *_workflow_fields,
+        *_publication_fields,
+        "validation_profile",
+        "max_open_prs",
+    )
 
     @property
     def issue_monitoring_enabled(self):
@@ -101,8 +122,16 @@ class Project(models.Model):
         return self.monitored and self.review_prs
 
     @property
+    def analysis_monitoring_enabled(self):
+        return self.monitored and self.analyze_project
+
+    @property
     def sync_enabled(self):
-        return self.issue_monitoring_enabled or self.review_monitoring_enabled
+        return (
+            self.issue_monitoring_enabled
+            or self.review_monitoring_enabled
+            or self.analysis_monitoring_enabled
+        )
 
     def _remember_settings_fields(self, fields):
         loaded = getattr(self, "_loaded_settings", {})
@@ -226,7 +255,7 @@ class Project(models.Model):
                         if getattr(self, field) == loaded:
                             setattr(self, field, getattr(previous, field))
                 else:
-                    for field in self._workflow_fields:
+                    for field in (*self._workflow_fields, *self._publication_fields):
                         if field not in fields:
                             setattr(self, field, getattr(previous, field))
                 for field in self._meta.concrete_fields:
@@ -246,14 +275,46 @@ class Project(models.Model):
                         }
                     )
             fields = self._save_fork_settings(previous, fields)
+            self.publish_reviews = self.review_prs and self.publish_reviews
+            self.file_issues = self.analyze_project and self.file_issues
+            if previous and fields is not None:
+                changed_publication = {
+                    field
+                    for field in self._publication_fields
+                    if getattr(self, field) != getattr(previous, field)
+                }
+                if changed_publication:
+                    # Earlier claims must lose publication authority even after a new opt-in.
+                    fields |= changed_publication | {"updated_at"}
             self.full_clean()
             if self.issue_monitoring_enabled and not self.enabled_at:
                 self.enabled_at = timezone.now()
                 if fields is not None:
                     fields |= {"enabled_at"}
-            if previous and any(
-                getattr(self, field) != getattr(previous, field)
-                for field in self._workflow_fields
+            analysis_changed = (
+                previous is not None
+                and (self.analyze_project or previous.analyze_project)
+                and any(
+                    (fields is None or field in fields)
+                    and getattr(self, field) != getattr(previous, field)
+                    for field in (
+                        "analyze_project",
+                        "monitored",
+                        "base_branch",
+                        "validation_profile",
+                    )
+                )
+            )
+            if analysis_changed:
+                self.sync_analysis_failed = True
+                if fields is not None:
+                    fields |= {"sync_analysis_failed"}
+            if previous and (
+                analysis_changed
+                or any(
+                    getattr(self, field) != getattr(previous, field)
+                    for field in self._workflow_fields
+                )
             ):
                 self.sync_lock_token = self.sync_lock_until = None
                 if fields is not None:
@@ -266,6 +327,10 @@ class Project(models.Model):
             if fields is not None:
                 kwargs["update_fields"] = fields
             result = super().save(*args, **kwargs)
+            if analysis_changed:
+                from work_queue.services import cancel_analysis_run
+
+                cancel_analysis_run(self, "Project analysis configuration changed.")
             self._loaded_repository_url = self.repository_url
             self._loaded_fork_url = self.fork_url
             self._remember_settings_fields(fields)

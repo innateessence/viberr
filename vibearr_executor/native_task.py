@@ -8,18 +8,82 @@ import sys
 
 from .integrated_profiles import VERSIONS
 from .managed_login import install_login
+from .private_review_task import private_stdin, private_workflow
 
 
-def command(provider, model, home, *, factory_role=None):
+CODEX_DISABLED = (
+    "plugins",
+    "hooks",
+    "plugin_hooks",
+    "apps",
+    "skill_mcp_dependency_install",
+)
+CODEX_REVIEW_DISABLED = (
+    "shell_tool",
+    "shell_snapshot",
+    "unified_exec_tty",
+    "code_mode_host",
+    "code_mode",
+    "multi_agent",
+    "multi_agent_v2",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "in_app_browser",
+    "in_app_local_automation",
+    "mcp_2026_07_28",
+    "remote_plugin",
+    "plugin_sharing",
+    "skill_search",
+    "view_image",
+    "image_generation",
+    "workspace_dependencies",
+    "daemon_auto_start",
+)
+
+
+def codex_configuration(home, private_review):
+    directory = home / ".codex"
+    os.environ["CODEX_HOME"] = str(directory)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    (directory / "config.toml").write_text(
+        'forced_login_method = "chatgpt"\ncli_auth_credentials_store = "file"\nweb_search = "disabled"\n'
+    )
+    overrides = {
+        "forced_login_method": "chatgpt",
+        "cli_auth_credentials_store": "file",
+        "mcp_servers": {},
+        "plugins._default.enabled": False,
+        "cloud.skills.enabled": False,
+        "skills.include_instructions": False,
+        "web_search": "disabled",
+    }
+    arguments = ["-c", 'projects={"/work"={trust_level="untrusted"}}']
+    for key, value in overrides.items():
+        arguments.extend(["-c", key + "=" + json.dumps(value, separators=(",", ":"))])
+    disabled = (
+        CODEX_DISABLED + CODEX_REVIEW_DISABLED if private_review else CODEX_DISABLED
+    )
+    for feature in disabled:
+        arguments.extend(["--disable", feature])
+    return arguments
+
+
+def command(provider, model, home, *, factory_role=None, private_review=False):
     if provider == "codex":
-        directory = home / ".codex"
-        os.environ["CODEX_HOME"] = str(directory)
-        directory.mkdir(mode=0o700, exist_ok=True)
-        (directory / "config.toml").write_text(
-            'forced_login_method = "chatgpt"\ncli_auth_credentials_store = "file"\nweb_search = "disabled"\n'
+        approval = ["--ask-for-approval", "never"] if private_review else []
+        sandbox = (
+            ["--sandbox", "read-only", "--ephemeral"]
+            if private_review
+            else [
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--enable",
+                "code_mode_host",
+            ]
         )
-        arguments = [
+        return [
             "/usr/local/bin/codex",
+            *approval,
             "exec",
             "--json",
             "--model",
@@ -28,46 +92,41 @@ def command(provider, model, home, *, factory_role=None):
             "--ignore-user-config",
             "--ignore-rules",
             "--strict-config",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "-c",
-            'projects={"/work"={trust_level="untrusted"}}',
+            *sandbox,
+            *codex_configuration(home, private_review),
+            "-",
         ]
-        overrides = {
-            "forced_login_method": "chatgpt",
-            "cli_auth_credentials_store": "file",
-            "mcp_servers": {},
-            "plugins._default.enabled": False,
-            "cloud.skills.enabled": False,
-            "skills.include_instructions": False,
-            "web_search": "disabled",
-        }
-        for key, value in overrides.items():
-            arguments.extend(
-                ["-c", key + "=" + json.dumps(value, separators=(",", ":"))]
-            )
-        for feature in (
-            "plugins",
-            "hooks",
-            "plugin_hooks",
-            "apps",
-            "skill_mcp_dependency_install",
-        ):
-            arguments.extend(["--disable", feature])
-        arguments.extend(["--enable", "code_mode_host", "-"])
-        return arguments
     if provider == "claude":
         from .claude_task import command as claude_command
 
-        return claude_command(model, home, factory_role=factory_role)
+        return claude_command(
+            model, home, factory_role=factory_role, private_review=private_review
+        )
     if provider != "opencode":
         raise ValueError("Unsupported coding agent.")
     from .opencode_task import command as opencode_command
 
-    return opencode_command(model, home, factory_role=factory_role)
+    return opencode_command(
+        model, home, factory_role=factory_role, private_review=private_review
+    )
+
+
+def private_invocation(provider, model, home, context, source):
+    role = os.environ.get("VIBEARR_FACTORY_ROLE")
+    workflow = private_workflow(context, role)
+    if workflow is None:
+        raise ValueError("Private reviewer context is required.")
+    prompt = private_stdin(source, workflow)
+    directory = home / f"private-{workflow}"
+    directory.mkdir(mode=0o700)
+    arguments = command(provider, model, home, factory_role=role, private_review=True)
+    return arguments, prompt, directory
 
 
 def main():
-    context = json.loads(Path(os.environ["VIBEARR_CONTEXT"]).read_bytes())
+    context_path = Path(os.environ["VIBEARR_CONTEXT"])
+    context = json.loads(context_path.read_bytes())
+    workflow = private_workflow(context, os.environ.get("VIBEARR_FACTORY_ROLE"))
     provider, model = context["adapter"], context["model"]
     if (
         provider not in VERSIONS
@@ -121,10 +180,19 @@ def main():
             VIBEARR_POSTGRES_USER="task",
             VIBEARR_POSTGRES_PASSWORD=database.password or "",
         )
-    arguments = command(provider, model, home, factory_role=context.get("factory_role"))
-    process = subprocess.Popen(arguments, stdin=subprocess.PIPE)
+    if workflow is not None:
+        arguments, prompt, directory = private_invocation(
+            provider, model, home, context, context_path.with_name("source.tar")
+        )
+    else:
+        arguments = command(
+            provider, model, home, factory_role=context.get("factory_role")
+        )
+        prompt = context["prompt"].encode()
+        directory = None
+    process = subprocess.Popen(arguments, stdin=subprocess.PIPE, cwd=directory)
     assert process.stdin is not None
-    process.stdin.write(context["prompt"].encode())
+    process.stdin.write(prompt)
     process.stdin.close()
     return process.wait()
 

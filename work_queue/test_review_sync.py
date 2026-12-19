@@ -1,5 +1,8 @@
+import json
 from datetime import timedelta
+from io import BytesIO
 from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -363,6 +366,7 @@ class ReviewSyncTests(TestCase):
         read.side_effect = [
             ([issue()], NEXT_PAGE),
             GitHubAPIError("issue scan incomplete"),
+            ([raw_pull()], {}),
         ]
         with self.assertLogs("work_queue.tasks", level="WARNING"):
             self.assertEqual(import_auto_issues()["failed"], 1)
@@ -370,7 +374,7 @@ class ReviewSyncTests(TestCase):
         self.project.refresh_from_db()
         issue_error = self.project.sync_error
         self.assertTrue(issue_error)
-        self.assertTrue(self.project.sync_review_failed)
+        self.assertFalse(self.project.sync_review_failed)
 
         self.project.fix_issues = False
         self.project.save(update_fields=["fix_issues"])
@@ -398,6 +402,78 @@ class ReviewSyncTests(TestCase):
         self.assertEqual(claimable_items(native=True).get().issue_number, 1)
         self.project.refresh_from_db()
         self.assertEqual(self.project.sync_error, "")
+
+    @patch("work_queue.github.build_opener")
+    def test_restricted_issues_feed_keeps_healthy_reviews_available(self, build_opener):
+        self.project.fix_issues = True
+        self.project.save(update_fields=["fix_issues"])
+        open_page = build_opener.return_value.open
+        open_page.side_effect = [
+            BytesIO(json.dumps([issue()]).encode()),
+            BytesIO(b"[]"),
+        ]
+        self.assertEqual(import_auto_issues()["created"], 1)
+        self.assertEqual(claimable_items(native=True).get().issue_number, 1)
+        self.project.refresh_from_db()
+        success = self.project.sync_success_at
+        open_page.reset_mock()
+        open_page.side_effect = [
+            HTTPError(
+                "https://api.github.com",
+                403,
+                "Restricted endpoint",
+                {"X-RateLimit-Remaining": "15"},
+                None,
+            ),
+            BytesIO(json.dumps([raw_pull()]).encode()),
+        ]
+        with self.assertLogs("work_queue.tasks", level="WARNING"):
+            result = import_auto_issues()
+        self.assertEqual((result["failed"], result["created"]), (1, 1))
+        self.assertEqual(open_page.call_count, 2)
+        self.assertIn("/pulls?", open_page.call_args.args[0].full_url)
+        self.project.refresh_from_db()
+        self.assertTrue(self.project.sync_error)
+        self.assertFalse(self.project.sync_review_failed)
+        self.assertEqual(self.project.sync_success_at, success)
+        eligible = claimable_items(
+            native=True, review_project_ids=[self.project.pk]
+        ).get()
+        self.assertEqual(eligible.pull_number, 17)
+
+    @patch("work_queue.github.build_opener")
+    def test_shared_rate_limit_waits_before_requesting_pulls(self, build_opener):
+        self.project.fix_issues = True
+        self.project.save(update_fields=["fix_issues"])
+        open_page = build_opener.return_value.open
+        for status, headers, body in (
+            (403, {"X-RateLimit-Remaining": "0"}, b""),
+            (429, {"Retry-After": "300"}, b""),
+            (
+                403,
+                {"X-RateLimit-Remaining": "15"},
+                b'{"message":"You have exceeded a secondary rate limit."}',
+            ),
+        ):
+            with self.subTest(status=status, headers=headers):
+                Project.objects.filter(pk=self.project.pk).update(sync_not_before=None)
+                open_page.reset_mock()
+                open_page.side_effect = HTTPError(
+                    "https://api.github.com",
+                    status,
+                    "Rate limited",
+                    headers,
+                    BytesIO(body),
+                )
+                with self.assertLogs("work_queue.tasks", level="WARNING"):
+                    result = import_auto_issues()
+                self.assertEqual((result["failed"], result["created"]), (1, 0))
+                open_page.assert_called_once()
+                self.assertIn("/issues?", open_page.call_args.args[0].full_url)
+                self.project.refresh_from_db()
+                self.assertTrue(self.project.sync_error)
+                self.assertTrue(self.project.sync_review_failed)
+                self.assertGreater(self.project.sync_not_before, timezone.now())
 
     @patch("work_queue.github.github_read")
     def test_issue_only_sync_preserves_review_failure(self, read):

@@ -179,17 +179,21 @@ class Queue:
     def __init__(self):
         self.candidates = [1, 2]
         self.manual_candidates = None
+        self.review_candidates = []
         self.calls = []
 
     def request(self, method, path, payload=None, *, query=None):
         self.calls.append((method, path, payload))
         if path.endswith("/candidates/"):
             candidates = self.candidates
-            if query == {"manual_only": "true"} and self.manual_candidates is not None:
+            if (query or {}).get(
+                "manual_only"
+            ) == "true" and self.manual_candidates is not None:
                 candidates = self.manual_candidates
             return {
                 "configuration_revision": "revision",
                 "project_ids": candidates,
+                "review_project_ids": self.review_candidates,
             }
         return {
             "credential": {"id": 1, "version": 2},
@@ -440,6 +444,19 @@ class NativePreflightTests(unittest.TestCase):
         self.select()
         self.adapter.state = "exited"
         self.assertEqual(self.select(), [2])
+        self.assertEqual(len(self.adapter.starts), 1)
+
+    def test_missing_reviewer_qualification_leaves_coding_available(self):
+        self.queue.review_candidates = [1]
+        self.configuration["projects"][0]["review_dispatch_available"] = True
+        self.select()
+        self.adapter.state = "exited"
+
+        self.assertEqual(self.select(), [1, 2])
+        self.assertEqual(self.preflight.review_projects, [])
+        self.assertIn(
+            "Factory", self.state["native_preflight"]["reviews"]["1"]["reason"]
+        )
         self.assertEqual(len(self.adapter.starts), 1)
 
     def test_merge_policy_is_rejected_before_secrets_or_paid_probe(self):

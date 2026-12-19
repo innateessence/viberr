@@ -16,6 +16,13 @@ from .client import Client, ExecutorUnavailable
 from .compact_profiles import REQUIRED_BOUNDARY_CHECKS, RUNTIME, profiles
 from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .contracts import Conflict, PhaseEvidenceRejected, Rejected, canonical, digest
+from .private_review_qualification import analysis_fixture_source, probe_source
+from .private_review_task import (
+    ANALYSIS_ISOLATION_CHECK,
+    ANALYSIS_PROMPT,
+    REVIEW_ISOLATION_CHECKS,
+    REVIEW_PROMPT,
+)
 from .runtime import durable
 from .slot_http import SlotServer
 from .slots import SlotRuntime
@@ -252,6 +259,146 @@ class CompactWorkerTests(unittest.TestCase):
         manifest["context_digest"] = "../../private-token"
         with self.assertRaises(Rejected):
             self.runtime.prepare(manifest)
+
+    def private_review_manifest(self, source, context, role="reviewer-code"):
+        profile = self.runtime.profiles["factory-" + role]
+        document = canonical(context)
+        self.runtime.upload("source", source, digest(source))
+        self.runtime.upload("context", document, digest(document))
+        return {
+            **self.manifest,
+            "operation_id": str(uuid4()),
+            "profile_id": profile.profile_id,
+            "profile_digest": profile.digest,
+            "source_digest": digest(source),
+            "context_digest": digest(document),
+        }
+
+    def test_private_review_rejects_tampered_context_and_noncanonical_source(self):
+        source = probe_source()
+        context = {
+            "factory_role": "reviewer-code",
+            "prompt": REVIEW_PROMPT,
+            "private_review": True,
+        }
+        for archive, document, role in (
+            (source, {**context, "prompt": "Changed instructions"}, "reviewer-code"),
+            (
+                source,
+                {"factory_role": "reviewer-code", "prompt": REVIEW_PROMPT},
+                "reviewer-code",
+            ),
+            (source, {**context, "factory_role": "build"}, "build"),
+            (source + bytes(512), context, "reviewer-code"),
+            (pack({"review.json": (0o755, b"{}")}), context, "reviewer-code"),
+        ):
+            with self.subTest(role=role, prompt=document["prompt"], size=len(archive)):
+                manifest = self.private_review_manifest(archive, document, role)
+                with self.assertRaisesRegex(Rejected, "Private review"):
+                    self.runtime.prepare(manifest)
+                self.assertEqual(
+                    self.runtime.status(manifest["operation_id"])["state"],
+                    "not-started",
+                )
+
+    def test_private_review_start_requires_current_role_probe(self):
+        manifest = self.private_review_manifest(
+            probe_source(),
+            {
+                "factory_role": "reviewer-code",
+                "prompt": REVIEW_PROMPT,
+                "private_review": True,
+            },
+        )
+        self.runtime.prepare(manifest)
+        self.report()
+        with self.assertRaisesRegex(Rejected, "Qualify private review isolation"):
+            self.runtime.start(manifest["operation_id"])
+
+    def test_factory_review_source_does_not_select_private_review_mode(self):
+        manifest = self.private_review_manifest(
+            probe_source(),
+            {"factory_role": "reviewer-code", "prompt": "Review the coding changes."},
+        )
+        self.assertEqual(self.runtime.prepare(manifest)["state"], "not-started")
+
+    def test_analysis_uses_the_adapter_marker_and_requires_qualified_reviewer(self):
+        context = NativeCLIAdapter(None, "codex").context(
+            {"credential_id": 1, "model": "fixture"},
+            ANALYSIS_PROMPT,
+            "login",
+            factory_role="reviewer-code",
+        )
+        self.assertIs(context["private_analysis"], True)
+        manifest = self.private_review_manifest(analysis_fixture_source(), context)
+        self.assertEqual(self.runtime.prepare(manifest)["state"], "not-started")
+        self.report()
+        with self.assertRaisesRegex(Rejected, "Qualify private analysis isolation"):
+            self.runtime.start(manifest["operation_id"])
+
+    def test_old_isolation_evidence_starts_review_but_cannot_start_analysis(self):
+        review = self.private_review_manifest(
+            probe_source(),
+            {
+                "factory_role": "reviewer-code",
+                "prompt": REVIEW_PROMPT,
+                "private_review": True,
+            },
+        )
+        analysis = self.private_review_manifest(
+            analysis_fixture_source(),
+            {
+                "factory_role": "reviewer-code",
+                "prompt": ANALYSIS_PROMPT,
+                "private_analysis": True,
+            },
+        )
+        self.runtime.prepare(review)
+        self.runtime.prepare(analysis)
+        self.report()
+        checks = dict.fromkeys(REVIEW_ISOLATION_CHECKS, True)
+        roles = {"reviewer-code": {"qualification": {"checks": checks}}}
+        with (
+            patch(
+                "vibearr_executor.compact_role_qualification.qualified_roles",
+                return_value=roles,
+            ),
+            patch.object(SlotRuntime, "start") as start,
+        ):
+            self.runtime.start(review["operation_id"])
+            with self.assertRaisesRegex(Rejected, "Qualify private analysis isolation"):
+                self.runtime.start(analysis["operation_id"])
+            start.assert_called_once_with(review["operation_id"])
+            checks[ANALYSIS_ISOLATION_CHECK] = True
+            self.runtime.start(analysis["operation_id"])
+            self.assertEqual(start.call_count, 2)
+            start.assert_called_with(analysis["operation_id"])
+
+    def test_analysis_rejects_a_mismatched_role_prompt_or_archive(self):
+        source = analysis_fixture_source()
+        context = {
+            "factory_role": "reviewer-code",
+            "prompt": ANALYSIS_PROMPT,
+            "private_analysis": True,
+        }
+        for archive, document, role in (
+            (source, {**context, "prompt": REVIEW_PROMPT}, "reviewer-code"),
+            (source, {**context, "private_analysis": False}, "reviewer-code"),
+            (source, {**context, "private_review": True}, "reviewer-code"),
+            (source, {**context, "browser_capture": {}}, "reviewer-code"),
+            (source, {**context, "factory_role": "build"}, "build"),
+            (probe_source(), context, "reviewer-code"),
+            (source + bytes(512), context, "reviewer-code"),
+            (pack({"analysis.json": (0o755, b"{}")}), context, "reviewer-code"),
+        ):
+            with self.subTest(role=role, size=len(archive), keys=document.keys()):
+                manifest = self.private_review_manifest(archive, document, role)
+                with self.assertRaisesRegex(Rejected, "Private"):
+                    self.runtime.prepare(manifest)
+                self.assertEqual(
+                    self.runtime.status(manifest["operation_id"])["state"],
+                    "not-started",
+                )
 
     def test_browser_result_rejects_a_nonzero_phase_even_with_output(self):
         self.runtime.prepare(self.manifest)

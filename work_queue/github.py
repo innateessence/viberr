@@ -2,8 +2,10 @@ import hashlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
+from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from django.core.exceptions import ValidationError
@@ -15,12 +17,17 @@ from vibearr_runner.issue_references import referenced_issues
 
 
 class GitHubAPIError(Exception):
-    def __init__(self, message, retry_at=None):
+    def __init__(self, message, retry_at=None, *, rate_limited=False):
         super().__init__(message)
         self.retry_at = retry_at
+        self.rate_limited = rate_limited
 
 
 class GitHubRepositoryChanged(GitHubAPIError):
+    pass
+
+
+class GitHubResponseTooLarge(GitHubAPIError):
     pass
 
 
@@ -45,9 +52,61 @@ def retry_time(headers):
 
 
 @sensitive_variables()
-def github_read(path, token, etag=""):
+def _read_with_deadline(response, max_bytes, timeout, deadline):
+    payload = bytearray()
+    while len(payload) <= max_bytes:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        # urllib's HTTPResponse wraps the connected socket in a buffered reader.
+        raw = getattr(getattr(response, "fp", None), "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            sock.settimeout(min(timeout, remaining))
+        chunk = response.read1(min(64 * 1024, max_bytes + 1 - len(payload)))
+        if monotonic() >= deadline:
+            raise TimeoutError
+        if not chunk:
+            break
+        payload.extend(chunk)
+    return payload
+
+
+@sensitive_variables()
+def _secondary_rate_limit(response, timeout, deadline):
+    if response is None:
+        return False
+    limit = 4096
+    try:
+        payload = (
+            response.read(limit + 1)
+            if deadline is None
+            else _read_with_deadline(response, limit, timeout, deadline)
+        )
+        if len(payload) > limit:
+            return False
+        error = json.loads(payload)
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return False
+    message = error.get("message") if isinstance(error, dict) else None
+    return isinstance(message, str) and "secondary rate limit" in message.casefold()
+
+
+@sensitive_variables()
+def github_read(
+    path,
+    token,
+    etag="",
+    *,
+    max_bytes=16 * 1024 * 1024,
+    timeout=30,
+    deadline=None,
+    diff=False,
+):
     headers = {
-        "Accept": "application/vnd.github+json",
+        "Accept": (
+            "application/vnd.github.diff" if diff else "application/vnd.github+json"
+        ),
         "Authorization": f"Bearer {token}",
         "User-Agent": "vibearr",
         "X-GitHub-Api-Version": "2022-11-28",
@@ -56,13 +115,26 @@ def github_read(path, token, etag=""):
         headers["If-None-Match"] = etag
     request = Request(f"https://api.github.com{path}", headers=headers)
     try:
-        with build_opener(NoRedirect()).open(request, timeout=30) as response:
-            payload = response.read(16 * 1024 * 1024 + 1)
-            if len(payload) > 16 * 1024 * 1024:
-                raise GitHubAPIError(
+        request_timeout = timeout
+        if deadline is not None:
+            request_timeout = min(timeout, deadline - monotonic())
+            if request_timeout <= 0:
+                raise TimeoutError
+        with build_opener(NoRedirect()).open(
+            request, timeout=request_timeout
+        ) as response:
+            payload = (
+                response.read(max_bytes + 1)
+                if deadline is None
+                else _read_with_deadline(response, max_bytes, timeout, deadline)
+            )
+            if len(payload) > max_bytes:
+                raise GitHubResponseTooLarge(
                     "GitHub source response exceeds the context limit."
                 )
-            result = json.loads(payload)
+            result = payload.decode("utf-8") if diff else json.loads(payload)
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError
             return result, {
                 key.lower(): value
                 for key, value in dict(getattr(response, "headers", {})).items()
@@ -70,13 +142,25 @@ def github_read(path, token, etag=""):
     except HTTPError as exc:
         status = exc.code
         response_headers = exc.headers or {}
-        exc.close()
-        if status == 304:
-            return None, {"not_modified": "true"}
+        try:
+            if status == 304:
+                return None, {"not_modified": "true"}
+            rate_limited = status == 429 or (
+                status == 403
+                and (
+                    response_headers.get("Retry-After") is not None
+                    or response_headers.get("X-RateLimit-Remaining") == "0"
+                    or _secondary_rate_limit(exc.fp, timeout, deadline)
+                )
+            )
+        finally:
+            exc.close()
         raise GitHubAPIError(
-            f"GitHub returned HTTP {status}.", retry_time(response_headers)
+            f"GitHub returned HTTP {status}.",
+            retry_time(response_headers),
+            rate_limited=rate_limited,
         ) from None
-    except (URLError, TimeoutError, OSError, ValueError):
+    except (URLError, TimeoutError, OSError, HTTPException, ValueError, RecursionError):
         raise GitHubAPIError("Unable to read GitHub issues.") from None
 
 
@@ -109,6 +193,38 @@ def repository_metadata(repository_url, token, repository_id=None):
         "owner_id": owner,
         "repository_url": url,
         "default_branch": branch,
+    }
+
+
+@sensitive_variables()
+def fetch_analysis_revision(repository, branch, *, token, now=None):
+    branch = branch or repository["default_branch"]
+    try:
+        if not isinstance(branch, str) or not 0 < len(branch) <= 200:
+            raise ValueError
+        validate_branch(branch)
+        encoded = quote(branch, safe="")
+    except (ValueError, ValidationError):
+        raise GitHubAPIError("Project analysis base branch is invalid.") from None
+    repository_id = repository["repository_id"]
+    payload, _ = github_read(f"/repositories/{repository_id}/branches/{encoded}", token)
+    try:
+        if payload["name"] != branch:
+            raise ValueError
+        _, sha = pull_revision({"ref": branch, "sha": payload["commit"]["sha"]})
+    except (KeyError, TypeError, ValueError, ValidationError):
+        raise GitHubAPIError(
+            "GitHub returned invalid project analysis branch metadata."
+        ) from None
+    return {
+        "repository_id": repository_id,
+        "owner_id": repository["owner_id"],
+        "branch": branch,
+        "sha": sha,
+        "day": (now or datetime.now(timezone.utc))
+        .astimezone(timezone.utc)
+        .date()
+        .isoformat(),
     }
 
 

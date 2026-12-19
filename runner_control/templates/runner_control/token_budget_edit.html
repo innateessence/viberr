@@ -7,10 +7,11 @@
 {% block content %}
 <div class="settings-layout"><nav class="section-nav" aria-label="Token budget sections"><a href="#budget">Token budget</a><a href="#assigned">Coding runners</a></nav><div class="settings-content">
   <section class="panel composer" id="budget"><h2>Usage remaining</h2>
-    <p class="field-hint">These percentages describe usage remaining, not usage to spend. A runner waits at or below either threshold and checks again before continuing. Changes apply to all assigned runners before their next task or prompt.</p>
+    <p class="field-hint">A runner waits at or below either reserve. Changes apply to all assigned runners before their next task or prompt.</p>
     {% if form_unavailable %}<p role="status">{{ form_unavailable }}</p>{% else %}
     <form method="post" class="settings-fields">{% csrf_token %}{{ form.non_field_errors }}
       {% include "runner_control/_fields.html" with fields=form %}
+      <p class="field-hint">When all accounts are draining, the runner can take tasks one at a time past its task limit. Its schedule and 5-hour reserve still apply.</p>
       <div class="form-actions"><button class="button-primary" type="submit">Save token budget</button></div>
     </form>{% endif %}
   </section>

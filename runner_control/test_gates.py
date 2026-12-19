@@ -1,16 +1,20 @@
 from .test_support import CONTROLLER_SECRET, provision_controller
 import copy
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+
+from credentials.models import Credential
+from credentials.test_models import TEST_KEY
 
 from .auth import token_digest
 from .configuration import configuration_document
 from .gate_models import RunnerGateEvidence
 from .models import RunnerIdentity
+from .settings_models import RunnerSettings, TokenBudget
 
 
 class GateEvidenceTests(TestCase):
@@ -85,6 +89,168 @@ class GateEvidenceTests(TestCase):
         }
         self.assertEqual(self.post().status_code, 200)
         self.report["token_budget"]["weekly_remaining_percent"] = 101
+        self.assertEqual(self.post().status_code, 400)
+
+    def weekly_drain_report(self, name="Keep spare usage", repository_credential=None):
+        budget = TokenBudget.objects.create(name=name, drain_remaining_percent=0)
+        settings = RunnerSettings.objects.get(pk=1)
+        settings.token_budget = budget
+        settings.repository_credential = repository_credential
+        settings.save(update_fields=["token_budget", "repository_credential"])
+        config = configuration_document(self.runner)
+        self.report["configuration_revision"] = config["revision"]
+        self.report["token_budget"] = config["global"]["token_budget"]
+        checked = datetime.fromisoformat(self.report["checked_at"])
+        reading = self.report["readings"][0]
+        weekly = reading["windows"][0]
+        weekly.update(
+            remaining_percent=23,
+            status="ready",
+            reset_at=(checked + timedelta(hours=3)).isoformat(),
+        )
+        reading["windows"].append(
+            {
+                **weekly,
+                "window_id": "five_hour",
+                "remaining_percent": 77,
+                "reset_at": (checked + timedelta(hours=2)).isoformat(),
+            }
+        )
+        reading["status"] = "ready"
+        reading["weekly_drain"] = {
+            "starts_at": (checked - timedelta(hours=21)).isoformat(),
+            "active": True,
+        }
+        return budget
+
+    def test_weekly_drain_roundtrips_and_renders_in_activity_and_system(self):
+        budget = self.weekly_drain_report()
+        label = f"Budget #{budget.pk}"
+        response = self.post()
+        self.assertEqual(response.status_code, 200)
+        expected = copy.deepcopy(self.report)
+        expected["token_budget"]["name"] = label
+        self.assertEqual(response.json()["evidence"]["report"], expected)
+        for route in ("runner_activity", "runner_system"):
+            with self.subTest(route=route):
+                page = self.client.get(reverse(route))
+                self.assertContains(page, label)
+                self.assertNotContains(page, "Keep spare usage")
+                self.assertContains(
+                    page, "Weekly drain active · 23% weekly remaining · 0% target"
+                )
+                if route == "runner_system":
+                    self.assertContains(
+                        page, f"{label} · Usual weekly reserve 40% · 5-hour reserve 0%"
+                    )
+                    self.assertContains(page, "weekly: 23% remaining")
+
+    def test_activity_marks_expired_drain_without_showing_it_as_active(self):
+        self.weekly_drain_report()
+        self.report["next_check_at"] = self.report["checked_at"]
+        self.assertEqual(self.post().status_code, 200)
+        page = self.client.get(reverse("runner_activity"))
+        self.assertContains(page, "Report expired. Waiting for fresh usage readings.")
+        self.assertNotContains(page, "Weekly drain active")
+
+    def test_activity_hides_reports_after_drain_is_disabled(self):
+        budget = self.weekly_drain_report()
+        self.assertEqual(self.post().status_code, 200)
+        budget.drain_at_hours = 0
+        budget.save()
+        self.assertNotContains(
+            self.client.get(reverse("runner_activity")), 'id="activity-token-budgets"'
+        )
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_weekly_drain_report_hides_budget_name_after_credential_deselection(self):
+        secret = "private-gate-selected-credential-value"
+        credential = Credential(name="Repository", provider="github", kind="token")
+        credential.set_secret(secret)
+        credential.save()
+        budget = self.weekly_drain_report(f"Weekly {secret}", credential)
+        label = f"Budget #{budget.pk}"
+        self.assertEqual(self.post().status_code, 200)
+        evidence = self.client.get(reverse("runner_gates"), **self.auth)
+        self.assertEqual(
+            evidence.json()["evidence"]["report"]["token_budget"]["name"],
+            label,
+        )
+        for route in ("runner_activity", "runner_system"):
+            with self.subTest(route=route):
+                page = self.client.get(reverse(route))
+                self.assertContains(page, label)
+                self.assertNotContains(page, secret)
+        settings = RunnerSettings.objects.get(pk=1)
+        settings.repository_credential = None
+        settings.save(update_fields=["repository_credential"])
+        evidence = self.client.get(reverse("runner_gates"), **self.auth)
+        self.assertNotContains(evidence, secret)
+        self.report["configuration_revision"] = configuration_document(self.runner)[
+            "revision"
+        ]
+        checked = datetime.fromisoformat(self.report["checked_at"])
+        self.report["checked_at"] = (checked + timedelta(microseconds=1)).isoformat()
+        self.assertEqual(self.post().status_code, 200)
+        evidence = self.client.get(reverse("runner_gates"), **self.auth)
+        self.assertEqual(
+            evidence.json()["evidence"]["report"]["token_budget"]["name"],
+            label,
+        )
+        for route in ("runner_activity", "runner_system"):
+            page = self.client.get(reverse(route))
+            self.assertContains(page, label)
+            self.assertNotContains(page, secret)
+
+    def test_report_expires_by_either_reset_and_the_drain_start(self):
+        self.weekly_drain_report()
+        checked = datetime.fromisoformat(self.report["checked_at"])
+        for weekly_hours, five_hour_hours in ((2, 3), (3, 2)):
+            with self.subTest(weekly=weekly_hours, five_hour=five_hour_hours):
+                report = copy.deepcopy(self.report)
+                reading = report["readings"][0]
+                reading["weekly_drain"]["starts_at"] = (
+                    checked + timedelta(hours=weekly_hours - 24)
+                ).isoformat()
+                reading["windows"][0]["reset_at"] = (
+                    checked + timedelta(hours=weekly_hours)
+                ).isoformat()
+                reading["windows"][1]["reset_at"] = (
+                    checked + timedelta(hours=five_hour_hours)
+                ).isoformat()
+                report["next_check_at"] = (
+                    checked + timedelta(hours=2, seconds=1)
+                ).isoformat()
+                self.assertEqual(self.post(report).status_code, 400)
+        reading = self.report["readings"][0]
+        start = checked + timedelta(seconds=30)
+        reading["windows"][0]["reset_at"] = (start + timedelta(hours=24)).isoformat()
+        reading["weekly_drain"].update(starts_at=start.isoformat(), active=False)
+        self.assertEqual(self.post().status_code, 400)
+        self.report["next_check_at"] = start.isoformat()
+        self.assertEqual(self.post().status_code, 200)
+
+    def test_report_rejects_invalid_weekly_drain_metadata(self):
+        self.weekly_drain_report()
+        for key, value in (
+            ("drain_at_hours", 168),
+            ("drain_remaining_percent", 41),
+            ("drain_remaining_percent", False),
+        ):
+            with self.subTest(key=key, value=value):
+                report = copy.deepcopy(self.report)
+                report["token_budget"][key] = value
+                self.assertEqual(self.post(report).status_code, 400)
+        for key, value in (
+            ("active", False),
+            ("starts_at", "no time"),
+            ("secret", "private"),
+        ):
+            with self.subTest(key=key, value=value):
+                report = copy.deepcopy(self.report)
+                report["readings"][0]["weekly_drain"][key] = value
+                self.assertEqual(self.post(report).status_code, 400)
+        self.report["readings"][0]["windows"].pop()
         self.assertEqual(self.post().status_code, 400)
 
     def test_read_latest_requires_runner_authentication(self):

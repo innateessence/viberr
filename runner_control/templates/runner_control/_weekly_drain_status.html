@@ -1,0 +1,16 @@
+{% with budget=evidence.report.token_budget %}
+{% if budget.drain_at_hours and not evidence.stale and not evidence.configuration_changed %}
+  {% if reading.weekly_drain.active %}
+    <p class="field-hint">Weekly drain active{% for window in reading.windows %}{% if window.window_id == "weekly" %} · {{ window.remaining_percent }}% weekly remaining · {{ budget.drain_remaining_percent }}% target{% endif %}{% endfor %}
+      {% for window in reading.windows %}
+        {% if window.status == "reserve" %}
+          {% if window.window_id == "weekly" %} · Weekly target reached
+          {% elif window.window_id == "five_hour" %} · 5-hour reserve reached{% endif %}
+        {% endif %}
+      {% endfor %}
+    </p>
+  {% else %}
+    <p class="field-hint">{% if reading.weekly_drain_start %}Drain starts {{ reading.weekly_drain_start|date:"M j, H:i T" }}{% else %}Waiting for reset readings{% endif %}</p>
+  {% endif %}
+{% endif %}
+{% endwith %}

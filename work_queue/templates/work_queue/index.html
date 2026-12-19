@@ -9,7 +9,7 @@
 {% endblock %}
 {% block content %}
 {% if latest_import %}
-<p class="notice" role="status">Issue sync: {{ latest_import.get_status_display }}.{% if latest_import.summary.error %} {{ latest_import.summary.error }}{% elif latest_import.summary.skipped %} Check the GitHub API credential in Settings.{% elif latest_import.status == 'succeeded' %} Projects synced: {{ latest_import.summary.projects }}. New items: {{ latest_import.summary.created }}.{% if latest_import.summary.failed %} Failed projects: {{ latest_import.summary.failed }}.{% endif %}{% endif %}</p>
+<p class="notice" role="status">GitHub sync · {{ latest_import.get_status_display }}.{% if latest_import.summary.error %} {{ latest_import.summary.error }}{% elif latest_import.summary.skipped %} Check the GitHub API credential in Settings.{% elif latest_import.status == 'succeeded' %} Projects synced: {{ latest_import.summary.projects }}. New items: {{ latest_import.summary.created }}.{% if latest_import.summary.failed %} Failed projects: {{ latest_import.summary.failed }}.{% endif %}{% endif %}</p>
 {% endif %}
 <details class="add-panel panel" id="add-item"{% if form.errors %} open{% endif %}>
   <summary>Add a work item</summary>
@@ -31,7 +31,7 @@
 <section class="panel list-panel" aria-label="Work items">
   <div class="list-toolbar">
     <nav class="status-tabs" aria-label="Filter by status">{% for tab in status_links %}<a href="?{{ tab.query }}"{% if status == tab.value %} aria-current="page"{% endif %}>{{ tab.label }} <span class="count-badge">{{ tab.count }}</span></a>{% endfor %}</nav>
-    <form method="post" action="{% url 'sync_issues' %}">{% csrf_token %}<button class="button-filter" type="submit">{% include "_icon.html" with name="refresh" %}Sync issues now</button></form>
+    <form method="post" action="{% url 'sync_issues' %}">{% csrf_token %}<button class="button-filter" type="submit">{% include "_icon.html" with name="refresh" %}Sync GitHub now</button></form>
   </div>
   <form method="get" class="queue-filters" role="search" aria-label="Search work items">
     <label class="sr-only" for="queue-search">Search title and instructions</label><input type="search" id="queue-search" name="q" value="{{ query }}" placeholder="Search work items…">
@@ -49,8 +49,12 @@
         <tr>
           <td><span class="status-pill status-{{ item.status }}">{{ item.get_status_display }}</span>{% if item.waiting_reason or item.runner_wait_reason %}<span class="cell-note warning-text">Waiting</span>{% endif %}</td>
           <td>
-            {% if item.review_title %}
+            {% if item.is_analysis %}
+            <span class="cell-title">Project analysis</span>
+            <span class="cell-note">{% if item.latest_run_id %}<a href="{% url 'runner_plan_detail' item.latest_run_id %}">Latest private analysis attempt</a>{% else %}Scheduled private analysis{% endif %}</span>
+            {% elif item.review_title %}
             {% if item.review_url %}<a class="cell-title" href="{{ item.review_url }}" target="_blank" rel="noopener noreferrer">{{ item.review_title }}</a>{% else %}<span class="cell-title">{{ item.review_title }}</span>{% endif %}
+            <span class="cell-note">{% if item.latest_run_id %}<a href="{% url 'runner_plan_detail' item.latest_run_id %}">Latest private review attempt</a>{% else %}Private review{% endif %}</span>
             {% else %}
             <details class="item-details"><summary>{{ item.title }}</summary><div class="task-context">
               {% if item.instructions %}<p class="item-instructions">{{ item.instructions }}</p>{% else %}<p class="field-hint">No instructions provided.</p>{% endif %}
@@ -62,13 +66,13 @@
             <span class="cell-note">{% if item.issue_number %}<a href="{{ item.issue_repository|slice:':-4' }}/issues/{{ item.issue_number }}" target="_blank" rel="noopener noreferrer">{{ item.get_source_display }} #{{ item.issue_number }}</a> · {{ item.get_issue_state_display }}{% else %}{{ item.get_source_display }} · #{{ item.pk }}{% endif %}</span>
             {% if item.followup_number %}<span class="cell-note">{% if item.result_url %}<a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">Repair PR #{{ item.followup_number }}</a>{% else %}Repair PR #{{ item.followup_number }}{% endif %} · {{ item.followup_label }}</span>{% endif %}
             {% endif %}
-            {% if item.waiting_reason %}<span class="cell-note warning-text">{{ item.waiting_reason }}</span>{% endif %}
-            {% if item.runner_wait_reason %}<span class="cell-note warning-text">Runner wait · {{ item.runner_wait_reason }}</span>{% endif %}
+            {% if item.waiting_reason %}<span class="cell-note warning-text{% if item.is_analysis %} analysis-wait{% endif %}">{{ item.waiting_reason }}</span>{% endif %}
+            {% if item.runner_wait_reason %}<span class="cell-note warning-text{% if item.is_analysis %} analysis-wait{% endif %}">Runner wait · {{ item.runner_wait_reason }}</span>{% endif %}
           </td>
           <td><a href="{{ item.project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ item.project.name }}</a></td>
           <td><span class="priority priority-{{ item.priority }}" aria-label="{{ item.get_priority_display }} priority">{{ item.get_priority_display }}<span class="sr-only"> priority</span></span></td>
           <td class="date-cell"><time datetime="{{ item.created_at|date:'c' }}">{{ item.created_at|date:"M j, Y" }}<span class="cell-note">{{ item.created_at|date:"H:i T" }}</span></time></td>
-          <td class="row-actions"><a class="button-remove" href="{% url 'delete_item' item.pk %}" aria-label="Delete work item #{{ item.pk }}">Delete</a></td>
+          <td class="row-actions">{% if not item.is_analysis %}<a class="button-remove" href="{% url 'delete_item' item.pk %}" aria-label="Delete work item #{{ item.pk }}">Delete</a>{% endif %}</td>
         </tr>
       {% endfor %}</tbody>
     </table>
@@ -78,9 +82,9 @@
   <div class="empty-state">
     {% include "_icon.html" with name="queue" %}
     {% if filtered %}<h2>No matching work items.</h2><p>Try another search, project, priority or status.</p><a href="{% url 'index' %}?{{ clear_filters_query }}" class="button-filter">Clear filters</a>
-    {% else %}<h2>No work items yet</h2><p>Add a task or sync issues from projects with Monitored and Fix issues on.</p><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add your first item</a>{% endif %}
+    {% else %}<h2>No work items yet</h2><p>Add a task or sync monitored projects with Fix issues or Review PRs enabled.</p><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add your first item</a>{% endif %}
   </div>
   {% endif %}
 </section>
-<p class="page-note">Eligibility reflects task and project rules. Runner waits reflect current availability. Eligible work runs high, normal, then low priority. Within each priority, verified PR follow-ups go first and projects take turns. Configure automatic issue imports in <a href="{% url 'api_settings' %}">Settings</a>.</p>
+<p class="page-note">Eligibility reflects task and project rules. Runner waits reflect current availability. Eligible work runs high, normal, then low priority. Within each priority, verified PR follow-ups go first and projects take turns. Configure GitHub sync in <a href="{% url 'api_settings' %}">Settings</a>.</p>
 {% endblock %}
