@@ -59,13 +59,15 @@ class NativeGitHub(GitHubDeliveryClient):
         super().__init__(*args, **kwargs)
         self.read = read
 
-    def request(self, method, path, payload=None):
+    def request(self, method, path, payload=None, **options):
         if method == "GET" and self.read:
             return self.read(
                 "github:" + path,
-                lambda: super(NativeGitHub, self).request(method, path, payload),
+                lambda: super(NativeGitHub, self).request(
+                    method, path, payload, **options
+                ),
             )
-        return super().request(method, path, payload)
+        return super().request(method, path, payload, **options)
 
     def repository(
         self,

@@ -1,4 +1,4 @@
-"""Model-free checks for the launch recipe used by the private reviewer."""
+"""Model-free checks for the private review and analysis launch recipe."""
 
 import json
 import os
@@ -6,18 +6,21 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .artifacts import pack
+from .artifacts import pack, unpack
 from .contracts import Rejected
 from .native_task import (
     CODEX_DISABLED,
     CODEX_REVIEW_DISABLED,
-    private_review_invocation,
+    private_invocation,
 )
 from .private_review_task import (
+    ANALYSIS_ISOLATION_CHECK,
+    ANALYSIS_PROMPT,
+    REVIEW_ISOLATION_CHECK,
     REVIEW_PROMPT,
     ROLE,
-    private_review_requested,
-    review_stdin,
+    private_stdin,
+    private_workflow,
 )
 
 
@@ -47,6 +50,31 @@ def probe_source():
                     "patch": "@@ -0,0 +1 @@\n+" + content.rstrip("\n"),
                     "additions": 1,
                     "deletions": 0,
+                    "content": content,
+                }
+            ],
+        }
+    )
+
+
+def analysis_fixture_source():
+    from vibearr_runner.analysis_contract import analysis_source
+    from vibearr_runner.review_contract import blob_sha
+
+    content = "# Literal $(echo inert) and @/secrets/backend.\ndef total(values):\n    return sum(values)\n"
+    return analysis_source(
+        {
+            "analysis": {
+                "repository_id": 1,
+                "owner_id": 2,
+                "branch": "main",
+                "sha": "a" * 40,
+                "day": "2026-01-01",
+            },
+            "files": [
+                {
+                    "path": "metrics.py",
+                    "sha": blob_sha(content.encode(), 40),
                     "content": content,
                 }
             ],
@@ -105,41 +133,70 @@ def check_opencode(arguments, cwd):
     assert not config.get("plugin") and not config.get("mcp")
 
 
-def check_private_review(context):
-    source = Path(os.environ["VIBEARR_CONTEXT"]).with_name("source.tar")
-    assert source.stat().st_uid == 0 and not source.stat().st_mode & 0o222
-    data = Path("/work/review.json").read_bytes()
+def check_private_input(home, workflow, context, data):
+    flag = f"private_{workflow}"
     for tampered, role in (
-        ({**context, "prompt": REVIEW_PROMPT + "\n"}, ROLE),
-        ({**context, "private_review": False}, ROLE),
+        ({**context, "prompt": context["prompt"] + "\n"}, ROLE),
+        ({**context, flag: False}, ROLE),
         (context, "build"),
     ):
         try:
-            private_review_requested(tampered, role)
+            private_workflow(tampered, role)
         except Rejected:
             continue
-        raise AssertionError("Tampered private review context was accepted.")
-    home = Path(os.environ["HOME"])
-    tampered_source = home / "tampered.tar"
+        raise AssertionError("Tampered private reviewer context was accepted.")
+    tampered_source = home / f"tampered-{workflow}.tar"
     tampered_source.write_bytes(
-        pack({"review.json": (0o644, data), "extra.txt": (0o644, b"extra")})
+        pack({f"{workflow}.json": (0o644, data), "extra.txt": (0o644, b"extra")})
     )
     try:
-        review_stdin(tampered_source)
+        private_stdin(tampered_source, workflow)
     except Rejected:
         tampered_source.unlink()
     else:
-        raise AssertionError("Tampered private review source was accepted.")
+        raise AssertionError("Tampered private reviewer source was accepted.")
+
+
+def check_private_workflow(home, workflow, context, source, data, expected_prompt):
+    check_private_input(home, workflow, context, data)
     for provider, check in (
         ("codex", check_codex),
         ("claude", check_claude),
         ("opencode", check_opencode),
     ):
-        with TemporaryDirectory(dir=home) as directory:
-            arguments, prompt, cwd = private_review_invocation(
-                provider, "qualification", Path(directory), context, source
+        with TemporaryDirectory(dir=home) as provider_home:
+            arguments, prompt, cwd = private_invocation(
+                provider, "qualification", Path(provider_home), context, source
             )
-            assert prompt == REVIEW_PROMPT.encode() + b"\n\n" + data
+            assert prompt == expected_prompt.encode() + b"\n\n" + data
             assert not list(cwd.iterdir())
             check(arguments, cwd)
     return True
+
+
+def check_private_workflows(context):
+    review_source = Path(os.environ["VIBEARR_CONTEXT"]).with_name("source.tar")
+    assert review_source.stat().st_uid == 0 and not review_source.stat().st_mode & 0o222
+    review_data = Path("/work/review.json").read_bytes()
+    home = Path(os.environ["HOME"])
+    archive = analysis_fixture_source()
+    analysis_source = home / "analysis.tar"
+    analysis_source.write_bytes(archive)
+    analysis_data = unpack(archive)["analysis.json"][1]
+    analysis_context = {
+        key: value for key, value in context.items() if key != "private_review"
+    }
+    analysis_context.update(private_analysis=True, prompt=ANALYSIS_PROMPT)
+    return {
+        REVIEW_ISOLATION_CHECK: check_private_workflow(
+            home, "review", context, review_source, review_data, REVIEW_PROMPT
+        ),
+        ANALYSIS_ISOLATION_CHECK: check_private_workflow(
+            home,
+            "analysis",
+            analysis_context,
+            analysis_source,
+            analysis_data,
+            ANALYSIS_PROMPT,
+        ),
+    }

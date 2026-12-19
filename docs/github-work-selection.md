@@ -12,7 +12,8 @@ access. Humans merge PRs.
 On **Projects**, use **Pause** or **Resume** to change monitoring. The **Fix issues**
 and **Review PRs** settings stay as configured in the project editor. The row shows the last
 successful sync even while paused. Its pending count links to all queued work
-for that project, including items waiting for source eligibility.
+for that project, including items waiting for source eligibility. The findings
+count opens **Findings** filtered to that project.
 
 The migration from **Autonomous** copies its previous value to both switches
 and preserves the saved `enabled_at` timestamp and publication permissions.
@@ -114,10 +115,11 @@ select a different repository by creating a different project. Imported work req
 
 ## Incoming pull requests
 
-Enable **Monitored** and **Review PRs** in **Projects** to discover private review
+Enable **Monitored** and **Review PRs** in **Projects** to discover PR review
 work. Review PRs starts off for all projects. PR discovery shares the GitHub sync
-job, import credential and project lease. Editing a workflow switch revokes an
-in-flight lease. Issue discovery and its enablement timestamp depend on **Fix issues**.
+job, import credential and project lease. Changing **Monitored**, **Fix issues**
+or **Review PRs** revokes an in-flight lease. Issue discovery and its enablement
+timestamp depend on **Fix issues**.
 
 Discovery checks existing open PRs, including forks, regardless of the issue
 backfill cutoff or author policy. Drafts can become eligible when marked ready.
@@ -151,17 +153,39 @@ The qualified reviewer receives the verified input as inert standard input and
 uses the selected implementation model and account with tool execution disabled.
 A private review can run on a project with unsupported checks and read-only
 GitHub access. Reviews share the runner's schedule, usage reserves and single
-execution slot with coding tasks. A review-only project allows only private
-reviews through native claims. Manual HTTP and CLI claims retain their existing
-rules.
+execution slot with coding tasks. A review-only project accepts review work
+through native claims. Manual HTTP and CLI claims retain their existing rules.
 
 Vibearr checks that the PR is still eligible and at the expected revision before
 launch and before accepting the report. **History** shows each attempt, including
-findings, clean reviews, failures and cancellations. Accepted reports stay
-private and remain tied to their original commits. An operator cancellation
-holds the unchanged revision. A new base or head can make a failed review
-eligible again. For an unchanged revision that remains eligible, open its
-latest failed attempt in **History** and choose **Retry review**.
+findings, clean reviews, failures and cancellations. The complete report is saved
+privately against its original commits. The **Post reviews on GitHub** switch
+authorizes [eligible feedback from future claims](runner-settings.md#optional-github-review-feedback).
+An operator cancellation holds the unchanged revision. A new base or head can
+make a failed review eligible again. For an unchanged revision that remains
+eligible, open its latest failed attempt in **History** and choose **Retry review**.
+The new claim uses the current project settings. GitHub submissions have a single
+write attempt.
+
+**Findings** groups actionable feedback from the latest eligible reviewed
+revision of each PR. Advancing the PR or closing it removes its old feedback
+from the active list. Use the code link to inspect the cited line and **Copy**
+to copy the impact, evidence and code citation as plain text. **Dismiss** hides
+findings with the same path, impact and evidence on later revisions of that PR.
+The original report stays in **History**. Sensitive findings are labeled and
+remain private.
+Links to deleted lines use the verified comparison base and original file path.
+Older reviews that lack those details keep their deleted-line findings in
+**History**.
+
+## Issues filed by project analysis
+
+An issue filed through **File verified issues on GitHub** enters the ordinary
+GitHub issue feed. Its existence does not queue a coding task. **Monitored**
+and **Fix issues** must both be on for automatic issue discovery and claims,
+and the project's normal author, hold, backfill, dependency, intake and
+competing-work rules still apply. Any resulting PR requires a human merge.
+[Optional GitHub issue filing](runner-settings.md#optional-github-issue-filing).
 
 ## Supervisor interfaces
 

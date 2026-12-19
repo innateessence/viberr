@@ -6,10 +6,17 @@ from . import (
     configuration_views,
     schedule_views,
     deletion_views,
+    finding_views,
     token_budget_views,
 )
 
 urlpatterns = [
+    path("findings/", finding_views.index, name="findings"),
+    path(
+        "findings/<uuid:run_id>/<str:fingerprint>/dismiss/",
+        finding_views.dismiss,
+        name="dismiss_finding",
+    ),
     path("token-budgets/", token_budget_views.index, name="token_budget_list"),
     path("token-budgets/add/", token_budget_views.edit, name="token_budget_add"),
     path(

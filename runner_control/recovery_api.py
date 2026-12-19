@@ -16,7 +16,7 @@ from .recovery_services import (
 )
 from .services import (
     RunConflict,
-    is_review_run,
+    is_private_run,
     lock_controller,
     owned_run,
     uuid_field,
@@ -74,7 +74,7 @@ def cancellation(request, run_id):
             verify_active(run, token, allow_cancellation=True)
             if not confirmed and run.cancellation_requested_at is None:
                 safe_reason = (
-                    redact_run_payload(run, reason) if is_review_run(run) else reason
+                    redact_run_payload(run, reason) if is_private_run(run) else reason
                 )
                 record_cancellation_request(
                     run,

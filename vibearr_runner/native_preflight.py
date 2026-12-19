@@ -20,6 +20,26 @@ def now():
     return datetime.now(timezone.utc)
 
 
+def require_analysis_validation(policy, executor, profile, capabilities, reviewer):
+    from vibearr_executor.validation_profile import STDLIB_PROFILE_ID
+
+    from .native_validation import validation_diagnostics
+
+    if policy.validation_profile != STDLIB_PROFILE_ID:
+        raise NativeSessionError(
+            "Project analysis requires the Python 3.12 unittest profile."
+        )
+    diagnostic = validation_diagnostics(
+        policy, executor, profile, capabilities=capabilities
+    )
+    if diagnostic.get("ready") is not True:
+        raise NativeSessionError(diagnostic["reason"])
+    if diagnostic["profile"]["image"] != reviewer["qualification"]["image_digest"]:
+        raise NativeSessionError(
+            "Project analysis requires verification on the qualified reviewer's image."
+        )
+
+
 class NativePreflight:
     def __init__(
         self,
@@ -39,6 +59,7 @@ class NativePreflight:
         self.manual_only = False
         self.intake_readiness_error = ""
         self.review_projects = []
+        self.analysis_projects = []
 
     def selected_grant(self, project, purpose):
         reference = project["effective"][f"{purpose}_credential_id"]
@@ -64,7 +85,9 @@ class NativePreflight:
         data = state.setdefault("native_preflight", {"accounts": {}, "projects": {}})
         data["projects"] = {}
         data["reviews"] = {}
+        data["analyses"] = {}
         self.review_projects = []
+        self.analysis_projects = []
         self.intake_readiness_error = ""
         try:
             capabilities = self.executor.capabilities()
@@ -76,7 +99,7 @@ class NativePreflight:
         except NativeSessionError as exc:
             self.intake_readiness_error = str(exc)
         self.manual_only = bool(self.intake_readiness_error)
-        query = {"include_reviews": "true"}
+        query = {"include_reviews": "true", "include_analysis": "true"}
         if self.manual_only:
             query["manual_only"] = "true"
         candidates = self.client.request(
@@ -91,31 +114,43 @@ class NativePreflight:
             configuration,
             state,
             candidates.get("project_ids"),
-            review=False,
+            workflow="coding",
             dispatch_checkpoint=dispatch_checkpoint,
         )
         reviews = self.select_projects(
             configuration,
             state,
             candidates.get("review_project_ids", []),
-            review=True,
+            workflow="review",
+            dispatch_checkpoint=dispatch_checkpoint,
+        )
+        analyses = self.select_projects(
+            configuration,
+            state,
+            candidates.get("analysis_project_ids", []),
+            workflow="analysis",
             dispatch_checkpoint=dispatch_checkpoint,
         )
         self.journal.save(state)
         if self.pending_accounts(data):
             return []
         self.review_projects = reviews
+        self.analysis_projects = analyses
         return ready
 
     def select_projects(
-        self, configuration, state, identities, *, review, dispatch_checkpoint
+        self, configuration, state, identities, *, workflow, dispatch_checkpoint
     ):
         from vibearr_executor.client import ExecutorUnavailable
         from .native_conformance import require_factory_capabilities as require_roles
         from .native_conformance import require_private_review
 
         data = state["native_preflight"]
-        reports = data["reviews" if review else "projects"]
+        reports = data[
+            {"coding": "projects", "review": "reviews", "analysis": "analyses"}[
+                workflow
+            ]
+        ]
         if not isinstance(identities, list) or any(
             type(value) is not int or value < 1 for value in identities
         ):
@@ -130,10 +165,10 @@ class NativePreflight:
             project_id = project["project_id"]
             if project_id not in identities:
                 continue
-            if review:
-                if project.get("review_dispatch_available") is not True or project.get(
-                    "review_errors"
-                ):
+            if workflow != "coding":
+                if project.get(
+                    f"{workflow}_dispatch_available"
+                ) is not True or project.get(f"{workflow}_errors"):
                     continue
             elif (
                 project.get("errors")
@@ -145,14 +180,18 @@ class NativePreflight:
             try:
                 policy = ExecutionPolicy.from_data(project["execution_policy"])
                 capabilities = self.executor.capabilities()
-                if review:
+                if workflow != "coding":
                     reviewer = require_roles(capabilities, ["reviewer-code"])[
                         "reviewer-code"
                     ]
-                    require_private_review(reviewer)
+                    require_private_review(reviewer, analysis=workflow == "analysis")
                     if capabilities.get("accepting_work") is not True:
                         raise NativeSessionError(
-                            "Worker capacity blocks a new private review."
+                            "Worker capacity blocks a new read-only session."
+                        )
+                    if workflow == "analysis":
+                        require_analysis_validation(
+                            policy, self.executor, self.profile, capabilities, reviewer
                         )
                 else:
                     self.check_coding_project(project, policy, capabilities, report)

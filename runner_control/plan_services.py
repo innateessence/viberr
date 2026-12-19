@@ -9,6 +9,7 @@ from vibearr_runner.native_contract import NativeContractError, sha
 from .models import ContextSnapshot, PlanVersion
 from .services import (
     RunConflict,
+    is_analysis_run,
     is_review_run,
     lock_controller,
     owned_run,
@@ -54,6 +55,8 @@ def locked_run(runner, run_id, claim_token):
     verify_active(run, claim_token)
     if is_review_run(run):
         raise RunConflict("Private reviews do not accept coding documents.")
+    if is_analysis_run(run):
+        raise RunConflict("Private analysis does not accept coding documents.")
     return run
 
 

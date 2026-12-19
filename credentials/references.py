@@ -10,6 +10,21 @@ def snapshot_credential_ids(snapshot):
     }
 
 
+def snapshot_redaction_credential_ids(snapshot):
+    """Include the publication selection that is scoped to the filing endpoint."""
+    references = snapshot_credential_ids(snapshot)
+    filing = snapshot.get("filing")
+    if (
+        snapshot.get("execution_kind") == "native"
+        and isinstance(snapshot.get("analysis"), dict)
+        and isinstance(filing, dict)
+    ):
+        reference = filing.get("credential_id")
+        if type(reference) is int and 0 < reference < 2**63:
+            references.add(reference)
+    return references
+
+
 def configuration_credential_ids(document):
     references = {
         row["id"]

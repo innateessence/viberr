@@ -11,7 +11,7 @@ from .artifacts import pack
 from .compact_profiles import ROLES, RUNTIME, source_access
 from .contracts import Conflict, Rejected, canonical, digest
 from .private_review_qualification import probe_source
-from .private_review_task import CHECK, REVIEW_PROMPT, ROLE
+from .private_review_task import REVIEW_PROMPT, ROLE
 from .runtime import durable
 
 
@@ -61,8 +61,8 @@ def probe_profile(profile):
     if private_review_probe(profile):
         script = script.replace("/work/probe.txt", "/work/review.json").replace(
             "assert all(checks.values())",
-            "from vibearr_executor.private_review_qualification import check_private_review\n"
-            f"checks[{CHECK!r}]=check_private_review(context)\n"
+            "from vibearr_executor.private_review_qualification import check_private_workflows\n"
+            "checks.update(check_private_workflows(context))\n"
             "assert all(checks.values())",
         )
     return replace(

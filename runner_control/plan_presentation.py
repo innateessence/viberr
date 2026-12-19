@@ -1,5 +1,8 @@
+import re
 from copy import copy
 from datetime import timedelta
+from urllib.parse import quote
+from uuid import uuid5
 
 from django import forms
 from django.core.exceptions import ValidationError
@@ -7,11 +10,24 @@ from django.db import transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from django.views.decorators.debug import sensitive_variables
 
+from credentials.models import APISettings, Credential
 from credentials.redaction import redact_run_payload, redact_selected_payload
-from credentials.references import configuration_credential_ids, snapshot_credential_ids
+from credentials.references import (
+    configuration_credential_ids,
+    snapshot_redaction_credential_ids,
+)
 from projects.models import Project, ValidationChecks
 from projects.validators import normalize_repository_url
+from vibearr_runner.analysis_contract import (
+    MAX_ANALYSIS_BLOB,
+    MAX_ANALYSIS_FILES,
+    AnalysisContractError,
+    validate_analysis_identity,
+    validate_analysis_path,
+    validate_analysis_report,
+)
 from vibearr_runner.policy import PolicyError
 from vibearr_runner.review_contract import git_sha
 from work_queue.models import QueueItem
@@ -19,7 +35,13 @@ from work_queue.services import claimable_items
 
 from .configuration import configuration_document, configuration_for_settings
 from .models import Run, RunEvidence, RunnerIdentity, RunnerSettings
-from .services import redact_payload
+from .services import (
+    ISSUE_FILING_DISPATCH,
+    ISSUE_FILING_RESULT,
+    REVIEW_FEEDBACK_DISPATCH,
+    REVIEW_FEEDBACK_RESULT,
+    redact_payload,
+)
 from .factory_native import intake_only
 from .factory_presentation import factory_summary, publication_summary
 
@@ -27,6 +49,13 @@ REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
 )
 MIXED_RUNNER_WAITS = "Enabled runners report different waits."
+GATE_BUDGET_FIELDS = {
+    "id",
+    "name",
+    "weekly_remaining_percent",
+    "five_hour_remaining_percent",
+}
+GATE_DRAIN_FIELDS = {"drain_at_hours", "drain_remaining_percent"}
 GATE_WAIT_REASONS = (
     (("release_disabled",), "Execution is disabled pending release qualification."),
     (("paused",), "Processing is paused."),
@@ -57,8 +86,20 @@ GATE_WAIT_REASONS = (
 
 
 def review_queue_project_ids():
+    return _read_only_queue_project_ids(
+        QueueItem.Source.PULL, "review_dispatch_available"
+    )
+
+
+def analysis_queue_project_ids():
+    return _read_only_queue_project_ids(
+        QueueItem.Source.ANALYSIS, "analysis_dispatch_available"
+    )
+
+
+def _read_only_queue_project_ids(source, dispatch_key):
     if not QueueItem.objects.filter(
-        source=QueueItem.Source.PULL, status=QueueItem.Status.QUEUED
+        source=source, status=QueueItem.Status.QUEUED
     ).exists():
         return set()
     settings = RunnerSettings.objects.filter(
@@ -68,18 +109,23 @@ def review_queue_project_ids():
         project["project_id"]
         for saved in settings
         for project in configuration_for_settings(saved)["projects"]
-        if project["review_dispatch_available"]
+        if project[dispatch_key]
     }
 
 
-def eligible_queue_items(review_project_ids=None):
+def eligible_queue_items(review_project_ids=None, analysis_project_ids=None):
     project_ids = Project.objects.exclude(
         validation_profile=ValidationChecks.UNSUPPORTED
     ).values_list("pk", flat=True)
     if review_project_ids is None:
         review_project_ids = review_queue_project_ids()
+    if analysis_project_ids is None:
+        analysis_project_ids = analysis_queue_project_ids()
     return claimable_items(
-        native=True, project_ids=project_ids, review_project_ids=review_project_ids
+        native=True,
+        project_ids=project_ids,
+        review_project_ids=review_project_ids,
+        analysis_project_ids=analysis_project_ids,
     )
 
 
@@ -141,7 +187,7 @@ def gate_wait_reason(runner, *, run_id=None):
     )
 
 
-def queued_gate_wait_reason():
+def queued_gate_wait_reason(*, no_runners=""):
     configured = Q(configuration__enabled=True)
     if RunnerSettings.objects.filter(pk=1, enabled=True).exists():
         configured |= Q(configuration__isnull=True)
@@ -159,7 +205,7 @@ def queued_gate_wait_reason():
         reasons.add(reason)
     if len(reasons) > 1:
         return MIXED_RUNNER_WAITS
-    return next(iter(reasons), "")
+    return next(iter(reasons), no_runners)
 
 
 @transaction.atomic
@@ -195,7 +241,9 @@ def present_configuration_payload(
     selected_runs = [run] if run is not None else []
     secrets = list(secrets)
     for selected in [*selected_runs, *runs]:
-        references.update(snapshot_credential_ids(selected.configuration_snapshot))
+        references.update(
+            snapshot_redaction_credential_ids(selected.configuration_snapshot)
+        )
         if selected.item_id and selected.item.claim_token:
             secrets.extend(
                 [str(selected.item.claim_token), selected.item.claim_token.hex]
@@ -214,8 +262,327 @@ def present_configuration_payload(
         return None, REDACTION_UNAVAILABLE
 
 
+def project_presentation_configuration(configuration):
+    references = set(
+        Project.objects.exclude(credential_id=None).values_list(
+            "credential_id", flat=True
+        )
+    )
+    references.update(
+        APISettings.objects.exclude(github_credential_id=None).values_list(
+            "github_credential_id", flat=True
+        )
+    )
+    for selected in RunnerSettings.objects.values_list(
+        "implementation_credential_id",
+        "issue_credential_id",
+        "repository_credential_id",
+    ):
+        references.update(reference for reference in selected if reference is not None)
+    return {
+        **configuration,
+        "credentials": [
+            *configuration["credentials"],
+            *({"id": reference} for reference in references),
+        ],
+    }
+
+
+@transaction.atomic
+def present_project_names(names):
+    if not names:
+        return {}
+    references = set(Credential.all_objects.values_list("pk", flat=True).order_by())
+    try:
+        safe = redact_selected_payload(references, list(names.values()))
+    except ValidationError:
+        return {pk: f"Project #{pk}" for pk in names}
+    return dict(zip(names, safe))
+
+
 def is_review_run(run):
     return bool(run.item_id and run.item.source == QueueItem.Source.PULL)
+
+
+def is_analysis_run(run):
+    return bool(run.item_id and run.item.source == QueueItem.Source.ANALYSIS)
+
+
+def analysis_report_evidence():
+    return Prefetch(
+        "evidence",
+        queryset=RunEvidence.objects.filter(
+            kind__in=(
+                "analysis_input",
+                "analysis_report",
+                ISSUE_FILING_DISPATCH,
+                ISSUE_FILING_RESULT,
+            ),
+            run__state=Run.State.COMPLETED,
+            run__result_status=QueueItem.Status.SUCCEEDED,
+            run__native_outcome="analyzed",
+            run__cancellation_requested_at__isnull=True,
+        ),
+        to_attr="analysis_evidence",
+    )
+
+
+def analysis_identity(run):
+    snapshot = run.configuration_snapshot
+    if not isinstance(snapshot, dict):
+        return {}
+    try:
+        pinned = validate_analysis_identity(snapshot.get("analysis"))
+    except AnalysisContractError:
+        return {}
+    policy = snapshot.get("source_policy")
+    if (
+        snapshot.get("execution_kind") != "native"
+        or type(snapshot.get("project_id")) is not int
+        or snapshot["project_id"] != run.item.project_id
+        or run.source_snapshot != pinned
+        or not isinstance(policy, dict)
+        or any(
+            type(policy.get(key)) is not int or policy[key] != pinned[key]
+            for key in ("repository_id", "owner_id")
+        )
+    ):
+        return {}
+    try:
+        repository = normalize_repository_url(
+            snapshot.get("repository_url")
+        ).removesuffix(".git")
+    except ValidationError:
+        repository = ""
+    return {**pinned, "repository": repository}
+
+
+@sensitive_variables()
+def _protected_analysis_evidence(run, kinds):
+    return {
+        entry.kind: entry.payload
+        for entry in getattr(run, "analysis_evidence", ())
+        if entry.kind in kinds and entry.operation_id == uuid5(run.pk, entry.kind)
+    }
+
+
+@sensitive_variables()
+def analysis_report(run):
+    evidence = _protected_analysis_evidence(run, ("analysis_input", "analysis_report"))
+    source = evidence.get("analysis_input")
+    report = evidence.get("analysis_report")
+    if (
+        not isinstance(source, dict)
+        or not isinstance(source.get("source_digest"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", source["source_digest"]) is None
+        or not isinstance(source.get("files"), dict)
+        or not isinstance(report, dict)
+        or set(report) != {"finding", "verified"}
+        or type(report["verified"]) is not bool
+    ):
+        return None
+    files = source["files"]
+    if not 1 <= len(files) <= MAX_ANALYSIS_FILES:
+        return None
+    try:
+        for path, binding in files.items():
+            validate_analysis_path(path)
+            if (
+                not isinstance(binding, dict)
+                or set(binding) != {"sha", "lines"}
+                or not git_sha(binding["sha"])
+                or type(binding["lines"]) is not int
+                or not 0 <= binding["lines"] <= MAX_ANALYSIS_BLOB
+            ):
+                return None
+        finding = validate_analysis_report({"finding": report["finding"]}, files)[
+            "finding"
+        ]
+    except AnalysisContractError:
+        return None
+    if report["verified"] and (
+        finding is None
+        or finding["kind"] != "crash"
+        or finding["sensitive"]
+        or finding["probe"] is None
+    ):
+        return None
+    return {"finding": finding, "verified": report["verified"]}
+
+
+ISSUE_FILING_REASONS = {
+    "clean": "The scan found no candidate in its sample.",
+    "unverified": "Filing requires a reproduced crash.",
+    "sensitive": "The finding contains sensitive or potentially private content.",
+    "dismissed": "The finding was dismissed.",
+    "duplicate": "An existing issue, active pull request or earlier attempt may cover this finding.",
+    "limit": "The upstream repository reached its issue filing limit for the last 24 hours.",
+    "unavailable": "GitHub access or filing eligibility could not be verified.",
+    "stale": "The base branch, repository or filing settings changed.",
+    "permission": "The publication account needs push access on the upstream repository.",
+    "paused": "Processing is paused or outside the schedule.",
+    "rejected": "GitHub rejected the submission.",
+}
+ISSUE_FILING_UNKNOWN = {
+    "label": "Issue delivery unconfirmed",
+    "detail": "Check the upstream issues on GitHub. Vibearr skips automatic retries.",
+}
+
+
+@sensitive_variables()
+def analysis_filing(run, identity):
+    snapshot = run.configuration_snapshot
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("filing"), dict):
+        return None
+    if run.state == Run.State.ACTIVE:
+        return {"label": "GitHub issue filing enabled"}
+    if (
+        run.state != Run.State.COMPLETED
+        or run.result_status != QueueItem.Status.SUCCEEDED
+        or run.native_outcome != "analyzed"
+        or run.cancellation_requested_at
+    ):
+        return {
+            "label": "Issue withheld",
+            "detail": "Filing requires a completed scan.",
+        }
+
+    details = _protected_analysis_evidence(
+        run, (ISSUE_FILING_DISPATCH, ISSUE_FILING_RESULT)
+    )
+    dispatch = details.get(ISSUE_FILING_DISPATCH)
+    result = details.get(ISSUE_FILING_RESULT)
+    if isinstance(result, dict):
+        outcome = result.get("outcome")
+        if outcome == "posted":
+            number = result.get("issue_number")
+            if (
+                set(result) == {"outcome", "issue_number"}
+                and type(number) is int
+                and 0 < number < 2**63
+                and isinstance(dispatch, dict)
+                and all(
+                    key in identity
+                    and type(dispatch.get(key)) is type(identity[key])
+                    and dispatch[key] == identity[key]
+                    for key in ("repository_id", "owner_id", "branch", "sha")
+                )
+            ):
+                repository = identity["repository"]
+                return {
+                    "label": "Issue posted on GitHub",
+                    "issue_number": number,
+                    "issue_url": f"{repository}/issues/{number}" if repository else "",
+                }
+            return ISSUE_FILING_UNKNOWN
+        if outcome == "unknown":
+            return ISSUE_FILING_UNKNOWN
+        if (
+            set(result) == {"outcome"}
+            and isinstance(outcome, str)
+            and outcome in ISSUE_FILING_REASONS
+            and (ISSUE_FILING_DISPATCH not in details or outcome == "rejected")
+        ):
+            return {"label": "Issue withheld", "detail": ISSUE_FILING_REASONS[outcome]}
+    if ISSUE_FILING_DISPATCH in details:
+        return ISSUE_FILING_UNKNOWN
+    return {"label": "No issue filing outcome recorded"}
+
+
+def safe_analysis_filing(filing, redacted):
+    if not filing or not isinstance(redacted, dict):
+        return None
+    if redacted.get("issue_url") != filing.get("issue_url"):
+        return {**redacted, "issue_url": ""}
+    return redacted
+
+
+@sensitive_variables()
+def present_analysis_finding(finding, verified, identity):
+    label = (
+        "Unmeasured optimization"
+        if finding["kind"] == "optimization"
+        else "Unverified crash"
+    )
+    if verified:
+        label = "Reproduced crash"
+    status = {
+        "status_label": label,
+        "verified": verified,
+        "sensitive": finding["sensitive"],
+    }
+    if finding["sensitive"]:
+        return status
+    path = finding["path"]
+    line = finding["line"]
+    repository = identity["repository"]
+    sha = identity["sha"]
+    return {
+        **status,
+        "path": path,
+        "code_path": path,
+        "line": line,
+        "code_url": (
+            f"{repository}/blob/{sha}/{quote(path)}#L{line}" if repository else ""
+        ),
+        "impact": finding["impact"],
+        "evidence": finding["evidence"],
+        "expected": finding["expected"],
+        "function": finding["probe"]["function"] if verified else "",
+        "exception": finding["probe"]["error"] if verified else "",
+    }
+
+
+@sensitive_variables()
+def present_analysis_run(run):
+    safe = copy(run)
+    safe.item = copy(run.item)
+    safe.item.title = "Project analysis"
+    safe.runner = copy(run.runner)
+    safe.result_url = ""
+    identity = analysis_identity(run)
+    report = analysis_report(run) if identity else None
+    finding = report["finding"] if report else None
+    shown = (
+        present_analysis_finding(finding, report["verified"], identity)
+        if finding
+        else None
+    )
+    filing = analysis_filing(run, identity)
+    snapshot = run.configuration_snapshot
+    view, error = None, REDACTION_UNAVAILABLE
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("effective", {}), dict):
+        view, error = present_payload(
+            run,
+            {
+                "branch": identity.get("branch", ""),
+                "sha": identity.get("sha", ""),
+                "day": identity.get("day", ""),
+                "project_name": snapshot.get("project_name")
+                or f"Project {run.item.project_id}",
+                "runner_name": run.runner.name,
+                "wait_reason": run.wait_reason,
+                "error_summary": run.error_summary,
+                "finding": shown,
+                "filing": filing,
+            },
+        )
+    safe.analysis = view if view is not None else {}
+    safe.analysis["private"] = True
+    safe.analysis["filing"] = safe_analysis_filing(filing, safe.analysis.get("filing"))
+    finding_view = safe.analysis.get("finding")
+    safe.analysis["report_available"] = (
+        view is not None
+        and report is not None
+        and (finding is None or bool(finding_view))
+    )
+    if finding_view and shown and not shown["sensitive"]:
+        if any(finding_view.get(key) != shown[key] for key in ("path", "code_url")):
+            finding_view["code_url"] = ""
+    safe.runner.name = safe.analysis.get("runner_name", "Runner")
+    safe.wait_reason = safe.analysis.get("wait_reason", error)
+    safe.error_summary = safe.analysis.get("error_summary", "")
+    return safe
 
 
 def review_report_evidence():
@@ -262,6 +629,84 @@ def review_identity(run):
     return identity
 
 
+REVIEW_FEEDBACK_REASONS = {
+    "clean": "The report contains no findings.",
+    "duplicate": "The revision or its actionable findings were already reviewed or dismissed.",
+    "limit": "The repository reached its GitHub review limit for the last 24 hours.",
+    "paused": "Processing is paused.",
+    "permission": "The publication account lacks the required GitHub access or authored this pull request.",
+    "rejected": "GitHub rejected the submission.",
+    "sensitive": "The report contains sensitive or potentially private content.",
+    "stale": "The pull request or publication settings changed.",
+    "unavailable": (
+        "GitHub access or review eligibility could not be verified. "
+        "Posting requires a supported check for every finding."
+    ),
+}
+REVIEW_FEEDBACK_UNKNOWN = {
+    "label": "Delivery could not be confirmed.",
+    "detail": "Check the upstream pull request on GitHub. Vibearr skips automatic retries.",
+}
+
+
+def review_feedback(run):
+    snapshot = run.configuration_snapshot
+    if (
+        not isinstance(snapshot.get("feedback"), dict)
+        or run.state != Run.State.COMPLETED
+        or run.result_status != QueueItem.Status.SUCCEEDED
+        or run.native_outcome != "reviewed"
+    ):
+        return None
+
+    operations = {
+        kind: uuid5(run.pk, kind)
+        for kind in (REVIEW_FEEDBACK_DISPATCH, REVIEW_FEEDBACK_RESULT)
+    }
+    details = {
+        entry.kind: entry.payload
+        for entry in run.evidence.filter(
+            kind__in=operations, operation_id__in=operations.values()
+        )
+        if entry.operation_id == operations[entry.kind]
+    }
+    result = details.get(REVIEW_FEEDBACK_RESULT)
+    if isinstance(result, dict):
+        outcome = result.get("outcome")
+        if outcome == "posted":
+            dispatch = details.get(REVIEW_FEEDBACK_DISPATCH)
+            pinned = snapshot.get("review")
+            review_id = result.get("review_id")
+            if (
+                set(result) == {"outcome", "review_id"}
+                and type(review_id) is int
+                and 0 < review_id < 2**63
+                and isinstance(dispatch, dict)
+                and isinstance(pinned, dict)
+                and all(
+                    key in pinned and dispatch.get(key) == pinned[key]
+                    for key in ("repository_id", "number", "head_sha")
+                )
+            ):
+                return {"label": "Posted on GitHub", "review_id": review_id}
+            return REVIEW_FEEDBACK_UNKNOWN
+        if outcome == "unknown":
+            return REVIEW_FEEDBACK_UNKNOWN
+        if (
+            set(result) == {"outcome"}
+            and isinstance(outcome, str)
+            and outcome in REVIEW_FEEDBACK_REASONS
+            and (REVIEW_FEEDBACK_DISPATCH not in details or outcome == "rejected")
+        ):
+            return {
+                "label": "Feedback held",
+                "detail": REVIEW_FEEDBACK_REASONS[outcome],
+            }
+    if REVIEW_FEEDBACK_DISPATCH in details:
+        return REVIEW_FEEDBACK_UNKNOWN
+    return {"label": "No GitHub posting outcome recorded."}
+
+
 def present_review_run(run):
     safe = copy(run)
     safe.item = copy(run.item)
@@ -300,6 +745,8 @@ def present_review_run(run):
 def present_run(run):
     if is_review_run(run):
         return present_review_run(run)
+    if is_analysis_run(run):
+        return present_analysis_run(run)
     safe = copy(run)
     title = "Empty queue"
     if run.item_id:
@@ -389,6 +836,28 @@ def present_global_record(entry, configuration, *, field="report", run=None):
     return safe
 
 
+def present_gate_payload(configuration, report, *, run=None, runner_name=None):
+    budget = report.get("token_budget")
+    budget_fields = GATE_BUDGET_FIELDS | GATE_DRAIN_FIELDS
+    metadata = (
+        {key: budget[key] for key in budget_fields - {"name"} if key in budget}
+        if isinstance(budget, dict)
+        else None
+    )
+    if metadata is not None:
+        budget_id = metadata.get("id")
+        metadata["name"] = (
+            f"Budget #{budget_id}" if type(budget_id) is int else "Token budget"
+        )
+    # Publish bounded budget metadata without using a name that may contain credentials.
+    safe, error = present_configuration_payload(
+        configuration, [runner_name, report, metadata], run=run
+    )
+    if safe is not None and isinstance(safe[2], dict):
+        safe[1]["token_budget"] = safe[2]
+    return safe, error
+
+
 def report_run(evidence):
     run_id = evidence.report.get("run_id")
     if not run_id:
@@ -411,12 +880,25 @@ def present_gates(entries, configuration=None):
             if configuration is not None
             else configuration_document(entry.runner)
         )
-        safe = present_global_record(entry, current, run=report_run(entry))
+        data, error = present_gate_payload(
+            current, entry.report, run=report_run(entry), runner_name=entry.runner.name
+        )
+        safe = copy(entry)
+        safe.runner = copy(entry.runner)
+        safe.runner.name = data[0] if data is not None else "Runner"
+        safe.report = data[1] if data is not None else {}
+        safe.presentation_error = error
         next_check = parse_datetime(entry.report["next_check_at"])
         safe.stale = next_check is None or next_check <= timezone.now()
         safe.configuration_changed = (
             entry.report["configuration_revision"] != current["revision"]
         )
+        budget = current["global"].get("token_budget") or {}
+        safe.weekly_drain_configured = bool(budget.get("drain_at_hours"))
+        for reading in safe.report.get("readings", []):
+            drain = reading.get("weekly_drain")
+            if drain:
+                reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))
         result.append(safe)
     return result
 
