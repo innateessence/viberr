@@ -48,11 +48,8 @@ def validation_diagnostics(policy, client=None, profile=None, *, capabilities=No
             if isinstance(policy, ExecutionPolicy)
             else ExecutionPolicy.from_data(policy)
         )
-        profile = profile or load_validation_profile()
-        if profile.profile_id != selected.validation_profile:
-            raise Rejected(
-                "Configured validation recipe differs from the selected execution policy."
-            )
+        installed_profile = profile or load_validation_profile()
+        profile = installed_profile.for_recipe(selected.validation_profile)
         observed = capabilities or (client or Client.from_environment()).capabilities()
         if (
             observed.get("schema_version") != 1
@@ -200,6 +197,20 @@ class CandidateSource:
         return cls(commit_sha, tree, pack(files))
 
 
+def candidate_dependency_digest(source: CandidateSource, profile) -> str:
+    from vibearr_executor.artifacts import unpack
+    from vibearr_executor.contracts import Rejected, digest
+
+    if not profile.requires_dependencies:
+        return profile.dependency_digest
+    requirements = unpack(source.archive).get("requirements.txt")
+    if requirements is None:
+        raise Rejected(
+            "The selected validation recipe requires committed requirements.txt."
+        )
+    return digest(requirements[1])
+
+
 class ValidationRunner:
     def __init__(self, client):
         self.client = client
@@ -230,11 +241,7 @@ class ValidationRunner:
         registered = {value["profile_id"]: value for value in capabilities["profiles"]}
         if not capabilities["accepting_work"]:
             raise Rejected("Runtime qualification or capacity blocks validation.")
-        from vibearr_executor.artifacts import unpack
-        from vibearr_executor.contracts import digest
-
-        requirements = unpack(source.archive).get("requirements.txt")
-        if requirements is None or digest(requirements[1]) != profile.dependency_digest:
+        if candidate_dependency_digest(source, profile) != profile.dependency_digest:
             raise Rejected("Validation image does not bind the candidate dependencies.")
         self.client.upload("source", source.archive)
         context = {
@@ -248,9 +255,7 @@ class ValidationRunner:
 
         context_digest = self.client.upload("context", canonical(context))["sha256"]
         operations = []
-        from vibearr_executor.validation_profile import CHECK_IDS
-
-        for check_id, fixed in zip(CHECK_IDS, profile.executor_profiles()):
+        for check_id, fixed in zip(profile.check_ids, profile.executor_profiles()):
             if (
                 registered.get(fixed.profile_id, {}).get("profile_digest")
                 != fixed.digest
@@ -300,7 +305,7 @@ class ValidationRunner:
             identifier,
             sha256,
         )
-        from vibearr_executor.validation_profile import CHECK_IDS, ValidationProfile
+        from vibearr_executor.validation_profile import ValidationProfile
 
         expected = {
             "schema_version",
@@ -329,7 +334,7 @@ class ValidationRunner:
         entries = session["operations"]
         if not isinstance(entries, list) or [
             value.get("id") for value in entries
-        ] != list(CHECK_IDS):
+        ] != list(profile.check_ids):
             raise Rejected("Validation must include every required check in order.")
         context_digest = digest(
             canonical(
@@ -577,9 +582,11 @@ class DependencyBuilder:
 
         identifier(run_id)
         identifier(build_id)
-        if policy.validation_profile != profile.profile_id or not set(
-            PACKAGE_HOSTS
-        ) <= set(policy.network_hosts):
+        if (
+            not profile.requires_dependencies
+            or policy.validation_profile != profile.profile_id
+            or not set(PACKAGE_HOSTS) <= set(policy.network_hosts)
+        ):
             raise Rejected(
                 "The frozen policy does not authorize this validation dependency build."
             )

@@ -1,10 +1,25 @@
 from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
 from django.utils import timezone
 
 from vibearr_app.managers import ActiveManager
+from vibearr_executor.validation_profile import PROFILE_ID, STDLIB_PROFILE_ID
 
-from .validators import normalize_repository_url, validate_branch
+from .validators import normalize_fork_url, normalize_repository_url, validate_branch
+
+
+MAX_OPEN_PRS = 32767
+
+
+class ValidationChecks(models.TextChoices):
+    VIBEARR = PROFILE_ID, "Vibearr"
+    STDLIB = STDLIB_PROFILE_ID, "Python 3.12 unittest"
+    UNSUPPORTED = "unsupported", "No supported checks"
+
+    @classmethod
+    def from_policy(cls, profile_id):
+        return cls(profile_id) if profile_id in cls.values else cls.UNSUPPORTED
 
 
 class Project(models.Model):
@@ -15,10 +30,23 @@ class Project(models.Model):
     )
     name = models.CharField(max_length=200)
     repository_url = models.URLField(max_length=500)
+    fork_url = models.URLField(max_length=500, blank=True, default="")
     base_branch = models.CharField(
         max_length=200, blank=True, validators=[validate_branch]
     )
-    autonomous = models.BooleanField(default=False)
+    monitored = models.BooleanField(default=False)
+    fix_issues = models.BooleanField(default=False)
+    review_prs = models.BooleanField(default=False)
+    publish_reviews = models.BooleanField(default=False)
+    analyze_project = models.BooleanField(default=False)
+    file_issues = models.BooleanField(default=False)
+    # An empty value preserves the original runner-specific execution policy.
+    validation_profile = models.CharField(
+        max_length=100, choices=ValidationChecks.choices, blank=True, default=""
+    )
+    max_open_prs = models.PositiveSmallIntegerField(
+        default=1, validators=[MinValueValidator(1), MaxValueValidator(MAX_OPEN_PRS)]
+    )
     github_repository_id = models.PositiveBigIntegerField(
         null=True, blank=True, editable=False
     )
@@ -27,6 +55,15 @@ class Project(models.Model):
     )
     github_default_branch = models.CharField(max_length=200, blank=True, editable=False)
     github_authority_version = models.PositiveBigIntegerField(default=0, editable=False)
+    github_fork_repository_id = models.PositiveBigIntegerField(
+        null=True, blank=True, editable=False
+    )
+    github_fork_owner_id = models.PositiveBigIntegerField(
+        null=True, blank=True, editable=False
+    )
+    github_fork_authority_version = models.PositiveBigIntegerField(
+        default=0, editable=False
+    )
     permitted_author_ids = models.JSONField(default=list, blank=True)
     enabled_at = models.DateTimeField(null=True, blank=True, editable=False)
     backfill_issues = models.BooleanField(default=False)
@@ -37,6 +74,11 @@ class Project(models.Model):
     sync_lock_until = models.DateTimeField(null=True, blank=True, editable=False)
     sync_etags = models.JSONField(default=dict, blank=True, editable=False)
     sync_error = models.CharField(max_length=300, blank=True, editable=False)
+    sync_review_failed = models.BooleanField(default=False, editable=False)
+    sync_analysis_failed = models.BooleanField(default=False, editable=False)
+    sync_analysis_not_before = models.DateTimeField(
+        null=True, blank=True, editable=False
+    )
     credential = models.ForeignKey(
         "credentials.Credential", on_delete=models.PROTECT, null=True, blank=True
     )
@@ -47,18 +89,74 @@ class Project(models.Model):
         ordering = ["name", "pk"]
         base_manager_name = "all_objects"
         default_manager_name = "objects"
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(max_open_prs__gte=1, max_open_prs__lte=MAX_OPEN_PRS),
+                name="projects_project_max_open_prs_valid",
+            ),
+            models.CheckConstraint(
+                check=models.Q(publish_reviews=False) | models.Q(review_prs=True),
+                name="projects_publication_requires_reviews",
+            ),
+            models.CheckConstraint(
+                check=models.Q(file_issues=False) | models.Q(analyze_project=True),
+                name="projects_filing_requires_analysis",
+            ),
+        ]
+
+    _workflow_fields = ("monitored", "fix_issues", "review_prs", "analyze_project")
+    _publication_fields = ("publish_reviews", "file_issues")
+    _settings_fields = (
+        *_workflow_fields,
+        *_publication_fields,
+        "validation_profile",
+        "max_open_prs",
+    )
+
+    @property
+    def issue_monitoring_enabled(self):
+        return self.monitored and self.fix_issues
+
+    @property
+    def review_monitoring_enabled(self):
+        return self.monitored and self.review_prs
+
+    @property
+    def analysis_monitoring_enabled(self):
+        return self.monitored and self.analyze_project
+
+    @property
+    def sync_enabled(self):
+        return (
+            self.issue_monitoring_enabled
+            or self.review_monitoring_enabled
+            or self.analysis_monitoring_enabled
+        )
+
+    def _remember_settings_fields(self, fields):
+        loaded = getattr(self, "_loaded_settings", {})
+        for field in self._settings_fields:
+            if fields is None or field in fields:
+                loaded[field] = getattr(self, field)
+        self._loaded_settings = loaded
 
     @classmethod
     def from_db(cls, db, field_names, values):
         instance = super().from_db(db, field_names, values)
         if "repository_url" in field_names:
             instance._loaded_repository_url = instance.repository_url
+        if "fork_url" in field_names:
+            instance._loaded_fork_url = instance.fork_url
+        instance._remember_settings_fields(field_names)
         return instance
 
     def refresh_from_db(self, using=None, fields=None):
         super().refresh_from_db(using=using, fields=fields)
         if fields is None or "repository_url" in fields:
             self._loaded_repository_url = self.repository_url
+        if fields is None or "fork_url" in fields:
+            self._loaded_fork_url = self.fork_url
+        self._remember_settings_fields(fields)
 
     def clean(self):
         super().clean()
@@ -73,6 +171,11 @@ class Project(models.Model):
             raise ValidationError({"name": "Enter a project name."})
         self.name = self.name.strip()
         self.repository_url = normalize_repository_url(self.repository_url)
+        self.fork_url = normalize_fork_url(self.fork_url)
+        if self.fork_url.casefold() == self.repository_url.casefold():
+            raise ValidationError(
+                {"fork_url": "Choose a fork of the upstream repository."}
+            )
         previous = Project.objects.filter(pk=self.pk).first()
         if (
             previous
@@ -95,9 +198,42 @@ class Project(models.Model):
                 }
             )
 
+    def _save_fork_settings(self, previous, fields):
+        if previous is None:
+            self.github_fork_repository_id = self.github_fork_owner_id = None
+            self.github_fork_authority_version = 0
+            return fields
+        loaded = getattr(self, "_loaded_fork_url", None)
+        if (
+            (fields is not None and "fork_url" not in fields)
+            or (fields is None and loaded is None)
+            or self.fork_url == loaded
+        ):
+            self.fork_url = previous.fork_url
+            return fields
+        url = normalize_fork_url(self.fork_url)
+        if url.casefold() == previous.fork_url.casefold() or (
+            loaded is not None and url.casefold() == loaded.casefold()
+        ):
+            self.fork_url = previous.fork_url
+            return fields
+        self.fork_url = url
+        self.github_fork_repository_id = self.github_fork_owner_id = None
+        self.github_fork_authority_version = previous.github_fork_authority_version + 1
+        if fields is not None:
+            return fields | {
+                "github_fork_repository_id",
+                "github_fork_owner_id",
+                "github_fork_authority_version",
+            }
+        return None
+
     def save(self, *args, **kwargs):
         from runner_control.settings_models import RunnerSettings
 
+        fields = kwargs.get("update_fields")
+        if fields is not None:
+            fields = frozenset(fields)
         with transaction.atomic():
             RunnerSettings.objects.get_or_create(pk=1)
             RunnerSettings.objects.select_for_update().get(pk=1)
@@ -110,8 +246,18 @@ class Project(models.Model):
                 unchanged_url = self.repository_url == getattr(
                     self, "_loaded_repository_url", None
                 )
-                if unchanged_url:
+                if unchanged_url or (
+                    fields is not None and "repository_url" not in fields
+                ):
                     self.repository_url = previous.repository_url
+                if fields is None:
+                    for field, loaded in getattr(self, "_loaded_settings", {}).items():
+                        if getattr(self, field) == loaded:
+                            setattr(self, field, getattr(previous, field))
+                else:
+                    for field in (*self._workflow_fields, *self._publication_fields):
+                        if field not in fields:
+                            setattr(self, field, getattr(previous, field))
                 for field in self._meta.concrete_fields:
                     managed = field.name.startswith(
                         ("github_", "sync_")
@@ -128,15 +274,66 @@ class Project(models.Model):
                             "repository_url": "A synchronized repository is identified by GitHub ID. Create another project to select a different repository."
                         }
                     )
+            fields = self._save_fork_settings(previous, fields)
+            self.publish_reviews = self.review_prs and self.publish_reviews
+            self.file_issues = self.analyze_project and self.file_issues
+            if previous and fields is not None:
+                changed_publication = {
+                    field
+                    for field in self._publication_fields
+                    if getattr(self, field) != getattr(previous, field)
+                }
+                if changed_publication:
+                    # Earlier claims must lose publication authority even after a new opt-in.
+                    fields |= changed_publication | {"updated_at"}
             self.full_clean()
-            if self.autonomous and not self.enabled_at:
+            if self.issue_monitoring_enabled and not self.enabled_at:
                 self.enabled_at = timezone.now()
-                if kwargs.get("update_fields") is not None:
-                    kwargs["update_fields"] = set(kwargs["update_fields"]) | {
-                        "enabled_at"
+                if fields is not None:
+                    fields |= {"enabled_at"}
+            analysis_changed = (
+                previous is not None
+                and (self.analyze_project or previous.analyze_project)
+                and any(
+                    (fields is None or field in fields)
+                    and getattr(self, field) != getattr(previous, field)
+                    for field in (
+                        "analyze_project",
+                        "monitored",
+                        "base_branch",
+                        "validation_profile",
+                    )
+                )
+            )
+            if analysis_changed:
+                self.sync_analysis_failed = True
+                if fields is not None:
+                    fields |= {"sync_analysis_failed"}
+            if previous and (
+                analysis_changed
+                or any(
+                    getattr(self, field) != getattr(previous, field)
+                    for field in self._workflow_fields
+                )
+            ):
+                self.sync_lock_token = self.sync_lock_until = None
+                if fields is not None:
+                    # A pause followed by a resume also invalidates pre-lease observations.
+                    fields |= {
+                        "sync_lock_token",
+                        "sync_lock_until",
+                        "updated_at",
                     }
+            if fields is not None:
+                kwargs["update_fields"] = fields
             result = super().save(*args, **kwargs)
+            if analysis_changed:
+                from work_queue.services import cancel_analysis_run
+
+                cancel_analysis_run(self, "Project analysis configuration changed.")
             self._loaded_repository_url = self.repository_url
+            self._loaded_fork_url = self.fork_url
+            self._remember_settings_fields(fields)
             return result
 
     def __str__(self):

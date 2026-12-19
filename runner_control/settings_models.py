@@ -83,9 +83,37 @@ class TokenBudget(models.Model):
     five_hour_remaining_percent = models.PositiveSmallIntegerField(
         default=0, validators=[MaxValueValidator(100)]
     )
+    drain_at_hours = models.PositiveSmallIntegerField(
+        default=24, validators=[MaxValueValidator(167)]
+    )
+    drain_remaining_percent = models.PositiveSmallIntegerField(
+        default=5, validators=[MaxValueValidator(100)]
+    )
 
     class Meta:
         ordering = ["name", "pk"]
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(drain_at_hours=0)
+                | models.Q(
+                    drain_remaining_percent__lte=models.F("weekly_remaining_percent")
+                ),
+                name="token_budget_drain_target_within_weekly_reserve",
+            )
+        ]
+
+    def clean(self):
+        if (
+            self.drain_at_hours
+            and isinstance(self.drain_remaining_percent, int)
+            and isinstance(self.weekly_remaining_percent, int)
+            and self.drain_remaining_percent > self.weekly_remaining_percent
+        ):
+            raise ValidationError(
+                {
+                    "drain_remaining_percent": "Enter a target at or below the weekly reserve."
+                }
+            )
 
     def save(self, *args, **kwargs):
         with transaction.atomic():

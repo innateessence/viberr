@@ -7,14 +7,19 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from vibearr_runner.journal import Journal
+from vibearr_runner.backend_registry import BackendRegistry
+from vibearr_runner.controller import Controller
+from vibearr_runner.client import ConflictError
+from vibearr_runner.gates import GateEvaluator, UsageReading, UsageWindow
 from vibearr_runner.native_preflight import NativePreflight
 from vibearr_runner.native_sessions import NativeSession
 from vibearr_runner.policy import default_execution_policy
 from vibearr_runner.recovery import ReconciliationRequired
+from .test_gates import CONFIG
 
 
 class Executor:
@@ -23,7 +28,11 @@ class Executor:
     def __init__(self):
         self.instance, self.boot = str(uuid4()), str(uuid4())
         self.stopped = []
+        self.purged = []
+        self.paused = set()
+        self.resumed = []
         self.manifests = {}
+        self.profiles = []
 
     def identity(self):
         return {
@@ -40,11 +49,16 @@ class Executor:
             "schema_version": 1,
             "qualified": True,
             "qualification_version": 1,
+            "accepting_work": True,
+            "profiles": [
+                {**profile.data(), "profile_digest": profile.digest}
+                for profile in self.profiles
+            ],
         }
 
     def stop(self, operation):
         self.stopped.append(operation)
-        return {"state": "exited", "descendants_terminated": True}
+        return self.status(operation)
 
     def prepare(self, manifest):
         self.manifests[manifest["operation_id"]] = manifest
@@ -52,6 +66,7 @@ class Executor:
 
     def termination_receipt(self, operation):
         manifest = self.manifests[operation]
+        stopped = operation in self.stopped
         return {
             "schema_version": 1,
             "instance_id": self.instance,
@@ -60,21 +75,38 @@ class Executor:
             "manifest_digest": hashlib.sha256(
                 json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest(),
-            "state": "not-started",
-            "resources_terminated": False,
+            "state": "exited" if stopped else "prepared",
+            "resources_terminated": stopped,
         }
 
     def status(self, operation):
+        if operation in self.stopped:
+            return {
+                "state": "exited",
+                "descendants_terminated": True,
+                "result": {
+                    "canceled": True,
+                    "started_at": None,
+                    "operation_id": operation,
+                    "run_id": self.manifests.get(operation, {}).get("run_id"),
+                },
+            }
         return {
-            "state": "running",
+            "state": "not-started",
             "execution_identity": self.identity(),
             "worker_boot": self.boot,
         }
 
+    def purge(self, operation, *, run_id):
+        self.purged.append(operation)
+
     def pause(self, operation):
+        self.paused.add(operation)
         return {}
 
     def resume(self, operation):
+        self.paused.remove(operation)
+        self.resumed.append(operation)
         return {}
 
 
@@ -120,9 +152,15 @@ class Adapter:
         )
 
     def reconcile(self, session):
-        return {"state": self.state, "descendants_terminated": self.terminated}
+        return {
+            "state": self.state,
+            "descendants_terminated": self.terminated,
+            "paused": session.manifest["operation_id"] in self.executor.paused,
+        }
 
-    def start(self, session):
+    def start(self, session, *, before_start):
+        if not before_start():
+            return None
         saved = self.journal.load()["native_preflight"]["accounts"]
         assert any(
             entry.get("session") == session.to_data() and entry.get("start_intent")
@@ -131,6 +169,7 @@ class Adapter:
         if session.manifest["operation_id"] not in self.starts:
             self.starts.append(session.manifest["operation_id"])
         self.state = "running"
+        return {"state": self.state}
 
     def authentication_result(self, session):
         return {"account": session.account, "authenticated": True}
@@ -139,14 +178,22 @@ class Adapter:
 class Queue:
     def __init__(self):
         self.candidates = [1, 2]
+        self.manual_candidates = None
+        self.review_candidates = []
         self.calls = []
 
-    def request(self, method, path, payload=None):
+    def request(self, method, path, payload=None, *, query=None):
         self.calls.append((method, path, payload))
         if path.endswith("/candidates/"):
+            candidates = self.candidates
+            if (query or {}).get(
+                "manual_only"
+            ) == "true" and self.manual_candidates is not None:
+                candidates = self.manual_candidates
             return {
                 "configuration_revision": "revision",
-                "project_ids": self.candidates,
+                "project_ids": candidates,
+                "review_project_ids": self.review_candidates,
             }
         return {
             "credential": {"id": 1, "version": 2},
@@ -160,6 +207,11 @@ class Queue:
 )
 class NativePreflightTests(unittest.TestCase):
     def setUp(self):
+        from vibearr_executor.validation_profile import (
+            STDLIB_PROFILE_ID,
+            ValidationProfile,
+        )
+
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.journal = Journal(Path(temporary.name) / "journal")
@@ -167,6 +219,12 @@ class NativePreflightTests(unittest.TestCase):
         self.addCleanup(self.journal.__exit__)
         self.state = self.journal.load()
         self.executor, self.queue = Executor(), Queue()
+        parent = ValidationProfile("sha256:" + "a" * 64, "sha256:" + "b" * 64, "c" * 64)
+        self.stdlib = parent.for_recipe(STDLIB_PROFILE_ID)
+        self.executor.profiles = [
+            *parent.executor_profiles(),
+            *self.stdlib.executor_profiles(),
+        ]
         self.adapter = Adapter(self.journal, self.executor)
         original_prepare = self.adapter.prepare_auth_probe
 
@@ -182,7 +240,7 @@ class NativePreflightTests(unittest.TestCase):
             self.executor,
             self.journal,
             registry=registry,
-            profile=object(),
+            profile=parent,
             github_check=lambda grant, project: {"read_verified": True},
         )
         self.configuration = {
@@ -204,23 +262,207 @@ class NativePreflightTests(unittest.TestCase):
                     },
                 }
             )
-        patcher = patch(
-            "vibearr_runner.native_validation.validation_diagnostics",
-            return_value={"ready": True},
+
+    def select(self, *, state=None, dispatch_checkpoint=lambda **_: True):
+        return self.preflight.select(
+            self.configuration,
+            self.state if state is None else state,
+            dispatch_checkpoint=dispatch_checkpoint,
         )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+
+    def usage_checkpoint(self, read_usage):
+        self.configuration = {**deepcopy(CONFIG), **self.configuration}
+        self.configuration["accounts"] = [{"backend": "codex", "credential_id": 1}]
+        self.configuration["global"]["token_budget"] = {
+            "id": 1,
+            "name": "Fixture budget",
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 30,
+        }
+        self.queue.configuration = lambda: deepcopy(self.configuration)
+        self.queue.gate_report = Mock()
+        usage = SimpleNamespace(read_usage=read_usage)
+        controller = Controller(
+            self.queue,
+            self.journal,
+            gates=GateEvaluator(self.journal),
+            backends=BackendRegistry({"codex": lambda: usage}),
+        )
+
+        def check(*, active_prompt=False, verify_authority=None):
+            if active_prompt:
+                return True
+            return (
+                controller.fresh_claim_gate(
+                    self.state,
+                    self.configuration["revision"],
+                    verify_authority=verify_authority,
+                )
+                is not None
+            )
+
+        return check
+
+    def test_budget_checked_after_repository_reads_before_authentication_starts(self):
+        remaining = 90
+
+        def read_usage(account, observed):
+            return UsageReading(
+                True,
+                (
+                    UsageWindow("weekly", remaining, observed),
+                    UsageWindow("five_hour", 90, observed),
+                ),
+            )
+
+        check = self.usage_checkpoint(read_usage)
+
+        def read_repository(grant, project):
+            nonlocal remaining
+            remaining = 40
+            return {"read_verified": True}
+
+        self.assertTrue(check())
+        self.assertEqual(self.adapter.prepared, [])
+        with patch.object(self.preflight, "github_check", read_repository):
+            self.assertEqual(self.select(dispatch_checkpoint=check), [])
+        [operation] = self.adapter.prepared
+        self.assertEqual(self.adapter.starts, [])
+
+        self.state = self.journal.load()
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+        )
+        remaining = 41
+        self.assertEqual(self.select(dispatch_checkpoint=check), [])
+        self.assertEqual(self.adapter.starts, [operation])
+        self.adapter.state = "exited"
+        remaining = 40
+        self.preflight.settle_pending(
+            self.state["native_preflight"],
+            self.state,
+            self.configuration,
+            dispatch_checkpoint=check,
+        )
+        self.assertFalse(
+            self.preflight.pending_accounts(self.state["native_preflight"])
+        )
+        self.assertEqual(self.adapter.starts, [operation])
+        self.assertEqual(self.state["gates"]["counts"], {})
+
+    def test_preflight_grant_revoked_during_usage_blocks_authentication(self):
+        revoked = False
+
+        def read_usage(account, observed):
+            nonlocal revoked
+            revoked = True
+            return UsageReading(
+                True,
+                (
+                    UsageWindow("weekly", 90, observed),
+                    UsageWindow("five_hour", 90, observed),
+                ),
+            )
+
+        check = self.usage_checkpoint(read_usage)
+        request = self.queue.request
+
+        def selected_grant(method, path, payload=None, **kwargs):
+            if (
+                revoked
+                and path.endswith("/secrets/")
+                and payload.get("backend") == "codex"
+            ):
+                raise ConflictError("Selected preflight grant was revoked")
+            return request(method, path, payload, **kwargs)
+
+        with patch.object(self.queue, "request", side_effect=selected_grant):
+            self.assertEqual(self.select(dispatch_checkpoint=check), [])
+        self.assertTrue(revoked)
+        self.assertEqual(len(self.adapter.prepared), 1)
+        self.assertEqual(self.adapter.starts, [])
+        self.assertTrue(self.state["gates"]["checkpoint"]["allowed"])
+        self.assertEqual(self.configuration["revision"], "revision")
+
+    def test_expired_held_probe_is_retired_without_failed_authentication(self):
+        self.select(dispatch_checkpoint=lambda **_: False)
+        [operation] = self.adapter.prepared
+        self.assertEqual(self.adapter.starts, [])
+        self.state = self.journal.load()
+        [entry] = self.state["native_preflight"]["accounts"].values()
+        after_deadline = datetime.fromisoformat(
+            entry["request"]["deadline"]
+        ) + timedelta(seconds=1)
+        self.queue.candidates = []
+        with patch("vibearr_runner.native_preflight.now", return_value=after_deadline):
+            self.assertEqual(self.select(dispatch_checkpoint=lambda **_: False), [])
+        self.assertEqual(self.executor.stopped, [operation])
+        self.assertEqual(self.executor.purged, [operation])
+        self.assertEqual(entry, {})
+        self.assertFalse(
+            self.preflight.pending_accounts(self.state["native_preflight"])
+        )
+
+    def test_running_probe_resumes_under_active_only_controls(self):
+        self.select()
+        [operation] = self.adapter.starts
+        checks = []
+        allow_existing = False
+
+        def checkpoint(*, active_prompt=False):
+            checks.append(active_prompt)
+            return active_prompt and allow_existing
+
+        self.assertEqual(self.select(dispatch_checkpoint=checkpoint), [])
+        self.assertEqual(self.executor.paused, {operation})
+        self.state = self.journal.load()
+        allow_existing = True
+        self.assertEqual(self.select(dispatch_checkpoint=checkpoint), [])
+        self.assertEqual(checks, [True, True])
+        self.assertEqual(self.executor.paused, set())
+        self.assertEqual(self.executor.resumed, [operation])
+        self.assertEqual(self.adapter.starts, [operation])
+        [entry] = self.state["native_preflight"]["accounts"].values()
+        self.assertNotIn("retry_at", entry)
+        self.assertNotIn("failures", entry)
 
     def test_idle_queue_makes_no_secret_requests_or_paid_probe(self):
         self.queue.candidates = []
-        self.assertEqual(self.preflight.select(self.configuration, self.state), [])
+        self.assertEqual(self.select(), [])
         self.assertEqual(self.adapter.prepared, [])
         self.assertEqual(len(self.queue.calls), 1)
+
+    def test_missing_intake_qualification_only_preflights_manual_work(self):
+        self.queue.manual_candidates = []
+        self.assertEqual(self.select(), [])
+        self.assertTrue(self.preflight.manual_only)
+        self.assertIn("Factory", self.preflight.intake_readiness_error)
+        self.assertEqual(self.adapter.starts, [])
+        self.assertEqual(len(self.queue.calls), 1)
+
+        self.queue.manual_candidates = [2]
+        self.select()
+        self.adapter.state = "exited"
+        self.assertEqual(self.select(), [2])
+        self.assertEqual(len(self.adapter.starts), 1)
+
+    def test_missing_reviewer_qualification_leaves_coding_available(self):
+        self.queue.review_candidates = [1]
+        self.configuration["projects"][0]["review_dispatch_available"] = True
+        self.select()
+        self.adapter.state = "exited"
+
+        self.assertEqual(self.select(), [1, 2])
+        self.assertEqual(self.preflight.review_projects, [])
+        self.assertIn(
+            "Factory", self.state["native_preflight"]["reviews"]["1"]["reason"]
+        )
+        self.assertEqual(len(self.adapter.starts), 1)
 
     def test_merge_policy_is_rejected_before_secrets_or_paid_probe(self):
         for project in self.configuration["projects"]:
             project["execution_policy"]["delivery_mode"] = "merge"
-        self.assertEqual(self.preflight.select(self.configuration, self.state), [])
+        self.assertEqual(self.select(), [])
         self.assertEqual(self.adapter.prepared, [])
         self.assertEqual(self.adapter.starts, [])
         self.assertEqual(len(self.queue.calls), 1)
@@ -228,37 +470,55 @@ class NativePreflightTests(unittest.TestCase):
             self.assertIn("human", report["reason"])
 
     def test_eligible_projects_share_one_journaled_authentication_operation(self):
-        self.assertEqual(self.preflight.select(self.configuration, self.state), [])
+        self.configuration["projects"][1]["execution_policy"][
+            "validation_profile"
+        ] = self.stdlib.profile_id
+        self.assertEqual(self.select(), [])
         self.assertEqual(len(self.adapter.starts), 1)
         self.adapter.state = "exited"
-        self.assertEqual(self.preflight.select(self.configuration, self.state), [1, 2])
+        self.assertEqual(self.select(), [1, 2])
         self.assertEqual(len(self.adapter.prepared), 1)
         self.assertEqual(len(self.adapter.starts), 1)
 
+    def test_unsupported_or_uninstalled_recipe_blocks_preflight_before_secrets(self):
+        self.configuration["projects"][0]["execution_policy"][
+            "validation_profile"
+        ] = "unsupported"
+        self.configuration["projects"][1]["execution_policy"][
+            "validation_profile"
+        ] = self.stdlib.profile_id
+        self.executor.profiles.remove(self.stdlib.executor_profiles()[0])
+        self.assertEqual(self.select(), [])
+        self.assertEqual(len(self.queue.calls), 1)
+        self.assertEqual(self.adapter.prepared, [])
+        reports = self.state["native_preflight"]["projects"]
+        self.assertIn("not installed", reports["1"]["reason"])
+        self.assertIn("every required validation", reports["2"]["reason"])
+
     def test_unknown_probe_after_restart_keeps_the_original_operation(self):
-        self.preflight.select(self.configuration, self.state)
+        self.select()
         original = deepcopy(self.state["native_preflight"])
         self.adapter.state = "unknown"
         recovered = self.journal.load()
-        self.assertEqual(self.preflight.select(self.configuration, recovered), [])
+        self.assertEqual(self.select(state=recovered), [])
         self.assertEqual(self.adapter.prepared, self.adapter.starts)
         self.assertEqual(
             set(recovered["native_preflight"]["accounts"]), set(original["accounts"])
         )
 
     def test_rotation_stops_pending_authentication_instead_of_starting_another(self):
-        self.preflight.select(self.configuration, self.state)
+        self.select()
         self.configuration["credentials"][0]["secret_version"] = 3
         self.queue.candidates = []
-        self.preflight.select(self.configuration, self.state)
+        self.select()
         self.assertEqual(self.executor.stopped, self.adapter.starts)
         self.assertEqual(len(self.adapter.starts), 1)
 
     def test_executor_storage_reset_fences_preflight_recovery(self):
-        self.preflight.select(self.configuration, self.state)
+        self.select()
         self.executor.instance = str(uuid4())
         with self.assertRaises(ReconciliationRequired):
-            self.preflight.select(self.configuration, self.state)
+            self.select()
         self.assertEqual(len(self.adapter.starts), 1)
 
     def test_expired_unprepared_probe_does_not_create_a_new_identity(self):
@@ -272,14 +532,14 @@ class NativePreflightTests(unittest.TestCase):
             "projects": {},
         }
         self.queue.candidates = []
-        self.preflight.select(self.configuration, self.state)
+        self.select()
         self.assertEqual(self.executor.stopped, [request["operation_id"]])
         self.assertEqual(self.adapter.prepared, [])
 
     def test_exited_probe_without_descendant_proof_keeps_the_original_fence(self):
-        self.preflight.select(self.configuration, self.state)
+        self.select()
         self.adapter.state = "exited"
         self.adapter.terminated = False
-        self.assertEqual(self.preflight.select(self.configuration, self.state), [])
+        self.assertEqual(self.select(), [])
         self.assertTrue(self.preflight.pending_accounts(self.state["native_preflight"]))
         self.assertEqual(len(self.adapter.starts), 1)

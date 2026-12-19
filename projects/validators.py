@@ -4,18 +4,18 @@ from urllib.parse import urlsplit
 from django.core.exceptions import ValidationError
 
 
-def normalize_repository_url(value):
+def normalize_repository_url(value, *, field_name="repository_url"):
     if not isinstance(value, str):
-        raise ValidationError({"repository_url": "Enter a GitHub repository URL."})
+        raise ValidationError({field_name: "Enter a GitHub repository URL."})
     value = value.strip()
     try:
         parsed = urlsplit(value)
     except ValueError:
         message = "Enter a valid GitHub repository URL."
-        raise ValidationError({"repository_url": message})
+        raise ValidationError({field_name: message}) from None
 
     message = "Use an HTTPS GitHub repository URL: https://github.com/owner/repo."
-    error = {"repository_url": message}
+    error = {field_name: message}
     if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
         raise ValidationError(error)
     if parsed.query or parsed.fragment:
@@ -30,8 +30,36 @@ def normalize_repository_url(value):
     repository = repository.removesuffix(".git")
     if not repository or repository in {".", ".."} or owner in {".", ".."}:
         message = "Enter a GitHub owner and repository."
-        raise ValidationError({"repository_url": message})
+        raise ValidationError({field_name: message})
     return f"https://github.com/{owner}/{repository}.git"
+
+
+def normalize_fork_url(value):
+    if value == "":
+        return ""
+    if isinstance(value, str):
+        value = value.strip()
+        if (
+            "?" in value
+            or "#" in value
+            or "//" in value.partition("://")[2]
+            or any(char.isspace() or ord(char) < 32 for char in value)
+        ):
+            raise ValidationError({"fork_url": "Use an HTTPS GitHub repository URL."})
+        value = re.sub(r"\.git(?=/?$)", ".git", value, flags=re.IGNORECASE)
+    url = normalize_repository_url(value, field_name="fork_url")
+    if len(url) > 500:
+        raise ValidationError(
+            {"fork_url": "Enter a GitHub fork URL up to 500 characters."}
+        )
+    return url
+
+
+def display_fork_url(value):
+    try:
+        return normalize_fork_url(value)
+    except ValidationError:
+        return ""
 
 
 def validate_branch(value):

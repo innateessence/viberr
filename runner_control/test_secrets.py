@@ -688,7 +688,8 @@ class SelectedSecretTests(TestCase):
 
         QueueItem.objects.filter(pk=self.item.pk).update(status="succeeded")
         Project.objects.filter(pk=self.project.pk).update(
-            autonomous=True,
+            monitored=True,
+            fix_issues=True,
             enabled_at=timezone.now() - timedelta(minutes=1),
             github_repository_id=99,
             github_owner_id=42,
@@ -718,13 +719,22 @@ class SelectedSecretTests(TestCase):
                 "work_queue.github.issue_comments",
                 return_value=[{"body": "Revoked comments"}],
             ),
-            patch("work_queue.github.read_issue", side_effect=provider),
+            patch("work_queue.github.read_issue", side_effect=provider) as read_issue,
+            patch(
+                "work_queue.github.open_pull_references", return_value={}
+            ) as read_pulls,
         ):
             response = self.client.post(
                 reverse("runner_refresh_source", args=[self.run.pk]),
-                json.dumps({"claim_token": str(self.run.item.claim_token)}),
+                json.dumps(
+                    {"claim_token": str(self.run.item.claim_token), "mode": "initial"}
+                ),
                 content_type="application/json",
             )
+        read_issue.assert_called_once()
+        read_pulls.assert_called_once_with(
+            repository["repository_url"], "issue-private-secret"
+        )
         self.assertEqual(response.status_code, 409, response.content)
         self.assertEqual(
             QueueItem.objects.values().get(pk=self.run.item_id), before_item

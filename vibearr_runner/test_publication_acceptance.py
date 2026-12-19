@@ -4,6 +4,7 @@ import importlib.util
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from vibearr_runner.bootstrap_files import private_json
@@ -222,14 +223,19 @@ class ProviderObservationTests(unittest.TestCase):
             publication_acceptance.observe_pull(self.github, self.delivery, snapshot)
 
     def test_branch_query_does_not_interpret_task_text_as_query_parameters(self):
-        from urllib.parse import parse_qs, urlsplit
-
         publication_acceptance.pulls_for_branch(
             self.github, "owner/repo", "acceptance/task&state=closed"
         )
         query = parse_qs(urlsplit(self.github.request.call_args.args[1]).query)
         self.assertEqual(query["state"], ["all"])
         self.assertEqual(query["head"], ["owner:acceptance/task&state=closed"])
+
+    def test_frozen_upstream_owner_requires_fork_readback(self):
+        with self.assertRaisesRegex(ValueError, "lacks the frozen fork identity"):
+            publication_acceptance.observe_pull(
+                self.github, self.delivery, upstream_owner_id=1
+            )
+        self.github.pull.assert_not_called()
 
 
 @unittest.skipUnless(
@@ -268,6 +274,7 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
 
     def test_profiles_install_fixed_checks_without_agent_package_egress(self):
         from vibearr_executor.compact_profiles import profiles
+        from vibearr_executor.validation_profile import STDLIB_PROFILE_ID
 
         image = "sha256:" + "d" * 64
         installed, validation = profiles(image, "c" * 64)
@@ -279,7 +286,13 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
         self.assertEqual(agent.backend_secret_env, "VIBEARR_NATIVE_CONNECTION")
         self.assertEqual(agent.database_image, image)
         checks = [value for value in installed if value.phase == "validation"]
-        self.assertEqual(len(checks), len(validation.data()["required_checks"]))
+        self.assertCountEqual(
+            checks,
+            [
+                *validation.executor_profiles(),
+                *validation.for_recipe(STDLIB_PROFILE_ID).executor_profiles(),
+            ],
+        )
         self.assertTrue(
             all(
                 not value.backend_secret_env and not value.network_hosts
@@ -343,3 +356,82 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "automatically imported issue"):
             publication_acceptance.collect_run(queue, Mock(), str(uuid4()), 1, 10)
+
+    def test_failed_fork_run_uses_the_claimed_fork_to_check_for_any_publication(self):
+        from vibearr_runner.native_contract import receipt_summary
+        from vibearr_runner.test_factory_scenarios import Fixture
+
+        fixture = Fixture(terminal=True)
+        fork = {"repository": "contributor/fork", "repository_id": 23, "owner_id": 7}
+        upstream = {"repository": "owner/repo", "repository_id": 9, "owner_id": 1}
+        fixture.run["configuration_snapshot"]["fork"] = {
+            **fork,
+            "repository": "Contributor/Fork",
+        }
+        fixture.run["source_snapshot"]["repository_owner_id"] = 1
+        fixture.item.update(
+            source="github", author_id=14, created_at="2026-11-21T23:59:00Z"
+        )
+        fixture.entries = [
+            entry for entry in fixture.entries if entry["kind"] != "native_termination"
+        ]
+        workspace = next(
+            entry["data"]["workspace"]
+            for entry in fixture.entries
+            if entry["kind"] == "native_workspace"
+        )
+        workspace["fork"] = fork
+        checks = next(
+            entry["data"]["checks"]
+            for entry in fixture.entries
+            if entry["kind"] == "native_validation"
+        )
+        django = next(check for check in checks if check["id"] == "django")
+        operation = django["receipt"]["operation_id"]
+        fixture.statuses[operation]["result"]["exit_code"] = 1
+        fixture.seal(operation)
+        django["receipt"] = receipt_summary(fixture.statuses[operation])
+        github = Mock()
+        github.repository.return_value = (upstream, {})
+        github.fork.return_value = fork
+        pulls = []
+
+        def provider_read(method, endpoint):
+            self.assertEqual(method, "GET")
+            request = urlsplit(endpoint)
+            if request.path == "/repos/owner/repo/issues/99":
+                return {
+                    "number": 99,
+                    "user": {"id": 14},
+                    "created_at": "2026-11-21T23:58:00Z",
+                }
+            self.assertEqual(request.path, "/repos/owner/repo/pulls")
+            self.assertEqual(
+                parse_qs(request.query)["head"], ["contributor:feature/first"]
+            )
+            return pulls
+
+        github.request.side_effect = provider_read
+        args = (fixture.queue, github, fixture.run["id"], 7, 99)
+        result = publication_acceptance.collect_run(*args, failed=True)
+        self.assertEqual(result["outcome"], "failed")
+        self.assertTrue(result["no_pull_request"])
+        self.assertEqual(result["upstream_owner_id"], 1)
+        github.fork.assert_called_once_with(fork, upstream)
+        pulls.append({"number": 20})
+        with self.assertRaisesRegex(ValueError, "unexpectedly has a provider PR"):
+            publication_acceptance.collect_run(*args, failed=True)
+        for altered, reason in (
+            ({"branch": "wrong"}, "claimed upstream repository or branch"),
+            ({"repository": "other/repo"}, "claimed upstream repository or branch"),
+            ({"fork": {**fork, "owner_id": 8}}, "claimed fork identity"),
+        ):
+            with (
+                self.subTest(altered=altered),
+                patch.dict(workspace, altered),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                publication_acceptance.collect_run(*args, failed=True)
+        workspace.pop("fork")
+        with self.assertRaisesRegex(ValueError, "claimed fork route"):
+            publication_acceptance.collect_run(*args, failed=True)

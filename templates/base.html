@@ -23,7 +23,7 @@
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="app-header">
-    <a class="brand" href="{% url 'index' %}" aria-label="vibearr home">
+    <a class="brand" href="{% url 'home' %}" aria-label="vibearr home">
       {% include "_icon.html" with name="logo" %}<span>vib<span class="brand-accent">earr</span></span>
     </a>
     <span class="app-description">Coding automation</span>
@@ -32,10 +32,11 @@
   <aside class="sidebar" aria-label="Application sidebar">
     <nav class="site-nav" aria-label="Main navigation">
       <span class="nav-group">Workspace</span>
+      <a href="{% url 'home' %}"{% block projects_current %}{% endblock %}>{% include "_icon.html" with name="projects" %}Projects</a>
       <a href="{% url 'index' %}"{% block queue_current %}{% endblock %}>{% include "_icon.html" with name="queue" %}Queue</a>
+      <a href="{% url 'findings' %}"{% block findings_current %}{% endblock %}>{% include "_icon.html" with name="findings" %}Findings</a>
       <a href="{% url 'runner_activity' %}"{% block activity_current %}{% endblock %}>{% include "_icon.html" with name="activity" %}Activity</a>
       <a href="{% url 'runner_plan_history' %}"{% block history_current %}{% endblock %}>{% include "_icon.html" with name="history" %}History</a>
-      <a href="{% url 'project_list' %}"{% block projects_current %}{% endblock %}>{% include "_icon.html" with name="projects" %}Projects</a>
       <span class="nav-group">Configuration</span>
       <a href="{% url 'credential_list' %}"{% block credentials_current %}{% endblock %}>{% include "_icon.html" with name="key" %}Credentials</a>
       <a href="{% url 'coding_runner_list' %}"{% block runners_current %}{% endblock %}>{% include "_icon.html" with name="activity" %}Coding Runners</a>

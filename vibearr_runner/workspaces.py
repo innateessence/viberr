@@ -153,6 +153,41 @@ class Workspace:
             raise WorkspaceError("Workspace base revision changed.")
         return content_digest(self.checkout)
 
+    def start_task_branch(self):
+        ref = git(["rev-parse", "--symbolic-full-name", "HEAD"], self.checkout)
+        revision = git(["rev-parse", "HEAD"], self.checkout)
+        if revision != self.base_revision or ref not in {
+            "HEAD",
+            "refs/heads/" + self.branch_name,
+        }:
+            raise WorkspaceError(
+                "Accepted issue checkout differs from its inspected base."
+            )
+        if ref != "HEAD":
+            return
+        existing = git(
+            ["branch", "--list", "--format=%(objectname)", "--", self.branch_name],
+            self.checkout,
+        )
+        if existing:
+            if existing != self.base_revision:
+                raise WorkspaceError(
+                    "The local task branch differs from its inspected base."
+                )
+            git(["checkout", self.branch_name, "--"], self.checkout)
+            return
+        git(
+            [
+                "checkout",
+                "--no-track",
+                "-b",
+                self.branch_name,
+                self.base_revision,
+                "--",
+            ],
+            self.checkout,
+        )
+
 
 class WorkspaceManager:
     def __init__(
@@ -171,7 +206,16 @@ class WorkspaceManager:
             trusted_local_root.resolve() if trusted_local_root else None
         )
 
-    def prepare(self, run_id: str, item: dict) -> Workspace:
+    def prepare(
+        self,
+        run_id: str,
+        item: dict,
+        *,
+        detached=False,
+        start_from_base=False,
+        followup=None,
+        fetch_followup=None,
+    ) -> Workspace:
         workspace_id = str(UUID(run_id))
         repository = item["repository_url"]
         base = item["base_branch"]
@@ -220,6 +264,8 @@ class WorkspaceManager:
                         "Task branch must differ from the base branch."
                     )
                 workspace.verify()
+                if followup is not None:
+                    self.verify_followup_checkout(workspace, followup)
                 return workspace
             checkout = directory / "checkout"
             if checkout.exists() and not self.resume_clone:
@@ -259,34 +305,53 @@ class WorkspaceManager:
                 checkout,
             )
             existing = (
-                processes.run(
-                    [
-                        "/usr/bin/git",
-                        "show-ref",
-                        "--verify",
-                        "--quiet",
-                        "refs/remotes/origin/" + branch,
-                    ],
-                    cwd=checkout,
-                    env=clean_environment(),
-                    capture_output=True,
-                    timeout=15,
-                ).returncode
-                == 0
+                followup is None
+                and not start_from_base
+                and (
+                    processes.run(
+                        [
+                            "/usr/bin/git",
+                            "show-ref",
+                            "--verify",
+                            "--quiet",
+                            "refs/remotes/origin/" + branch,
+                        ],
+                        cwd=checkout,
+                        env=clean_environment(),
+                        capture_output=True,
+                        timeout=15,
+                    ).returncode
+                    == 0
+                )
             )
             if existing and self.require_new_branch:
                 raise WorkspaceError(
                     "An existing remote task branch requires publication reconciliation."
                 )
-            start = "refs/remotes/origin/" + (branch if existing else resolved)
-            current = git(["symbolic-ref", "--short", "HEAD"], checkout)
-            if current == branch:
-                git(["checkout", branch, "--"], checkout)
+            if followup is not None:
+                fetch_followup(checkout)
+                head = git(["rev-parse", "refs/vibearr/followup^{commit}"], checkout)
+                if head != followup["commit_sha"]:
+                    raise WorkspaceError(
+                        "The owned pull request branch changed during checkout."
+                    )
+                git(["checkout", "--no-track", "-B", branch, head, "--"], checkout)
+            elif detached:
+                git(["checkout", "--detach", revision], checkout)
+            elif start_from_base:
+                git(["checkout", "--no-track", "-B", branch, revision, "--"], checkout)
             else:
-                git(["checkout", "--no-track", "-b", branch, start, "--"], checkout)
+                start = "refs/remotes/origin/" + (branch if existing else resolved)
+                current = git(["symbolic-ref", "--short", "HEAD"], checkout)
+                if current == branch:
+                    git(["checkout", branch, "--"], checkout)
+                else:
+                    git(["checkout", "--no-track", "-b", branch, start, "--"], checkout)
             workspace = Workspace(
                 workspace_id, repository, base, resolved, revision, branch, directory
             )
+            if followup is not None:
+                self.verify_followup_checkout(workspace, followup)
             metadata.write_text(
                 json.dumps(
                     {**asdict(workspace), "directory": str(directory)}, sort_keys=True
@@ -295,6 +360,24 @@ class WorkspaceManager:
             metadata.chmod(0o600)
             workspace.verify()
             return workspace
+
+    @staticmethod
+    def verify_followup_checkout(workspace, followup):
+        checkout = workspace.checkout
+        if (
+            workspace.base_revision != followup["base_revision"]
+            or workspace.resolved_base_branch != followup["base_branch"]
+            or workspace.branch_name != followup["branch"]
+            or git(["symbolic-ref", "HEAD"], checkout)
+            != "refs/heads/" + followup["branch"]
+            or git(["rev-parse", "HEAD"], checkout) != followup["commit_sha"]
+            or git(["rev-parse", "HEAD^{tree}"], checkout) != followup["tree_sha"]
+            or git(["merge-base", workspace.base_revision, "HEAD"], checkout)
+            != workspace.base_revision
+        ):
+            raise WorkspaceError(
+                "The pull request checkout differs from its previously validated base and head."
+            )
 
     def inspect_base(self, workspace: Workspace):
         arguments = [

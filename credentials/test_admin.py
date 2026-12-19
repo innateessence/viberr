@@ -157,6 +157,9 @@ class CredentialAdminTests(TestCase):
             "repository_url": project.repository_url,
             "credential": "",
         }
-        Client().post(reverse("edit_project", args=[project.pk]), data)
+        client = Client()
+        url = reverse("edit_project", args=[project.pk])
+        data["edit_version"] = client.get(url).context["edit_version"]
+        self.assertRedirects(client.post(url, data), reverse("project_list"))
         project.refresh_from_db()
         self.assertIsNone(project.credential_id)

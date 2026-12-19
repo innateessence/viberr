@@ -261,6 +261,7 @@ class FactoryBaseUpdate:
 
     def prepare_workspace(self, request):
         from .native_clone import NativeClone
+        from .native_github import NativeGitHub
         from .native_lifecycle import SupervisorGit
 
         previous = self.host.host.workspaces
@@ -277,12 +278,31 @@ class FactoryBaseUpdate:
             ],
         }
         token = self.host.secret("repository")["material"]["secret"]
-        clone = NativeClone(
-            self.host, manager, SupervisorGit(token=token, read=self.host.read), item
-        )
+        transport = SupervisorGit(token=token, read_only=True, read=self.host.read)
+        github = None
+        frozen = self.native["context"]["document"]["repository"]
+        if "fork" in frozen:
+            github = NativeGitHub(token, read_only=True, read=self.host.read)
+            _, fork = self.host.checkout_identity(
+                github, self.native["repository"], item["branch_name"]
+            )
+            if fork != frozen["fork"]:
+                raise ReconciliationRequired(
+                    "Factory checkout differs from the original fork."
+                )
+            self.host.require_new_fork_branch(
+                transport, fork, item["branch_name"], manager.directory
+            )
+        clone = NativeClone(self.host, manager, transport, item)
         manager.resume_clone = clone.recover()
         manager.remote_git = clone.command
-        workspace = manager.prepare(self.host.run_id, item)
+        workspace = manager.prepare(
+            self.host.run_id, item, start_from_base=github is not None
+        )
+        if github is not None:
+            self.host.checkout_identity(
+                github, self.native["repository"], item["branch_name"]
+            )
         if workspace.base_revision != request["generation"]["new_base"]:
             raise ReconciliationRequired(
                 "The base changed again while preparing the frozen factory generation."

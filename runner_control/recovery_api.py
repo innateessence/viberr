@@ -4,12 +4,24 @@ from django.http import JsonResponse
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 
+from credentials.redaction import redact_run_payload
 from vibearr_app.api import read_body, string_field
 
-from .api import response_data, run_response
+from .api import bounded_data, response_data, run_response
 from .auth import runner_api_view, token_digest
 from .models import Run, RunnerIdentity
-from .services import RunConflict, lock_controller, owned_run, uuid_field, verify_active
+from .recovery_services import (
+    record_cancellation_request,
+    requested_cancellation_reason,
+)
+from .services import (
+    RunConflict,
+    is_private_run,
+    lock_controller,
+    owned_run,
+    uuid_field,
+    verify_active,
+)
 
 
 @runner_api_view("POST")
@@ -48,7 +60,7 @@ def bind_controller(request):
 
 @runner_api_view("POST")
 def cancellation(request, run_id):
-    data = read_body(request, ["claim_token", "reason", "termination_confirmed"])
+    data = bounded_data(request, ["claim_token", "reason", "termination_confirmed"])
     token = uuid_field(data, "claim_token")
     reason = string_field(data, "reason", max_length=2000)
     confirmed = data.get("termination_confirmed", False)
@@ -60,28 +72,35 @@ def cancellation(request, run_id):
             lock_controller(request.runner_identity)
             run = owned_run(request.runner_identity, run_id)
             verify_active(run, token, allow_cancellation=True)
-            if run.cancellation_requested_at is None:
-                if confirmed:
-                    raise RunConflict(
-                        "Record cancellation before confirming termination."
-                    )
-                run.cancellation_requested_at = timezone.now()
-                run.cancellation_reason = reason or "Cancellation requested"
+            if not confirmed and run.cancellation_requested_at is None:
+                safe_reason = (
+                    redact_run_payload(run, reason) if is_private_run(run) else reason
+                )
+                record_cancellation_request(
+                    run,
+                    requested_cancellation_reason(safe_reason)
+                    or "Cancellation requested",
+                )
             if confirmed:
                 from .native_services import require_termination
 
+                if run.cancellation_requested_at is None:
+                    run.refresh_from_db()
+                    if run.cancellation_requested_at is None:
+                        raise RunConflict(
+                            "Record cancellation before confirming termination."
+                        )
                 require_termination(run)
-                run.cancellation_confirmed_at = (
-                    run.cancellation_confirmed_at or timezone.now()
+                now = timezone.now()
+                Run.objects.filter(
+                    pk=run.pk,
+                    state=Run.State.ACTIVE,
+                    cancellation_confirmed_at__isnull=True,
+                ).update(
+                    cancellation_confirmed_at=now,
+                    updated_at=now,
                 )
-            run.save(
-                update_fields=[
-                    "cancellation_requested_at",
-                    "cancellation_confirmed_at",
-                    "cancellation_reason",
-                    "updated_at",
-                ]
-            )
+                run.refresh_from_db()
         return JsonResponse(response_data(run))
 
     return run_response(operation)

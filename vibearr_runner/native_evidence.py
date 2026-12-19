@@ -5,6 +5,8 @@ import re
 from typing import Any
 from uuid import UUID
 
+from .native_contract import NativeContractError, validate_fork
+
 
 ROOT_FIELDS = {
     "schema_version",
@@ -93,21 +95,29 @@ def validate_native_evidence(value: Any) -> dict[str, Any]:
     for key in ("profile_id", "agent_version", "session_id"):
         text(runtime[key])
     workspace = value["workspace"]
-    fields(
-        workspace,
-        {
-            "repository_id",
-            "repository",
-            "branch",
-            "base_branch",
-            "base_revision",
-            "tree_sha",
-            "commit_sha",
-        },
-    )
+    workspace_fields = {
+        "repository_id",
+        "repository",
+        "branch",
+        "base_branch",
+        "base_revision",
+        "tree_sha",
+        "commit_sha",
+    }
+    has_fork = isinstance(workspace, dict) and "fork" in workspace
+    fields(workspace, workspace_fields | ({"fork"} if has_fork else set()))
     positive(workspace["repository_id"])
     for key in ("repository", "branch", "base_branch"):
         text(workspace[key])
+    if has_fork:
+        try:
+            validate_fork(
+                workspace["fork"],
+                upstream_id=workspace["repository_id"],
+                upstream_repository=workspace["repository"],
+            )
+        except NativeContractError as exc:
+            raise EvidenceError(str(exc)) from None
     if workspace["branch"] == workspace["base_branch"]:
         raise EvidenceError("A task cannot deliver to its base branch directly.")
     for key in ("base_revision", "tree_sha", "commit_sha"):

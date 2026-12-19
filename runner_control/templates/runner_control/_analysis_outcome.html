@@ -1,0 +1,8 @@
+{% if run.analysis.report_available %}
+  {% if run.analysis.finding %}{{ run.analysis.finding.status_label }}{% else %}No finding in sample{% endif %}
+{% elif run.native_outcome == 'canceled' %}Canceled
+{% elif run.result_status == 'failed' %}Failed
+{% elif run.result_status == 'succeeded' %}Report unavailable
+{% elif run.state == 'active' %}In progress
+{% else %}{{ run.get_state_display }}
+{% endif %}
