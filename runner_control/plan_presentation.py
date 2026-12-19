@@ -14,7 +14,10 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings, Credential
 from credentials.redaction import redact_run_payload, redact_selected_payload
-from credentials.references import configuration_credential_ids, snapshot_credential_ids
+from credentials.references import (
+    configuration_credential_ids,
+    snapshot_redaction_credential_ids,
+)
 from projects.models import Project, ValidationChecks
 from projects.validators import normalize_repository_url
 from vibearr_runner.analysis_contract import (
@@ -32,7 +35,13 @@ from work_queue.services import claimable_items
 
 from .configuration import configuration_document, configuration_for_settings
 from .models import Run, RunEvidence, RunnerIdentity, RunnerSettings
-from .services import REVIEW_FEEDBACK_DISPATCH, REVIEW_FEEDBACK_RESULT, redact_payload
+from .services import (
+    ISSUE_FILING_DISPATCH,
+    ISSUE_FILING_RESULT,
+    REVIEW_FEEDBACK_DISPATCH,
+    REVIEW_FEEDBACK_RESULT,
+    redact_payload,
+)
 from .factory_native import intake_only
 from .factory_presentation import factory_summary, publication_summary
 
@@ -40,6 +49,13 @@ REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
 )
 MIXED_RUNNER_WAITS = "Enabled runners report different waits."
+GATE_BUDGET_FIELDS = {
+    "id",
+    "name",
+    "weekly_remaining_percent",
+    "five_hour_remaining_percent",
+}
+GATE_DRAIN_FIELDS = {"drain_at_hours", "drain_remaining_percent"}
 GATE_WAIT_REASONS = (
     (("release_disabled",), "Execution is disabled pending release qualification."),
     (("paused",), "Processing is paused."),
@@ -171,7 +187,7 @@ def gate_wait_reason(runner, *, run_id=None):
     )
 
 
-def queued_gate_wait_reason():
+def queued_gate_wait_reason(*, no_runners=""):
     configured = Q(configuration__enabled=True)
     if RunnerSettings.objects.filter(pk=1, enabled=True).exists():
         configured |= Q(configuration__isnull=True)
@@ -189,7 +205,7 @@ def queued_gate_wait_reason():
         reasons.add(reason)
     if len(reasons) > 1:
         return MIXED_RUNNER_WAITS
-    return next(iter(reasons), "")
+    return next(iter(reasons), no_runners)
 
 
 @transaction.atomic
@@ -225,7 +241,9 @@ def present_configuration_payload(
     selected_runs = [run] if run is not None else []
     secrets = list(secrets)
     for selected in [*selected_runs, *runs]:
-        references.update(snapshot_credential_ids(selected.configuration_snapshot))
+        references.update(
+            snapshot_redaction_credential_ids(selected.configuration_snapshot)
+        )
         if selected.item_id and selected.item.claim_token:
             secrets.extend(
                 [str(selected.item.claim_token), selected.item.claim_token.hex]
@@ -294,7 +312,12 @@ def analysis_report_evidence():
     return Prefetch(
         "evidence",
         queryset=RunEvidence.objects.filter(
-            kind__in=("analysis_input", "analysis_report"),
+            kind__in=(
+                "analysis_input",
+                "analysis_report",
+                ISSUE_FILING_DISPATCH,
+                ISSUE_FILING_RESULT,
+            ),
             run__state=Run.State.COMPLETED,
             run__result_status=QueueItem.Status.SUCCEEDED,
             run__native_outcome="analyzed",
@@ -335,12 +358,17 @@ def analysis_identity(run):
 
 
 @sensitive_variables()
-def analysis_report(run):
-    evidence = {
+def _protected_analysis_evidence(run, kinds):
+    return {
         entry.kind: entry.payload
         for entry in getattr(run, "analysis_evidence", ())
-        if entry.operation_id == uuid5(run.pk, entry.kind)
+        if entry.kind in kinds and entry.operation_id == uuid5(run.pk, entry.kind)
     }
+
+
+@sensitive_variables()
+def analysis_report(run):
+    evidence = _protected_analysis_evidence(run, ("analysis_input", "analysis_report"))
     source = evidence.get("analysis_input")
     report = evidence.get("analysis_report")
     if (
@@ -380,6 +408,93 @@ def analysis_report(run):
     ):
         return None
     return {"finding": finding, "verified": report["verified"]}
+
+
+ISSUE_FILING_REASONS = {
+    "clean": "The scan found no candidate in its sample.",
+    "unverified": "Filing requires a reproduced crash.",
+    "sensitive": "The finding contains sensitive or potentially private content.",
+    "dismissed": "The finding was dismissed.",
+    "duplicate": "An existing issue, active pull request or earlier attempt may cover this finding.",
+    "limit": "The upstream repository reached its issue filing limit for the last 24 hours.",
+    "unavailable": "GitHub access or filing eligibility could not be verified.",
+    "stale": "The base branch, repository or filing settings changed.",
+    "permission": "The publication account needs push access on the upstream repository.",
+    "paused": "Processing is paused or outside the schedule.",
+    "rejected": "GitHub rejected the submission.",
+}
+ISSUE_FILING_UNKNOWN = {
+    "label": "Issue delivery unconfirmed",
+    "detail": "Check the upstream issues on GitHub. Vibearr skips automatic retries.",
+}
+
+
+@sensitive_variables()
+def analysis_filing(run, identity):
+    snapshot = run.configuration_snapshot
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("filing"), dict):
+        return None
+    if run.state == Run.State.ACTIVE:
+        return {"label": "GitHub issue filing enabled"}
+    if (
+        run.state != Run.State.COMPLETED
+        or run.result_status != QueueItem.Status.SUCCEEDED
+        or run.native_outcome != "analyzed"
+        or run.cancellation_requested_at
+    ):
+        return {
+            "label": "Issue withheld",
+            "detail": "Filing requires a completed scan.",
+        }
+
+    details = _protected_analysis_evidence(
+        run, (ISSUE_FILING_DISPATCH, ISSUE_FILING_RESULT)
+    )
+    dispatch = details.get(ISSUE_FILING_DISPATCH)
+    result = details.get(ISSUE_FILING_RESULT)
+    if isinstance(result, dict):
+        outcome = result.get("outcome")
+        if outcome == "posted":
+            number = result.get("issue_number")
+            if (
+                set(result) == {"outcome", "issue_number"}
+                and type(number) is int
+                and 0 < number < 2**63
+                and isinstance(dispatch, dict)
+                and all(
+                    key in identity
+                    and type(dispatch.get(key)) is type(identity[key])
+                    and dispatch[key] == identity[key]
+                    for key in ("repository_id", "owner_id", "branch", "sha")
+                )
+            ):
+                repository = identity["repository"]
+                return {
+                    "label": "Issue posted on GitHub",
+                    "issue_number": number,
+                    "issue_url": f"{repository}/issues/{number}" if repository else "",
+                }
+            return ISSUE_FILING_UNKNOWN
+        if outcome == "unknown":
+            return ISSUE_FILING_UNKNOWN
+        if (
+            set(result) == {"outcome"}
+            and isinstance(outcome, str)
+            and outcome in ISSUE_FILING_REASONS
+            and (ISSUE_FILING_DISPATCH not in details or outcome == "rejected")
+        ):
+            return {"label": "Issue withheld", "detail": ISSUE_FILING_REASONS[outcome]}
+    if ISSUE_FILING_DISPATCH in details:
+        return ISSUE_FILING_UNKNOWN
+    return {"label": "No issue filing outcome recorded"}
+
+
+def safe_analysis_filing(filing, redacted):
+    if not filing or not isinstance(redacted, dict):
+        return None
+    if redacted.get("issue_url") != filing.get("issue_url"):
+        return {**redacted, "issue_url": ""}
+    return redacted
 
 
 @sensitive_variables()
@@ -433,6 +548,7 @@ def present_analysis_run(run):
         if finding
         else None
     )
+    filing = analysis_filing(run, identity)
     snapshot = run.configuration_snapshot
     view, error = None, REDACTION_UNAVAILABLE
     if isinstance(snapshot, dict) and isinstance(snapshot.get("effective", {}), dict):
@@ -448,10 +564,12 @@ def present_analysis_run(run):
                 "wait_reason": run.wait_reason,
                 "error_summary": run.error_summary,
                 "finding": shown,
+                "filing": filing,
             },
         )
     safe.analysis = view if view is not None else {}
     safe.analysis["private"] = True
+    safe.analysis["filing"] = safe_analysis_filing(filing, safe.analysis.get("filing"))
     finding_view = safe.analysis.get("finding")
     safe.analysis["report_available"] = (
         view is not None
@@ -718,6 +836,28 @@ def present_global_record(entry, configuration, *, field="report", run=None):
     return safe
 
 
+def present_gate_payload(configuration, report, *, run=None, runner_name=None):
+    budget = report.get("token_budget")
+    budget_fields = GATE_BUDGET_FIELDS | GATE_DRAIN_FIELDS
+    metadata = (
+        {key: budget[key] for key in budget_fields - {"name"} if key in budget}
+        if isinstance(budget, dict)
+        else None
+    )
+    if metadata is not None:
+        budget_id = metadata.get("id")
+        metadata["name"] = (
+            f"Budget #{budget_id}" if type(budget_id) is int else "Token budget"
+        )
+    # Publish bounded budget metadata without using a name that may contain credentials.
+    safe, error = present_configuration_payload(
+        configuration, [runner_name, report, metadata], run=run
+    )
+    if safe is not None and isinstance(safe[2], dict):
+        safe[1]["token_budget"] = safe[2]
+    return safe, error
+
+
 def report_run(evidence):
     run_id = evidence.report.get("run_id")
     if not run_id:
@@ -740,12 +880,25 @@ def present_gates(entries, configuration=None):
             if configuration is not None
             else configuration_document(entry.runner)
         )
-        safe = present_global_record(entry, current, run=report_run(entry))
+        data, error = present_gate_payload(
+            current, entry.report, run=report_run(entry), runner_name=entry.runner.name
+        )
+        safe = copy(entry)
+        safe.runner = copy(entry.runner)
+        safe.runner.name = data[0] if data is not None else "Runner"
+        safe.report = data[1] if data is not None else {}
+        safe.presentation_error = error
         next_check = parse_datetime(entry.report["next_check_at"])
         safe.stale = next_check is None or next_check <= timezone.now()
         safe.configuration_changed = (
             entry.report["configuration_revision"] != current["revision"]
         )
+        budget = current["global"].get("token_budget") or {}
+        safe.weekly_drain_configured = bool(budget.get("drain_at_hours"))
+        for reading in safe.report.get("readings", []):
+            drain = reading.get("weekly_drain")
+            if drain:
+                reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))
         result.append(safe)
     return result
 

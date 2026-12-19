@@ -1,21 +1,22 @@
 # Current implementation and release status
 
-The supported stack is [four-container Vibearr](architecture.md): application,
-PostgreSQL, trusted runner and one execution worker. Queue/import scheduling,
-native Codex/Claude Code/OpenCode integration, immutable factory artifacts,
-trusted validation, routed reviews, PR delivery, operator controls and recovery
-are implemented in source.
+Vibearr runs four services in Docker. The app and PostgreSQL handle project
+configuration, GitHub discovery and the queue. The trusted runner and isolated
+worker share one active task slot across issue fixes, incoming PR reviews and
+scheduled Python analysis. Reviews and analysis save private reports and offer
+separate, default-off GitHub posting options. A human performs every PR merge.
+[Runtime architecture](architecture.md), [product overview](product-overview.md).
 
-The [Docker check harness](docker-operations.md#development-and-ci) produces fresh
-source/image/boot-bound engineering reports. Repository snapshots and screenshots
-are not runtime readiness inputs; retain actual generated evidence with the
-revision and installation that produced it.
+Engineering qualification requires current Docker reports bound to the source,
+images and worker boot. Retain the generated evidence with the revision and
+installation that produced it. The tracker records MR checks and reviews as they
+finish. The MR 16 criteria cover the Projects overview and a ten-project exercise.
+[Docker checks](docker-operations.md#development-and-ci),
+[implementation progress](implementation-progress.md), [MR roadmap](project-monitoring-plan.md).
 
-Live selected-provider renewal and the complete two-task human-merge acceptance
-loop remain release gates. Factory execution is disabled by default, and humans
-merge every PR. See the [release contract](vibearr-mvp.md) and
-[read-only acceptance observer](factory-acceptance.md).
-
-The [MR roadmap](project-monitoring-plan.md) breaks the remaining work into
-reviewable changes for issue fixes, incoming PR reviews and scheduled project
-analysis. See the [product overview](product-overview.md) for the intended experience.
+Live acceptance remains pending. Processing defaults to disabled. Keep it disabled
+until the actual worker boot and selected provider, account and model pass acceptance.
+Release evidence also includes real account renewal, two dependent source tasks
+with verified human merges, and designated-repository demonstrations of fork
+delivery, private and authorized GitHub reviews, and verified issue filing.
+[Release contract](vibearr-mvp.md), [read-only acceptance observer](factory-acceptance.md).

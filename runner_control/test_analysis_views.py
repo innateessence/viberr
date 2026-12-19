@@ -5,11 +5,13 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
 from work_queue.models import QueueItem
 from work_queue.test_review_queue import review_project
 
+from .deletion import delete_credential
 from .findings import active_findings, analysis_fingerprint, dismiss_finding
 from .models import Run, RunnerIdentity, RunnerSettings
 from .test_review_claims import ReviewClaimFixture
@@ -37,6 +39,7 @@ def crash(**changes):
     }
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class AnalysisViewsTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -49,6 +52,9 @@ class AnalysisViewsTests(TestCase):
             validation_profile=ValidationChecks.STDLIB,
         )
         cls.runner = RunnerIdentity.objects.create(name="analysis-runner")
+        cls.filing_credential = ReviewClaimFixture.review_credential(
+            "Analysis publication", "github", "token", "fixture-analysis-publication"
+        )
         cls.revision = {
             "repository_id": cls.project.github_repository_id,
             "owner_id": cls.project.github_owner_id,
@@ -67,7 +73,9 @@ class AnalysisViewsTests(TestCase):
             status=QueueItem.Status.SUCCEEDED,
         )
 
-    def complete(self, finding, *, verified=False, revision=None, sampled_path=PATH):
+    def complete(
+        self, finding, *, verified=False, revision=None, sampled_path=PATH, filing=False
+    ):
         revision = revision or self.revision
         QueueItem.objects.filter(pk=self.item.pk).update(
             source_metadata=revision,
@@ -95,6 +103,18 @@ class AnalysisViewsTests(TestCase):
                     "owner_id": self.project.github_owner_id,
                 },
                 "analysis": revision,
+                **(
+                    {
+                        "filing": {
+                            "project_updated_at": self.project.updated_at.isoformat(),
+                            "credential_id": self.filing_credential.pk,
+                            "secret_version": self.filing_credential.secret_version,
+                            "uses_default_branch": False,
+                        }
+                    }
+                    if filing
+                    else {}
+                ),
             },
         )
         for kind, payload in (
@@ -115,6 +135,170 @@ class AnalysisViewsTests(TestCase):
     def detail(self, run):
         return self.client.get(reverse("runner_plan_detail", args=[run.pk]))
 
+    @staticmethod
+    def filing_result(run, payload, *, protected=True):
+        kind = "issue_filing_result"
+        run.evidence.create(
+            kind=kind,
+            operation_id=uuid5(run.pk, kind) if protected else uuid4(),
+            payload=payload,
+        )
+
+    def filing_dispatch(self, run, **changes):
+        kind = "issue_filing_dispatch"
+        run.evidence.create(
+            kind=kind,
+            operation_id=uuid5(run.pk, kind),
+            payload={
+                **{
+                    key: self.revision[key]
+                    for key in ("repository_id", "owner_id", "branch", "sha")
+                },
+                "fingerprint": analysis_fingerprint(crash()),
+                "digest": "a" * 64,
+                "actor_id": 42,
+                **changes,
+            },
+        )
+
+    def filing_views(self, run):
+        return (
+            self.detail(run),
+            self.client.get(reverse("runner_plan_history")),
+            self.client.get(reverse("findings")),
+        )
+
+    def test_confirmed_issue_links_to_pinned_upstream_and_finding_stays_dismissible(
+        self,
+    ):
+        run = self.complete(crash(), verified=True, filing=True)
+        self.filing_dispatch(run)
+        self.filing_result(run, {"outcome": "posted", "issue_number": 1234})
+        for response in self.filing_views(run):
+            self.assertContains(response, "Issue posted on GitHub")
+            self.assertContains(response, "Issue #1234")
+            self.assertContains(
+                response, 'href="https://github.com/example/project/issues/1234"'
+            )
+            self.assertContains(response, "Reproduced crash")
+            self.assertNotContains(response, "untrusted.invalid")
+            self.assertNotContains(response, "a" * 64)
+            self.assertIn("no-store", response["Cache-Control"])
+        self.assertContains(self.detail(run), "Return an empty summary.")
+        dismissal = reverse(
+            "dismiss_finding", args=[run.pk, analysis_fingerprint(crash())]
+        )
+        self.assertRedirects(self.client.post(dismissal), reverse("findings"))
+        self.assertNotContains(
+            self.client.get(reverse("findings")), "Issue posted on GitHub"
+        )
+        self.assertContains(self.detail(run), "Issue posted on GitHub")
+
+    def test_enabling_filing_does_not_grant_a_private_claim_a_filing_status(self):
+        run = self.complete(crash(), verified=True)
+        self.filing_dispatch(run)
+        self.filing_result(run, {"outcome": "posted", "issue_number": 7})
+        Project.objects.filter(pk=self.project.pk).update(file_issues=True)
+        for response in self.filing_views(run):
+            self.assertContains(response, "Private analysis")
+            self.assertNotContains(response, "Issue posted on GitHub")
+            self.assertNotContains(response, "/issues/7")
+
+    def test_unprotected_receipt_leaves_issue_delivery_unconfirmed(self):
+        run = self.complete(crash(), verified=True, filing=True)
+        self.filing_dispatch(run)
+        self.filing_result(
+            run, {"outcome": "posted", "issue_number": 7}, protected=False
+        )
+        for response in self.filing_views(run):
+            self.assertContains(response, "Issue delivery unconfirmed")
+            self.assertContains(response, "Reproduced crash")
+            self.assertNotContains(response, "/issues/7")
+        self.assertContains(self.detail(run), "Vibearr skips automatic retries.")
+
+    def test_posted_issue_requires_a_matching_dispatch_and_positive_number(self):
+        for dispatch_changes, number in (
+            ({"branch": "release"}, 7),
+            ({}, True),
+            ({}, "7"),
+            ({}, 0),
+        ):
+            with self.subTest(dispatch_changes=dispatch_changes, number=number):
+                run = self.complete(crash(), verified=True, filing=True)
+                self.filing_dispatch(run, **dispatch_changes)
+                self.filing_result(run, {"outcome": "posted", "issue_number": number})
+                response = self.detail(run)
+                self.assertContains(response, "Issue delivery unconfirmed")
+                self.assertNotContains(response, "Issue posted on GitHub")
+                self.assertNotContains(response, "/issues/")
+
+    def test_posted_issue_uses_number_without_link_for_unsupported_repository(self):
+        run = self.complete(crash(), verified=True, filing=True)
+        self.filing_dispatch(run)
+        self.filing_result(run, {"outcome": "posted", "issue_number": 7})
+        run.configuration_snapshot["repository_url"] = "https://untrusted.invalid/repo"
+        run.save(update_fields=["configuration_snapshot"])
+        response = self.detail(run)
+        self.assertContains(response, "Issue posted on GitHub")
+        self.assertContains(response, "Issue #7")
+        self.assertNotContains(response, "untrusted.invalid")
+        self.assertNotContains(response, "/issues/")
+
+    def test_posted_issue_link_redacts_previous_token_after_replacement_and_deletion(
+        self,
+    ):
+        secret = "issues/1234"
+        old_credential = self.filing_credential
+        old_credential.set_secret(secret)
+        old_credential.save()
+        RunnerSettings.objects.filter(pk=1).update(repository_credential=old_credential)
+        run = self.complete(crash(), verified=True, filing=True)
+        self.filing_dispatch(run)
+        self.filing_result(run, {"outcome": "posted", "issue_number": 1234})
+        replacement = ReviewClaimFixture.review_credential(
+            "Replacement publication", "github", "token", "replacement-token"
+        )
+        RunnerSettings.objects.filter(pk=1).update(repository_credential=replacement)
+        old_credential.set_secret("rotated-publication-token")
+        old_credential.save()
+        delete_credential(old_credential.pk)
+        self.assertIsNotNone(
+            Credential.all_objects.get(pk=old_credential.pk).deleted_at
+        )
+
+        for response in self.filing_views(run):
+            self.assertContains(response, "Issue #1234")
+            self.assertNotContains(response, secret)
+            self.assertNotContains(
+                response, 'href="https://github.com/example/project/[redacted]"'
+            )
+
+    def test_withheld_issue_report_redacts_unselected_filing_credential(self):
+        secret = "fixture-analysis-publication"
+        run = self.complete(crash(evidence=f"Observed {secret} in input."), filing=True)
+        self.filing_result(run, {"outcome": "sensitive"})
+        for response in (self.detail(run), self.client.get(reverse("findings"))):
+            self.assertContains(response, "Issue withheld")
+            self.assertContains(response, "Observed [redacted] in input.")
+            self.assertNotContains(response, secret)
+
+    def test_missing_filing_credential_leaves_private_evidence_available(self):
+        run = self.complete(crash(), filing=True)
+        run.configuration_snapshot["filing"].update(
+            credential_id=None, secret_version=None
+        )
+        run.save(update_fields=["configuration_snapshot"])
+        self.filing_result(run, {"outcome": "unavailable"})
+        for response in self.filing_views(run):
+            self.assertContains(response, "Issue withheld")
+            self.assertContains(response, "Unverified crash")
+            self.assertNotContains(response, "Issue posted on GitHub")
+        response = self.detail(run)
+        self.assertContains(
+            response, "GitHub access or filing eligibility could not be verified."
+        )
+        self.assertContains(response, "The average divides the sum")
+
     def test_history_and_findings_use_pinned_code_links_and_reproduction_status(self):
         path = "src/summary #é.py"
         run = self.complete(crash(path=path), verified=True, sampled_path=path)
@@ -133,9 +317,11 @@ class AnalysisViewsTests(TestCase):
         )
         response = self.client.get(reverse("home"))
         self.assertContains(response, "1 active finding for Weather station")
-        self.assertNotContains(response, 'name="analyze_project"')
+        self.assertContains(response, 'name="analyze_project"')
+        self.assertContains(response, 'name="file_issues"')
         response = self.client.get(reverse("edit_project", args=[self.project.pk]))
-        self.assertNotContains(response, 'name="analyze_project"')
+        self.assertContains(response, 'name="analyze_project"')
+        self.assertContains(response, 'name="file_issues"')
 
     def test_rotating_sample_retains_distinct_crashes_and_deduplicates_by_fingerprint(
         self,
@@ -282,7 +468,7 @@ class AnalysisViewsTests(TestCase):
         self.assertNotContains(response, reverse("delete_item", args=[self.item.pk]))
         summary = self.client.get(reverse("home"))
         self.assertContains(
-            summary, "Select Python 3.12 unittest checks for private analysis."
+            summary, "Select Python 3.12 unittest checks to run analysis."
         )
         self.assertNotContains(
             summary, "Waiting for a successful scheduled base branch sync."
@@ -326,7 +512,6 @@ class AnalysisViewsTests(TestCase):
             html=True,
         )
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_history_and_findings_escape_prose_and_redact_selected_credentials(self):
         secret = "retained-analysis-material"
         credential = ReviewClaimFixture.review_credential(

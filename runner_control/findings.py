@@ -10,7 +10,10 @@ from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Prefetch, Subquery
 from django.views.decorators.debug import sensitive_variables
 
-from credentials.references import configuration_credential_ids, snapshot_credential_ids
+from credentials.references import (
+    configuration_credential_ids,
+    snapshot_redaction_credential_ids,
+)
 from projects.models import Project
 from projects.validators import normalize_repository_url
 from vibearr_executor.contracts import canonical
@@ -33,12 +36,14 @@ from work_queue.services import (
 from .configuration import configuration_document
 from .models import FindingDismissal, Run, RunEvidence, RunnerSettings
 from .plan_presentation import (
+    analysis_filing,
     analysis_identity,
     analysis_report,
     analysis_report_evidence,
     present_analysis_finding,
     present_configuration_payload,
     project_presentation_configuration,
+    safe_analysis_filing,
 )
 from .services import json_digest
 
@@ -356,6 +361,7 @@ def _analysis_group(run, dismissed):
         "project_name": item.project.name,
         "run_id": run.pk,
         "analysis": True,
+        "filing": analysis_filing(run, identity),
         "prose_fingerprint": analysis_prose_fingerprint(finding),
         "dismissal_fingerprints": analysis_dismissal_fingerprints(finding, record=True),
         "branch": identity["branch"],
@@ -387,11 +393,14 @@ def _redacted_group(group, safe):
     ]
     if not shown:
         return None
-    return {
+    visible = {
         **group,
         "project_name": safe.get("project_name", f"Project {group['project_id']}"),
         "findings": shown,
     }
+    if group.get("analysis"):
+        visible["filing"] = safe_analysis_filing(group["filing"], safe.get("filing"))
+    return visible
 
 
 @sensitive_variables()
@@ -403,7 +412,8 @@ def _redacted_groups(candidates):
     buckets = defaultdict(list)
     for run, group in candidates:
         references = (
-            snapshot_credential_ids(run.configuration_snapshot) - current_references
+            snapshot_redaction_credential_ids(run.configuration_snapshot)
+            - current_references
         )
         buckets[frozenset(references)].append((run, group))
     groups = {}

@@ -17,6 +17,7 @@ have their own authenticated POST contracts and idempotency identities.
 | `runs/<UUID>/claim/` | Recover an existing owned claim token |
 | `runs/<UUID>/progress/`, `artifacts/`, `evidence/` | Versioned progress and immutable evidence |
 | `runs/<UUID>/review/source/` | Read the pinned PR source or recheck its current eligibility |
+| `runs/<UUID>/analysis/filing/` | Authorize or reconcile issue filing after a verified private scan |
 | `runs/<UUID>/finish/` | Complete the owned attempt with its verified result |
 
 Persist a run UUID before claiming. Repeating that UUID returns its original
@@ -100,6 +101,43 @@ without a new GitHub read. Failed and canceled reviews finish without a report.
 Cancellation requires confirmed termination. The completed report, validated
 line anchors and pinned PR identity remain available after retention removes
 local source and logs.
+
+## GitHub issue filing after project analysis
+
+The app pins filing authority in the configuration snapshot only for new
+analysis claims that opt in. The `filing` selection binds the project version,
+publication credential ID and version, and whether the scan uses the
+repository's default branch. The analysis identity still pins the original
+repository, owner, branch, commit and day. The worker receives no publication
+grant. The publication credential must be separate from all import and
+issue-read selections across projects and runner defaults. The app checks
+both credential IDs and token material, including retained versions of the
+selected read credentials.
+
+The filing endpoint is a POST from the trusted runner with the original
+`claim_token`, the successful `finish_digest` and an `action`. It responds with
+`status: "done"` when the attempt cannot proceed or has finished. A `prepare`
+response of `"ready"` includes the upstream repository, analysis identity,
+publication token, issue document digest, finding fingerprint and the
+path, function and exception used for matching. A previously dispatched
+attempt can receive `"reconcile"` with its original GitHub actor ID in place
+of match data. The endpoint releases the selected token only for this
+exchange, and the trusted runner keeps it in memory.
+
+Pass the issue digest and authenticated GitHub actor ID to `dispatch`.
+An approved dispatch returns `status: "send"` with the issue title and body
+once. The runner rechecks GitHub state, then uses `confirm` with the same
+digest and actor ID immediately before submission. The app rechecks current
+authority and returns `status: "confirmed"` when the protected dispatch is
+still valid. `result` records a fixed outcome. For `posted`, include the
+positive `issue_number` verified against the expected GitHub repository and
+the authenticated publication actor. The app retains protected dispatch and
+result receipts for History. If two transient requests to record the result
+fail, the controller keeps the completed claim and leaves reporting
+unacknowledged. It checks again on later cycles until reporting succeeds or
+the 15-minute window after completion closes. Recovery after a committed
+dispatch uses a bounded, read-only lookup for the exact marker, title and
+body and the original authenticated actor. It permits no further GitHub write.
 
 Token rotation/revocation does not stop external work or release its fence.
 Reconcile and confirm original termination before changing ownership or retrying.

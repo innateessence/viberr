@@ -24,6 +24,7 @@ from .models import IssueDecision, MergeEvidence, QueueItem
 
 
 ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
+ISSUE_AUTHOR_NOT_PERMITTED = "Issue author is not permitted."
 ISSUE_CLOSED_CANCELLATION = "GitHub issue was closed."
 REVIEW_WAIT_REASON = "Waiting for private review."
 ANALYSIS_WAIT_REASON = "Waiting for private project analysis."
@@ -336,20 +337,22 @@ def issue_priority(labels):
     return QueueItem.Priority.NORMAL
 
 
-def dependency_wait_reason(item):
+def dependency_wait_reason(item, *, evidence=None, issues=None):
     if not item.dependencies:
         return ""
-    evidence = set(
-        MergeEvidence.objects.filter(
-            repository_id=item.github_repository_id
-        ).values_list("issue_number", flat=True)
-    )
-    issues = {
-        number: (error, dependencies)
-        for number, error, dependencies in QueueItem.objects.filter(
-            project=item.project, github_repository_id=item.github_repository_id
-        ).values_list("issue_number", "selection_error", "dependencies")
-    }
+    if evidence is None:
+        evidence = set(
+            MergeEvidence.objects.filter(
+                repository_id=item.github_repository_id
+            ).values_list("issue_number", flat=True)
+        )
+    if issues is None:
+        issues = {
+            number: (error, dependencies)
+            for number, error, dependencies in QueueItem.objects.filter(
+                project=item.project, github_repository_id=item.github_repository_id
+            ).values_list("issue_number", "selection_error", "dependencies")
+        }
     visited = set()
     pending = [(item.issue_number, ())]
     while pending:
@@ -404,6 +407,37 @@ def branch_wait_reason(item):
     return ""
 
 
+def issue_source_wait_reason(item):
+    project = item.project
+    if not project.issue_monitoring_enabled:
+        return ISSUE_MONITORING_DISABLED
+    if item.issue_state != QueueItem.IssueState.OPEN:
+        return "Issue is closed."
+    if "vibearr:hold" in item.issue_labels:
+        return "Issue is held on GitHub."
+    complete = (
+        item.github_repository_id
+        and item.github_issue_id
+        and item.author_id
+        and item.issue_created_at
+        and item.issue_updated_at
+        and item.issue_revision
+        and project.github_owner_id
+        and project.enabled_at
+        and (project.base_branch or project.github_default_branch)
+    )
+    if not complete or item.github_repository_id != project.github_repository_id:
+        return "Waiting for complete GitHub source context."
+    if project.sync_error and item.status != QueueItem.Status.RUNNING:
+        return "Waiting for successful GitHub reconciliation."
+    permitted = project.permitted_author_ids or [project.github_owner_id]
+    if item.author_id not in permitted:
+        return ISSUE_AUTHOR_NOT_PERMITTED
+    if not project.backfill_issues and item.issue_created_at < project.enabled_at:
+        return "Historical issue; project backfill is disabled."
+    return ""
+
+
 def source_wait_reason(item, *, check_issue_work=None, run=None):
     if item.deleted_at or item.project.deleted_at:
         return "This work item or project was deleted."
@@ -429,32 +463,9 @@ def source_wait_reason(item, *, check_issue_work=None, run=None):
         if followup and not project.issue_monitoring_enabled:
             return ISSUE_MONITORING_DISABLED
         return branch_wait_reason(item)
-    if not project.issue_monitoring_enabled:
-        return ISSUE_MONITORING_DISABLED
-    if item.issue_state != QueueItem.IssueState.OPEN:
-        return "Issue is closed."
-    if "vibearr:hold" in item.issue_labels:
-        return "Issue is held on GitHub."
-    complete = (
-        item.github_repository_id
-        and item.github_issue_id
-        and item.author_id
-        and item.issue_created_at
-        and item.issue_updated_at
-        and item.issue_revision
-        and project.github_owner_id
-        and project.enabled_at
-        and (project.base_branch or project.github_default_branch)
-    )
-    if not complete or item.github_repository_id != project.github_repository_id:
-        return "Waiting for complete GitHub source context."
-    if project.sync_error and item.status != QueueItem.Status.RUNNING:
-        return "Waiting for successful GitHub reconciliation."
-    permitted = project.permitted_author_ids or [project.github_owner_id]
-    if item.author_id not in permitted:
-        return "Issue author is not permitted."
-    if not project.backfill_issues and item.issue_created_at < project.enabled_at:
-        return "Historical issue; project backfill is disabled."
+    reason = issue_source_wait_reason(item)
+    if reason:
+        return reason
     if (item.result_url and not followup) or MergeEvidence.objects.filter(
         repository_id=item.github_repository_id, issue_number=item.issue_number
     ).exists():
@@ -491,10 +502,20 @@ def issue_work_wait_reason(item, *, competing_pulls=None, owned_pull=None):
         .exists()
     ):
         return "This issue already has active work in Vibearr."
+    return issue_selection_wait_reason(
+        item, competing_pulls=competing_pulls, owned_pull=owned_pull
+    )
+
+
+def issue_selection_wait_reason(
+    item, *, competing_pulls=None, owned_pull=None, assigned=None
+):
     labels = {label.strip().lower() for label in item.issue_labels}
     if labels & {"in progress", "in-progress"}:
         return "Issue is labeled as work in progress."
-    if item.source_metadata.get("assigned"):
+    if assigned is None:
+        assigned = bool(item.source_metadata.get("assigned"))
+    if assigned:
         return "Issue is already assigned on GitHub."
     for names, reason in ISSUE_LABEL_REASONS:
         if labels & names:

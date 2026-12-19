@@ -28,6 +28,15 @@
     {% endif %}
   {% endif %}
 </section>
+{% with filing=run.analysis.filing %}
+{% if filing %}
+<section class="panel plan-section" aria-labelledby="issue-filing-heading">
+  <h2 id="issue-filing-heading">GitHub issue filing</h2>
+  <p><strong>{% include "runner_control/_issue_filing.html" %}</strong></p>
+  {% if filing.detail %}<p>{{ filing.detail }}</p>{% endif %}
+</section>
+{% endif %}
+{% endwith %}
 {% if run.analysis.finding %}
 <section class="panel plan-section" aria-labelledby="analysis-finding-heading">
   <h2 id="analysis-finding-heading">Finding</h2>

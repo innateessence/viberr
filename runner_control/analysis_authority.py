@@ -35,6 +35,13 @@ def authorize_analysis(run, document):
     reason = analysis_wait_reason(item)
     if reason:
         raise RunConflict(reason)
+    authorize_analysis_configuration(run, document)
+
+
+def authorize_analysis_configuration(run, document):
+    """Check the scan's pinned configuration and source within the caller's locks."""
+    snapshot = run.configuration_snapshot
+    item = run.item
     try:
         analysis = validate_analysis_identity(snapshot.get("analysis"))
     except AnalysisContractError:
@@ -102,3 +109,4 @@ def authorize_analysis(run, document):
         raise RunConflict("Analysis credential changed or was revoked.")
     if controls["paused"]:
         raise AnalysisPaused
+    return project
