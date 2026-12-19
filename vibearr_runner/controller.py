@@ -1,5 +1,6 @@
 import logging
 import threading
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -10,7 +11,7 @@ from .client import (
     InvalidResponse,
 )
 from .journal import Journal, JournalError
-from .gates import GateEvaluator
+from .gates import CheckpointExpired, GateEvaluator
 from .backend_registry import BackendRegistry
 from .drain import requested as drain_requested
 from .issue_filing import publish_issue
@@ -374,7 +375,10 @@ class Controller:
                 return "wait"
         self.check_shutdown()
         run_id = str(uuid4())
-        self.gates.prepare_claim(state, run_id, decision)
+        try:
+            self.gates.prepare_claim(state, run_id, decision)
+        except CheckpointExpired:
+            return "wait"
         payload = {
             "run_id": run_id,
             "configuration_revision": configuration["revision"],
@@ -389,6 +393,10 @@ class Controller:
                 payload["manual_only"] = True
         self.journal.prepare(state, run_id, "claim", payload)
         self.check_shutdown()
+        if not self.gates.current(decision):
+            state["operation"] = None
+            self.gates.abandon_claim(state, run_id)
+            return "wait"
         result = self.client.request("POST", "/api/v1/runner/runs/claim/", payload)
         recovery.accept_claim(state, result)
         return "claimed" if state.get("run") else "empty"
@@ -414,6 +422,7 @@ class Controller:
                         "Authenticated startup check passed; no work was claimed."
                     )
                     return
+                previous_gate = state.get("gates", {}).get("checkpoint")
                 result = self.cycle(state, configuration)
                 poll = configuration["global"].get("polling_interval_seconds", 30)
                 if type(poll) is not int or not 1 <= poll <= 86400:
@@ -430,7 +439,19 @@ class Controller:
                 }:
                     self.stop.wait(0.01)
                 else:
-                    self.stop.wait(poll)
+                    gate = state.get("gates", {}).get("checkpoint")
+                    if (
+                        gate is not previous_gate
+                        and gate
+                        and any(
+                            reading.get("weekly_drain") for reading in gate["readings"]
+                        )
+                    ):
+                        next_check = datetime.fromisoformat(gate["next_check_at"])
+                        seconds = (next_check - self.gates.clock()).total_seconds()
+                        self.stop.wait(min(poll, max(0.01, seconds)))
+                    else:
+                        self.stop.wait(poll)
             except AuthenticationError:
                 self.suspend_owned(state, ownership_lost=True)
                 raise

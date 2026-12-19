@@ -91,6 +91,40 @@ def github_blob(content):
     }
 
 
+def review_source_response(case, pull, url, *, diff=False):
+    repository = f"/repositories/{pull['base']['repo']['id']}"
+    blob = github_blob(CONTENT)
+    base_sha, head_sha = (pull[side]["sha"] for side in ("base", "head"))
+    if url == f"{repository}/pulls/{pull['number']}":
+        return deepcopy(pull), {}
+    if url == f"{repository}/compare/{base_sha}...{head_sha}?per_page=1":
+        if diff:
+            return (
+                f"diff --git a/{PATH} b/{PATH}\nindex 1234567..89abcde 100644\n"
+                f"--- a/{PATH}\n+++ b/{PATH}\n{PATCH}\n"
+            ), {}
+        return {
+            "base_commit": {"sha": base_sha},
+            "merge_base_commit": {"sha": MERGE_BASE_SHA},
+            "total_commits": 1,
+            "files": [
+                {
+                    "filename": PATH,
+                    "status": "modified",
+                    "sha": blob["sha"],
+                    "additions": 1,
+                    "deletions": 1,
+                    "changes": 2,
+                    "patch": PATCH,
+                }
+            ],
+        }, {}
+    if url == f"{repository}/git/blobs/{blob['sha']}":
+        return blob, {}
+    case.assertEqual(url, f"{repository}/contents/{PATH}?ref={MERGE_BASE_SHA}")
+    return {"type": "file", "path": PATH, **github_blob(PREVIOUS_CONTENT)}, {}
+
+
 class ReviewRunnerClient(Client):
     """Replace HTTP transport while keeping real machine views and authentication."""
 
@@ -252,36 +286,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.review_reads.append(url)
         if self.review_unavailable:
             raise GitHubAPIError("Fixture GitHub outage.")
-        blob = github_blob(CONTENT)
-        base_sha, head_sha = (self.pull[side]["sha"] for side in ("base", "head"))
-        if url == f"/repositories/99/pulls/{self.pull['number']}":
-            return deepcopy(self.pull), {}
-        if url == f"/repositories/99/compare/{base_sha}...{head_sha}?per_page=1":
-            if limits.get("diff"):
-                return (
-                    f"diff --git a/{PATH} b/{PATH}\nindex 1234567..89abcde 100644\n"
-                    f"--- a/{PATH}\n+++ b/{PATH}\n{PATCH}\n"
-                ), {}
-            return {
-                "base_commit": {"sha": base_sha},
-                "merge_base_commit": {"sha": MERGE_BASE_SHA},
-                "total_commits": 1,
-                "files": [
-                    {
-                        "filename": PATH,
-                        "status": "modified",
-                        "sha": blob["sha"],
-                        "additions": 1,
-                        "deletions": 1,
-                        "changes": 2,
-                        "patch": PATCH,
-                    }
-                ],
-            }, {}
-        if url == f"/repositories/99/git/blobs/{blob['sha']}":
-            return blob, {}
-        self.assertEqual(url, f"/repositories/99/contents/{PATH}?ref={MERGE_BASE_SHA}")
-        return {"type": "file", "path": PATH, **github_blob(PREVIOUS_CONTENT)}, {}
+        return review_source_response(self, self.pull, url, diff=limits.get("diff"))
 
     def discover(self):
         result = import_auto_issues()

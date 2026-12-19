@@ -183,12 +183,16 @@ class FindingViewTests(TestCase):
         self.assertNotContains(response, secret)
 
     @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
-    def test_unreadable_unselected_credential_only_withholds_project_names(self):
+    def test_unreadable_unselected_credential_withholds_project_display(self):
         credential = ReviewClaimFixture.review_credential(
             "Unused account", "github", "token", "unselected-credential-material"
         )
-        Credential.objects.filter(pk=credential.pk).update(encrypted_payload="invalid")
         completed_review(self.project, self.runner, pull(), [finding()])
+
+        response = self.client.get(reverse("home"))
+        self.assertContains(response, self.project.repository_url)
+        self.assertContains(response, self.project.name)
+        Credential.objects.filter(pk=credential.pk).update(encrypted_payload="invalid")
 
         response = self.client.get(self.filtered_url)
         self.assertContains(response, f"<h2>Project #{self.project.pk}</h2>")
@@ -197,7 +201,7 @@ class FindingViewTests(TestCase):
         self.assertContains(
             response, f"1 active finding for Project #{self.project.pk}"
         )
-        self.assertContains(response, self.project.repository_url)
+        self.assertNotContains(response, self.project.repository_url)
         self.assertNotContains(response, self.project.name)
 
     def test_invalid_filters_keep_unrelated_findings_out_of_the_response(self):

@@ -30,6 +30,24 @@ An active prompt may finish while usage is blocked, subject to cancellation,
 runner controls and its existing deadlines. A prepared operation keeps its
 identity and can start when fresh readings pass both thresholds within its deadline.
 
+**Drain tokens at** sets how many hours before each account’s provider-reported
+weekly reset the lower **Drain target (%)** takes effect. New budgets in the
+editor start at 24 hours and 5% remaining. Use 1–167 hours to drain or 0 hours
+to turn draining off. Existing budgets start with draining off. The target can
+be as low as 0% and must be at or below the usual weekly reserve while draining
+is enabled. New prompts wait when usage remaining reaches the target. A prompt
+already running may finish below the target. The 5-hour reserve applies throughout,
+including across a 5-hour reset. Fresh readings after the weekly reset restore
+the usual weekly reserve.
+
+The runner can take eligible tasks one at a time past its task-window limit
+while all participating accounts are in their weekly drain periods. Every
+claim counts toward the window limit when normal processing resumes. Pauses,
+processing schedules, project limits, and publication rules still apply.
+**Activity** shows each account's drain state from saved runner reports. Drain
+details appear after the first report for a budget with draining enabled. If no
+valid reset times are available, the runner retries on its usual polling interval.
+
 The trusted runner reads the selected Codex or Claude subscription's live usage
 endpoint through its private controller API; login tokens never enter usage reports.
 Usage reads do not start a model. Both windows must be present and fresh for each
@@ -276,7 +294,7 @@ No secret ciphertext/plaintext is serialized. The account inventory includes
 stage defaults and overrides for projects configured for supported coding or
 private reviews. The app uses the selected issue-read credential for review source.
 
-A canonical SHA-256 revision changes with the selected runner configuration and schedule,
+A canonical SHA-256 revision changes with the selected runner configuration, schedule and token budget,
 project definitions, overrides and selected credential metadata/rotation timestamps.
 Edits to an unassigned schedule, another runner, or the import interval do not alter it. Claim preflight
 supplies that revision. Inside the claim transaction,
