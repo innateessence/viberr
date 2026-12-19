@@ -142,7 +142,9 @@ class SubscriptionUsageTests(unittest.TestCase):
             path.mkdir(parents=True)
             (path / "login.json").write_text(json.dumps(login_files()))
             server = ConnectionServer(("127.0.0.1", 0), manager, "c" * 48, "w" * 48)
-            thread = threading.Thread(target=server.serve_forever)
+            thread = threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.05}
+            )
             thread.start()
             try:
                 origin = f"http://127.0.0.1:{server.server_port}"
