@@ -59,7 +59,11 @@ class ServerCase(TestCase):
             "/api/v1/runner/configuration/": (200, CONFIG),
             "/api/v1/runner/runs/active/": (200, {"run": None, "item": None}),
         }
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
         self.thread.start()
         self.client = Client(
             f"http://127.0.0.1:{self.server.server_port}", "test-token", timeout=0.2
