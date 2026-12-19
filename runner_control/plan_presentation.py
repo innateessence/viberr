@@ -49,6 +49,13 @@ REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
 )
 MIXED_RUNNER_WAITS = "Enabled runners report different waits."
+GATE_BUDGET_FIELDS = {
+    "id",
+    "name",
+    "weekly_remaining_percent",
+    "five_hour_remaining_percent",
+}
+GATE_DRAIN_FIELDS = {"drain_at_hours", "drain_remaining_percent"}
 GATE_WAIT_REASONS = (
     (("release_disabled",), "Execution is disabled pending release qualification."),
     (("paused",), "Processing is paused."),
@@ -829,6 +836,28 @@ def present_global_record(entry, configuration, *, field="report", run=None):
     return safe
 
 
+def present_gate_payload(configuration, report, *, run=None, runner_name=None):
+    budget = report.get("token_budget")
+    budget_fields = GATE_BUDGET_FIELDS | GATE_DRAIN_FIELDS
+    metadata = (
+        {key: budget[key] for key in budget_fields - {"name"} if key in budget}
+        if isinstance(budget, dict)
+        else None
+    )
+    if metadata is not None:
+        budget_id = metadata.get("id")
+        metadata["name"] = (
+            f"Budget #{budget_id}" if type(budget_id) is int else "Token budget"
+        )
+    # Publish bounded budget metadata without using a name that may contain credentials.
+    safe, error = present_configuration_payload(
+        configuration, [runner_name, report, metadata], run=run
+    )
+    if safe is not None and isinstance(safe[2], dict):
+        safe[1]["token_budget"] = safe[2]
+    return safe, error
+
+
 def report_run(evidence):
     run_id = evidence.report.get("run_id")
     if not run_id:
@@ -851,12 +880,25 @@ def present_gates(entries, configuration=None):
             if configuration is not None
             else configuration_document(entry.runner)
         )
-        safe = present_global_record(entry, current, run=report_run(entry))
+        data, error = present_gate_payload(
+            current, entry.report, run=report_run(entry), runner_name=entry.runner.name
+        )
+        safe = copy(entry)
+        safe.runner = copy(entry.runner)
+        safe.runner.name = data[0] if data is not None else "Runner"
+        safe.report = data[1] if data is not None else {}
+        safe.presentation_error = error
         next_check = parse_datetime(entry.report["next_check_at"])
         safe.stale = next_check is None or next_check <= timezone.now()
         safe.configuration_changed = (
             entry.report["configuration_revision"] != current["revision"]
         )
+        budget = current["global"].get("token_budget") or {}
+        safe.weekly_drain_configured = bool(budget.get("drain_at_hours"))
+        for reading in safe.report.get("readings", []):
+            drain = reading.get("weekly_drain")
+            if drain:
+                reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))
         result.append(safe)
     return result
 

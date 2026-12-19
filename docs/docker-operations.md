@@ -73,6 +73,9 @@ must block work rather than fall back to model APIs. Assigned token budgets read
 Codex and Claude subscription usage through the trusted runner before further work.
 Both weekly and 5-hour readings must be available and fresh. Unsupported telemetry
 (including OpenCode), failed reads and expired logins block budgeted work.
+Weekly draining uses the provider’s reset times and still requires both fresh
+windows. Existing budgets retain their usual reserves after upgrading. Configure
+draining in [Token Budgets](runner-settings.md) to use it on an existing budget.
 
 ## External Ollama for OpenCode
 
