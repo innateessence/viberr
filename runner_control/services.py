@@ -22,6 +22,17 @@ from .models import Run, RunEvidence, RunnerController, RunnerIdentity
 
 MAX_EVIDENCE_BYTES = 65536
 MAX_EVIDENCE_ENTRIES = 1000
+REVIEW_FEEDBACK_DISPATCH = "review_feedback_dispatch"
+REVIEW_FEEDBACK_RESULT = "review_feedback_result"
+ISSUE_FILING_DISPATCH = "issue_filing_dispatch"
+ISSUE_FILING_RESULT = "issue_filing_result"
+ANALYSIS_EVIDENCE = {"analysis_input", "analysis_probe", "analysis_report"}
+PUBLICATION_RECEIPTS = {
+    REVIEW_FEEDBACK_DISPATCH,
+    REVIEW_FEEDBACK_RESULT,
+    ISSUE_FILING_DISPATCH,
+    ISSUE_FILING_RESULT,
+}
 
 
 class RunConflict(Exception):
@@ -75,27 +86,80 @@ def verify_active(run, claim_token, *, allow_cancellation=False):
         raise RunConflict("Item is not running under this claim.")
 
 
+def is_review_run(run):
+    return "review" in run.configuration_snapshot
+
+
+def is_analysis_run(run):
+    return "analysis" in run.configuration_snapshot or (
+        run.item_id is not None and run.item.source == QueueItem.Source.ANALYSIS
+    )
+
+
+def is_private_run(run):
+    return is_review_run(run) or is_analysis_run(run)
+
+
 @transaction.atomic
 def claim_run(
-    *, runner, run_id, configuration_revision="", project_ids=None, manual_only=False
+    *,
+    runner,
+    run_id,
+    configuration_revision="",
+    project_ids=None,
+    manual_only=False,
+    review_project_ids=None,
+    analysis_project_ids=None,
 ):
     if type(manual_only) is not bool:
         raise ValidationError({"manual_only": "Use a boolean manual-only selector."})
+    if review_project_ids is not None and project_ids is None:
+        raise ValidationError(
+            {
+                "project_ids": "Send an explicit coding project list with review project IDs."
+            }
+        )
+    if analysis_project_ids is not None and project_ids is None:
+        raise ValidationError(
+            {
+                "project_ids": "Send an explicit coding project list with analysis project IDs."
+            }
+        )
+    for field, values in (
+        ("project_ids", project_ids),
+        ("review_project_ids", review_project_ids),
+        ("analysis_project_ids", analysis_project_ids),
+    ):
+        if values is not None and (
+            not isinstance(values, list)
+            or len(values) > 1000
+            or any(type(value) is not int or not 0 < value < 2**63 for value in values)
+            or len(set(values)) != len(values)
+        ):
+            raise ValidationError(
+                {field: "Use at most 1000 unique positive project IDs."}
+            )
     lock_controller(runner)
     previous = Run.objects.filter(pk=run_id).first()
     if previous is not None:
         if previous.runner_id != runner.pk:
             raise RunNotFound("Run not found.")
-        return owned_run(runner, run_id)
-    if project_ids is not None and (
-        not isinstance(project_ids, list)
-        or len(project_ids) > 1000
-        or any(type(value) is not int or not 0 < value < 2**63 for value in project_ids)
-        or len(set(project_ids)) != len(project_ids)
-    ):
-        raise ValidationError(
-            {"project_ids": "Use at most1000 unique positive project IDs."}
-        )
+        run = owned_run(runner, run_id)
+        if (
+            run.item is not None
+            and run.item.source == QueueItem.Source.PULL
+            and run.item.project_id not in (review_project_ids or [])
+        ):
+            raise RunConflict(
+                "Pull request reviews are unavailable through coding claims."
+            )
+        if is_analysis_run(run) and run.item.project_id not in (
+            analysis_project_ids or []
+        ):
+            raise RunConflict(
+                "Project analysis requires an explicit native analysis claim."
+            )
+        return run
     if Run.objects.filter(state=Run.State.ACTIVE).exists():
         raise RunConflict(
             "An active run already owns the controller; reconcile it first."
@@ -103,24 +167,36 @@ def claim_run(
     from .followup_services import followup_wait_reason
 
     eligible = claimable_items(
-        native=True, project_ids=project_ids, manual_only=manual_only
+        native=True,
+        project_ids=project_ids,
+        manual_only=manual_only,
+        review_project_ids=review_project_ids,
+        analysis_project_ids=analysis_project_ids,
     )
     skipped_projects = set()
     for candidate in eligible.select_related("project").iterator():
-        if candidate.project_id in skipped_projects:
+        review = candidate.source == QueueItem.Source.PULL
+        analysis = candidate.source == QueueItem.Source.ANALYSIS
+        source = candidate.source if review or analysis else "coding"
+        project_kind = (candidate.project_id, source)
+        if project_kind in skipped_projects:
             continue
         try:
             revision, snapshot = locked_configuration_snapshot(
-                candidate.project, configuration_revision, runner
+                candidate.project,
+                configuration_revision,
+                runner,
+                review=review,
+                analysis=analysis,
             )
         except ValidationError as exc:
             if "configuration" not in getattr(exc, "message_dict", {}):
                 raise
-            skipped_projects.add(candidate.project_id)
+            skipped_projects.add(project_kind)
             continue
         defaults = snapshot.get("global", {})
         if not defaults.get("enabled", True) or defaults.get("paused", False):
-            skipped_projects.add(candidate.project_id)
+            skipped_projects.add(project_kind)
             continue
         if candidate.followup and followup_wait_reason(candidate, snapshot):
             continue
@@ -129,10 +205,16 @@ def claim_run(
             execution_ref=f"runner:{run_id}",
             native=True,
             manual_only=manual_only,
+            review=review,
+            analysis=analysis,
         )
         if item is None:
             continue
-        if item.followup:
+        if review:
+            snapshot["review"] = deepcopy(item.source_snapshot)
+        elif analysis:
+            snapshot["analysis"] = deepcopy(item.source_snapshot)
+        elif item.followup:
             snapshot["followup"] = deepcopy(item.followup)
         if (
             item.source == QueueItem.Source.GITHUB
@@ -268,17 +350,56 @@ def record_evidence(
         raise RunConflict(
             "Publication observations are written only by trusted provider reconciliation."
         )
+    if (
+        kind
+        in {"review_input", "review_report"} | PUBLICATION_RECEIPTS | ANALYSIS_EVIDENCE
+    ):
+        raise RunConflict(
+            "This evidence is written only by its dedicated trusted workflow."
+        )
     lock_controller(runner)
     run = owned_run(runner, run_id)
+    if any(
+        operation_id == uuid.uuid5(run.pk, protected_kind)
+        for protected_kind in PUBLICATION_RECEIPTS
+    ):
+        raise RunConflict("This operation ID is reserved for optional publication.")
+    if any(operation_id == uuid.uuid5(run.pk, kind) for kind in ANALYSIS_EVIDENCE):
+        raise RunConflict("This operation ID is reserved for private analysis.")
     from vibearr_runner.native_contract import ARTIFACT_KINDS, FACT_KINDS
 
+    if is_review_run(run) and kind not in {
+        "native_intent",
+        "native_agent",
+        "native_termination",
+    }:
+        raise RunConflict("Private reviews accept only reviewer operation evidence.")
+    if is_analysis_run(run) and kind not in {
+        "native_intent",
+        "native_agent",
+        "native_validation",
+        "native_termination",
+    }:
+        raise RunConflict(
+            "Private analysis accepts only reviewer and probe operation evidence."
+        )
     reporting = run.configuration_snapshot.get(
         "execution_kind"
     ) == "native" and kind in FACT_KINDS | {"verified_delivery"}
     verify_active(run, claim_token, allow_cancellation=reporting)
     progress_fields = [field for field in (progress or {}) if field != "stage"]
     values = [progress[field] for field in progress_fields]
-    kind, payload, values = redact_run_payload(run, [kind, payload, values])
+    safe_kind, payload, values = redact_run_payload(run, [kind, payload, values])
+    if safe_kind != kind:
+        if is_review_run(run):
+            raise RunConflict(
+                "Review evidence kind conflicts with selected credential material."
+            )
+        if is_analysis_run(run):
+            raise RunConflict(
+                "Analysis evidence kind conflicts with selected credential material."
+            )
+    kind = safe_kind
     if progress is not None:
         progress.update(zip(progress_fields, values))
     previous = run.evidence.filter(operation_id=operation_id).first()
@@ -310,10 +431,47 @@ def validate_success(run, result_url):
     validate_delivery_success(run, result_url)
 
 
-@transaction.atomic
 @sensitive_variables()
 def finish_run(
-    *, runner, run_id, claim_token, status, result_url="", error_summary="", outcome=""
+    *,
+    runner,
+    run_id,
+    claim_token,
+    status,
+    result_url="",
+    error_summary="",
+    outcome="",
+    review_report=None,
+    analysis_report=None,
+):
+    result = {
+        "status": status,
+        "result_url": result_url,
+        "error_summary": error_summary,
+        "outcome": outcome,
+    }
+    run = owned_run(runner, run_id)
+    if is_analysis_run(run):
+        if review_report is not None:
+            raise RunConflict("A private review result requires an owned review run.")
+        from .analysis_evidence import finish_analysis_run
+
+        return finish_analysis_run(runner, run, claim_token, result, analysis_report)
+    if analysis_report is not None or outcome == "analyzed":
+        raise RunConflict("A private analysis result requires an owned analysis run.")
+    if is_review_run(run):
+        from .review_evidence import finish_review_run
+
+        return finish_review_run(runner, run, claim_token, result, review_report)
+    if review_report is not None or outcome == "reviewed":
+        raise RunConflict("A private review result requires an owned review run.")
+    return _finish_run(runner=runner, run_id=run_id, claim_token=claim_token, **result)
+
+
+@transaction.atomic
+@sensitive_variables()
+def _finish_run(
+    *, runner, run_id, claim_token, status, result_url, error_summary, outcome
 ):
     lock_controller(runner)
     run = owned_run(runner, run_id)
@@ -414,6 +572,15 @@ def finish_run(
     )
     if not updated:
         raise RunConflict("Item is not running under this claim.")
+    complete_run(run, status, result_url, error_summary, digest, outcome)
+    if native and run.retry_requested_at:
+        from .native_services import complete_retry
+
+        complete_retry(run)
+    return owned_run(runner, run_id)
+
+
+def complete_run(run, status, result_url, error_summary, digest, outcome):
     run.state = Run.State.COMPLETED
     run.active_slot = None
     run.stage = Run.Stage.FINISHED
@@ -425,11 +592,6 @@ def finish_run(
     run.finish_digest = digest
     run.native_outcome = outcome
     run.save()
-    if native and run.retry_requested_at:
-        from .native_services import complete_retry
-
-        complete_retry(run)
-    return owned_run(runner, run_id)
 
 
 def uuid_field(data, field):

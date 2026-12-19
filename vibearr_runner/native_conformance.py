@@ -202,6 +202,17 @@ def require_factory_capabilities(capabilities, roles, *, browser=False):
     return selected
 
 
+def require_private_review(profile, *, analysis=False):
+    from vibearr_executor.private_review_task import private_isolation_qualified
+
+    checks = profile["qualification"]["checks"]
+    if not private_isolation_qualified(checks, analysis=analysis):
+        workflow = "analysis" if analysis else "review"
+        raise NativeSessionError(
+            f"Qualify the worker's private {workflow} tool restrictions."
+        )
+
+
 def _object(pairs):
     result = {}
     for key, value in pairs:

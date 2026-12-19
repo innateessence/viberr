@@ -7,6 +7,7 @@ from vibearr_executor.artifacts import pack
 from vibearr_executor.contracts import digest, sha256
 from vibearr_executor.integrated_validate import validation_connection
 from vibearr_executor.validation_profile import STDLIB_PROFILE_ID
+from vibearr_runner.analysis_contract import probe_source
 from vibearr_runner.native_validation import CandidateSource
 from vibearr_runner.validation_cli import run_candidate
 
@@ -30,8 +31,32 @@ class ExampleTest(unittest.TestCase):
 """
 
 
+AVERAGE_SOURCE = "def average(values):\n    return sum(values) / len(values)\n"
+AVERAGE_CRASH = {
+    "finding": {
+        "kind": "crash",
+        "path": "metrics.py",
+        "line": 2,
+        "impact": "Computing the average of an empty input interrupts the caller.",
+        "evidence": "The function divides by the number of input values.",
+        "expected": "Handle empty input without an unexpected exception.",
+        "sensitive": False,
+        "probe": {
+            "function": "average",
+            "control": [[1, 2]],
+            "args": [[]],
+            "error": "ZeroDivisionError",
+        },
+    }
+}
+
+
 def verify_case(client, profile, files, expected, diagnostic):
     content = pack({name: (0o644, value) for name, value in files.items()})
+    return verify_archive(client, profile, content, expected, diagnostic)
+
+
+def verify_archive(client, profile, content, expected, diagnostic):
     source = CandidateSource(digest(b"commit\0" + content), digest(content), content)
     report = run_candidate(
         client,
@@ -108,6 +133,41 @@ def main():
             {"tests/README.md": b"The suite has no test modules.\n"},
             "failed",
             b"collected no tests",
+        ),
+        "analysis_reproduced": verify_archive(
+            client,
+            profile,
+            probe_source(AVERAGE_CRASH, AVERAGE_SOURCE),
+            "passed",
+            b"Ran 1 test",
+        ),
+        "analysis_corrected": verify_archive(
+            client,
+            profile,
+            probe_source(
+                AVERAGE_CRASH,
+                "def average(values):\n    return sum(values) / len(values) if values else 0\n",
+            ),
+            "failed",
+            b"No supported calculator formula matches the pinned line.",
+        ),
+        "analysis_nonempty_input": verify_archive(
+            client,
+            profile,
+            probe_source(
+                {
+                    "finding": {
+                        **AVERAGE_CRASH["finding"],
+                        "probe": {
+                            **AVERAGE_CRASH["finding"]["probe"],
+                            "args": [[2, 3]],
+                        },
+                    }
+                },
+                AVERAGE_SOURCE,
+            ),
+            "failed",
+            b"ZeroDivisionError not raised",
         ),
     }
     print(json.dumps(results, sort_keys=True))

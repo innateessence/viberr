@@ -27,7 +27,15 @@ from work_queue.services import (
 from .configuration import configuration_document, project_fork
 from .factory_native import intake_only
 from .models import Run
-from .services import RunConflict, lock_controller, owned_run, verify_active
+from .services import (
+    RunConflict,
+    is_analysis_run,
+    is_review_run,
+    lock_controller,
+    owned_run,
+    verify_active,
+)
+from .settings_models import RunnerSettings
 
 
 def checked(operation):
@@ -107,7 +115,13 @@ def selected_account(run):
 
 
 def lock_scope(run, claim_token, *, reporting=False):
-    document = configuration_document(run.runner)
+    analysis = is_analysis_run(run)
+    document = None
+    if analysis:
+        RunnerSettings.objects.get_or_create(pk=1)
+        RunnerSettings.objects.select_for_update().get(pk=1)
+    else:
+        document = configuration_document(run.runner)
     project_ids = {
         run.item.project_id,
         run.configuration_snapshot.get("project_id", run.item.project_id),
@@ -127,14 +141,16 @@ def lock_scope(run, claim_token, *, reporting=False):
         .filter(pk__in=project_ids)
         .order_by("pk")
     }
-    item = QueueItem.objects.select_for_update().get(pk=run.item_id)
+    item = QueueItem.all_objects.select_for_update().get(pk=run.item_id)
     current = Run.objects.select_for_update().get(pk=run.pk)
-    if item.project_id not in projects:
+    if item.deleted_at or item.project_id not in projects:
         raise RunConflict("Project changed during native authorization.")
     item.project = projects[item.project_id]
     current.item = item
     verify_active(current, claim_token, allow_cancellation=reporting)
     native_policy(current)
+    if document is None:
+        document = configuration_document(run.runner)
     return current, document
 
 
@@ -202,6 +218,10 @@ def pin_context_fork(run, fork):
 
 
 def authorize(run, document=None):
+    if is_review_run(run):
+        raise RunConflict("Private reviews cannot start coding or publication.")
+    if is_analysis_run(run):
+        raise RunConflict("Private analysis cannot start coding or publication.")
     policy = native_policy(run)
     document = document or configuration_document(run.runner)
     if run.configuration_snapshot.get("runner_configuration_id", 1) != document.get(
@@ -219,7 +239,12 @@ def authorize(run, document=None):
         ),
         None,
     )
-    if project is None or project["errors"]:
+    if (
+        project is None
+        or project["errors"]
+        or (project.get("review_prs") or project.get("analyze_project"))
+        and not project.get("fix_issues")
+    ):
         raise RunConflict("Native project configuration is unavailable.")
     if (
         project["project_id"] != run.configuration_snapshot["project_id"]
@@ -299,30 +324,67 @@ def authorize(run, document=None):
 
 
 @transaction.atomic
-def candidates(runner, *, manual_only=False):
+def candidates(
+    runner, *, manual_only=False, include_reviews=False, include_analysis=False
+):
     from .followup_services import followup_wait_reason
 
     lock_controller(runner)
     document = configuration_document(runner)
+    response = {
+        "schema_version": 1,
+        "configuration_revision": document["revision"],
+        "project_ids": [],
+    }
+    if include_reviews:
+        response["review_project_ids"] = []
+    if include_analysis:
+        response["analysis_project_ids"] = []
     if not document["global"]["enabled"] or document["global"]["paused"]:
-        return {
-            "schema_version": 1,
-            "configuration_revision": document["revision"],
-            "project_ids": [],
-        }
+        return response
     valid = {
         entry["project_id"]: entry
         for entry in document["projects"]
-        if not entry["errors"]
+        if entry["native_dispatch_available"] and not entry["errors"]
     }
+    review_projects = (
+        {
+            entry["project_id"]
+            for entry in document["projects"]
+            if entry["review_dispatch_available"]
+        }
+        if include_reviews
+        else set()
+    )
+    analysis_projects = (
+        {
+            entry["project_id"]
+            for entry in document["projects"]
+            if entry["analysis_dispatch_available"]
+        }
+        if include_analysis
+        else set()
+    )
     eligible = claimable_items(
         native=True,
         project_ids=valid,
         manual_only=manual_only,
+        review_project_ids=review_projects,
+        analysis_project_ids=analysis_projects,
     )
     project_ids = {}
+    review_project_ids = {}
+    analysis_project_ids = {}
     for item in eligible.select_related("project").iterator():
-        if item.project_id in project_ids:
+        if item.source == QueueItem.Source.PULL:
+            if len(review_project_ids) < 1000:
+                review_project_ids[item.project_id] = None
+            continue
+        if item.source == QueueItem.Source.ANALYSIS:
+            if len(analysis_project_ids) < 1000:
+                analysis_project_ids[item.project_id] = None
+            continue
+        if item.project_id in project_ids or len(project_ids) == 1000:
             continue
         if item.followup and followup_wait_reason(
             item,
@@ -333,13 +395,12 @@ def candidates(runner, *, manual_only=False):
         ):
             continue
         project_ids[item.project_id] = None
-        if len(project_ids) == 1000:
-            break
-    return {
-        "schema_version": 1,
-        "configuration_revision": document["revision"],
-        "project_ids": list(project_ids),
-    }
+    response["project_ids"] = list(project_ids)
+    if include_reviews:
+        response["review_project_ids"] = list(review_project_ids)
+    if include_analysis:
+        response["analysis_project_ids"] = list(analysis_project_ids)
+    return response
 
 
 @transaction.atomic
@@ -350,6 +411,18 @@ def update_status(*, runner, run_id, claim_token, data):
     verify_active(run, claim_token, allow_cancellation=True)
     native_policy(run)
     value = contract.status_document(**data)
+    if is_review_run(run) and (
+        value["stage"] not in {"claimed", "review", "waiting"}
+        or value["repair_count"] != 0
+        or value["validation_status"] != "not_started"
+    ):
+        raise RunConflict(
+            "Private reviews cannot enter coding stages or count repair attempts."
+        )
+    if is_analysis_run(run):
+        from .analysis_evidence import validate_status
+
+        validate_status(run, value)
     value = redact_run_payload(run, value)
     contract.status_document(**value)
     previous = run.native_status
@@ -1363,13 +1436,32 @@ def require_termination(run):
 def bind_artifact(run, claim_token, kind, value, operation_id=None):
     contract.validate_native_artifact(kind, value)
     run, document = lock_scope(run, claim_token, reporting=kind != "native_intent")
-    if kind == "native_intent":
+    if is_analysis_run(run):
+        from .analysis_evidence import bind_artifact as bind_analysis_artifact
+
+        bind_analysis_artifact(run, document, kind, value)
+    elif is_review_run(run):
+        from .review_evidence import bind_agent, bind_intent, bind_termination
+
+        if kind == "native_intent":
+            bind_intent(run, document, value)
+        elif kind == "native_agent":
+            bind_agent(run, value)
+        elif kind == "native_termination":
+            bind_termination(run, value)
+        else:
+            raise RunConflict(
+                "Private reviews accept only reviewer operation evidence."
+            )
+    elif kind == "native_intent":
         from .factory_delivery import validate_delivery_policy
 
         validate_delivery_policy(run, value)
         authorize(run, document)
         validate_intent_binding(run, value, operation_id)
     elif kind == "native_agent":
+        if "report_digest" in value:
+            raise RunConflict("Only private workflows can bind a report digest.")
         validate_agent_binding(run, value)
     elif kind == "native_workspace":
         authorize_fork(run, document)

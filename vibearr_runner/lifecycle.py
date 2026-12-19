@@ -14,6 +14,9 @@ class Lifecycle:
         self.workspaces = workspace_manager or WorkspaceManager(
             journal.directory / "workspaces"
         )
+        self.claim_project_ids: list[int] = []
+        self.claim_review_project_ids: list[int] = []
+        self.claim_analysis_project_ids: list[int] = []
         self.claim_manual_only = False
 
     def native_engine(self):
@@ -34,6 +37,8 @@ class Lifecycle:
                 configuration, state, dispatch_checkpoint=dispatch_checkpoint
             )
             self.claim_project_ids = engine.ready_projects
+            self.claim_review_project_ids = engine.preflight.review_projects
+            self.claim_analysis_project_ids = engine.preflight.analysis_projects
             self.claim_manual_only = engine.preflight.manual_only
             return allowed
         except (ImportError, OSError, ValueError) as exc:
@@ -63,6 +68,6 @@ class Lifecycle:
             engine = self.native_engine()
         except (ImportError, OSError, ValueError):
             raise ReconciliationRequired(
-                "Native task dispatch requires configured isolated executor and validation profiles."
+                "Native task dispatch requires a configured isolated executor."
             ) from None
         return engine.step(state)

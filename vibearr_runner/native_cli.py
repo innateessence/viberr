@@ -218,6 +218,16 @@ class NativeCLIAdapter:
             if factory_role not in FACTORY_ROLES:
                 raise NativeSessionError("Unknown native factory role.")
             value["factory_role"] = factory_role
+        if factory_role == "reviewer-code":
+            from vibearr_executor.private_review_task import (
+                ANALYSIS_PROMPT,
+                REVIEW_PROMPT,
+            )
+
+            if prompt == REVIEW_PROMPT:
+                value["private_review"] = True
+            elif prompt == ANALYSIS_PROMPT:
+                value["private_analysis"] = True
         if browser_capture is not None:
             from .native_conformance import validate_browser_capture
 

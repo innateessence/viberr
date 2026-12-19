@@ -1,0 +1,8 @@
+{% if run.review.report %}
+  {% with findings=run.review.report.findings %}{% if findings %}{{ findings|length }} finding{{ findings|length|pluralize }}{% else %}No findings{% endif %}{% endwith %}
+{% elif run.native_outcome == 'canceled' %}Canceled
+{% elif run.result_status == 'failed' %}Failed
+{% elif run.result_status == 'succeeded' %}Report unavailable
+{% elif run.state == 'active' %}In progress
+{% else %}{{ run.get_state_display }}
+{% endif %}
