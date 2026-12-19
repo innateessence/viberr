@@ -40,6 +40,34 @@ class NativeReadTests(unittest.TestCase):
                     read(restarted, "GET repository", operation)
         self.assertEqual(operation.call_count, 3)
 
+    def test_reconciliation_cooldown_survives_an_interrupted_third_attempt(self):
+        operation = Mock(
+            side_effect=[
+                DeliveryReadUnavailable("DNS"),
+                DeliveryReadUnavailable("DNS"),
+                KeyboardInterrupt,
+                "observed",
+            ]
+        )
+        for now, error in (
+            (100, NativeReadWait),
+            (101, NativeReadWait),
+            (103, KeyboardInterrupt),
+            (162, NativeReadWait),
+        ):
+            with (
+                patch("vibearr_runner.native_reads.time.time", return_value=now),
+                self.assertRaises(error),
+            ):
+                read(self.host, "dispatched follow-up ref", operation, cooldown=60)
+        self.assertEqual(operation.call_count, 3)
+        with patch("vibearr_runner.native_reads.time.time", return_value=163):
+            self.assertEqual(
+                read(self.host, "dispatched follow-up ref", operation, cooldown=60),
+                "observed",
+            )
+        self.assertEqual(self.host.native["transport_reads"], {})
+
     def test_success_after_transient_failure_clears_only_that_read(self):
         operation = Mock(side_effect=[DeliveryReadUnavailable("DNS"), {"id": 17}])
         with patch("vibearr_runner.native_reads.time.time", return_value=100):

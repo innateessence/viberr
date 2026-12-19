@@ -175,7 +175,7 @@ class RecoveryCoordinator:
                 )
                 self.check_shutdown()
                 self.client.gate_report(decision.data())
-                if not decision.allowed:
+                if not decision.allowed or not self.gates.current(decision):
                     raise ReconciliationRequired(
                         "Pending claim retry is blocked by current processing gates."
                     ) from None

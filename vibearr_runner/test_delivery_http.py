@@ -58,7 +58,9 @@ class DeliveryHTTPTests(unittest.TestCase):
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(thread.join, 5)
@@ -154,6 +156,32 @@ class DeliveryHTTPTests(unittest.TestCase):
         with self.assertRaises(DeliveryError):
             self.client.find("example/repo", "vibearr/task", "main", "a" * 40)
         self.assertEqual(len(self.requests), 1)
+
+    def test_paginated_read_returns_provider_links_without_following_them(self):
+        link = '<https://api.github.com/repositories/7/issues?page=2>; rel="next"'
+        self.responses.append((200, b"[]", {"Link": link}))
+        self.assertEqual(
+            self.client.request(
+                "GET",
+                "/repos/example/repo/issues?state=all&page=1",
+                include_pagination=True,
+            ),
+            ([], (link,)),
+        )
+        self.assertEqual(len(self.requests), 1)
+
+    def test_paginated_read_rejects_partial_http_responses(self):
+        for status, headers in (
+            (206, {}),
+            (200, {"Content-Range": "items 1-1/3"}),
+            (200, {"Content-Length": "8"}),
+        ):
+            with self.subTest(status=status, headers=headers):
+                self.responses.append((status, b"[]", headers))
+                with self.assertRaises(DeliveryError):
+                    self.client.request(
+                        "GET", "/repos/example/repo/issues", include_pagination=True
+                    )
 
     def test_mutation_server_error_requires_reconciliation(self):
         self.responses.append((503, b"{}", {}))

@@ -1,11 +1,19 @@
 # Four-container runtime
 
 Vibearr has four persistent services: `app`, `postgres`, `runner` and `worker`.
-The app supervises Django and durable PostgreSQL issue-import jobs. PostgreSQL
-owns application data. The trusted runner owns the controller journal, schedules,
-publication credentials, subscription logins and scoped network mediation. One
-worker sequences setup, coding/reviewer roles, validation and disposable test
-database/application/browser processes.
+The app supervises Django and durable PostgreSQL jobs for GitHub issue and PR
+discovery and scheduled base-branch scans. PostgreSQL owns application data.
+The trusted runner owns the controller journal, execution scheduling, publication
+credentials, subscription logins and scoped network mediation. One worker sequences
+setup, coding and reviewer roles, validation and disposable test database,
+application and browser processes.
+
+Issue fixes, incoming PR reviews and project analysis share the same queue and
+single active task slot. The app builds Projects from saved discovery, queue and
+run records. Private PR reviews and analysis use pinned, read-only source. The
+trusted runner handles eligible GitHub posts when the project authorizes them,
+using publication credentials selected separately from discovery and source reads.
+[Runner credential boundary](runner-credentials.md).
 
 Runtime services receive no Docker daemon, host namespaces or host checkout/home
 mounts. Images are immutable, root filesystems are read-only, and writable state

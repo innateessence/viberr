@@ -202,6 +202,17 @@ def require_factory_capabilities(capabilities, roles, *, browser=False):
     return selected
 
 
+def require_private_review(profile, *, analysis=False):
+    from vibearr_executor.private_review_task import private_isolation_qualified
+
+    checks = profile["qualification"]["checks"]
+    if not private_isolation_qualified(checks, analysis=analysis):
+        workflow = "analysis" if analysis else "review"
+        raise NativeSessionError(
+            f"Qualify the worker's private {workflow} tool restrictions."
+        )
+
+
 def _object(pairs):
     result = {}
     for key, value in pairs:
@@ -426,7 +437,7 @@ class FactoryNativeAdapter:
     def reconcile(self, session):
         return self.inspect(session)
 
-    def start(self, session):
+    def start(self, session, *, before_start=None):
         observed = self.reconcile(session)
         if observed["state"] == "unknown":
             raise NativeSessionError(
@@ -434,7 +445,8 @@ class FactoryNativeAdapter:
             )
         if observed["state"] != "not-started":
             return observed
-        self.adapter.start(session)
+        if self.adapter.start(session, before_start=before_start) is None:
+            return None
         return self.inspect(session)
 
     def cancel(self, session):

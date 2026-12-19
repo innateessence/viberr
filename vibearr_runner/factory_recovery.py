@@ -27,7 +27,11 @@ class FactoryRecovery:
             controls["task_timeout_seconds"],
             stages,
         )
-        self.limit = repair_limit(native.snapshot, native.policy.repair_limit)
+        self.limit = (
+            0
+            if "followup" in native.snapshot
+            else repair_limit(native.snapshot, native.policy.repair_limit)
+        )
         frozen = {
             "repair_limit": self.limit,
             "deadline": native.native["deadline"],
@@ -143,7 +147,7 @@ class FactoryRecovery:
         self.native.save()
         return value
 
-    def before_dispatch(self, operation_id):
+    def before_dispatch(self, operation_id, *, start_issue_branch=False):
         record = self._operation(operation_id)
         if record["state"] == "exited":
             raise ReconciliationRequired(
@@ -155,8 +159,6 @@ class FactoryRecovery:
             raise ReconciliationRequired(
                 "Reconcile the original dispatch before retrying it."
             )
-        if not self.native.checkpoint(force_source=True):
-            return False
         frozen = record["binding"]
         if self._binding(frozen["role"], operation_id, frozen["binding"]) != frozen:
             raise ReconciliationRequired("Frozen role input changed before dispatch.")
@@ -181,6 +183,12 @@ class FactoryRecovery:
         }
         if record.get("session") not in (None, selected):
             raise ReconciliationRequired("Prepared factory session identity changed.")
+        if not self.native.model_dispatch_checkpoint(
+            record["deadline"], start_issue_branch=start_issue_branch
+        ):
+            return False
+        if self.clock() >= datetime.fromisoformat(record["deadline"]).timestamp():
+            raise BudgetExceeded("Factory role deadline is exhausted.")
         record["session"] = selected
         if record["dispatched_at"] is None:
             record["dispatched_at"] = self.clock()
@@ -218,10 +226,11 @@ class FactoryRecovery:
         expected = {
             "operation_id": operation_id,
             "run_id": self.native.run_id,
-            "state": "not-started",
             "manifest_digest": digest(record["session"]["manifest"]),
         }
-        if any(receipt.get(key) != value for key, value in expected.items()):
+        if receipt.get("state") not in {"prepared", "not-started"} or any(
+            receipt.get(key) != value for key, value in expected.items()
+        ):
             raise ReconciliationRequired(
                 "Original factory dispatch lacks matching not-started proof."
             )

@@ -1,3 +1,4 @@
+from functools import lru_cache
 import json
 import random
 import struct
@@ -19,6 +20,7 @@ from vibearr_runner.browser_receipts import (
 )
 
 
+@lru_cache(maxsize=2)
 def fixture_png(*, reverse=False, width=1440, height=1000):
     def chunk(kind, payload):
         return (

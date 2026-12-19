@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import threading
@@ -22,11 +23,18 @@ from .contracts import Conflict, Manifest, Rejected, canonical, digest, identifi
 from .control_token import read_control_token
 from .dependency_gateway import DependencyGateway
 from .local_database import LocalDatabase
+from .private_review_task import (
+    ROLE,
+    private_isolation_qualified,
+    private_stdin,
+    private_workflow,
+)
 from .runtime import durable
 from .server import Handler
 from .slot_http import SlotServer
 from .slot_network import configure
 from .slots import PreparationCancellation, SlotRuntime
+from .validation_profile import STDLIB_ARGV, STDLIB_PROFILE_ID, ValidationProfile
 
 
 MAX_BROWSER = 16 * 1024 * 1024
@@ -84,6 +92,7 @@ class CompactWorkerRuntime(SlotRuntime):
         }
 
     def capabilities(self):
+        self.sweep_abandoned_uploads()
         identity = self.execution_identity()
         path = self.directory / "compact-qualification.json"
         report = json.loads(path.read_bytes()) if path.exists() else {}
@@ -140,27 +149,76 @@ class CompactWorkerRuntime(SlotRuntime):
 
     def prepare(self, data):
         operation_id = identifier(data.get("operation_id"))
-        if "manifest" in self.record(operation_id):
+        with self.lock:
+            if "manifest" in self.record(operation_id):
+                return super().prepare(data)
+            profile = self.profile_for(data)
+            if profile is not None and profile.argv == STDLIB_ARGV:
+                self.check_stdlib_context(Manifest.parse(data, profile), profile)
+            if profile is not None and profile.phase == "agent":
+                Manifest.parse(data, profile)
+                try:
+                    document = self.context({"manifest": data})
+                except (FileNotFoundError, ValueError):
+                    raise Rejected("Upload the bound worker context first.") from None
+                role = (
+                    profile.profile_id.removeprefix("factory-")
+                    if profile.profile_id.startswith("factory-")
+                    else None
+                )
+                probe = (
+                    self.qualifying
+                    and operation_id == self.probe_operation
+                    and profile is self.probe_profile
+                )
+                if (
+                    role is not None
+                    and not probe
+                    and document.get("factory_role") != role
+                ):
+                    raise Rejected("Factory role differs from its registered profile.")
+                workflow = private_workflow(document, role)
+                if workflow is not None:
+                    try:
+                        private_stdin(self.artifacts / data["source_digest"], workflow)
+                    except FileNotFoundError:
+                        raise Rejected(
+                            f"Upload the bound private {workflow} source first."
+                        ) from None
             return super().prepare(data)
-        profile = self.profile_for(data)
-        if profile is not None and profile.profile_id.startswith("factory-"):
-            Manifest.parse(data, profile)
-            document = json.loads(
-                (self.artifacts / data["context_digest"]).read_bytes()
+
+    def check_stdlib_context(self, manifest, profile):
+        selected = ValidationProfile.parse(self.validation_profile).for_recipe(
+            STDLIB_PROFILE_ID
+        )
+        if profile not in selected.executor_profiles():
+            raise Rejected(
+                "The standard-library check differs from the installed profile."
             )
-            role = profile.profile_id.removeprefix("factory-")
-            probe = (
-                self.qualifying
-                and operation_id == self.probe_operation
-                and profile is self.probe_profile
+        try:
+            document = self.context({"manifest": manifest.data()})
+        except (FileNotFoundError, ValueError):
+            raise Rejected(
+                "Upload the bound standard-library validation context first."
+            ) from None
+        tree = document.get("tree_sha")
+        if (
+            not isinstance(tree, str)
+            or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", tree)
+            or canonical(document)
+            != canonical(
+                {
+                    "schema_version": 1,
+                    "kind": "validation",
+                    "tree_sha": tree,
+                    "source_digest": manifest.source_digest,
+                    "validation_profile_digest": selected.digest,
+                }
             )
-            if (
-                not isinstance(document, dict)
-                or not probe
-                and document.get("factory_role") != role
-            ):
-                raise Rejected("Factory role differs from its registered profile.")
-        return super().prepare(data)
+        ):
+            raise Rejected(
+                "The validation context differs from the installed recipe or its source."
+            )
 
     def supply_secret(self, operation_id, secret):
         if self.qualifying and operation_id == self.probe_operation:
@@ -217,10 +275,28 @@ class CompactWorkerRuntime(SlotRuntime):
 
     def start(self, operation_id):
         with self.lock:
-            if self.record(operation_id)["state"] != "prepared":
+            record = self.record(operation_id)
+            if record["state"] != "prepared":
                 return super().start(operation_id)
             if self.active or self.fenced:
                 raise Conflict("Worker phase is active or fenced.")
+            if record["manifest"]["profile_id"] == "factory-" + ROLE:
+                workflow = private_workflow(self.context(record), ROLE)
+                if workflow is not None and not (
+                    self.qualifying and operation_id == self.probe_operation
+                ):
+                    from .compact_role_qualification import qualified_roles
+
+                    roles = qualified_roles(self, self.execution_identity())
+                    checks = (
+                        roles.get(ROLE, {}).get("qualification", {}).get("checks", {})
+                    )
+                    if not private_isolation_qualified(
+                        checks, analysis=workflow == "analysis"
+                    ):
+                        raise Rejected(
+                            f"Qualify private {workflow} isolation on this worker boot."
+                        )
             self.pending_operation = operation_id
             return super().start(operation_id)
 
@@ -232,7 +308,7 @@ class CompactWorkerRuntime(SlotRuntime):
         )
 
     def database_creation_allowed(self, operation_id):
-        from .validation_profile import TASK_ARGV, ValidationProfile
+        from .validation_profile import TASK_ARGV
 
         if self.qualifying or self.validation_profile is None:
             return False

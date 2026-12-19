@@ -832,6 +832,7 @@ class NativeFactoryEngineTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         fixture = self.fixture
         criterion_ids = [entry["id"] for entry in CRITERIA]
+        self.criterion_ids = criterion_ids
 
         class BuildReviewExecutor(RoleExecutor):
             mutate_reviewer = False
@@ -920,6 +921,95 @@ class NativeFactoryEngineTests(unittest.TestCase):
                 "factory-"
             )
         ]
+
+    def enable_followup(self):
+        fixture = self.fixture
+        workspace = fixture.workspace
+        checkout = workspace.checkout
+        git(
+            [
+                "-c",
+                "user.name=vibearr",
+                "-c",
+                "user.email=runner@localhost",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Original tested change",
+            ],
+            checkout,
+        )
+        head = git(["rev-parse", "HEAD"], checkout)
+        fixture.state["run"]["run"]["configuration_snapshot"]["followup"] = {
+            "run_id": str(uuid4()),
+            "owner_id": 1,
+            "pull_number": 19,
+            "event": {"kind": "review", "id": 33, "attempt": 1, "digest": "a" * 64},
+            "workspace": {
+                "repository_id": 17,
+                "repository": "owner/repo",
+                "branch": workspace.branch_name,
+                "base_branch": workspace.resolved_base_branch,
+                "base_revision": workspace.base_revision,
+                "tree_sha": git(["rev-parse", "HEAD^{tree}"], checkout),
+                "commit_sha": head,
+            },
+        }
+        criterion = {
+            "id": "followup",
+            "description": "Address the current pull request feedback and preserve the original task's accepted behavior.",
+        }
+        self.criterion_ids.append(criterion["id"])
+        for role in ("intake", "specification"):
+            fixture.executor.results[role]["criteria"].append(criterion)
+        patcher = patch(
+            "vibearr_runner.native_lifecycle.NativeLifecycle.verify_followup",
+            return_value="Add a regression case.",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return head
+
+    def test_followup_runs_validation_and_required_reviews_before_delivery(self):
+        head = self.enable_followup()
+        self.fixture.executor.results["intake"]["surfaces"] = ["security"]
+        self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")
+        self.assertEqual(
+            self.roles(),
+            [
+                "intake",
+                "specification",
+                "build",
+                "reviewer-code",
+                "reviewer-security",
+                "decision",
+            ],
+        )
+        native = self.fixture.state["native"]
+        self.assertEqual(native["factory"]["round"], 1)
+        self.assertEqual(native["agent"]["request"]["source_commit"], head)
+        self.assertEqual(
+            native["factory"]["artifacts"]["checks:1"]["document"]["payload"]["state"],
+            "passed",
+        )
+
+    def test_followup_failed_checks_end_without_a_second_build(self):
+        self.enable_followup()
+        self.fixture.executor.validation_failures = 1
+        self.advance(lambda: bool(self.fixture.queue.finishes))
+        self.assertEqual(self.roles(), ["intake", "specification", "build"])
+        self.assertEqual(self.fixture.state["native"]["factory"]["round"], 1)
+        self.assertEqual(self.fixture.queue.finishes[0]["outcome"], "failed")
+
+    def test_followup_required_review_changes_end_without_a_second_build(self):
+        self.enable_followup()
+        self.fixture.executor.changes_once = True
+        self.advance(lambda: bool(self.fixture.queue.finishes))
+        self.assertEqual(
+            self.roles(), ["intake", "specification", "build", "reviewer-code"]
+        )
+        self.assertEqual(self.fixture.state["native"]["factory"]["round"], 1)
+        self.assertEqual(self.fixture.queue.finishes[0]["outcome"], "failed")
 
     def test_actual_role_engine_imports_checks_reviews_then_decides(self):
         self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")

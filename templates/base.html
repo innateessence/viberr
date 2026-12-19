@@ -34,6 +34,7 @@
       <span class="nav-group">Workspace</span>
       <a href="{% url 'home' %}"{% block projects_current %}{% endblock %}>{% include "_icon.html" with name="projects" %}Projects</a>
       <a href="{% url 'index' %}"{% block queue_current %}{% endblock %}>{% include "_icon.html" with name="queue" %}Queue</a>
+      <a href="{% url 'findings' %}"{% block findings_current %}{% endblock %}>{% include "_icon.html" with name="findings" %}Findings</a>
       <a href="{% url 'runner_activity' %}"{% block activity_current %}{% endblock %}>{% include "_icon.html" with name="activity" %}Activity</a>
       <a href="{% url 'runner_plan_history' %}"{% block history_current %}{% endblock %}>{% include "_icon.html" with name="history" %}History</a>
       <span class="nav-group">Configuration</span>
