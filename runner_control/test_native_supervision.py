@@ -1,8 +1,10 @@
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import asdict, replace
 import json
 import shutil
 from unittest import skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
@@ -11,6 +13,7 @@ from django.urls import reverse
 from vibearr_runner.test_native_delivery import GitHub, Transport
 from vibearr_runner import test_native_lifecycle as lifecycle_fixture
 from credentials.test_models import TEST_KEY
+from projects.models import Project
 from vibearr_runner.client import (
     APIError,
     AmbiguousRequest,
@@ -25,6 +28,10 @@ from vibearr_runner.recovery import ReconciliationRequired
 from vibearr_runner.workspaces import git
 
 from .api import response_data
+from .configuration import configuration_document
+from .models import Run
+from .publication_observations import observe_run
+from .test_factory_delivery import Provider
 from .test_native_protocol import NativeProtocolMixin
 
 
@@ -72,7 +79,7 @@ class NativeSupervisionTests(NativeProtocolMixin, TestCase):
         self.state["run"] = response_data(self.run, include_claim=True)
         self.state["runner_id"] = self.runner.pk
         self.host.client = APIBridge(self.client)
-        self.host.workspaces.prepare = lambda *args: self.workspace
+        self.host.workspaces.prepare = lambda *args, **kwargs: self.workspace
         observation = {
             "repository_id": 123,
             "owner_id": 456,
@@ -89,7 +96,15 @@ class NativeSupervisionTests(NativeProtocolMixin, TestCase):
         self.addCleanup(open_pulls.stop)
         native_repository = patch(
             "vibearr_runner.native_github.NativeGitHub.repository",
-            return_value=(observation, {}),
+            return_value=(
+                {
+                    **observation,
+                    "repository": self.item.repository_url.removeprefix(
+                        "https://github.com/"
+                    ).removesuffix(".git"),
+                },
+                {},
+            ),
         )
         native_repository.start()
         self.addCleanup(native_repository.stop)
@@ -137,6 +152,124 @@ class NativeSupervisionTests(NativeProtocolMixin, TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Native session")
         self.assertNotContains(response, "Every command still requires")
+
+    def test_supervisor_updates_the_previous_tested_pull_through_machine_api(self):
+        self.run_to("delivery")
+        github, transport = self.publication_clients()
+        with patch.object(NativeDelivery, "clients", return_value=(github, transport)):
+            for _ in range(4):
+                self.engine().step(self.state)
+        prior = self.run.evidence.get(kind="verified_delivery").payload
+        self.assertEqual(github.creates, 1)
+        workspace = prior["workspace"]
+        pull = prior["delivery"]["pull_request"]
+        Project.objects.filter(pk=self.project.pk).update(
+            monitored=True, fix_issues=True
+        )
+        provider = Provider(workspace, pull)
+        provider.raw.update(
+            draft=False,
+            url=f"https://api.github.com/repos/{workspace['repository']}/pulls/{pull['number']}",
+        )
+        provider.raw["base"]["sha"] = workspace["base_revision"]
+        for side in ("base", "head"):
+            provider.raw[side]["repo"]["owner"] = {"id": provider.owner_id}
+        event = {"kind": "review", "id": 22, "attempt": 1, "digest": "9" * 64}
+        diagnostic = "Adjust the answer and keep the check passing."
+        with (
+            patch(
+                "runner_control.publication_observations.MergeGitHub",
+                return_value=provider,
+            ),
+            patch(
+                "runner_control.publication_observations.feedback_events",
+                return_value=[(event, diagnostic)],
+            ),
+        ):
+            self.assertEqual(observe_run(self.run.pk)["status"], "awaiting_review")
+        repair_id = uuid4()
+        run = self.host.client.request(
+            "POST",
+            reverse("runner_claim"),
+            {
+                "run_id": str(repair_id),
+                "configuration_revision": configuration_document(self.runner)[
+                    "revision"
+                ],
+            },
+        )
+        self.assertEqual(
+            run["run"]["configuration_snapshot"]["followup"]["workspace"], workspace
+        )
+        repair = replace(
+            self.workspace,
+            workspace_id=str(repair_id),
+            directory=self.workspace.directory.parent / str(repair_id),
+        )
+        repair.directory.mkdir(mode=0o700)
+        git(
+            [
+                "clone",
+                "--no-hardlinks",
+                "--branch",
+                self.workspace.branch_name,
+                str(self.workspace.checkout),
+                str(repair.checkout),
+            ],
+            local=True,
+        )
+        (repair.directory / "workspace.json").write_text(
+            json.dumps({**asdict(repair), "directory": str(repair.directory)})
+        )
+
+        def prepare(run_id, item, *, followup, fetch_followup):
+            self.assertEqual(run_id, str(repair_id))
+            self.assertEqual(item["branch_name"], workspace["branch"])
+            self.assertEqual(followup, workspace)
+            self.assertEqual(
+                git(["rev-parse", "HEAD"], repair.checkout), workspace["commit_sha"]
+            )
+            return repair
+
+        def read_pull(repository, number):
+            self.assertEqual(
+                (repository, number), (workspace["repository"], pull["number"])
+            )
+            raw = deepcopy(provider.raw)
+            raw["head"]["sha"] = transport.remote
+            return raw
+
+        self.host.workspaces.prepare = prepare
+        self.state = {
+            "version": 1,
+            "operation": None,
+            "runner_id": self.runner.pk,
+            "run": run,
+        }
+        self.journal.save(self.state)
+        with (
+            patch(
+                "vibearr_runner.followup.require_feedback", return_value=diagnostic
+            ) as verify_feedback,
+            patch.object(NativeDelivery, "clients", return_value=(github, transport)),
+            patch.object(github, "pull", side_effect=read_pull),
+        ):
+            self.run_to("delivery")
+            for _ in range(4):
+                self.engine().step(self.state)
+        self.assertGreaterEqual(verify_feedback.call_count, 2)
+        saved = Run.objects.get(pk=repair_id)
+        self.assertEqual(saved.native_outcome, "delivered")
+        self.assertEqual(saved.result_url, pull["url"])
+        self.assertEqual(github.creates, 1)
+        self.assertEqual(transport.pushes, 2)
+        self.assertEqual(
+            git(["rev-parse", "HEAD^"], repair.checkout), workspace["commit_sha"]
+        )
+        self.assertNotIn(diagnostic, repr(saved.configuration_snapshot))
+        self.assertNotIn(
+            diagnostic, repr(list(saved.evidence.values_list("payload", flat=True)))
+        )
 
     def test_restart_after_lost_finish_response_reuses_frozen_termination(self):
         self.run_to("delivery")

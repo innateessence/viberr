@@ -7,7 +7,8 @@ import re
 from urllib.parse import quote, urlencode
 
 from .delivery import DeliveryError
-from .native_github import NativeGitHub, native_pull
+from .native_github import NativeGitHub, native_pull, pull_repository_matches
+from .native_contract import positive, validate_fork
 
 
 class MergeWait(Exception):
@@ -32,16 +33,24 @@ def observed(operation):
 
 
 @observed
-def exact_pull(raw, workspace, number):
-    normalized = dict(raw)
-    normalized["state"] = "open"
+def exact_pull(raw, workspace, number, *, upstream_owner_id=None):
+    fork = workspace.get("fork")
+    if "fork" in workspace:
+        validate_fork(
+            fork,
+            upstream_id=workspace["repository_id"],
+            upstream_repository=workspace["repository"],
+        )
     pull = native_pull(
-        normalized,
+        raw,
         workspace["repository_id"],
         workspace["repository"],
         workspace["branch"],
         workspace["base_branch"],
         workspace["commit_sha"],
+        allow_closed=True,
+        fork=fork,
+        upstream_owner_id=upstream_owner_id,
     )
     if pull["number"] != number:
         raise DeliveryError("Provider returned a different pull request.")
@@ -49,8 +58,8 @@ def exact_pull(raw, workspace, number):
 
 
 @observed
-def merged_observation(raw, workspace, number):
-    exact_pull(raw, workspace, number)
+def merged_observation(raw, workspace, number, *, upstream_owner_id=None):
+    exact_pull(raw, workspace, number, upstream_owner_id=upstream_owner_id)
     if raw.get("merged") is not True:
         return None
     merge_sha = raw.get("merge_commit_sha")
@@ -131,7 +140,7 @@ class MergeGitHub(NativeGitHub):
         return value
 
     @observed
-    def checks(self, workspace, pull_number, profile):
+    def checks(self, workspace, pull_number, profile, *, upstream_owner_id=None):
         repository = workspace["repository"]
         head = workspace["commit_sha"]
         runs = self.pages(
@@ -158,7 +167,13 @@ class MergeGitHub(NativeGitHub):
                 raise MergeWait("Trusted workflow has no exact-head run.")
             latest = max(workflow_runs, key=lambda value: value.get("id", 0))
             suite = latest.get("check_suite_id")
-            self.workflow_binding(latest, configured, workspace, pull_number)
+            self.workflow_binding(
+                latest,
+                configured,
+                workspace,
+                pull_number,
+                upstream_owner_id=upstream_owner_id,
+            )
             current = [
                 value
                 for value in matches
@@ -220,13 +235,38 @@ class MergeGitHub(NativeGitHub):
         return observed
 
     @observed
-    def workflow_binding(self, raw, configured, workspace, number):
+    def workflow_binding(
+        self, raw, configured, workspace, number, *, upstream_owner_id=None
+    ):
+        fork = workspace.get("fork")
+        if "fork" in workspace:
+            positive(upstream_owner_id)
+            validate_fork(
+                fork,
+                upstream_id=workspace["repository_id"],
+                upstream_repository=workspace["repository"],
+            )
+        head_id = workspace["repository_id"] if fork is None else fork["repository_id"]
+        if fork is not None and (
+            not pull_repository_matches(
+                raw["head_repository"], head_id, fork["repository"], fork["owner_id"]
+            )
+            or not pull_repository_matches(
+                raw["repository"],
+                workspace["repository_id"],
+                workspace["repository"],
+                upstream_owner_id,
+            )
+        ):
+            raise DeliveryError(
+                "Workflow repository identities differ from the trusted candidate."
+            )
         if (
             raw.get("workflow_id") != configured["workflow_id"]
             or raw.get("path") != configured["workflow_path"]
             or raw.get("event") != "pull_request"
             or raw.get("head_sha") != workspace["commit_sha"]
-            or raw.get("head_repository", {}).get("id") != workspace["repository_id"]
+            or raw.get("head_repository", {}).get("id") != head_id
         ):
             raise DeliveryError(
                 "Workflow provenance differs from the trusted candidate."
@@ -236,14 +276,19 @@ class MergeGitHub(NativeGitHub):
         if len(matches) != 1:
             raise DeliveryError("Workflow run is not associated with the expected PR.")
         pull = matches[0]
-        for key, ref, sha in (
-            ("base", workspace["base_branch"], workspace["base_revision"]),
-            ("head", workspace["branch"], workspace["commit_sha"]),
+        for key, ref, sha, repository_id in (
+            (
+                "base",
+                workspace["base_branch"],
+                workspace["base_revision"],
+                workspace["repository_id"],
+            ),
+            ("head", workspace["branch"], workspace["commit_sha"], head_id),
         ):
             value = pull.get(key, {})
             if (
                 value.get("ref") != ref
                 or value.get("sha") != sha
-                or value.get("repo", {}).get("id") != workspace["repository_id"]
+                or value.get("repo", {}).get("id") != repository_id
             ):
                 raise MergeRepair("Workflow tested a different base/head pair.")

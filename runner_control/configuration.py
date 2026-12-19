@@ -6,9 +6,13 @@ from dataclasses import replace
 from django.core.exceptions import ValidationError
 from django.forms.models import model_to_dict
 from django.db import transaction
+from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential
+from credentials.redaction import redact_selected_payload
 from projects.models import Project, ValidationChecks
+from projects.validators import normalize_fork_url
+from vibearr_runner.native_contract import NativeContractError, validate_fork
 from vibearr_runner.policy import ExecutionPolicy
 from vibearr_runner.native_evidence import native_evidence_contract
 from vibearr_executor import (
@@ -22,7 +26,37 @@ from .factory_configuration import effective_factory_configuration, factory_defa
 
 
 SCHEMA_VERSION = 1
+REVIEW_EFFECTIVE_FIELDS = (
+    "implementation_backend",
+    "implementation_model",
+    "implementation_credential_id",
+    "issue_credential_id",
+)
+REVIEW_CONTROL_FIELDS = (
+    "enabled",
+    "paused",
+    "polling_interval_seconds",
+    "tasks_per_window",
+    "task_timeout_seconds",
+    "implementation_timeout_seconds",
+    "reserve_enabled",
+    "minimum_remaining_usage_percent",
+    "workspace_retention_days",
+    "plan_retention_days",
+    "log_retention_days",
+    "schedule_id",
+    "schedule_mode",
+    "timezone",
+    "windows",
+    "token_budget_id",
+    "token_budget",
+)
 UNSUPPORTED_CHECKS_MESSAGE = "No supported checks selected for this project."
+INVALID_FORK = {
+    "field": "fork_url",
+    "code": "invalid_fork",
+    "message": "The configured GitHub fork or its identity is invalid.",
+}
 
 
 def settings_values(saved):
@@ -41,6 +75,8 @@ def settings_values(saved):
             "name": budget.name,
             "weekly_remaining_percent": budget.weekly_remaining_percent,
             "five_hour_remaining_percent": budget.five_hour_remaining_percent,
+            "drain_at_hours": budget.drain_at_hours,
+            "drain_remaining_percent": budget.drain_remaining_percent,
         }
         values["reserve_enabled"] = True
     schedule = (
@@ -51,6 +87,72 @@ def settings_values(saved):
     for field in ("implementation", "issue", "repository"):
         values[f"{field}_credential_id"] = values.pop(f"{field}_credential")
     return values
+
+
+def project_fork(project):
+    fork = {
+        "repository_id": project.github_fork_repository_id,
+        "owner_id": project.github_fork_owner_id,
+    }
+    if (
+        project.fork_url == ""
+        and fork["repository_id"] is None
+        and fork["owner_id"] is None
+    ):
+        return None
+    try:
+        url = normalize_fork_url(project.fork_url)
+        if url != project.fork_url:
+            raise ValidationError("Expected a normalized fork URL.")
+        return validate_fork(
+            {
+                **fork,
+                "repository": url.removeprefix("https://github.com/").removesuffix(
+                    ".git"
+                ),
+            },
+            upstream_id=project.github_repository_id,
+            upstream_repository=project.repository_url.removeprefix(
+                "https://github.com/"
+            ).removesuffix(".git"),
+            unresolved=True,
+        )
+    except (ValidationError, NativeContractError):
+        raise ValidationError(INVALID_FORK["message"]) from None
+
+
+@sensitive_variables()
+def redact_fork_urls(values):
+    """Check shared fork URLs against stored GitHub tokens under the settings lock."""
+    if not values:
+        return values
+    # A local revocation or retained deletion can leave the token valid on GitHub.
+    references = set(
+        Credential.all_objects.filter(
+            provider=Credential.Provider.GITHUB, kind=Credential.Kind.TOKEN
+        ).values_list("pk", flat=True)
+    )
+    return redact_selected_payload(references, values)
+
+
+@sensitive_variables()
+def exclude_unsafe_forks(projects):
+    configured = [entry for entry in projects if entry["fork"] is not None]
+    if not configured:
+        return
+    original = [
+        f"https://github.com/{entry['fork']['repository']}.git" for entry in configured
+    ]
+    try:
+        safe = redact_fork_urls(original)
+    except ValidationError:
+        safe = [None] * len(original)
+    for entry, before, after in zip(configured, original, safe):
+        if before != after:
+            entry.update(
+                fork=None, structurally_valid=False, native_dispatch_available=False
+            )
+            entry["errors"].append(dict(INVALID_FORK))
 
 
 def project_configuration(project, defaults, overrides, credentials):
@@ -189,12 +291,32 @@ def project_configuration(project, defaults, overrides, credentials):
                     "message": "Credential type is unsupported for this backend.",
                 }
             )
+    review_errors = [
+        error for error in errors if error["field"] in REVIEW_EFFECTIVE_FIELDS
+    ]
+    if not project.github_repository_id or not project.github_owner_id:
+        review_errors.append(
+            {
+                "field": "repository_url",
+                "code": "unbound_repository",
+                "message": "Wait for GitHub synchronization to verify the repository.",
+            }
+        )
     policy = ExecutionPolicy.from_data(effective["execution_policy"])
     if project.validation_profile:
         policy = replace(policy, validation_profile=project.validation_profile)
     effective["execution_policy"] = policy.to_data()
     checks = ValidationChecks.from_policy(policy.validation_profile)
     checks_supported = checks != ValidationChecks.UNSUPPORTED
+    analysis_errors = list(review_errors)
+    if project.validation_profile != ValidationChecks.STDLIB:
+        analysis_errors.append(
+            {
+                "field": "validation_profile",
+                "code": "unsupported_analysis_checks",
+                "message": "Private analysis requires the Python 3.12 unittest checks.",
+            }
+        )
     if policy.delivery_mode == "merge":
         errors.append(
             {
@@ -203,6 +325,7 @@ def project_configuration(project, defaults, overrides, credentials):
                 "message": "Automatic merge is disabled; select pull-request delivery for human review.",
             }
         )
+        analysis_errors.append(errors[-1])
     if not checks_supported:
         errors = [
             {
@@ -211,6 +334,13 @@ def project_configuration(project, defaults, overrides, credentials):
                 "message": UNSUPPORTED_CHECKS_MESSAGE,
             }
         ]
+    try:
+        fork = project_fork(project)
+        fork_valid = True
+    except ValidationError:
+        fork = None
+        fork_valid = False
+        errors.append(dict(INVALID_FORK))
     return {
         "execution_kind": "native",
         "execution_policy": effective["execution_policy"],
@@ -221,9 +351,21 @@ def project_configuration(project, defaults, overrides, credentials):
         "project_name": project.name,
         "repository_url": project.repository_url,
         "base_branch": project.base_branch,
+        "fork": fork,
+        "fork_authority_version": project.github_fork_authority_version,
         "autonomous": project.issue_monitoring_enabled and checks_supported,
         "monitored": project.monitored,
         "fix_issues": project.fix_issues,
+        "review_prs": project.review_prs,
+        "publish_reviews": project.publish_reviews,
+        "review_errors": review_errors,
+        "review_dispatch_available": project.review_monitoring_enabled
+        and not review_errors,
+        "analyze_project": project.analyze_project,
+        "file_issues": project.file_issues,
+        "analysis_errors": analysis_errors,
+        "analysis_dispatch_available": project.analysis_monitoring_enabled
+        and not analysis_errors,
         "source_policy": {
             "repository_id": project.github_repository_id,
             "owner_id": project.github_owner_id,
@@ -240,7 +382,11 @@ def project_configuration(project, defaults, overrides, credentials):
         "structurally_valid": not errors,
         "required_capabilities": sorted(set(capabilities)) if checks_supported else [],
         "execution_ready": False,
-        "native_dispatch_available": checks_supported,
+        "native_dispatch_available": checks_supported
+        and fork_valid
+        and not (
+            (project.review_prs or project.analyze_project) and not project.fix_issues
+        ),
     }
 
 
@@ -270,6 +416,7 @@ def configuration_for_settings(saved):
         return _configuration_document(saved)
 
 
+@sensitive_variables("projects")
 def _configuration_document(saved):
     defaults = settings_values(saved)
     credential_rows = Credential.objects.values(
@@ -292,6 +439,7 @@ def _configuration_document(saved):
         )
         for project in Project.objects.all()
     ]
+    exclude_unsafe_forks(projects)
     selected = set()
     accounts = {}
     for project in projects:
@@ -301,7 +449,11 @@ def _configuration_document(saved):
             for field in OVERRIDE_FIELDS
             if field.endswith("credential_id") and effective[field]
         )
-        if not project["native_dispatch_available"]:
+        if not (
+            project["native_dispatch_available"]
+            or project["review_dispatch_available"]
+            or project["analysis_dispatch_available"]
+        ):
             continue
         for stage in ("implementation",):
             backend = effective[f"{stage}_backend"]
@@ -372,7 +524,9 @@ def effective_project_configuration(project, runner=None):
     )
 
 
-def locked_configuration_snapshot(project, expected_revision, runner=None):
+def locked_configuration_snapshot(
+    project, expected_revision, runner=None, *, review=False, analysis=False
+):
     # The caller owns the claim transaction; configuration writers share this lock.
     RunnerSettings.objects.get_or_create(pk=1)
     list(RunnerSettings.objects.select_for_update().filter(pk=1))
@@ -387,10 +541,31 @@ def locked_configuration_snapshot(project, expected_revision, runner=None):
     effective = next(
         entry for entry in document["projects"] if entry["project_id"] == project.pk
     )
-    if effective["errors"]:
+    mode = "analysis" if analysis else "review" if review else "native"
+    errors = effective[f"{mode}_errors" if mode != "native" else "errors"]
+    dispatch = effective[f"{mode}_dispatch_available"]
+    if errors or not dispatch:
         raise ValidationError(
-            {"configuration": [error["message"] for error in effective["errors"]]}
+            {
+                "configuration": [error["message"] for error in errors]
+                or ["Project workflow is unavailable."]
+            }
         )
+    if analysis:
+        snapshot = analysis_configuration_snapshot(document, effective)
+        if effective["file_issues"]:
+            current = Project.objects.select_for_update().get(pk=project.pk)
+            if current.file_issues and current.analysis_monitoring_enabled:
+                snapshot["filing"] = issue_filing_snapshot(document, effective, current)
+        return document["revision"], snapshot
+    if review:
+        snapshot = review_configuration_snapshot(document, effective)
+        if effective["publish_reviews"]:
+            current = Project.objects.select_for_update().get(pk=project.pk)
+            snapshot["feedback"] = review_feedback_snapshot(
+                document, effective, current
+            )
+        return document["revision"], snapshot
     selected = {
         value
         for key, value in effective["effective"].items()
@@ -407,3 +582,67 @@ def locked_configuration_snapshot(project, expected_revision, runner=None):
         **effective,
     }
     return document["revision"], snapshot
+
+
+def review_configuration_snapshot(document, project):
+    effective = {key: project["effective"][key] for key in REVIEW_EFFECTIVE_FIELDS}
+    selected = {
+        effective["implementation_credential_id"],
+        effective["issue_credential_id"],
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "revision": document["revision"],
+        "runner_configuration_id": document["runner_configuration_id"],
+        "credential_references": [
+            entry for entry in document["credentials"] if entry["id"] in selected
+        ],
+        "global": {key: document["global"][key] for key in REVIEW_CONTROL_FIELDS},
+        "effective": effective,
+        "source_policy": {
+            key: project["source_policy"][key] for key in ("repository_id", "owner_id")
+        },
+        **{
+            key: project[key]
+            for key in (
+                "execution_kind",
+                "execution_policy",
+                "policy_digest",
+                "project_id",
+                "project_name",
+                "repository_url",
+            )
+        },
+    }
+
+
+def analysis_configuration_snapshot(document, project):
+    snapshot = review_configuration_snapshot(document, project)
+    snapshot["global"]["validation_timeout_seconds"] = document["global"][
+        "validation_timeout_seconds"
+    ]
+    return snapshot
+
+
+def review_feedback_snapshot(document, configuration, project):
+    reference = configuration["effective"]["repository_credential_id"]
+    version = next(
+        (
+            row["secret_version"]
+            for row in document["credentials"]
+            if row["id"] == reference
+        ),
+        None,
+    )
+    return {
+        "project_updated_at": project.updated_at.isoformat(),
+        "credential_id": reference,
+        "secret_version": version,
+    }
+
+
+def issue_filing_snapshot(document, configuration, project):
+    return {
+        **review_feedback_snapshot(document, configuration, project),
+        "uses_default_branch": not project.base_branch,
+    }

@@ -6,12 +6,13 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential, RunnerPreflightGrant
 from vibearr_app.api import read_body, string_field
+from work_queue.models import QueueItem
 
+from .api import run_response
 from .auth import runner_api_view
 from .configuration import configuration_document
 from .services import (
-    RunConflict,
-    RunNotFound,
+    is_analysis_run,
     lock_controller,
     owned_run,
     uuid_field,
@@ -66,7 +67,7 @@ def selected_reference(data, runner, document):
         )
         if type(reference) is not int or not selected or not granted:
             unavailable("This account is not selected for runner preflight.")
-        return reference, backend, None
+        return reference, backend, None, False
     if scope not in {"run", "reconciliation"} or set(data) != {
         "scope",
         "run_id",
@@ -82,6 +83,15 @@ def selected_reference(data, runner, document):
         allow_cancellation=reconciliation,
     )
     purpose = string_field(data, "purpose", max_length=30)
+    review = (
+        run.item.source == QueueItem.Source.PULL
+        or "review" in run.configuration_snapshot
+    )
+    if review and (reconciliation or purpose != "implementation"):
+        unavailable("Private review grants permit the implementation purpose only.")
+    analysis = is_analysis_run(run)
+    if analysis and (reconciliation or purpose != "implementation"):
+        unavailable("Private analysis grants permit the implementation purpose only.")
     if reconciliation:
         from .native_services import registered
 
@@ -113,6 +123,26 @@ def selected_reference(data, runner, document):
         unavailable(
             "The run credential selection changed; stop and reconcile configuration."
         )
+    private_only = (
+        not (review or analysis)
+        and (project.get("review_prs") or project.get("analyze_project"))
+        and not project.get("fix_issues")
+    )
+    if private_only:
+        if not reconciliation:
+            unavailable(
+                "This project is configured for private analysis only."
+                if project.get("analyze_project")
+                else "This project is configured for private reviews only."
+            )
+        if not run.evidence.filter(
+            kind="native_intent", payload__kind="delivery"
+        ).exists():
+            unavailable(
+                "An analysis-only project can reconcile only its original registered publication."
+                if project.get("analyze_project")
+                else "A review-only project can reconcile only its original registered publication."
+            )
     backend = (
         effective.get(f"{purpose}_backend") if purpose == "implementation" else "github"
     )
@@ -123,7 +153,57 @@ def selected_reference(data, runner, document):
         unavailable(
             "The run backend selection changed; stop and reconcile configuration."
         )
-    return reference, backend, run
+    return reference, backend, run, private_only and reconciliation
+
+
+def validate_credential(credential, backend):
+    if not credential or credential.revoked_at:
+        unavailable("The selected credential is missing or revoked.")
+    if credential.provider != backend:
+        unavailable("The selected credential provider does not match its purpose.")
+    try:
+        credential.validate_provider_kind()
+    except ValidationError:
+        unavailable("The selected credential type is unsupported for its purpose.")
+
+
+def verify_run_credential_version(run, credential):
+    if not any(
+        entry["id"] == credential.pk
+        and entry["secret_version"] == credential.secret_version
+        for entry in run.configuration_snapshot.get("credential_references", ())
+    ):
+        unavailable("The run credential changed; retry with current configuration.")
+
+
+@sensitive_variables()
+def credential_document(credential):
+    try:
+        material = credential.get_secret()
+        if credential.kind == Credential.Kind.CONNECTION:
+            from credentials.validation import validate_structured_secret
+
+            validate_structured_secret(
+                credential.provider, credential.kind, material["secret"]
+            )
+    except ImproperlyConfigured:
+        unavailable(
+            "Credential encryption is unavailable; configure VIBEARR_CREDENTIAL_KEY."
+        )
+    except ValidationError:
+        unavailable(
+            "Unable to decrypt or validate the selected credential; replace it or check VIBEARR_CREDENTIAL_KEY."
+        )
+    return {
+        "schema_version": 1,
+        "credential": {
+            "id": credential.pk,
+            "provider": credential.provider,
+            "kind": credential.kind,
+            "version": credential.secret_version,
+        },
+        "material": material,
+    }
 
 
 @sensitive_variables()
@@ -133,56 +213,73 @@ def secret_document(data, runner):
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
         document = configuration_document(runner)
-        reference, backend, run = selected_reference(data, runner, document)
+        reference, backend, run, pin_reconciliation_version = selected_reference(
+            data, runner, document
+        )
         credential = Credential.objects.select_for_update().filter(pk=reference).first()
-        if not credential or credential.revoked_at:
-            unavailable("The selected credential is missing or revoked.")
-        if credential.provider != backend:
-            unavailable("The selected credential provider does not match its purpose.")
-        allowed = {
-            "github": ("token",),
-            "codex": ("login",),
-            "claude": ("login",),
-            "opencode": ("connection",),
-        }
-        if credential.kind not in allowed.get(backend, ()):
-            unavailable("The selected credential type is unsupported for its purpose.")
-        if data["scope"] == "run" and data["purpose"] == "repository":
-            from .native_services import authorize_pending_repository_grant
+        validate_credential(credential, backend)
+        if pin_reconciliation_version:
+            verify_run_credential_version(run, credential)
+        if data["scope"] == "run" and is_analysis_run(run):
+            from .analysis_authority import authorize_analysis
+            from .native_services import lock_scope
 
-            authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
-        try:
-            material = credential.get_secret()
-            credential.validate_provider_kind()
-            if credential.kind == Credential.Kind.CONNECTION:
-                from credentials.validation import validate_structured_secret
+            run, document = lock_scope(run, uuid_field(data, "claim_token"))
+            authorize_analysis(run, document)
+            verify_run_credential_version(run, credential)
+        elif data["scope"] == "run" and (
+            run.item.source == QueueItem.Source.PULL
+            or "review" in run.configuration_snapshot
+        ):
+            from .native_services import lock_scope
+            from .review_authority import authorize_review
 
-                validate_structured_secret(
-                    credential.provider, credential.kind, material["secret"]
-                )
-        except ImproperlyConfigured:
-            unavailable(
-                "Credential encryption is unavailable; configure VIBEARR_CREDENTIAL_KEY."
+            run, document = lock_scope(run, uuid_field(data, "claim_token"))
+            authorize_review(run, document)
+        elif data["scope"] == "run":
+            from .native_services import (
+                authorize_fork,
+                authorize_pending_repository_grant,
             )
-        except ValidationError:
-            unavailable(
-                "Unable to decrypt or validate the selected credential; replace it or check VIBEARR_CREDENTIAL_KEY."
-            )
-        result = {
-            "schema_version": 1,
-            "credential": {
-                "id": credential.pk,
-                "provider": credential.provider,
-                "kind": credential.kind,
-                "version": credential.secret_version,
-            },
-            "material": material,
-        }
+
+            authorize_fork(run, document)
+            if run.configuration_snapshot.get("fork") or run.configuration_snapshot.get(
+                "followup"
+            ):
+                verify_run_credential_version(run, credential)
+            if data["purpose"] == "repository":
+                authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
+        result = credential_document(credential)
         if data["scope"] == "reconciliation":
             result["access_mode"] = "reconciliation-read-only"
         elif data["scope"] == "preflight" and data["backend"] == "github":
             result["access_mode"] = "preflight-read-only"
         return result
+
+
+@sensitive_variables()
+def review_source_credential(run, document):
+    """Open the selected GitHub read token under the private review claim lock."""
+    from .review_authority import authorize_review
+
+    authorize_review(run, document)
+    reference = run.configuration_snapshot["effective"]["issue_credential_id"]
+    credential = Credential.objects.filter(pk=reference).first()
+    validate_credential(credential, Credential.Provider.GITHUB)
+    return credential_document(credential)
+
+
+@sensitive_variables()
+def analysis_source_credential(run, document):
+    """Open the selected GitHub read token for app-side source access."""
+    from .analysis_authority import authorize_analysis
+
+    authorize_analysis(run, document)
+    reference = run.configuration_snapshot["effective"]["issue_credential_id"]
+    credential = Credential.objects.select_for_update().filter(pk=reference).first()
+    validate_credential(credential, Credential.Provider.GITHUB)
+    verify_run_credential_version(run, credential)
+    return credential_document(credential)
 
 
 @sensitive_variables()
@@ -214,9 +311,6 @@ def selected_secret(request):
             "purpose",
         ],
     )
-    try:
-        return JsonResponse(secret_document(data, request.runner_identity))
-    except RunNotFound:
-        return JsonResponse({"error": "Run not found."}, status=404)
-    except RunConflict as exc:
-        return JsonResponse({"error": str(exc)}, status=409)
+    return run_response(
+        lambda: JsonResponse(secret_document(data, request.runner_identity))
+    )

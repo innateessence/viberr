@@ -23,9 +23,14 @@ from .native_contract import (
     validate_native_artifact,
 )
 from .native_evidence import digest as valid_digest
-from .merge_github import MergeGitHub, MergeRepair, MergeWait
+from .merge_github import MergeGitHub, MergeRepair, MergeWait, exact_pull
 from .native_workspace import atomic_bytes
-from .publication_acceptance import collect_run, evidence_entries, timestamp
+from .publication_acceptance import (
+    collect_run,
+    evidence_entries,
+    fork_pull_arguments,
+    timestamp,
+)
 from .workspaces import private_directory, validate_branch
 
 
@@ -864,6 +869,13 @@ def observe_human_merge(github, collected):
     workspace = collected["delivery"]["workspace"]
     pull_number = collected["delivery"]["delivery"]["pull_request"]["number"]
     raw = github.pull(workspace["repository"], pull_number)
+    if "fork" in workspace:
+        binding = fork_pull_arguments(
+            github, workspace, upstream_owner_id=collected.get("upstream_owner_id")
+        )
+        exact_pull(
+            raw, workspace, pull_number, upstream_owner_id=binding["upstream_owner_id"]
+        )
     require(raw.get("auto_merge") is None, "GitHub auto-merge must remain disabled.")
     require(
         raw["head"]["sha"] == workspace["commit_sha"],
@@ -1035,19 +1047,26 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
 def verify_checks(github, collected, scenario):
     workspace = collected["delivery"]["workspace"]
     number = collected["delivery"]["delivery"]["pull_request"]["number"]
+    binding = fork_pull_arguments(
+        github, workspace, upstream_owner_id=collected.get("upstream_owner_id")
+    )
+    head_repository = binding.get("fork", workspace)["repository"]
     for check in scenario["required_checks"]:
         original = github.content(
             workspace["repository"], check["workflow_path"], workspace["base_revision"]
         )
         candidate = github.content(
-            workspace["repository"], check["workflow_path"], workspace["commit_sha"]
+            head_repository, check["workflow_path"], workspace["commit_sha"]
         )
         require(
             hashlib.sha256(original).hexdigest() == check["workflow_digest"]
             and candidate == original,
             "Trusted workflow definition changed or differs from its pinned digest.",
         )
-    return github.checks(workspace, number, {"checks": scenario["required_checks"]})
+    owner = {"upstream_owner_id": binding["upstream_owner_id"]} if binding else {}
+    return github.checks(
+        workspace, number, {"checks": scenario["required_checks"]}, **owner
+    )
 
 
 def verify_browser(collected, chain, supplied, worker, capabilities):

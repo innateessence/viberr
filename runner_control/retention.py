@@ -9,7 +9,14 @@ from django.utils.crypto import constant_time_compare
 
 from .auth import token_digest
 from .models import ContextSnapshot, PlanVersion, Run, RunRetention
-from .services import RunConflict, lock_controller, owned_run
+from .services import (
+    ANALYSIS_EVIDENCE,
+    PUBLICATION_RECEIPTS,
+    RunConflict,
+    is_private_run,
+    lock_controller,
+    owned_run,
+)
 from .configuration import runner_settings
 from vibearr_runner.native_contract import ARTIFACT_KINDS, digest
 from work_queue.services import normalized_issue_revision
@@ -25,8 +32,10 @@ PRESERVED_EVIDENCE = {
     "release",
     "factory_retention",
     "publication_observation",
+    "review_input",
+    "review_report",
 }
-PRESERVED_EVIDENCE.update(ARTIFACT_KINDS)
+PRESERVED_EVIDENCE.update(ARTIFACT_KINDS | ANALYSIS_EVIDENCE | PUBLICATION_RECEIPTS)
 
 
 def policy(runner=None):
@@ -195,7 +204,9 @@ def purge_run(run_id, now=None):
             models.QuerySet.delete(contexts)
             retention.documents_removed = count
             retention.documents_removed_at = now
-            if run.configuration_snapshot.get("execution_kind") == "native":
+            if run.configuration_snapshot.get(
+                "execution_kind"
+            ) == "native" and not is_private_run(run):
                 original = run.source_snapshot
                 tombstone = {"purged": True, "digest": digest(original)}
                 from .publication_services import publication_facts

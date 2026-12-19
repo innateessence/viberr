@@ -10,6 +10,7 @@ from django.utils import timezone
 from credentials.test_models import TEST_KEY
 from credentials.models import Credential
 from projects.models import Project
+from vibearr_runner.merge_github import MergeGitHub
 from work_queue.models import MergeEvidence, QueueItem
 from work_queue.services import (
     ISSUE_CLOSED_CANCELLATION,
@@ -43,7 +44,7 @@ from .configuration import configuration_document
 from .test_native_protocol import NativeProtocolMixin
 
 
-class Provider:
+class Provider(MergeGitHub):
     def __init__(self, workspace, pull, *, merged=False, state="open"):
         self.workspace, self.reference = workspace, pull
         self.owner_id = 456
@@ -66,6 +67,26 @@ class Provider:
             "merged_at": "2026-11-22T12:00:00Z",
             "merged_by": {"id": 1234, "login": "human-reviewer", "type": "User"},
         }
+        fork = workspace.get("fork")
+        if fork:
+            base = self.raw["base"]["repo"]
+            base["owner"] = {"id": self.owner_id}
+            self.raw["head"]["repo"] = {
+                "id": fork["repository_id"],
+                "full_name": fork["repository"],
+                "owner": {"id": fork["owner_id"]},
+            }
+            self.fork_metadata = {
+                **self.raw["head"]["repo"],
+                "owner": {"id": fork["owner_id"]},
+                "html_url": f"https://github.com/{fork['repository']}",
+                "default_branch": "main",
+                "fork": True,
+                "archived": False,
+                "disabled": False,
+                "parent": deepcopy(base),
+                "permissions": {"push": False},
+            }
 
     def repository(self, **kwargs):
         self.calls.append(("GET", "/repositories/123"))
@@ -88,6 +109,9 @@ class Provider:
         self.calls.append((method, path))
         if method != "GET":
             raise AssertionError("Observer attempted a provider write")
+        fork = self.workspace.get("fork")
+        if fork and path == f"/repositories/{fork['repository_id']}":
+            return deepcopy(self.fork_metadata)
         before, _ = path.rsplit("/", 1)[1].split("...")
         return {
             "status": "ahead",
@@ -96,8 +120,7 @@ class Provider:
         }
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
-class PublicationObservationTests(NativeProtocolMixin, TestCase):
+class PublicationObservationMixin(NativeProtocolMixin):
     def setUp(self):
         super().setUp()
         self.complete_delivery()
@@ -139,6 +162,68 @@ class PublicationObservationTests(NativeProtocolMixin, TestCase):
         self.run.refresh_from_db()
         self.item.refresh_from_db()
 
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class ForkObservationTests(PublicationObservationMixin, TestCase):
+    fork_url = "https://github.com/personal/configured.git"
+    fork_identity: dict[str, int | str] = {
+        "repository": "personal/configured",
+        "repository_id": 789,
+        "owner_id": 987,
+    }
+
+    def test_original_fork_human_merge_after_project_switch_releases_upstream(self):
+        self.issue_source()
+        self.project.fork_url = "https://github.com/personal/replacement.git"
+        self.project.save(update_fields=["fork_url"])
+        self.assertEqual(outstanding_pull_numbers({123, 789}), {123: {9}})
+        self.assertEqual(self.observe()["status"], "awaiting_review")
+        self.make_due()
+        self.provider.raw.update(merged=True, state="closed")
+        self.assertEqual(self.observe()["status"], "merged")
+        self.assertEqual(outstanding_pull_numbers({123, 789}), {})
+        observation = (
+            self.run.evidence.filter(kind="publication_observation").last().payload
+        )
+        self.assertEqual(observation["fork"], self.fork_identity)
+        self.assertEqual(MergeEvidence.objects.get().repository_id, 123)
+        self.assertIn(("GET", "/repositories/789"), self.provider.calls)
+        self.assertIn(("GET", "/repos/example/configured/pulls/9"), self.provider.calls)
+
+    def test_wrong_pull_fork_owner_cannot_unlock_upstream_dependencies(self):
+        self.issue_source()
+        self.provider.raw.update(merged=True, state="closed")
+        self.provider.raw["head"]["repo"]["owner"]["id"] = 988
+        self.assertEqual(self.observe()["status"], "blocked")
+        self.assertFalse(MergeEvidence.objects.exists())
+        self.assertEqual(outstanding_pull_numbers({123}), {123: {9}})
+
+    def test_missing_head_fork_cannot_be_replaced_by_the_upstream(self):
+        self.provider.raw["head"]["repo"] = self.provider.raw["base"]["repo"]
+        self.provider.raw.update(merged=True, state="closed")
+        self.assertEqual(self.observe()["status"], "blocked")
+        self.assertFalse(MergeEvidence.objects.exists())
+
+    def test_fork_transfer_blocks_the_original_route(self):
+        self.provider.fork_metadata["owner"]["id"] += 1
+        self.assertEqual(self.observe()["status"], "blocked")
+        self.assertNotIn(
+            ("GET", "/repos/example/configured/pulls/9"), self.provider.calls
+        )
+
+    def test_fork_cannot_be_omitted_from_the_committed_observation(self):
+        claimed, token = claim_observation(self.run.pk, timezone.now())
+        observation = observe_provider(claimed, self.provider, self.auth)
+        del observation["fork"]
+        with self.assertRaisesMessage(RunConflict, "original publication"):
+            finish_observation(self.run.pk, token, observation, self.auth)
+        self.assertFalse(
+            self.run.evidence.filter(kind="publication_observation").exists()
+        )
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class PublicationObservationTests(PublicationObservationMixin, TestCase):
     def test_delivery_releases_claim_and_independent_task_can_be_claimed(self):
         self.assertEqual(self.item.status, QueueItem.Status.SUCCEEDED)
         self.assertIsNone(self.run.active_slot)
