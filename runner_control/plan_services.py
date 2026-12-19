@@ -9,6 +9,8 @@ from vibearr_runner.native_contract import NativeContractError, sha
 from .models import ContextSnapshot, PlanVersion
 from .services import (
     RunConflict,
+    is_analysis_run,
+    is_review_run,
     lock_controller,
     owned_run,
     verify_active,
@@ -51,6 +53,10 @@ def locked_run(runner, run_id, claim_token):
     lock_controller(runner)
     run = owned_run(runner, run_id)
     verify_active(run, claim_token)
+    if is_review_run(run):
+        raise RunConflict("Private reviews do not accept coding documents.")
+    if is_analysis_run(run):
+        raise RunConflict("Private analysis does not accept coding documents.")
     return run
 
 
@@ -93,7 +99,12 @@ def save_context(
     )
     if previous is not None:
         return previous
-    from .native_services import authorize, lock_scope, validate_context_binding
+    from .native_services import (
+        authorize,
+        lock_scope,
+        pin_context_fork,
+        validate_context_binding,
+    )
 
     run, configuration = lock_scope(run, claim_token)
     authorize(run, configuration)
@@ -113,6 +124,7 @@ def save_context(
         changes.append("resolved_base_branch")
     if latest and latest.inspected_base_commit != base_commit:
         changes.append("base_commit")
+    pin_context_fork(run, document["repository"].get("fork"))
     snapshot = ContextSnapshot.objects.create(
         run=run,
         operation_id=operation_id,
@@ -142,8 +154,10 @@ def save_plan(*, runner, run_id, claim_token, operation_id, document, reason):
     if latest_context is None:
         raise RunConflict("Save complete context before a plan.")
     require_safe_document(run, latest_context.document)
-    from .native_services import validate_plan_binding
+    from .native_services import authorize_fork, lock_scope, validate_plan_binding
 
+    run, configuration = lock_scope(run, claim_token)
+    authorize_fork(run, configuration)
     checked(lambda: validate_plan_binding(run, document, latest_context))
     latest = run.plans.last()
     if latest is not None and not reason.strip():

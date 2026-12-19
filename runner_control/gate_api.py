@@ -14,7 +14,12 @@ from .auth import runner_api_view
 from .gate_models import RunnerGateEvidence
 from .models import Run, RunnerIdentity
 from .configuration import configuration_document
-from .plan_presentation import report_run, present_configuration_payload
+from .plan_presentation import (
+    GATE_BUDGET_FIELDS,
+    GATE_DRAIN_FIELDS,
+    present_gate_payload,
+    report_run,
+)
 
 
 REPORT_FIELDS = {
@@ -115,17 +120,33 @@ def validate_report(report):
             else set()
         ),
     )
+    drain_hours = 0
     if "token_budget" in report:
         budget = report["token_budget"]
+        has_drain = isinstance(budget, dict) and bool(
+            GATE_DRAIN_FIELDS.intersection(budget)
+        )
         keys(
             budget,
-            {"id", "name", "weekly_remaining_percent", "five_hour_remaining_percent"},
+            GATE_BUDGET_FIELDS | (GATE_DRAIN_FIELDS if has_drain else set()),
         )
         if type(budget["id"]) is not int or budget["id"] < 1:
             invalid()
         text(budget["name"], 100)
         percent(budget["weekly_remaining_percent"])
         percent(budget["five_hour_remaining_percent"])
+        if has_drain:
+            drain_hours = budget["drain_at_hours"]
+            target = budget["drain_remaining_percent"]
+            if (
+                type(drain_hours) is not int
+                or not 0 <= drain_hours <= 167
+                or type(target) is not int
+                or not 0 <= target <= 100
+                or drain_hours
+                and target > budget["weekly_remaining_percent"]
+            ):
+                invalid()
     if report["schema_version"] != 1 or type(report["allowed"]) is not bool:
         invalid()
     if type(report["reserve_enabled"]) is not bool:
@@ -153,7 +174,8 @@ def validate_report(report):
     if checked > timezone.now() + timedelta(seconds=5):
         invalid()
     timestamp(report["next_boundary"], nullable=True)
-    if timestamp(report["next_check_at"]) < checked:
+    next_check = timestamp(report["next_check_at"])
+    if next_check < checked:
         invalid()
     percent(report["minimum_remaining_usage_percent"])
     if (
@@ -171,12 +193,17 @@ def validate_report(report):
     if not isinstance(readings, list) or len(readings) > 128:
         invalid()
     for reading in readings:
-        validate_reading(reading)
+        validate_reading(reading, checked, next_check, drain_hours)
     return checked
 
 
-def validate_reading(reading):
-    keys(reading, {"backend", "credential_id", "status", "windows"})
+def validate_reading(reading, checked, next_check, drain_hours):
+    has_drain = isinstance(reading, dict) and "weekly_drain" in reading
+    keys(
+        reading,
+        {"backend", "credential_id", "status", "windows"}
+        | ({"weekly_drain"} if has_drain else set()),
+    )
     text(reading["backend"], 30)
     reference = reading["credential_id"]
     if reference is not None and (type(reference) is not int or reference < 1):
@@ -205,19 +232,50 @@ def validate_reading(reading):
         text(window["unit"], 30)
         if window["status"] not in STATUSES:
             invalid()
+    if has_drain:
+        drain = reading["weekly_drain"]
+        keys(drain, {"starts_at", "active"})
+        start = timestamp(drain["starts_at"])
+        by_id = {window["window_id"]: window for window in windows}
+        if (
+            not drain_hours
+            or type(drain["active"]) is not bool
+            or reading["status"] not in {"ready", "reserve"}
+            or len(windows) != 2
+            or set(by_id) != {"weekly", "five_hour"}
+        ):
+            invalid()
+        for window in windows:
+            reset = timestamp(window["reset_at"])
+            if (
+                window["status"] not in {"ready", "reserve"}
+                or window["unit"] != "percent"
+                or window["remaining_percent"] is None
+                or reset <= checked
+                or reset < next_check
+            ):
+                invalid()
+        reset = timestamp(by_id["weekly"]["reset_at"])
+        if (
+            reset - start != timedelta(hours=drain_hours)
+            or drain["active"] != (start <= checked < reset)
+            or not drain["active"]
+            and next_check > start
+        ):
+            invalid()
 
 
 def evidence_data(evidence):
     if evidence is None:
         return None
-    safe, error = present_configuration_payload(
+    safe, error = present_gate_payload(
         configuration_document(evidence.runner),
         evidence.report,
         run=report_run(evidence),
     )
     if error:
         raise ValidationError(error)
-    return {"report": safe, "received_at": evidence.received_at.isoformat()}
+    return {"report": safe[1], "received_at": evidence.received_at.isoformat()}
 
 
 @runner_api_view("GET")

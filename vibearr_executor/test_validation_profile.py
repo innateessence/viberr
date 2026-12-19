@@ -1,11 +1,16 @@
-from .validation_profile import validate_dependency_provenance
 import unittest
 from dataclasses import replace
 
 from .contracts import Rejected
+from .integrated_profiles import profiles
 from .validation_profile import (
     CHECK_IDS,
+    PROFILE_ID,
+    STDLIB_ARGV,
+    STDLIB_DEPENDENCY_DIGEST,
+    STDLIB_PROFILE_ID,
     ValidationProfile,
+    validate_dependency_provenance,
 )
 
 
@@ -55,3 +60,42 @@ class ValidationProfileTests(unittest.TestCase):
             validate_dependency_provenance(
                 {"schema_version": 1, "derived_image": self.profile.image}, self.profile
             )
+
+    def test_stdlib_recipe_is_installed_with_one_offline_check_and_no_setup(self):
+        installed, parent = profiles(self.profile.image, self.profile.dependency_digest)
+        selected = parent.for_recipe(STDLIB_PROFILE_ID)
+        self.assertEqual(parent.profile_id, PROFILE_ID)
+        self.assertEqual(parent.check_ids, CHECK_IDS)
+        self.assertTrue(parent.requires_dependencies)
+        self.assertEqual(selected.check_ids, ("unittest",))
+        self.assertEqual(selected.image, parent.image)
+        self.assertFalse(selected.requires_dependencies)
+        self.assertEqual(selected.dependency_digest, STDLIB_DEPENDENCY_DIGEST)
+        self.assertNotEqual(selected.digest, parent.digest)
+        self.assertEqual(ValidationProfile.parse(selected.data()), selected)
+        (executor,) = selected.executor_profiles()
+        self.assertIn(executor, installed)
+        self.assertEqual(executor.argv, STDLIB_ARGV)
+        self.assertEqual(executor.phase, "validation")
+        self.assertEqual(executor.database_image, "")
+        self.assertEqual(executor.network_hosts, ())
+        self.assertEqual(executor.backend_secret_env, "")
+        with self.assertRaises(Rejected):
+            selected.setup_profile()
+
+    def test_stdlib_document_rejects_missing_or_forged_checks_and_resources(self):
+        selected = self.profile.for_recipe(STDLIB_PROFILE_ID)
+        for changed in (
+            {"required_checks": []},
+            {"executor_profiles": []},
+            {"executor_profiles": self.profile.data()["executor_profiles"]},
+            {"database_image": self.profile.database_image},
+            {"dependency_digest": self.profile.dependency_digest},
+            {"recipe_digest": self.profile.data()["recipe_digest"]},
+        ):
+            with self.subTest(changed=tuple(changed)), self.assertRaises(Rejected):
+                ValidationProfile.parse({**selected.data(), **changed})
+
+    def test_unknown_recipe_cannot_select_a_fallback(self):
+        with self.assertRaises(Rejected):
+            self.profile.for_recipe("unsupported")

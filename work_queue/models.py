@@ -15,6 +15,8 @@ class QueueItem(models.Model):
     class Source(models.TextChoices):
         MANUAL = "manual", "Manual"
         GITHUB = "github", "GitHub issue"
+        PULL = "pr", "GitHub pull request"
+        ANALYSIS = "scan", "Project analysis"
 
     class IssueState(models.TextChoices):
         OPEN = "open", "Open"
@@ -37,6 +39,7 @@ class QueueItem(models.Model):
         max_length=6, choices=Source.choices, default=Source.MANUAL
     )
     issue_number = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
+    pull_number = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
     issue_repository = models.URLField(max_length=500, blank=True, editable=False)
     issue_state = models.CharField(
         max_length=6, choices=IssueState.choices, blank=True, editable=False
@@ -57,6 +60,8 @@ class QueueItem(models.Model):
     competing_pulls = models.JSONField(default=list, blank=True, editable=False)
     source_metadata = models.JSONField(default=dict, blank=True, editable=False)
     source_snapshot = models.JSONField(default=dict, blank=True, editable=False)
+    analysis_last_claim_day = models.DateField(null=True, blank=True, editable=False)
+    followup = models.JSONField(default=dict, blank=True, editable=False)
     requested_branch = models.CharField(max_length=200, blank=True, editable=False)
     dependencies = models.JSONField(default=list, blank=True, editable=False)
     selection_error = models.CharField(max_length=300, blank=True, editable=False)
@@ -85,6 +90,27 @@ class QueueItem(models.Model):
         base_manager_name = "all_objects"
         default_manager_name = "objects"
         constraints = [
+            models.UniqueConstraint(
+                fields=["project"],
+                condition=models.Q(source="scan"),
+                name="unique_project_analysis",
+            ),
+            models.UniqueConstraint(
+                fields=["project", "github_repository_id", "pull_number"],
+                name="unique_project_github_pull",
+            ),
+            models.CheckConstraint(
+                check=models.Q(
+                    source="pr",
+                    pull_number__isnull=False,
+                    pull_number__gt=0,
+                    github_repository_id__isnull=False,
+                    github_repository_id__gt=0,
+                    issue_number__isnull=True,
+                )
+                | (~models.Q(source="pr") & models.Q(pull_number__isnull=True)),
+                name="queue_pull_identity_valid",
+            ),
             models.UniqueConstraint(
                 fields=["project", "github_repository_id", "issue_number"],
                 name="unique_project_github_issue",

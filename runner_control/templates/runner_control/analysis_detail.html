@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Project analysis · History{% endblock %}
+{% block history_current %} aria-current="page"{% endblock %}
+{% block heading %}
+<section class="page-heading">
+  <div><h1>Project analysis</h1><p class="subtitle">Private analysis{% if run.analysis.project_name %} · {{ run.analysis.project_name }}{% endif %}</p></div>
+  <a class="button-filter" href="{% url 'runner_plan_history' %}">Back to History</a>
+</section>
+{% endblock %}
+{% block content %}
+<section class="panel plan-section">
+  <h2>{% if run.analysis.finding %}Scan details{% else %}{% include "runner_control/_analysis_outcome.html" %}{% endif %}</h2>
+  <p>{{ run.runner.name }} · Started {{ run.created_at }}{% if run.finished_at %} · Finished {{ run.finished_at }}{% endif %}</p>
+  {% if run.analysis.sha %}
+    <dl class="run-facts analysis-revision">
+      <div><dt>Base branch</dt><dd><code>{{ run.analysis.branch }}</code></dd></div>
+      <div><dt>Pinned commit</dt><dd><code>{{ run.analysis.sha }}</code></dd></div>
+      <div><dt>Scan day (UTC)</dt><dd>{{ run.analysis.day }}</dd></div>
+    </dl>
+  {% endif %}
+  {% if run.wait_reason %}<p role="status">{{ run.wait_reason }}</p>{% endif %}
+  {% if run.error_summary %}<p class="field-error" role="status">{{ run.error_summary }}</p>{% endif %}
+  {% if run.state == 'active' %}
+    {% if run.cancellation_requested_at %}
+      <p role="status">Cancellation requested. {% if run.cancellation_confirmed_at %}Termination confirmed.{% else %}Waiting for termination confirmation.{% endif %}</p>
+    {% else %}
+      <form method="post" class="operator-action" action="{% url 'runner_operator_cancel' run.pk %}">{% csrf_token %}<label for="cancel-reason">Cancellation reason</label><input id="cancel-reason" name="reason" maxlength="2000" required value="Operator requested cancellation"><button class="button-filter" type="submit">Request cancellation</button></form>
+    {% endif %}
+  {% endif %}
+</section>
+{% with filing=run.analysis.filing %}
+{% if filing %}
+<section class="panel plan-section" aria-labelledby="issue-filing-heading">
+  <h2 id="issue-filing-heading">GitHub issue filing</h2>
+  <p><strong>{% include "runner_control/_issue_filing.html" %}</strong></p>
+  {% if filing.detail %}<p>{{ filing.detail }}</p>{% endif %}
+</section>
+{% endif %}
+{% endwith %}
+{% if run.analysis.finding %}
+<section class="panel plan-section" aria-labelledby="analysis-finding-heading">
+  <h2 id="analysis-finding-heading">Finding</h2>
+  {% include "runner_control/_analysis_finding.html" with finding=run.analysis.finding %}
+  <a href="{% url 'findings' %}?project={{ run.item.project_id }}">View current findings for this project</a>
+</section>
+{% endif %}
+<p class="page-note">Each scan samples up to eight Python application files. The isolated check can reproduce division-by-zero and index errors in supported numeric calculations using numeric and list inputs. Its result applies to that calculation. End-to-end application behavior and performance remain unmeasured.</p>
+{% endblock %}

@@ -160,8 +160,12 @@ class NativeResources:
             raise ReconciliationRequired(
                 "Native presence receipt differs from its frozen executor state/run/manifest."
             )
-        if receipt.get("state") not in {"not-started", "running", "exited", "unknown"}:
+        state = {"prepared": "not-started", "launching": "running"}.get(
+            receipt.get("state"), receipt.get("state")
+        )
+        if state not in {"not-started", "running", "exited", "unknown"}:
             raise ReconciliationRequired("Native presence receipt state is invalid.")
+        return {**receipt, "state": state}
 
     def reconcile(self, run_id, executor, *, stop=False):
         self.bind(run_id, executor)
@@ -248,7 +252,7 @@ class NativeResources:
                         "Prepared native resource termination is uncertain."
                     )
 
-    def controls(self, run_id, executor, *, pause):
+    def controls(self, run_id, executor, *, pause, before_resume=None):
         self.bind(run_id, executor)
         value = self.load(run_id)
         observations = []
@@ -256,6 +260,8 @@ class NativeResources:
             method = (
                 executor.pause_dependencies if pause else executor.resume_dependencies
             )
+            if not pause and before_resume is not None and not before_resume():
+                return None
             observations.append(method(build_id))
         for operation_id, entry in value["operations"].items():
             if operation_id in value["builds"]:
@@ -264,6 +270,8 @@ class NativeResources:
             if observed.get("state") != "running":
                 continue
             method = executor.pause if pause else executor.resume
+            if not pause and before_resume is not None and not before_resume():
+                return None
             observations.append(method(operation_id))
         return observations
 

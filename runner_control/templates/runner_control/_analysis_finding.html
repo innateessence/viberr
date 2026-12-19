@@ -1,0 +1,23 @@
+<div class="finding-location">
+  {% if not finding.sensitive %}
+    <p class="analysis-location">{% if finding.code_url %}<a href="{{ finding.code_url }}" target="_blank" rel="noopener noreferrer"><code>{{ finding.code_path }}:{{ finding.line }}</code> {% include "_icon.html" with name="external" %}</a>{% else %}<code>{{ finding.code_path }}:{{ finding.line }}</code>{% endif %}</p>
+  {% endif %}
+  <span class="status-pill {% if finding.verified %}status-succeeded{% else %}status-blocked{% endif %}">{{ finding.status_label }}</span>
+</div>
+{% if finding.sensitive %}
+  <p class="field-hint">Sensitive finding. Details are withheld.</p>
+{% else %}
+  <dl class="finding-details">
+    <dt>Impact</dt><dd>{{ finding.impact }}</dd>
+    <dt>Reported evidence</dt><dd>{{ finding.evidence }}</dd>
+    <dt>Expected behavior</dt><dd>{{ finding.expected }}</dd>
+    <dt>Verification</dt>
+    {% if finding.verified %}
+      <dd>The isolated check passed on its control input and reproduced <code>{{ finding.exception }}</code> twice in the calculation from <code>{{ finding.function }}</code>.</dd>
+    {% elif finding.status_label == 'Unmeasured optimization' %}
+      <dd>Performance measurements are unavailable.</dd>
+    {% else %}
+      <dd>A matching isolated reproduction is unavailable.</dd>
+    {% endif %}
+  </dl>
+{% endif %}

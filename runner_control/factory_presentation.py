@@ -472,6 +472,7 @@ def publication_summary(payload, result_url, *, state="", outcome="", cursor=Non
     if (
         observed is None
         or number != pull.get("number")
+        or observation.get("fork") != workspace.get("fork")
         or any(
             observation.get(key) != value or not value
             for key, value in expected.items()
