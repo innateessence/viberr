@@ -73,6 +73,9 @@ class ProjectAPITests(TestCase):
             "monitored": False,
             "fix_issues": False,
             "review_prs": False,
+            "publish_reviews": False,
+            "analyze_project": False,
+            "file_issues": False,
             "validation_profile": None,
             "max_open_prs": 1,
             "github_repository_id": None,
@@ -83,6 +86,17 @@ class ProjectAPITests(TestCase):
         }
         response = self.client.get(reverse("api_projects"))
         self.assertEqual(response.json()["projects"], [expected])
+
+    def test_project_listing_distinguishes_analysis_filing_from_issue_monitoring(self):
+        self.project.monitored = True
+        self.project.analyze_project = True
+        self.project.file_issues = True
+        self.project.save(update_fields=["monitored", "analyze_project", "file_issues"])
+        project = self.client.get(reverse("api_projects")).json()["projects"][0]
+        self.assertIs(project["analyze_project"], True)
+        self.assertIs(project["file_issues"], True)
+        self.assertIs(project["fix_issues"], False)
+        self.assertIs(project["autonomous"], False)
 
     def test_project_listing_exposes_fork_url_and_keeps_fork_identity_private(self):
         self.project.fork_url = "https://github.com/member/repo/"
@@ -162,11 +176,13 @@ class ProjectAPITests(TestCase):
     def test_project_listing_includes_monitoring_switches_and_legacy_value(self):
         self.project.monitored = True
         self.project.review_prs = True
+        self.project.publish_reviews = True
         self.project.save()
         project = self.client.get(reverse("api_projects")).json()["projects"][0]
         self.assertIs(project["monitored"], True)
         self.assertIs(project["fix_issues"], False)
         self.assertIs(project["review_prs"], True)
+        self.assertIs(project["publish_reviews"], True)
         self.assertIs(project["autonomous"], False)
         self.project.fix_issues = True
         self.project.save()

@@ -23,6 +23,22 @@ def authorize_review(run, document):
         or snapshot.get("execution_kind") != "native"
     ):
         raise RunConflict("An active private review claim is required.")
+    reason = review_wait_reason(item)
+    if reason:
+        raise RunConflict(reason)
+    if any(
+        review != pinned
+        for pinned in (run.source_snapshot, item.source_snapshot, item.source_metadata)
+    ):
+        raise RunConflict("Pull request revision changed.")
+    authorize_review_configuration(run, document)
+
+
+def authorize_review_configuration(run, document):
+    """Check the review's pinned configuration against the locked current selection."""
+    snapshot = run.configuration_snapshot
+    item = run.item
+    review = snapshot["review"]
     if snapshot.get("runner_configuration_id") != document["runner_configuration_id"]:
         raise RunConflict("Runner configuration assignment changed.")
     controls = document["global"]
@@ -33,14 +49,6 @@ def authorize_review(run, document):
         for field in ("task_timeout_seconds", "implementation_timeout_seconds")
     ):
         raise RunConflict("Review execution limits changed.")
-    reason = review_wait_reason(item)
-    if reason:
-        raise RunConflict(reason)
-    if any(
-        review != pinned
-        for pinned in (run.source_snapshot, item.source_snapshot, item.source_metadata)
-    ):
-        raise RunConflict("Pull request revision changed.")
     project = next(
         (
             entry
@@ -82,3 +90,4 @@ def authorize_review(run, document):
     }
     if expected_versions != versions:
         raise RunConflict("Review credential changed or was revoked.")
+    return project

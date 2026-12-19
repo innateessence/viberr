@@ -1,5 +1,6 @@
 import logging
 import threading
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -10,10 +11,13 @@ from .client import (
     InvalidResponse,
 )
 from .journal import Journal, JournalError
-from .gates import GateEvaluator
+from .gates import CheckpointExpired, GateEvaluator
 from .backend_registry import BackendRegistry
+from .drain import requested as drain_requested
+from .issue_filing import publish_issue
 from .recovery import RecoveryCoordinator, ReconciliationRequired
 from .lifecycle import Lifecycle
+from .review_feedback import REQUEST_TIMEOUT as FEEDBACK_TIMEOUT, publish_review
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +225,50 @@ class Controller:
             self.client, self.journal, self.gates, check_shutdown=self.check_shutdown
         ).reconcile(state)
 
+    def publication_gate(self, configuration):
+        def allowed(*, refresh=False, unchanged=False):
+            nonlocal configuration
+            try:
+                if (
+                    self.stop.is_set()
+                    or drain_requested(self.journal.directory) is not None
+                ):
+                    return False
+                if refresh:
+                    current = self.client.request(
+                        "GET", "/api/v1/runner/configuration/", timeout=FEEDBACK_TIMEOUT
+                    )
+                    revision = current.get("revision")
+                    if (
+                        current.get("schema_version") != 1
+                        or not isinstance(revision, str)
+                        or not revision
+                        or unchanged
+                        and revision != configuration["revision"]
+                    ):
+                        return False
+                    configuration = current
+                controls = configuration["global"]
+                return (
+                    processing_configuration(configuration).get("execution_ready")
+                    is True
+                    and controls["enabled"] is True
+                    and controls["paused"] is False
+                    and self.gates.processing_window_open(configuration)
+                    and drain_requested(self.journal.directory) is None
+                    and not self.stop.is_set()
+                )
+            except (KeyError, TypeError, ValueError, OSError):
+                return False
+
+        return allowed
+
+    def publish_review_feedback(self, local, configuration):
+        publish_review(self.client, local, self.publication_gate(configuration))
+
+    def publish_issue_filing(self, local, configuration):
+        return publish_issue(self.client, local, self.publication_gate(configuration))
+
     def cycle(self, state, configuration):
         self.check_shutdown()
         self.state = state
@@ -237,6 +285,9 @@ class Controller:
         local = state.get("run")
         if local:
             if local["run"]["state"] == "completed":
+                self.publish_review_feedback(local, configuration)
+                if not self.publish_issue_filing(local, configuration):
+                    return "publication_pending"
                 if self.completed:
                     self.completed(
                         state,
@@ -324,7 +375,10 @@ class Controller:
                 return "wait"
         self.check_shutdown()
         run_id = str(uuid4())
-        self.gates.prepare_claim(state, run_id, decision)
+        try:
+            self.gates.prepare_claim(state, run_id, decision)
+        except CheckpointExpired:
+            return "wait"
         payload = {
             "run_id": run_id,
             "configuration_revision": configuration["revision"],
@@ -333,10 +387,16 @@ class Controller:
             payload["project_ids"] = lifecycle.claim_project_ids
             if lifecycle.claim_review_project_ids:
                 payload["review_project_ids"] = lifecycle.claim_review_project_ids
+            if lifecycle.claim_analysis_project_ids:
+                payload["analysis_project_ids"] = lifecycle.claim_analysis_project_ids
             if lifecycle.claim_manual_only:
                 payload["manual_only"] = True
         self.journal.prepare(state, run_id, "claim", payload)
         self.check_shutdown()
+        if not self.gates.current(decision):
+            state["operation"] = None
+            self.gates.abandon_claim(state, run_id)
+            return "wait"
         result = self.client.request("POST", "/api/v1/runner/runs/claim/", payload)
         recovery.accept_claim(state, result)
         return "claimed" if state.get("run") else "empty"
@@ -362,17 +422,36 @@ class Controller:
                         "Authenticated startup check passed; no work was claimed."
                     )
                     return
+                previous_gate = state.get("gates", {}).get("checkpoint")
                 result = self.cycle(state, configuration)
                 poll = configuration["global"].get("polling_interval_seconds", 30)
                 if type(poll) is not int or not 1 <= poll <= 86400:
                     raise InvalidResponse("Polling interval is invalid.")
                 delay = 1
-                self.stop.wait(
-                    0.01
-                    if result
-                    in {"continue", "claimed", "saved", "delivery_ready", "completed"}
-                    else poll
-                )
+                if result == "publication_pending":
+                    self.stop.wait(min(poll, 30))
+                elif result in {
+                    "continue",
+                    "claimed",
+                    "saved",
+                    "delivery_ready",
+                    "completed",
+                }:
+                    self.stop.wait(0.01)
+                else:
+                    gate = state.get("gates", {}).get("checkpoint")
+                    if (
+                        gate is not previous_gate
+                        and gate
+                        and any(
+                            reading.get("weekly_drain") for reading in gate["readings"]
+                        )
+                    ):
+                        next_check = datetime.fromisoformat(gate["next_check_at"])
+                        seconds = (next_check - self.gates.clock()).total_seconds()
+                        self.stop.wait(min(poll, max(0.01, seconds)))
+                    else:
+                        self.stop.wait(poll)
             except AuthenticationError:
                 self.suspend_owned(state, ownership_lost=True)
                 raise

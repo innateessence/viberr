@@ -39,6 +39,29 @@ both findings and fails explicitly when its context cannot hold the complete
 input. The archive limit bounds transport bytes. Models and provider settings
 determine how much of that input fits their context.
 
+Private project analysis uses the same isolated `reviewer-code` role with a
+fixed analysis prompt and a pinned `analysis.json` sample over standard input.
+Analysis dispatch requires the dedicated `private_analysis_no_execution`
+check in the worker's current boot proof. A review proof from the current boot
+that omits this check can still qualify private pull request review. For a
+supported crash, the worker can run a separate, offline Python 3.12 standard-library
+check. Its installed calculator reads the pinned expression as data and applies
+fixed operations to the control and failure inputs. The application source stays
+inert throughout both steps.
+
+Keep live project analysis disabled until the selected provider, account and
+model pass acceptance on that worker. When live acceptance is authorized, use
+a small synthetic sample and one near the 896 KiB canonical JSON limit, both
+within the raw file bounds. Place the cited calculation near the end of the
+larger input to check that the provider received the complete sample. Confirm
+that the installed check succeeds on the control input and reproduces the exact
+failure twice at the pinned calculation. With **File verified issues on
+GitHub** off, confirm that each scan records private results in Vibearr and
+leaves GitHub issues, reviews and refs unchanged. Qualify optional filing
+separately on a designated test repository. The trusted runner handles filing
+after a successful scan, using its selected publication credential. The worker
+keeps the same read-only analysis role and offline verification check.
+
 The effective repair allowance is bounded by both frozen execution and factory
 policy and never exceeds two. Explicit zero remains zero. Retries and resumes
 retain original deadlines, usage charges and operation identities. Unsupported

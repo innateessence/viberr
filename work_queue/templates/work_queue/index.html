@@ -49,7 +49,10 @@
         <tr>
           <td><span class="status-pill status-{{ item.status }}">{{ item.get_status_display }}</span>{% if item.waiting_reason or item.runner_wait_reason %}<span class="cell-note warning-text">Waiting</span>{% endif %}</td>
           <td>
-            {% if item.review_title %}
+            {% if item.is_analysis %}
+            <span class="cell-title">Project analysis</span>
+            <span class="cell-note">{% if item.latest_run_id %}<a href="{% url 'runner_plan_detail' item.latest_run_id %}">Latest private analysis attempt</a>{% else %}Scheduled private analysis{% endif %}</span>
+            {% elif item.review_title %}
             {% if item.review_url %}<a class="cell-title" href="{{ item.review_url }}" target="_blank" rel="noopener noreferrer">{{ item.review_title }}</a>{% else %}<span class="cell-title">{{ item.review_title }}</span>{% endif %}
             <span class="cell-note">{% if item.latest_run_id %}<a href="{% url 'runner_plan_detail' item.latest_run_id %}">Latest private review attempt</a>{% else %}Private review{% endif %}</span>
             {% else %}
@@ -63,13 +66,13 @@
             <span class="cell-note">{% if item.issue_number %}<a href="{{ item.issue_repository|slice:':-4' }}/issues/{{ item.issue_number }}" target="_blank" rel="noopener noreferrer">{{ item.get_source_display }} #{{ item.issue_number }}</a> · {{ item.get_issue_state_display }}{% else %}{{ item.get_source_display }} · #{{ item.pk }}{% endif %}</span>
             {% if item.followup_number %}<span class="cell-note">{% if item.result_url %}<a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">Repair PR #{{ item.followup_number }}</a>{% else %}Repair PR #{{ item.followup_number }}{% endif %} · {{ item.followup_label }}</span>{% endif %}
             {% endif %}
-            {% if item.waiting_reason %}<span class="cell-note warning-text">{{ item.waiting_reason }}</span>{% endif %}
-            {% if item.runner_wait_reason %}<span class="cell-note warning-text">Runner wait · {{ item.runner_wait_reason }}</span>{% endif %}
+            {% if item.waiting_reason %}<span class="cell-note warning-text{% if item.is_analysis %} analysis-wait{% endif %}">{{ item.waiting_reason }}</span>{% endif %}
+            {% if item.runner_wait_reason %}<span class="cell-note warning-text{% if item.is_analysis %} analysis-wait{% endif %}">Runner wait · {{ item.runner_wait_reason }}</span>{% endif %}
           </td>
           <td><a href="{{ item.project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ item.project.name }}</a></td>
           <td><span class="priority priority-{{ item.priority }}" aria-label="{{ item.get_priority_display }} priority">{{ item.get_priority_display }}<span class="sr-only"> priority</span></span></td>
           <td class="date-cell"><time datetime="{{ item.created_at|date:'c' }}">{{ item.created_at|date:"M j, Y" }}<span class="cell-note">{{ item.created_at|date:"H:i T" }}</span></time></td>
-          <td class="row-actions"><a class="button-remove" href="{% url 'delete_item' item.pk %}" aria-label="Delete work item #{{ item.pk }}">Delete</a></td>
+          <td class="row-actions">{% if not item.is_analysis %}<a class="button-remove" href="{% url 'delete_item' item.pk %}" aria-label="Delete work item #{{ item.pk }}">Delete</a>{% endif %}</td>
         </tr>
       {% endfor %}</tbody>
     </table>

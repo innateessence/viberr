@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid5
 
 from django.test import Client as DjangoClient, TestCase
 from django.urls import reverse
@@ -26,6 +27,7 @@ from vibearr_runner.client import (
     UnavailableError,
 )
 from vibearr_runner.controller import Controller
+from vibearr_runner.delivery import DeliveryError
 from vibearr_runner.journal import Journal
 from vibearr_runner.maintenance import Maintenance
 from vibearr_runner.native_contract import digest as evidence_digest
@@ -38,6 +40,8 @@ from work_queue.services import enqueue_item
 from work_queue.tasks import import_auto_issues
 from work_queue.test_review_sync import raw_pull
 
+from .configuration import configuration_document
+from .findings import active_findings, dismiss_finding
 from .models import Run
 from .test_review_claims import ReviewClaimFixture
 
@@ -47,15 +51,34 @@ CONTENT = b"printf '%s\\n' incompatible\n"
 PREVIOUS_CONTENT = b"printf '%s\\n' compatible\n"
 MERGE_BASE_SHA = "e" * 40
 PATCH = "@@ -1 +1 @@\n-printf '%s\\n' compatible\n+printf '%s\\n' incompatible"
+PUBLICATION_TOKEN = "fixture-review-publication-token"
+PUBLICATION_ACTOR = 28
+POSTED_REVIEW_ID = 723
 FINDINGS = {
     "findings": [
         review_finding(
             path=PATH,
             impact="Consumers would no longer receive the compatible status.",
             evidence="The check prints a different status on the success path.",
+            check="compatibility",
         )
     ]
 }
+MULTIPLE_FINDINGS = {
+    "findings": [
+        *FINDINGS["findings"],
+        review_finding(
+            path=PATH,
+            impact="Callers would treat a failed check as successful.",
+            evidence="The replacement status leaves the failure exit path unused.",
+            check="error_path",
+        ),
+    ]
+}
+
+
+class LostReviewResponse(BaseException):
+    """Interrupt the controller after GitHub stores the review."""
 
 
 def github_blob(content):
@@ -68,6 +91,40 @@ def github_blob(content):
     }
 
 
+def review_source_response(case, pull, url, *, diff=False):
+    repository = f"/repositories/{pull['base']['repo']['id']}"
+    blob = github_blob(CONTENT)
+    base_sha, head_sha = (pull[side]["sha"] for side in ("base", "head"))
+    if url == f"{repository}/pulls/{pull['number']}":
+        return deepcopy(pull), {}
+    if url == f"{repository}/compare/{base_sha}...{head_sha}?per_page=1":
+        if diff:
+            return (
+                f"diff --git a/{PATH} b/{PATH}\nindex 1234567..89abcde 100644\n"
+                f"--- a/{PATH}\n+++ b/{PATH}\n{PATCH}\n"
+            ), {}
+        return {
+            "base_commit": {"sha": base_sha},
+            "merge_base_commit": {"sha": MERGE_BASE_SHA},
+            "total_commits": 1,
+            "files": [
+                {
+                    "filename": PATH,
+                    "status": "modified",
+                    "sha": blob["sha"],
+                    "additions": 1,
+                    "deletions": 1,
+                    "changes": 2,
+                    "patch": PATCH,
+                }
+            ],
+        }, {}
+    if url == f"{repository}/git/blobs/{blob['sha']}":
+        return blob, {}
+    case.assertEqual(url, f"{repository}/contents/{PATH}?ref={MERGE_BASE_SHA}")
+    return {"type": "file", "path": PATH, **github_blob(PREVIOUS_CONTENT)}, {}
+
+
 class ReviewRunnerClient(Client):
     """Replace HTTP transport while keeping real machine views and authentication."""
 
@@ -75,7 +132,9 @@ class ReviewRunnerClient(Client):
         super().__init__("http://queue.invalid", token)
         self.django = DjangoClient()
         self.requests = requests
+        self.before_request = None
         self.after_response = None
+        self.feedback_preparations = []
 
     def request(
         self, method, path, payload=None, *, timeout=None, checkpoint=None, query=None
@@ -83,6 +142,8 @@ class ReviewRunnerClient(Client):
         if checkpoint is not None and checkpoint() is not True:
             raise UnavailableError("Fixture request interrupted before transport.")
         self.requests.append((method, path, deepcopy(payload), deepcopy(query)))
+        if self.before_request is not None:
+            self.before_request(method, path, payload)
         headers = {"HTTP_AUTHORIZATION": f"Bearer {self.token}"}
         if self.controller_secret:
             headers["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = self.controller_secret
@@ -105,6 +166,8 @@ class ReviewRunnerClient(Client):
                 f"Fixture runner API {path} returned HTTP {response.status_code}."
             )
         data = response.json()
+        if path.endswith("/feedback/") and payload["action"] == "prepare":
+            self.feedback_preparations.append(data["status"])
         if self.after_response is not None:
             self.after_response(method, path, payload)
         return data
@@ -186,9 +249,10 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
                 return_value=self.worker.profile,
             )
         )
-        self.enterContext(
+        self.github_feedback = self.enterContext(
             patch(
                 "vibearr_runner.delivery.GitHubDeliveryClient.request",
+                autospec=True,
                 side_effect=AssertionError(
                     "Private review attempted a runner GitHub request."
                 ),
@@ -222,36 +286,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.review_reads.append(url)
         if self.review_unavailable:
             raise GitHubAPIError("Fixture GitHub outage.")
-        blob = github_blob(CONTENT)
-        base_sha, head_sha = (self.pull[side]["sha"] for side in ("base", "head"))
-        if url == f"/repositories/99/pulls/{self.pull['number']}":
-            return deepcopy(self.pull), {}
-        if url == f"/repositories/99/compare/{base_sha}...{head_sha}?per_page=1":
-            if limits.get("diff"):
-                return (
-                    f"diff --git a/{PATH} b/{PATH}\nindex 1234567..89abcde 100644\n"
-                    f"--- a/{PATH}\n+++ b/{PATH}\n{PATCH}\n"
-                ), {}
-            return {
-                "base_commit": {"sha": base_sha},
-                "merge_base_commit": {"sha": MERGE_BASE_SHA},
-                "total_commits": 1,
-                "files": [
-                    {
-                        "filename": PATH,
-                        "status": "modified",
-                        "sha": blob["sha"],
-                        "additions": 1,
-                        "deletions": 1,
-                        "changes": 2,
-                        "patch": PATCH,
-                    }
-                ],
-            }, {}
-        if url == f"/repositories/99/git/blobs/{blob['sha']}":
-            return blob, {}
-        self.assertEqual(url, f"/repositories/99/contents/{PATH}?ref={MERGE_BASE_SHA}")
-        return {"type": "file", "path": PATH, **github_blob(PREVIOUS_CONTENT)}, {}
+        return review_source_response(self, self.pull, url, diff=limits.get("diff"))
 
     def discover(self):
         result = import_auto_issues()
@@ -318,6 +353,95 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
             )
         )
         self.assertFalse((self.root / "workspaces" / str(run.pk) / "checkout").exists())
+
+    def enable_feedback(
+        self, item, *, before_dispatch=None, before_confirm=None, after_post=None
+    ):
+        credential = self.review_credential(
+            "Review publication", "github", "token", PUBLICATION_TOKEN
+        )
+        self.settings.repository_credential = credential
+        self.settings.save(update_fields=["repository_credential"])
+        self.project.publish_reviews = True
+        self.project.save(update_fields=["publish_reviews", "updated_at"])
+
+        repository_url = self.project.repository_url.removesuffix(".git")
+        repository = urlsplit(repository_url).path.strip("/")
+        repository_path = f"/repos/{repository}"
+        pull_path = f"{repository_path}/pulls/{self.pull['number']}"
+        pull_url = f"{repository_url}/pull/{self.pull['number']}"
+        reviews_path = f"{pull_path}/reviews"
+        head_sha = self.pull["head"]["sha"]
+        repository_data = {
+            **self.pull["base"]["repo"],
+            "full_name": repository,
+            "html_url": repository_url,
+        }
+        remote_reviews = []
+        pull_reads = 0
+
+        def request(client, method, path, payload=None):
+            nonlocal pull_reads
+            self.assertEqual(client.token, PUBLICATION_TOKEN)
+            if method == "GET":
+                self.assertIsNone(payload)
+                if path == "/user":
+                    return {"id": PUBLICATION_ACTOR}
+                if path == repository_path:
+                    return {
+                        **repository_data,
+                        "archived": False,
+                        "disabled": False,
+                        "permissions": {"push": True},
+                    }
+                if path == pull_path:
+                    pull_reads += 1
+                    if pull_reads == 1 and before_dispatch is not None:
+                        before_dispatch()
+                    if pull_reads == 2 and before_confirm is not None:
+                        before_confirm()
+                    remote_pull = deepcopy(self.pull)
+                    remote_pull.update(locked=False, html_url=pull_url)
+                    remote_pull["base"]["repo"].update(repository_data)
+                    remote_pull["head"]["repo"].update(
+                        full_name="contributor/project",
+                        html_url="https://github.com/contributor/project",
+                    )
+                    return remote_pull
+                if path == f"{reviews_path}?per_page=100":
+                    return deepcopy(remote_reviews)
+
+            self.assertEqual((method, path), ("POST", reviews_path))
+            self.assertEqual(set(payload), {"body", "commit_id", "event"})
+            self.assertEqual(payload["event"], "COMMENT")
+            self.assertEqual(payload["commit_id"], head_sha)
+            run = Run.objects.get(item=item, state=Run.State.COMPLETED)
+            self.assertTrue(
+                run.evidence.filter(kind="review_feedback_dispatch").exists()
+            )
+            self.assertFalse(remote_reviews, "The controller attempted a second POST.")
+            review = {
+                "id": POSTED_REVIEW_ID,
+                "user": {"id": PUBLICATION_ACTOR},
+                "state": "COMMENTED",
+                "commit_id": head_sha,
+                "body": payload["body"],
+                "html_url": f"{pull_url}#pullrequestreview-{POSTED_REVIEW_ID}",
+            }
+            remote_reviews.append(review)
+            if after_post is not None:
+                after_post()
+            return deepcopy(review)
+
+        self.github_feedback.side_effect = request
+        return remote_reviews
+
+    def feedback_actions(self):
+        return [
+            payload["action"]
+            for method, path, payload, _ in self.requests
+            if method == "POST" and path.endswith("/feedback/")
+        ]
 
     def test_fork_review_recovers_committed_finish_and_shows_private_history(self):
         manual = enqueue_item(
@@ -440,6 +564,9 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.assertEqual(self.review_reads, review_reads)
         self.assertEqual(len(self.worker.started), 2)
         self.assertEqual(run.evidence.filter(kind="review_report").count(), 1)
+        self.assertNotIn("feedback", run.configuration_snapshot)
+        self.assertEqual(self.feedback_actions(), [])
+        self.github_feedback.assert_not_called()
         self.assertIsNotNone(run.retention.reporting_acknowledged_at)
         self.verify_no_coding(run)
         history = self.client.get(reverse("runner_plan_history"))
@@ -452,6 +579,288 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.assertNotContains(detail, "Contributor instructions")
         self.assertNotContains(detail, "review.json")
         self.assertNotContains(detail, "printf")
+        self.assertNotContains(detail, "GitHub feedback")
+
+    def test_feedback_reconciles_a_lost_github_response_after_restart(self):
+        item = self.discover()
+        report = deepcopy(MULTIPLE_FINDINGS)
+        self.worker.results["reviewer-code"] = report
+
+        def lose_response():
+            raise LostReviewResponse
+
+        posted = self.enable_feedback(item, after_post=lose_response)
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            with self.assertRaises(LostReviewResponse):
+                self.advance(controller, state, "completed")
+            self.assertNotIn(PUBLICATION_TOKEN, journal.path.read_text())
+
+        run = Run.objects.get(item=item)
+        dispatch = run.evidence.get(kind="review_feedback_dispatch")
+        self.assertEqual(dispatch.operation_id, uuid5(run.pk, dispatch.kind))
+        self.assertEqual(dispatch.payload["repository_id"], 99)
+        self.assertEqual(dispatch.payload["number"], 17)
+        self.assertEqual(dispatch.payload["head_sha"], "b" * 40)
+        self.assertEqual(dispatch.payload["actor_id"], PUBLICATION_ACTOR)
+        self.assertEqual(len(dispatch.payload["fingerprints"]), len(report["findings"]))
+        self.assertFalse(run.evidence.filter(kind="review_feedback_result").exists())
+        self.assertEqual(self.feedback_actions(), ["prepare", "dispatch", "confirm"])
+        self.assertFalse(
+            Run.objects.filter(
+                pk=run.pk, retention__reporting_acknowledged_at__isnull=False
+            ).exists()
+        )
+        detail_url = reverse("runner_plan_detail", args=[run.pk])
+        self.assertContains(
+            self.client.get(detail_url), "Delivery could not be confirmed"
+        )
+
+        with Journal(self.root) as journal:
+            restarted, state = self.controller(journal)
+            self.advance(restarted, state, "completed")
+            self.assertNotIn("run", state)
+            self.assertNotIn(PUBLICATION_TOKEN, journal.path.read_text())
+
+        self.assertEqual(
+            self.feedback_actions(),
+            ["prepare", "dispatch", "confirm", "prepare", "result"],
+        )
+        self.assertEqual(len(posted), 1)
+        body = posted[0]["body"]
+        self.assertIn(f"{PATH}:1", body)
+        self.assertIn(
+            "Check that existing callers can still use the previous input and output contract.",
+            body,
+        )
+        self.assertIn(
+            "Check that failure paths return an error and leave state consistent.", body
+        )
+        for finding in report["findings"]:
+            self.assertNotIn(finding["impact"].rstrip("."), body)
+            self.assertNotIn(finding["evidence"].rstrip("."), body)
+        self.assertTrue(body.endswith(f"<!-- vibearr-review:99:17:{'b' * 40} -->"))
+        self.assertNotIn(PUBLICATION_TOKEN, body)
+        self.assertEqual(
+            dispatch.payload["digest"], hashlib.sha256(body.encode()).hexdigest()
+        )
+
+        result = run.evidence.get(kind="review_feedback_result")
+        self.assertEqual(result.operation_id, uuid5(run.pk, result.kind))
+        self.assertEqual(
+            result.payload, {"outcome": "posted", "review_id": POSTED_REVIEW_ID}
+        )
+        self.assertEqual(run.evidence.get(kind="review_report").payload, report)
+        self.assertEqual(len(self.worker.started), 2)
+        self.assertNotIn(PUBLICATION_TOKEN, json.dumps(self.worker.manifests))
+        for artifact in self.worker.artifacts.values():
+            self.assertNotIn(PUBLICATION_TOKEN.encode(), artifact)
+        payloads = list(run.evidence.values_list("payload", flat=True))
+        self.assertNotIn(
+            PUBLICATION_TOKEN, json.dumps([run.configuration_snapshot, payloads])
+        )
+        run.refresh_from_db()
+        self.assertIsNotNone(run.retention.reporting_acknowledged_at)
+        self.verify_no_coding(run)
+
+        detail = self.client.get(detail_url)
+        self.assertContains(detail, "Posted on GitHub")
+        self.assertContains(
+            detail,
+            f"https://github.com/example/project/pull/17#pullrequestreview-{POSTED_REVIEW_ID}",
+        )
+        self.assertContains(detail, "Private review")
+        self.assertContains(detail, report["findings"][0]["impact"])
+        self.assertNotContains(detail, PUBLICATION_TOKEN)
+        self.assertNotContains(detail, "vibearr-review:")
+
+    def test_feedback_retries_known_result_when_github_becomes_unavailable(self):
+        item = self.discover()
+        posted = self.enable_feedback(item)
+        provider_calls_at_interruption = None
+
+        def interrupt_result(method, path, payload):
+            nonlocal provider_calls_at_interruption
+            if (
+                provider_calls_at_interruption is not None
+                or method != "POST"
+                or not path.endswith("/feedback/")
+                or payload["action"] != "result"
+            ):
+                return
+            self.assertEqual(len(posted), 1)
+            self.assertEqual(payload["outcome"], "posted")
+            self.assertEqual(payload["review_id"], POSTED_REVIEW_ID)
+            run = Run.objects.get(item=item)
+            self.assertFalse(
+                run.evidence.filter(kind="review_feedback_result").exists()
+            )
+            self.assertNotIn(PUBLICATION_TOKEN, journal.path.read_text())
+            provider_calls_at_interruption = self.github_feedback.call_count
+            self.github_feedback.side_effect = DeliveryError("Fixture GitHub outage.")
+            raise UnavailableError(
+                "Fixture interrupted result reporting before transport."
+            )
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.before_request = interrupt_result
+            self.advance(controller, state, "completed")
+            self.assertEqual(controller.client.feedback_preparations, ["ready"])
+            self.assertNotIn(PUBLICATION_TOKEN, journal.path.read_text())
+
+        self.assertEqual(
+            self.feedback_actions(),
+            ["prepare", "dispatch", "confirm", "result", "result"],
+        )
+        first_result, retried_result = [
+            payload
+            for method, path, payload, _ in self.requests
+            if method == "POST"
+            and path.endswith("/feedback/")
+            and payload["action"] == "result"
+        ]
+        self.assertEqual(retried_result, first_result)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(
+            self.github_feedback.call_count, provider_calls_at_interruption
+        )
+        run = Run.objects.get(item=item)
+        self.assertEqual(
+            run.evidence.get(kind="review_feedback_result").payload,
+            {"outcome": "posted", "review_id": POSTED_REVIEW_ID},
+        )
+        self.assertIsNotNone(run.retention.reporting_acknowledged_at)
+
+    def test_feedback_skips_post_when_github_head_advances_after_dispatch(self):
+        item = self.discover()
+        posted = self.enable_feedback(item)
+
+        def advance_github_head(method, path, payload):
+            if (
+                method == "POST"
+                and path.endswith("/feedback/")
+                and payload["action"] == "dispatch"
+            ):
+                self.pull["head"]["sha"] = "c" * 40
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.after_response = advance_github_head
+            self.advance(controller, state, "completed")
+
+        self.assertEqual(self.feedback_actions(), ["prepare", "dispatch", "result"])
+        self.assertEqual(posted, [])
+        item.refresh_from_db()
+        self.assertEqual(item.source_metadata["head_sha"], "b" * 40)
+        self.assertEqual(self.pull["head"]["sha"], "c" * 40)
+        run = Run.objects.get(item=item)
+        dispatch = run.evidence.get(kind="review_feedback_dispatch")
+        self.assertEqual(dispatch.payload["head_sha"], "b" * 40)
+        self.assertEqual(
+            run.evidence.get(kind="review_feedback_result").payload,
+            {"outcome": "unknown"},
+        )
+        self.assertEqual(run.evidence.get(kind="review_report").payload, FINDINGS)
+        self.assertEqual(run.result_status, QueueItem.Status.SUCCEEDED)
+        self.assertIsNotNone(run.retention.reporting_acknowledged_at)
+
+    def test_feedback_skips_post_when_project_reenables_feedback_after_dispatch(self):
+        item = self.discover()
+
+        def turn_feedback_off_and_on():
+            run = Run.objects.get(item=item)
+            self.assertTrue(
+                run.evidence.filter(kind="review_feedback_dispatch").exists()
+            )
+            revision = configuration_document(self.runner)["revision"]
+            self.project.publish_reviews = False
+            self.project.save(update_fields=["publish_reviews"])
+            self.project.publish_reviews = True
+            self.project.save(update_fields=["publish_reviews"])
+            self.assertEqual(configuration_document(self.runner)["revision"], revision)
+            self.assertNotEqual(
+                self.project.updated_at.isoformat(),
+                run.configuration_snapshot["feedback"]["project_updated_at"],
+            )
+
+        posted = self.enable_feedback(item, before_confirm=turn_feedback_off_and_on)
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            self.advance(controller, state, "completed")
+
+        self.assertEqual(self.feedback_actions(), ["prepare", "dispatch", "confirm"])
+        self.assertEqual(posted, [])
+        item.refresh_from_db()
+        self.assertEqual(item.source_metadata["head_sha"], self.pull["head"]["sha"])
+        run = Run.objects.get(item=item)
+        self.assertEqual(
+            run.evidence.get(kind="review_feedback_result").payload,
+            {"outcome": "unknown"},
+        )
+        self.assertEqual(run.evidence.get(kind="review_report").payload, FINDINGS)
+        self.assertEqual(run.result_status, QueueItem.Status.SUCCEEDED)
+        self.assertIsNotNone(run.retention.reporting_acknowledged_at)
+
+    def test_feedback_skips_post_when_a_finding_is_dismissed_after_dispatch(self):
+        item = self.discover()
+        report = deepcopy(MULTIPLE_FINDINGS)
+        self.worker.results["reviewer-code"] = report
+
+        def dismiss_one_finding():
+            [group] = active_findings(project_id=self.project.pk)
+            run = Run.objects.get(pk=group["run_id"], item=item)
+            self.assertTrue(
+                run.evidence.filter(kind="review_feedback_dispatch").exists()
+            )
+            finding, _ = group["findings"]
+            self.assertTrue(dismiss_finding(run.pk, finding["fingerprint"]))
+
+        posted = self.enable_feedback(item, before_confirm=dismiss_one_finding)
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            self.advance(controller, state, "completed")
+
+        self.assertEqual(self.feedback_actions(), ["prepare", "dispatch", "confirm"])
+        self.assertEqual(posted, [])
+        [group] = active_findings(project_id=self.project.pk)
+        self.assertEqual(len(group["findings"]), 1)
+        run = Run.objects.get(item=item)
+        self.assertEqual(
+            run.evidence.get(kind="review_feedback_result").payload,
+            {"outcome": "unknown"},
+        )
+        self.assertEqual(run.evidence.get(kind="review_report").payload, report)
+        self.assertEqual(run.result_status, QueueItem.Status.SUCCEEDED)
+        self.assertIsNotNone(run.retention.reporting_acknowledged_at)
+
+    def test_pausing_feedback_between_preflight_and_dispatch_keeps_private_report(self):
+        item = self.discover()
+
+        def pause_feedback():
+            self.project.publish_reviews = False
+            self.project.save(update_fields=["publish_reviews", "updated_at"])
+
+        posted = self.enable_feedback(item, before_dispatch=pause_feedback)
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            self.advance(controller, state, "completed")
+
+        run = Run.objects.get(item=item)
+        self.assertEqual(self.feedback_actions(), ["prepare", "dispatch"])
+        self.assertEqual(posted, [])
+        self.assertFalse(run.evidence.filter(kind="review_feedback_dispatch").exists())
+        result = run.evidence.get(kind="review_feedback_result")
+        self.assertEqual(result.operation_id, uuid5(run.pk, result.kind))
+        self.assertEqual(result.payload, {"outcome": "paused"})
+        self.assertEqual(run.native_outcome, "reviewed")
+        self.assertEqual(run.result_status, QueueItem.Status.SUCCEEDED)
+        self.assertEqual(run.evidence.get(kind="review_report").payload, FINDINGS)
+        self.assertIsNotNone(run.retention.reporting_acknowledged_at)
+        self.verify_no_coding(run)
+        detail = self.client.get(reverse("runner_plan_detail", args=[run.pk]))
+        self.assertContains(detail, "Processing is paused.")
+        self.assertContains(detail, FINDINGS["findings"][0]["impact"])
 
     def test_restart_recovers_review_claim_after_lost_claim_response(self):
         item = self.discover()

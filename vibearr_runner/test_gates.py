@@ -87,6 +87,169 @@ class GateTests(TestCase):
             "five_hour_remaining_percent": five_hour,
         }
 
+    def weekly_drain(self, hours=24, target=5, five_hour=10):
+        self.token_budget(five_hour=five_hour)
+        self.config["global"]["token_budget"].update(
+            drain_at_hours=hours, drain_remaining_percent=target
+        )
+
+    def allowance(self, reset, weekly=20, five_hour=70):
+        return (
+            self.window(weekly, reset=reset, identity="weekly"),
+            self.window(
+                five_hour, reset=self.now + timedelta(hours=4), identity="five_hour"
+            ),
+        )
+
+    def test_weekly_drain_starts_at_boundary_and_ends_at_the_reset(self):
+        self.weekly_drain()
+        self.config["global"]["polling_interval_seconds"] = 86400
+        start = self.now + timedelta(seconds=3)
+        reset = start + timedelta(hours=24)
+        self.usage(*self.allowance(reset))
+        before = self.evaluate()
+        self.assertEqual(before.reasons, ("usage_reserve",))
+        self.assertEqual(before.next_check_at, start.isoformat())
+        self.assertFalse(before.readings[0]["weekly_drain"]["active"])
+
+        self.now = start
+        self.usage(*self.allowance(reset, weekly=5.1))
+        self.assertTrue(self.evaluate().allowed)
+        self.usage(*self.allowance(reset, weekly=5))
+        at_target = self.evaluate()
+        self.assertEqual(at_target.reasons, ("usage_reserve",))
+        self.assertTrue(at_target.readings[0]["weekly_drain"]["active"])
+
+        self.now = reset - timedelta(seconds=2)
+        self.usage(*self.allowance(reset))
+        self.assertEqual(self.evaluate().next_check_at, reset.isoformat())
+        self.now = reset
+        expired = self.evaluate()
+        self.assertEqual(expired.reasons, ("usage_stale",))
+        self.assertNotIn("weekly_drain", expired.readings[0])
+        self.usage(*self.allowance(reset + timedelta(days=7)))
+        self.assertEqual(self.evaluate().reasons, ("usage_reserve",))
+        self.usage(*self.allowance(reset + timedelta(days=7), weekly=41))
+        self.assertTrue(self.evaluate().allowed)
+
+    def test_zero_drain_target_still_enforces_five_hour_reserve_across_reset(self):
+        self.weekly_drain(target=0, five_hour=10)
+        reset = self.now + timedelta(hours=12)
+        weekly = self.window(0.1, reset=reset, identity="weekly")
+        five_reset = self.now + timedelta(seconds=2)
+        self.usage(weekly, self.window(10, reset=five_reset, identity="five_hour"))
+        at_five_hour = self.evaluate()
+        self.assertEqual(at_five_hour.reasons, ("usage_reserve",))
+        self.assertEqual(at_five_hour.next_check_at, five_reset.isoformat())
+        self.now = five_reset
+        self.assertIn("usage_stale", self.evaluate().reasons)
+        self.usage(*self.allowance(reset, weekly=0.1, five_hour=11))
+        self.assertTrue(self.evaluate().allowed)
+        self.usage(*self.allowance(reset, weekly=0))
+        self.assertEqual(self.evaluate().reasons, ("usage_reserve",))
+
+    def test_drain_waives_claim_cap_only_when_all_participating_accounts_drain(self):
+        self.weekly_drain()
+        reset = self.now + timedelta(minutes=10)
+        self.usage(*self.allowance(reset))
+        self.claim()
+        self.gates.complete_run(self.state, "run")
+        self.config["accounts"].append({"backend": "other", "credential_id": 2})
+        adapter = FakeUsage(self.allowance(reset + timedelta(days=1)))
+        self.gates.adapters[("other", 2)] = adapter
+        mixed = self.evaluate()
+        self.assertEqual(mixed.reasons, ("window_limit", "usage_reserve"))
+        self.assertTrue(mixed.readings[0]["weekly_drain"]["active"])
+        self.assertFalse(mixed.readings[1]["weekly_drain"]["active"])
+        adapter.reading = UsageReading(True, self.allowance(reset + timedelta(hours=6)))
+        self.assertEqual(self.claim("second").tasks_started, 1)
+        self.assertIn("resume_owned_run_first", self.evaluate().reasons)
+        self.gates.complete_run(self.state, "second")
+        self.assertTrue(self.evaluate().allowed)
+        self.assertEqual(sum(self.state["gates"]["counts"].values()), 2)
+        self.now = reset
+        adapter.reading = UsageReading(True, self.allowance(reset + timedelta(hours=6)))
+        self.usage(*self.allowance(reset + timedelta(days=7), weekly=41))
+        after_reset = self.evaluate()
+        self.assertEqual(after_reset.reasons, ("window_limit",))
+        self.assertTrue(after_reset.permits_active_prompt)
+
+    def test_invalid_or_incomplete_readings_never_relax_weekly_reserve(self):
+        self.weekly_drain()
+        reset = self.now + timedelta(hours=1)
+        weekly, five_hour = self.allowance(reset)
+        for windows in (
+            (weekly,),
+            (
+                weekly,
+                self.window(
+                    reset=reset,
+                    identity="five_hour",
+                    observed=self.now - timedelta(minutes=5),
+                ),
+            ),
+            (weekly, self.window(reset=self.now, identity="five_hour")),
+            (
+                weekly,
+                self.window(reset=reset, identity="five_hour", percent=float("nan")),
+            ),
+            (weekly, self.window(identity="five_hour")),
+            (weekly, five_hour, weekly),
+            (weekly, five_hour, self.window(identity="")),
+            (weekly, five_hour, self.window()),
+            (self.window(20, identity="weekly"), five_hour),
+        ):
+            with self.subTest(windows=windows):
+                self.usage(*windows)
+                decision = self.evaluate()
+                self.assertFalse(decision.allowed)
+                self.assertNotIn("weekly_drain", decision.readings[0])
+
+    def test_invalid_disabled_or_missing_drain_config_keeps_normal_reserve(self):
+        self.usage(*self.allowance(self.now + timedelta(hours=1)))
+        for hours, target in (
+            (0, 5),
+            (None, 5),
+            (24, None),
+            (168, 5),
+            (24, 41),
+            (24, False),
+        ):
+            with self.subTest(hours=hours, target=target):
+                self.weekly_drain(hours=hours, target=target)
+                decision = self.evaluate()
+                self.assertEqual(decision.reasons, ("usage_reserve",))
+                self.assertNotIn("weekly_drain", decision.readings[0])
+
+    def test_owned_prompt_keeps_frozen_account_and_checks_target_before_next_prompt(
+        self,
+    ):
+        self.weekly_drain()
+        reset = self.now + timedelta(hours=1)
+        self.usage(*self.allowance(reset))
+        self.claim()
+        self.config["accounts"] = [{"backend": "other", "credential_id": 2}]
+        self.gates.adapters[("other", 2)] = FakeUsage(self.allowance(reset))
+        self.usage(*self.allowance(reset, weekly=5))
+        self.state = self.journal.load()
+        self.assertEqual(
+            self.evaluate(checkpoint="model", run_id="run").reasons, ("usage_reserve",)
+        )
+        self.assertTrue(
+            self.evaluate(checkpoint="periodic", run_id="run").permits_active_prompt
+        )
+        self.config["global"]["paused"] = True
+        self.assertFalse(
+            self.evaluate(checkpoint="periodic", run_id="run").permits_active_prompt
+        )
+
+    def test_weekly_drain_respects_pause_schedule_and_capacity(self):
+        self.weekly_drain()
+        self.usage(*self.allowance(self.now + timedelta(hours=1)))
+        self.assertEqual(self.evaluate(active_count=1).reasons, ("capacity",))
+        self.config["global"].update(schedule_mode="windows", paused=True)
+        self.assertEqual(self.evaluate().reasons, ("paused", "outside_window"))
+
     def test_token_budget_uses_separate_thresholds_and_blocks_equality(self):
         self.token_budget()
         for weekly, five_hour, allowed in (
@@ -447,6 +610,13 @@ class GateTests(TestCase):
         with self.assertRaises(JournalError):
             self.gates.prepare_claim(self.state, "run", decision)
 
+    def test_clock_rollback_expires_gate_decisions(self):
+        decision = self.evaluate()
+        self.now -= timedelta(seconds=1)
+        self.assertFalse(self.gates.current(decision))
+        with patch.object(self.gates, "clock", side_effect=[NOW, self.now]):
+            self.assertEqual(self.evaluate().reasons, ("checkpoint_expired",))
+
     def test_superseded_claim_checkpoint_cannot_prepare_a_claim(self):
         decision = self.evaluate()
         self.config["global"]["paused"] = True
@@ -683,6 +853,49 @@ class ControllerGateTests(ServerCase):
         self.assertEqual(
             writes, ["/api/v1/runner/controller/", "/api/v1/runner/gates/report/"]
         )
+
+    def test_idle_runner_rechecks_at_drain_start_before_its_poll_interval(self):
+        config = copy.deepcopy(CONFIG)
+        config["global"].update(
+            polling_interval_seconds=86400,
+            token_budget={
+                "id": 1,
+                "name": "Weekly reserve",
+                "weekly_remaining_percent": 40,
+                "five_hour_remaining_percent": 0,
+                "drain_at_hours": 24,
+                "drain_remaining_percent": 5,
+            },
+        )
+        self.server.responses["/api/v1/runner/configuration/"] = (200, config)
+        self.server.responses["/api/v1/runner/gates/report/"] = (
+            200,
+            {"schema_version": 1},
+        )
+        stop = threading.Event()
+        with Journal(self.path) as journal:
+            gates = GateEvaluator(
+                journal,
+                clock=lambda: NOW,
+                adapters={
+                    ("fake", 1): FakeUsage(
+                        [
+                            UsageWindow(
+                                "weekly", 20, NOW, NOW + timedelta(hours=24, seconds=3)
+                            ),
+                            UsageWindow("five_hour", 70, NOW, NOW + timedelta(hours=4)),
+                        ]
+                    )
+                },
+            )
+            with patch.object(
+                stop, "wait", side_effect=lambda delay: stop.set()
+            ) as wait:
+                Controller(self.client, journal, stop, gates=gates).run()
+            wait.assert_called_once_with(3)
+            self.assertEqual(
+                journal.load()["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+            )
 
 
 if __name__ == "__main__":

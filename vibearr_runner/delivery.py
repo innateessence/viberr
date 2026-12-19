@@ -113,7 +113,14 @@ class GitHubDeliveryClient:
         self.opener = build_opener(ProxyHandler({}), NoRedirects())
         self.request_lock = threading.Lock()
 
-    def request(self, method: str, path: str, payload: dict | None = None):
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        include_pagination: bool = False,
+    ):
         numeric_repository = method == "GET" and re.fullmatch(
             r"/repositories/[1-9][0-9]*", path
         )
@@ -125,6 +132,8 @@ class GitHubDeliveryClient:
             )
             or "#" in path
             or "\n" in path
+            or include_pagination
+            and method != "GET"
         ):
             raise DeliveryError("Invalid GitHub API path.")
         if self.read_only and method != "GET":
@@ -154,7 +163,11 @@ class GitHubDeliveryClient:
 
         def send():
             try:
-                outcome.append(self.send(request, method, deadline))
+                outcome.append(
+                    self.send(
+                        request, method, deadline, include_pagination=include_pagination
+                    )
+                )
             except Exception as exc:
                 outcome.append(exc)
             finally:
@@ -176,7 +189,14 @@ class GitHubDeliveryClient:
             "GitHub response unavailable; reconcile delivery before retrying."
         ) from None
 
-    def send(self, request: Request, method: str, deadline: float):
+    def send(
+        self,
+        request: Request,
+        method: str,
+        deadline: float,
+        *,
+        include_pagination: bool = False,
+    ):
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
                 if method == "DELETE" and response.status == 204:
@@ -184,6 +204,11 @@ class GitHubDeliveryClient:
                 if (
                     response.status not in {200, 201}
                     or response.headers.get_content_type() != "application/json"
+                    or include_pagination
+                    and (
+                        response.status != 200
+                        or response.headers.get("Content-Range") is not None
+                    )
                 ):
                     raise ValueError
                 raw = bytearray()
@@ -194,7 +219,13 @@ class GitHubDeliveryClient:
                         raise ValueError
                     if not chunk:
                         break
-                return json.loads(raw)
+                value = json.loads(raw)
+                if include_pagination:
+                    content_length = response.headers.get("Content-Length")
+                    if content_length is not None and int(content_length) != len(raw):
+                        raise ValueError
+                    return value, tuple(response.headers.get_all("Link", ()))
+                return value
         except HTTPError as exc:
             status = exc.code
             retry_at = github_retry_at(exc.headers)

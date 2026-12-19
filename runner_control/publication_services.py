@@ -98,7 +98,8 @@ def outstanding_pull_numbers(repository_ids, *, fresh_open_pulls=(), exempt_pull
     return outstanding
 
 
-def outstanding_project_counts(projects, *, fresh_open_pulls=(), exempt_pull=None):
+def outstanding_project_pulls(projects, *, fresh_open_pulls=(), exempt_pull=None):
+    """Return protected outstanding numbers by project and repository identity."""
     projects = {project.pk: project for project in projects}
     unbound = {
         p.repository_url.lower()
@@ -132,8 +133,17 @@ def outstanding_project_counts(projects, *, fresh_open_pulls=(), exempt_pull=Non
         exempt_pull=exempt_pull,
     )
     return {
-        project_id: sum(len(pulls[identity]) for identity in identities)
+        project_id: {identity: pulls[identity] for identity in identities}
         for project_id, identities in repositories.items()
+    }
+
+
+def outstanding_project_counts(projects, *, fresh_open_pulls=(), exempt_pull=None):
+    return {
+        project_id: sum(map(len, repositories.values()))
+        for project_id, repositories in outstanding_project_pulls(
+            projects, fresh_open_pulls=fresh_open_pulls, exempt_pull=exempt_pull
+        ).items()
     }
 
 

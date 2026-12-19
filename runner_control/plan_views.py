@@ -1,11 +1,11 @@
 import json
+import re
 
 from django.core.paginator import Paginator
 from django.db.models import prefetch_related_objects
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
 
-from credentials.models import APISettings
 from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available
 
@@ -14,8 +14,10 @@ from .configuration import configuration_document
 from .gate_models import RunnerGateEvidence
 from .plan_api import document_data
 from .plan_presentation import (
+    analysis_report_evidence,
     eligible_queue_items,
     gate_wait_reason,
+    is_analysis_run,
     is_review_run,
     present_run,
     report_run,
@@ -24,8 +26,9 @@ from .plan_presentation import (
     present_global_record,
     present_gates,
     present_configuration,
-    present_configuration_payload,
+    present_project_names,
     queued_gate_wait_reason,
+    review_feedback,
     review_report_evidence,
 )
 from .factory_presentation import (
@@ -52,20 +55,41 @@ def activity(request):
     queue_wait = queued_gate_wait_reason() if not active_runs else ""
     if queue_wait and not eligible_queue_items().exists():
         queue_wait = ""
+    drain_reports = present_gates(
+        RunnerGateEvidence.objects.filter(
+            runner__enabled=True, report__token_budget__drain_at_hours__gt=0
+        )
+        .select_related("runner")
+        .order_by("runner_id")
+    )
     response = render(
         request,
         "runner_control/activity.html",
-        {"runs": page.object_list, "page": page, "queue_wait_reason": queue_wait},
+        {
+            "runs": page.object_list,
+            "page": page,
+            "queue_wait_reason": queue_wait,
+            "drain_reports": [
+                report for report in drain_reports if report.weekly_drain_configured
+            ],
+        },
     )
     response["Cache-Control"] = "no-store"
     return response
+
+
+def _decision_id(values):
+    if len(values) != 1 or not re.fullmatch(r"[0-9]{1,19}", values[0]):
+        return None
+    decision_id = int(values[0])
+    return decision_id if 0 < decision_id < 2**63 else None
 
 
 @require_GET
 def history(request):
     runs = (
         Run.objects.select_related("item", "runner")
-        .prefetch_related(review_report_evidence())
+        .prefetch_related(review_report_evidence(), analysis_report_evidence())
         .order_by("-created_at", "-pk")
     )
     status = request.GET.get("state", "")
@@ -75,30 +99,38 @@ def history(request):
         runs = runs.filter(state=status)
     page = Paginator(runs, 25).get_page(request.GET.get("page"))
     page.object_list = [present_run(run) for run in prepare_factory_runs(page)]
+    selection = request.GET.getlist("decision")
+    issue_page = request.GET.get("issue_page")
     decisions = IssueDecision.objects.none()
-    if not status:
+    if selection or issue_page or not status:
         decisions = IssueDecision.objects.select_related("item__project").only(
-            "reason", "created_at", "item__project__name", "item__issue_number"
+            "reason",
+            "created_at",
+            "item__project_id",
+            "item__project__name",
+            "item__issue_number",
         )
-    decision_page = Paginator(decisions, 5).get_page(request.GET.get("issue_page"))
-    if decision_page:
-        configuration = configuration_document()
-        import_reference = (
-            APISettings.objects.filter(pk=1)
-            .values_list("github_credential_id", flat=True)
-            .first()
+    if selection:
+        decision_id = _decision_id(selection)
+        decisions = (
+            decisions.filter(
+                pk=decision_id,
+                item__deleted_at__isnull=True,
+                item__project__deleted_at__isnull=True,
+            )
+            if decision_id is not None
+            else decisions.none()
         )
-        if import_reference:
-            configuration["credentials"].append({"id": import_reference})
-        names, _ = present_configuration_payload(
-            configuration, [decision.item.project.name for decision in decision_page]
-        )
-        if names is None:
-            names = [
-                f"Project {decision.item.project_id}" for decision in decision_page
-            ]
-        for decision, name in zip(decision_page, names):
-            decision.project_name = name
+        issue_page = 1
+    decision_page = Paginator(decisions, 5).get_page(issue_page)
+    names = present_project_names(
+        {
+            decision.item.project_id: decision.item.project.name
+            for decision in decision_page
+        }
+    )
+    for decision in decision_page:
+        decision.project_name = names[decision.item.project_id]
     response = render(
         request,
         "runner_control/plan_history.html",
@@ -106,6 +138,7 @@ def history(request):
             "runs": page,
             "page": page,
             "decision_page": decision_page,
+            "decision_selected": bool(selection),
             "state_filter": status,
             "states": Run.State.choices,
         },
@@ -148,6 +181,13 @@ def detail(request, run_id):
     run = get_object_or_404(
         Run.objects.select_related("item__project", "runner"), pk=run_id
     )
+    if is_analysis_run(run):
+        prefetch_related_objects([run], analysis_report_evidence())
+        response = render(
+            request, "runner_control/analysis_detail.html", {"run": present_run(run)}
+        )
+        response["Cache-Control"] = "no-store"
+        return response
     if is_review_run(run):
         prefetch_related_objects([run], review_report_evidence())
         response = render(
@@ -156,6 +196,7 @@ def detail(request, run_id):
             {
                 "run": present_run(run),
                 "retry_review": review_retry_available(run.item, run),
+                "feedback": review_feedback(run),
             },
         )
         response["Cache-Control"] = "no-store"

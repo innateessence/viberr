@@ -204,6 +204,10 @@ class ReviewContractTests(unittest.TestCase):
             review_finding(evidence='password = "example-value"'),
             review_finding(evidence="e" * 2049),
             review_finding(evidence="Invalid \ud800"),
+            review_finding(check="invented"),
+            review_finding(check="Compatibility"),
+            review_finding(check=["empty_input"]),
+            review_finding(check=None),
         ):
             with self.subTest(finding=finding), self.assertRaises(ValueError):
                 validate_review_report({"findings": [finding]}, lines)
@@ -217,6 +221,16 @@ class ReviewContractTests(unittest.TestCase):
                 },
                 lines,
             )
+
+    def test_specific_check_and_explicit_private_check_preserve_the_report(self):
+        lines = review_lines(review_bundle())
+        report = {
+            "findings": [
+                review_finding(check="empty_input"),
+                review_finding(check="private"),
+            ]
+        }
+        self.assertEqual(validate_review_report(report, lines), report)
 
     def test_profile_requires_exact_read_only_qualified_entry(self):
         profile = reviewer_profile()
@@ -240,3 +254,17 @@ class ReviewContractTests(unittest.TestCase):
         wrong["profile_digest"] = wrong["qualification"]["profile_digest"] = "7" * 64
         with self.assertRaises(ValueError):
             validate_review_profile(wrong)
+
+    def test_analysis_requires_its_own_measured_isolation_check(self):
+        profile = reviewer_profile()
+        self.assertEqual(validate_review_profile(profile), profile)
+        with self.assertRaises(ValueError):
+            validate_review_profile(profile, analysis=True)
+        checks = profile["qualification"]["checks"]
+        checks["private_analysis_no_execution"] = True
+        self.assertEqual(validate_review_profile(profile), profile)
+        self.assertEqual(validate_review_profile(profile, analysis=True), profile)
+        checks["private_analysis_no_execution"] = "true"
+        for analysis in (False, True):
+            with self.subTest(analysis=analysis), self.assertRaises(ValueError):
+                validate_review_profile(profile, analysis=analysis)

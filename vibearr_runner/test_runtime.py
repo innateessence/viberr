@@ -59,7 +59,11 @@ class ServerCase(TestCase):
             "/api/v1/runner/configuration/": (200, CONFIG),
             "/api/v1/runner/runs/active/": (200, {"run": None, "item": None}),
         }
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
         self.thread.start()
         self.client = Client(
             f"http://127.0.0.1:{self.server.server_port}", "test-token", timeout=0.2
@@ -275,7 +279,9 @@ class ClientTests(ServerCase):
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHeaders)
         server.daemon_threads = True
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
         thread.start()
         try:
             client = Client(

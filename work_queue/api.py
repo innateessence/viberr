@@ -9,7 +9,7 @@ from projects.api import project_data
 
 from .forms import QueueItemForm
 from .models import QueueItem
-from .services import claim_next, finish_item, source_wait_reason
+from .services import READ_ONLY_SOURCES, claim_next, finish_item, source_wait_reason
 
 
 def item_data(item, *, include_claim=False):
@@ -88,7 +88,7 @@ def finish(request, pk):
     except ValueError:
         message = "Send the claim token returned when claiming work."
         raise ValidationError({"claim_token": message})
-    items = QueueItem.objects.exclude(source=QueueItem.Source.PULL)
+    items = QueueItem.objects.exclude(source__in=READ_ONLY_SOURCES)
     if not items.filter(pk=pk).exists():
         return JsonResponse({"error": "Item not found."}, status=404)
     result = {

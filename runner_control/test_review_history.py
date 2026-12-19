@@ -1,4 +1,4 @@
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -22,7 +22,13 @@ class ReviewHistoryTests(TestCase):
         cls.runner = RunnerIdentity.objects.create(name="history-runner")
 
     def review_run(
-        self, *, revision=None, outcome="reviewed", active=False, **overrides
+        self,
+        *,
+        revision=None,
+        outcome="reviewed",
+        active=False,
+        feedback=False,
+        **overrides,
     ):
         revision = revision or self.revision
         snapshot = {
@@ -35,6 +41,12 @@ class ReviewHistoryTests(TestCase):
             },
             "review": revision,
         }
+        if feedback:
+            snapshot["feedback"] = {
+                "project_updated_at": self.project.updated_at.isoformat(),
+                "credential_id": 1,
+                "secret_version": 1,
+            }
         values = {
             "state": Run.State.ACTIVE if active else Run.State.COMPLETED,
             "active_slot": 1 if active else None,
@@ -62,6 +74,113 @@ class ReviewHistoryTests(TestCase):
 
     def detail(self, run):
         return self.client.get(reverse("runner_plan_detail", args=[run.pk]))
+
+    @staticmethod
+    def feedback_evidence(run, suffix, payload, *, protected=True):
+        kind = f"review_feedback_{suffix}"
+        return RunEvidence.objects.create(
+            run=run,
+            operation_id=uuid5(run.pk, kind) if protected else uuid4(),
+            kind=kind,
+            payload=payload,
+        )
+
+    def feedback_dispatch(self, run, **changes):
+        self.feedback_evidence(
+            run,
+            "dispatch",
+            {
+                "repository_id": self.revision["repository_id"],
+                "number": self.revision["number"],
+                "head_sha": self.revision["head_sha"],
+                "actor_id": 48,
+                "digest": "c" * 64,
+                "fingerprints": ["f" * 64],
+                **changes,
+            },
+        )
+
+    def test_review_feedback_links_to_verified_posted_review_and_keeps_report(self):
+        run = self.review_run(
+            feedback=True, result_url="https://example.invalid/untrusted"
+        )
+        self.record_report(run, {"impact": "Saved finding."})
+        self.feedback_dispatch(run)
+        self.feedback_evidence(run, "result", {"outcome": "posted", "review_id": 152})
+
+        response = self.detail(run)
+        self.assertContains(response, "Posted on GitHub")
+        self.assertContains(
+            response,
+            'href="https://github.com/example/project/pull/17#pullrequestreview-152"',
+        )
+        self.assertContains(response, "Saved finding.")
+        self.assertNotContains(response, "example.invalid")
+        self.assertNotContains(response, "c" * 64)
+        self.assertNotContains(response, "f" * 64)
+
+    def test_review_feedback_requires_opt_in_and_protected_evidence(self):
+        private = self.review_run()
+        self.feedback_dispatch(private)
+        self.feedback_evidence(
+            private, "result", {"outcome": "posted", "review_id": 152}
+        )
+        self.assertNotContains(self.detail(private), "GitHub feedback")
+
+        run = self.review_run(feedback=True)
+        self.feedback_dispatch(run)
+        self.feedback_evidence(
+            run, "result", {"outcome": "posted", "review_id": 152}, protected=False
+        )
+        response = self.detail(run)
+        self.assertContains(response, "Delivery could not be confirmed.")
+        self.assertNotContains(response, "Posted on GitHub")
+
+    def test_review_feedback_shows_fixed_reasons_and_checks_dispatch_identity(self):
+        run = self.review_run(feedback=True)
+        self.record_report(run, {"impact": "Still saved privately."})
+        self.feedback_evidence(run, "result", {"outcome": "sensitive"})
+        response = self.detail(run)
+        self.assertContains(response, "Feedback held")
+        self.assertContains(
+            response, "The report contains sensitive or potentially private content."
+        )
+        self.assertContains(response, "Still saved privately.")
+
+        different_head = self.review_run(feedback=True)
+        self.feedback_dispatch(different_head, head_sha="d" * 40)
+        self.feedback_evidence(
+            different_head, "result", {"outcome": "posted", "review_id": 152}
+        )
+        response = self.detail(different_head)
+        self.assertContains(response, "Check the upstream pull request on GitHub.")
+        self.assertNotContains(response, "Posted on GitHub")
+        self.assertNotContains(response, "pullrequestreview-152")
+
+    def test_review_feedback_handles_missing_safe_url(self):
+        run = self.review_run(feedback=True)
+        run.configuration_snapshot["repository_url"] = "https://example.invalid/project"
+        run.save(update_fields=["configuration_snapshot"])
+        self.feedback_dispatch(run)
+        self.feedback_evidence(run, "result", {"outcome": "posted", "review_id": 152})
+
+        response = self.detail(run)
+        self.assertContains(response, "Posted on GitHub")
+        self.assertContains(response, "Review #152")
+        self.assertNotContains(response, "pullrequestreview-152")
+        self.assertNotContains(response, "example.invalid")
+
+    def test_held_review_explains_supported_check_requirement(self):
+        run = self.review_run(feedback=True)
+        self.record_report(run, {"impact": "Private finding.", "check": "private"})
+        self.feedback_evidence(run, "result", {"outcome": "unavailable"})
+
+        response = self.detail(run)
+        self.assertContains(response, "Feedback held")
+        self.assertContains(
+            response, "Posting requires a supported check for every finding."
+        )
+        self.assertContains(response, "Private finding.")
 
     def test_history_keeps_each_review_on_its_claimed_commits(self):
         first = self.review_run()
@@ -167,6 +286,10 @@ class ReviewHistoryTests(TestCase):
         retry_url = reverse("runner_operator_retry", args=[latest.pk])
         response = self.detail(latest)
         self.assertContains(response, "Retry review")
+        self.assertContains(
+            response,
+            "A new attempt uses the project’s current GitHub feedback setting.",
+        )
         self.assertContains(response, f'action="{retry_url}"')
         self.assertRedirects(
             self.client.post(retry_url), reverse("runner_plan_detail", args=[latest.pk])
