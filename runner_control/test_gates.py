@@ -145,6 +145,63 @@ class GateEvidenceTests(TestCase):
                     )
                     self.assertContains(page, "weekly: 23% remaining")
 
+    def test_weekly_drain_suppression_roundtrips_and_renders(self):
+        self.weekly_drain_report()
+        checked = datetime.fromisoformat(self.report["checked_at"])
+        reading = self.report["readings"][0]
+        reading["weekly_drain"].update(
+            active=False, suppressed_until=(checked + timedelta(hours=1)).isoformat()
+        )
+        self.report["reasons"] = ["release_disabled"]
+        weekly, five_hour = reading["windows"]
+        weekly["remaining_percent"] = 100
+        response = self.post()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["evidence"]["report"]["readings"], self.report["readings"]
+        )
+        for route in ("runner_activity", "runner_system"):
+            with self.subTest(route=route):
+                page = self.client.get(reverse(route))
+                self.assertContains(
+                    page,
+                    "Weekly allowance increased · 100% weekly remaining · Usual 40% weekly reserve applies",
+                )
+                self.assertNotContains(page, "Weekly drain active")
+
+        self.report["checked_at"] = (checked + timedelta(microseconds=1)).isoformat()
+        self.report["reasons"].append("usage_reserve")
+        reading["status"] = "reserve"
+        weekly.update(remaining_percent=40, status="reserve")
+        five_hour.update(remaining_percent=0, status="reserve")
+        self.assertEqual(self.post().status_code, 200)
+        for route in ("runner_activity", "runner_system"):
+            with self.subTest(route=route):
+                page = self.client.get(reverse(route))
+                self.assertContains(
+                    page,
+                    "Weekly allowance increased · 40% weekly remaining · Weekly reserve reached",
+                )
+                self.assertContains(page, "5-hour reserve reached")
+                self.assertNotContains(page, "Weekly drain active")
+
+    def test_report_rejects_invalid_weekly_drain_suppression(self):
+        self.weekly_drain_report()
+        checked = datetime.fromisoformat(self.report["checked_at"])
+        for active, until in (
+            (True, (checked + timedelta(hours=1)).isoformat()),
+            (False, self.report["checked_at"]),
+            (False, (checked + timedelta(seconds=30)).isoformat()),
+            (False, (checked + timedelta(hours=168)).isoformat()),
+            (False, None),
+        ):
+            with self.subTest(active=active, until=until):
+                report = copy.deepcopy(self.report)
+                report["readings"][0]["weekly_drain"].update(
+                    active=active, suppressed_until=until
+                )
+                self.assertEqual(self.post(report).status_code, 400)
+
     def test_activity_marks_expired_drain_without_showing_it_as_active(self):
         self.weekly_drain_report()
         self.report["next_check_at"] = self.report["checked_at"]

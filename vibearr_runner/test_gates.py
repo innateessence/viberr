@@ -148,6 +148,111 @@ class GateTests(TestCase):
         self.usage(*self.allowance(reset, weekly=0))
         self.assertEqual(self.evaluate().reasons, ("usage_reserve",))
 
+    def test_weekly_refill_restores_normal_reserve_and_claim_cap(self):
+        self.weekly_drain(target=0)
+        reset = self.now + timedelta(hours=12)
+        self.usage(*self.allowance(reset, weekly=100))
+        self.assertTrue(self.evaluate().readings[0]["weekly_drain"]["active"])
+        self.usage(*self.allowance(reset, weekly=20))
+        self.claim()
+
+        self.now += timedelta(seconds=1)
+        self.usage(*self.allowance(reset, weekly=100))
+        refilled = self.evaluate(checkpoint="periodic", run_id="run")
+        self.assertTrue(refilled.permits_active_prompt)
+        self.assertFalse(refilled.readings[0]["weekly_drain"]["active"])
+        self.assertEqual(
+            refilled.readings[0]["weekly_drain"]["suppressed_until"], reset.isoformat()
+        )
+        self.gates.complete_run(self.state, "run")
+        capped = self.evaluate()
+        self.assertEqual(capped.reasons, ("window_limit",))
+        self.assertEqual(capped.tasks_started, 1)
+
+        self.config["revision"] = "updated"
+        self.config["global"]["tasks_per_window"] = 2
+        self.config["global"]["token_budget"]["drain_at_hours"] = 0
+        self.evaluate()
+        self.config["global"]["token_budget"]["drain_at_hours"] = 24
+        self.state = self.journal.load()
+        self.gates = GateEvaluator(self.journal, clock=lambda: self.now)
+        adapter = self.usage(*self.allowance(reset, weekly=41))
+        with patch.object(adapter, "read_usage", side_effect=TimeoutError):
+            self.assertEqual(self.evaluate().reasons, ("usage_unavailable",))
+        self.assertTrue(self.evaluate().allowed)
+        self.usage(*self.allowance(reset, weekly=40))
+        self.assertEqual(self.evaluate().reasons, ("usage_reserve",))
+
+    def test_partial_weekly_refill_is_detected_with_a_missing_five_hour_window(self):
+        self.weekly_drain(target=0)
+        reset = self.now + timedelta(hours=12)
+        self.usage(*self.allowance(reset, weekly=10))
+        self.assertTrue(self.evaluate().allowed)
+
+        self.now += timedelta(seconds=1)
+        new_reset = reset + timedelta(days=7)
+        self.usage(self.window(30, reset=new_reset, identity="weekly"))
+        self.assertEqual(self.evaluate().reasons, ("usage_missing",))
+
+        self.config["accounts"].append({"backend": "fake", "credential_id": 2})
+        self.gates.adapters[("fake", 2)] = FakeUsage(self.allowance(reset, weekly=5))
+        self.usage(*self.allowance(reset, weekly=9))
+        reverted = self.evaluate()
+        self.assertEqual(reverted.reasons, ("usage_reserve",))
+        self.assertEqual(
+            reverted.readings[0]["weekly_drain"]["suppressed_until"], reset.isoformat()
+        )
+        self.assertTrue(reverted.readings[1]["weekly_drain"]["active"])
+
+    def test_weekly_refill_suppression_expires_at_the_previous_reset(self):
+        self.weekly_drain(target=0)
+        self.config["global"]["polling_interval_seconds"] = 86400
+        reset = self.now + timedelta(seconds=3)
+        self.usage(*self.allowance(reset, weekly=20))
+        self.assertTrue(self.evaluate().allowed)
+
+        self.now += timedelta(seconds=1)
+        new_reset = reset + timedelta(days=7)
+        self.usage(*self.allowance(new_reset, weekly=100))
+        blocked_drain = self.evaluate()
+        self.assertEqual(blocked_drain.next_check_at, reset.isoformat())
+        self.assertEqual(
+            blocked_drain.readings[0]["weekly_drain"]["suppressed_until"],
+            reset.isoformat(),
+        )
+        self.now = reset
+        self.assertFalse(self.gates.current(blocked_drain))
+        self.usage(*self.allowance(new_reset, weekly=30))
+        self.assertEqual(self.evaluate().reasons, ("usage_reserve",))
+        self.assertNotIn("weekly_drain_history", self.state["gates"])
+
+        self.now = new_reset - timedelta(hours=12)
+        self.usage(*self.allowance(new_reset, weekly=15))
+        self.assertTrue(self.evaluate().allowed)
+
+    def test_weekly_refill_keeps_cutoff_through_a_temporary_earlier_reset(self):
+        self.weekly_drain(target=0)
+        reset = self.now + timedelta(hours=12)
+        earlier_reset = reset - timedelta(hours=2)
+        self.usage(*self.allowance(reset, weekly=20))
+        self.assertTrue(self.evaluate().allowed)
+
+        self.now += timedelta(seconds=1)
+        self.usage(*self.allowance(earlier_reset, weekly=10))
+        self.assertTrue(self.evaluate().allowed)
+
+        self.now += timedelta(seconds=1)
+        self.usage(*self.allowance(reset, weekly=20))
+        self.assertEqual(self.evaluate().reasons, ("usage_reserve",))
+
+        self.now = earlier_reset
+        self.usage(*self.allowance(reset, weekly=15))
+        decision = self.evaluate()
+        self.assertEqual(decision.reasons, ("usage_reserve",))
+        self.assertEqual(
+            decision.readings[0]["weekly_drain"]["suppressed_until"], reset.isoformat()
+        )
+
     def test_drain_waives_claim_cap_only_when_all_participating_accounts_drain(self):
         self.weekly_drain()
         reset = self.now + timedelta(minutes=10)

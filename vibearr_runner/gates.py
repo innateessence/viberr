@@ -285,7 +285,7 @@ class GateEvaluator:
         if run_id:
             original_accounts = gate.get("attempt_accounts", {}).get(run_id, [])
             usage_configuration["accounts"].extend(original_accounts)
-        readings, usage_reasons = self._usage(usage_configuration, now)
+        readings, usage_reasons = self._usage(usage_configuration, gate, now)
         all_draining = bool(readings) and all(
             reading.get("weekly_drain", {}).get("active") for reading in readings
         )
@@ -302,8 +302,14 @@ class GateEvaluator:
             next_check = min(next_check, next_boundary)
         for reading in readings:
             drain = reading.get("weekly_drain")
-            if drain and not drain["active"]:
-                next_check = min(next_check, datetime.fromisoformat(drain["starts_at"]))
+            if drain:
+                start = datetime.fromisoformat(drain["starts_at"])
+                if now < start:
+                    next_check = min(next_check, start)
+                if drain.get("suppressed_until"):
+                    next_check = min(
+                        next_check, datetime.fromisoformat(drain["suppressed_until"])
+                    )
             for window in reading["windows"]:
                 expiry = datetime.fromisoformat(window["observed_at"]) + timedelta(
                     seconds=self.max_usage_age_seconds
@@ -345,7 +351,7 @@ class GateEvaluator:
         self.journal.save(state)
         return decision
 
-    def _usage(self, configuration: dict[str, Any], now: datetime):
+    def _usage(self, configuration: dict[str, Any], gate, now: datetime):
         controls = configuration["global"]
         budget = controls.get("token_budget")
         enforced = controls["reserve_enabled"] or budget is not None
@@ -369,6 +375,11 @@ class GateEvaluator:
                 and 0 <= target <= min(100, budget["weekly_remaining_percent"])
             ):
                 drain_hours, drain_target = hours, target
+        drain_history = {
+            key: entry
+            for key, entry in gate.get("weekly_drain_history", {}).items()
+            if now < datetime.fromisoformat(entry["reset_at"])
+        }
         reports = []
         reasons = []
         accounts = configuration["accounts"]
@@ -402,14 +413,25 @@ class GateEvaluator:
                     thresholds,
                     drain_enabled=bool(drain_hours),
                 )
-                if valid and drain_hours:
-                    self._apply_weekly_drain(report, now, drain_hours, drain_target)
             except Exception:
                 # Provider errors never become an unlimited allowance or leak provider text.
                 report["status"] = "unavailable"
+            else:
+                history_key = f"{key[0]}:{key[1]}"
+                previous = drain_history.get(history_key)
+                if drain_hours or previous:
+                    current = self._track_weekly_drain(
+                        report, now, drain_hours, drain_target, valid, previous
+                    )
+                    if current:
+                        drain_history[history_key] = current
             reports.append(report)
             if enforced and report["status"] != "ready":
                 reasons.append(f"usage_{report['status']}")
+        if drain_history:
+            gate["weekly_drain_history"] = drain_history
+        else:
+            gate.pop("weekly_drain_history", None)
         return reports, reasons
 
     def _reading(
@@ -492,15 +514,57 @@ class GateEvaluator:
         )
         return unusable is None
 
-    def _apply_weekly_drain(self, report, checked_at, hours, target):
+    def _track_weekly_drain(self, report, checked_at, hours, target, valid, previous):
+        weekly_windows = [
+            window for window in report["windows"] if window["window_id"] == "weekly"
+        ]
+        # The weekly signal can arrive while the 5-hour reading is unusable.
+        if len(weekly_windows) != 1:
+            return previous
+        weekly = weekly_windows[0]
+        if weekly["status"] not in {"ready", "reserve"}:
+            return previous
+        observed = weekly["observed_at"]
+        remaining = weekly["remaining_percent"]
+        new_observation = previous is None or datetime.fromisoformat(
+            observed
+        ) >= datetime.fromisoformat(previous["observed_at"])
+        if (
+            previous
+            and not previous["suppressed"]
+            and new_observation
+            and remaining > previous["remaining_percent"]
+        ):
+            previous = {**previous, "suppressed": True}
+        suppressed_until = (
+            previous["reset_at"] if previous and previous["suppressed"] else None
+        )
+        active = False
+        if valid and hours:
+            active = self._apply_weekly_drain(
+                report, checked_at, hours, target, suppressed_until
+            )
+        if new_observation and not suppressed_until and (active or previous):
+            return {
+                "observed_at": observed,
+                "remaining_percent": remaining,
+                # Keep the first active reset through provider corrections.
+                "reset_at": previous["reset_at"] if previous else weekly["reset_at"],
+                "suppressed": False,
+            }
+        return previous
+
+    def _apply_weekly_drain(self, report, checked_at, hours, target, suppressed_until):
         windows = {window["window_id"]: window for window in report["windows"]}
         if any(window["reset_at"] is None for window in windows.values()):
-            return
+            return False
         weekly = windows["weekly"]
         reset = datetime.fromisoformat(weekly["reset_at"])
         start = reset - timedelta(hours=hours)
-        active = start <= checked_at < reset
+        active = suppressed_until is None and start <= checked_at < reset
         report["weekly_drain"] = {"starts_at": stamp(start), "active": active}
+        if suppressed_until is not None:
+            report["weekly_drain"]["suppressed_until"] = suppressed_until
         if active:
             weekly["status"] = (
                 "ready" if weekly["remaining_percent"] > target else "reserve"
@@ -513,6 +577,7 @@ class GateEvaluator:
                 ),
                 "ready",
             )
+        return active
 
     def prepare_claim(
         self, state: dict[str, Any], run_id: str, decision: GateDecision

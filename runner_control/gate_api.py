@@ -234,8 +234,21 @@ def validate_reading(reading, checked, next_check, drain_hours):
             invalid()
     if has_drain:
         drain = reading["weekly_drain"]
-        keys(drain, {"starts_at", "active"})
+        has_suppression = isinstance(drain, dict) and "suppressed_until" in drain
+        keys(
+            drain,
+            {"starts_at", "active"}
+            | ({"suppressed_until"} if has_suppression else set()),
+        )
         start = timestamp(drain["starts_at"])
+        if has_suppression:
+            until = timestamp(drain["suppressed_until"])
+            if (
+                until <= checked
+                or until - checked > timedelta(hours=167)
+                or next_check > until
+            ):
+                invalid()
         by_id = {window["window_id"]: window for window in windows}
         if (
             not drain_hours
@@ -258,9 +271,8 @@ def validate_reading(reading, checked, next_check, drain_hours):
         reset = timestamp(by_id["weekly"]["reset_at"])
         if (
             reset - start != timedelta(hours=drain_hours)
-            or drain["active"] != (start <= checked < reset)
-            or not drain["active"]
-            and next_check > start
+            or drain["active"] != (not has_suppression and start <= checked < reset)
+            or checked < start < next_check
         ):
             invalid()
 
