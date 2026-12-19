@@ -293,9 +293,42 @@ def present_artifact(data, current_binding=None, *, specification_id="", intake_
     return result
 
 
-def factory_summary(data, authority=None):
+def intake_report(entry):
+    if entry is None:
+        return {}
+    payload = entry["payload"]
+    labels = {
+        "accept": "Accepted",
+        "needs_info": "Needs information",
+        "reject": "Rejected",
+    }
+    return {
+        "label": labels[payload["verdict"]],
+        "rationale": payload["rationale"],
+        "questions": payload["questions"],
+    }
+
+
+def factory_summary(data, authority=None, *, intake_context=None):
     entries = [present_artifact(entry) for entry in data]
     valid = [entry for entry in entries if not entry["unavailable"]]
+    if intake_context is not None:
+        intake = next(
+            (
+                entry
+                for entry in valid
+                if entry["role"] == "intake"
+                and entry["document"]["context_id"] == intake_context
+            ),
+            None,
+        )
+        return {
+            "present": bool(data),
+            "intake_only": True,
+            "unavailable": bool(data) and intake is None,
+            "intake_report": intake_report(intake),
+            "intake_artifact_id": intake["id"] if intake else "",
+        }
     if not valid:
         return {
             "present": bool(data),
@@ -387,6 +420,7 @@ def factory_summary(data, authority=None):
         "specification_digest": current_document["specification_digest"],
         "specification_artifact_id": specification_id if specs else "",
         "intake_artifact_id": intake[-1]["id"] if current_authority and intake else "",
+        "intake_report": intake_report(intake[-1] if intake else None),
         "scope": scope,
         "risk": risk,
         "surfaces": surfaces,
@@ -438,6 +472,7 @@ def publication_summary(payload, result_url, *, state="", outcome="", cursor=Non
     if (
         observed is None
         or number != pull.get("number")
+        or observation.get("fork") != workspace.get("fork")
         or any(
             observation.get(key) != value or not value
             for key, value in expected.items()

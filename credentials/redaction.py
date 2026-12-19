@@ -2,7 +2,7 @@ from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.views.decorators.debug import sensitive_variables
 
 from .models import Credential, CredentialSecretVersion
-from .references import snapshot_credential_ids
+from .references import snapshot_redaction_credential_ids
 from .validation import validate_structured_secret
 
 
@@ -68,7 +68,7 @@ def redact_selected_payload(references, payload, *, preserve_secret_versions=Fal
 @sensitive_variables()
 def redact_run_payload(run, payload, *, preserve_secret_versions=False):
     """Call in a transaction after run authorization; mutations also require an active claim."""
-    references = snapshot_credential_ids(run.configuration_snapshot)
+    references = snapshot_redaction_credential_ids(run.configuration_snapshot)
     if not references:
         return payload
     return redact_selected_payload(

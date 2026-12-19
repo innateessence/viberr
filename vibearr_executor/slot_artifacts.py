@@ -48,6 +48,10 @@ class DependencyArtifacts:
         identifier(data["run_id"])
         directory = self.path(data["build_id"])
         profile = ValidationProfile.parse(data["profile"])
+        if not profile.requires_dependencies:
+            raise Rejected(
+                "Standard-library validation cannot receive dependency artifacts."
+            )
         artifact = data["artifact"]
         if set(artifact) != {
             "schema_version",

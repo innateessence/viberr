@@ -1,4 +1,7 @@
 {% if run.factory.present %}
+{% if run.factory.intake_only %}
+<p>Issue intake · {% if run.factory.unavailable %}Evidence unavailable{% else %}{{ run.factory.intake_report.label }}{% endif %}</p>
+{% else %}
 <section class="factory-summary" aria-label="Factory evidence summary">
   <h3>Factory{% if run.factory.round %} · Round {{ run.factory.round }}{% endif %}</h3>
   {% if run.factory.unavailable %}
@@ -20,4 +23,5 @@
   {% endif %}
   {% endif %}
 </section>
+{% endif %}
 {% endif %}

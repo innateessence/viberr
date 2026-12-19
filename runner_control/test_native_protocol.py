@@ -17,7 +17,7 @@ from credentials.test_models import TEST_KEY
 from projects.models import Project
 from vibearr_executor.artifacts import pack, result_manifest
 from vibearr_executor.contracts import canonical, digest
-from vibearr_executor.validation_profile import CHECK_IDS, ValidationProfile
+from vibearr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 from vibearr_runner import native_contract as contract
 from vibearr_executor.compact_profiles import profiles as installed_profiles
 from vibearr_executor.integrated_profiles import VERSIONS
@@ -33,13 +33,17 @@ from .plan_services import save_context, save_plan
 from .recovery_services import request_cancellation
 from .retention import acknowledge, purge_run
 from .secrets import secret_document
-from .services import RunConflict, claim_run, finish_run, record_evidence
+from .services import RunConflict, claim_run, finish_run, record_evidence, recover_claim
 from .settings_models import RunnerSettings
 from .test_settings import ConfiguredProjectMixin
 from .test_support import CONTROLLER_SECRET, provision_controller
 
 
 class NativeProtocolMixin(ConfiguredProjectMixin):
+    project_checks = ""
+    fork_url = ""
+    fork_identity: dict[str, int | str] | None = None
+
     def setUp(self):
         super().setUp()
         for selected, value in (
@@ -58,9 +62,15 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         )
         saved.save()
         Project.objects.filter(pk=self.project.pk).update(
-            github_repository_id=123, github_owner_id=456, github_default_branch="main"
+            github_repository_id=123,
+            github_owner_id=456,
+            github_default_branch="main",
+            validation_profile=self.project_checks,
         )
         self.project.refresh_from_db()
+        if self.fork_url:
+            self.project.fork_url = self.fork_url
+            self.project.save(update_fields=["fork_url"])
         self.runner_token = "native-protocol-runner"
         self.runner = RunnerIdentity.objects.create(
             name="native", token_digest=token_digest(self.runner_token)
@@ -91,8 +101,11 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
                 "file.py": (0o644, b"after\n"),
             }
         )
-        self.profile = ValidationProfile(
+        self.parent_profile = ValidationProfile(
             "sha256:" + "a" * 64, "sha256:" + "b" * 64, digest(b"example==1.0\n")
+        )
+        self.profile = self.parent_profile.for_recipe(
+            self.run.configuration_snapshot["execution_policy"]["validation_profile"]
         )
         self.deadline = (timezone.now() + timedelta(seconds=120)).isoformat()
         self.worker_identity = {
@@ -128,7 +141,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             content_type="application/json",
         )
 
-    def prepare_context(self):
+    def context_document(self, *, validation_profile=None):
         observation = {
             "repository_id": 123,
             "owner_id": 456,
@@ -139,14 +152,14 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             refresh_issue_for_launch(
                 item_id=self.item.pk,
                 claim_token=self.claim,
-                token="selected",
+                token=self.github.get_secret()["secret"],
                 runner=self.runner,
                 run_id=self.run.pk,
                 mode="initial",
             )
         self.run.refresh_from_db()
         self.item.refresh_from_db()
-        document = contract.context_document(
+        return contract.context_document(
             run_id=str(self.run.pk),
             source=self.run.source_snapshot,
             repository={
@@ -157,24 +170,31 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
                 "base_revision": "c" * 40,
                 "base_tree_sha": "d" * 40,
                 "branch": self.item.branch_name,
+                **({"fork": dict(self.fork_identity)} if self.fork_identity else {}),
             },
             source_digest=digest(self.original),
             policy_digest=self.run.configuration_snapshot["policy_digest"],
             account=selected_account(self.run),
-            validation_profile=self.profile,
+            validation_profile=validation_profile or self.profile,
             runtime_binding_digest=self.worker_identity["binding_digest"],
             acceptance_criteria=["Pass the independent required validation checks."],
         )
-        self.context = save_context(
+
+    def register_context(self, document, *, operation_id=None, reason=""):
+        return save_context(
             runner=self.runner,
             run_id=self.run.pk,
             claim_token=self.claim,
-            operation_id=uuid4(),
+            operation_id=operation_id or uuid4(),
             document=document,
             base_commit="c" * 40,
             resolved_base_branch="main",
-            reason="",
+            reason=reason,
         )
+
+    def prepare_context(self, *, validation_profile=None):
+        document = self.context_document(validation_profile=validation_profile)
+        self.context = self.register_context(document)
         plan = contract.plan_document(
             context_id=str(self.context.pk),
             context_digest=self.context.digest,
@@ -199,8 +219,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             "attempt": 0,
         }
 
-    def prepare_agent(self):
-        self.prepare_context()
+    def ordinary_intent(self):
         profiles, _ = installed_profiles(
             "sha256:" + "f" * 64, digest(b"example==1.0\n")
         )
@@ -220,7 +239,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             "deadline": self.deadline,
             "network_hosts": list(fixed.network_hosts),
         }
-        self.session = NativeSession(
+        session = NativeSession(
             "codex",
             VERSIONS["codex"],
             selected_account(self.run),
@@ -230,10 +249,13 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             manifest,
             self.worker_identity,
         )
-        self.agent_intent = self.write(
-            "native_intent",
-            contract.agent_intent(**self.common(), session=self.session),
-        )
+        return contract.agent_intent(**self.common(), session=session)
+
+    def prepare_agent(self):
+        self.prepare_context()
+        intent = self.ordinary_intent()
+        self.session = NativeSession.from_data(intent["data"]["session"])
+        self.agent_intent = self.write("native_intent", intent)
         self.intent_ids.append(str(self.agent_intent.operation_id))
 
     def observed(self, operation_id, original, changed, exit_code=0):
@@ -293,6 +315,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             "base_revision": "c" * 40,
             "tree_sha": "4" * 40,
             "commit_sha": "5" * 40,
+            **({"fork": dict(self.fork_identity)} if self.fork_identity else {}),
         }
         self.workspace_entry = self.write(
             "native_workspace",
@@ -310,8 +333,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             ),
         )
 
-    def complete_validation(self):
-        self.complete_agent()
+    def validation_session(self, profile):
         attempt_id = str(uuid4())
         context_hash = digest(
             canonical(
@@ -320,12 +342,12 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
                     "kind": "validation",
                     "tree_sha": self.workspace["tree_sha"],
                     "source_digest": digest(self.changed),
-                    "validation_profile_digest": self.profile.digest,
+                    "validation_profile_digest": profile.digest,
                 }
             )
         )
         operations = []
-        for name, fixed in zip(CHECK_IDS, self.profile.executor_profiles()):
+        for name, fixed in zip(profile.check_ids, profile.executor_profiles()):
             limits = {
                 key: min(value, self.session.manifest["limits"][key])
                 for key, value in fixed.limits.__dict__.items()
@@ -344,16 +366,21 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
                 "network_hosts": [],
             }
             operations.append({"id": name, "manifest": manifest})
-        session = {
+        return {
             "schema_version": 1,
             "run_id": str(self.run.pk),
             "attempt_id": attempt_id,
-            "profile": self.profile.data(),
-            "profile_digest": self.profile.digest,
+            "profile": profile.data(),
+            "profile_digest": profile.digest,
             "tree_sha": self.workspace["tree_sha"],
             "source_digest": digest(self.changed),
             "operations": operations,
         }
+
+    def prepare_validation_result(self):
+        self.complete_agent()
+        session = self.validation_session(self.profile)
+        operations = session["operations"]
         self.validation_intent = self.write(
             "native_intent",
             contract.validation_intent(
@@ -382,17 +409,19 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             "state": "passed",
             "provenance": None,
         }
+        return contract.validation_result(
+            intent_id=str(self.validation_intent.operation_id),
+            session=session,
+            operations=observed,
+            result={
+                "state": "passed",
+                "validation": contract.validation_evidence(value),
+            },
+        )
+
+    def complete_validation(self):
         self.validation = self.write(
-            "native_validation",
-            contract.validation_result(
-                intent_id=str(self.validation_intent.operation_id),
-                session=session,
-                operations=observed,
-                result={
-                    "state": "passed",
-                    "validation": contract.validation_evidence(value),
-                },
-            ),
+            "native_validation", self.prepare_validation_result()
         )
 
     def complete_delivery(self):
@@ -497,10 +526,272 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
+    fork_url = "https://github.com/Personal/Configured.git"
+    fork_identity: dict[str, int | str] = {
+        "repository": "personal/configured",
+        "repository_id": 789,
+        "owner_id": 987,
+    }
+
+    def grant(self, *, scope="run", purpose="repository"):
+        return secret_document(
+            {
+                "scope": scope,
+                "run_id": str(self.run.pk),
+                "claim_token": str(self.claim),
+                "purpose": purpose,
+            },
+            self.runner,
+        )
+
+    def move_fork(self, url="https://github.com/personal/replacement.git"):
+        self.project.fork_url = url
+        self.project.save(update_fields=["fork_url"])
+
+    def test_first_context_pins_exact_identity_and_subsequent_claim_keeps_it(self):
+        initial = copy.deepcopy(self.run.configuration_snapshot)
+        self.assertEqual(
+            initial["fork"],
+            {
+                **self.fork_identity,
+                "repository": "Personal/Configured",
+                "repository_id": None,
+                "owner_id": None,
+            },
+        )
+        self.grant()
+        document = self.context_document()
+        operation = uuid4()
+        context = self.register_context(document, operation_id=operation)
+        recovered = recover_claim(runner=self.runner, run_id=self.run.pk)
+        self.assertEqual(recovered.configuration_snapshot, initial)
+        self.assertEqual(
+            self.register_context(document, operation_id=operation).pk, context.pk
+        )
+        self.project.refresh_from_db()
+        self.assertEqual(
+            self.project.github_fork_repository_id, self.fork_identity["repository_id"]
+        )
+        self.assertEqual(
+            self.project.github_fork_owner_id, self.fork_identity["owner_id"]
+        )
+        self.grant()
+        finish_run(
+            runner=self.runner,
+            run_id=self.run.pk,
+            claim_token=self.claim,
+            status="failed",
+            error_summary="Fixture ended before dispatch.",
+        )
+        next_item = enqueue_item(
+            project=self.project, title="Follow-up", instructions="Use pinned fork"
+        )
+        next_run = claim_run(
+            runner=self.runner,
+            run_id=uuid4(),
+            configuration_revision=configuration_document(self.runner)["revision"],
+        )
+        self.assertEqual(next_run.item_id, next_item.pk)
+        self.assertEqual(
+            next_run.configuration_snapshot["fork"],
+            {**self.fork_identity, "repository": "Personal/Configured"},
+        )
+
+    def test_context_cannot_omit_or_substitute_the_claimed_fork(self):
+        document = self.context_document()
+        for fork in (None, {**self.fork_identity, "repository": "stranger/configured"}):
+            with self.subTest(fork=fork):
+                mismatched = copy.deepcopy(document)
+                if fork is None:
+                    del mismatched["repository"]["fork"]
+                else:
+                    mismatched["repository"]["fork"] = fork
+                with self.assertRaisesMessage(RunConflict, "claimed GitHub fork"):
+                    self.register_context(mismatched)
+        self.project.refresh_from_db()
+        self.assertIsNone(self.project.github_fork_repository_id)
+        self.assertIsNone(self.project.github_fork_owner_id)
+        self.assertFalse(self.run.contexts.exists())
+
+    def test_pinned_fork_owner_cannot_be_replaced_by_another_context(self):
+        document = self.context_document()
+        self.register_context(document)
+        document["repository"]["fork"]["owner_id"] += 1
+        with self.assertRaisesMessage(
+            RunConflict, "cannot replace its inspected GitHub fork"
+        ):
+            self.register_context(document, reason="Replace owner")
+
+    def test_partial_current_pin_blocks_grants_and_first_context(self):
+        document = self.context_document()
+        Project.objects.filter(pk=self.project.pk).update(github_fork_repository_id=789)
+        with self.assertRaisesMessage(RunConflict, "fork or its identity is invalid"):
+            self.grant()
+        with self.assertRaises(RunConflict):
+            self.register_context(document)
+        self.assertFalse(self.run.contexts.exists())
+
+    def test_current_pin_change_blocks_grants_for_an_existing_context(self):
+        self.prepare_context()
+        Project.objects.filter(pk=self.project.pk).update(github_fork_owner_id=988)
+        with self.assertRaisesMessage(
+            RunConflict, "fork selection or identity changed"
+        ):
+            self.grant()
+
+    def test_changing_away_and_back_blocks_an_unstarted_claim(self):
+        self.move_fork("")
+        self.move_fork(self.fork_url)
+        with self.assertRaisesMessage(RunConflict, "GitHub fork changed"):
+            self.grant()
+        with patch("work_queue.github.repository_metadata") as read:
+            response = self.post(
+                "runner_refresh_source",
+                {"claim_token": str(self.claim), "mode": "initial"},
+            )
+        self.assertEqual(response.status_code, 409)
+        read.assert_not_called()
+
+    def test_fork_change_during_provider_collection_cannot_commit_source(self):
+        def read(*args):
+            self.move_fork()
+            return {
+                "repository_id": 123,
+                "owner_id": 456,
+                "repository_url": self.project.repository_url,
+                "default_branch": "main",
+            }
+
+        with patch("work_queue.github.repository_metadata", side_effect=read):
+            response = self.post(
+                "runner_refresh_source",
+                {"claim_token": str(self.claim), "mode": "initial"},
+            )
+        self.assertEqual(response.status_code, 409)
+        before = self.run.source_snapshot
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.source_snapshot, before)
+
+    def test_fork_workspace_and_publication_intent_require_the_original_route(self):
+        self.complete_validation()
+        omitted = {key: value for key, value in self.workspace.items() if key != "fork"}
+        substituted = {
+            **self.workspace,
+            "fork": {**self.fork_identity, "owner_id": 988},
+        }
+        for workspace in (omitted, substituted):
+            with self.subTest(workspace=workspace):
+                with self.assertRaisesMessage(RunConflict, "inspected GitHub fork"):
+                    self.write(
+                        "native_workspace",
+                        {**self.workspace_entry.payload, "workspace": workspace},
+                    )
+                with self.assertRaisesMessage(RunConflict, "inspected commit"):
+                    self.write(
+                        "native_intent",
+                        contract.delivery_intent(
+                            **self.common(),
+                            publication_id=str(uuid4()),
+                            stage="push",
+                            workspace_id=str(self.workspace_entry.operation_id),
+                            workspace=workspace,
+                        ),
+                    )
+
+    def test_changed_fork_blocks_writes_and_retains_original_read_only_reconciliation(
+        self,
+    ):
+        self.complete_validation()
+        publication_id = str(uuid4())
+        push = self.write(
+            "native_intent",
+            contract.delivery_intent(
+                **self.common(),
+                publication_id=publication_id,
+                stage="push",
+                workspace_id=str(self.workspace_entry.operation_id),
+                workspace=self.workspace,
+            ),
+        )
+        self.grant()
+        self.move_fork()
+        with self.assertRaisesMessage(RunConflict, "GitHub fork changed"):
+            self.grant()
+        self.assertEqual(
+            self.grant(scope="reconciliation")["access_mode"],
+            "reconciliation-read-only",
+        )
+        fact = contract.delivery_record(
+            intent_ids=[str(push.operation_id)],
+            workspace_id=str(self.workspace_entry.operation_id),
+            publication_id=publication_id,
+            workspace=self.workspace,
+            pushed_sha=self.workspace["commit_sha"],
+        )
+        forged = copy.deepcopy(fact)
+        del forged["workspace"]["fork"]
+        with self.assertRaisesMessage(RunConflict, "owned workspace"):
+            self.write("native_delivery", forged)
+        fabricated_pull = {
+            "repository_id": 123,
+            "number": 9,
+            "url": "https://github.com/example/configured/pull/9",
+            "base": self.workspace["base_branch"],
+            "head": self.workspace["branch"],
+            "head_sha": self.workspace["commit_sha"],
+        }
+        with self.assertRaisesMessage(RunConflict, "exact owned delivery stages"):
+            self.write("native_delivery", {**fact, "pull_request": fabricated_pull})
+        operation = uuid4()
+        self.write("native_delivery", fact, operation)
+        recovered = recover_claim(runner=self.runner, run_id=self.run.pk)
+        replay = self.write("native_delivery", fact, operation)
+        self.assertEqual(recovered.evidence.get(kind="native_delivery").pk, replay.pk)
+        self.assertEqual(replay.payload["workspace"]["fork"], self.fork_identity)
+        type(self.github).objects.filter(pk=self.github.pk).update(
+            revoked_at=timezone.now()
+        )
+        with self.assertRaisesMessage(ValidationError, "missing or revoked"):
+            self.grant(scope="reconciliation")
+
+    def test_same_id_credential_rotation_keeps_only_read_access_to_the_fork_publication(
+        self,
+    ):
+        self.complete_validation()
+        self.write(
+            "native_intent",
+            contract.delivery_intent(
+                **self.common(),
+                publication_id=str(uuid4()),
+                stage="push",
+                workspace_id=str(self.workspace_entry.operation_id),
+                workspace=self.workspace,
+            ),
+        )
+        original = self.grant()
+        self.github.refresh_from_db()
+        self.github.set_secret("rotated-fork-credential")
+        self.github.save()
+        with self.assertRaisesMessage(ValidationError, "run credential changed"):
+            self.grant()
+
+        request_cancellation(self.run.pk)
+        response = self.grant(scope="reconciliation")
+        self.assertEqual(response["access_mode"], "reconciliation-read-only")
+        self.assertEqual(response["credential"]["id"], original["credential"]["id"])
+        self.assertGreater(
+            response["credential"]["version"], original["credential"]["version"]
+        )
+        self.assertEqual(response["material"]["secret"], "rotated-fork-credential")
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class NativeProtocolTests(NativeProtocolMixin, TestCase):
     def test_native_context_and_plan_need_no_approval_or_research(self):
         self.prepare_agent()
         self.assertEqual(self.run.configuration_snapshot["execution_kind"], "native")
+        self.assertNotIn("issue_intake_required", self.run.configuration_snapshot)
         self.assertEqual(
             self.run.contexts.get().document["source"], self.run.source_snapshot
         )
@@ -711,6 +1002,44 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         )
         fields["purpose"] = "implementation"
         with self.assertRaises(ValidationError):
+            secret_document(fields, self.runner)
+        self.project.review_prs = True
+        self.project.fix_issues = False
+        self.project.save(update_fields=["review_prs", "fix_issues"])
+        fields["purpose"] = "repository"
+        with self.assertRaisesMessage(
+            ValidationError, "original registered publication"
+        ):
+            secret_document(fields, self.runner)
+
+    def test_review_only_switch_can_reconcile_publication_with_its_original_token(self):
+        self.complete_validation()
+        self.write(
+            "native_intent",
+            contract.delivery_intent(
+                **self.common(),
+                publication_id=str(uuid4()),
+                stage="push",
+                workspace_id=str(self.workspace_entry.operation_id),
+                workspace=self.workspace,
+            ),
+        )
+        fields = {
+            "scope": "reconciliation",
+            "run_id": str(self.run.pk),
+            "claim_token": str(self.claim),
+            "purpose": "repository",
+        }
+        self.project.review_prs = True
+        self.project.fix_issues = False
+        self.project.save(update_fields=["review_prs", "fix_issues"])
+        result = secret_document(fields, self.runner)
+        self.assertEqual(result["access_mode"], "reconciliation-read-only")
+        self.assertEqual(result["material"]["secret"], "github-native-secret")
+        self.github.refresh_from_db()
+        self.github.set_secret("changed-github-native-secret")
+        self.github.save()
+        with self.assertRaisesMessage(ValidationError, "run credential changed"):
             secret_document(fields, self.runner)
 
     def test_retention_tombstones_source_but_keeps_terminal_receipt_metadata(self):
@@ -1326,6 +1655,131 @@ class NativeProtocolConcurrencyTests(NativeProtocolMixin, TransactionTestCase):
         self.assertEqual(
             self.run.evidence.filter(kind="native_intent").count(),
             int(responses[0] == 200),
+        )
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class UnittestRecipeProtocolTests(NativeProtocolMixin, TestCase):
+    project_checks = STDLIB_PROFILE_ID
+
+    def setUp(self):
+        super().setUp()
+        tests = (
+            b"import unittest\n\n"
+            b"class TestExample(unittest.TestCase):\n"
+            b"    def test_value(self):\n"
+            b"        from example import VALUE\n"
+            b"        self.assertEqual(VALUE, 42)\n"
+        )
+        self.original = pack(
+            {
+                "src/example.py": (0o644, b"VALUE = 43\n"),
+                "tests/test_example.py": (0o644, tests),
+            }
+        )
+        self.changed = pack(
+            {
+                "src/example.py": (0o644, b"VALUE = 42\n"),
+                "tests/test_example.py": (0o644, tests),
+            }
+        )
+
+    def artifact(self, kind, data):
+        return self.post(
+            "runner_artifact",
+            {
+                "operation_id": str(uuid4()),
+                "claim_token": str(self.claim),
+                "kind": kind,
+                "data": data,
+            },
+        )
+
+    def publication_intent(self, workspace_id):
+        return contract.delivery_intent(
+            **self.common(),
+            publication_id=str(uuid4()),
+            stage="push",
+            workspace_id=workspace_id,
+            workspace=self.workspace,
+        )
+
+    def test_context_cannot_substitute_default_recipe(self):
+        with self.assertRaisesMessage(RunConflict, "different validation recipe"):
+            self.prepare_context(validation_profile=self.parent_profile)
+
+    def test_validation_cannot_substitute_default_recipe_or_add_dependency_proof(self):
+        self.complete_agent()
+        selected = self.validation_session(self.profile)
+        alternate = self.validation_session(self.parent_profile)
+        alternate_intent = contract.validation_intent(
+            **self.common(),
+            session=alternate,
+            workspace_id=str(self.workspace_entry.operation_id),
+        )
+        response = self.artifact("native_intent", alternate_intent)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("recipe frozen", response.json()["error"])
+        forged = contract.validation_intent(
+            **self.common(),
+            session=selected,
+            workspace_id=str(self.workspace_entry.operation_id),
+        )
+        forged["data"]["provenance"] = {"build_id": str(uuid4())}
+        response = self.artifact("native_intent", forged)
+        self.assertEqual(response.status_code, 400, response.content)
+
+    def test_only_complete_bound_unittest_receipt_authorizes_publication(self):
+        passed = self.prepare_validation_result()
+        workspace_id = str(self.workspace_entry.operation_id)
+        response = self.artifact("native_intent", self.publication_intent(workspace_id))
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("Independent validation must pass", response.json()["error"])
+
+        response = self.artifact("native_validation", {**passed, "checks": []})
+        self.assertEqual(response.status_code, 400, response.content)
+
+        stale = copy.deepcopy(passed)
+        stale["checks"][0]["receipt"]["execution_identity"]["binding_digest"] = "8" * 64
+        response = self.artifact("native_validation", stale)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertFalse(self.run.evidence.filter(kind="native_validation").exists())
+
+        response = self.artifact("native_validation", passed)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([check["id"] for check in passed["checks"]], ["unittest"])
+        response = self.artifact("native_intent", self.publication_intent(workspace_id))
+        self.assertEqual(response.status_code, 200, response.content)
+
+    def test_passing_receipt_cannot_be_reused_for_a_new_workspace_record(self):
+        self.complete_validation()
+        inspection = self.write("native_workspace", self.workspace_entry.payload)
+        response = self.artifact(
+            "native_intent", self.publication_intent(str(inspection.operation_id))
+        )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn(
+            "differs from the inspected workspace/context", response.json()["error"]
+        )
+
+    def test_switching_checks_after_claim_blocks_publication_under_old_policy(self):
+        self.complete_validation()
+        original = copy.deepcopy(self.validation.payload)
+        self.project.validation_profile = self.parent_profile.profile_id
+        self.project.save(update_fields=["validation_profile"])
+
+        response = self.artifact(
+            "native_intent",
+            self.publication_intent(str(self.workspace_entry.operation_id)),
+        )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("execution policy changed", response.json()["error"])
+        self.validation.refresh_from_db()
+        self.assertEqual(self.validation.payload, original)
+        self.run.refresh_from_db()
+        self.assertEqual(
+            self.run.configuration_snapshot["execution_policy"]["validation_profile"],
+            STDLIB_PROFILE_ID,
         )
 
 

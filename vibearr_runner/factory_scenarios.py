@@ -17,7 +17,13 @@ from .native_contract import (
     receipt_summary,
     validate_native_artifact,
 )
-from .publication_acceptance import evidence_entries, timestamp
+from .publication_acceptance import (
+    evidence_entries,
+    fork_pull_arguments,
+    frozen_upstream_owner,
+    pulls_for_branch,
+    timestamp,
+)
 
 
 FAILURE_CASES = frozenset(
@@ -314,6 +320,10 @@ class History:
             )
             and repository.get("branch") == item["branch_name"],
             "Scenario context repository or branch differs.",
+        )
+        require(
+            ("fork" in repository) == (snapshot.get("fork") is not None),
+            "Scenario context differs from its configured publication route.",
         )
         self.entries = evidence_entries(queue, self.run_id)
         self.artifacts = factory_artifacts(queue, self.run_id)
@@ -773,13 +783,17 @@ class History:
     def ready(self, queue, github):
         from .factory_acceptance import immutable_document
         from .factory_delivery import checked_factory_workspace
+        from .merge_github import exact_pull
         from .native_contract import validation_evidence
         from .native_evidence import validate_native_evidence
-        from .publication_acceptance import pulls_for_branch
 
         workspaces = self.facts.get("native_workspace", [])
         need(bool(workspaces), "Repaired scenario lacks inspected workspace.")
         workspace = workspaces[-1]["data"]["workspace"]
+        require(
+            workspace.get("fork") == self.context["document"]["repository"].get("fork"),
+            "Scenario inspected workspace changed its frozen publication fork.",
+        )
         plan = immutable_document(
             queue, self.run_id, "plans", self.run["plan_reference"]
         )
@@ -856,11 +870,18 @@ class History:
                 and intent["data"]["workspace"] == workspace,
                 "Scenario publication lacks its original immutable delivery intent.",
             )
+        binding = fork_pull_arguments(
+            github, workspace, upstream_owner_id=frozen_upstream_owner(self.run)
+        )
         pulls = pulls_for_branch(
-            github, self.scenario["repository"], workspace["branch"]
+            github,
+            workspace["repository"],
+            workspace["branch"],
+            fork=binding.get("fork"),
         )
         require(
-            len(pulls) == 1
+            isinstance(pulls, list)
+            and len(pulls) == 1
             and pulls[0]["number"] == publication["pull_request"]["number"]
             and pulls[0]["head"]["sha"] == workspace["commit_sha"]
             and pulls[0]["head"]["ref"] == workspace["branch"]
@@ -868,6 +889,13 @@ class History:
             and (pulls[0]["state"] == "open" or pulls[0].get("merged_at")),
             "Scenario has missing, duplicate or closed-unmerged publication.",
         )
+        if binding:
+            exact_pull(
+                pulls[0],
+                workspace,
+                publication["pull_request"]["number"],
+                upstream_owner_id=binding["upstream_owner_id"],
+            )
 
 
 def checkpoint(value, history, operation_id):
@@ -1255,10 +1283,14 @@ def verify_case(name, history, *, queue, github, records, operation_id):
         )
         history.ready(queue, github)
     if name in {"repair-exhaustion", "cancellation", "missing-capability"}:
-        from .publication_acceptance import pulls_for_branch
-
         branch = history.item["branch_name"]
-        pulls = pulls_for_branch(github, history.scenario["repository"], branch)
+        repository = history.context["document"]["repository"]
+        binding = fork_pull_arguments(
+            github, repository, upstream_owner_id=frozen_upstream_owner(history.run)
+        )
+        pulls = pulls_for_branch(
+            github, repository["repository"], branch, fork=binding.get("fork")
+        )
         require(
             isinstance(pulls, list) and not pulls,
             "Failed scenario has a provider pull request.",

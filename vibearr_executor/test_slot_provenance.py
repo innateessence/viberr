@@ -3,7 +3,11 @@ import unittest
 from uuid import uuid4
 
 from .contracts import Rejected, digest
-from .validation_profile import ValidationProfile, validate_dependency_provenance
+from .validation_profile import (
+    STDLIB_PROFILE_ID,
+    ValidationProfile,
+    validate_dependency_provenance,
+)
 
 
 class SlotProvenanceTests(unittest.TestCase):
@@ -60,3 +64,14 @@ class SlotProvenanceTests(unittest.TestCase):
         self.value["validation_profile_digest"] = changed.digest
         with self.assertRaises(Rejected):
             validate_dependency_provenance(self.value, changed, parent=self.parent)
+
+    def test_provenance_cannot_bind_the_stdlib_recipe_as_parent_or_candidate(self):
+        selected = self.parent.for_recipe(STDLIB_PROFILE_ID)
+        self.value["parent_profile_digest"] = selected.digest
+        with self.assertRaisesRegex(Rejected, "cannot cross validation recipes"):
+            validate_dependency_provenance(self.value, self.profile, parent=selected)
+        self.value["requirements_digest"] = selected.dependency_digest
+        self.value["artifact"]["requirements_digest"] = selected.dependency_digest
+        self.value["validation_profile_digest"] = selected.digest
+        with self.assertRaisesRegex(Rejected, "cannot cross validation recipes"):
+            validate_dependency_provenance(self.value, selected, parent=self.parent)

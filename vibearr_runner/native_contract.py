@@ -1,6 +1,6 @@
 """Shared native metadata contracts; no execution or permission decisions."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 import hashlib
 import json
@@ -11,6 +11,9 @@ from uuid import UUID
 
 class NativeContractError(ValueError):
     pass
+
+
+PUBLICATION_WINDOW = timedelta(minutes=15)
 
 
 def checked(operation):
@@ -60,6 +63,7 @@ WORKSPACE_FIELDS = {
     "tree_sha",
     "commit_sha",
 }
+FORK_FIELDS = {"repository", "repository_id", "owner_id"}
 PROFILE_FIELDS = {
     "schema_version",
     "profile_id",
@@ -193,6 +197,20 @@ def repository(value):
     return value
 
 
+def validate_fork(value, *, upstream_id, upstream_repository, unresolved=False):
+    fields(value, FORK_FIELDS)
+    name = repository(value["repository"])
+    if name.casefold() == upstream_repository.casefold():
+        raise NativeContractError("The fork must differ from its upstream repository.")
+    if unresolved and value["repository_id"] is None and value["owner_id"] is None:
+        return value
+    positive(value["repository_id"])
+    positive(value["owner_id"])
+    if value["repository_id"] == upstream_id:
+        raise NativeContractError("The fork must have a distinct repository identity.")
+    return value
+
+
 def criteria(value):
     if not isinstance(value, list) or len(value) > 64:
         raise NativeContractError("Use at most64 acceptance criteria.")
@@ -276,20 +294,25 @@ def validate_context(value):
     if not isinstance(value["source"], dict):
         raise NativeContractError("Native context requires a frozen source snapshot.")
     selected = value["repository"]
-    fields(
-        selected,
-        {
-            "repository_id",
-            "repository",
-            "repository_url",
-            "base_branch",
-            "base_revision",
-            "base_tree_sha",
-            "branch",
-        },
-    )
+    expected_repository = {
+        "repository_id",
+        "repository",
+        "repository_url",
+        "base_branch",
+        "base_revision",
+        "base_tree_sha",
+        "branch",
+    }
+    has_fork = isinstance(selected, dict) and "fork" in selected
+    fields(selected, expected_repository | ({"fork"} if has_fork else set()))
     positive(selected["repository_id"])
     repository(selected["repository"])
+    if has_fork:
+        validate_fork(
+            selected["fork"],
+            upstream_id=selected["repository_id"],
+            upstream_repository=selected["repository"],
+        )
     if selected["repository_url"] != f"https://github.com/{selected['repository']}.git":
         raise NativeContractError(
             "Native repository URL differs from its canonical name."
@@ -453,9 +476,16 @@ def plan_document(
 
 @checked
 def validate_workspace(value):
-    fields(value, WORKSPACE_FIELDS)
+    has_fork = isinstance(value, dict) and "fork" in value
+    fields(value, WORKSPACE_FIELDS | ({"fork"} if has_fork else set()))
     positive(value["repository_id"])
     repository(value["repository"])
+    if has_fork:
+        validate_fork(
+            value["fork"],
+            upstream_id=value["repository_id"],
+            upstream_repository=value["repository"],
+        )
     branch(value["branch"])
     branch(value["base_branch"])
     if value["branch"] == value["base_branch"]:
@@ -467,7 +497,10 @@ def validate_workspace(value):
 
 def workspace_identity(value):
     validate_workspace(value)
-    return {key: value[key] for key in WORKSPACE_FIELDS - {"repository"}}
+    identity = {key: value[key] for key in WORKSPACE_FIELDS - {"repository"}}
+    if "fork" in value:
+        identity["fork"] = dict(value["fork"])
+    return identity
 
 
 @checked
@@ -912,7 +945,7 @@ def receipt_passed(value):
 
 
 @checked
-def agent_result(*, intent_id, session, outcome, observed):
+def agent_result(*, intent_id, session, outcome, observed, report_digest=None):
     selected = session.to_data() if hasattr(session, "to_data") else session
     result = outcome["result"]
     if observed.get("operation_id") != selected["manifest"][
@@ -946,6 +979,8 @@ def agent_result(*, intent_id, session, outcome, observed):
         "agent_version": outcome["agent_version"],
         "usage": usage,
     }
+    if report_digest is not None:
+        value["report_digest"] = report_digest
     return validate_native_artifact("native_agent", value)
 
 
@@ -1165,7 +1200,8 @@ def validate_native_artifact(kind, value):
                 "session_id",
                 "agent_version",
                 "usage",
-            },
+            }
+            | ({"report_digest"} if "report_digest" in value else set()),
         )
         identifier(value["intent_id"])
         validate_receipt(value["receipt"])
@@ -1177,6 +1213,12 @@ def validate_native_artifact(kind, value):
             raise NativeContractError(
                 "Agent success requires protected exit/export proof."
             )
+        if "report_digest" in value:
+            if not value["successful"]:
+                raise NativeContractError(
+                    "A report digest requires a successful agent result."
+                )
+            sha(value["report_digest"])
         if not isinstance(value["usage"], list) or len(value["usage"]) > 64:
             raise NativeContractError("Native usage must be a bounded list.")
         for entry in value["usage"]:
@@ -1240,14 +1282,11 @@ def validate_native_artifact(kind, value):
         sha(value["tree_sha"], git=True)
         sha(value["source_digest"])
         selected = profile_from_reference(value["profile"])
-        from vibearr_executor.validation_profile import (
-            CHECK_IDS,
-            validate_dependency_provenance,
-        )
+        from vibearr_executor.validation_profile import validate_dependency_provenance
 
         if not isinstance(value["checks"], list) or [
             entry.get("id") for entry in value["checks"]
-        ] != list(CHECK_IDS):
+        ] != list(selected.check_ids):
             raise NativeContractError(
                 "Native validation requires every fixed check in order."
             )

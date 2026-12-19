@@ -9,6 +9,7 @@ from vibearr_runner.policy import default_execution_policy
 
 if importlib.util.find_spec("vibearr_executor"):
     from vibearr_executor import SLOT_QUALIFICATION_VERSION as QUALIFICATION_VERSION
+    from vibearr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 else:
     QUALIFICATION_VERSION = 0
 
@@ -24,14 +25,16 @@ class ExecutorFixture:
             "network_hosts": ["api.openai.com"],
             "backend_secret_env": "OPENAI_API_KEY",
         }
-        validation = {
-            "profile_id": "project-default",
-            "profile_digest": "b" * 64,
-            "phase": "validation",
-            "limits": limits,
-            "network_hosts": [],
-            "backend_secret_env": "",
-        }
+        self.profile = None
+        checks = []
+        if QUALIFICATION_VERSION:
+            self.profile = ValidationProfile(
+                "sha256:" + "d" * 64, "sha256:" + "e" * 64, "f" * 64
+            )
+            checks = [
+                {**profile.data(), "profile_digest": profile.digest}
+                for profile in self.profile.executor_profiles()
+            ]
         self.document = {
             "schema_version": 1,
             "protocol_version": 2,
@@ -40,7 +43,7 @@ class ExecutorFixture:
             "qualified": True,
             "accepting_work": True,
             "binding_digest": "c" * 64,
-            "profiles": [agent, validation],
+            "profiles": [agent, *checks],
         }
 
     def capabilities(self):
@@ -48,17 +51,20 @@ class ExecutorFixture:
 
 
 class NativeRuntimeTests(unittest.TestCase):
-    def policy(self):
-        policy = default_execution_policy()
-        policy["validation_profile"] = "project-default"
-        return policy
+    def diagnostics(self, client=None, *, policy=None):
+        client = client or ExecutorFixture()
+        return runtime_diagnostics(
+            policy or default_execution_policy(),
+            client,
+            validation_profile=client.profile,
+        )
 
     @unittest.skipUnless(
         importlib.util.find_spec("vibearr_executor"),
         "Install the native-runtime extra for executor capability tests",
     )
     def test_runtime_readiness_needs_no_production_delivery_or_backend_proof(self):
-        result = runtime_diagnostics(self.policy(), ExecutorFixture())
+        result = self.diagnostics()
         self.assertTrue(result["runtime_ready"])
         self.assertFalse(result["native_agent_ready"])
         self.assertEqual(result["binding_digest"], "c" * 64)
@@ -72,42 +78,57 @@ class NativeRuntimeTests(unittest.TestCase):
             return original_import(name, *args, **kwargs)
 
         with patch("builtins.__import__", side_effect=without_sdk):
-            result = runtime_diagnostics(self.policy(), ExecutorFixture())
+            result = self.diagnostics()
         self.assertFalse(result["runtime_ready"])
         self.assertIn("vibearr-runner[native-runtime]", result["reason"])
 
     def test_stale_runtime_qualification_blocks_readiness(self):
         client = ExecutorFixture()
         client.document["qualified"] = False
-        self.assertFalse(runtime_diagnostics(self.policy(), client)["runtime_ready"])
+        self.assertFalse(self.diagnostics(client)["runtime_ready"])
 
     def test_previous_qualification_version_blocks_readiness(self):
         client = ExecutorFixture()
         client.document["qualification_version"] = QUALIFICATION_VERSION - 1
-        self.assertFalse(runtime_diagnostics(self.policy(), client)["runtime_ready"])
+        self.assertFalse(self.diagnostics(client)["runtime_ready"])
 
     def test_missing_selected_profile_blocks_readiness(self):
         client = ExecutorFixture()
         client.document["profiles"].pop()
-        self.assertFalse(runtime_diagnostics(self.policy(), client)["runtime_ready"])
+        self.assertFalse(self.diagnostics(client)["runtime_ready"])
 
     def test_host_executor_proof_cannot_qualify_a_docker_worker(self):
         client = ExecutorFixture()
         client.document["runtime"] = "docker-oci-v1"
         client.document["protocol_version"] = 1
-        self.assertFalse(runtime_diagnostics(self.policy(), client)["runtime_ready"])
+        self.assertFalse(self.diagnostics(client)["runtime_ready"])
 
     def test_disk_pressure_blocks_readiness(self):
         client = ExecutorFixture()
         client.document["accepting_work"] = False
-        self.assertFalse(runtime_diagnostics(self.policy(), client)["runtime_ready"])
+        self.assertFalse(self.diagnostics(client)["runtime_ready"])
 
     def test_undersized_profile_blocks_readiness(self):
         client = ExecutorFixture()
         client.document["profiles"][0]["limits"]["memory_mb"] = 512
-        self.assertFalse(runtime_diagnostics(self.policy(), client)["runtime_ready"])
+        self.assertFalse(self.diagnostics(client)["runtime_ready"])
 
     def test_credentialed_validation_profile_blocks_readiness(self):
         client = ExecutorFixture()
-        client.document["profiles"][1]["backend_secret_env"] = "OPENAI_API_KEY"
-        self.assertFalse(runtime_diagnostics(self.policy(), client)["runtime_ready"])
+        client.document["profiles"][-1]["backend_secret_env"] = "OPENAI_API_KEY"
+        self.assertFalse(self.diagnostics(client)["runtime_ready"])
+
+    @unittest.skipUnless(QUALIFICATION_VERSION, "Install the native-runtime extra")
+    def test_runtime_uses_the_registered_project_recipe(self):
+        client = ExecutorFixture()
+        policy = default_execution_policy()
+        policy["validation_profile"] = STDLIB_PROFILE_ID
+        self.assertFalse(self.diagnostics(client, policy=policy)["runtime_ready"])
+        profile = client.profile.for_recipe(STDLIB_PROFILE_ID)
+        for check in profile.executor_profiles():
+            client.document["profiles"].append(
+                {**check.data(), "profile_digest": check.digest}
+            )
+        result = self.diagnostics(client, policy=policy)
+        self.assertTrue(result["runtime_ready"], result["reason"])
+        self.assertEqual(result["validation_profile"], profile.data())

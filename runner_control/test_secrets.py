@@ -719,13 +719,22 @@ class SelectedSecretTests(TestCase):
                 "work_queue.github.issue_comments",
                 return_value=[{"body": "Revoked comments"}],
             ),
-            patch("work_queue.github.read_issue", side_effect=provider),
+            patch("work_queue.github.read_issue", side_effect=provider) as read_issue,
+            patch(
+                "work_queue.github.open_pull_references", return_value={}
+            ) as read_pulls,
         ):
             response = self.client.post(
                 reverse("runner_refresh_source", args=[self.run.pk]),
-                json.dumps({"claim_token": str(self.run.item.claim_token)}),
+                json.dumps(
+                    {"claim_token": str(self.run.item.claim_token), "mode": "initial"}
+                ),
                 content_type="application/json",
             )
+        read_issue.assert_called_once()
+        read_pulls.assert_called_once_with(
+            repository["repository_url"], "issue-private-secret"
+        )
         self.assertEqual(response.status_code, 409, response.content)
         self.assertEqual(
             QueueItem.objects.values().get(pk=self.run.item_id), before_item

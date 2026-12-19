@@ -4,8 +4,11 @@ from django.db import transaction
 from credentials.redaction import redact_run_payload
 from vibearr_runner import factory_contract as contract
 from vibearr_runner import native_contract as native
+from vibearr_runner.factory_roles import validate_issue_intake
+from vibearr_runner.native_sessions import NativeSessionError
 
 from .factory_models import FactoryArtifact
+from .factory_native import intake_only
 from .plan_models import ContextSnapshot, PlanVersion
 from .plan_services import locked_run, previous_operation, require_safe_document
 from .services import RunConflict, redact_payload
@@ -262,6 +265,8 @@ def save_artifact(*, runner, run_id, claim_token, operation_id, document, reason
         or context.digest != document["context_digest"]
     ):
         raise RunConflict("Factory artifact requires the current owned context.")
+    if intake_only(run) and (document["role"] != "intake" or document["round"] != 1):
+        raise RunConflict("This run registers only its initial issue intake result.")
     specification = None
     if document["specification_id"] is not None:
         specification = PlanVersion.objects.filter(
@@ -286,6 +291,22 @@ def save_artifact(*, runner, run_id, claim_token, operation_id, document, reason
         bind_checks(run, document)
     if document["role"] == "decision":
         bind_references(run, document)
+    if (
+        document["role"] == "intake"
+        and run.configuration_snapshot.get("issue_intake_required") is True
+    ):
+        try:
+            validate_issue_intake(
+                {
+                    "id": str(context.pk),
+                    "digest": context.digest,
+                    "document": context.document,
+                },
+                document["payload"],
+                intake_only=intake_only(run),
+            )
+        except NativeSessionError as exc:
+            raise ValidationError({"document": str(exc)}) from None
     latest = run.factory_artifacts.last()
     return FactoryArtifact.objects.create(
         run=run,

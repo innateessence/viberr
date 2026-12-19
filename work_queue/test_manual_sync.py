@@ -6,7 +6,7 @@ from django.urls import reverse
 
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
-from projects.models import Project
+from projects.models import Project, ValidationChecks
 
 from .import_jobs import claim_import, run_import
 from .models import ImportJob, QueueItem
@@ -15,12 +15,13 @@ from .models import ImportJob, QueueItem
 class ManualSyncTests(TestCase):
     def test_button_is_available_on_empty_queue(self):
         response = self.client.get(reverse("index"))
-        self.assertContains(response, "Sync issues now")
+        self.assertContains(response, "Sync GitHub now")
 
     def test_post_enqueues_durable_manual_job(self):
         response = self.client.post(reverse("sync_issues"), follow=True)
         self.assertContains(
-            response, "Issue sync queued for projects with Monitored and Fix issues on."
+            response,
+            "GitHub sync queued for monitored projects with Fix issues or Review PRs enabled.",
         )
         self.assertFalse(ImportJob.objects.get().scheduled)
 
@@ -32,7 +33,7 @@ class ManualSyncTests(TestCase):
     @patch("work_queue.views.enqueue_import", side_effect=DatabaseError("private"))
     def test_dispatch_failure_shows_safe_error(self, _enqueue):
         response = self.client.post(reverse("sync_issues"), follow=True)
-        self.assertContains(response, "Unable to start issue sync.")
+        self.assertContains(response, "Unable to start GitHub sync.")
         self.assertNotContains(response, "private")
 
     def test_get_does_not_start_sync(self):
@@ -57,7 +58,11 @@ class ManualSyncTests(TestCase):
             "default_branch": "main",
         }
         Project.objects.create(
-            name="Auto", repository_url=repository, monitored=True, fix_issues=True
+            name="Auto",
+            repository_url=repository,
+            monitored=True,
+            fix_issues=True,
+            validation_profile=ValidationChecks.UNSUPPORTED,
         )
         Project.objects.create(
             name="Paused",

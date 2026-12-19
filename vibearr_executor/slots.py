@@ -4,9 +4,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -30,12 +32,17 @@ from .contracts import (
 )
 from .runtime import durable
 from .secret_material import contains_secret, protection_material, redact
+from .validation_profile import STDLIB_ARGV
 from .worker import terminate_children
 
 
 PROTOCOL_VERSION = 2
 RUNTIME = "compose-slot-v2"
 MAX_ARTIFACT_STORAGE = 512 * 1024**2
+ABANDONED_UPLOAD_MAX_AGE = 24 * 60 * 60
+ABANDONED_UPLOAD_SWEEP_INTERVAL = 60 * 60
+STORED_ARTIFACT_NAME = re.compile(r"[a-f0-9]{64}(?:\.pending)?")
+BASELINE_REQUIREMENTS = Path("/opt/validation/project-requirements.txt")
 
 
 class PreparationCancellation:
@@ -70,6 +77,7 @@ class SlotRuntime:
             raise Rejected("Register unique image-owned slot profiles.")
         self.operations = directory / "operations"
         self.artifacts = directory / "artifacts"
+        self.next_upload_sweep = float("-inf")
         for path in (self.operations, self.artifacts):
             path.mkdir(mode=0o700, exist_ok=True)
         instance = directory / "instance"
@@ -121,6 +129,7 @@ class SlotRuntime:
                     ]
                 (path / "backend-secret").unlink(missing_ok=True)
                 self.seal(record)
+        self.sweep_abandoned_uploads()
 
     def reset(self):
         terminate_children()
@@ -217,7 +226,9 @@ class SlotRuntime:
             unpack(content)
         with self.lock:
             path = self.artifacts / expected_digest
-            if not path.exists():
+            if path.exists():
+                os.utime(path, None, follow_symlinks=False)
+            else:
                 used = sum(path.stat().st_size for path in self.artifacts.iterdir())
                 if used + len(content) > MAX_ARTIFACT_STORAGE:
                     raise Rejected("Worker artifact capacity is exhausted.")
@@ -227,6 +238,39 @@ class SlotRuntime:
             "sha256": expected_digest,
             "bytes": len(content),
         }
+
+    def sweep_abandoned_uploads(self):
+        # Let existing health polls retry if a write already owns the slot lock.
+        if time.monotonic() < self.next_upload_sweep or not self.lock.acquire(
+            blocking=False
+        ):
+            return
+        try:
+            now = time.monotonic()
+            if now < self.next_upload_sweep:
+                return
+            self.next_upload_sweep = now + ABANDONED_UPLOAD_SWEEP_INTERVAL
+            cutoff = time.time() - ABANDONED_UPLOAD_MAX_AGE
+            expired = set()
+            for path in self.artifacts.iterdir():
+                if STORED_ARTIFACT_NAME.fullmatch(path.name):
+                    metadata = path.stat(follow_symlinks=False)
+                    if stat.S_ISREG(metadata.st_mode) and metadata.st_mtime <= cutoff:
+                        expired.add(path.name)
+            if not expired:
+                return
+            for path in self.operations.iterdir():
+                record = self.record(path.name)
+                manifest = record.get("manifest")
+                if manifest and "source" not in record.get("resources_removed", []):
+                    expired.discard(manifest["source_digest"])
+                    expired.discard(manifest["context_digest"])
+                    if not expired:
+                        return
+            for name in expired:
+                (self.artifacts / name).unlink(missing_ok=True)
+        finally:
+            self.lock.release()
 
     def prepare(self, data):
         operation_id = identifier(data.get("operation_id"))
@@ -379,13 +423,13 @@ class SlotRuntime:
         data = record["manifest"]
         extract((self.artifacts / data["source_digest"]).read_bytes(), self.work)
         dependency = None
-        if profile.phase == "validation":
+        if profile.phase == "validation" and profile.argv != STDLIB_ARGV:
             requirements = self.work / "requirements.txt"
-            baseline = Path("/opt/validation/project-requirements.txt")
             if (
                 requirements.exists()
-                and baseline.exists()
-                and digest(requirements.read_bytes()) != digest(baseline.read_bytes())
+                and BASELINE_REQUIREMENTS.exists()
+                and digest(requirements.read_bytes())
+                != digest(BASELINE_REQUIREMENTS.read_bytes())
             ):
                 dependency = self.dependency_artifacts.install(
                     data["run_id"], digest(requirements.read_bytes())

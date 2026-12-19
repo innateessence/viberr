@@ -9,7 +9,7 @@ from projects.api import project_data
 
 from .forms import QueueItemForm
 from .models import QueueItem
-from .services import claim_next, finish_item, source_wait_reason
+from .services import READ_ONLY_SOURCES, claim_next, finish_item, source_wait_reason
 
 
 def item_data(item, *, include_claim=False):
@@ -73,7 +73,7 @@ def enqueue(request):
 def claim(request):
     data = read_body(request, ["execution_ref"])
     execution_ref = string_field(data, "execution_ref", max_length=200)
-    item = claim_next(execution_ref=execution_ref)
+    item = claim_next(execution_ref=execution_ref, source=QueueItem.Source.MANUAL)
     if item is None:
         return JsonResponse({"item": None})
     return JsonResponse({"item": item_data(item, include_claim=True)})
@@ -88,7 +88,8 @@ def finish(request, pk):
     except ValueError:
         message = "Send the claim token returned when claiming work."
         raise ValidationError({"claim_token": message})
-    if not QueueItem.objects.filter(pk=pk).exists():
+    items = QueueItem.objects.exclude(source__in=READ_ONLY_SOURCES)
+    if not items.filter(pk=pk).exists():
         return JsonResponse({"error": "Item not found."}, status=404)
     result = {
         "status": string_field(data, "status"),
@@ -100,5 +101,5 @@ def finish(request, pk):
         if not updated:
             message = "Item is not running under this claim."
             return JsonResponse({"error": message}, status=409)
-        item = QueueItem.objects.select_related("project").get(pk=pk)
+        item = items.select_related("project").get(pk=pk)
         return JsonResponse({"item": item_data(item)})
