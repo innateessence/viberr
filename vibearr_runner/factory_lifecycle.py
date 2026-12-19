@@ -376,14 +376,19 @@ class FactoryLifecycle:
         self.recovery().observe_role(request["operation_id"], observed)
         if observed["state"] == "not-started":
             self.host.require_human_dispatch()
-            if not self.recovery().before_dispatch(request["operation_id"]):
+
+            def before_start():
+                if not self.recovery().before_dispatch(
+                    request["operation_id"], start_issue_branch=role == "build"
+                ):
+                    return False
+                data["start_intent"] = True
+                self.host.save()
+                self.host.resources.dispatch(self.host.run_id, request["operation_id"])
+                return True
+
+            if adapter.start(session, before_start=before_start) is None:
                 return None
-            if role == "build":
-                self.host.start_issue_branch()
-            data["start_intent"] = True
-            self.host.save()
-            self.host.resources.dispatch(self.host.run_id, request["operation_id"])
-            adapter.start(session)
             if role == "intake":
                 self.host.status("intake", force=True)
             return None

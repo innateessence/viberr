@@ -1,18 +1,20 @@
+from collections import Counter
 from copy import copy
+from dataclasses import replace
 from itertools import chain
 
 from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Count, Q
 from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
-from django.views.decorators.debug import sensitive_post_parameters
+from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from django.views.decorators.http import require_http_methods, require_POST
 
-from credentials.models import APISettings
+from credentials.models import APISettings, Credential
 from runner_control.configuration import configuration_document, redact_fork_urls
+from runner_control.findings import active_findings
 from runner_control.plan_presentation import (
     form_presentation_error,
     present_configuration_payload,
@@ -25,32 +27,95 @@ from work_queue.models import QueueItem
 from .api import project_fork_url
 from .forms import ProjectForm
 from .models import Project, ValidationChecks
-from .validators import display_fork_url
+from .overview import (
+    VIEW_OPTIONS,
+    WORKFLOW_OPTIONS,
+    ProjectFilters,
+    fill_overview,
+    overview_projects,
+    project_publications,
+)
+from .validators import display_fork_url, normalize_repository_url
 
 
-def present_project(project, configuration, configured):
-    safe = copy(project)
-    values = [
+def project_display_values(project, configured):
+    return [
         project.name,
         project.repository_url,
         project.base_branch,
+        project_fork_url(project, configured),
     ]
-    data, error = present_configuration_payload(configuration, values)
+
+
+def project_display(project, data, error):
+    safe = copy(project)
     safe.name = data[0] if data is not None else "Project content unavailable"
-    safe.repository_url = data[1] if data is not None else ""
+    try:
+        safe.repository_url = (
+            normalize_repository_url(data[1]) if data is not None else ""
+        )
+    except ValidationError:
+        safe.repository_url = ""
     safe.base_branch = data[2] if data is not None else ""
-    safe.fork_url = project_fork_url(project, configured) if data is not None else ""
+    safe.fork_url = data[3] if data is not None and data[3] == project.fork_url else ""
     safe.fork_unavailable = bool(project.fork_url and not safe.fork_url)
     safe.fork_name = safe.fork_url.removeprefix("https://github.com/").removesuffix(
         ".git"
     )
-    safe.sync_error = (
-        "GitHub issue sync failed. Check issue import access and retry from Queue."
-        if project.sync_error
-        else ""
-    )
+    safe.sync_error = ""
+    safe.analysis_sync_wait = ""
+    if project.analysis_monitoring_enabled:
+        if project.validation_profile != ValidationChecks.STDLIB:
+            safe.analysis_sync_wait = (
+                "Select Python 3.12 unittest checks to run analysis."
+            )
+        elif project.sync_analysis_failed:
+            safe.analysis_sync_wait = (
+                "Waiting for a successful scheduled base branch sync."
+            )
+    if project.issue_monitoring_enabled and project.sync_error:
+        safe.sync_error = (
+            "GitHub issue sync failed. Check issue import access and retry from Queue."
+        )
+    elif project.review_monitoring_enabled and project.sync_review_failed:
+        safe.sync_error = "GitHub PR discovery failed. The next sync will retry."
     safe.presentation_error = error
     return safe
+
+
+def present_project(project, configuration, configured):
+    values = project_display_values(project, configured)
+    data, error = present_configuration_payload(configuration, values)
+    return project_display(project, data, error)
+
+
+@sensitive_variables()
+def present_list_payload(payload):
+    credentials = Credential.all_objects.values_list("pk", flat=True).order_by()
+    return present_configuration_payload(
+        {"credentials": [{"id": pk} for pk in credentials]}, payload
+    )
+
+
+@sensitive_variables()
+def overview_display(projects, configuration, publications, search):
+    configured = {entry["project_id"]: entry for entry in configuration["projects"]}
+    values = [
+        project_display_values(project, configured.get(project.pk, {}))
+        for project in projects
+    ]
+    data, error = present_list_payload(
+        [
+            search,
+            *(
+                [*fields, [pull["url"] for pull in publications[project.pk][1]]]
+                for project, fields in zip(projects, values, strict=True)
+            ),
+        ]
+    )
+    if data is not None:
+        return data[0], data[1:], error
+    return "", [None] * len(projects), error
 
 
 def project_forms_valid(form, runner_form):
@@ -103,6 +168,10 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.updated_at.isoformat(),
             project.monitored,
             project.fix_issues,
+            project.review_prs,
+            project.analyze_project,
+            project.publish_reviews,
+            project.file_issues,
             project.validation_profile,
             effective_checks,
             project.max_open_prs,
@@ -124,7 +193,10 @@ def project_list(request):
         and route == "home"
         and any(key in request.GET for key in ("q", "status", "project", "priority"))
     ):
-        return redirect(reverse("index") + "?" + request.GET.urlencode())
+        queue_query = request.GET.copy()
+        for key in ("search", "workflow", "view"):
+            queue_query.pop(key, None)
+        return redirect(reverse("index") + "?" + queue_query.urlencode())
     form = ProjectForm(request.POST if request.method == "POST" else None)
     runner_form = ProjectRunnerSettingsForm(
         request.POST if request.method == "POST" else None, prefix="runner"
@@ -140,24 +212,38 @@ def project_list(request):
         form, configuration
     ) or form_presentation_error(runner_form, configuration)
     import_credential = import_credential_version()
-    projects = (
-        Project.objects.select_related("credential")
-        .defer("credential__encrypted_payload")
-        .annotate(
-            pending_count=Count(
-                "items",
-                filter=Q(
-                    items__status=QueueItem.Status.QUEUED,
-                    items__deleted_at__isnull=True,
-                ),
-            )
-        )
+    projects = list(overview_projects())
+    publications = project_publications(projects)
+    filters = ProjectFilters.from_query(request.GET)
+    search, display_values, error = overview_display(
+        projects, configuration, publications, filters.search
     )
-    configured = {entry["project_id"]: entry for entry in configuration["projects"]}
+    filters = replace(filters, search=search)
+    finding_counts = Counter()
+    if any(
+        project.review_monitoring_enabled or project.analysis_monitoring_enabled
+        for project in projects
+    ):
+        for group in active_findings():
+            finding_counts[group["project_id"]] += len(group["findings"])
     rows = []
-    for project in projects:
-        row = present_project(project, configuration, configured.get(project.pk, {}))
+    for project, values in zip(projects, display_values, strict=True):
+        row = project_display(project, values, error)
+        row.outstanding_count, proposed_links = publications[project.pk]
+        row.outstanding_pulls = (
+            [
+                pull
+                for pull, url in zip(proposed_links, values[4], strict=True)
+                if pull["url"] == url
+            ]
+            if values is not None and row.repository_url
+            else []
+        )
+        if values is None:
+            row.name = f"Project #{project.pk}"
+            row.base_branch = "Branch unavailable"
         row.edit_version = project_edit_version(project, import_credential)
+        row.finding_count = finding_counts[project.pk]
         checks = project.validation_profile
         row.checks_label = (
             ValidationChecks.from_policy(checks).label
@@ -170,10 +256,19 @@ def project_list(request):
             and not row.fork_unavailable
         )
         rows.append(row)
+    fill_overview(rows, projects)
+    rows.sort(key=lambda row: (row.name.casefold(), row.pk))
     context = {
         "form": form,
         "runner_form": runner_form,
-        "projects": rows,
+        "projects": [row for row in rows if filters.includes(row)],
+        "project_total": len(rows),
+        "search": filters.search,
+        "workflow": filters.workflow,
+        "view": filters.view,
+        "filters_active": bool(filters.search or filters.workflow or filters.view),
+        "workflow_options": WORKFLOW_OPTIONS,
+        "view_options": VIEW_OPTIONS,
         "queued_status": QueueItem.Status.QUEUED,
         "form_unavailable": form_error,
         "form_presentation_errors": (
@@ -186,6 +281,7 @@ def project_list(request):
 
 
 @require_POST
+@sensitive_post_parameters("search")
 def set_monitoring(request, pk):
     states = request.POST.getlist("monitored")
     if states not in (["on"], ["off"]):
@@ -205,7 +301,13 @@ def set_monitoring(request, pk):
             messages.success(
                 request, "Monitoring resumed." if monitored else "Monitoring paused."
             )
-    return redirect("home")
+    filters = ProjectFilters.from_query(request.POST)
+    if filters.search:
+        search, _ = present_list_payload(filters.search)
+        filters = replace(filters, search=search or "")
+    url = reverse("home")
+    query = filters.query_string()
+    return redirect(f"{url}?{query}" if query else url)
 
 
 @require_http_methods(["GET", "POST"])
@@ -269,6 +371,10 @@ def edit_project(request, pk):
         "effective_unavailable": error,
         "effective_configuration": effective,
         "effective_display": display,
+        "show_coding_errors": project.fix_issues
+        or not (project.review_prs or project.analyze_project),
+        "show_review_errors": project.review_monitoring_enabled,
+        "show_analysis_errors": project.analysis_monitoring_enabled,
     }
     response = render(request, "projects/edit.html", context)
     response["Cache-Control"] = "no-store"

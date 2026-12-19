@@ -317,9 +317,7 @@ class FactoryPreflightTests(unittest.TestCase):
         for project in self.fixture.configuration["projects"]:
             project["effective"]["factory"] = {"enabled": True}
         self.assertEqual(
-            self.fixture.preflight.select(
-                self.fixture.configuration, self.fixture.state
-            ),
+            self.fixture.select(),
             [],
         )
         self.assertEqual(self.fixture.adapter.prepared, [])
@@ -334,13 +332,11 @@ class FactoryPreflightTests(unittest.TestCase):
     def test_disabled_factory_keeps_existing_native_readiness_path(self):
         for project in self.fixture.configuration["projects"]:
             project["effective"]["factory"] = {"enabled": False}
-        self.fixture.preflight.select(self.fixture.configuration, self.fixture.state)
+        self.fixture.select()
         self.assertEqual(len(self.fixture.adapter.starts), 1)
         self.fixture.adapter.state = "exited"
         self.assertEqual(
-            self.fixture.preflight.select(
-                self.fixture.configuration, self.fixture.state
-            ),
+            self.fixture.select(),
             [1, 2],
         )
 

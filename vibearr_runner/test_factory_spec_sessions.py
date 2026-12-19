@@ -2,7 +2,7 @@
 
 import importlib.util
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import unittest
@@ -152,6 +152,9 @@ class RoleExecutor(native_fixture.Executor):
             checks[
                 "candidate_write_only" if role == "build" else "source_write_denied"
             ] = True
+            if role == "reviewer-code":
+                checks["private_review_no_execution"] = True
+                checks["private_analysis_no_execution"] = True
             value["factory_roles"][role] = role_entry(
                 self, role, profile, {"receipt_digest": "f" * 64}, checks
             )
@@ -418,7 +421,7 @@ class FactorySpecSessionTests(unittest.TestCase):
             self.assertEqual(self.step(), "wait")
         self.assertFalse(self.state["native"]["delivery"].get("create_dispatched"))
         self.assertEqual(github.creates, 0)
-        self.host.checkpoint = lambda: True
+        self.host.checkpoint = lambda **_: True
         self.advance(lambda: bool(self.queue.finishes))
         self.assertEqual(github.creates, 1)
         self.assertEqual(self.queue.finishes[0]["outcome"], "delivered")
@@ -445,6 +448,93 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertEqual(self.state["native"]["phase"], "factory")
         self.assertNotIn("plan", self.state["native"])
         self.assertIn("factory", self.state["native"]["context"]["document"])
+        self.assertEqual(self.executor.started, [])
+
+    def test_intake_waits_when_a_usage_window_disappears_during_source_read(self):
+        self.automated_issue()
+        self.assertEqual(self.step(), "continue")
+        usage = native_fixture.SubscriptionGate(self)
+        original = self.queue.request
+
+        def refresh(method, path, payload=None):
+            roles = self.state["native"].get("factory", {}).get("roles", {})
+            if path.endswith("/source/refresh/") and roles.get("intake", {}).get(
+                "intent_id"
+            ):
+                usage.weekly = None
+            return original(method, path, payload)
+
+        with patch.object(self.queue, "request", side_effect=refresh):
+            self.step()
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(self.task_branch(), "")
+        self.state = self.journal.load()
+        pending = self.state["native"]["factory"]
+        operation = pending["roles"]["intake"]["request"]["operation_id"]
+        record = pending["recovery"]["operations"][operation]
+        self.assertEqual(record["state"], "prepared")
+        self.assertIsNone(record["dispatched_at"])
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_missing"]
+        )
+
+        usage.weekly = 41
+        self.step()
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.task_branch(), "")
+
+    def test_active_intake_records_elapsed_once_after_restart_with_reserve_wait(self):
+        self.automated_issue(factory=True)
+        self.assertEqual(self.step(), "continue")
+        usage = native_fixture.SubscriptionGate(self)
+        self.step()
+        [operation] = self.executor.started
+        receipt = self.executor.status(operation)
+        receipt["result"]["ended_at"] = receipt["result"]["started_at"] + 4
+        self.executor.states[operation] = {
+            "operation_id": operation,
+            "state": "running",
+        }
+        usage.weekly = 40
+        self.state = self.journal.load()
+        self.step()
+        self.assertGreater(self.state["budgets"][self.run_id]["total"], 0)
+
+        self.executor.states[operation] = receipt
+        self.state = self.journal.load()
+        self.assertEqual(self.step(), "continue")
+        self.assertEqual(self.state["budgets"][self.run_id]["total"], 4)
+        self.state = self.journal.load()
+        self.assertEqual(self.step(), "wait")
+        self.assertEqual(self.state["budgets"][self.run_id]["total"], 4)
+        self.assertEqual(self.executor.started, [operation])
+
+    def test_verified_unstarted_intake_expires_when_usage_remains_blocked(self):
+        self.automated_issue(factory=True)
+        self.assertEqual(self.step(), "continue")
+        usage = native_fixture.SubscriptionGate(self)
+        with patch.object(self.executor, "start", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.step()
+        self.state = self.journal.load()
+        factory = self.state["native"]["factory"]
+        operation = factory["roles"]["intake"]["request"]["operation_id"]
+        self.assertEqual(
+            self.executor.termination_receipt(operation)["state"], "not-started"
+        )
+
+        usage.weekly = None
+        self.step()
+        self.state = self.journal.load()
+        record = self.state["native"]["factory"]["recovery"]["operations"][operation]
+        self.assertEqual(record["state"], "prepared")
+        self.assertTrue(record["verified_not_started"])
+        self.assertIsNotNone(record["dispatched_at"])
+        expired = datetime.fromisoformat(record["deadline"]) + timedelta(seconds=1)
+        with patch("vibearr_runner.native_lifecycle.utcnow", return_value=expired):
+            self.assertEqual(self.step(), "reporting_pending")
+        self.assertIn("deadline", self.queue.finishes[0]["error_summary"])
         self.assertEqual(self.executor.started, [])
 
     def test_ordinary_issue_gates_branch_plan_and_builder_on_accepted_intake(self):
@@ -586,7 +676,7 @@ class FactorySpecSessionTests(unittest.TestCase):
             return response
 
         self.queue.request = changed_source
-        self.host.checkpoint = lambda: not paused
+        self.host.checkpoint = lambda **_: not paused
         if restart:
             self.advance(lambda: bool(operations))
             self.assertEqual(

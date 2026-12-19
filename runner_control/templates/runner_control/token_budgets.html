@@ -6,12 +6,14 @@
 {% endblock %}
 {% block content %}
 <section class="panel plan-section"><h2>Usage remaining thresholds</h2>
-  <p class="field-hint">A runner continues while usage remaining is above both thresholds. For example, 40% weekly and 0% 5-hour waits when weekly allowance reaches 40% or the 5-hour allowance runs out. Checks happen before new tasks and prompts; a prompt already running may finish. Missing or stale usage readings make the runner wait.</p>
+  <p class="field-hint">New tasks and prompts wait at either reserve. Weekly draining lowers the weekly reserve before each account’s reset. The 5-hour reserve always applies.</p>
   <div class="table-scroll"><table class="data-table">
-    <thead><tr><th scope="col">Token budget</th><th scope="col">Weekly remaining</th><th scope="col">5-hour remaining</th><th scope="col">Coding runners</th><th scope="col">Actions</th></tr></thead>
+    <thead><tr><th scope="col">Token budget</th><th scope="col">Weekly reserve</th><th scope="col">5-hour reserve</th><th scope="col">Coding runners</th><th scope="col">Actions</th></tr></thead>
     <tbody>{% for budget in budgets %}<tr>
       {% if budget.error %}<td colspan="4">{{ budget.error }}</td>{% else %}
-      <td><a href="{% url 'token_budget_edit' budget.pk %}">{{ budget.metadata.name }}</a></td><td>{{ budget.metadata.weekly }}%</td><td>{{ budget.metadata.five_hour }}%</td>
+      <td><a href="{% url 'token_budget_edit' budget.pk %}">{{ budget.metadata.name }}</a></td>
+      <td>{{ budget.metadata.weekly }}%<span class="cell-note">{% if budget.metadata.drain_at_hours %}Drain {{ budget.metadata.drain_at_hours }}h before reset · {{ budget.metadata.drain_remaining_percent }}% target{% else %}Drain off{% endif %}</span></td>
+      <td>{{ budget.metadata.five_hour }}%</td>
       <td>{% for runner in budget.metadata.runners %}<p><a href="{% url 'coding_runner_edit' runner.pk %}">{{ runner.name }}</a></p>{% empty %}<span class="field-hint">Unassigned</span>{% endfor %}</td>
       {% endif %}<td><a href="{% url 'token_budget_edit' budget.pk %}">Edit</a></td>
     </tr>{% empty %}<tr><td colspan="5">No token budgets yet. Add a budget, then select it on a coding runner.</td></tr>{% endfor %}</tbody>

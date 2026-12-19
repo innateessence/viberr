@@ -10,9 +10,10 @@ A fix can open a PR after required checks pass and the runner has publication
 access. Humans merge PRs.
 
 On **Projects**, use **Pause** or **Resume** to change monitoring. The **Fix issues**
-setting stays as configured in the project editor. The row shows the last
+and **Review PRs** settings stay as configured in the project editor. The row shows the last
 successful sync even while paused. Its pending count links to all queued work
-for that project, including items waiting for source eligibility.
+for that project, including items waiting for source eligibility. The findings
+count opens **Findings** filtered to that project.
 
 The migration from **Autonomous** copies its previous value to both switches
 and preserves the saved `enabled_at` timestamp and publication permissions.
@@ -25,11 +26,19 @@ default with explicit GitHub user IDs. Public access and collaborator status
 never grant execution permission. Issue bodies and comments remain task data.
 Older open issues wait unless `backfill_issues` is explicitly enabled. `vibearr:hold` excludes work. Priority labels
 `vibearr:priority-high` and `vibearr:priority-low` map to high and low; otherwise
-normal. Claims order priority, local creation time, then queue ID. The UI shows
-queued totals separately from source-eligible executable work. Native claims also
-require enabled, unpaused execution and structurally valid project configuration;
-one invalid project cannot prevent claims for another valid project. Generic
-manual clients do not need native backend configuration.
+normal. Native claims consider high, normal, then low priority. Within each
+priority, verified PR follow-ups go first. Projects that have never had a native
+claim go ahead of those that have. The project with the oldest previous claim
+gets the next turn. When turns are tied, local queue creation time and queue ID
+decide the order. A claim counts as a turn even if the attempt fails or needs
+an explicit retry. Candidate polling, empty claims and replaying an existing
+claim leave that order intact across runner restarts and identities.
+
+The UI shows queued totals separately from work eligible under source and
+project rules. Native claims require enabled, unpaused execution and structurally
+valid project configuration. An invalid project leaves other valid projects
+available. Generic manual HTTP and CLI claims use priority, local creation time
+and queue ID, and work without a configured native backend.
 
 **Open pull request limit** defaults to one per project. It applies to automatic
 issue work and manual tasks claimed by the native runner. Queue shows when a
@@ -81,9 +90,10 @@ has an expiring UUID sync lease, attempt/success timestamps, conditional page
 ETags, a retry deadline, and a redacted error. Conditional responses reuse cached
 provider data; all pages are visited. Rate-limit reset and Retry-After headers
 set a minimum one-minute retry delay. Failed requests never advance success.
-Both scheduled imports and **Sync issues now** require **Monitored** and
-**Fix issues** to be on. **Sync issues now** queues an import without waiting for
-the normal interval. It respects project leases and provider backoff.
+Scheduled imports and **Sync GitHub now** discover issues or pull requests
+according to the workflows enabled on each monitored project. **Sync GitHub now**
+queues an import without waiting for the normal interval. It respects project
+leases and provider backoff.
 
 Import evaluates competing PRs from the same paginated GitHub issue feed. It
 applies competition changes after the full scan succeeds. The selected Settings
@@ -103,14 +113,93 @@ Repository and author identities are numeric GitHub IDs. Known repositories are
 resolved by ID, so renames refresh canonical URLs without duplicating work. Projects are bound to that ID on their first authoritative sync. Once synchronized,
 select a different repository by creating a different project. Imported work requires a complete metadata refresh before execution. Backfill is disabled by default.
 
+## Incoming pull requests
+
+Enable **Monitored** and **Review PRs** in **Projects** to discover PR review
+work. Review PRs starts off for all projects. PR discovery shares the GitHub sync
+job, import credential and project lease. Changing **Monitored**, **Fix issues**
+or **Review PRs** revokes an in-flight lease. Issue discovery and its enablement
+timestamp depend on **Fix issues**.
+
+Discovery checks existing open PRs, including forks, regardless of the issue
+backfill cutoff or author policy. Drafts can become eligible when marked ready.
+The sync verifies the upstream repository and owner IDs and confirms membership
+and revisions on multi-page scans. It rechecks upstream metadata by ID before
+using an empty list to retire existing PRs. PRs with deleted head repositories
+are ineligible.
+
+After GitHub verifies the repository binding, a failure in the issue or PR feed
+holds new claims for that workflow until its next complete authorized scan. The
+other workflow can use its own successful results. An incomplete PR scan keeps
+the last review set. Shared repository or import authorization failures can
+hold both workflows. The retry deadline still applies to the next sync for
+either workflow.
+
+Each review item stores the PR number and numeric identities, the branch names
+and commit SHAs for both sides, and the draft flag. Multiple changes while
+waiting update the same queue item. Verified PRs published by Vibearr are
+excluded. Drafting or closing a PR removes its pending review from the queue.
+
+The runner's selected GitHub issue-read credential needs **Contents** and
+**Pull requests** read access on the upstream repository for both sides of the
+private review. Vibearr reads the three-dot comparison between the pinned base
+and head commits, checks the changed-file and patch line counts, and verifies
+UTF-8 source text against the Git blob SHA.
+A review accepts up to eight complete text patches, with limits of 96 KiB per
+blob, 128 KiB per patch and 768 KiB for the combined input. Binary, patchless and
+incomplete changes produce a reason in History.
+
+The qualified reviewer receives the verified input as inert standard input and
+uses the selected implementation model and account with tool execution disabled.
+A private review can run on a project with unsupported checks and read-only
+GitHub access. Reviews share the runner's schedule, usage reserves and single
+execution slot with coding tasks. A review-only project accepts review work
+through native claims. Manual HTTP and CLI claims retain their existing rules.
+
+Vibearr checks that the PR is still eligible and at the expected revision before
+launch and before accepting the report. **History** shows each attempt, including
+findings, clean reviews, failures and cancellations. The complete report is saved
+privately against its original commits. The **Post reviews on GitHub** switch
+authorizes [eligible feedback from future claims](runner-settings.md#optional-github-review-feedback).
+An operator cancellation holds the unchanged revision. A new base or head can
+make a failed review eligible again. For an unchanged revision that remains
+eligible, open its latest failed attempt in **History** and choose **Retry review**.
+The new claim uses the current project settings. GitHub submissions have a single
+write attempt.
+
+**Findings** groups actionable feedback from the latest eligible reviewed
+revision of each PR. Advancing the PR or closing it removes its old feedback
+from the active list. Use the code link to inspect the cited line and **Copy**
+to copy the impact, evidence and code citation as plain text. **Dismiss** hides
+findings with the same path, impact and evidence on later revisions of that PR.
+The original report stays in **History**. Sensitive findings are labeled and
+remain private.
+Links to deleted lines use the verified comparison base and original file path.
+Older reviews that lack those details keep their deleted-line findings in
+**History**.
+
+## Issues filed by project analysis
+
+An issue filed through **File verified issues on GitHub** enters the ordinary
+GitHub issue feed. Its existence does not queue a coding task. **Monitored**
+and **Fix issues** must both be on for automatic issue discovery and claims,
+and the project's normal author, hold, backfill, dependency, intake and
+competing-work rules still apply. Any resulting PR requires a human merge.
+[Optional GitHub issue filing](runner-settings.md#optional-github-issue-filing).
+
 ## Supervisor interfaces
 
 `work_queue.services.source_wait_reason(item)` is the shared source policy.
 `claimable_items()` supplies ordered candidates; `claim_item()` reloads and checks
 policy under project/item locks. Imports and merge-evidence writes share the
-project lock. Stale claims cannot win a changed eligibility check. The generic
-HTTP claim endpoint serves manual work. Imported issues use native runner claims
-with the frozen intake requirement.
+project lock. Stale claims cannot win a changed eligibility check. The runner
+candidate endpoint returns up to 1,000 eligible projects in native claim order.
+The claim uses that ordering within the projects that passed preflight. Native
+candidate polling can request `include_reviews=true` to obtain review project
+IDs separately. Native claims carry an explicit `review_project_ids` list in
+addition to `project_ids` when the reviewer can run. Manual-only coding requests
+exclude imported issues and PR follow-ups. Imported issues use native runner
+claims with the frozen intake requirement.
 
 `QueueItem.source_metadata` holds current upstream metadata. `source_snapshot`
 holds claim-time title/body, repository/issue identity, revision, and metadata.

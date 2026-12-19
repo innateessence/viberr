@@ -1,6 +1,6 @@
 """Shared native metadata contracts; no execution or permission decisions."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 import hashlib
 import json
@@ -11,6 +11,9 @@ from uuid import UUID
 
 class NativeContractError(ValueError):
     pass
+
+
+PUBLICATION_WINDOW = timedelta(minutes=15)
 
 
 def checked(operation):
@@ -942,7 +945,7 @@ def receipt_passed(value):
 
 
 @checked
-def agent_result(*, intent_id, session, outcome, observed):
+def agent_result(*, intent_id, session, outcome, observed, report_digest=None):
     selected = session.to_data() if hasattr(session, "to_data") else session
     result = outcome["result"]
     if observed.get("operation_id") != selected["manifest"][
@@ -976,6 +979,8 @@ def agent_result(*, intent_id, session, outcome, observed):
         "agent_version": outcome["agent_version"],
         "usage": usage,
     }
+    if report_digest is not None:
+        value["report_digest"] = report_digest
     return validate_native_artifact("native_agent", value)
 
 
@@ -1195,7 +1200,8 @@ def validate_native_artifact(kind, value):
                 "session_id",
                 "agent_version",
                 "usage",
-            },
+            }
+            | ({"report_digest"} if "report_digest" in value else set()),
         )
         identifier(value["intent_id"])
         validate_receipt(value["receipt"])
@@ -1207,6 +1213,12 @@ def validate_native_artifact(kind, value):
             raise NativeContractError(
                 "Agent success requires protected exit/export proof."
             )
+        if "report_digest" in value:
+            if not value["successful"]:
+                raise NativeContractError(
+                    "A report digest requires a successful agent result."
+                )
+            sha(value["report_digest"])
         if not isinstance(value["usage"], list) or len(value["usage"]) > 64:
             raise NativeContractError("Native usage must be a bounded list.")
         for entry in value["usage"]:

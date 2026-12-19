@@ -13,8 +13,11 @@ Supported credential selections are:
 | OpenCode | External Ollama connection and installed model |
 
 GitLab, SSH keys, model API keys and uploaded subscription-session JSON are not
-supported credential types. This revision creates a fresh schema and does not
-convert older credential records.
+supported credential types. Keep credential records and private state from before
+the canonical Vibearr schema separate. For an existing canonical installation,
+take a quiesced backup that includes the stored credentials and encryption key
+before upgrading.
+See [drain, backup and upgrade](docker-operations.md#drain-backup-and-upgrade).
 
 ![Subscription login credential form](images/vibearr-connections.png)
 
@@ -37,8 +40,8 @@ a `RunnerPreflightGrant` for that runner and credential:
 ```
 
 GitHub preflight also requires the selected `project_id`. It returns read-only
-preflight authority. An active owned run supplies its claim and a current selected
-purpose:
+preflight authority for projects available for native coding. An active owned
+run supplies its claim and a current selected purpose:
 
 ```json
 {"scope":"run","run_id":"<uuid>","claim_token":"<uuid>","purpose":"implementation"}
@@ -46,9 +49,42 @@ purpose:
 
 Run purposes are `implementation`, `issue` and `repository`. Reconciliation uses
 `scope: "reconciliation"` and permits only registered owned native work with an
-issue or repository read purpose. Selection changes, revocation, stale claims and
-foreign ownership fail closed. There is no fallback to an import credential or
-another project's account. Responses and errors are non-cacheable.
+issue or repository read purpose. Projects that permit native coding can
+reconcile with the current version of the same selected credential. A project
+that switches to private reviews only requires both a publication intent
+registered while coding was authorized and the original credential version.
+Selection changes, revocation, stale claims and foreign ownership fail closed.
+There is no fallback to an import credential or another project's account.
+Responses and errors are non-cacheable.
+
+A private PR review uses the model account preflight grant and an
+`implementation` secret scoped to the active review claim. The app uses the
+selected runner issue-read credential to fetch the pinned pull request from
+GitHub. Review code and the runner receive the verified source bundle through
+the review source endpoint. A review has no public `issue` or `repository`
+secret grant, including during reconciliation. On a review-only project, the
+GitHub preflight endpoint grants neither credential. PR discovery still uses
+the independent import credential.
+
+For projects that opt in to [GitHub review feedback](runner-settings.md#optional-github-review-feedback),
+the trusted runner obtains the pinned repository publication token through the
+dedicated feedback endpoint after the private review completes. The feedback
+endpoint checks the owned claim, completed result, current publication
+authority and credential version. Immediately before the GitHub write, the app
+must confirm that the same protected dispatch is still authorized. The worker
+continues to receive the review input and selected model account only.
+
+With **File verified issues on GitHub** enabled, the trusted runner can obtain
+the pinned repository publication token through the dedicated analysis filing
+endpoint after a successful private scan. The app checks the owned claim,
+current project and credential, and the verified, non-sensitive finding.
+The runner uses the token for upstream checks and the single issue submission.
+The token stays out of the worker, run snapshot, ordinary secrets response,
+journal and logs. [Optional GitHub issue filing](runner-settings.md#optional-github-issue-filing).
+
+Issue and PR discovery can succeed independently. A GitHub token with access to
+pull requests can keep reviews eligible when the issues endpoint is unavailable.
+Both feeds wait when GitHub rate-limits the shared import credential.
 
 Successful responses contain `schema_version: 1`,
 `credential: {id, provider, kind, version}` and `material: {secret}`. OpenCode

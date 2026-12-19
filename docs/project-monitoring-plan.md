@@ -1,10 +1,10 @@
 # Vibearr implementation plan by merge request
 
-The [product overview](product-overview.md) defines three workflows. This
-plan breaks the remaining work into **16 proposed merge requests (MRs)**.
-The numbers indicate build order. Each MR gets its own branch, tests and
-human review. Keep the existing four services, queue and single active runner
-slot. Add each new task type when its workflow needs it.
+The [product overview](product-overview.md) describes three workflows. This
+roadmap defines their scope and acceptance criteria across **16 merge requests (MRs)**.
+The numbers indicate build order. Each MR gets its own branch, tests and human
+review. Keep the existing four services, queue and single active runner slot.
+See [implementation progress](implementation-progress.md) for recorded evidence.
 
 | After | What you can try |
 | --- | --- |
@@ -13,6 +13,7 @@ slot. Add each new task type when its workflow needs it.
 | MR 08 | Contribute through a fork and follow a PR through requested changes. |
 | MR 12 | Monitor other projects and read private PR findings without notifying anyone. |
 | MR 13 | Allow selected projects to receive concise GitHub reviews automatically. |
+| MR 14 | Scan a preconfigured Python project and inspect private findings from its base branch. |
 | MR 15 | Reproduce a bug, file an issue and, if eligible, open a linked fix automatically. |
 | MR 16 | Check a night’s work across ten projects from one screen. |
 
@@ -43,12 +44,9 @@ that the current worker can validate and the runner can push to.
 | 07 | **Publish through a fork.** Distinguish the upstream target from the authorized fork. Push only to the fork and open the PR against upstream. | 05, 06 | Test with read-only upstream source access and a writable fork. Wrong owners, branches or commits block delivery. Retries find the same PR. |
 | 08 | **Follow up on our PRs.** Detect relevant CI failures and maintainer change requests. Apply bounded repairs to the existing branch, rerun checks and update the PR. | 07 | One event triggers one attempt. Stop on closure, merge, unexpected branch changes or exhausted retries. Never push to a contributor’s branch. |
 
-Demonstrate **MR 05** before expanding delivery. The
-current [worker checks](../vibearr_executor/validation_profile.py) target
-Vibearr, and [PR publication](../vibearr_runner/native_github.py) expects
-both branches in the same repository. MRs 06 and 07 address those two
-constraints independently. Start with one open Vibearr PR per external
-project as a suggested default.
+Demonstrate **MR 05** before expanding delivery beyond the Vibearr checks and
+same-repository PRs. MRs 06 and 07 extend those capabilities independently.
+New projects default to a limit of one outstanding Vibearr PR.
 
 ## 09–13 · Share capacity and review incoming PRs
 

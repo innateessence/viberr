@@ -9,7 +9,9 @@ from django.utils import timezone
 
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
+from runner_control.models import RunnerIdentity
 from runner_control.settings_models import RunnerSettings
+from runner_control.test_findings import completed_review, finding
 from work_queue.models import QueueItem
 from work_queue.services import (
     claim_next,
@@ -17,6 +19,7 @@ from work_queue.services import (
     import_issue,
     source_wait_reason,
 )
+from work_queue.test_review_queue import pull, review_project
 from work_queue.test_selection import source_issue
 
 from .models import MAX_OPEN_PRS, Project, ValidationChecks
@@ -421,7 +424,14 @@ class ProjectViewTests(TestCase):
 
     def test_monitoring_controls_default_to_off(self):
         response = self.client.get(self.url)
-        for field in ("monitored", "fix_issues"):
+        for field in (
+            "monitored",
+            "fix_issues",
+            "review_prs",
+            "publish_reviews",
+            "analyze_project",
+            "file_issues",
+        ):
             with self.subTest(field=field):
                 self.assertFalse(response.context["form"][field].value())
                 self.assertContains(response, f'type="checkbox" name="{field}"')
@@ -439,6 +449,10 @@ class ProjectViewTests(TestCase):
         project = Project.objects.get()
         self.assertIs(project.monitored, False)
         self.assertIs(project.fix_issues, False)
+        self.assertIs(project.review_prs, False)
+        self.assertIs(project.publish_reviews, False)
+        self.assertIs(project.analyze_project, False)
+        self.assertIs(project.file_issues, False)
 
     def test_create_with_both_controls_enables_issue_monitoring(self):
         self.data.update(monitored="on", fix_issues="on")
@@ -447,11 +461,198 @@ class ProjectViewTests(TestCase):
         self.assertTrue(Project.objects.get().issue_monitoring_enabled)
 
     def test_invalid_form_preserves_monitoring_controls(self):
-        self.data.update(monitored="on", fix_issues="on", name="")
+        self.data.update(monitored="on", fix_issues="on", review_prs="on", name="")
         response = self.client.post(self.url, self.data)
         self.assertTrue(response.context["form"]["monitored"].value())
         self.assertTrue(response.context["form"]["fix_issues"].value())
+        self.assertTrue(response.context["form"]["review_prs"].value())
         self.assertFalse(Project.objects.exists())
+
+    def test_review_only_project_shows_private_reviews_without_coding_errors(self):
+        response = self.client.post(
+            self.url, {**self.data, "monitored": "on", "review_prs": "on"}, follow=True
+        )
+        project = Project.objects.get()
+        self.assertTrue(project.review_monitoring_enabled)
+        self.assertFalse(project.issue_monitoring_enabled)
+        self.assertIsNone(project.enabled_at)
+        self.assertContains(response, "Review PRs on")
+        self.assertContains(response, "Private PR reviews")
+        self.assertContains(response, "No automatic PRs")
+        self.assertNotContains(response, "No supported checks</span>")
+        response = self.client.get(reverse("edit_project", args=[project.pk]))
+        self.assertTrue(response.context["form"]["review_prs"].value())
+        self.assertContains(
+            response, "Wait for GitHub synchronization to verify the repository."
+        )
+        self.assertNotContains(
+            response, "No supported checks selected for this project."
+        )
+
+    def test_opted_in_review_feedback_is_visible_and_pause_preserves_opt_in(self):
+        self.data.update(monitored="on", review_prs="on", publish_reviews="on")
+        response = self.client.post(self.url, self.data, follow=True)
+        project = Project.objects.get()
+        self.assertTrue(project.publish_reviews)
+        self.assertContains(response, "GitHub reviews if eligible")
+        self.assertNotContains(response, "Private PR reviews")
+        editor = reverse("edit_project", args=[project.pk])
+        response = self.client.get(editor)
+        self.assertTrue(response.context["form"]["publish_reviews"].value())
+        self.assertContains(response, "Post reviews on GitHub")
+
+        pause = reverse("set_monitoring", args=[project.pk])
+        response = self.client.post(
+            pause, self.monitoring_data(project, "off"), follow=True
+        )
+        self.assertContains(response, "GitHub reviews paused")
+        project.refresh_from_db()
+        self.assertTrue(project.publish_reviews)
+
+        self.data.pop("review_prs")
+        self.assertRedirects(self.submit_edit(project), self.url)
+        project.refresh_from_db()
+        self.assertFalse(project.review_prs)
+        self.assertFalse(project.publish_reviews)
+
+    def test_analysis_workflow_defaults_to_private_and_leaves_issue_fixes_off(self):
+        self.data.update(
+            monitored="on",
+            analyze_project="on",
+            validation_profile=ValidationChecks.STDLIB,
+        )
+        response = self.client.post(self.url, self.data, follow=True)
+        project = Project.objects.get()
+        self.assertTrue(project.analysis_monitoring_enabled)
+        self.assertFalse(project.file_issues)
+        self.assertFalse(project.issue_monitoring_enabled)
+        self.assertIsNone(project.enabled_at)
+        self.assertContains(response, "Analyze project on")
+        self.assertContains(response, "Private analysis</span>")
+        self.assertContains(response, "No automatic PRs")
+
+    def test_issue_filing_requires_analysis_even_on_direct_form_submission(self):
+        response = self.client.post(self.url, {**self.data, "file_issues": "on"})
+        self.assertRedirects(response, self.url)
+        project = Project.objects.get()
+        self.assertFalse(project.analyze_project)
+        self.assertFalse(project.file_issues)
+
+    def test_workflow_switches_reject_malformed_and_duplicate_values_on_create(self):
+        workflows = {
+            "monitored": {},
+            "fix_issues": {},
+            "review_prs": {"publish_reviews": "on"},
+            "analyze_project": {"file_issues": "on"},
+            "publish_reviews": {"review_prs": "on"},
+            "file_issues": {"analyze_project": "on"},
+        }
+        for field, controls in workflows.items():
+            for value in ("maybe", ["off", "on"], ["on", "on"]):
+                with self.subTest(field=field, value=value):
+                    response = self.client.post(
+                        self.url, {**self.data, **controls, field: value}
+                    )
+                    form = response.context["form"]
+                    self.assertIn(field, form.errors)
+                    self.assertIs(form[field].value(), False)
+                    for publication in ("publish_reviews", "file_issues"):
+                        self.assertIs(form[publication].value(), False)
+                    self.assertFalse(Project.objects.exists())
+
+    def test_false_switch_values_keep_publication_off(self):
+        response = self.client.post(
+            self.url,
+            {
+                **self.data,
+                "monitored": "0",
+                "fix_issues": "false",
+                "review_prs": "on",
+                "publish_reviews": "off",
+                "analyze_project": "on",
+                "file_issues": "0",
+            },
+        )
+        self.assertRedirects(response, self.url)
+        project = Project.objects.get()
+        self.assertTrue(project.review_prs)
+        self.assertTrue(project.analyze_project)
+        self.assertFalse(project.monitored)
+        self.assertFalse(project.fix_issues)
+        self.assertFalse(project.publish_reviews)
+        self.assertFalse(project.file_issues)
+
+    def test_publication_switch_error_is_visible_in_the_form_summary_once(self):
+        controls = (
+            ("publish_reviews", "review_prs", "Post reviews on GitHub"),
+            ("file_issues", "analyze_project", "File verified issues on GitHub"),
+        )
+        for field, parent, label in controls:
+            for parent_checked in (False, True):
+                with self.subTest(field=field, parent_checked=parent_checked):
+                    data = {**self.data, field: "maybe"}
+                    if parent_checked:
+                        data[parent] = "on"
+                    response = self.client.post(self.url, data)
+                    self.assertContains(
+                        response,
+                        '<div class="form-errors" role="alert">'
+                        "<p>Please check your project details.</p>"
+                        f'<p class="field-error"><strong>{label}</strong> · Submit a single on or off value.</p>'
+                        "</div>",
+                        html=True,
+                    )
+                    self.assertContains(
+                        response, "Submit a single on or off value.", count=1
+                    )
+
+    def test_issue_filing_opt_in_and_pause_state_are_visible(self):
+        self.data.update(
+            monitored="on",
+            analyze_project="on",
+            file_issues="on",
+            validation_profile=ValidationChecks.STDLIB,
+        )
+        response = self.client.post(self.url, self.data, follow=True)
+        project = Project.objects.get()
+        self.assertTrue(project.file_issues)
+        self.assertContains(response, "GitHub issues if eligible")
+        editor = reverse("edit_project", args=[project.pk])
+        response = self.client.get(editor)
+        self.assertTrue(response.context["form"]["file_issues"].value())
+        self.assertContains(response, "File verified issues on GitHub")
+        self.assertContains(response, "Report eligible verified calculation failures")
+        self.assertContains(response, "Requires runner publication access.")
+        self.assertContains(response, "Up to 1 issue per repository in any 24 hours.")
+
+        pause = reverse("set_monitoring", args=[project.pk])
+        response = self.client.post(
+            pause, self.monitoring_data(project, "off"), follow=True
+        )
+        self.assertContains(response, "GitHub issue filing paused")
+        project.refresh_from_db()
+        self.assertTrue(project.file_issues)
+        self.assertFalse(project.analysis_monitoring_enabled)
+
+        self.data.pop("monitored")
+        self.data.pop("file_issues")
+        self.assertRedirects(self.submit_edit(project), self.url)
+        project.refresh_from_db()
+        self.assertTrue(project.analyze_project)
+        self.assertFalse(project.file_issues)
+
+    def test_analysis_with_unsupported_checks_explains_why_it_is_waiting(self):
+        self.data.update(monitored="on", analyze_project="on", file_issues="on")
+        response = self.client.post(self.url, self.data, follow=True)
+        project = Project.objects.get()
+        self.assertContains(response, "GitHub issue filing waiting")
+        self.assertContains(
+            response, "Select Python 3.12 unittest checks to run analysis."
+        )
+        response = self.client.get(reverse("edit_project", args=[project.pk]))
+        self.assertContains(
+            response, "Private analysis requires the Python 3.12 unittest checks."
+        )
 
     def test_list_shows_active_issue_monitoring(self):
         project = self.create_project()
@@ -494,6 +695,37 @@ class ProjectViewTests(TestCase):
         self.assertNotContains(response, "private-token")
         self.assertNotContains(response, "GitHub import secret")
 
+    def test_sync_hints_use_current_workflows_and_hide_provider_text(self):
+        project = Project.objects.create(**self.data, monitored=True, review_prs=True)
+        provider_detail = "GitHub metadata failure with private-token"
+        review_hint = "GitHub PR discovery failed. The next sync will retry."
+        issue_hint = (
+            "GitHub issue sync failed. Check issue import access and retry from Queue."
+        )
+        Project.objects.filter(pk=project.pk).update(
+            sync_error=provider_detail, sync_review_failed=True
+        )
+
+        response = self.client.get(self.url)
+        self.assertContains(response, review_hint)
+        self.assertNotContains(response, issue_hint)
+        self.assertNotContains(response, provider_detail)
+        self.assertNotContains(response, "private-token")
+
+        project.fix_issues = True
+        project.save(update_fields=["fix_issues"])
+        response = self.client.get(self.url)
+        self.assertContains(response, issue_hint)
+        self.assertNotContains(response, review_hint)
+        self.assertNotContains(response, "private-token")
+
+        project.monitored = False
+        project.save(update_fields=["monitored"])
+        response = self.client.get(self.url)
+        self.assertNotContains(response, issue_hint)
+        self.assertNotContains(response, review_hint)
+        self.assertNotContains(response, "private-token")
+
     def test_pending_links_include_only_queued_live_items_for_each_project(self):
         project = self.create_project()
         other = Project.objects.create(
@@ -532,6 +764,32 @@ class ProjectViewTests(TestCase):
         self.assertEqual(
             self.client.get(all_work).context["items"], [queued, imported, failed]
         )
+
+    def test_findings_count_matches_filtered_work_and_updates_after_dismissal(self):
+        project = review_project()
+        other = self.create_project()
+        runner = RunnerIdentity.objects.create(name="review-runner")
+        run = completed_review(
+            project, runner, pull(), [finding(impact="Empty input is lost.")]
+        )
+        response = self.client.get(self.url)
+        counts = {row.pk: row.finding_count for row in response.context["projects"]}
+        self.assertEqual(counts, {project.pk: 1, other.pk: 0})
+        url = f"{reverse('findings')}?project={project.pk}"
+        self.assertContains(response, f'href="{url}"')
+        self.assertNotContains(response, "Empty input is lost.")
+        filtered = self.client.get(url)
+        self.assertContains(filtered, "Empty input is lost.")
+        selected = filtered.context["projects"][0][0]["findings"][0]
+        self.assertRedirects(
+            self.client.post(
+                reverse("dismiss_finding", args=[run.pk, selected["fingerprint"]]),
+                {"project": project.pk},
+            ),
+            url,
+        )
+        response = self.client.get(self.url)
+        self.assertContains(response, "0 findings", count=2)
 
     def test_row_control_preserves_workflow_and_sync_history_across_pause_and_resume(
         self,
@@ -869,6 +1127,110 @@ class ProjectViewTests(TestCase):
         project.refresh_from_db()
         self.assertFalse(project.monitored)
 
+    def test_stale_form_cannot_erase_current_review_switch(self):
+        project = Project.objects.create(**self.data, monitored=True)
+        editor = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(editor).context["edit_version"]
+        Project.objects.filter(pk=project.pk).update(review_prs=True)
+
+        response = self.client.post(
+            editor,
+            {**self.data, "monitored": "on", "edit_version": edit_version},
+            follow=True,
+        )
+        self.assertContains(response, "This project edit is out of date.")
+        project.refresh_from_db()
+        self.assertTrue(project.review_monitoring_enabled)
+
+        pause_data = self.monitoring_data(project, "off")
+        self.assertRedirects(
+            self.client.post(reverse("set_monitoring", args=[project.pk]), pause_data),
+            "/",
+        )
+        project.refresh_from_db()
+        self.assertTrue(project.review_prs)
+        self.assertFalse(project.review_monitoring_enabled)
+
+    def test_stale_form_cannot_restore_revoked_review_publication(self):
+        project = Project.objects.create(
+            **self.data, monitored=True, review_prs=True, publish_reviews=True
+        )
+        editor = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(editor).context["edit_version"]
+        Project.objects.filter(pk=project.pk).update(publish_reviews=False)
+
+        response = self.client.post(
+            editor,
+            {
+                **self.data,
+                "edit_version": edit_version,
+                "monitored": "on",
+                "review_prs": "on",
+                "publish_reviews": "on",
+            },
+            follow=True,
+        )
+        self.assertContains(response, "This project edit is out of date.")
+        project.refresh_from_db()
+        self.assertFalse(project.publish_reviews)
+
+    def test_stale_form_cannot_restore_revoked_issue_filing(self):
+        project = Project.objects.create(
+            **self.data, monitored=True, analyze_project=True, file_issues=True
+        )
+        editor = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(editor).context["edit_version"]
+        Project.objects.filter(pk=project.pk).update(file_issues=False)
+
+        response = self.client.post(
+            editor,
+            {
+                **self.data,
+                "edit_version": edit_version,
+                "monitored": "on",
+                "analyze_project": "on",
+                "file_issues": "on",
+            },
+            follow=True,
+        )
+        self.assertContains(response, "This project edit is out of date.")
+        project.refresh_from_db()
+        self.assertTrue(project.analyze_project)
+        self.assertFalse(project.file_issues)
+
+    def test_invalid_publication_switches_leave_saved_project_unchanged(self):
+        project = Project.objects.create(
+            **self.data,
+            monitored=True,
+            review_prs=True,
+            publish_reviews=True,
+            analyze_project=True,
+        )
+        editor = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(editor).context["edit_version"]
+        for field in ("publish_reviews", "file_issues"):
+            for value in ("maybe", ["off", "on"]):
+                with self.subTest(field=field, value=value):
+                    response = self.client.post(
+                        editor,
+                        {
+                            **self.data,
+                            "name": "Unsaved name",
+                            "edit_version": edit_version,
+                            "monitored": "on",
+                            "review_prs": "on",
+                            "analyze_project": "on",
+                            field: value,
+                        },
+                    )
+                    form = response.context["form"]
+                    self.assertIn(field, form.errors)
+                    self.assertIs(form[field].value(), False)
+                    project.refresh_from_db()
+                    self.assertEqual(project.name, self.data["name"])
+                    self.assertTrue(project.publish_reviews)
+                    self.assertFalse(project.file_issues)
+
     def test_monitoring_and_publication_controls_are_read_only_in_django_admin(self):
         project = self.create_project()
         self.client.force_login(
@@ -879,6 +1241,11 @@ class ProjectViewTests(TestCase):
         fields = response.context["adminform"].form.fields
         self.assertNotIn("monitored", fields)
         self.assertNotIn("fix_issues", fields)
+        self.assertNotIn("review_prs", fields)
+        self.assertNotIn("publish_reviews", fields)
+        self.assertNotIn("analyze_project", fields)
+        self.assertNotIn("file_issues", fields)
+        self.assertNotContains(response, "Review PRs")
         self.assertNotIn("max_open_prs", fields)
         self.assertNotIn("validation_profile", fields)
         self.assertTrue(fields["fork_url"].disabled)
@@ -919,12 +1286,21 @@ class ProjectViewTests(TestCase):
         )
         response = self.client.post(
             reverse("admin:projects_project_add"),
-            {**self.data, "permitted_author_ids": "[]", "_save": "Save"},
+            {
+                **self.data,
+                "permitted_author_ids": "[]",
+                "review_prs": "on",
+                "analyze_project": "on",
+                "file_issues": "on",
+                "_save": "Save",
+            },
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(
-            Project.objects.get().validation_profile, ValidationChecks.UNSUPPORTED
-        )
+        project = Project.objects.get()
+        self.assertEqual(project.validation_profile, ValidationChecks.UNSUPPORTED)
+        self.assertFalse(project.review_prs)
+        self.assertFalse(project.analyze_project)
+        self.assertFalse(project.file_issues)
 
     def test_edit_preserves_claimed_checkout(self):
         project = self.create_project()

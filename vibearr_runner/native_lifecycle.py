@@ -1,4 +1,4 @@
-"""The native path uses the existing controller, claim, journal and Git checkout."""
+"""The native path uses the existing controller, claim, and private journal."""
 
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -46,14 +46,13 @@ class NativeLifecycle:
         from .native_validation import (
             ValidationRunner,
             DependencyBuilder,
-            load_validation_profile,
         )
 
         self.host = host
         self.client, self.journal = host.client, host.journal
         self.executor = executor or Client.from_environment()
         self.registry = registry or NativeBackendRegistry()
-        self.profile = validation_profile or load_validation_profile()
+        self.profile = validation_profile
         self.validator = ValidationRunner(self.executor)
         self.builder = DependencyBuilder(self.executor)
         self.resources = NativeResources(self.journal.directory)
@@ -67,13 +66,23 @@ class NativeLifecycle:
         self.state = None
         self.ready_projects = []
 
-    def ready(self, configuration, state):
-        self.ready_projects = self.preflight.select(configuration, state)
-        reports = state.get("native_preflight", {}).get("projects", {})
-        reasons = [
-            value["reason"] for value in reports.values() if not value.get("ready")
+    def ready(self, configuration, state, *, dispatch_checkpoint):
+        self.ready_projects = self.preflight.select(
+            configuration, state, dispatch_checkpoint=dispatch_checkpoint
+        )
+        preflight = state.get("native_preflight", {})
+        reports = [
+            *preflight.get("projects", {}).values(),
+            *preflight.get("reviews", {}).values(),
+            *preflight.get("analyses", {}).values(),
         ]
-        if not reasons and not self.ready_projects:
+        ready = bool(
+            self.ready_projects
+            or self.preflight.review_projects
+            or self.preflight.analysis_projects
+        )
+        reasons = [value["reason"] for value in reports if not value.get("ready")]
+        if not reasons and not ready:
             accounts = state.get("native_preflight", {}).get("accounts", {})
             reasons = [
                 value.get(
@@ -86,10 +95,10 @@ class NativeLifecycle:
         if not reasons and self.preflight.intake_readiness_error:
             reasons = [self.preflight.intake_readiness_error]
         state["native_readiness_error"] = (
-            "; ".join(dict.fromkeys(reasons))[:500] if not self.ready_projects else ""
+            "; ".join(dict.fromkeys(reasons))[:500] if not ready else ""
         )
         self.journal.save(state)
-        return bool(self.ready_projects)
+        return ready
 
     def save(self):
         self.journal.save(self.state)
@@ -113,6 +122,18 @@ class NativeLifecycle:
     @property
     def snapshot(self):
         return self.run["run"]["configuration_snapshot"]
+
+    @property
+    def is_review(self):
+        return "review" in self.snapshot or self.run["item"].get("source") == "pr"
+
+    @property
+    def is_analysis(self):
+        return "analysis" in self.snapshot or self.run["item"].get("source") == "scan"
+
+    @property
+    def read_only(self):
+        return self.is_review or self.is_analysis
 
     @property
     def followup(self):
@@ -147,6 +168,10 @@ class NativeLifecycle:
 
     @property
     def selected_profile(self):
+        from .native_validation import load_validation_profile
+
+        if self.profile is None:
+            self.profile = load_validation_profile()
         profile = self.profile.for_recipe(self.policy.validation_profile)
         context = self.native.get("context")
         if (
@@ -160,6 +185,10 @@ class NativeLifecycle:
         return profile
 
     def secret(self, purpose, *, reconciliation=False, completion=False):
+        if self.is_analysis and purpose != "implementation":
+            raise NativeFailure(
+                "Project analysis grants only the selected implementation credential."
+            )
         try:
             return self.client.request(
                 "POST",
@@ -367,22 +396,71 @@ class NativeLifecycle:
             and self.local_checkpoint()
         )
 
-    def followup_dispatch_checkpoint(self):
-        if self.followup is None:
-            return True
-        self.verify_followup()
-        if not self.publication_dispatch_checkpoint():
+    def model_dispatch_checkpoint(self, deadline, *, start_issue_branch=False):
+        if not self.local_checkpoint():
             return False
-        self.secret("repository")
-        return self.local_checkpoint()
+        self.check_model_deadline(deadline)
+        if not self.checkpoint(force_source=True):
+            return False
+        if self.followup is not None:
+            self.verify_followup()
+        if start_issue_branch:
+            self.start_issue_branch()
+        if not self.local_checkpoint():
+            return False
+        self.check_model_deadline(deadline)
+        if not self.host.checkpoint(
+            checkpoint="model", verify_authority=self.verify_model_authority
+        ):
+            self.report_control_wait()
+            return False
+        self.check_model_deadline(deadline)
+        return (
+            not self.run["run"].get("cancellation_requested_at")
+            and self.local_checkpoint()
+        )
 
-    def checkpoint(self, *, force_source=False, publication_intent=None):
+    def implementation_grant(self, account):
+        grant = self.secret("implementation")
+        if (
+            grant["credential"]["id"] != account["credential_id"]
+            or grant["credential"]["version"] != account["credential_version"]
+        ):
+            raise NativeFailure(
+                "Selected native credential changed; terminate and retry with a fresh context."
+            )
+        return grant
+
+    def verify_model_authority(self):
+        if self.followup is not None:
+            self.secret("repository")
+        self.implementation_grant(self.native["context"]["document"]["account"])
+
+    def report_control_wait(self):
+        evidence = self.state.get("gates", {}).get("checkpoint") or {}
+        reasons = evidence.get("reasons", [])
+        if reasons and all(reason.startswith("usage_") for reason in reasons):
+            reason = (
+                "Waiting for fresh subscription readings above the configured reserves."
+            )
+        else:
+            reason = "Waiting for processing controls to allow this operation."
+        self.status("waiting", reason=reason)
+
+    def checkpoint(
+        self, *, force_source=False, publication_intent=None, active_prompt=False
+    ):
         self.resources.bind(self.run_id, self.executor)
         self.resources.verify_dispatched(self.run_id, self.executor)
-        if not self.host.checkpoint():
+        allowed = (
+            self.host.checkpoint(checkpoint="periodic")
+            if active_prompt
+            else self.host.checkpoint()
+        )
+        if not allowed:
             self.resources.controls(self.run_id, self.executor, pause=True)
             self.native["paused"] = True
-            self.status("waiting", reason="Processing controls paused this operation.")
+            self.report_control_wait()
             return False
         if self.run["run"].get("cancellation_requested_at"):
             return False
@@ -411,14 +489,7 @@ class NativeLifecycle:
                     )
             if self.native.get("context"):
                 account = self.native["context"]["document"]["account"]
-                grant = self.secret("implementation")
-                if (
-                    grant["credential"]["id"] != account["credential_id"]
-                    or grant["credential"]["version"] != account["credential_version"]
-                ):
-                    raise NativeFailure(
-                        "Selected native credential changed; terminate and retry with a fresh context."
-                    )
+                grant = self.implementation_grant(account)
                 adapter = self.registry.create(account["backend"], self.executor)
                 diagnostic = adapter.diagnostics(
                     self.policy.to_data(), grant, model=account["model"]
@@ -453,10 +524,70 @@ class NativeLifecycle:
             self.native["source_checked_at"] = time.time()
             self.save()
         if self.native.get("paused"):
-            self.resources.controls(self.run_id, self.executor, pause=False)
+
+            def before_resume():
+                return (
+                    self.local_checkpoint()
+                    and self.host.checkpoint(checkpoint="periodic", resume=True)
+                    and self.local_checkpoint()
+                )
+
+            resumed = self.resources.controls(
+                self.run_id,
+                self.executor,
+                pause=False,
+                before_resume=before_resume if active_prompt else None,
+            )
+            if resumed is None:
+                self.status(
+                    "waiting",
+                    reason="Waiting for processing controls to allow this operation.",
+                )
+                return False
             self.native["paused"] = False
             self.save()
         return True
+
+    def supervising_prompt(self, stage):
+        if stage == "agent":
+            return self.native.get("agent", {}).get("start_intent") is True
+        if stage != "factory":
+            return False
+        operations = (
+            self.native.get("factory", {}).get("recovery", {}).get("operations", {})
+        )
+        return any(
+            operation.get("dispatched_at") is not None
+            and operation["state"] in {"dispatching", "running", "unknown"}
+            for operation in operations.values()
+        )
+
+    @staticmethod
+    def check_model_deadline(deadline):
+        if utcnow() >= datetime.fromisoformat(deadline):
+            raise BudgetExceeded("Native model operation deadline is exhausted.")
+
+    def check_prepared_prompt_deadline(self, stage):
+        prompts = []
+        if stage == "agent":
+            agent = self.native.get("agent", {})
+            if agent.get("request") and not agent.get("start_intent"):
+                prompts.append(agent["request"])
+        elif stage == "factory":
+            records = (
+                self.native.get("factory", {}).get("recovery", {}).get("operations", {})
+            )
+            prompts.extend(
+                record
+                for record in records.values()
+                if record["state"] == "prepared"
+                and (
+                    record.get("dispatched_at") is None
+                    or record.get("verified_not_started") is True
+                )
+            )
+        for prompt in prompts:
+            self.check_model_deadline(prompt["deadline"])
 
     def suspend_owned(self, *, ownership_lost):
         from .native_resources import suspend_owned
@@ -513,10 +644,13 @@ class NativeLifecycle:
         if "native" not in state:
             controls = self.snapshot["global"]
             claimed_at = datetime.fromisoformat(self.run["run"]["created_at"])
+            phase = "context"
+            if self.read_only:
+                phase = "analysis" if self.is_analysis else "review"
             state["native"] = {
                 "schema_version": 1,
                 "run_id": self.run_id,
-                "phase": "context",
+                "phase": phase,
                 "attempt": 0,
                 "deadline": (
                     claimed_at + timedelta(seconds=controls["task_timeout_seconds"])
@@ -539,14 +673,49 @@ class NativeLifecycle:
                 datetime.fromisoformat(self.native["deadline"]) - utcnow()
             ).total_seconds(),
         )
+        stage = self.native["phase"]
+        active_prompt = self.supervising_prompt(stage)
+
+        def process_checkpoint():
+            if active_prompt:
+                return self.host.checkpoint(checkpoint="periodic")
+            return self.host.checkpoint()
+
         execution = current_execution.set(
-            (time.monotonic() + remaining, self.local_checkpoint, self.host.checkpoint)
+            (time.monotonic() + remaining, self.local_checkpoint, process_checkpoint)
         )
         try:
+            private_workflow = None
+            if self.read_only:
+                identity = "analysis" if self.is_analysis else "review"
+                if identity not in self.snapshot or (
+                    self.is_analysis and self.is_review
+                ):
+                    raise NativeFailure(
+                        "Read-only claim has an invalid pinned identity."
+                    )
+                if stage != identity:
+                    raise ReconciliationRequired(
+                        "Read-only journal has an invalid lifecycle phase."
+                    )
+                pending = state.get("request") or {}
+                if pending.get("status") == "pending" and (
+                    self.run["run"].get("cancellation_requested_at")
+                    or utcnow() >= datetime.fromisoformat(self.native["deadline"])
+                ):
+                    self.stop_resources()
+                if self.is_analysis:
+                    from .native_analysis import AnalysisLifecycle
+
+                    private_workflow = AnalysisLifecycle(self)
+                else:
+                    from .native_review import ReviewLifecycle
+
+                    private_workflow = ReviewLifecycle(self)
+                private_workflow.recover_intent()
             if (state.get("request") or {}).get("status") == "pending":
                 pending = state["request"]
                 self.metadata_request(pending["path"], pending["payload"])
-            stage = self.native["phase"]
             delivery = None
             if stage == "delivery":
                 from .native_delivery import NativeDelivery
@@ -557,6 +726,8 @@ class NativeLifecycle:
                 "cancellation_requested_at"
             ):
                 return self.finish_failure()
+            if private_workflow is not None:
+                return private_workflow.step()
             metadata = self.native.get("metadata", {})
             if "termination" in metadata and metadata.get("verified-delivery", {}).get(
                 "acknowledged"
@@ -570,7 +741,8 @@ class NativeLifecycle:
                 if self.host.stop.is_set():
                     return "wait"
                 raise NativeFailure("Native task wall-clock deadline expired.")
-            if not self.checkpoint():
+            self.check_prepared_prompt_deadline(stage)
+            if not self.checkpoint(active_prompt=active_prompt):
                 return "wait"
             if stage == "context":
                 return self.context()
@@ -630,7 +802,7 @@ class NativeLifecycle:
             self.status(
                 "waiting",
                 reason=reason[:2000],
-                validation_status=validation,
+                validation_status="not_started" if self.read_only else validation,
                 force=True,
             )
         except APIError:
@@ -1032,14 +1204,7 @@ class NativeLifecycle:
         self.resources.reserve(self.run_id, request["operation_id"])
         if not data.get("session"):
             self.require_human_dispatch()
-            grant = self.secret("implementation")
-            if (
-                grant["credential"]["id"] != account["credential_id"]
-                or grant["credential"]["version"] != account["credential_version"]
-            ):
-                raise NativeFailure(
-                    "Selected backend credential changed; retry with a new frozen context."
-                )
+            grant = self.implementation_grant(account)
             if not isinstance(request.get("prompt"), str):
                 raise ReconciliationRequired(
                     "Prepared native invocation lacks its frozen prompt; reconcile the original operation."
@@ -1068,16 +1233,23 @@ class NativeLifecycle:
         )
         observed = adapter.reconcile(session)
         if observed["state"] == "not-started":
+            if not self.local_checkpoint():
+                return "wait"
+            self.check_model_deadline(request["deadline"])
             self.require_human_dispatch()
-            if not self.checkpoint(force_source=True):
+
+            def before_start():
+                if not self.model_dispatch_checkpoint(
+                    request["deadline"], start_issue_branch=True
+                ):
+                    return False
+                data["start_intent"] = True
+                self.save()
+                self.resources.dispatch(self.run_id, session.manifest["operation_id"])
+                return True
+
+            if adapter.start(session, before_start=before_start) is None:
                 return "wait"
-            if not self.followup_dispatch_checkpoint():
-                return "wait"
-            self.start_issue_branch()
-            data["start_intent"] = True
-            self.save()
-            self.resources.dispatch(self.run_id, session.manifest["operation_id"])
-            adapter.start(session)
             self.status("implementation", force=True)
             return "running"
         if observed["state"] == "unknown":
@@ -1528,6 +1700,10 @@ class NativeLifecycle:
         return "reporting_pending"
 
     def stop_resources(self):
+        if self.read_only:
+            if not self.resources.path(self.run_id).exists():
+                return {"operations": [], "builds": []}
+            return self.resources.reconcile(self.run_id, self.executor, stop=True)
         if self.native.get("factory") and (
             self.native["phase"] == "factory" or self.factory_enabled
         ):
@@ -1561,9 +1737,11 @@ class NativeLifecycle:
             for value in observations["operations"]
             if value["operation_id"] in expected
         ]
-        from .native_delivery import NativeDelivery
+        publications = []
+        if not self.read_only:
+            from .native_delivery import NativeDelivery
 
-        publications = NativeDelivery(self).reconcile_publications()
+            publications = NativeDelivery(self).reconcile_publications()
         build_ids = {
             value["data"]["build_id"]
             for value in self.native.get("intents", {}).values()
@@ -1588,7 +1766,9 @@ class NativeLifecycle:
                 intent_ids=list(self.native.get("intents", {})),
                 operations=operations,
                 builds=builds,
-                local_processes=self.state.get("processes", {}),
+                local_processes=(
+                    [] if self.read_only else self.state.get("processes", {})
+                ),
                 publications=publications,
             )
         except NativeContractError:

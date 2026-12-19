@@ -755,6 +755,36 @@ class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
         with self.assertRaisesMessage(ValidationError, "missing or revoked"):
             self.grant(scope="reconciliation")
 
+    def test_same_id_credential_rotation_keeps_only_read_access_to_the_fork_publication(
+        self,
+    ):
+        self.complete_validation()
+        self.write(
+            "native_intent",
+            contract.delivery_intent(
+                **self.common(),
+                publication_id=str(uuid4()),
+                stage="push",
+                workspace_id=str(self.workspace_entry.operation_id),
+                workspace=self.workspace,
+            ),
+        )
+        original = self.grant()
+        self.github.refresh_from_db()
+        self.github.set_secret("rotated-fork-credential")
+        self.github.save()
+        with self.assertRaisesMessage(ValidationError, "run credential changed"):
+            self.grant()
+
+        request_cancellation(self.run.pk)
+        response = self.grant(scope="reconciliation")
+        self.assertEqual(response["access_mode"], "reconciliation-read-only")
+        self.assertEqual(response["credential"]["id"], original["credential"]["id"])
+        self.assertGreater(
+            response["credential"]["version"], original["credential"]["version"]
+        )
+        self.assertEqual(response["material"]["secret"], "rotated-fork-credential")
+
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class NativeProtocolTests(NativeProtocolMixin, TestCase):
@@ -972,6 +1002,44 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         )
         fields["purpose"] = "implementation"
         with self.assertRaises(ValidationError):
+            secret_document(fields, self.runner)
+        self.project.review_prs = True
+        self.project.fix_issues = False
+        self.project.save(update_fields=["review_prs", "fix_issues"])
+        fields["purpose"] = "repository"
+        with self.assertRaisesMessage(
+            ValidationError, "original registered publication"
+        ):
+            secret_document(fields, self.runner)
+
+    def test_review_only_switch_can_reconcile_publication_with_its_original_token(self):
+        self.complete_validation()
+        self.write(
+            "native_intent",
+            contract.delivery_intent(
+                **self.common(),
+                publication_id=str(uuid4()),
+                stage="push",
+                workspace_id=str(self.workspace_entry.operation_id),
+                workspace=self.workspace,
+            ),
+        )
+        fields = {
+            "scope": "reconciliation",
+            "run_id": str(self.run.pk),
+            "claim_token": str(self.claim),
+            "purpose": "repository",
+        }
+        self.project.review_prs = True
+        self.project.fix_issues = False
+        self.project.save(update_fields=["review_prs", "fix_issues"])
+        result = secret_document(fields, self.runner)
+        self.assertEqual(result["access_mode"], "reconciliation-read-only")
+        self.assertEqual(result["material"]["secret"], "github-native-secret")
+        self.github.refresh_from_db()
+        self.github.set_secret("changed-github-native-secret")
+        self.github.save()
+        with self.assertRaisesMessage(ValidationError, "run credential changed"):
             secret_document(fields, self.runner)
 
     def test_retention_tombstones_source_but_keeps_terminal_receipt_metadata(self):

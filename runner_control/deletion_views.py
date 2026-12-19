@@ -155,7 +155,9 @@ def project(request, pk):
 @never_cache
 @require_http_methods(["GET", "POST"])
 def item(request, pk):
-    saved = get_object_or_404(QueueItem, pk=pk)
+    saved = get_object_or_404(
+        QueueItem.objects.exclude(source=QueueItem.Source.ANALYSIS), pk=pk
+    )
     return confirmation(
         request,
         kind="work item",
