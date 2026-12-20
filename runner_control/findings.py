@@ -10,6 +10,7 @@ from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Prefetch, Subquery
 from django.views.decorators.debug import sensitive_variables
 
+from credentials.models import Credential
 from credentials.references import (
     configuration_credential_ids,
     snapshot_redaction_credential_ids,
@@ -404,10 +405,14 @@ def _redacted_group(group, safe):
 
 
 @sensitive_variables()
-def _redacted_groups(candidates):
+def _redacted_groups(candidates, *, read_only=False):
     if not candidates:
         return []
-    configuration = project_presentation_configuration(configuration_document())
+    if read_only:
+        references = Credential.all_objects.values_list("pk", flat=True).order_by()
+        configuration = {"credentials": [{"id": pk} for pk in references]}
+    else:
+        configuration = project_presentation_configuration(configuration_document())
     current_references = configuration_credential_ids(configuration)
     buckets = defaultdict(list)
     for run, group in candidates:
@@ -420,7 +425,7 @@ def _redacted_groups(candidates):
     for bucket in buckets.values():
         runs, originals = zip(*bucket)
         safe, _ = present_configuration_payload(
-            configuration, list(originals), runs=runs
+            configuration, list(originals), runs=runs, lock_credentials=not read_only
         )
         if safe is None:
             continue
@@ -433,7 +438,7 @@ def _redacted_groups(candidates):
 
 @transaction.atomic
 @sensitive_variables()
-def _active_findings(*, project_id=None, item_id=None):
+def _active_findings(*, project_id=None, item_id=None, read_only=False):
     runs = list(_completed_reviews(project_id=project_id, item_id=item_id))
     analysis_runs = list(_completed_analysis(project_id=project_id, item_id=item_id))
     if not runs and not analysis_runs:
@@ -462,7 +467,7 @@ def _active_findings(*, project_id=None, item_id=None):
         if group is not None:
             candidates.append((run, group))
     ordered = sorted(
-        _redacted_groups(candidates),
+        _redacted_groups(candidates, read_only=read_only),
         key=lambda group: (
             group["project_name"].casefold(),
             group["project_id"],
@@ -497,9 +502,9 @@ def _active_findings(*, project_id=None, item_id=None):
     return visible
 
 
-def active_findings(*, project_id=None):
+def active_findings(*, project_id=None, read_only=False):
     """Return current private findings grouped by project and reviewed source."""
-    return _active_findings(project_id=project_id)
+    return _active_findings(project_id=project_id, read_only=read_only)
 
 
 @transaction.atomic

@@ -11,6 +11,7 @@ from .client import APIError, ConflictError, NotFoundError, SupersededSourceErro
 from .backends import BackendInterrupted
 from .budgets import BudgetExceeded
 from .delivery import DeliveryError, DeliveryReadUnavailable, SupervisorGit
+from .gates import WAIT_FOR_PROCESSING_CONTROLS, WAIT_FOR_SUBSCRIPTION_RESERVES
 from .native_preflight import NativePreflight
 from .native_resources import NativeResources
 from .native_sessions import NativeBackendRegistry, NativeSession, NativeSessionError
@@ -440,11 +441,9 @@ class NativeLifecycle:
         evidence = self.state.get("gates", {}).get("checkpoint") or {}
         reasons = evidence.get("reasons", [])
         if reasons and all(reason.startswith("usage_") for reason in reasons):
-            reason = (
-                "Waiting for fresh subscription readings above the configured reserves."
-            )
+            reason = WAIT_FOR_SUBSCRIPTION_RESERVES
         else:
-            reason = "Waiting for processing controls to allow this operation."
+            reason = WAIT_FOR_PROCESSING_CONTROLS
         self.status("waiting", reason=reason)
 
     def checkpoint(

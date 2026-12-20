@@ -10,7 +10,7 @@ The stack has **four persistent containers**: `app`, `postgres`, `runner`, and
 inside the execution worker. No Docker daemon or host checkout is available to
 runtime code. See the [architecture](docs/architecture.md).
 
-![Vibearr Projects and desktop sidebar showing two sample projects, monitoring, and recent activity](docs/screenshots/shared-01/projects-desktop.png)
+![Vibearr Dashboard showing sample work, contributions, account capacity, and projects](docs/screenshots/shared-02/dashboard-desktop.png)
 
 ## Start with Docker
 
@@ -33,7 +33,7 @@ bash run.sh --build
 docker compose run --rm app python manage.py createsuperuser
 ```
 
-Open [localhost:7777](http://127.0.0.1:7777/). Fresh initialization generates
+Open the Dashboard at [localhost:7777](http://127.0.0.1:7777/). Fresh initialization generates
 credentials in private named volumes. The runner starts with processing disabled.
 The app supervises its web server and the durable scheduler for GitHub discovery.
 
@@ -59,12 +59,18 @@ model. Starting Vibearr never calls a paid model, starts Ollama, or downloads a 
 4. Keep runner processing disabled until the actual worker boot and selected
    provider, account and model pass acceptance. See the [release requirements](docs/vibearr-mvp.md).
 
+The **Dashboard** shows current work, confirmed GitHub contributions, stored account
+capacity readings and projects that need attention. The contribution selector
+covers the last 24 hours, 7 days or 30 days. Private results remain available in
+**History**. Viewing the Dashboard uses saved evidence and starts no work.
+
 Use the **Projects** filters to find waiting work, projects that need attention,
 and projects with outstanding Vibearr PRs or active findings. Each row shows
 its latest recorded activity and its last successful GitHub sync. Follow the
 pending count to queued tasks, or choose **View queue** for all work on that
 project. **Queue** at `/queue/` also accepts manual tasks.
-Existing filtered Queue bookmarks redirect there with their filters intact.
+Existing filtered root bookmarks redirect to **Queue** or **Projects** with their
+filters intact.
 
 ## Factory workflow
 

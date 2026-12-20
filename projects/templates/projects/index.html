@@ -17,7 +17,7 @@
 </details>
 <section class="panel list-panel projects-panel" aria-label="Projects">
   {% if project_total or filters_active %}
-  <form class="project-toolbar" method="get" action="{% url 'home' %}" role="search" aria-label="Filter projects">
+  <form class="project-toolbar" method="get" action="{% url 'project_list' %}" role="search" aria-label="Filter projects">
     <div class="project-search">
       <label for="project-search">Search projects</label>
       <input type="search" id="project-search" name="search" value="{{ search }}" maxlength="200" placeholder="Project name or repository">
@@ -36,7 +36,7 @@
     </div>
     <div class="project-filter-actions">
       <button class="button-filter" type="submit">{% include "_icon.html" with name="filter" %}Filter</button>
-      {% if filters_active %}<a href="{% url 'home' %}">Clear filters</a>{% endif %}
+      {% if filters_active %}<a href="{% url 'project_list' %}">Clear filters</a>{% endif %}
     </div>
     <p class="queue-total project-count" role="status">
       {% if filters_active %}Showing {{ projects|length }} of {% endif %}{{ project_total }} project{{ project_total|pluralize }}

@@ -18,16 +18,17 @@ def credential_values(credential):
 
 
 @sensitive_variables()
-def selected_credential_values(references):
+def selected_credential_values(references, *, lock=True):
     from runner_control.settings_models import RunnerSettings
 
     if not references:
         return []
-    RunnerSettings.objects.get_or_create(pk=1)
-    RunnerSettings.objects.select_for_update().get(pk=1)
-    credentials = list(
-        Credential.all_objects.select_for_update().filter(pk__in=references)
-    )
+    rows = Credential.all_objects.filter(pk__in=references)
+    if lock:
+        RunnerSettings.objects.get_or_create(pk=1)
+        RunnerSettings.objects.select_for_update().get(pk=1)
+        rows = rows.select_for_update()
+    credentials = list(rows)
     if len(credentials) != len(references):
         raise ValidationError(
             {
@@ -56,10 +57,12 @@ def selected_credential_values(references):
 
 
 @sensitive_variables()
-def redact_selected_payload(references, payload, *, preserve_secret_versions=False):
+def redact_selected_payload(
+    references, payload, *, preserve_secret_versions=False, lock=True
+):
     from runner_control.services import redact_payload
 
-    values = selected_credential_values(references)
+    values = selected_credential_values(references, lock=lock)
     return redact_payload(
         payload, values, preserve_secret_versions=preserve_secret_versions
     )

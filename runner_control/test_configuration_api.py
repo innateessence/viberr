@@ -368,7 +368,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.project.monitored = self.project.fix_issues = True
         self.project.save()
         enqueue_item(project=self.project, title="Work for the assigned runner")
-        home = self.client.get(reverse("home"))
+        home = self.client.get(reverse("project_list"))
         self.assertContains(
             home, '<span class="cell-note">Checks from runner</span>', html=True
         )

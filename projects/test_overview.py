@@ -57,7 +57,7 @@ class ProjectOverviewTests(TestCase):
         return run
 
     def rows(self, **filters):
-        response = self.client.get(reverse("home"), filters)
+        response = self.client.get(reverse("project_list"), filters)
         return response, {row.pk: row for row in response.context["projects"]}
 
     def issue_project(self, name):
@@ -108,7 +108,9 @@ class ProjectOverviewTests(TestCase):
         self.assertEqual(response.context["search"], "EXAMPLE/ECHO")
         self.assertTrue(response.context["filters_active"])
 
-        response = self.client.get("/?workflow=invalid&view=paused&view=waiting")
+        response = self.client.get(
+            "/projects/?workflow=invalid&view=paused&view=waiting"
+        )
         self.assertEqual(response.context["workflow"], "")
         self.assertEqual(response.context["view"], "")
         self.assertFalse(response.context["filters_active"])
@@ -138,7 +140,7 @@ class ProjectOverviewTests(TestCase):
             },
         )
         self.assertRedirects(
-            response, "/?search=Music+%26+archive&workflow=review&view=paused"
+            response, "/projects/?search=Music+%26+archive&workflow=review&view=paused"
         )
         project.refresh_from_db()
         self.assertFalse(project.monitored)

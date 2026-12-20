@@ -188,15 +188,6 @@ def project_edit_version(project, import_credential, effective_checks=None):
 @sensitive_post_parameters("fork_url")
 def project_list(request):
     route = request.resolver_match.url_name
-    if (
-        request.method == "GET"
-        and route == "home"
-        and any(key in request.GET for key in ("q", "status", "project", "priority"))
-    ):
-        queue_query = request.GET.copy()
-        for key in ("search", "workflow", "view"):
-            queue_query.pop(key, None)
-        return redirect(reverse("index") + "?" + queue_query.urlencode())
     form = ProjectForm(request.POST if request.method == "POST" else None)
     runner_form = ProjectRunnerSettingsForm(
         request.POST if request.method == "POST" else None, prefix="runner"
@@ -305,7 +296,7 @@ def set_monitoring(request, pk):
     if filters.search:
         search, _ = present_list_payload(filters.search)
         filters = replace(filters, search=search or "")
-    url = reverse("home")
+    url = reverse("project_list")
     query = filters.query_string()
     return redirect(f"{url}?{query}" if query else url)
 

@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% load static l10n %}
+{% block title %}Dashboard · Vibearr{% endblock %}
+{% block dashboard_current %} aria-current="page"{% endblock %}
+{% block extra_styles %}<link rel="stylesheet" href="{% static 'projects/dashboard.css' %}">{% endblock %}
+{% block heading %}
+<header class="page-heading dashboard-heading">
+  <h1>Dashboard</h1>
+  <span class="dashboard-as-of">As of <time datetime="{{ now|date:'c' }}">{{ now|date:"H:i T" }}</time></span>
+</header>
+{% endblock %}
+{% block content %}
+<div class="dashboard">
+  <section class="panel dashboard-work" aria-labelledby="current-work">
+    <span class="dashboard-icon dashboard-{{ work.tone }}">{% include "_icon.html" with name="activity" %}</span>
+    <div>
+      <p class="dashboard-state dashboard-{{ work.tone }}">{{ work.state }}{% if work.run and work.stage != work.state %} · {{ work.stage }}{% endif %}</p>
+      <h2 id="current-work">{{ work.title }}</h2>
+      {% if work.run %}
+      <p class="dashboard-meta">{{ work.project }}{% if work.runner %} · {{ work.runner }}{% endif %}{% if work.connection %} · {{ work.connection }}{% endif %}{% if work.model %} / {{ work.model }}{% endif %}</p>
+      {% endif %}
+      {% if work.reason %}<p class="dashboard-meta">{{ work.reason|truncatechars:180 }}</p>{% endif %}
+      {% if work.next_at %}<p class="dashboard-meta">Next opportunity <time datetime="{{ work.next_at|date:'c' }}">{{ work.next_at|date:"M j, H:i T" }}</time></p>{% endif %}
+    </div>
+    <div class="dashboard-work-links">
+      {% if work.run %}<time class="dashboard-meta" datetime="{{ work.run.created_at|date:'c' }}" title="{{ work.run.created_at|date:'M j, H:i T' }}">Started {{ work.started }}</time>{% endif %}
+      <a class="dashboard-link" href="{{ work.url }}">{% if work.run %}View run{% else %}View activity{% endif %}{% include "_icon.html" with name="arrow" %}</a>
+    </div>
+  </section>
+
+  {% if setup %}
+  <nav class="panel dashboard-setup" aria-label="Set up Vibearr">
+    <a href="{% url 'credential_list' %}#add-credential">{% include "_icon.html" with name="connection" %}Connect GitHub</a>
+    <a href="{% url 'project_list' %}#add-project">{% include "_icon.html" with name="plus" %}Add project</a>
+    <a href="{% url 'coding_runner_list' %}">{% include "_icon.html" with name="terminal" %}Configure runner</a>
+  </nav>
+  {% endif %}
+
+  <div class="dashboard-grid">
+    <div class="dashboard-column">
+    <section class="panel dashboard-panel dashboard-attention" aria-labelledby="attention-title">
+      <header><h2 id="attention-title">Needs attention</h2>{% if attention_total %}<span class="dashboard-badge dashboard-warning">{{ attention_total }} project{{ attention_total|pluralize }}</span>{% endif %}</header>
+      {% if attention %}
+      <ul class="dashboard-items">
+        {% for item in attention %}
+        <li class="dashboard-record">
+          <span class="dashboard-icon dashboard-warning">{% include "_icon.html" with name="warning" %}</span>
+          <div><strong>{{ item.name }}</strong><p class="dashboard-meta">{{ item.reason }}</p></div>
+          <a class="dashboard-link" href="{{ item.link }}">{{ item.label }}{% include "_icon.html" with name="arrow" %}</a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% if attention_total > 3 %}<footer><a class="dashboard-link" href="{% url 'project_list' %}">View all projects{% include "_icon.html" with name="arrow" %}</a></footer>{% endif %}
+      {% else %}<p class="dashboard-empty">No actionable exceptions recorded.</p>{% endif %}
+    </section>
+    <section class="panel dashboard-panel dashboard-contributions" aria-labelledby="contributions-title">
+      <header>
+        <h2 id="contributions-title">Contributions</h2>
+        <nav class="dashboard-periods" aria-label="Contribution period">
+          {% for option, days in periods.items %}
+          <a href="{% url 'home' %}?period={{ option }}" aria-label="{% if days == 1 %}24 hours{% else %}{{ days }} days{% endif %}"{% if period == option %} aria-current="true"{% endif %}>{{ option }}</a>
+          {% endfor %}
+        </nav>
+      </header>
+      <dl class="dashboard-counts">
+        <div><dt>PR{{ counts.pr|pluralize }} opened</dt><dd>{{ counts.pr }}</dd></div>
+        <div><dt>Review{{ counts.review|pluralize }} posted</dt><dd>{{ counts.review }}</dd></div>
+        <div><dt>Issue{{ counts.issue|pluralize }} filed</dt><dd>{{ counts.issue }}</dd></div>
+      </dl>
+      {% if contribution_history_unavailable %}<p class="dashboard-empty dashboard-warning">Some PR opening times are unavailable. These totals reflect retained confirmations.</p>{% endif %}
+      {% if recent %}
+      <ul class="dashboard-items">
+        {% for item in recent %}
+        <li class="dashboard-record">
+          <span class="dashboard-icon dashboard-{{ item.kind }}">{% include "_icon.html" with name=item.kind %}</span>
+          <div>
+            <strong><a href="{{ item.history_url }}">{{ item.title }}</a></strong>
+            <p class="dashboard-meta">{% if item.project %}{{ item.project }} · {% endif %}{% if item.href %}<a href="{{ item.href }}">{{ item.label }}</a>{% else %}{{ item.label }}{% endif %}</p>
+          </div>
+          <time class="dashboard-meta" datetime="{{ item.when|date:'c' }}" title="{{ item.when|date:'M j, H:i T' }}">{{ item.age }}</time>
+        </li>
+        {% endfor %}
+      </ul>
+      {% elif not contribution_history_unavailable %}<p class="dashboard-empty">No GitHub contributions confirmed in this period.</p>{% endif %}
+      <footer>
+        <a class="dashboard-link" href="{% url 'runner_plan_history' %}">View contribution history{% include "_icon.html" with name="arrow" %}</a>
+        <span class="dashboard-meta">Times show when Vibearr confirmed each write.</span>
+      </footer>
+    </section>
+    </div>
+    <div class="dashboard-column">
+    <section class="panel dashboard-panel dashboard-capacity" aria-labelledby="capacity-title">
+      <header><h2 id="capacity-title">Account capacity</h2></header>
+      {% for account in accounts %}
+      <div class="dashboard-account">
+        <div class="dashboard-account-title">
+          <strong>{{ account.name }}</strong>
+          <span class="dashboard-badge dashboard-{{ account.tone }}">{{ account.status }}</span>
+        </div>
+        {% if account.local %}<p class="dashboard-meta">OpenCode / Ollama · No subscription quota</p>{% endif %}
+        {% for window in account.windows %}
+        <div class="dashboard-window">
+          <div><span id="usage-{{ account.pk }}-{{ forloop.counter }}">{{ window.label }} remaining</span><strong>{% if window.remaining != None %}{{ window.remaining }}%{% else %}{{ window.status }}{% endif %}</strong></div>
+          {% if window.remaining != None %}
+          <div class="dashboard-meter">
+            <meter aria-labelledby="usage-{{ account.pk }}-{{ forloop.counter }}" min="0" max="100" value="{{ window.remaining|unlocalize }}"{% if window.observed %} title="Observed {{ window.observed|date:'M j, H:i T' }}"{% endif %}></meter>
+            {% if window.reserve %}<span aria-hidden="true" class="dashboard-reserve" style="left: {{ window.reserve|unlocalize }}%"></span>{% endif %}
+          </div>
+          {% endif %}
+          <div class="dashboard-meta">
+            <span>{% if window.reserve != None %}{{ window.reserve }}% reserve{% else %}Reserve unavailable{% endif %}</span>
+            <span>{% if window.reset %}Resets <time datetime="{{ window.reset|date:'c' }}">{{ window.reset|date:"M j, H:i T" }}</time>{% else %}Reset unavailable{% endif %}</span>
+          </div>
+        </div>
+        {% endfor %}
+        {% if account.drain != None %}<p class="dashboard-meta dashboard-success">Weekly drain active · {{ account.drain }}% target</p>{% endif %}
+        {% if account.checked %}<p class="dashboard-meta">Checked <time datetime="{{ account.checked|date:'c' }}" title="{{ account.checked|date:'M j, H:i T' }}">{{ account.age }}</time></p>{% endif %}
+      </div>
+      {% empty %}<p class="dashboard-empty">No coding connections saved.</p>{% endfor %}
+      <footer><a class="dashboard-link" href="{% url 'credential_list' %}">View connections{% include "_icon.html" with name="arrow" %}</a></footer>
+    </section>
+    <section class="panel dashboard-panel dashboard-projects" aria-labelledby="projects-title">
+      <header>
+        <h2 id="projects-title">Projects</h2>
+        <a class="dashboard-link" href="{% url 'project_list' %}">View all{% include "_icon.html" with name="arrow" %}</a>
+      </header>
+      <div class="dashboard-project-total">
+        <span><strong>{{ monitored }} of {{ project_total }}</strong> monitoring enabled</span>
+        <a href="{% url 'index' %}?status=queued">{{ queued }} queued</a>
+      </div>
+      {% if projects %}
+      <ul class="dashboard-items">
+        {% for project in projects %}
+        <li class="dashboard-project">
+          <a class="dashboard-project-name" href="{{ project.url }}"><span class="dashboard-dot {% if project.active %}dashboard-success{% elif project.attention %}dashboard-warning{% elif project.pending %}dashboard-review{% endif %}" aria-hidden="true"></span>{{ project.name }}</a>
+          <div class="dashboard-project-status">
+            {% if project.active %}<a class="dashboard-success" href="{{ work.url }}">{{ work.state }}</a>
+            {% elif project.attention %}<span class="dashboard-warning">Needs attention</span>
+            {% elif not project.monitored and not project.pending %}<span>Paused</span>{% endif %}
+            {% if project.findings %}<a class="dashboard-issue" href="{{ project.findings_url }}">{{ project.findings }} finding{{ project.findings|pluralize }}</a>{% endif %}
+            {% if project.pending %}<a href="{{ project.queue_url }}">{{ project.pending }} queued</a>{% endif %}
+            {% if project.monitored and not project.active and not project.attention and not project.findings and not project.pending %}<span>Monitoring</span>{% endif %}
+          </div>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}<p class="dashboard-empty">No projects yet.</p>{% endif %}
+    </section>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -211,6 +211,7 @@ class ReviewFeedbackTests(FeedbackFixture, TestCase):
             self.request(run, "result", outcome="unknown").json(), {"status": "done"}
         )
         self.assertEqual(self.outcome(run), {"outcome": "posted", "review_id": 201})
+        self.assertEqual(self.client.get("/").context["counts"]["review"], 1)
         ack = self.client.post(
             reverse("runner_retention_ack", args=[run.pk]),
             {
@@ -224,6 +225,9 @@ class ReviewFeedbackTests(FeedbackFixture, TestCase):
         self.assertTrue(run.evidence.filter(pk=receipt.pk).exists())
         self.assertTrue(run.evidence.filter(kind="review_report").exists())
         self.assertEqual(self.outcome(run), {"outcome": "posted", "review_id": 201})
+        dashboard = self.client.get("/")
+        self.assertEqual(dashboard.context["counts"]["review"], 1)
+        self.assertContains(dashboard, "#pullrequestreview-201")
         self.assertEqual(self.request(run).json(), {"status": "done"})
 
     def test_switch_has_no_effect_on_older_claim_and_revision_ignores_sync_timestamp(

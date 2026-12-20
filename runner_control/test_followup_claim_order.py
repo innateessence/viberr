@@ -2,7 +2,9 @@ from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
@@ -116,6 +118,33 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
             self.assertEqual(self.claim_next_run().item_id, ready.pk)
         self.assertEqual(
             {call.args[0].pk for call in source_check.call_args_list}, {ready.pk}
+        )
+
+    def test_dashboard_reads_queued_followup_at_capacity_without_locking(self):
+        self.queue_feedback()
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get("/")
+        self.assertContains(response, "Waiting for a current runner report")
+        self.assertEqual(response.context["queued"], 1)
+        self.assertFalse(
+            any(
+                query["sql"].startswith(("INSERT", "UPDATE", "DELETE"))
+                or "FOR UPDATE" in query["sql"]
+                for query in queries
+            )
+        )
+        revision = configuration_document(self.runner)["revision"]
+        with CaptureQueriesContext(connection) as claim_queries:
+            claimed = claim_run(
+                runner=self.runner, run_id=uuid4(), configuration_revision=revision
+            )
+        self.assertEqual(claimed.item_id, self.item.pk)
+        self.assertTrue(
+            any(
+                "FOR UPDATE" in query["sql"]
+                and RunnerSettings._meta.db_table in query["sql"]
+                for query in claim_queries
+            )
         )
 
     def test_followup_candidate_respects_selected_runner_account(self):

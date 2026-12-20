@@ -26,10 +26,7 @@ class ApplicationShellTests(TestCase):
                 response = self.client.get(url)
                 self.assertContains(response, 'aria-label="Main navigation"')
                 self.assertContains(response, 'content="dark"')
-                current_url = "/" if page == "project_list" else url
-                self.assertContains(
-                    response, f'href="{current_url}" aria-current="page"'
-                )
+                self.assertContains(response, f'href="{url}" aria-current="page"')
 
     def test_anonymous_navigation_preserves_admin_and_machine_access_checks(self):
         client = Client(enforce_csrf_checks=True)

@@ -204,9 +204,9 @@ async def capture_queue(context, page, *, path, binding, viewport, preference):
     response = await page.goto(BASE + "/", wait_until="networkidle")
     if response is None or response.status != 200 or page.url != BASE + "/":
         raise RuntimeError(
-            "The Docker application did not serve its Projects home page."
+            "The Docker application did not serve its Dashboard home page."
         )
-    await page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    await page.get_by_role("heading", name="Dashboard", exact=True).wait_for()
     await assert_dark_rendering(page, preference)
 
     bookmarked_url = BASE + "/queue/?theme=light"

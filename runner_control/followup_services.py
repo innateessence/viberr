@@ -13,10 +13,15 @@ from vibearr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import normalized_issue_revision
 
-from .configuration import configuration_document, project_fork
+from .configuration import (
+    configuration_document,
+    configuration_for_settings,
+    project_fork,
+)
 from .models import Run
 from .publication_services import canonical_publication_facts, publication_facts
 from .services import RunConflict
+from .settings_models import RunnerSettings
 
 
 def verified_publication(run, *, canonical=True):
@@ -142,8 +147,18 @@ def reconciled_followup_delivery(run, observation):
         return False
 
 
-def current_configuration(item, runner):
-    document = configuration_document(runner)
+def current_configuration(item, runner, *, read_only=False):
+    if read_only:
+        saved = RunnerSettings.objects.filter(identity=runner).first()
+        if saved is None:
+            saved = RunnerSettings.objects.filter(pk=1).first()
+        if saved is None:
+            raise RunConflict(
+                "Project native execution is disabled, paused or unavailable."
+            )
+        document = configuration_for_settings(saved, read_only=True)
+    else:
+        document = configuration_document(runner)
     project = next(
         (
             entry
@@ -290,10 +305,12 @@ def previous_attempts(item, followup, *, exclude=None):
     ]
 
 
-def authorize_followup(item, followup, *, run=None, configuration=None):
+def authorize_followup(
+    item, followup, *, run=None, configuration=None, read_only=False
+):
     previous = prior_run(item, followup)
     current = configuration or current_configuration(
-        item, run.runner if run else previous.runner
+        item, run.runner if run else previous.runner, read_only=read_only
     )
     limit = repair_allowance(
         item, previous, followup["workspace"], followup["owner_id"], current
@@ -317,9 +334,11 @@ def authorize_followup(item, followup, *, run=None, configuration=None):
     return previous
 
 
-def followup_wait_reason(item, configuration=None):
+def followup_wait_reason(item, configuration=None, *, lock=False):
     try:
-        authorize_followup(item, item.followup, configuration=configuration)
+        authorize_followup(
+            item, item.followup, configuration=configuration, read_only=not lock
+        )
     except RunConflict as exc:
         return str(exc)
     except (DeliveryError, ValidationError, KeyError, TypeError, ValueError):

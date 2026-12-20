@@ -218,6 +218,7 @@ class IssueFilingAPITests(FilingFixture, TestCase):
             {**self.report, "verified": True},
         )
         self.assertEqual(self.run.result_url, "")
+        self.assertEqual(self.client.get("/").context["counts"]["issue"], 1)
         acknowledge(self.runner, self.run.pk, self.claim, self.run.finish_digest)
         purge_run(self.run.pk, timezone.now() + timedelta(days=1000))
         for kind in (ISSUE_FILING_DISPATCH, ISSUE_FILING_RESULT):
@@ -226,6 +227,9 @@ class IssueFilingAPITests(FilingFixture, TestCase):
                     kind=kind, operation_id=uuid5(self.run.pk, kind)
                 ).exists()
             )
+        dashboard = self.client.get("/")
+        self.assertEqual(dashboard.context["counts"]["issue"], 1)
+        self.assertContains(dashboard, "/issues/27")
 
     def test_only_controller_with_completed_proof_and_bounded_fields_can_file(self):
         for kind in (ISSUE_FILING_DISPATCH, ISSUE_FILING_RESULT):

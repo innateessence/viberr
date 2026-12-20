@@ -36,7 +36,16 @@ the same page.
 See the [desktop sidebar](screenshots/shared-01/projects-desktop.png) and
 [mobile navigation](screenshots/shared-01/navigation-mobile.png) with sample data.
 
-The UI opens to **Projects** at `http://127.0.0.1:7777`. Add repositories and
+The UI opens to **Dashboard** at `http://127.0.0.1:7777`. It summarizes stored
+runner state, account readings and confirmed GitHub publications. The 24-hour,
+7-day and 30-day periods use the first saved confirmation for each upstream
+GitHub object. This is when Vibearr recorded the confirmation. GitHub may have
+accepted the write earlier. If the evidence needed to date a known PR opening is unavailable, the
+Dashboard flags the gap. Private results are available in History.
+See the [desktop Dashboard](screenshots/shared-02/dashboard-desktop.png) and
+[phone Dashboard](screenshots/shared-02/dashboard-mobile.png) with sample data.
+
+Open **Projects** at `/projects/` to add repositories and
 use the project rows to pause or resume monitoring, review the last successful
 sync, and open pending work. Select a separate GitHub issue-import credential
 and configure runner repository and issue credentials and schedules. Manual

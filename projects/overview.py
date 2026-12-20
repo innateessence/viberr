@@ -70,6 +70,13 @@ PULL_RECONCILIATION_WAITS = (
     "Retain the original PR publication and reconcile its outcome before retrying.",
     "PR creation outcome is unknown; cancellation retains its claim and slot.",
 )
+PULL_RECONCILIATION_WAIT = Q(
+    stage=Run.Stage.WAITING,
+    configuration_snapshot__execution_kind="native",
+    native_status__stage=Run.Stage.WAITING,
+    native_status__validation_status="passed",
+    wait_reason__in=PULL_RECONCILIATION_WAITS,
+)
 
 
 @dataclass(frozen=True)
@@ -139,7 +146,7 @@ def uncertain_publication(runs):
             Exists(result.filter(payload__outcome="unknown"))
             | (Exists(evidence.filter(kind=dispatch_kind)) & ~Exists(result))
         )
-    return Exists(runs.filter(uncertain, state=Run.State.COMPLETED))
+    return runs.filter(uncertain, state=Run.State.COMPLETED)
 
 
 def overview_projects():
@@ -191,7 +198,11 @@ def overview_projects():
                 issues.filter(issue_labels__contains=["vibearr:hold"])
             ),
             failed_work=Exists(items.filter(status=QueueItem.Status.FAILED)),
-            uncertain_post=uncertain_publication(runs),
+            uncertain_post=Subquery(
+                uncertain_publication(runs)
+                .order_by("-created_at", "-pk")
+                .values("pk")[:1]
+            ),
             active_run_id=Subquery(
                 runs.filter(active_slot=1).order_by().values("pk")[:1]
             ),
@@ -369,7 +380,7 @@ def _active_wait(run):
     return ""
 
 
-def _unconfirmed_active_pull(run):
+def unconfirmed_active_pull(run):
     if run is None or not run.pull_reconciliation_wait:
         return False
     evidence = run.evidence.filter(
@@ -551,13 +562,7 @@ def fill_overview(rows, projects):
         )
         .annotate(
             recorded_wait=~Q(wait_reason=""),
-            pull_reconciliation_wait=Q(
-                stage=Run.Stage.WAITING,
-                configuration_snapshot__execution_kind="native",
-                native_status__stage=Run.Stage.WAITING,
-                native_status__validation_status="passed",
-                wait_reason__in=PULL_RECONCILIATION_WAITS,
-            ),
+            pull_reconciliation_wait=PULL_RECONCILIATION_WAIT,
         )
     }
     analysis_items = QueueItem.objects.filter(
@@ -600,7 +605,7 @@ def fill_overview(rows, projects):
         (runs[row.active_run_id] for row in rows if row.active_run_id in runs), None
     )
     active_wait = _active_wait(active)
-    active_pull_unconfirmed = _unconfirmed_active_pull(active)
+    active_pull_unconfirmed = unconfirmed_active_pull(active)
     issue_waits = _current_issue_waits(projects)
     original_projects = {project.pk: project for project in projects}
     for row in rows:

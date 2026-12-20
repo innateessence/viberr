@@ -28,7 +28,8 @@
         <nav class="site-nav" id="site-navigation" aria-label="Main navigation">
           <div role="group" aria-labelledby="nav-workspace">
             <p class="nav-group" id="nav-workspace">Workspace</p>
-            <a href="{% url 'home' %}"{% block projects_current %}{% if request.resolver_match.url_name == 'delete_project' %} aria-current="page"{% endif %}{% endblock %}>{% include "_icon.html" with name="projects" %}Projects</a>
+            <a href="{% url 'home' %}"{% block dashboard_current %}{% endblock %}>{% include "_icon.html" with name="dashboard" %}Dashboard</a>
+            <a href="{% url 'project_list' %}"{% block projects_current %}{% if request.resolver_match.url_name == 'delete_project' %} aria-current="page"{% endif %}{% endblock %}>{% include "_icon.html" with name="projects" %}Projects</a>
             <a href="{% url 'index' %}"{% block queue_current %}{% if request.resolver_match.url_name == 'delete_item' %} aria-current="page"{% endif %}{% endblock %}>{% include "_icon.html" with name="queue" %}Queue</a>
             <a href="{% url 'runner_activity' %}"{% block activity_current %}{% endblock %}>{% include "_icon.html" with name="activity" %}Activity</a>
             <a href="{% url 'findings' %}"{% block findings_current %}{% endblock %}>{% include "_icon.html" with name="findings" %}Findings</a>

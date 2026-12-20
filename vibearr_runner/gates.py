@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Callable, Protocol
@@ -11,6 +12,13 @@ from .journal import Journal, JournalError
 
 
 AccountKey = tuple[str, int | None]
+DEFAULT_USAGE_MAX_AGE_SECONDS = 300
+WAIT_FOR_PROCESSING_CONTROLS = (
+    "Waiting for processing controls to allow this operation."
+)
+WAIT_FOR_SUBSCRIPTION_RESERVES = (
+    "Waiting for fresh subscription readings above the configured reserves."
+)
 
 
 class CheckpointExpired(JournalError):
@@ -75,15 +83,7 @@ class GateDecision:
 
     @property
     def permits_active_prompt(self) -> bool:
-        ignorable = {"checkpoint_expired"}
-        hours = (self.token_budget or {}).get("drain_at_hours")
-        if type(hours) is int and 1 <= hours <= 167:
-            # A preflight prompt can still be running when the drain's cap exception ends.
-            ignorable.add("window_limit")
-        return all(
-            reason in ignorable or reason.startswith("usage_")
-            for reason in self.reasons
-        )
+        return permits_active_prompt(self.reasons, self.token_budget)
 
     def data(self) -> dict[str, Any]:
         result = asdict(self)
@@ -93,6 +93,17 @@ class GateDecision:
         if self.token_budget is None:
             result.pop("token_budget")
         return result
+
+
+def permits_active_prompt(
+    reasons: Iterable[str], token_budget: dict[str, Any] | None
+) -> bool:
+    ignorable = {"checkpoint_expired"}
+    hours = (token_budget or {}).get("drain_at_hours")
+    if type(hours) is int and 1 <= hours <= 167:
+        # A preflight prompt can still be running when the drain's cap exception ends.
+        ignorable.add("window_limit")
+    return all(reason in ignorable or reason.startswith("usage_") for reason in reasons)
 
 
 def boundary(day: date, text: str, zone: ZoneInfo, opening: bool) -> datetime:
@@ -196,7 +207,7 @@ class GateEvaluator:
         journal: Journal,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         adapters: dict[AccountKey, UsageAdapter] | None = None,
-        max_usage_age_seconds: int = 300,
+        max_usage_age_seconds: int = DEFAULT_USAGE_MAX_AGE_SECONDS,
     ):
         if max_usage_age_seconds <= 0:
             raise ValueError("Usage freshness must be positive.")
