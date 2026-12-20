@@ -140,6 +140,25 @@ class RunnerSettingsTests(TestCase):
         )
         self.assertTrue(form.is_valid(), form.errors)
 
+    def test_form_accepts_single_range_as_plain_form_data(self):
+        form = RunnerScheduleForm(
+            {
+                "name": "Overnight",
+                "timezone": "UTC",
+                "schedule_mode": "windows",
+                "windows-editor": "1",
+                "windows-row": "10",
+                "windows-10-days": "4",
+                "windows-10-start": "22:00",
+                "windows-10-end": "06:00",
+            }
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(
+            form.cleaned_data["windows"],
+            [{"days": [4], "start": "22:00", "end": "06:00"}],
+        )
+
     def test_override_inheritance_replace_and_clear(self):
         saved = RunnerSettings.objects.get(pk=1)
         saved.implementation_model = "global-model"

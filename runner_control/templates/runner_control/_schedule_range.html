@@ -1,0 +1,41 @@
+{% with prefix=form.windows.html_name %}
+<fieldset class="schedule-range" data-time-range{% if range.errors %} aria-describedby="range-{{ row_id }}-errors"{% endif %}>
+  <legend data-range-title>Time range {{ forloop.counter|default:1 }}</legend>
+  <input type="hidden" name="{{ prefix }}-row" value="{{ row_id }}">
+  <div class="schedule-range-days">
+    <fieldset class="schedule-day-field">
+      <legend>Start days</legend>
+      <div class="schedule-day-options">
+        {% for day, short_name, full_name in form.weekdays %}
+          <label class="schedule-day">
+            <input type="checkbox" name="{{ prefix }}-{{ row_id }}-days" value="{{ day }}" aria-label="{{ full_name }}" data-range-day{% if day in range.days %} checked{% endif %}{% if range.errors.days %} aria-invalid="true"{% endif %}>
+            <span aria-hidden="true">{{ short_name }}</span>
+          </label>
+        {% endfor %}
+      </div>
+    </fieldset>
+    <div class="schedule-day-presets" data-day-presets hidden>
+      <button type="button" data-day-preset="all">Every day</button>
+      <button type="button" data-day-preset="weekdays">Weekdays</button>
+      <button type="button" data-day-preset="weekends">Weekends</button>
+    </div>
+  </div>
+  <div class="schedule-time-fields">
+    <label>Start time
+      <input type="time" name="{{ prefix }}-{{ row_id }}-start" value="{{ range.start }}" data-start-time{% if range.errors.start %} aria-invalid="true"{% endif %}>
+    </label>
+    <label>End time
+      <input type="time" name="{{ prefix }}-{{ row_id }}-end" value="{{ range.end }}" data-end-time{% if range.errors.end %} aria-invalid="true"{% endif %}>
+    </label>
+  </div>
+  {% if range.errors %}
+    <div id="range-{{ row_id }}-errors">
+      {% for error in range.errors.values %}<p class="field-error">{{ error }}</p>{% endfor %}
+    </div>
+  {% endif %}
+  <div class="schedule-range-footer">
+    <p class="field-hint schedule-overnight" data-overnight{% if not range.overnight %} hidden{% endif %}>Ends the next day</p>
+    <button class="button-remove" type="button" data-remove-range aria-label="Remove time range {{ forloop.counter|default:1 }}" hidden>Remove</button>
+  </div>
+</fieldset>
+{% endwith %}

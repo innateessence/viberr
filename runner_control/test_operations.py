@@ -514,6 +514,24 @@ class OperatorPresentationTests(TestCase):
             self.settings.implementation_instructions, "previous-global-selection"
         )
 
+    def test_schedule_form_withholds_secret_values_in_submitted_ranges(self):
+        response = self.client.post(
+            reverse("runner_schedule_add"),
+            {
+                "name": "Invalid schedule",
+                "schedule_mode": "windows",
+                "timezone": "UTC",
+                "windows-editor": "1",
+                "windows-row": "0",
+                "windows-0-days": "4",
+                "windows-0-start": "previous-global-selection",
+                "windows-0-end": "06:00",
+            },
+        )
+        self.assert_safe(response, global_values=True)
+        self.assertContains(response, "Selected credential content is withheld")
+        self.assertNotContains(response, "Save schedule")
+
     def test_health_report_keeps_its_owned_run_redaction_after_completion(self):
         self.run.state, self.run.active_slot = "active", 1
         self.run.save(update_fields=["state", "active_slot"])

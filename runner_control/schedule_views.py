@@ -8,7 +8,7 @@ from .configuration import configuration_document, settings_values
 from .configuration_views import window_labels
 from .plan_presentation import form_presentation_error, present_configuration_payload
 from .services import lock_controller
-from .settings_forms import RunnerScheduleForm
+from .settings_forms import SCHEDULE_MODE_LABELS, RunnerScheduleForm
 from .settings_models import RunnerSchedule, RunnerSettings, ensure_default_schedule
 
 
@@ -28,7 +28,9 @@ def index(request):
     for schedule in RunnerSchedule.objects.prefetch_related("runners"):
         metadata = {
             "name": schedule.name,
-            "mode": schedule.get_schedule_mode_display(),
+            "mode": SCHEDULE_MODE_LABELS.get(
+                schedule.schedule_mode, schedule.schedule_mode
+            ),
             "timezone": schedule.timezone,
             "windows": window_labels(schedule),
             "runners": [

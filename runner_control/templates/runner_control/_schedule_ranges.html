@@ -1,0 +1,20 @@
+<input type="hidden" name="{{ form.windows.html_name }}-editor" value="1">
+<section class="schedule-ranges" aria-labelledby="schedule-ranges-heading" data-schedule-ranges data-max-ranges="{{ form.max_ranges }}">
+  <h3 id="schedule-ranges-heading">Time ranges</h3>
+  <p class="field-hint">Select the days each range starts. If the end time is earlier than the start time, the range continues into the next day.</p>
+  {% for error in form.range_errors %}<p class="field-error" role="alert">{{ error }}</p>{% endfor %}
+  <fieldset class="schedule-range-fields" aria-labelledby="schedule-ranges-heading" data-range-fields>
+    <div class="schedule-range-list" data-range-list>
+      {% for range in form.time_ranges %}
+        {% include "runner_control/_schedule_range.html" with row_id=forloop.counter0 %}
+      {% endfor %}
+    </div>
+    <div class="schedule-range-actions">
+      <button class="button-filter" type="button" data-add-range hidden>{% include "_icon.html" with name="plus" %}Add time range</button>
+      <p class="field-hint" data-range-limit hidden>Maximum {{ form.max_ranges }} time ranges.</p>
+    </div>
+  </fieldset>
+  <template data-range-template>
+    {% include "runner_control/_schedule_range.html" with range=form.default_range row_id="__index__" %}
+  </template>
+</section>

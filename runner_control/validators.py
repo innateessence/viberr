@@ -1,4 +1,3 @@
-import datetime
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -6,6 +5,8 @@ from django.core.exceptions import ValidationError
 
 
 BACKENDS = ["codex", "claude", "opencode"]
+MAX_SCHEDULE_WINDOWS = 32
+WINDOW_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 STAGE_FIELDS = ("backend", "model", "instructions", "credential_id")
 OVERRIDE_FIELDS = tuple(
     f"{stage}_{field}" for stage in ("implementation",) for field in STAGE_FIELDS
@@ -30,32 +31,34 @@ def validate_timezone(value):
 
 
 def validate_windows(value):
-    if not isinstance(value, list) or len(value) > 32:
-        raise ValidationError("Enter a list of at most 32 windows.")
+    if not isinstance(value, list) or len(value) > MAX_SCHEDULE_WINDOWS:
+        raise ValidationError(
+            f"Enter a list of at most {MAX_SCHEDULE_WINDOWS} windows."
+        )
     for window in value:
         if not isinstance(window, dict) or set(window) != {"days", "start", "end"}:
             raise ValidationError("Each window needs days, start and end.")
         days = window["days"]
-        if (
-            not isinstance(days, list)
-            or not days
-            or any(type(day) is not int or day not in range(7) for day in days)
-        ):
+        if not valid_window_days(days):
             raise ValidationError(
                 "Days must contain weekday numbers 0 (Monday) through 6 (Sunday)."
             )
-        for key in ("start", "end"):
-            text = window[key]
-            if not isinstance(text, str) or len(text) != 5:
-                raise ValidationError("Window times must use HH:MM.")
-            try:
-                datetime.datetime.strptime(text, "%H:%M")
-            except ValueError:
-                raise ValidationError("Window times must use HH:MM.") from None
+        if not all(valid_window_time(window[key]) for key in ("start", "end")):
+            raise ValidationError("Window times must use HH:MM.")
         if window["start"] == window["end"]:
             raise ValidationError(
                 "Window start and end must differ; use continuous for all day."
             )
+
+
+def valid_window_days(days):
+    if not isinstance(days, list) or not days:
+        return False
+    return all(type(day) is int and day in range(7) for day in days)
+
+
+def valid_window_time(value):
+    return isinstance(value, str) and WINDOW_TIME.fullmatch(value) is not None
 
 
 def validate_commands(value):

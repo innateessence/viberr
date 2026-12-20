@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 from vibearr_runner.browser_receipts import capture_receipt, png_bytes, validate_binding
 
 
@@ -74,6 +74,59 @@ async def check_task_models(page):
         raise RuntimeError(
             "Coding Runner did not preserve model values or submit a blank inherited model."
         )
+
+
+async def check_schedule_ranges(page, name):
+    await page.goto(BASE + "/schedules/", wait_until="networkidle")
+    await page.get_by_role("link", name="Add schedule", exact=True).click()
+    mode = page.get_by_label("Processing mode", exact=True)
+    editor = page.get_by_role("region", name="Time ranges", exact=True)
+    await expect(editor).to_be_hidden()
+    await page.get_by_label("Name", exact=True).fill(
+        f"Time ranges {name} {uuid4().hex[:8]}"
+    )
+    await page.get_by_label("Timezone", exact=True).fill("America/Los_Angeles")
+    await mode.select_option(label="Scheduled time ranges")
+    await expect(editor).to_be_visible()
+
+    first = editor.get_by_role("group", name="Time range 1", exact=True)
+    await first.get_by_role("button", name="Every day", exact=True).click()
+    await expect(
+        first.get_by_role("checkbox", name="Sunday", exact=True)
+    ).to_be_checked()
+    await first.get_by_label("Start time", exact=True).fill("03:00")
+    await first.get_by_label("End time", exact=True).fill("10:00")
+
+    add = editor.get_by_role("button", name="Add time range", exact=True)
+    await add.click()
+    await editor.get_by_role("button", name="Remove time range 2", exact=True).click()
+    await add.click()
+    second = editor.get_by_role("group", name="Time range 2", exact=True)
+    monday = second.get_by_role("checkbox", name="Monday", exact=True)
+    await expect(monday).to_be_focused()
+    await second.get_by_role("button", name="Weekends", exact=True).click()
+    await expect(monday).not_to_be_checked()
+    await second.get_by_role("checkbox", name="Sunday", exact=True).uncheck()
+    await second.get_by_label("Start time", exact=True).fill("22:00")
+
+    save = page.get_by_role("button", name="Save schedule", exact=True)
+    await save.click()
+    await expect(second.get_by_text("Enter an end time.", exact=True)).to_be_visible()
+    await expect(first.get_by_label("Start time", exact=True)).to_have_value("03:00")
+    await expect(
+        second.get_by_role("checkbox", name="Saturday", exact=True)
+    ).to_be_checked()
+    await second.get_by_label("End time", exact=True).fill("06:00")
+    await expect(second.get_by_text("Ends the next day", exact=True)).to_be_visible()
+    await mode.select_option("continuous")
+    await expect(editor).to_be_hidden()
+    await mode.select_option("windows")
+    await expect(second.get_by_label("End time", exact=True)).to_have_value("06:00")
+    await save.click()
+    await page.get_by_role("status").filter(has_text="Schedule saved.").wait_for()
+    await expect(first.get_by_label("End time", exact=True)).to_have_value("10:00")
+    await expect(second.get_by_label("Start time", exact=True)).to_have_value("22:00")
+    await expect(second.get_by_label("End time", exact=True)).to_have_value("06:00")
 
 
 async def main():
@@ -228,6 +281,7 @@ async def main():
                     theme="light",
                 )
             )
+            await check_schedule_ranges(page, name)
             await context.close()
         await browser.close()
     if errors or requests:

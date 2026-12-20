@@ -28,7 +28,7 @@ the same worker and runtime profile.
 
 Open **Configuration → Schedules**, directly below Coding Runners, to create,
 edit, and delete named schedules. A schedule owns its processing mode, timezone,
-and weekday windows. Choose it in the coding runner's Schedule field; multiple
+and time ranges. Choose it in the coding runner's Schedule field. Multiple
 runners may use the same schedule. Editing it updates every assigned runner at
 its next processing gate. Task-window limits are counted separately per runner.
 An assigned schedule cannot be deleted until its runners use another schedule.
@@ -105,12 +105,15 @@ first unassign its identity after finishing or canceling work. Unassignment retu
 that identity to the default configuration; disable the machine identity first if
 it should stop polling. The default configuration cannot be deleted.
 
-Processing windows use IANA timezones and a JSON list such as
-`[{"days": [0,1,2,3,4], "start": "22:00", "end": "06:00"}]`. Weekdays use
-Monday=0. An overnight window belongs to its starting weekday; equal endpoints
-are invalid (choose continuous for all-day operation). The supervisor evaluates
-windows, overlapping intervals, DST, task-window counts, and usage reserves using
-its selected configuration. No backend is invoked by configuration changes.
+Choose **Scheduled time ranges**, then select the start days and enter a **Start time**
+and **End time**. Use **Every day**, **Weekdays**, or **Weekends** to select days
+in one step. Choose **Add time range** for another set of days or hours. When the
+end time is earlier than the start time, the range continues into the next day.
+For example, selecting Friday with 22:00 to 06:00 runs from Friday evening into
+Saturday morning. Times follow the selected IANA timezone, including daylight
+saving changes. Use **Continuous** to run at any time and keep saved time ranges
+for reuse. See the editor on [desktop](screenshots/runner-settings/schedule-ranges-desktop.png)
+or [mobile](screenshots/runner-settings/schedule-ranges-mobile.png).
 
 Project fields can inherit runner settings, use a project value, or clear a value.
 A blank input with inheritance selected inherits from whichever runner claims the

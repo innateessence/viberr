@@ -1,3 +1,7 @@
+import json
+from datetime import datetime
+from functools import cached_property
+
 from django import forms
 from django.core.exceptions import ValidationError
 
@@ -9,7 +13,19 @@ from .settings_models import (
     RunnerSchedule,
     TokenBudget,
 )
-from .validators import BACKENDS, OVERRIDE_FIELDS
+from .validators import (
+    BACKENDS,
+    MAX_SCHEDULE_WINDOWS,
+    OVERRIDE_FIELDS,
+    valid_window_days,
+    valid_window_time,
+)
+
+
+SCHEDULE_MODE_LABELS = {
+    "continuous": "Continuous",
+    "windows": "Scheduled time ranges",
+}
 
 
 class ConfigurationJSONField(forms.JSONField):
@@ -193,15 +209,171 @@ class TokenBudgetForm(forms.ModelForm):
 
 
 class RunnerScheduleForm(forms.ModelForm):
+    weekdays = tuple(
+        (index, day[:3], day)
+        for index, day in enumerate(
+            (
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            )
+        )
+    )
+    default_range = {"days": [0, 1, 2, 3, 4], "start": "", "end": ""}
+    max_ranges = MAX_SCHEDULE_WINDOWS
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._duplicate_range_rows = False
+        self.fields["schedule_mode"].choices = list(SCHEDULE_MODE_LABELS.items())
+        name = self.add_prefix("windows")
+        if self.is_bound and f"{name}-editor" in self.data:
+            windows = self._submitted_ranges(name)
+            self.data = self.data.copy()
+            # Use the same model validation and form redaction as legacy JSON submissions.
+            self.data[name] = json.dumps(windows)
+        elif not self.is_bound:
+            self.initial["windows"] = self._recover_saved_ranges(
+                self.initial.get("windows", self.instance.windows)
+            )
+
+    def clean(self):
+        cleaned = super().clean()
+        if self._duplicate_range_rows:
+            raise ValidationError(
+                "A time range was submitted more than once. Check the ranges and try again."
+            )
+        return cleaned
+
+    def _submitted_values(self, name):
+        if hasattr(self.data, "getlist"):
+            return self.data.getlist(name)
+        value = self.data.get(name, [])
+        return value if isinstance(value, (list, tuple)) else [value]
+
+    def _submitted_ranges(self, name):
+        if self.data.get(self.add_prefix("schedule_mode")) == "continuous":
+            return self._recover_saved_ranges(self.instance.windows)
+        keys = [
+            str(key)
+            for key in self._submitted_values(f"{name}-row")[: self.max_ranges + 1]
+        ]
+        self._duplicate_range_rows = len(keys) != len(set(keys))
+        weekdays = {str(day): day for day, _, _ in self.weekdays}
+        rows = []
+        for key in dict.fromkeys(keys):
+            prefix = f"{name}-{key}"
+            rows.append(
+                {
+                    "days": [
+                        weekdays.get(day, day)
+                        for day in self._submitted_values(f"{prefix}-days")
+                    ],
+                    "start": self.data.get(f"{prefix}-start", ""),
+                    "end": self.data.get(f"{prefix}-end", ""),
+                }
+            )
+        return rows
+
+    @classmethod
+    def _recover_saved_ranges(cls, windows):
+        if not isinstance(windows, list):
+            return windows
+        recovered = []
+        for window in windows:
+            if isinstance(window, dict):
+                window = window.copy()
+                for key in ("start", "end"):
+                    if key in window:
+                        window[key] = cls._recover_saved_time(window[key])
+            recovered.append(window)
+        return recovered
+
+    @staticmethod
+    def _recover_saved_time(value):
+        if not isinstance(value, str) or len(value) != 5 or valid_window_time(value):
+            return value
+        # The former validator accepted some non-ASCII times.
+        try:
+            return datetime.strptime(value, "%H:%M").strftime("%H:%M")
+        except ValueError:
+            return value
+
+    @cached_property
+    def _range_values(self):
+        field = self["windows"]
+        try:
+            return field.field.to_python(field.data if self.is_bound else field.initial)
+        except ValidationError:
+            return None
+
+    @cached_property
+    def time_ranges(self):
+        windows = self._range_values
+        if not isinstance(windows, list) or not windows:
+            return [self.default_range]
+        show_errors = not self.is_bound or self["windows"].errors
+        rows = []
+        for window in windows[: self.max_ranges + 1]:
+            if not isinstance(window, dict):
+                window = {}
+            days = window.get("days")
+            start = window.get("start")
+            end = window.get("end")
+            valid_start = valid_window_time(start)
+            valid_end = valid_window_time(end)
+            errors = {}
+            if show_errors:
+                if not valid_window_days(days):
+                    errors["days"] = "Select at least one day from Monday to Sunday."
+                if not valid_start:
+                    errors["start"] = (
+                        "Enter a valid start time." if start else "Enter a start time."
+                    )
+                if not valid_end:
+                    errors["end"] = (
+                        "Enter a valid end time." if end else "Enter an end time."
+                    )
+                if valid_start and valid_end and start == end:
+                    errors["end"] = "Choose an end time different from the start time."
+            rows.append(
+                {
+                    "days": days if isinstance(days, list) else [],
+                    "start": start if valid_start else "",
+                    "end": end if valid_end else "",
+                    "overnight": valid_start and valid_end and end < start,
+                    "errors": errors,
+                }
+            )
+        return rows or [self.default_range]
+
+    @property
+    def range_errors(self):
+        errors = self["windows"].errors
+        if not errors:
+            return []
+        windows = self._range_values
+        if isinstance(windows, list) and len(windows) > self.max_ranges:
+            return [f"Keep at most {self.max_ranges} time ranges."]
+        if any(row.get("errors") for row in self.time_ranges):
+            return []
+        mode = self["schedule_mode"].value()
+        if mode == "windows" and (windows is None or windows == []):
+            return ["Add at least one time range."]
+        return list(dict.fromkeys(errors))
+
     class Meta:
         model = RunnerSchedule
         fields = ["name", "schedule_mode", "timezone", "windows"]
         labels = {"schedule_mode": "Processing mode"}
         field_classes = {"windows": ConfigurationJSONField}
-        widgets = {"windows": forms.Textarea(attrs={"rows": 4})}
         help_texts = {
+            "schedule_mode": "Continuous runs at any time and keeps previously saved time ranges for reuse.",
             "timezone": "IANA timezone, such as America/Los_Angeles. Daylight saving changes follow this timezone.",
-            "windows": 'JSON list: [{"days": [0,1,2,3,4], "start": "22:00", "end": "06:00"}]. Monday is 0; overnight windows belong to their starting day.',
         }
 
 

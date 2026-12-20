@@ -104,6 +104,231 @@ class SharedScheduleViewsTests(TestCase):
         saved.refresh_from_db()
         self.assertEqual(saved.schedule_mode, "continuous")
 
+    def test_editing_saved_ranges_preserves_days_times_and_timezone(self):
+        windows = [
+            {"days": list(range(7)), "start": "03:00", "end": "10:00"},
+            {"days": [4], "start": "22:00", "end": "06:00"},
+        ]
+        saved = RunnerSchedule.objects.create(
+            name="Early and late",
+            schedule_mode="windows",
+            timezone="America/Los_Angeles",
+            windows=windows,
+        )
+        listing = self.client.get(reverse("runner_schedule_list"))
+        self.assertContains(listing, "Scheduled time ranges")
+        url = reverse("runner_schedule_edit", args=[saved.pk])
+        response = self.client.get(url)
+        self.assertContains(response, "Scheduled time ranges")
+        self.assertContains(response, 'name="windows-0-start" value="03:00"')
+        self.assertContains(response, 'name="windows-0-end" value="10:00"')
+        self.assertContains(response, "Ends the next day")
+        self.assertNotContains(response, "<textarea")
+        response = self.client.post(
+            url,
+            {
+                "name": saved.name,
+                "schedule_mode": "windows",
+                "timezone": saved.timezone,
+                "windows-editor": "1",
+                "windows-row": ["0", "2"],
+                "windows-0-days": list(range(7)),
+                "windows-0-start": "03:00",
+                "windows-0-end": "10:00",
+                "windows-2-days": "4",
+                "windows-2-start": "22:00",
+                "windows-2-end": "06:00",
+            },
+        )
+        self.assertRedirects(response, url)
+        saved.refresh_from_db()
+        self.assertEqual(saved.windows, windows)
+        self.assertEqual(saved.timezone, "America/Los_Angeles")
+
+    def test_continuous_keeps_previously_saved_ranges(self):
+        window = {"days": [4], "start": "22:00", "end": "06:00"}
+        saved = RunnerSchedule.objects.create(
+            name="Night", schedule_mode="windows", windows=[window]
+        )
+        url = reverse("runner_schedule_edit", args=[saved.pk])
+        response = self.client.post(
+            url,
+            {
+                "name": saved.name,
+                "schedule_mode": "continuous",
+                "timezone": "UTC",
+                "windows-editor": "1",
+                "windows-row": "5",
+                "windows-5-start": "01:00",
+            },
+        )
+        self.assertRedirects(response, url)
+        saved.refresh_from_db()
+        self.assertEqual(saved.schedule_mode, "continuous")
+        self.assertEqual(saved.windows, [window])
+
+    def test_previously_saved_non_ascii_times_can_be_recovered(self):
+        window = {"days": [4], "start": "02:00", "end": "06:02"}
+        saved = RunnerSchedule.objects.create(
+            name="Old times", schedule_mode="windows", windows=[window]
+        )
+        RunnerSchedule.objects.filter(pk=saved.pk).update(
+            windows=[{**window, "start": "0٢:00", "end": "06:0٢"}]
+        )
+        url = reverse("runner_schedule_edit", args=[saved.pk])
+        response = self.client.get(url)
+        self.assertContains(response, 'name="windows-0-start" value="02:00"')
+        self.assertContains(response, 'name="windows-0-end" value="06:02"')
+        response = self.client.post(
+            url,
+            {
+                "name": saved.name,
+                "schedule_mode": "continuous",
+                "timezone": "UTC",
+                "windows-editor": "1",
+            },
+        )
+        self.assertRedirects(response, url)
+        saved.refresh_from_db()
+        self.assertEqual(saved.schedule_mode, "continuous")
+        self.assertEqual(saved.windows, [window])
+
+    def test_editor_rejects_non_ascii_time_input(self):
+        response = self.client.post(
+            reverse("runner_schedule_add"),
+            {
+                "name": "Non-ASCII times",
+                "schedule_mode": "windows",
+                "timezone": "UTC",
+                "windows-editor": "1",
+                "windows-row": "0",
+                "windows-0-days": "4",
+                "windows-0-start": "0٢:00",
+                "windows-0-end": "06:0٢",
+            },
+        )
+        self.assertContains(response, "Enter a valid start time.")
+        self.assertContains(response, "Enter a valid end time.")
+        self.assertNotContains(response, "0٢:00")
+        self.assertNotContains(response, "06:0٢")
+        self.assertFalse(RunnerSchedule.objects.filter(name="Non-ASCII times").exists())
+
+    def test_malformed_legacy_rows_render_with_correction_messages(self):
+        response = self.client.post(
+            reverse("runner_schedule_add"),
+            {
+                "name": "Malformed ranges",
+                "schedule_mode": "windows",
+                "timezone": "UTC",
+                "windows": json.dumps(
+                    [False, {"days": [4], "start": "0٢:00", "end": "24:00"}]
+                ),
+            },
+        )
+        self.assertContains(response, 'name="windows-0-start" value=""')
+        self.assertContains(response, 'name="windows-1-start" value=""')
+        self.assertContains(response, 'name="windows-1-end" value=""')
+        self.assertContains(response, "Enter a start time.")
+        self.assertContains(response, "Enter a valid start time.")
+        self.assertContains(response, "Enter a valid end time.")
+        self.assertFalse(
+            RunnerSchedule.objects.filter(name="Malformed ranges").exists()
+        )
+
+    def test_legacy_surrogate_time_withholds_the_form(self):
+        response = self.client.post(
+            reverse("runner_schedule_add"),
+            {
+                "name": "Malformed Unicode",
+                "schedule_mode": "windows",
+                "timezone": "UTC",
+                "windows": json.dumps(
+                    [{"days": [4], "start": "03:00", "end": "\ud800"}]
+                ),
+            },
+        )
+        self.assertContains(response, "Selected credential redaction is unavailable")
+        self.assertNotContains(response, "Save schedule")
+
+    def test_time_range_errors_preserve_other_edits(self):
+        response = self.client.post(
+            reverse("runner_schedule_add"),
+            {
+                "name": "Edited schedule",
+                "schedule_mode": "windows",
+                "timezone": "America/Los_Angeles",
+                "windows-editor": "1",
+                "windows-row": ["0", "1"],
+                "windows-0-end": "25:00",
+                "windows-1-days": ["4", "5"],
+                "windows-1-start": "22:00",
+                "windows-1-end": "22:00",
+            },
+        )
+        self.assertIn("windows", response.context["form"].errors)
+        self.assertContains(response, "Select at least one day from Monday to Sunday.")
+        self.assertContains(response, "Enter a start time.")
+        self.assertContains(response, "Enter a valid end time.")
+        self.assertContains(
+            response, "Choose an end time different from the start time."
+        )
+        self.assertContains(response, 'name="windows-1-start" value="22:00"')
+        self.assertContains(
+            response, 'value="4" aria-label="Friday" data-range-day checked'
+        )
+        self.assertContains(
+            response, 'value="5" aria-label="Saturday" data-range-day checked'
+        )
+        self.assertFalse(RunnerSchedule.objects.filter(name="Edited schedule").exists())
+
+    def test_scheduled_mode_requires_at_least_one_range(self):
+        response = self.client.post(
+            reverse("runner_schedule_add"),
+            {
+                "name": "Empty",
+                "schedule_mode": "windows",
+                "timezone": "UTC",
+                "windows-editor": "1",
+            },
+        )
+        self.assertIn("windows", response.context["form"].errors)
+        self.assertContains(response, "Add at least one time range.")
+        self.assertFalse(RunnerSchedule.objects.filter(name="Empty").exists())
+
+    def test_rejects_more_than_32_time_ranges(self):
+        data = {
+            "name": "Too many ranges",
+            "schedule_mode": "windows",
+            "timezone": "UTC",
+            "windows-editor": "1",
+            "windows-row": list(range(33)),
+        }
+        for key in data["windows-row"]:
+            data[f"windows-{key}-days"] = "6"
+            data[f"windows-{key}-start"] = "03:00"
+            data[f"windows-{key}-end"] = "10:00"
+        response = self.client.post(reverse("runner_schedule_add"), data)
+        self.assertIn("windows", response.context["form"].errors)
+        self.assertContains(response, "Keep at most 32 time ranges.")
+        self.assertFalse(RunnerSchedule.objects.filter(name="Too many ranges").exists())
+
+    def test_duplicate_row_ids_cannot_be_saved(self):
+        response = self.client.post(
+            reverse("runner_schedule_add"),
+            {
+                "name": "Duplicate rows",
+                "schedule_mode": "windows",
+                "timezone": "UTC",
+                "windows-editor": "1",
+                "windows-row": ["10", "10"],
+                "windows-10-days": "4",
+                "windows-10-start": "22:00",
+                "windows-10-end": "06:00",
+            },
+        )
+        self.assertContains(response, "A time range was submitted more than once.")
+        self.assertFalse(RunnerSchedule.objects.filter(name="Duplicate rows").exists())
+
     def test_duplicate_schedule_name_is_rejected(self):
         RunnerSchedule.objects.create(name="Night")
         response = self.client.post(
@@ -163,7 +388,11 @@ class SharedScheduleViewsTests(TestCase):
                 "name": shared.name,
                 "schedule_mode": "windows",
                 "timezone": "UTC",
-                "windows": json.dumps(changed),
+                "windows-editor": "1",
+                "windows-row": "0",
+                "windows-0-days": "0",
+                "windows-0-start": "19:00",
+                "windows-0-end": "21:00",
             },
         )
         self.assertEqual(response.status_code, 302)
