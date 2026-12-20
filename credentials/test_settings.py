@@ -1,7 +1,9 @@
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
-from django.test import Client, TestCase, override_settings
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -58,8 +60,14 @@ class APISettingsTests(TestCase):
     def test_sync_interval_choices_and_default(self):
         response = self.client.get(self.url)
         field = response.context["form"]["auto_sync_interval_seconds"]
-        self.assertEqual(field.value(), 60)
+        self.assertEqual(field.value(), 900)
         self.assertEqual(field.field.min_value, 60)
+
+    def test_health_uses_the_default_until_an_interval_is_saved(self):
+        url = reverse("runner_system")
+        self.assertContains(self.client.get(url), "GitHub sync interval · 900 seconds")
+        APISettings.objects.create(auto_sync_interval_seconds=60)
+        self.assertContains(self.client.get(url), "GitHub sync interval · 60 seconds")
 
     def test_supported_sync_intervals_can_be_saved(self):
         for hours in [1, 4, 8, 12, 24]:
@@ -144,3 +152,32 @@ class APISettingsTests(TestCase):
         APISettings.objects.create(github_credential=self.github)
         with self.assertRaises(ProtectedError):
             self.github.delete()
+
+
+class SyncIntervalMigrationTests(TransactionTestCase):
+    def test_new_default_preserves_saved_interval_and_timestamps(self):
+        before = [("credentials", "0002_initial")]
+        after = [("credentials", "0003_api_settings_sync_interval_default")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        old_settings = executor.loader.project_state(before).apps.get_model(
+            "credentials", "APISettings"
+        )
+        last_sync = timezone.now()
+        old_settings.objects.create(
+            last_auto_sync_at=last_sync, last_auto_sync_success_at=last_sync
+        )
+
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        new_settings = executor.loader.project_state(after).apps.get_model(
+            "credentials", "APISettings"
+        )
+        saved = new_settings.objects.get()
+        self.assertEqual(saved.auto_sync_interval_seconds, 60)
+        self.assertEqual(saved.last_auto_sync_at, last_sync)
+        self.assertEqual(saved.last_auto_sync_success_at, last_sync)
+        saved.delete()
+        self.assertEqual(new_settings.objects.create().auto_sync_interval_seconds, 900)

@@ -83,17 +83,29 @@ branches. Claim freezes branch identity; retry retains it. Fallbacks are
 
 ## Synchronization
 
-New settings default to 60-second polling. The seconds field supports 60–86400.
-The scheduler checks every minute independently of execution pause. A global
-scheduled-attempt timestamp controls the selected interval; each project also
-has an expiring UUID sync lease, attempt/success timestamps, conditional page
-ETags, a retry deadline, and a redacted error. Conditional responses reuse cached
-provider data; all pages are visited. Rate-limit reset and Retry-After headers
-set a minimum one-minute retry delay. Failed requests never advance success.
-Scheduled imports and **Sync GitHub now** discover issues or pull requests
-according to the workflows enabled on each monitored project. **Sync GitHub now**
-queues an import without waiting for the normal interval. It respects project
-leases and provider backoff.
+New settings default to a 900-second (15-minute) GitHub sync interval. Upgrades
+keep the saved interval, including 60 seconds. The field supports 60–86400
+seconds. The scheduler waits five seconds between cycles independently of
+execution pause. It queues an automatic import only when the configured interval
+has elapsed, a GitHub import credential is selected and available, and a monitored
+project is ready for issue discovery, PR discovery or a supported base-branch scan.
+The first eligible sync can run immediately. An interrupted automatic import can
+resume after its project lease expires, subject to provider backoff and any
+newer scheduled attempt. Manual jobs, expired import leases and publication
+reconciliation still receive attention while discovery is idle.
+
+See the interval on the [Settings page](screenshots/shared-04/settings-desktop.png)
+and [Health page](screenshots/shared-04/health-desktop.png), or on mobile in
+[Settings](screenshots/shared-04/settings-mobile.png) and
+[Health](screenshots/shared-04/health-mobile.png).
+
+Each project has an expiring UUID sync lease, attempt and success timestamps,
+conditional page ETags, a retry deadline and a redacted error. Conditional
+responses reuse cached provider data and the importer visits every page.
+Rate-limit reset and Retry-After headers set a minimum one-minute retry delay.
+Failed requests never advance success. **Sync GitHub now** queues an issue or
+PR import without waiting for the normal interval. It respects project leases
+and provider backoff. Base-branch scans run through scheduled discovery.
 
 Import evaluates competing PRs from the same paginated GitHub issue feed. It
 applies competition changes after the full scan succeeds. The selected Settings

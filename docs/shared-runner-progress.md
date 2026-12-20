@@ -6,12 +6,12 @@ the required checks and a verified merge. Deployment is tracked separately.
 
 | MR and branch | Needs | State | Handoff |
 | --- | --- | --- | --- |
-| 01-shell | — | Astra Final Review | Dark shell, V and navigation. Fixed stale branding, keyboard coverage and unsafe browser writes. Broad tests caught a conflict with escaping checks. Kept those checks and moved the decorative V to CSS. 56 affected tests, 14 Chromium tests, static checks and both browser modes passed. [Desktop](screenshots/shared-01/projects-desktop.png) · [Mobile](screenshots/shared-01/navigation-mobile.png). Awaiting exact revision checks and merge. |
-| 02-dashboard | 01 | Pending | Stored evidence and rolling contribution counts. |
-| 03-workspace | 02 | Pending | Project and task pages. |
-| 04-discovery | — | Remediation | New 900s default, idle import and credential checks. 197 focused tests passed. Sol found two more races involving expired jobs. Recheck recovery with fresh queued work and lock contention. Refresh browser captures on 01. |
-| 05-connections | 01, 04 | Pending | Scoped connections and safe access tests. |
-| 06-browser-login | 05 | Pending | Managed browser authorization. |
+| 01-shell | — | Done | [#207](https://github.com/innateessence/viberr/pull/207) `9fca703` → `bfc9f75`. Dark shell, V and keyboard navigation. Sol and Astra passed. 3,399 tests (45 skipped), 14 Chromium cases and restore passed. [Four checks](https://github.com/innateessence/viberr/actions/runs/50686229825) green after unchanged worker retry. Verified squash tree. [Desktop](screenshots/shared-01/projects-desktop.png) · [Mobile](screenshots/shared-01/navigation-mobile.png). |
+| 02-dashboard | 01 | Astra Final Review | Dashboard, receipts, gate reasons and read-only eligibility. Sol cleared follow-up locking. Docker passed 724 targeted and 3,451 integrated tests (45 skipped), 15 Chromium cases and 320–1240px layouts. Confirm integrated operations and publish after 05. |
+| 03-workspace | 02 | In Progress | Workspace screens and navigation on reviewed 02 (`0020fc6` local stack). Verify waiting tasks, history links, filters and mobile layouts. |
+| 04-discovery | — | Astra Final Review | 900s new default, idle import skipping and recovery. Sol cleared lease and retry fixes. 201 focused and 3,417 combined tests (45 skipped), static checks, drift and Chromium passed. [Settings](screenshots/shared-04/settings-mobile.png) · [Health](screenshots/shared-04/health-desktop.png). Verify GitHub checks. |
+| 05-connections | 01, 04 | Astra Final Review | Sol and security review passed. 3,435 tests (45 skipped) before final cache and browser cases. 242 targeted, drift, static checks, desktop and mobile picker round trip, full Docker operations with backup and restore passed on the local stack. Ready after 04. |
+| 06-browser-login | 05 | In Progress | On reviewed 05 (`be1a4cb`). Check supported Codex and Claude authorization, cancellation and account isolation with fixtures. Bring in final 05 presentation changes before integration. |
 | 07-account-budgets | 06 | Pending | Subscription budgets and reset history. |
 | 08-project-access | 03, 05 | Pending | Modes, allowed profiles and write permissions. |
 | 09-private-fixes | 08 | Pending | Private changes and validation evidence. |

@@ -21,7 +21,7 @@ from .github import (
     repository_metadata,
     review_pulls,
 )
-from .models import QueueItem
+from .models import ImportJob, QueueItem
 from .services import (
     accept_repository_observation,
     bind_legacy_issues,
@@ -72,10 +72,73 @@ def analysis_discovery_due(project, now, *, scheduled):
     )
 
 
+def monitored_for_sync(now, *, scheduled):
+    workflows = Q(fix_issues=True) | Q(review_prs=True)
+    if scheduled:
+        workflows |= Q(
+            analyze_project=True, validation_profile=ValidationChecks.STDLIB
+        ) & (
+            Q(sync_analysis_not_before__isnull=True)
+            | Q(sync_analysis_not_before__lte=now)
+        )
+    return Project.objects.filter(workflows, monitored=True)
+
+
+def sync_ready(now):
+    available = Q(sync_lock_until__isnull=True) | Q(sync_lock_until__lte=now)
+    ready = Q(sync_not_before__isnull=True) | Q(sync_not_before__lte=now)
+    return available & ready
+
+
+def import_project_token(job):
+    # Keep the project lock distinct from the durable job's renewal token.
+    return uuid.uuid5(uuid.NAMESPACE_OID, f"vibearr-import-project:{job.lease_token}")
+
+
+def lock_import_owner(job):
+    active = (
+        ImportJob.objects.select_for_update()
+        .filter(
+            pk=job.pk,
+            status=ImportJob.Status.RUNNING,
+            lease_token=job.lease_token,
+        )
+        .first()
+    )
+    if (
+        active is None
+        or active.lease_until is None
+        or active.lease_until <= timezone.now()
+    ):
+        return None
+    return active
+
+
+def claim_scheduled_import(saved, job):
+    if job is None:
+        return claim_auto_sync(saved)
+    active = lock_import_owner(job)
+    if active is None:
+        return False
+    now = timezone.now()
+    if not claim_auto_sync(saved, now=now):
+        return (
+            active.sync_attempt_at is not None
+            and saved.last_auto_sync_at == active.sync_attempt_at
+        )
+    active.sync_attempt_at = now
+    active.save(update_fields=["sync_attempt_at"])
+    return True
+
+
 @sensitive_variables()
-def import_auto_issues(scheduled=False, checkpoint=None):
+def import_auto_issues(scheduled=False, checkpoint=None, *, job=None):
     with transaction.atomic():
         RunnerSettings.objects.select_for_update().filter(pk=1).first()
+        now = timezone.now()
+        monitored = monitored_for_sync(now, scheduled=scheduled)
+        if scheduled and not monitored.filter(sync_ready(now)).exists():
+            return SKIPPED.copy()
         saved = (
             APISettings.objects.select_related("github_credential").filter(pk=1).first()
         )
@@ -100,30 +163,23 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 "Auto issue import skipped: unable to decrypt the selected credential."
             )
             return SKIPPED.copy()
-        if scheduled and not claim_auto_sync(saved):
+        if scheduled and not claim_scheduled_import(saved, job):
             return SKIPPED.copy()
     result = {"projects": 0, "created": 0, "failed": 0, "skipped": False}
-    workflows = Q(fix_issues=True) | Q(review_prs=True)
-    if scheduled:
-        workflows |= Q(
-            analyze_project=True, validation_profile=ValidationChecks.STDLIB
-        ) & (
-            Q(sync_analysis_not_before__isnull=True)
-            | Q(sync_analysis_not_before__lte=timezone.now())
-        )
-    monitored = Project.objects.filter(workflows, monitored=True)
     for project in monitored.iterator():
         if checkpoint is not None:
             checkpoint()
-        lock = uuid.uuid4()
+        lock = (
+            import_project_token(job) if scheduled and job is not None else uuid.uuid4()
+        )
         expected_authority = repository_authority_state(project)
         with transaction.atomic():
             RunnerSettings.objects.select_for_update().get(pk=1)
             if not import_credential_is_current(saved, credential):
                 break
+            if job is not None and lock_import_owner(job) is None:
+                raise RuntimeError("Issue import ownership expired.")
             now = timezone.now()
-            available = Q(sync_lock_until__isnull=True) | Q(sync_lock_until__lte=now)
-            ready = Q(sync_not_before__isnull=True) | Q(sync_not_before__lte=now)
             matching = monitored.filter(
                 pk=project.pk,
                 fix_issues=project.fix_issues,
@@ -131,7 +187,7 @@ def import_auto_issues(scheduled=False, checkpoint=None):
                 analyze_project=project.analyze_project,
                 updated_at=project.updated_at,
                 **expected_authority,
-            ).filter(available, ready)
+            ).filter(sync_ready(now))
             if not matching.update(
                 sync_lock_token=lock,
                 sync_lock_until=now + timedelta(minutes=10),

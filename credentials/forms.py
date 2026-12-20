@@ -12,7 +12,10 @@ class APISettingsForm(forms.ModelForm):
         min_value=60,
         max_value=86400,
         label="Auto sync interval (seconds)",
-        help_text="Default 60 seconds. Sync GitHub now queues an import without waiting for this interval.",
+        help_text=(
+            f"New settings default to {APISettings.DEFAULT_SYNC_INTERVAL_SECONDS} seconds (15 minutes). "
+            "Sync GitHub now queues an import without waiting for this interval."
+        ),
     )
 
     class Meta:

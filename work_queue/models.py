@@ -183,6 +183,7 @@ class ImportJob(models.Model):
     available_at = models.DateTimeField(db_index=True)
     lease_token = models.UUIDField(null=True, editable=False)
     lease_until = models.DateTimeField(null=True, editable=False)
+    sync_attempt_at = models.DateTimeField(null=True, editable=False)
     attempts = models.PositiveIntegerField(default=0)
     summary = models.JSONField(default=dict)
     created_at = models.DateTimeField(auto_now_add=True)

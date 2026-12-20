@@ -198,9 +198,12 @@ class Credential(models.Model):
 
 
 class APISettings(models.Model):
+    DEFAULT_SYNC_INTERVAL_SECONDS = 900
+
     id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
     auto_sync_interval_seconds = models.PositiveIntegerField(
-        default=60, validators=[MinValueValidator(60), MaxValueValidator(86400)]
+        default=DEFAULT_SYNC_INTERVAL_SECONDS,
+        validators=[MinValueValidator(60), MaxValueValidator(86400)],
     )
     last_auto_sync_success_at = models.DateTimeField(
         null=True, blank=True, editable=False

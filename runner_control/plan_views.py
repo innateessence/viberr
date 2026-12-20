@@ -169,7 +169,7 @@ def system(request):
             "connection_count": Credential.objects.filter(
                 revoked_at__isnull=True
             ).count(),
-            "sync": APISettings.objects.filter(pk=1).first(),
+            "sync": APISettings.objects.filter(pk=1).first() or APISettings(),
         },
     )
     response["Cache-Control"] = "no-store"
