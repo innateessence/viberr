@@ -46,6 +46,17 @@ class RunnerSettingsForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        optional_models = ("review_model", "analysis_model")
+        if self.is_bound:
+            # Older forms omit these fields. A submitted blank explicitly clears the override.
+            missing = {
+                self.add_prefix(name): getattr(self.instance, name)
+                for name in optional_models
+                if self.add_prefix(name) not in self.data
+            }
+            if missing:
+                self.data = self.data.copy()
+                self.data.update(missing)
         self.fields["name"].required = True
         self.fields["identity"].help_text = (
             "Assign a provisioned runner identity to use this configuration. "
@@ -58,14 +69,24 @@ class RunnerSettingsForm(forms.ModelForm):
             "Choose a shared token budget, checked before new tasks and prompts. "
             "An assigned budget replaces the legacy single usage reserve below."
         )
-        for stage in ("implementation",):
-            self.fields[f"{stage}_model"].widget.attrs["list"] = "runner-claude-models"
-            self.fields[f"{stage}_model"].help_text = (
-                "Select the configured backend model. Native adapters must qualify before execution."
+        self.fields["implementation_backend"].widget.attrs["data-model-backend"] = ""
+        self.fields["implementation_credential"].queryset = Credential.objects.filter(
+            provider__in=BACKENDS
+        ).defer("encrypted_payload")
+        for name in ("implementation_model", *optional_models):
+            field = self.fields[name]
+            field.strip = False
+            field.widget.attrs.update(
+                {
+                    "list": "runner-claude-models",
+                    "aria-describedby": f"{self[name].auto_id}_helptext",
+                    "data-model-blank": (
+                        "Choose a model"
+                        if name == "implementation_model"
+                        else "Use implementation model"
+                    ),
+                }
             )
-            self.fields[f"{stage}_credential"].queryset = Credential.objects.filter(
-                provider__in=BACKENDS
-            ).defer("encrypted_payload")
 
     class Meta:
         model = RunnerSettings
@@ -82,6 +103,8 @@ class RunnerSettingsForm(forms.ModelForm):
             "minimum_remaining_usage_percent",
             "implementation_backend",
             "implementation_model",
+            "review_model",
+            "analysis_model",
             "implementation_credential",
             "implementation_instructions",
             "issue_credential",
@@ -91,11 +114,16 @@ class RunnerSettingsForm(forms.ModelForm):
             "log_retention_days",
         ]
         labels = {
+            "implementation_backend": "Provider",
+            "implementation_credential": "Provider credential",
             "issue_credential": "GitHub read credential",
             "minimum_remaining_usage_percent": "Minimum remaining usage (%) (legacy)",
             "reserve_enabled": "Enable legacy single usage reserve",
         }
         help_texts = {
+            "implementation_model": "Plans, changes and repairs.",
+            "review_model": "Incoming pull request reviews. Also used by reviewers and the decision role when factory execution is enabled.",
+            "analysis_model": "Scheduled repository scans.",
             "issue_credential": "Reads GitHub issues and private review source. Discovery uses the GitHub import credential in Settings.",
             "workspace_retention_days": "Remove only acknowledged terminal workspaces; active, waiting, and uncertain reporting remain protected.",
             "plan_retention_days": "Expire context and plan contents after this many days. Reconciliation evidence remains protected; history keeps tombstones.",

@@ -184,7 +184,7 @@ class ProjectForm(forms.ModelForm):
             ),
             "review_prs": (
                 "With Monitored on, review open pull requests, including forks. Vibearr saves a private report "
-                "in History. Reviews use the selected implementation model and GitHub read credential."
+                "in History. Reviews use the coding runner's review model and the GitHub read credential."
             ),
             "publish_reviews": (
                 "With monitoring on, future reviews can share fixed suggestions on the upstream GitHub pull request. "
@@ -193,7 +193,7 @@ class ProjectForm(forms.ModelForm):
             ),
             "analyze_project": (
                 "With Monitored on, scan the base branch on a schedule and save reports privately in History. "
-                "Select Python 3.12 unittest under Checks to run analysis."
+                "Scans use the coding runner's analysis model. Select Python 3.12 unittest under Checks."
             ),
             "file_issues": (
                 "Report eligible verified calculation failures from future scans to the upstream repository. "

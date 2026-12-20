@@ -7,17 +7,108 @@ from uuid import uuid4
 
 from .client import APIError
 from .delivery import DeliveryError
+from .factory_roles import BASE_ROLES
+from .factory_routing import AGENT_ROLES, SURFACE_REVIEWERS, require_route_capabilities
 from .native_github import preflight_repository
 from .native_resources import NativeResources
 from .native_sessions import NativeBackendRegistry, NativeSession, NativeSessionError
+from .opencode_connection import valid_model
 from .policy import ExecutionPolicy
 from .recovery import ReconciliationRequired
 from .workspaces import WorkspaceError
 from .factory_delivery import require_human_delivery
 
 
+WORKFLOWS = {
+    "coding": ("project_ids", "projects"),
+    "review": ("review_project_ids", "reviews"),
+    "analysis": ("analysis_project_ids", "analyses"),
+}
+
+
 def now():
     return datetime.now(timezone.utc)
+
+
+def workflow_enabled(project, workflow):
+    if workflow == "coding":
+        return (
+            not project.get("errors")
+            and project.get("native_dispatch_available") is not False
+        )
+    return project.get(f"{workflow}_dispatch_available") is True and not project.get(
+        f"{workflow}_errors"
+    )
+
+
+def selected_models(project, workflow, capabilities):
+    effective = project["effective"]
+    implementation = effective.get("implementation_model")
+    factory = effective.get("factory")
+    if workflow != "coding":
+        models = [effective.get(f"{workflow}_model", implementation)]
+    elif factory is not None and (
+        not isinstance(factory, dict) or type(factory.get("enabled", False)) is not bool
+    ):
+        raise NativeSessionError("Factory model configuration is invalid.")
+    elif isinstance(factory, dict) and factory.get("enabled") is True:
+        roles = factory.get("roles")
+        if not isinstance(roles, dict) or any(
+            not isinstance(roles.get(role), dict) for role in AGENT_ROLES
+        ):
+            raise NativeSessionError(
+                "Enabled factory requires a resolved model for each role."
+            )
+        models = [roles[role].get("model") for role in BASE_ROLES]
+        for reviewers in SURFACE_REVIEWERS.values():
+            optional_models = [roles[role].get("model") for role in reviewers]
+            if all(model in models for model in optional_models):
+                continue
+            try:
+                require_route_capabilities(
+                    {"required_reviewers": ["reviewer-code", *reviewers]}, capabilities
+                )
+            except NativeSessionError:
+                continue
+            models.extend(optional_models)
+    else:
+        models = [implementation]
+    if any(not valid_model(model) for model in models):
+        raise NativeSessionError(
+            f"Select a valid native CLI model identifier for {workflow}."
+        )
+    return tuple(dict.fromkeys(models))
+
+
+def valid_identities(identities):
+    return isinstance(identities, list) and all(
+        type(value) is int and value > 0 for value in identities
+    )
+
+
+def account_selected(configuration, candidates, account, runtime_profile, capabilities):
+    for project in configuration["projects"]:
+        effective = project["effective"]
+        if (
+            effective.get("implementation_backend") != account["backend"]
+            or effective.get("implementation_credential_id") != account["credential_id"]
+            or project["execution_policy"].get("runtime_profile") != runtime_profile
+        ):
+            continue
+        for workflow, (candidate_field, _) in WORKFLOWS.items():
+            identities = candidates.get(candidate_field, [])
+            if (
+                not valid_identities(identities)
+                or project["project_id"] not in identities
+                or not workflow_enabled(project, workflow)
+            ):
+                continue
+            try:
+                if account["model"] in selected_models(project, workflow, capabilities):
+                    return True
+            except NativeSessionError:
+                continue
+    return False
 
 
 def require_analysis_validation(policy, executor, profile, capabilities, reviewer):
@@ -78,9 +169,24 @@ class NativePreflight:
             }
         return self.client.request("POST", "/api/v1/runner/secrets/", payload)
 
+    def candidates(self):
+        query = {"include_reviews": "true", "include_analysis": "true"}
+        if self.manual_only:
+            query["manual_only"] = "true"
+        return self.client.request("GET", "/api/v1/runner/candidates/", query=query)
+
+    def select_candidate_mode(self, capabilities):
+        from .native_conformance import require_factory_capabilities as require_roles
+
+        self.intake_readiness_error = ""
+        try:
+            require_roles(capabilities, ["intake"])
+        except NativeSessionError as exc:
+            self.intake_readiness_error = str(exc)
+        self.manual_only = bool(self.intake_readiness_error)
+
     def select(self, configuration, state, *, dispatch_checkpoint):
         from vibearr_executor.client import ExecutorUnavailable
-        from .native_conformance import require_factory_capabilities as require_roles
 
         data = state.setdefault("native_preflight", {"accounts": {}, "projects": {}})
         data["projects"] = {}
@@ -88,55 +194,41 @@ class NativePreflight:
         data["analyses"] = {}
         self.review_projects = []
         self.analysis_projects = []
-        self.intake_readiness_error = ""
         try:
             capabilities = self.executor.capabilities()
         except ExecutorUnavailable as exc:
             self.intake_readiness_error = str(exc)
             return []
-        try:
-            require_roles(capabilities, ["intake"])
-        except NativeSessionError as exc:
-            self.intake_readiness_error = str(exc)
-        self.manual_only = bool(self.intake_readiness_error)
-        query = {"include_reviews": "true", "include_analysis": "true"}
-        if self.manual_only:
-            query["manual_only"] = "true"
-        candidates = self.client.request(
-            "GET", "/api/v1/runner/candidates/", query=query
+        self.select_candidate_mode(capabilities)
+        candidates = self.candidates()
+        if candidates.get("configuration_revision") != configuration["revision"]:
+            return []
+        candidates = self.settle_pending(
+            data,
+            state,
+            configuration,
+            candidates=candidates,
+            capabilities=capabilities,
+            dispatch_checkpoint=dispatch_checkpoint,
         )
         if candidates.get("configuration_revision") != configuration["revision"]:
             return []
-        self.settle_pending(
-            data, state, configuration, dispatch_checkpoint=dispatch_checkpoint
-        )
-        ready = self.select_projects(
-            configuration,
-            state,
-            candidates.get("project_ids"),
-            workflow="coding",
-            dispatch_checkpoint=dispatch_checkpoint,
-        )
-        reviews = self.select_projects(
-            configuration,
-            state,
-            candidates.get("review_project_ids", []),
-            workflow="review",
-            dispatch_checkpoint=dispatch_checkpoint,
-        )
-        analyses = self.select_projects(
-            configuration,
-            state,
-            candidates.get("analysis_project_ids", []),
-            workflow="analysis",
-            dispatch_checkpoint=dispatch_checkpoint,
-        )
+        ready = {
+            workflow: self.select_projects(
+                configuration,
+                state,
+                candidates.get(candidate_field, None if workflow == "coding" else []),
+                workflow=workflow,
+                dispatch_checkpoint=dispatch_checkpoint,
+            )
+            for workflow, (candidate_field, _) in WORKFLOWS.items()
+        }
         self.journal.save(state)
         if self.pending_accounts(data):
             return []
-        self.review_projects = reviews
-        self.analysis_projects = analyses
-        return ready
+        self.review_projects = ready["review"]
+        self.analysis_projects = ready["analysis"]
+        return ready["coding"]
 
     def select_projects(
         self, configuration, state, identities, *, workflow, dispatch_checkpoint
@@ -146,14 +238,8 @@ class NativePreflight:
         from .native_conformance import require_private_review
 
         data = state["native_preflight"]
-        reports = data[
-            {"coding": "projects", "review": "reviews", "analysis": "analyses"}[
-                workflow
-            ]
-        ]
-        if not isinstance(identities, list) or any(
-            type(value) is not int or value < 1 for value in identities
-        ):
+        reports = data[WORKFLOWS[workflow][1]]
+        if not valid_identities(identities):
             reports["candidates"] = {
                 "ready": False,
                 "reason": "Source candidate identities are invalid.",
@@ -163,23 +249,14 @@ class NativePreflight:
         ready = []
         for project in configuration["projects"]:
             project_id = project["project_id"]
-            if project_id not in identities:
-                continue
-            if workflow != "coding":
-                if project.get(
-                    f"{workflow}_dispatch_available"
-                ) is not True or project.get(f"{workflow}_errors"):
-                    continue
-            elif (
-                project.get("errors")
-                or project.get("native_dispatch_available") is False
-            ):
+            if project_id not in identities or not workflow_enabled(project, workflow):
                 continue
             report = {"ready": False, "reason": "Native preflight has not completed."}
             reports[str(project_id)] = report
             try:
                 policy = ExecutionPolicy.from_data(project["execution_policy"])
                 capabilities = self.executor.capabilities()
+                models = selected_models(project, workflow, capabilities)
                 if workflow != "coding":
                     reviewer = require_roles(capabilities, ["reviewer-code"])[
                         "reviewer-code"
@@ -195,9 +272,34 @@ class NativePreflight:
                         )
                 else:
                     self.check_coding_project(project, policy, capabilities, report)
-                available, reason = self.account_readiness(
-                    project, policy, capabilities, state, dispatch_checkpoint
-                )
+                grant = self.selected_grant(project, "implementation")
+
+                def verify_candidate():
+                    candidates = self.candidates()
+                    identities = candidates.get(WORKFLOWS[workflow][0], [])
+                    if (
+                        candidates.get("configuration_revision")
+                        != configuration["revision"]
+                        or not valid_identities(identities)
+                        or project_id not in identities
+                    ):
+                        raise NativeSessionError(
+                            "Selected workflow has no current source candidate."
+                        )
+
+                for model in models:
+                    available, reason = self.account_readiness(
+                        project,
+                        policy,
+                        capabilities,
+                        state,
+                        dispatch_checkpoint,
+                        model=model,
+                        grant=grant,
+                        verify_candidate=verify_candidate,
+                    )
+                    if not available:
+                        break
                 report.update(ready=available, reason=reason)
                 if available:
                     ready.append(project_id)
@@ -232,11 +334,18 @@ class NativePreflight:
         self.selected_grant(project, "issue")
 
     def account_readiness(
-        self, project, policy, capabilities, state, dispatch_checkpoint
+        self,
+        project,
+        policy,
+        capabilities,
+        state,
+        dispatch_checkpoint,
+        *,
+        model,
+        grant,
+        verify_candidate,
     ):
-        grant = self.selected_grant(project, "implementation")
         provider = project["effective"]["implementation_backend"]
-        model = project["effective"]["implementation_model"]
         adapter = self.registry.create(provider, self.executor)
         key_data = [
             provider,
@@ -250,6 +359,19 @@ class NativePreflight:
         key = hashlib.sha256(json.dumps(key_data).encode()).hexdigest()
         accounts = state["native_preflight"]["accounts"]
         entry = accounts.setdefault(key, {})
+        if entry.get("pending") and entry.get("retiring"):
+            return False, entry["reason"]
+        request = entry.get("request")
+        if (
+            request
+            and not entry.get("session")
+            and now() >= datetime.fromisoformat(request["deadline"])
+        ):
+            entry["pending"] = True
+            return (
+                False,
+                "Expired authentication is awaiting original-operation retirement.",
+            )
         diagnostic = adapter.diagnostics(
             policy.to_data(), grant, model=model, proof=entry.get("proof")
         )
@@ -276,7 +398,16 @@ class NativePreflight:
             other.get("pending") for other in accounts.values() if other is not entry
         ):
             return False, "Another selected account diagnostic is running."
-        self.probe(entry, adapter, project, grant, state, dispatch_checkpoint)
+        self.probe(
+            entry,
+            adapter,
+            project,
+            grant,
+            state,
+            dispatch_checkpoint,
+            model=model,
+            verify_candidate=verify_candidate,
+        )
         if entry.get("proof"):
             return True, "Live selected-account authentication passed."
         return False, entry.get("reason", "Selected account authentication is running.")
@@ -285,7 +416,18 @@ class NativePreflight:
     def pending_accounts(data):
         return any(entry.get("pending") for entry in data["accounts"].values())
 
-    def probe(self, entry, adapter, project, grant, state, dispatch_checkpoint):
+    def probe(
+        self,
+        entry,
+        adapter,
+        project,
+        grant,
+        state,
+        dispatch_checkpoint,
+        *,
+        model,
+        verify_candidate,
+    ):
         from vibearr_executor.client import ExecutorUnavailable
 
         if not entry.get("request"):
@@ -293,11 +435,15 @@ class NativePreflight:
                 "run_id": str(uuid4()),
                 "operation_id": str(uuid4()),
                 "deadline": (now() + timedelta(seconds=120)).isoformat(),
-                "model": project["effective"]["implementation_model"],
+                "model": model,
                 "policy": project["execution_policy"],
             }
             entry["pending"] = True
             self.journal.save(state)
+        if entry["request"]["model"] != model:
+            raise ReconciliationRequired(
+                "Pending authentication request differs from the selected model."
+            )
         self.resources.bind(entry["request"]["run_id"], self.executor)
         self.resources.reserve(
             entry["request"]["run_id"], entry["request"]["operation_id"]
@@ -313,6 +459,15 @@ class NativePreflight:
                 entry["session"] = session.to_data()
                 self.journal.save(state)
             session = NativeSession.from_data(entry["session"])
+            if session.account != {
+                "backend": project["effective"]["implementation_backend"],
+                "credential_id": grant["credential"]["id"],
+                "credential_version": grant["credential"]["version"],
+                "model": model,
+            }:
+                raise ReconciliationRequired(
+                    "Prepared authentication differs from the selected account or model."
+                )
             if not callable(getattr(self.executor, "termination_receipt", None)):
                 raise NativeSessionError(
                     "Install the matching executor SDK with protected operation presence readback."
@@ -341,6 +496,7 @@ class NativePreflight:
                         raise NativeSessionError(
                             "Selected authentication credential changed before start."
                         )
+                    verify_candidate()
 
                 def before_start():
                     if not dispatch_checkpoint(verify_authority=verify_authority):
@@ -421,7 +577,11 @@ class NativePreflight:
             raise ReconciliationRequired(
                 "Expired authentication lacks verified termination before start."
             )
-        self.executor.purge(operation, run_id=run_id)
+        self.clear_retired_probe(entry, state, run_id, operation, purge=True)
+
+    def clear_retired_probe(self, entry, state, run_id, operation, *, purge):
+        if purge:
+            self.executor.purge(operation, run_id=run_id)
         failures = entry.get("failures", 0)
         entry.clear()
         if failures:
@@ -429,46 +589,101 @@ class NativePreflight:
         self.journal.save(state)
         self.resources.path(run_id).unlink(missing_ok=True)
 
-    def settle_pending(self, data, state, configuration, *, dispatch_checkpoint):
+    def retire_unprepared_probe(self, entry, state):
+        from vibearr_executor.client import ExecutorRejected
+
+        request = entry["request"]
+        run_id, operation = request["run_id"], request["operation_id"]
+        resources = self.resources.load(run_id)
+        if operation in resources.get("dispatched", {}):
+            raise ReconciliationRequired(
+                "Dispatched authentication lacks its original session."
+            )
+        if not callable(getattr(self.executor, "termination_receipt", None)):
+            raise NativeSessionError(
+                "Authentication retirement requires protected operation presence readback."
+            )
+        observed = self.executor.stop(operation)
+        if operation in resources["operations"]:
+            receipt = self.resources.verify_presence(
+                resources, operation, self.executor
+            )
+        else:
+            try:
+                receipt = self.executor.termination_receipt(operation)
+            except ExecutorRejected as exc:
+                if exc.http_status != 404 or observed.get("state") != "not-started":
+                    raise
+                self.clear_retired_probe(entry, state, run_id, operation, purge=False)
+                return
+        result = observed.get("result", {})
+        if (
+            observed.get("state") == "exited"
+            and observed.get("descendants_terminated") is True
+            and result.get("canceled") is True
+            and result.get("operation_id") == operation
+            and result.get("run_id") == run_id
+            and "started_at" in result
+            and result["started_at"] is None
+            and receipt.get("state") == "exited"
+            and receipt.get("resources_terminated") is True
+            and receipt.get("operation_id") == operation
+            and receipt.get("run_id") == run_id
+            and receipt.get("instance_id") == resources["instance_id"]
+        ):
+            self.clear_retired_probe(entry, state, run_id, operation, purge=True)
+
+    def settle_pending(
+        self,
+        data,
+        state,
+        configuration,
+        *,
+        dispatch_checkpoint,
+        candidates=None,
+        capabilities=None,
+    ):
         from vibearr_executor.client import ExecutorUnavailable
 
+        if not self.pending_accounts(data):
+            return candidates
+        if capabilities is None:
+            try:
+                capabilities = self.executor.capabilities()
+            except ExecutorUnavailable as exc:
+                for entry in data["accounts"].values():
+                    if entry.get("pending"):
+                        entry["reason"] = str(exc)[:500]
+                self.journal.save(state)
+                return candidates
+            self.select_candidate_mode(capabilities)
+        if candidates is None:
+            candidates = self.candidates()
+            if candidates.get("configuration_revision") != configuration["revision"]:
+                return candidates
         for entry in data["accounts"].values():
             if not entry.get("pending"):
                 continue
             try:
-                self.resources.bind(entry["request"]["run_id"], self.executor)
+                request = entry["request"]
+                deadline = datetime.fromisoformat(request["deadline"])
                 if not entry.get("session"):
-                    request = entry["request"]
-                    if now() >= datetime.fromisoformat(request["deadline"]):
-                        observed = self.executor.stop(request["operation_id"])
-                        entry["pending"] = observed.get("state") not in {
-                            "exited",
-                            "not-started",
-                        }
+                    self.resources.bind(request["run_id"], self.executor)
+                    if now() >= deadline:
+                        self.retire_unprepared_probe(entry, state)
                     continue
                 session = NativeSession.from_data(entry["session"])
-                self.resources.verify_dispatched(
-                    session.manifest["run_id"], self.executor
-                )
-                deadline = datetime.fromisoformat(entry["request"]["deadline"])
-                if entry.get("retiring_before_start") or now() >= deadline:
-                    observed = self.executor.status(session.manifest["operation_id"])
-                    if (
-                        entry.get("retiring_before_start")
-                        or observed["state"] == "not-started"
-                    ):
-                        self.retire_expired_probe(entry, session, observed, state)
-                        continue
-                adapter = self.registry.create(session.adapter, self.executor)
-                current = self.executor.capabilities()
-                selected = any(
-                    project["effective"].get("implementation_backend")
-                    == session.account["backend"]
-                    and project["effective"].get("implementation_credential_id")
-                    == session.account["credential_id"]
-                    and project["effective"].get("implementation_model")
-                    == session.account["model"]
-                    for project in configuration["projects"]
+                if request["model"] != session.account["model"]:
+                    raise ReconciliationRequired(
+                        "Pending authentication model differs from its prepared session."
+                    )
+                runtime_profile = request["policy"]["runtime_profile"]
+                selected = account_selected(
+                    configuration,
+                    candidates,
+                    session.account,
+                    runtime_profile,
+                    capabilities,
                 )
                 credential = next(
                     (
@@ -484,19 +699,26 @@ class NativePreflight:
                     "revoked_at"
                 )
                 if (
-                    current.get("binding_digest") != session.runtime_binding_digest
+                    entry.get("retiring")
                     or not selected
                     or not current_credential
+                    or capabilities.get("binding_digest")
+                    != session.runtime_binding_digest
                 ):
-                    observed = self.executor.stop(session.manifest["operation_id"])
-                    entry["pending"] = not (
-                        observed.get("state") == "exited"
-                        and observed.get("descendants_terminated") is True
-                    )
-                    entry["reason"] = (
-                        "Selected credential or runtime changed; previous authentication operation is being stopped."
-                    )
+                    self.retire_stale_probe(entry, session, state)
                     continue
+                self.resources.verify_dispatched(
+                    session.manifest["run_id"], self.executor
+                )
+                if entry.get("retiring_before_start") or now() >= deadline:
+                    observed = self.executor.status(session.manifest["operation_id"])
+                    if (
+                        entry.get("retiring_before_start")
+                        or observed["state"] == "not-started"
+                    ):
+                        self.retire_expired_probe(entry, session, observed, state)
+                        continue
+                adapter = self.registry.create(session.adapter, self.executor)
                 observed = adapter.reconcile(session)
                 if observed["state"] == "running":
                     allowed = (
@@ -507,7 +729,22 @@ class NativePreflight:
                     paused = observed.get("paused") is True
                     operation = session.manifest["operation_id"]
                     if allowed and paused:
-                        self.executor.resume(operation)
+                        candidates = self.candidates()
+                        if (
+                            candidates.get("configuration_revision")
+                            != configuration["revision"]
+                        ):
+                            break
+                        if not account_selected(
+                            configuration,
+                            candidates,
+                            session.account,
+                            runtime_profile,
+                            capabilities,
+                        ):
+                            self.retire_stale_probe(entry, session, state)
+                        elif now() < deadline:
+                            self.executor.resume(operation)
                     elif not allowed and not paused:
                         self.executor.pause(operation)
                 if (
@@ -525,6 +762,26 @@ class NativePreflight:
             except (NativeSessionError, ExecutorUnavailable, OSError) as exc:
                 entry["reason"] = str(exc)[:500]
         self.journal.save(state)
+        return candidates
+
+    def retire_stale_probe(self, entry, session, state):
+        if not entry.get("retiring"):
+            entry["retiring"] = True
+            entry["reason"] = "Authentication selection or eligible work changed."
+            self.journal.save(state)
+        run_id, operation = session.manifest["run_id"], session.manifest["operation_id"]
+        self.resources.bind(run_id, self.executor)
+        resources = self.resources.load(run_id)
+        self.resources.verify_presence(resources, operation, self.executor)
+        observed = self.executor.stop(operation)
+        receipt = self.resources.verify_presence(resources, operation, self.executor)
+        if (
+            observed.get("state") == "exited"
+            and observed.get("descendants_terminated") is True
+            and receipt["state"] == "exited"
+            and receipt.get("resources_terminated") is True
+        ):
+            self.clear_retired_probe(entry, state, run_id, operation, purge=True)
 
     def cleanup_probe(self, entry):
         session = entry.get("session")

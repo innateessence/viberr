@@ -78,7 +78,17 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
     def setUp(self):
         super().setUp()
         self.settings.tasks_per_window = 10
-        self.settings.save(update_fields=["tasks_per_window"])
+        self.settings.implementation_model = "gpt-6.1-sol"
+        self.settings.review_model = "gpt-6.3-astra"
+        self.settings.analysis_model = "analysis-model"
+        self.settings.save(
+            update_fields=[
+                "tasks_per_window",
+                "implementation_model",
+                "review_model",
+                "analysis_model",
+            ]
+        )
         self.project.name = "01 Mixed workflows"
         self.project.fix_issues = True
         self.project.review_prs = True
@@ -399,8 +409,25 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             run.factory_artifacts.get(role="intake").document["payload"]["verdict"],
             "needs_info",
         )
+        self.assertEqual(
+            run.factory_artifacts.get(role="intake").document["execution"]["model"],
+            self.settings.implementation_model,
+        )
         self.assertFalse(run.plans.exists())
         return run
+
+    def assert_private_model(self, run, workflow, model):
+        self.assertEqual(
+            run.configuration_snapshot["effective"]["implementation_model"], model
+        )
+        intent = run.evidence.get(kind="native_intent", payload__kind="agent").payload
+        session = intent["data"]["session"]
+        self.assertEqual(session["account"]["model"], model)
+        self.assertEqual(session["account"]["credential_id"], self.login.pk)
+        self.assertEqual(
+            session["manifest"]["source_digest"],
+            run.evidence.get(kind=f"{workflow}_input").payload["source_digest"],
+        )
 
     def run_reviews(self, controller, state):
         reviews = {}
@@ -414,6 +441,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
 
         self.assertEqual(set(reviews), {self.project.pk, self.pausing_review.pk})
         private_review = reviews[self.project.pk]
+        self.assert_private_model(private_review, "review", self.settings.review_model)
         self.assertEqual(
             private_review.evidence.get(kind="review_report").payload, FINDINGS
         )
@@ -456,6 +484,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             self.advance(controller, state, "completed")
             filing.refresh_from_db()
             self.assert_posted(filing)
+            self.assert_private_model(filing, "analysis", self.settings.analysis_model)
 
             self.revoked_analysis.monitored = True
             self.revoked_analysis.save(update_fields=["monitored"])

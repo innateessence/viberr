@@ -175,6 +175,8 @@ class RunnerSettings(models.Model):
         blank=True,
     )
     implementation_model = models.CharField(max_length=200, blank=True)
+    review_model = models.CharField(max_length=200, blank=True)
+    analysis_model = models.CharField(max_length=200, blank=True)
     implementation_instructions = models.TextField(blank=True, max_length=20000)
     implementation_credential = models.ForeignKey(
         "credentials.Credential",
@@ -240,13 +242,16 @@ class RunnerSettings(models.Model):
                 validator(value)
             except ValidationError as exc:
                 raise ValidationError({field: exc.messages}) from None
-        for stage in ("implementation",):
+        model_errors = {}
+        for field in ("implementation_model", "review_model", "analysis_model"):
             try:
                 validate_backend_model(
-                    getattr(self, f"{stage}_backend"), getattr(self, f"{stage}_model")
+                    self.implementation_backend, getattr(self, field)
                 )
             except ValidationError as exc:
-                raise ValidationError({f"{stage}_model": exc.messages}) from None
+                model_errors[field] = exc.messages
+        if model_errors:
+            raise ValidationError(model_errors)
         for field in (
             "implementation_timeout_seconds",
             "validation_timeout_seconds",

@@ -340,9 +340,61 @@ class ConnectionTests(unittest.TestCase):
             ),
         )
         self.assertEqual(self.manager._login("codex", 1), refreshed)
+        self.assertEqual(
+            self.manager.completed_login(
+                self.worker.scope,
+                provider="codex",
+                credential_id=1,
+                model=self.worker.model,
+            ),
+            {"available": True, "login_digest": digest(canonical(refreshed))},
+        )
         with self.assertRaises(Rejected):
             self.manager.grant(token, host="chatgpt.com")
         self.assertFalse((self.root / "logins/execution-lease.json").exists())
+
+    def test_completed_login_requires_the_recorded_scope_and_account_model(self):
+        request = {
+            "scope": self.worker.scope,
+            "provider": "codex",
+            "credential_id": 1,
+            "model": self.worker.model,
+        }
+        token = self.activate()
+        self.manager.finish(self.worker.scope, token, files=self.files, terminated=True)
+        mismatches = [
+            {"scope": {**self.worker.scope, "operation_id": str(uuid4())}},
+            {"scope": {**self.worker.scope, "worker_boot": str(uuid4())}},
+            {"scope": {**self.worker.scope, "context_digest": "d" * 64}},
+            {"provider": "claude"},
+            {"credential_id": 2},
+            {"model": "other-model"},
+        ]
+        for mismatch in mismatches:
+            with self.subTest(mismatch=mismatch):
+                self.assertEqual(
+                    self.manager.completed_login(**{**request, **mismatch}),
+                    {"available": False},
+                )
+
+    def test_completed_login_rejects_a_replacement_at_the_same_credential_id(self):
+        token = self.activate()
+        self.manager.finish(self.worker.scope, token, files=self.files, terminated=True)
+        replacement = login_files("replacement-account")
+        (self.root / "logins/codex/1/login.json").write_bytes(canonical(replacement))
+        self.assertEqual(
+            self.manager.status("codex", 1),
+            {"available": True, "login_digest": digest(canonical(replacement))},
+        )
+        self.assertEqual(
+            self.manager.completed_login(
+                self.worker.scope,
+                provider="codex",
+                credential_id=1,
+                model=self.worker.model,
+            ),
+            {"available": False},
+        )
 
     def test_refreshed_login_cannot_switch_account(self):
         token = self.activate()
@@ -441,6 +493,13 @@ class ConnectionTests(unittest.TestCase):
         token = self.activate()
         self.worker.exited = True
         save = self.manager._save
+        refreshed = login_files(access="renewed-access-token")
+        request = {
+            "scope": self.worker.scope,
+            "provider": "codex",
+            "credential_id": 1,
+            "model": self.worker.model,
+        }
 
         def interrupted(record):
             if record["state"] == "finished":
@@ -454,11 +513,16 @@ class ConnectionTests(unittest.TestCase):
             self.manager.finish(
                 self.worker.scope,
                 token,
-                files=login_files(access="renewed-access-token"),
+                files=refreshed,
                 terminated=True,
             )
+        self.assertEqual(self.manager.completed_login(**request), {"available": False})
         self.manager.reconcile()
         self.assertFalse((self.root / "logins/execution-lease.json").exists())
+        self.assertEqual(
+            self.manager.completed_login(**request),
+            {"available": True, "login_digest": digest(canonical(refreshed))},
+        )
 
     def test_external_ollama_only_uses_selected_endpoint_and_model(self):
         self.worker.provider = "opencode"
@@ -479,6 +543,14 @@ class ConnectionTests(unittest.TestCase):
             self.manager.grant(token, host="chatgpt.com")
 
     def test_worker_channel_cannot_read_login_store_or_prepare_connections(self):
+        token = self.activate()
+        self.manager.finish(self.worker.scope, token, files=self.files, terminated=True)
+        completed = {
+            "scope": self.worker.scope,
+            "provider": "codex",
+            "credential_id": 1,
+            "model": self.worker.model,
+        }
         with ConnectionServer(
             ("127.0.0.1", 0), self.manager, "c" * 48, "w" * 48
         ) as server:
@@ -493,6 +565,8 @@ class ConnectionTests(unittest.TestCase):
                         "/v4/connections/status",
                         {"provider": "codex", "credential_id": 1},
                     )
+                with self.assertRaises(Conflict):
+                    client.request("/v4/connections/status", completed)
                 controller = MediationClient(client.origin, "c" * 48)
                 self.assertEqual(
                     controller.request(
@@ -500,6 +574,16 @@ class ConnectionTests(unittest.TestCase):
                         {"provider": "codex", "credential_id": 1},
                     ),
                     self.manager.status("codex", 1),
+                )
+                compact = CompactClient(
+                    self.worker, client.origin, "c" * 48, directory=self.root / "client"
+                )
+                self.assertEqual(
+                    compact.completed_login(**completed),
+                    {
+                        "available": True,
+                        "login_digest": self.connection["login_digest"],
+                    },
                 )
             finally:
                 server.shutdown()

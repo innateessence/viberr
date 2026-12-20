@@ -167,6 +167,14 @@ def project_configuration(project, defaults, overrides, credentials):
             value = None
         effective[field] = entry["value"] if mode == "replace" else value
         sources[field] = mode
+    backend = effective["implementation_backend"]
+    inherits_models = backend == defaults["implementation_backend"]
+    task_models = {
+        field: defaults.get(field, "") if inherits_models else ""
+        for field in ("review_model", "analysis_model")
+    }
+    for field, model in task_models.items():
+        effective[field] = model or effective["implementation_model"]
     errors = []
     try:
         effective["factory"] = effective_factory_configuration(
@@ -291,24 +299,41 @@ def project_configuration(project, defaults, overrides, credentials):
                     "message": "Credential type is unsupported for this backend.",
                 }
             )
-    review_errors = [
-        error for error in errors if error["field"] in REVIEW_EFFECTIVE_FIELDS
-    ]
+    private_errors = {}
+    for field, model in task_models.items():
+        workflow_errors = [
+            error
+            for error in errors
+            if error["field"] in REVIEW_EFFECTIVE_FIELDS
+            and (not model or error["field"] != "implementation_model")
+        ]
+        try:
+            validate_backend_model(backend, model)
+        except ValidationError as exc:
+            workflow_errors.append(
+                {
+                    "field": field,
+                    "code": "invalid_model",
+                    "message": "; ".join(exc.messages),
+                }
+            )
+        private_errors[field] = workflow_errors
+    review_errors = private_errors["review_model"]
+    analysis_errors = private_errors["analysis_model"]
     if not project.github_repository_id or not project.github_owner_id:
-        review_errors.append(
-            {
-                "field": "repository_url",
-                "code": "unbound_repository",
-                "message": "Wait for GitHub synchronization to verify the repository.",
-            }
-        )
+        repository_error = {
+            "field": "repository_url",
+            "code": "unbound_repository",
+            "message": "Wait for GitHub synchronization to verify the repository.",
+        }
+        review_errors.append(repository_error)
+        analysis_errors.append(repository_error)
     policy = ExecutionPolicy.from_data(effective["execution_policy"])
     if project.validation_profile:
         policy = replace(policy, validation_profile=project.validation_profile)
     effective["execution_policy"] = policy.to_data()
     checks = ValidationChecks.from_policy(policy.validation_profile)
     checks_supported = checks != ValidationChecks.UNSUPPORTED
-    analysis_errors = list(review_errors)
     if project.validation_profile != ValidationChecks.STDLIB:
         analysis_errors.append(
             {
@@ -584,8 +609,11 @@ def locked_configuration_snapshot(
     return document["revision"], snapshot
 
 
-def review_configuration_snapshot(document, project):
+def review_configuration_snapshot(document, project, *, model_field="review_model"):
     effective = {key: project["effective"][key] for key in REVIEW_EFFECTIVE_FIELDS}
+    effective["implementation_model"] = (
+        project["effective"].get(model_field) or effective["implementation_model"]
+    )
     selected = {
         effective["implementation_credential_id"],
         effective["issue_credential_id"],
@@ -617,7 +645,9 @@ def review_configuration_snapshot(document, project):
 
 
 def analysis_configuration_snapshot(document, project):
-    snapshot = review_configuration_snapshot(document, project)
+    snapshot = review_configuration_snapshot(
+        document, project, model_field="analysis_model"
+    )
     snapshot["global"]["validation_timeout_seconds"] = document["global"][
         "validation_timeout_seconds"
     ]

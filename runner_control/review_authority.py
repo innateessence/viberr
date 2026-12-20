@@ -79,7 +79,7 @@ def authorize_review_configuration(run, document):
     ):
         raise RunConflict("Review repository or execution policy changed.")
     if snapshot.get("effective") != current["effective"]:
-        raise RunConflict("Review account or credential selection changed.")
+        raise RunConflict("Review account, model, or credential selection changed.")
     expected_versions = {
         entry["id"]: entry["secret_version"]
         for entry in snapshot["credential_references"]

@@ -166,6 +166,11 @@ class RoleExecutor(native_fixture.Executor):
     def request(self, _path):
         return {"available": True, "login_digest": "d" * 64}
 
+    def completed_login(self, scope, *, provider, credential_id, model):
+        if self.status(scope["operation_id"])["state"] != "exited":
+            return {"available": False}
+        return self.request(f"/v3/logins/{provider}/{credential_id}")
+
     def prepare(self, manifest):
         result = super().prepare(manifest)
         if self.lose_prepare:
@@ -449,6 +454,73 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertNotIn("plan", self.state["native"])
         self.assertIn("factory", self.state["native"]["context"]["document"])
         self.assertEqual(self.executor.started, [])
+
+    def test_preflight_proves_distinct_factory_models_and_intake_uses_its_selected_model(
+        self,
+    ):
+        run = self.state.pop("run")
+        snapshot = run["run"]["configuration_snapshot"]
+        effective = snapshot["effective"]
+        for role in effective["factory"]["roles"].values():
+            role["model"] = "factory-intake-model"
+        effective["factory"]["roles"]["build"]["model"] = "factory-build-model"
+        effective["factory"]["roles"]["reviewer-ux"][
+            "model"
+        ] = "unused-unqualified-ux-model"
+        configuration = {
+            "revision": "fixture",
+            "credentials": [{"id": 1, "secret_version": 2}],
+            "projects": [
+                {
+                    "project_id": 7,
+                    "execution_policy": snapshot["execution_policy"],
+                    "effective": {
+                        **effective,
+                        "implementation_credential_id": 1,
+                        "repository_credential_id": 2,
+                        "issue_credential_id": 3,
+                    },
+                }
+            ],
+        }
+        engine = self.engine()
+        engine.preflight.github_check = lambda *args: {"read_verified": True}
+        self.executor.no_change = True
+        with patch.object(
+            engine.preflight,
+            "candidates",
+            return_value={"configuration_revision": "fixture", "project_ids": [7]},
+        ):
+            self.assertFalse(
+                engine.ready(
+                    configuration, self.state, dispatch_checkpoint=lambda **_: True
+                )
+            )
+            self.assertFalse(
+                engine.ready(
+                    configuration, self.state, dispatch_checkpoint=lambda **_: True
+                )
+            )
+            self.assertTrue(
+                engine.ready(
+                    configuration, self.state, dispatch_checkpoint=lambda **_: True
+                )
+            )
+        self.assertEqual(engine.ready_projects, [7])
+        probe_models = [
+            json.loads(
+                self.executor.artifacts[
+                    self.executor.manifests[operation]["context_digest"]
+                ]
+            )["model"]
+            for operation in self.executor.started
+        ]
+        self.assertEqual(probe_models, ["factory-intake-model", "factory-build-model"])
+
+        self.state["run"] = run
+        self.advance(lambda: "factory-intake" in self.started_profiles())
+        session = self.state["native"]["factory"]["roles"]["intake"]["session"]
+        self.assertEqual(session["account"]["model"], "factory-intake-model")
 
     def test_intake_waits_when_a_usage_window_disappears_during_source_read(self):
         self.automated_issue()

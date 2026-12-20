@@ -362,6 +362,11 @@ class Controller:
                         lifecycle.settle_preflight(
                             configuration, state, dispatch_checkpoint=auth_checkpoint
                         )
+                    if any(
+                        entry.get("pending") and entry.get("start_intent")
+                        for entry in pending_auth
+                    ):
+                        return "preflight_pending"
                 else:
                     self.suspend_owned(state)
             elif not decision.allowed and not decision.permits_active_prompt:
@@ -427,6 +432,8 @@ class Controller:
                 poll = configuration["global"].get("polling_interval_seconds", 30)
                 if type(poll) is not int or not 1 <= poll <= 86400:
                     raise InvalidResponse("Polling interval is invalid.")
+                if result == "preflight_pending":
+                    poll = min(poll, 5)
                 delay = 1
                 if result == "publication_pending":
                     self.stop.wait(min(poll, 30))
