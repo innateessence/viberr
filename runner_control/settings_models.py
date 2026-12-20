@@ -274,7 +274,7 @@ class RunnerSettings(models.Model):
                 not self._state.adding
                 and not RunnerSettings.objects.filter(pk=self.pk).exists()
             ):
-                raise ValidationError("This coding runner was deleted.")
+                raise ValidationError("This code runner was deleted.")
             if self.schedule_id == 1:
                 ensure_default_schedule()
             self.full_clean()

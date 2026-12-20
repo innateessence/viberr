@@ -175,7 +175,7 @@ class RetentionTests(TestCase):
 
     def test_system_lists_global_blocking_reason(self):
         response = self.client.get(reverse("runner_system"))
-        self.assertContains(response, "System")
+        self.assertContains(response, "<h1>Health</h1>", html=True)
         self.assertContains(response, "do not qualify native execution")
 
     def test_machine_retention_endpoint_requires_machine_authorization(self):
@@ -503,7 +503,7 @@ class OperatorPresentationTests(TestCase):
         response = self.client.get(reverse("coding_runner_edit", args=[1]))
         self.assert_safe(response, global_values=True)
         self.assertContains(response, "Selected credential content is withheld")
-        self.assertNotContains(response, "Save coding runner settings")
+        self.assertNotContains(response, "Save code runner settings")
         machine = self.client.get(reverse("runner_configuration"))
         self.assertEqual(
             machine.json()["global"]["implementation_instructions"],
@@ -564,7 +564,7 @@ class OperatorPresentationTests(TestCase):
         response = self.client.get(reverse("coding_runner_edit", args=[1]))
         self.assert_safe(response, global_values=True)
         self.assertContains(response, "Selected credential content is withheld")
-        self.assertNotContains(response, "Save coding runner settings")
+        self.assertNotContains(response, "Save code runner settings")
 
     def test_selected_historical_credential_name_cannot_leak_through_api_choices(self):
         from credentials.models import Credential
@@ -595,7 +595,7 @@ class OperatorPresentationTests(TestCase):
             response = self.client.get(reverse("api_settings"))
         self.assert_safe(response, global_values=True)
         self.assertContains(response, "unavailable")
-        self.assertNotContains(response, "Save coding runner settings")
+        self.assertNotContains(response, "Save code runner settings")
         self.assertNotContains(response, ">Save settings</button>", html=False)
 
     def test_unselected_invalid_credential_does_not_hide_safe_choice_labels(self):
@@ -612,7 +612,7 @@ class OperatorPresentationTests(TestCase):
         self.assertContains(response, "Unselected safe label")
         self.assertContains(response, ">Save settings</button>", html=False)
         runner_response = self.client.get(reverse("coding_runner_edit", args=[1]))
-        self.assertContains(runner_response, "Save coding runner settings")
+        self.assertContains(runner_response, "Save code runner settings")
 
     def escaped_selected_token(self):
         token = 'synthetic-quote-"-slash-\\-unicode-☃'
@@ -641,7 +641,7 @@ class OperatorPresentationTests(TestCase):
                     self.current.save()
                 response = self.client.get(reverse("coding_runner_edit", args=[1]))
                 self.assert_escaped_secret_absent(response, token)
-                self.assertContains(response, "Save coding runner settings")
+                self.assertContains(response, "Save code runner settings")
         self.settings.refresh_from_db()
         self.assertEqual(self.settings.setup_commands, commands)
         machine = self.client.get(reverse("runner_configuration"))
@@ -670,7 +670,7 @@ class OperatorPresentationTests(TestCase):
             {"runner-name": "", "runner-setup_commands": invalid},
         )
         self.assert_escaped_secret_absent(response, token)
-        self.assertContains(response, "Save coding runner settings")
+        self.assertContains(response, "Save code runner settings")
         self.assertFormError(response, "runner_form", "name", "This field is required.")
         self.settings.refresh_from_db()
         self.assertEqual(self.settings.setup_commands, [])

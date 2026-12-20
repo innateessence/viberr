@@ -1,17 +1,17 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Coding runner · vibearr{% endblock %}
+{% block title %}Code runner · Vibearr{% endblock %}
 {% block extra_styles %}<link rel="stylesheet" href="{% static 'runner_control/model_choices.css' %}">{% endblock %}
 {% block runners_current %} aria-current="page"{% endblock %}
 {% block heading %}
-<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">{% if settings_id %}Edit coding runner{% else %}Add coding runner{% endif %}</h1><p class="subtitle">Execution scheduling is independent of issue discovery. Live execution remains release-gated.</p></div><a class="button-filter" href="{% url 'coding_runner_list' %}">All coding runners</a></section>
+<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">{% if settings_id %}Edit code runner{% else %}Add code runner{% endif %}</h1><p class="subtitle">Execution scheduling is independent of issue discovery. Live execution remains release-gated.</p></div><a class="button-filter" href="{% url 'coding_runner_list' %}">All code runners</a></section>
 {% endblock %}
 {% block content %}
 <div class="settings-layout">
   <nav class="section-nav" aria-label="Runner settings sections"><a href="#runner-title">Runner & schedule</a><a href="#backends">Backend</a><a href="#retention">Retention</a><a href="#diagnostics">Diagnostics</a></nav>
   <div class="settings-content">
     <section class="panel composer" aria-labelledby="runner-title">
-      <div class="section-heading"><div><h2 id="runner-title">Coding runner</h2><p>Choose this runner's identity, schedule and processing policy.</p></div></div>
+      <div class="section-heading"><div><h2 id="runner-title">Code runner</h2><p>Choose this runner's identity, schedule and processing policy.</p></div></div>
       {% if settings_id == 1 %}<p class="field-hint">This is the default configuration for identities without another assignment.</p>{% endif %}
       {% if runner_form_unavailable %}<p role="status">{{ runner_form_unavailable }}</p>{% else %}
       <form method="post" class="settings-fields">
@@ -21,7 +21,7 @@
           {% include "runner_control/_field.html" with field=runner_form.identity %}
         </fieldset>
         {% include "runner_control/_settings_groups.html" %}
-        <div class="form-actions"><button class="button-primary" type="submit">Save coding runner settings</button></div>
+        <div class="form-actions"><button class="button-primary" type="submit">Save code runner settings</button></div>
       </form>
       {% include "runner_control/_claude_models.html" with task_models=True %}
       <script src="{% static 'runner_control/model_choices.js' %}" defer></script>
@@ -34,7 +34,7 @@
     <section class="panel composer" id="diagnostics" aria-label="Runner diagnostics">
       {% include "runner_control/_gates.html" %}
     </section>
-    {% if settings_id and settings_id != 1 %}<section class="panel plan-section"><h2>Delete configuration</h2><p>Review the affected machine identity before confirming.</p><a class="button-danger" href="{% url 'coding_runner_delete' settings_id %}">Delete coding runner</a></section>{% endif %}
+    {% if settings_id and settings_id != 1 %}<section class="panel plan-section"><h2>Delete configuration</h2><p>Review the affected machine identity before confirming.</p><a class="button-danger" href="{% url 'coding_runner_delete' settings_id %}">Delete code runner</a></section>{% endif %}
   </div>
 </div>
 {% endblock %}

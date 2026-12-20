@@ -496,7 +496,7 @@ class DeletionTests(TestCase):
             encrypted_payload="broken-ciphertext"
         )
         response = self.client.get(reverse("credential_delete", args=[saved.pk]))
-        self.assertContains(response, f"Credential #{saved.pk}")
+        self.assertContains(response, f"Connection #{saved.pk}")
         self.assertNotContains(response, "broken-ciphertext")
         self.assertEqual(
             self.client.post(reverse("credential_delete", args=[saved.pk])).status_code,

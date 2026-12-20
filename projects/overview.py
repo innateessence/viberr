@@ -297,7 +297,7 @@ def _read_only_wait(row, analysis_wait, review_ids, analysis_ids):
     if analysis_wait:
         return row.analysis_sync_wait or analysis_wait
     if row.pending_analysis_id and row.pk not in analysis_ids:
-        return "Check the model and GitHub read access in Coding Runners."
+        return "Check the model and GitHub read access in Code Runners."
     if not row.pending_review:
         return ""
     if not row.review_monitoring_enabled:
@@ -307,7 +307,7 @@ def _read_only_wait(row, analysis_wait, review_ids, analysis_ids):
     if row.sync_review_failed:
         return "Waiting for successful pull request reconciliation."
     if row.pk not in review_ids:
-        return f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Coding Runners."
+        return f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Code Runners."
     return ""
 
 

@@ -178,7 +178,7 @@ class WaitReasonsUITests(TestCase):
 
         self.report(["usage_reserve"], runner=other)
         self.assertContains(self.queue(), MIXED_WAIT)
-        self.assertContains(self.queue(), "See runner waits in System")
+        self.assertContains(self.queue(), "See runner waits in Health")
         self.assertContains(self.activity(), MIXED_WAIT)
         self.assertNotContains(self.activity(), SCHEDULE_WAIT)
 

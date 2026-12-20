@@ -1,6 +1,6 @@
 # System logs
 
-Configuration → Logs opens the System Logs category.
+**System → Logs** opens the System Logs category.
 
 System Logs records application events at Info, Warning, Error, and Critical
 levels. It includes issue synchronization results, discovery settings changes,
@@ -25,7 +25,7 @@ Request logs store only status and the matched route pattern; URLs, query string
 headers, bodies, exception messages, and source-code lines are not saved. Exception
 details contain the exception class and stack frame locations. Log content is
 escaped when rendered and responses are not cached. Log access follows the same
-operator UI boundary as Settings and Credentials.
+operator UI boundary as Settings and Connections.
 
 The collector preserves existing console logging. Storage failures cannot fail
 the caller; records cannot be recovered while the database is unavailable, before

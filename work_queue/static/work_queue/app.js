@@ -1,19 +1,23 @@
 (function () {
   var root = document.documentElement;
-  var toggle = document.querySelector('.theme-toggle');
-  function updateThemeButton() {
-    var dark = root.dataset.theme === 'dark';
-    toggle.setAttribute('aria-pressed', String(dark));
-    toggle.setAttribute('aria-label', 'Switch to ' + (dark ? 'light' : 'dark') + ' theme');
-  }
-  if (toggle) {
-    updateThemeButton();
-    toggle.addEventListener('click', function () {
-      var theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
-      root.dataset.theme = theme;
-      updateThemeButton();
-      try { localStorage.setItem('theme', theme); } catch (e) {}
+  var navigation = document.querySelector(".app-navigation");
+  if (navigation) {
+    var menu = navigation.querySelector("summary");
+    var narrow = window.matchMedia("(max-width: 800px)");
+    function updateNavigation() {
+      var returnFocus = narrow.matches && navigation.contains(document.activeElement);
+      navigation.open = !narrow.matches;
+      if (returnFocus) { menu.focus(); }
+    }
+    navigation.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && narrow.matches && navigation.open) {
+        event.preventDefault();
+        navigation.open = false;
+        menu.focus();
+      }
     });
+    narrow.addEventListener("change", updateNavigation);
+    updateNavigation();
   }
   function openPanel(id, focus) {
     var panel = document.getElementById(id);

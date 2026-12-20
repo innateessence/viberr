@@ -1,15 +1,15 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Schedule · vibearr{% endblock %}
+{% block title %}Schedule · Vibearr{% endblock %}
 {% block extra_styles %}<link rel="stylesheet" href="{% static 'runner_control/schedule_ranges.css' %}">{% endblock %}
 {% block schedules_current %} aria-current="page"{% endblock %}
 {% block heading %}
-<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">{% if schedule_id %}Edit schedule{% else %}Add schedule{% endif %}</h1><p class="subtitle">Choose when assigned coding runners may process work.</p></div><a class="button-filter" href="{% url 'runner_schedule_list' %}">All schedules</a></section>
+<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">{% if schedule_id %}Edit schedule{% else %}Add schedule{% endif %}</h1><p class="subtitle">Choose when assigned code runners may process work.</p></div><a class="button-filter" href="{% url 'runner_schedule_list' %}">All schedules</a></section>
 {% endblock %}
 {% block content %}
-<div class="settings-layout"><nav class="section-nav" aria-label="Schedule sections"><a href="#processing">Schedule</a><a href="#assigned">Coding runners</a></nav><div class="settings-content">
+<div class="settings-layout"><nav class="section-nav" aria-label="Schedule sections"><a href="#processing">Schedule</a><a href="#assigned">Code runners</a></nav><div class="settings-content">
   <section class="panel composer" id="processing"><h2>Processing schedule</h2>
-    <p class="field-hint schedule-intro">Changes apply to every assigned coding runner at its next schedule check. Task limits, pause controls and usage reserves remain on each runner.</p>
+    <p class="field-hint schedule-intro">Changes apply to every assigned code runner at its next schedule check. Task limits, pause controls and usage reserves remain on each runner.</p>
     {% if form_unavailable %}<p role="status">{{ form_unavailable }}</p>{% else %}
     <form method="post" class="settings-fields" data-schedule-form>{% csrf_token %}{{ form.non_field_errors }}
       {% include "runner_control/_field.html" with field=form.name %}
@@ -22,10 +22,10 @@
     <script src="{% static 'runner_control/schedule_ranges.js' %}" defer></script>
     {% endif %}
   </section>
-  <section class="panel plan-section" id="assigned"><h2>Assigned coding runners</h2>
+  <section class="panel plan-section" id="assigned"><h2>Assigned code runners</h2>
     {% if assigned_error %}<p role="status">{{ assigned_error }}</p>{% endif %}
-    {% for runner in assigned_runners %}<p><a href="{% url 'coding_runner_edit' runner.pk %}">{{ runner.name }}</a></p>{% empty %}<p class="field-hint">No coding runners use this schedule yet. Choose it on a runner's configuration page.</p>{% endfor %}
-    <a href="{% url 'coding_runner_list' %}">Manage coding runners</a>
+    {% for runner in assigned_runners %}<p><a href="{% url 'coding_runner_edit' runner.pk %}">{{ runner.name }}</a></p>{% empty %}<p class="field-hint">No code runners use this schedule yet. Choose it on a runner's configuration page.</p>{% endfor %}
+    <a href="{% url 'coding_runner_list' %}">Manage code runners</a>
   </section>
   {% if schedule_id and schedule_id != 1 %}<section class="panel plan-section"><h2>Delete schedule</h2><p>Choose a replacement for assigned runners on the confirmation page.</p><a class="button-danger" href="{% url 'runner_schedule_delete' schedule_id %}">Delete schedule</a></section>{% endif %}
 </div></div>

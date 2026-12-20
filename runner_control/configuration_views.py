@@ -98,7 +98,7 @@ def edit(request, settings_id=None):
         else:
             messages.success(
                 request,
-                "Coding runner settings saved. Live execution remains release-gated.",
+                "Code runner settings saved. Live execution remains release-gated.",
             )
             return redirect("coding_runner_edit", settings_id=saved.pk)
     try:

@@ -32,6 +32,8 @@ RECEIPT_FIELDS = BINDING_FIELDS | {
     "viewport",
     "theme",
 }
+APP_RECEIPT_SCHEMA = 4
+COLOR_PREFERENCES = ("light", "dark")
 WORKER_BINDING_FIELDS = {
     "run_id",
     "operation_id",
@@ -183,6 +185,28 @@ def capture_receipt(binding, path, *, receipt_path, url, viewport, theme):
     }
 
 
+def capture_app_receipt(
+    binding, path, *, receipt_path, url, viewport, color_preference, theme
+):
+    if color_preference not in COLOR_PREFERENCES or theme != "dark":
+        raise ValueError(
+            "Vibearr must render dark for either browser color preference."
+        )
+    receipt = capture_receipt(
+        binding,
+        path,
+        receipt_path=receipt_path,
+        url=url,
+        viewport=viewport,
+        theme=theme,
+    )
+    return {
+        **receipt,
+        "schema_version": APP_RECEIPT_SCHEMA,
+        "color_preference": color_preference,
+    }
+
+
 def validate_worker_binding(value):
     if not isinstance(value, dict) or set(value) != WORKER_BINDING_FIELDS:
         raise ValueError("Supply the complete worker browser operation binding.")
@@ -254,17 +278,21 @@ def validate_receipt(
     storage_root=None,
     expected_worker=None,
 ):
-    worker = isinstance(value, dict) and value.get("schema_version") == 3
-    fields = RECEIPT_FIELDS | {"worker_binding"} if worker else RECEIPT_FIELDS
+    schema = value.get("schema_version") if isinstance(value, dict) else None
+    worker = schema == 3
+    app = schema == APP_RECEIPT_SCHEMA
+    fields = RECEIPT_FIELDS
+    if worker:
+        fields = fields | {"worker_binding"}
+    elif app:
+        fields = fields | {"color_preference"}
     if worker and "capture" in value:
         fields |= {"capture"}
     if not isinstance(value, dict) or set(value) != fields:
         raise ValueError(
             "Use complete Docker browser receipts; host screenshots cannot qualify this release."
         )
-    if type(value["schema_version"]) is not int or value["schema_version"] != (
-        3 if worker else 2
-    ):
+    if type(schema) is not int or schema not in {2, 3, APP_RECEIPT_SCHEMA}:
         raise ValueError("Use source-bound Docker browser receipts.")
     validate_binding(
         {**{key: value[key] for key in BINDING_FIELDS}, "schema_version": 1}
@@ -313,6 +341,10 @@ def validate_receipt(
             raise ValueError(
                 "Factory viewport evidence requires the registered project page."
             )
+    if app and (target.path != "/queue/" or target.query not in {"", "theme=light"}):
+        raise ValueError("Vibearr browser receipts must render the application Queue.")
+    if app and value["theme"] != "dark":
+        raise ValueError("Vibearr browser output must render dark.")
     captured = datetime.fromisoformat(value["captured_at"])
     if (
         captured.utcoffset() is None
@@ -332,12 +364,9 @@ def validate_receipt(
         or not re.fullmatch(r"capture-[a-f0-9]{32}", relative.parts[0])
     ):
         raise ValueError("Screenshot must identify a fresh Docker browser capture.")
+    preference = value["color_preference"] if app else value["theme"]
     name = re.fullmatch(r"queue-(desktop|mobile)-(light|dark)\.png", relative.parts[1])
-    if (
-        name is None
-        or value["viewport"] != VIEWPORTS[name[1]]
-        or value["theme"] != name[2]
-    ):
+    if name is None or value["viewport"] != VIEWPORTS[name[1]] or preference != name[2]:
         raise ValueError("Screenshot viewport or theme differs from its capture.")
     root = Path(storage_root) if storage_root is not None else artifact_root
     path = root / relative
@@ -345,7 +374,7 @@ def validate_receipt(
         raise ValueError("Screenshot directories cannot be links.")
     content = png_bytes(path)
     width, height = struct.unpack(">II", content[16:24])
-    if worker and (
+    if (worker or app) and (
         width != value["viewport"]["width"] or height < value["viewport"]["height"]
     ):
         raise ValueError("Browser PNG dimensions differ from its viewport receipt.")
@@ -403,7 +432,9 @@ def validate_capture_receipts(
 ):
     if not isinstance(frames, list) or len(frames) != 4:
         raise ValueError("Collect all desktop/mobile and light/dark captures.")
-    expected = {(name, theme) for name in VIEWPORTS for theme in ("light", "dark")}
+    expected = {
+        (name, preference) for name in VIEWPORTS for preference in COLOR_PREFERENCES
+    }
     observed = set()
     first = frames[0]
     for frame in frames:
@@ -430,7 +461,7 @@ def validate_capture_receipts(
         ) != first.get("capture", {}).get("focus", "page"):
             raise ValueError("Browser frames must share one selected capture focus.")
         name = "desktop" if frame["viewport"] == VIEWPORTS["desktop"] else "mobile"
-        observed.add((name, frame["theme"]))
+        observed.add((name, frame.get("color_preference", frame["theme"])))
     if observed != expected:
         raise ValueError("Browser capture coverage is incomplete or duplicated.")
     return frames
@@ -583,7 +614,7 @@ def collect_report(report_path, run_id, state, *, artifact_root=Path("/screensho
     )
     if (
         type(schema) is not int
-        or schema not in {2, 3}
+        or schema not in {2, 3, APP_RECEIPT_SCHEMA}
         or report.get("kind") != expected_kind
     ):
         raise ValueError(
@@ -605,6 +636,8 @@ def collect_report(report_path, run_id, state, *, artifact_root=Path("/screensho
         expected_worker=worker_binding,
     )
     for frame in frames:
+        if frame["schema_version"] != schema:
+            raise ValueError("Browser frames must match the report schema.")
         if any(
             frame[key] != binding[key] for key in BINDING_FIELDS - {"schema_version"}
         ):

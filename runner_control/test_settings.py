@@ -249,7 +249,7 @@ class RunnerSettingsTests(TestCase):
 
     def test_settings_page_shows_runner_controls(self):
         response = self.client.get("/coding-runners/1/")
-        self.assertContains(response, "Coding runner")
+        self.assertContains(response, "Code runner")
         self.assertContains(response, "Minimum remaining usage (%)")
         self.assertContains(response, "release-gated")
 

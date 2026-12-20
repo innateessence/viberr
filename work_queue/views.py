@@ -135,7 +135,7 @@ class Index(ListView):
                         and item.project_id not in analysis_project_ids
                     ):
                         item.waiting_reason = (
-                            "Check the model and GitHub read access in Coding Runners."
+                            "Check the model and GitHub read access in Code Runners."
                         )
                     if not item.waiting_reason:
                         item.runner_wait_reason = gate_reason
@@ -154,7 +154,7 @@ class Index(ListView):
                         not item.waiting_reason
                         and item.project_id not in review_project_ids
                     ):
-                        item.waiting_reason = f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Coding Runners."
+                        item.waiting_reason = f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Code Runners."
                     if not item.waiting_reason:
                         item.runner_wait_reason = gate_reason
                 continue
