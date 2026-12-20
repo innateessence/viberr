@@ -151,5 +151,5 @@
   <div class="empty-state projects-no-matches"><h2>No projects match these filters.</h2><p>Try a different search, workflow, or state.</p></div>
   {% else %}<div class="empty-state">{% include "_icon.html" with name="projects" %}<h2>No projects yet.</h2><p>Add your first GitHub repository to start queuing work.</p><a class="button-primary" href="#add-project" data-open-panel="add-project">{% include "_icon.html" with name="plus" %}Add your first project</a></div>{% endif %}
 </section>
-{% if projects %}<p class="page-note">Pausing monitoring stops new automatic work and keeps your workflow selections. Publishing pull requests requires passing checks and runner publication access. Native runners can process manual tasks on projects that allow coding while monitoring is paused. On review-only projects, use manual HTTP or CLI claims for manual tasks.</p>{% endif %}
+{% if projects %}<p class="page-note">Pausing monitoring stops new automatic work and keeps your workflow selections. Publishing pull requests requires passing checks and runner publication access. Native runners can process manual tasks on projects that allow coding while monitoring is paused. Use the queue API to claim manual tasks on review-only projects.</p>{% endif %}
 {% endblock %}

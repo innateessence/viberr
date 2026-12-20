@@ -98,7 +98,7 @@ the default runner; each runner's editor shows its own effective project
 configuration. Setup/validation commands are lists of strings, executed only
 inside the configured isolated task policy.
 
-Choose **Checks** on the project editor. **Vibearr** runs its installed nine-check
+Choose **Checks** on the project editor. **Vibearr** runs its installed eight-check
 recipe. **Python 3.12 unittest** discovers tests in `tests/` for standard-library
 projects, including projects with source in `src/`. The worker runs those checks
 without third-party packages. Missing or failing tests block pull request delivery.

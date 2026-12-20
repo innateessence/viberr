@@ -5,7 +5,7 @@ eligible ones available for execution. Both switches start off for new projects.
 Turning monitoring off pauses discovery and blocks new claims and launches for
 imported issues. Launch checks enforce the pause even for an issue already
 claimed. The runner stops active issue work at its next source check.
-Manual tasks submitted through the Queue or CLI follow their own claim rules.
+Manual tasks submitted through the Queue or the queue API follow their own claim rules.
 A fix can open a PR after required checks pass and the runner has publication
 access. Humans merge PRs.
 
@@ -37,7 +37,7 @@ claim leave that order intact across runner restarts and identities.
 The UI shows queued totals separately from work eligible under source and
 project rules. Native claims require enabled, unpaused execution and structurally
 valid project configuration. An invalid project leaves other valid projects
-available. Generic manual HTTP and CLI claims use priority, local creation time
+available. Generic queue API claims use priority, local creation time
 and queue ID, and work without a configured native backend.
 
 **Open pull request limit** defaults to one per project. It applies to automatic
@@ -154,7 +154,7 @@ uses the selected implementation model and account with tool execution disabled.
 A private review can run on a project with unsupported checks and read-only
 GitHub access. Reviews share the runner's schedule, usage reserves and single
 execution slot with coding tasks. A review-only project accepts review work
-through native claims. Manual HTTP and CLI claims retain their existing rules.
+through native claims. Generic queue API claims retain their existing rules.
 
 Vibearr checks that the PR is still eligible and at the expected revision before
 launch and before accepting the report. **History** shows each attempt, including

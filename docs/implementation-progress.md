@@ -394,11 +394,14 @@ individual items. If redaction fails, the list hides names, branches,
 repository and PR links, while retaining counts and status. Outstanding
 PRs can include unconfirmed closures.
 
-## Handoff
+## Roadmap handoff
 
-Review the unmerged branches in numerical order. The final branch is
-`feature/mr-16-overview`. Keep the Docker engineering report with its exact
-commit. Apply migrations and requalify the installed worker before any
-separately approved live acceptance. See the [release status](plan-status.md)
-for account, provider, GitHub and human merge checks. No deployment or external
-publication was performed.
+The original roadmap ended with `feature/mr-16-overview`. Keep the Docker
+engineering report with its exact commit. The handoff recorded no deployment or
+external publication.
+
+Follow-up #203 covers weekly draining, and #185 retires the standalone queue CLI.
+
+Apply migrations and requalify the installed worker before any separately
+approved live acceptance. Account, provider, GitHub and human merge checks are
+tracked in the [release status](plan-status.md).

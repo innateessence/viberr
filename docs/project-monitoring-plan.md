@@ -30,6 +30,9 @@ expected, private PR reviews can still proceed through MRs 10–12.
 | 02 | **Add project monitoring.** Migrate Autonomous to Monitored and Fix issues. Keep manual submissions separate. Add the other switches with their workflows. | — | Existing projects keep their behavior. New projects start unmonitored. Switching monitoring off stops automatic discovery and new automatic claims. No migration grants new publication rights. |
 | 03 | **Make Projects the home screen.** Keep the compact table, sidebar and themes. Add monitoring controls, last sync, pending counts and links to the filtered Queue. | 02 | A user can add a repository, see what it can publish, pause monitoring and still reach the existing queue and CLI. |
 
+MR 03 kept the Queue and CLI at that milestone. Follow-up #185 retires the
+standalone queue CLI. The Queue and JSON API remain available.
+
 ## 04–08 · Fix issues
 
 Build on the [existing issue rules](github-work-selection.md) and

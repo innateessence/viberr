@@ -72,7 +72,7 @@ Dependency artifacts are run-bound, and protected tool changes cannot replace
 the checks that evaluate them. Publication requires the complete current factory
 chain, original terminal receipts and exact source/export verification.
 
-Choose **Checks** in Projects. **Vibearr** runs the nine checks for this repository,
+Choose **Checks** in Projects. **Vibearr** runs the eight checks for this repository,
 including the disposable PostgreSQL checks. **Python 3.12 unittest** runs the
 project's `tests/test*.py` suite with the repository root and `src/` on the import
 path. It requires a suite that runs on the Python standard library. Tests that
