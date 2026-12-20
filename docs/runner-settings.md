@@ -38,7 +38,10 @@ be as low as 0% and must be at or below the usual weekly reserve while draining
 is enabled. New prompts wait when usage remaining reaches the target. A prompt
 already running may finish below the target. The 5-hour reserve applies throughout,
 including across a 5-hour reset. Fresh readings after the weekly reset restore
-the usual weekly reserve.
+the usual weekly reserve. If the weekly allowance increases during an observed
+drain, the runner restores the usual weekly reserve for that account until the
+reset time first observed during that drain passes. An active prompt can finish, and
+new tasks and prompts follow the usual limits during that time.
 
 The runner can take eligible tasks one at a time past its task-window limit
 while all participating accounts are in their weekly drain periods. Every
