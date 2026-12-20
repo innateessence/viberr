@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from django.utils import timezone
 
-from django.db import connection, connections
+from django.db import connection, connections, transaction
 from django.test import TransactionTestCase, override_settings
 
 from credentials.models import APISettings
@@ -61,7 +61,7 @@ class ClaimConcurrencyTests(TransactionTestCase):
             github_repository_id=99, github_owner_id=42
         )
         self.project.base_branch = "main"
-        self.project.autonomous = True
+        self.project.monitored = self.project.fix_issues = True
         self.project.save()
         import_issue(project=self.project, **source_issue(title="Imported", body=""))
         imported = QueueItem.objects.get(source="github")
@@ -70,6 +70,23 @@ class ClaimConcurrencyTests(TransactionTestCase):
             futures = [pool.submit(self.claim, barrier) for _ in range(2)]
             claimed_ids = [future.result(timeout=10) for future in futures]
         self.assertCountEqual(claimed_ids, [self.item.pk, imported.pk])
+
+    def test_project_pause_wins_against_a_stale_concurrent_claim(self):
+        from .test_selection import selected_project
+
+        project = selected_project()
+        import_issue(project=project, **source_issue())
+        imported = QueueItem.objects.get(project=project)
+        barrier = Barrier(2)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                project.monitored = False
+                project.save(update_fields=["monitored"])
+                future = pool.submit(self.claim, barrier, imported.pk)
+                barrier.wait(timeout=5)
+            self.assertIsNone(future.result(timeout=10))
+        imported.refresh_from_db()
+        self.assertEqual(imported.status, QueueItem.Status.QUEUED)
 
 
 class ImportConcurrencyTests(TransactionTestCase):
@@ -107,7 +124,8 @@ class ImportConcurrencyTests(TransactionTestCase):
         project = Project.objects.create(
             name="Auto",
             repository_url="https://github.com/example/repo",
-            autonomous=True,
+            monitored=True,
+            fix_issues=True,
         )
         barrier = Barrier(2)
         with ThreadPoolExecutor(max_workers=2) as pool:

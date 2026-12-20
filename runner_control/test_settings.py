@@ -74,60 +74,29 @@ class RunnerSettingsTests(TestCase):
             configuration_document()["projects"][0]["project_id"], self.project.pk
         )
 
-    def post_setup_commands(self, value):
+    def test_model_rejects_invalid_setup_commands_before_saving(self):
         saved = RunnerSettings.objects.get(pk=1)
-        data = {
-            f"runner-{field.name}": field.value_from_object(saved)
-            for field in saved._meta.fields
-            if field.name != "id"
-        }
-        data.update(
-            section="runner",
-            **{
-                "runner-windows": "[]",
-                "runner-setup_commands": value,
-                "runner-validation_commands": "[]",
-                "runner-execution_policy": json.dumps(saved.execution_policy),
-            },
-        )
-        data = {key: "" if value is None else value for key, value in data.items()}
-        return self.client.post("/coding-runners/1/", data)
+        for value, message in (
+            (None, "Enter a list of at most 100 commands."),
+            (["echo \x00"], "Text cannot contain null characters."),
+            (["echo \ud800"], "Enter valid Unicode text."),
+        ):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesMessage(ValidationError, message),
+            ):
+                saved.setup_commands = value
+                saved.save()
+        saved.refresh_from_db()
+        self.assertEqual(saved.setup_commands, [])
 
-    def test_settings_post_rejects_null_commands_without_database_error(self):
-        response = self.post_setup_commands("null")
-        self.assertEqual(response.status_code, 200)
-        self.assertFormError(
-            response,
-            "runner_form",
-            "setup_commands",
-            "Enter a list of at most 100 commands.",
-        )
-        self.assertEqual(RunnerSettings.objects.get(pk=1).setup_commands, [])
-
-    def test_settings_post_rejects_null_command_characters(self):
-        response = self.post_setup_commands(json.dumps(["echo \x00"]))
-        self.assertEqual(response.status_code, 200)
-        self.assertFormError(
-            response,
-            "runner_form",
-            "setup_commands",
-            "Text cannot contain null characters.",
-        )
-        self.assertEqual(RunnerSettings.objects.get(pk=1).setup_commands, [])
-
-    def test_settings_post_rejects_unpaired_command_surrogates(self):
-        response = self.post_setup_commands(json.dumps(["echo \ud800"]))
-        self.assertEqual(response.status_code, 200)
-        self.assertFormError(
-            response, "runner_form", "setup_commands", "Enter valid Unicode text."
-        )
-        self.assertEqual(RunnerSettings.objects.get(pk=1).setup_commands, [])
-
-    def test_settings_post_preserves_unicode_and_literal_escapes(self):
+    def test_model_preserves_unicode_and_literal_escapes(self):
         commands = ["echo \U0001f600 \u00e9", r"echo \u0000"]
-        response = self.post_setup_commands(json.dumps(commands))
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(RunnerSettings.objects.get(pk=1).setup_commands, commands)
+        saved = RunnerSettings.objects.get(pk=1)
+        saved.setup_commands = commands
+        saved.save()
+        saved.refresh_from_db()
+        self.assertEqual(saved.setup_commands, commands)
 
     def test_model_rejects_null_override_instructions(self):
         overrides = {
@@ -267,24 +236,20 @@ class RunnerSettingsTests(TestCase):
 
     def test_settings_post_does_not_modify_import_settings(self):
         APISettings.objects.create(auto_sync_interval_seconds=43200)
-        saved = RunnerSettings()
-        data = {
-            f"runner-{field.name}": field.value_from_object(saved)
-            for field in saved._meta.fields
-            if field.name != "id"
-        }
-        data.update(
-            section="runner",
-            **{
+        response = self.client.post(
+            "/coding-runners/1/",
+            {
+                "runner-name": "Default runner",
+                "runner-schedule": 1,
                 "runner-paused": "on",
-                "runner-windows": "[]",
-                "runner-setup_commands": "[]",
-                "runner-validation_commands": "[]",
-                "runner-execution_policy": json.dumps(saved.execution_policy),
+                "runner-polling_interval_seconds": 60,
+                "runner-tasks_per_window": 1,
+                "runner-minimum_remaining_usage_percent": 40,
+                "runner-workspace_retention_days": 14,
+                "runner-plan_retention_days": 90,
+                "runner-log_retention_days": 30,
             },
         )
-        data = {key: "" if value is None else value for key, value in data.items()}
-        response = self.client.post("/coding-runners/1/", data)
         self.assertEqual(response.status_code, 302)
         self.assertTrue(RunnerSettings.objects.get(pk=1).paused)
         self.assertEqual(

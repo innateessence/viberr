@@ -61,12 +61,12 @@ async def exercise(browser, name, width, height):
         page.get_by_role("row").filter(has_text=prefix + "runner")
     ).to_have_count(0)
 
-    await delete_link(page, "/", prefix + "work", "work item")
+    await delete_link(page, "/queue/", prefix + "work", "work item")
     await page.get_by_role("link", name="Cancel", exact=True).click()
     await expect(
         page.get_by_role("row").filter(has_text=prefix + "work")
     ).to_have_count(1)
-    await delete_link(page, "/", prefix + "work", "work item")
+    await delete_link(page, "/queue/", prefix + "work", "work item")
     await confirm(page, "work item")
     await expect(
         page.get_by_role("row").filter(has_text=prefix + "work")
@@ -89,7 +89,7 @@ async def exercise(browser, name, width, height):
     await expect(
         page.get_by_role("row").filter(has_text=prefix + "project")
     ).to_have_count(0)
-    await page.goto(BASE + "/", wait_until="networkidle")
+    await page.goto(BASE + "/queue/", wait_until="networkidle")
     await expect(
         page.get_by_role("row").filter(has_text=name + " project remaining work")
     ).to_have_count(0)

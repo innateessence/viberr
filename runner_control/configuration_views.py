@@ -1,10 +1,14 @@
 from django.contrib import messages
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods
 
+from vibearr_runner.policy import PolicyError
+
 from .configuration import configuration_for_settings, runner_settings
+from .deletion import lock_configuration
 from .gate_models import RunnerGateEvidence
 from .models import RunnerIdentity
 from .plan_presentation import (
@@ -13,9 +17,13 @@ from .plan_presentation import (
     present_configuration_payload,
     present_gates,
 )
-from .services import lock_controller
 from .settings_forms import RunnerSettingsForm
 from .settings_models import RunnerSettings
+
+
+INVALID_EXECUTION_POLICY = (
+    "A saved execution policy is invalid. Ask a trusted administrator to correct it."
+)
 
 
 def window_labels(saved):
@@ -37,15 +45,19 @@ def index(request):
     for saved in RunnerSettings.objects.select_related("identity", "schedule").order_by(
         "pk"
     ):
-        document = configuration_for_settings(saved)
-        metadata = {
-            "name": str(saved),
-            "identity": saved.identity.name if saved.identity else "Unassigned",
-            "timezone": saved.schedule.timezone,
-            "schedule": saved.schedule.name,
-            "windows": window_labels(saved.schedule),
-        }
-        safe, error = present_configuration_payload(document, metadata)
+        try:
+            document = configuration_for_settings(saved)
+        except PolicyError:
+            safe, error = None, INVALID_EXECUTION_POLICY
+        else:
+            metadata = {
+                "name": str(saved),
+                "identity": saved.identity.name if saved.identity else "Unassigned",
+                "timezone": saved.schedule.timezone,
+                "schedule": saved.schedule.name,
+                "windows": window_labels(saved.schedule),
+            }
+            safe, error = present_configuration_payload(document, metadata)
         runners.append(
             {
                 "pk": saved.pk,
@@ -68,8 +80,9 @@ def index(request):
 @transaction.atomic
 def edit(request, settings_id=None):
     if request.method == "POST":
-        lock_controller()
-    runner_settings()
+        lock_configuration()
+    else:
+        runner_settings()
     saved = (
         get_object_or_404(RunnerSettings, pk=settings_id)
         if settings_id
@@ -78,13 +91,27 @@ def edit(request, settings_id=None):
     data = request.POST if request.method == "POST" else None
     form = RunnerSettingsForm(data, instance=saved, prefix="runner")
     if request.method == "POST" and form.is_valid():
-        form.save()
-        messages.success(
+        try:
+            form.save()
+        except ValidationError as exc:
+            form.add_error(None, exc)
+        else:
+            messages.success(
+                request,
+                "Coding runner settings saved. Live execution remains release-gated.",
+            )
+            return redirect("coding_runner_edit", settings_id=saved.pk)
+    try:
+        configuration = configuration_for_settings(saved)
+    except PolicyError:
+        return render(
             request,
-            "Coding runner settings saved. Live execution remains release-gated.",
+            "runner_control/configuration_edit.html",
+            {
+                "settings_id": saved.pk,
+                "runner_form_unavailable": INVALID_EXECUTION_POLICY,
+            },
         )
-        return redirect("coding_runner_edit", settings_id=saved.pk)
-    configuration = configuration_for_settings(saved)
     identities = []
     for runner in RunnerIdentity.objects.filter(enabled=True):
         name, error = present_configuration_payload(configuration, runner.name)

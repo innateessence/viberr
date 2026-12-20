@@ -6,10 +6,10 @@ import unittest
 from uuid import uuid4
 
 from .artifacts import pack
-from .contracts import Conflict, digest
+from .contracts import Conflict, Rejected, digest
 from .dependency_gateway import DependencyGateway
 from .slot_builds import DependencyBuilds
-from .validation_profile import PACKAGE_HOSTS, ValidationProfile
+from .validation_profile import PACKAGE_HOSTS, STDLIB_PROFILE_ID, ValidationProfile
 
 
 class Worker:
@@ -90,6 +90,18 @@ class DependencyBuildLifecycleTests(unittest.TestCase):
         self.builds = self.gateway.dependency_builds
         self.identity = self.request["build_id"]
         self.builds.prepare(self.request)
+
+    def test_stdlib_profile_cannot_prepare_a_dependency_build(self):
+        with self.assertRaisesRegex(Rejected, "no dependency setup"):
+            self.builds.prepare(
+                {
+                    **self.request,
+                    "build_id": str(uuid4()),
+                    "validation_profile": self.parent.for_recipe(
+                        STDLIB_PROFILE_ID
+                    ).data(),
+                }
+            )
 
     def test_lost_dispatch_response_retries_only_the_same_prepared_operation(self):
         record = self.builds.read(self.identity)

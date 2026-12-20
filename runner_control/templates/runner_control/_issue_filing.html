@@ -1,0 +1,1 @@
+{{ filing.label }}{% if filing.issue_number %} · {% if filing.issue_url %}<a href="{{ filing.issue_url }}" target="_blank" rel="noopener noreferrer">Issue #{{ filing.issue_number|stringformat:"d" }} {% include "_icon.html" with name="external" %}</a>{% else %}Issue #{{ filing.issue_number|stringformat:"d" }}{% endif %}{% endif %}

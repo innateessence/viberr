@@ -47,6 +47,9 @@ class NativeMutationLaunchTests(unittest.TestCase):
         verify = patch.object(NativeDelivery, "verify")
         verify.start()
         self.addCleanup(verify.stop)
+        provider_branch = patch("vibearr_runner.native_github.validate_branch")
+        provider_branch.start()
+        self.addCleanup(provider_branch.stop)
         self.remote = patch.object(
             self.transport, "observed_remote", side_effect=self.observed
         )

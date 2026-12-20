@@ -112,6 +112,19 @@ class RunEvidence(models.Model):
         ]
 
 
+class FindingDismissal(models.Model):
+    item = models.ForeignKey("work_queue.QueueItem", on_delete=models.PROTECT)
+    fingerprint = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["item", "fingerprint"], name="unique_review_finding_dismissal"
+            )
+        ]
+
+
 from .settings_models import ProjectRunnerSettings, RunnerSettings  # noqa: F401, E402
 from .settings_models import RunnerSchedule  # noqa: F401, E402
 from .settings_models import TokenBudget  # noqa: F401, E402

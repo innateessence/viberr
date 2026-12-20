@@ -363,7 +363,8 @@ class DeletionTests(TestCase):
     ):
         saved = self.credential()
         APISettings.objects.create(github_credential=saved)
-        self.project.credential, self.project.autonomous = saved, True
+        self.project.credential = saved
+        self.project.monitored = self.project.fix_issues = True
         self.project.save()
         runner = RunnerSettings.objects.create(
             name="Uses credential", issue_credential=saved, enabled=True
@@ -377,7 +378,8 @@ class DeletionTests(TestCase):
         self.assertIsNone(APISettings.objects.get().github_credential_id)
         self.project.refresh_from_db()
         self.assertIsNone(self.project.credential_id)
-        self.assertFalse(self.project.autonomous)
+        self.assertFalse(self.project.monitored)
+        self.assertTrue(self.project.fix_issues)
         runner.refresh_from_db()
         self.assertIsNone(runner.issue_credential_id)
         self.assertFalse(runner.enabled)
@@ -418,11 +420,12 @@ class DeletionTests(TestCase):
     def test_deleting_global_import_credential_disables_inheriting_projects(self):
         saved = self.credential()
         APISettings.objects.create(github_credential=saved)
-        self.project.autonomous = True
+        self.project.monitored = self.project.fix_issues = True
         self.project.save()
         delete_credential(saved.pk)
         self.project.refresh_from_db()
-        self.assertFalse(self.project.autonomous)
+        self.assertFalse(self.project.monitored)
+        self.assertTrue(self.project.fix_issues)
         self.assertIsNone(self.project.sync_lock_token)
 
     def test_deleting_import_credential_retires_in_flight_project_lease(self):

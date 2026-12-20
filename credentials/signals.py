@@ -3,7 +3,7 @@ from django.db.models.signals import pre_delete
 from django.dispatch import receiver
 
 from .models import Credential
-from .references import snapshot_credential_ids
+from .references import snapshot_redaction_credential_ids
 
 
 def selected_project_references(credential_ids):
@@ -25,7 +25,10 @@ def selected_run_references(credential_ids):
 
     runs = Run.objects.only("id", "configuration_snapshot").iterator()
     for run in runs:
-        if snapshot_credential_ids(run.configuration_snapshot) & credential_ids:
+        if (
+            snapshot_redaction_credential_ids(run.configuration_snapshot)
+            & credential_ids
+        ):
             yield run
 
 

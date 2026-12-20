@@ -11,18 +11,31 @@ from credentials.redaction import redact_run_payload
 from projects.models import Project
 from vibearr_runner import native_contract as contract
 from vibearr_runner.factory_contract import repair_limit
+from vibearr_runner.factory_delivery import factory_enabled
 from vibearr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import (
+    check_competing_work,
     claimable_items,
+    issue_work_wait_reason,
     native_delivery_exists,
+    normalized_issue_revision,
     reset_retry_item,
     source_wait_reason,
 )
 
-from .configuration import configuration_document
+from .configuration import configuration_document, project_fork
+from .factory_native import intake_only
 from .models import Run
-from .services import RunConflict, lock_controller, owned_run, verify_active
+from .services import (
+    RunConflict,
+    is_analysis_run,
+    is_review_run,
+    lock_controller,
+    owned_run,
+    verify_active,
+)
+from .settings_models import RunnerSettings
 
 
 def checked(operation):
@@ -102,7 +115,13 @@ def selected_account(run):
 
 
 def lock_scope(run, claim_token, *, reporting=False):
-    document = configuration_document(run.runner)
+    analysis = is_analysis_run(run)
+    document = None
+    if analysis:
+        RunnerSettings.objects.get_or_create(pk=1)
+        RunnerSettings.objects.select_for_update().get(pk=1)
+    else:
+        document = configuration_document(run.runner)
     project_ids = {
         run.item.project_id,
         run.configuration_snapshot.get("project_id", run.item.project_id),
@@ -122,18 +141,87 @@ def lock_scope(run, claim_token, *, reporting=False):
         .filter(pk__in=project_ids)
         .order_by("pk")
     }
-    item = QueueItem.objects.select_for_update().get(pk=run.item_id)
+    item = QueueItem.all_objects.select_for_update().get(pk=run.item_id)
     current = Run.objects.select_for_update().get(pk=run.pk)
-    if item.project_id not in projects:
+    if item.deleted_at or item.project_id not in projects:
         raise RunConflict("Project changed during native authorization.")
     item.project = projects[item.project_id]
     current.item = item
     verify_active(current, claim_token, allow_cancellation=reporting)
     native_policy(current)
+    if document is None:
+        document = configuration_document(run.runner)
     return current, document
 
 
+def validate_claimed_fork(run, fork):
+    selection = run.configuration_snapshot.get("fork")
+    if selection is None and fork is None:
+        return
+    if (
+        selection is None
+        or fork is None
+        or fork["repository"].lower() != selection["repository"].lower()
+        or (
+            (selection["repository_id"], selection["owner_id"]) != (None, None)
+            and any(
+                fork[key] != selection[key] for key in ("repository_id", "owner_id")
+            )
+        )
+    ):
+        raise RunConflict("Native context differs from the claimed GitHub fork.")
+
+
+def authorize_fork(run, document=None):
+    if run.configuration_snapshot.get("execution_kind") != "native":
+        return
+    project = run.item.project
+    if document is not None and any(
+        entry["project_id"] == project.pk
+        and any(error["code"] == "invalid_fork" for error in entry["errors"])
+        for entry in document["projects"]
+    ):
+        raise RunConflict("The current GitHub fork or its identity is invalid.")
+    try:
+        current = project_fork(project)
+    except ValidationError:
+        raise RunConflict(
+            "The current GitHub fork or its identity is invalid."
+        ) from None
+    if (
+        run.configuration_snapshot.get("project_id", project.pk) != project.pk
+        or run.configuration_snapshot.get("fork_authority_version", 0)
+        != project.github_fork_authority_version
+    ):
+        raise RunConflict(
+            "Publication project or GitHub fork changed; retry explicitly."
+        )
+    selection = run.configuration_snapshot.get("fork")
+    if selection is not None and run.context_reference:
+        fork = latest_context(run).document["repository"].get("fork")
+        # The first verified context binds IDs while leaving the claim snapshot immutable.
+        selection = {**fork, "repository": selection["repository"]}
+    if current != selection:
+        raise RunConflict(
+            "GitHub fork selection or identity changed; retry explicitly."
+        )
+
+
+def pin_context_fork(run, fork):
+    if fork is None or run.item.project.github_fork_repository_id is not None:
+        return
+    # Called only after validating the trusted context under the live project lock.
+    Project.objects.filter(pk=run.item.project_id).update(
+        github_fork_repository_id=fork["repository_id"],
+        github_fork_owner_id=fork["owner_id"],
+    )
+
+
 def authorize(run, document=None):
+    if is_review_run(run):
+        raise RunConflict("Private reviews cannot start coding or publication.")
+    if is_analysis_run(run):
+        raise RunConflict("Private analysis cannot start coding or publication.")
     policy = native_policy(run)
     document = document or configuration_document(run.runner)
     if run.configuration_snapshot.get("runner_configuration_id", 1) != document.get(
@@ -151,7 +239,12 @@ def authorize(run, document=None):
         ),
         None,
     )
-    if project is None or project["errors"]:
+    if (
+        project is None
+        or project["errors"]
+        or (project.get("review_prs") or project.get("analyze_project"))
+        and not project.get("fix_issues")
+    ):
         raise RunConflict("Native project configuration is unavailable.")
     if (
         project["project_id"] != run.configuration_snapshot["project_id"]
@@ -160,6 +253,7 @@ def authorize(run, document=None):
         raise RunConflict(
             "Native project or execution policy changed; retry explicitly."
         )
+    authorize_fork(run)
     effective = run.configuration_snapshot["effective"]
     current = project["effective"]
     for key in (
@@ -190,7 +284,17 @@ def authorize(run, document=None):
             raise RunConflict(
                 "Native selected credential changed or was revoked; retry explicitly."
             )
-    reason = source_wait_reason(run.item)
+    followup = run.configuration_snapshot.get("followup")
+    if followup:
+        from .followup_services import authorize_followup
+
+        authorize_followup(
+            run.item,
+            followup,
+            run=run,
+            configuration={**project, "credential_references": document["credentials"]},
+        )
+    reason = source_wait_reason(run.item, run=run)
     if reason:
         raise RunConflict(reason)
     frozen = run.source_snapshot
@@ -206,6 +310,7 @@ def authorize(run, document=None):
         raise RunConflict("Issue instructions changed; retry explicitly.")
     if (
         not registered(run)
+        and not followup
         and run.item.source == "github"
         and (
             run.item.issue_revision != frozen.get("revision")
@@ -219,30 +324,83 @@ def authorize(run, document=None):
 
 
 @transaction.atomic
-def candidates(runner):
+def candidates(
+    runner, *, manual_only=False, include_reviews=False, include_analysis=False
+):
+    from .followup_services import followup_wait_reason
+
     lock_controller(runner)
     document = configuration_document(runner)
-    if not document["global"]["enabled"] or document["global"]["paused"]:
-        return {
-            "schema_version": 1,
-            "configuration_revision": document["revision"],
-            "project_ids": [],
-        }
-    valid = {
-        entry["project_id"] for entry in document["projects"] if not entry["errors"]
-    }
-    project_ids = sorted(
-        set(
-            claimable_items()
-            .filter(project_id__in=valid)
-            .values_list("project_id", flat=True)
-        )
-    )
-    return {
+    response = {
         "schema_version": 1,
         "configuration_revision": document["revision"],
-        "project_ids": project_ids[:1000],
+        "project_ids": [],
     }
+    if include_reviews:
+        response["review_project_ids"] = []
+    if include_analysis:
+        response["analysis_project_ids"] = []
+    if not document["global"]["enabled"] or document["global"]["paused"]:
+        return response
+    valid = {
+        entry["project_id"]: entry
+        for entry in document["projects"]
+        if entry["native_dispatch_available"] and not entry["errors"]
+    }
+    review_projects = (
+        {
+            entry["project_id"]
+            for entry in document["projects"]
+            if entry["review_dispatch_available"]
+        }
+        if include_reviews
+        else set()
+    )
+    analysis_projects = (
+        {
+            entry["project_id"]
+            for entry in document["projects"]
+            if entry["analysis_dispatch_available"]
+        }
+        if include_analysis
+        else set()
+    )
+    eligible = claimable_items(
+        native=True,
+        project_ids=valid,
+        manual_only=manual_only,
+        review_project_ids=review_projects,
+        analysis_project_ids=analysis_projects,
+    )
+    project_ids = {}
+    review_project_ids = {}
+    analysis_project_ids = {}
+    for item in eligible.select_related("project").iterator():
+        if item.source == QueueItem.Source.PULL:
+            if len(review_project_ids) < 1000:
+                review_project_ids[item.project_id] = None
+            continue
+        if item.source == QueueItem.Source.ANALYSIS:
+            if len(analysis_project_ids) < 1000:
+                analysis_project_ids[item.project_id] = None
+            continue
+        if item.project_id in project_ids or len(project_ids) == 1000:
+            continue
+        if item.followup and followup_wait_reason(
+            item,
+            {
+                **valid[item.project_id],
+                "credential_references": document["credentials"],
+            },
+        ):
+            continue
+        project_ids[item.project_id] = None
+    response["project_ids"] = list(project_ids)
+    if include_reviews:
+        response["review_project_ids"] = list(review_project_ids)
+    if include_analysis:
+        response["analysis_project_ids"] = list(analysis_project_ids)
+    return response
 
 
 @transaction.atomic
@@ -253,6 +411,18 @@ def update_status(*, runner, run_id, claim_token, data):
     verify_active(run, claim_token, allow_cancellation=True)
     native_policy(run)
     value = contract.status_document(**data)
+    if is_review_run(run) and (
+        value["stage"] not in {"claimed", "review", "waiting"}
+        or value["repair_count"] != 0
+        or value["validation_status"] != "not_started"
+    ):
+        raise RunConflict(
+            "Private reviews cannot enter coding stages or count repair attempts."
+        )
+    if is_analysis_run(run):
+        from .analysis_evidence import validate_status
+
+        validate_status(run, value)
     value = redact_run_payload(run, value)
     contract.status_document(**value)
     previous = run.native_status
@@ -268,6 +438,8 @@ def update_status(*, runner, run_id, claim_token, data):
         "repair_count"
     ] > repair_limit(run.configuration_snapshot, native_policy(run).repair_limit):
         raise RunConflict("Native repair accounting cannot reset or exceed the policy.")
+    if run.configuration_snapshot.get("followup") and value["repair_count"]:
+        raise RunConflict("Publication follow-up cannot start a local repair attempt.")
     run.native_status = value
     run.heartbeat_at = timezone.now()
     run.stage = value["stage"]
@@ -296,6 +468,7 @@ def context(run, context_id, context_digest):
     if entry is None:
         raise RunConflict("Native context is not an owned immutable version.")
     contract.validate_context(entry.document)
+    validate_claimed_fork(run, entry.document["repository"].get("fork"))
     return entry
 
 
@@ -304,6 +477,7 @@ def latest_context(run):
     if entry is None:
         raise RunConflict("Save a native context before execution.")
     contract.validate_context(entry.document)
+    validate_claimed_fork(run, entry.document["repository"].get("fork"))
     return entry
 
 
@@ -317,6 +491,8 @@ def check_workspace(run, value, ctx, *, current_namespace=False):
     }
     if any(value[key] != entry for key, entry in expected.items()):
         raise RunConflict("Native workspace differs from the claimed repository/base.")
+    if value.get("fork") != source.get("fork"):
+        raise RunConflict("Native workspace differs from its inspected GitHub fork.")
     if value["base_revision"] != source["base_revision"]:
         raise RunConflict("Native workspace differs from its frozen base revision.")
     if current_namespace:
@@ -344,6 +520,14 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
     ] or document["account"] != selected_account(run):
         raise RunConflict("Native context differs from the frozen policy/account.")
     selected = document["repository"]
+    fork = selected.get("fork")
+    validate_claimed_fork(run, fork)
+    if run.context_reference and fork is not None:
+        previous_fork = latest_context(run).document["repository"].get("fork")
+        if fork != previous_fork:
+            raise RunConflict(
+                "Native context cannot replace its inspected GitHub fork."
+            )
     if (
         selected["base_revision"] != base_commit
         or selected["base_branch"] != resolved_base_branch
@@ -367,19 +551,42 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
         )
     if run.item.base_branch and resolved_base_branch != run.item.base_branch:
         raise RunConflict("Native context changed the frozen base branch.")
+    followup = run.configuration_snapshot.get("followup")
+    if followup:
+        pinned = followup["workspace"]
+        if (
+            base_commit != pinned["base_revision"]
+            or selected["base_tree_sha"] != pinned["tree_sha"]
+            or selected["branch"] != pinned["branch"]
+            or selected["base_branch"] != pinned["base_branch"]
+            or selected["repository_id"] != pinned["repository_id"]
+            or selected["repository_url"]
+            != f"https://github.com/{pinned['repository']}.git"
+            or fork != pinned.get("fork")
+            or registered(run)
+        ):
+            raise RunConflict(
+                "Follow-up context must preserve its pinned publication and tested tree."
+            )
     policy = native_policy(run)
     if document["validation_profile"]["profile_id"] != policy.validation_profile:
         raise RunConflict("Native context selected a different validation recipe.")
-    factory_enabled = (
-        run.configuration_snapshot["effective"].get("factory", {}).get("enabled")
-    )
-    if factory_enabled:
+    full_factory = factory_enabled(run.configuration_snapshot)
+    required_intake = intake_only(run)
+    if full_factory or required_intake:
         from .factory_native import context_binding
 
         context_binding(run, document)
     elif "factory" in document:
         raise RunConflict("Disabled factory execution cannot register role profiles.")
-    if registered(run):
+    has_dispatch = registered(run)
+    if "factory_generation" in document and not (full_factory and has_dispatch):
+        raise RunConflict(
+            "Only a dispatched factory context can claim a prior generation."
+        )
+    if has_dispatch:
+        if required_intake:
+            raise RunConflict("A dispatched issue intake context is immutable.")
         require_termination(run)
         previous = latest_context(run)
         for key in ("source", "policy_digest", "account", "validation_profile"):
@@ -387,12 +594,10 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
                 raise RunConflict(
                     "An active native attempt cannot rewrite frozen instructions/policy."
                 )
-        if factory_enabled:
+        if full_factory:
             from .factory_native import generation_binding
 
             generation_binding(run, document, previous)
-    elif "factory_generation" in document:
-        raise RunConflict("Initial factory context cannot claim a prior generation.")
     if not run.item.base_branch:
         QueueItem.objects.filter(pk=run.item_id, base_branch="").update(
             base_branch=resolved_base_branch
@@ -409,7 +614,7 @@ def validate_plan_binding(run, value, ctx):
         or document["context_digest"] != ctx.digest
     ):
         raise RunConflict("Native plan must reference the current immutable context.")
-    if "factory" in ctx.document:
+    if factory_enabled(run.configuration_snapshot):
         from .factory_native import plan_binding
 
         plan_binding(run, document, ctx)
@@ -417,6 +622,10 @@ def validate_plan_binding(run, value, ctx):
         raise RunConflict(
             "Ordinary native context cannot claim a factory specification."
         )
+    elif intake_only(run):
+        from .factory_native import intake_plan_binding
+
+        intake_plan_binding(run, document, ctx)
     elif document["acceptance_criteria"] != ctx.document["acceptance_criteria"]:
         raise RunConflict("Native plan must retain the frozen acceptance criteria.")
     return document
@@ -424,6 +633,16 @@ def validate_plan_binding(run, value, ctx):
 
 def all_intents(run):
     return list(run.evidence.filter(kind="native_intent"))
+
+
+def require_unused_operations(run, value):
+    existing = {
+        operation
+        for entry in all_intents(run)
+        for operation in contract.intent_operations(entry.payload)
+    }
+    if set(contract.intent_operations(value)) & existing:
+        raise RunConflict("Native operation identity was already registered.")
 
 
 def resolved(run):
@@ -518,6 +737,143 @@ def workspace_fact(run, operation_id, ctx):
     return entry
 
 
+def validate_publication_workspace(run, data, ctx, workspace):
+    from .factory_delivery import validate_factory_workspace
+
+    if contract.workspace_identity(data["workspace"]) != contract.workspace_identity(
+        workspace["workspace"]
+    ):
+        raise RunConflict("Native publication differs from its inspected commit.")
+    check_workspace(run, data["workspace"], ctx, current_namespace=True)
+    validate_followup_push(run, data)
+    if (
+        workspace["workspace"]["tree_sha"]
+        == ctx.document["repository"]["base_tree_sha"]
+    ):
+        raise RunConflict("No-change native work cannot publish an empty commit.")
+    passing_workspace_validation(run, ctx, data["workspace_id"], workspace)
+    validate_factory_workspace(run, data["workspace"], ctx)
+
+
+def validate_followup_push(run, data):
+    followup = run.configuration_snapshot.get("followup")
+    if not followup:
+        return
+    pinned = followup["workspace"]
+    current = data["workspace"]
+    if (
+        data["stage"] != "push"
+        or any(
+            current[key] != pinned[key]
+            for key in (
+                "repository_id",
+                "repository",
+                "branch",
+                "base_branch",
+                "base_revision",
+            )
+        )
+        or current.get("fork") != pinned.get("fork")
+        or current["tree_sha"] == pinned["tree_sha"]
+        or current["commit_sha"] == pinned["commit_sha"]
+    ):
+        raise RunConflict(
+            "Follow-up publication requires one new tested commit on the original pull request branch."
+        )
+
+
+def passing_workspace_validation(run, ctx, workspace_id, workspace):
+    passed = run.evidence.filter(kind="native_validation").last()
+    if (
+        passed is None
+        or passed.payload["state"] != "passed"
+        or passed.payload["tree_sha"] != workspace["workspace"]["tree_sha"]
+        or passed.payload["source_digest"] != workspace["source_digest"]
+    ):
+        raise RunConflict("Independent validation must pass before publication.")
+    intent = saved(run, passed.payload["intent_id"], "native_intent").payload
+    if (
+        intent["kind"] != "validation"
+        or intent["context_id"] != str(ctx.pk)
+        or intent["context_digest"] != ctx.digest
+        or intent["data"]["workspace_id"] != workspace_id
+        or intent["attempt"] != workspace["attempt"]
+    ):
+        raise RunConflict(
+            "Passing validation differs from the inspected workspace/context."
+        )
+    validation_profile_binding(run, passed.payload, workspace, ctx)
+    return passed.payload
+
+
+@checked
+def pending_publication(run, operation_id):
+    authorize_fork(run)
+    intent = saved(run, operation_id, "native_intent").payload
+    if intent["kind"] != "delivery" or str(operation_id) in resolved(run)[1]:
+        raise RunConflict(
+            "Publication refresh requires an unresolved owned delivery intent."
+        )
+    ctx = context(run, intent["context_id"], intent["context_digest"])
+    if str(ctx.pk) != run.context_reference:
+        raise RunConflict("Native publication requires the current context.")
+    data = intent["data"]
+    workspace = workspace_fact(run, data["workspace_id"], ctx).payload
+    validate_publication_workspace(run, data, ctx, workspace)
+    return data
+
+
+def authorize_delivery(run, data):
+    from .publication_services import enforce_publication_capacity, owned_pull_number
+
+    if run.item.source == QueueItem.Source.GITHUB:
+        revisions = {run.source_snapshot.get("revision")}
+        if run.configuration_snapshot.get("followup"):
+            revisions.add(normalized_issue_revision(run.source_snapshot))
+        if run.item.issue_revision not in revisions:
+            raise RunConflict("Issue source changed after claim; retry explicitly.")
+        owned_pull = owned_pull_number(run, data)
+        reason = issue_work_wait_reason(run.item, owned_pull=owned_pull)
+        if reason:
+            raise RunConflict(reason)
+    enforce_publication_capacity(run, data)
+
+
+def authorize_pending_repository_grant(run, claim_token):
+    if run.configuration_snapshot.get("execution_kind") != "native":
+        return
+    followup = run.configuration_snapshot.get("followup")
+    intents = list(run.evidence.filter(kind="native_intent", payload__kind="delivery"))
+    if not intents and not followup:
+        return
+    _, terminal = resolved(run)
+    pending = next(
+        (entry for entry in intents if str(entry.operation_id) not in terminal), None
+    )
+    if pending is not None or followup:
+        run, document = lock_scope(run, claim_token)
+        authorize(run, document)
+    if pending is None and followup and run.item.source == QueueItem.Source.GITHUB:
+        reason = issue_work_wait_reason(run.item, owned_pull=followup["pull_number"])
+        if reason:
+            raise RunConflict(reason)
+    if pending is not None:
+        data = pending_publication(run, pending.operation_id)
+        project = run.item.project
+        source = run.configuration_snapshot.get("source_policy", {})
+        frozen_owner = run.source_snapshot.get("repository_owner_id") or source.get(
+            "owner_id"
+        )
+        frozen_default = run.source_snapshot.get(
+            "repository_default_branch"
+        ) or source.get("default_branch")
+        if (frozen_owner and project.github_owner_id != frozen_owner) or (
+            frozen_default and project.github_default_branch != frozen_default
+        ):
+            raise RunConflict("Repository authority changed before publication.")
+        authorize_delivery(run, data)
+
+
 def failed_local_validation(run, workspace_id, attempt):
     intent = run.evidence.filter(
         kind="native_intent",
@@ -535,11 +891,16 @@ def failed_local_validation(run, workspace_id, attempt):
 
 def validation_profile_binding(run, value, workspace, ctx):
     selected = contract.profile_from_reference(value["profile"])
+    parent = contract.profile_from_reference(ctx.document["validation_profile"])
+    if (
+        selected.profile_id != parent.profile_id
+        or parent.profile_id != native_policy(run).validation_profile
+    ):
+        raise RunConflict("Validation must use the recipe frozen for this run.")
     if selected.dependency_digest != workspace["requirements_digest"]:
         raise RunConflict(
             "Validation image does not bind the committed candidate requirements."
         )
-    parent = contract.profile_from_reference(ctx.document["validation_profile"])
     proof = value.get("provenance")
     if selected.digest == parent.digest:
         if proof is not None:
@@ -547,6 +908,8 @@ def validation_profile_binding(run, value, workspace, ctx):
                 "The configured validation image cannot claim a derived build."
             )
         return None
+    if not parent.requires_dependencies:
+        raise RunConflict("This validation recipe cannot use a derived build.")
     from vibearr_executor.validation_profile import validate_dependency_provenance
 
     validate_dependency_provenance(proof, selected, parent=parent, run_id=str(run.pk))
@@ -592,22 +955,34 @@ def validate_intent_binding(run, value, operation_id=None):
     if plan is None and not before_plan:
         raise RunConflict("Save a native plan artifact before dispatch.")
     if plan is not None:
-        contract.validate_plan(plan.document)
+        if intake_only(run):
+            validate_plan_binding(run, plan.document, ctx)
+        else:
+            contract.validate_plan(plan.document)
     policy = authorize(run)
     if value["policy_digest"] != policy.digest or value["attempt"] > repair_limit(
         run.configuration_snapshot, policy.repair_limit
     ):
         raise RunConflict("Native dispatch exceeds its frozen policy/repair limit.")
     kind, data = value["kind"], value["data"]
-    factory_enabled = (
-        run.configuration_snapshot["effective"].get("factory", {}).get("enabled")
-    )
-    if kind == "agent" and (factory is not None or factory_enabled):
+    followup = run.configuration_snapshot.get("followup")
+    if followup and value["attempt"] != 0:
+        raise RunConflict("A publication follow-up permits a single build attempt.")
+    if kind == "agent" and check_competing_work(run):
+        reason = issue_work_wait_reason(
+            run.item, owned_pull=followup["pull_number"] if followup else None
+        )
+        if reason:
+            raise RunConflict(reason)
+    if kind == "agent" and (
+        factory is not None or factory_enabled(run.configuration_snapshot)
+    ):
         if factory is None:
             raise RunConflict("Factory dispatch requires a typed role intent.")
         from .factory_native import dispatch_binding
 
         dispatch_binding(run, value, ctx, policy)
+        require_unused_operations(run, value)
         require_prior_terminal(run)
         return
     if kind not in {"agent", "validation", "dependency", "delivery"}:
@@ -644,13 +1019,10 @@ def validate_intent_binding(run, value, operation_id=None):
             entry.payload["attempt"]
             for entry in all_intents(run)
             if entry.payload["kind"] == "agent"
+            and "factory" not in entry.payload["data"]
         ]
         expected_attempt = max(prior, default=-1) + 1
-        if value["attempt"] != expected_attempt or any(
-            entry.payload["kind"] == "agent"
-            and entry.payload["attempt"] == value["attempt"]
-            for entry in all_intents(run)
-        ):
+        if value["attempt"] != expected_attempt:
             raise RunConflict(
                 "Native agent attempts cannot skip or repeat an invocation."
             )
@@ -733,17 +1105,22 @@ def validate_intent_binding(run, value, operation_id=None):
                     "Dependency setup differs from its owned parent/source."
                 )
             profile = contract.profile_from_reference(data["validation_profile"])
+            if not profile.requires_dependencies:
+                raise RunConflict("This validation recipe cannot build dependencies.")
             deadline_and_limits(
                 run, data, profile.setup_profile().limits.__dict__, stage="validation"
             )
             if not set(data["network_hosts"]) <= set(policy.network_hosts):
                 raise RunConflict("Dependency setup requires forbidden network hosts.")
         else:
+            authorize_delivery(run, data)
             publications = [
                 entry.payload["data"]
                 for entry in all_intents(run)
                 if entry.payload["kind"] == "delivery"
             ]
+            if followup and publications:
+                raise RunConflict("Reconcile the existing follow-up push intent.")
             if any(
                 entry["publication_id"] != data["publication_id"]
                 for entry in publications
@@ -780,43 +1157,8 @@ def validate_intent_binding(run, value, operation_id=None):
                 raise RunConflict(
                     "Record the owned verified push before creating its pull request."
                 )
-            if contract.workspace_identity(
-                data["workspace"]
-            ) != contract.workspace_identity(workspace["workspace"]):
-                raise RunConflict(
-                    "Native publication differs from its inspected commit."
-                )
-            check_workspace(run, data["workspace"], ctx, current_namespace=True)
-            if (
-                workspace["workspace"]["tree_sha"]
-                == ctx.document["repository"]["base_tree_sha"]
-            ):
-                raise RunConflict(
-                    "No-change native work cannot publish an empty commit."
-                )
-            passed = (
-                run.evidence.filter(kind="native_validation", payload__state="passed")
-                .order_by("-pk")
-                .first()
-            )
-            if (
-                passed is None
-                or passed.payload["tree_sha"] != workspace["workspace"]["tree_sha"]
-                or passed.payload["source_digest"] != workspace["source_digest"]
-            ):
-                raise RunConflict(
-                    "Independent validation must pass before publication."
-                )
-            from .factory_delivery import validate_factory_workspace
-
-            validate_factory_workspace(run, data["workspace"], ctx)
-    existing = {
-        operation
-        for entry in all_intents(run)
-        for operation in contract.intent_operations(entry.payload)
-    }
-    if set(contract.intent_operations(value)) & existing:
-        raise RunConflict("Native operation identity was already registered.")
+            validate_publication_workspace(run, data, ctx, workspace)
+    require_unused_operations(run, value)
     require_prior_terminal(run, ready_build=ready_build)
 
 
@@ -899,6 +1241,14 @@ def validate_workspace_binding(run, value):
     if value["export_digest"] != result.payload["receipt"]["export_digest"]:
         raise RunConflict("Native workspace differs from the verified agent export.")
     check_workspace(run, value["workspace"], ctx)
+    profile = contract.profile_from_reference(ctx.document["validation_profile"])
+    if (
+        not profile.requires_dependencies
+        and value["requirements_digest"] != profile.dependency_digest
+    ):
+        raise RunConflict(
+            "Workspace dependency identity differs from its validation recipe."
+        )
     generation_attempt = ctx.document.get("factory_generation", {}).get("attempt", 0)
     if value["attempt"] != generation_attempt:
         previous = workspace_fact(run, intent["data"]["workspace_id"], ctx).payload
@@ -919,6 +1269,11 @@ def validate_validation_binding(run, value):
     for key in ("run_id", "tree_sha", "source_digest", "profile", "provenance"):
         if value[key] != data[key]:
             raise RunConflict("Validation result differs from its immutable intent.")
+    ctx = context(run, intent["context_id"], intent["context_digest"])
+    workspace = workspace_fact(run, data["workspace_id"], ctx).payload
+    validation_profile_binding(run, value, workspace, ctx)
+    if len(value["checks"]) != len(data["operations"]):
+        raise RunConflict("Validation result must cover every required command.")
     for check, operation in zip(value["checks"], data["operations"]):
         receipt = check["receipt"]
         manifest = operation["manifest"]
@@ -927,6 +1282,8 @@ def validate_validation_binding(run, value):
             check["id"] != operation["id"]
             or receipt["operation_id"] != manifest["operation_id"]
             or receipt["run_id"] != str(run.pk)
+            or receipt["execution_identity"]["binding_digest"]
+            != ctx.document["runtime_binding_digest"]
         ):
             raise RunConflict("Validation result belongs to another required command.")
         if (
@@ -937,13 +1294,15 @@ def validate_validation_binding(run, value):
 
 
 def validate_delivery_binding(run, value):
-    from .publication_services import workspace_entry
+    from .publication_services import owned_pull_number, workspace_entry
 
     workspace = workspace_entry(run, value["workspace_id"]).payload
     if contract.workspace_identity(
         workspace["workspace"]
     ) != contract.workspace_identity(value["workspace"]):
         raise RunConflict("Published ref differs from its owned workspace.")
+    followup = run.configuration_snapshot.get("followup")
+    stages = []
     for identity in value["intent_ids"]:
         intent = saved(run, identity, "native_intent").payload
         if (
@@ -956,6 +1315,29 @@ def validate_delivery_binding(run, value):
             intent["data"]["workspace"]
         ) != contract.workspace_identity(value["workspace"]):
             raise RunConflict("Publication fact changed the expected commit.")
+        if value["workspace"].get("fork") is not None and (
+            intent["data"]["workspace"]["repository"]
+            != value["workspace"]["repository"]
+        ):
+            raise RunConflict(
+                "Publication fact changed its intended upstream repository."
+            )
+        if followup:
+            validate_followup_push(
+                run, {**intent["data"], "workspace": value["workspace"]}
+            )
+        stages.append(intent["data"]["stage"])
+    expected_stages = (
+        ["create_pr", "push"] if value["pull_request"] and not followup else ["push"]
+    )
+    if sorted(stages) != expected_stages:
+        raise RunConflict(
+            "Publication fact does not cover the exact owned delivery stages."
+        )
+    if value["pull_request"] is not None:
+        prior_number = owned_pull_number(run, value)
+        if prior_number is not None and value["pull_request"]["number"] != prior_number:
+            raise RunConflict("Publication fact cannot replace its owned pull request.")
 
 
 def validate_termination_binding(run, value):
@@ -1054,15 +1436,35 @@ def require_termination(run):
 def bind_artifact(run, claim_token, kind, value, operation_id=None):
     contract.validate_native_artifact(kind, value)
     run, document = lock_scope(run, claim_token, reporting=kind != "native_intent")
-    if kind == "native_intent":
+    if is_analysis_run(run):
+        from .analysis_evidence import bind_artifact as bind_analysis_artifact
+
+        bind_analysis_artifact(run, document, kind, value)
+    elif is_review_run(run):
+        from .review_evidence import bind_agent, bind_intent, bind_termination
+
+        if kind == "native_intent":
+            bind_intent(run, document, value)
+        elif kind == "native_agent":
+            bind_agent(run, value)
+        elif kind == "native_termination":
+            bind_termination(run, value)
+        else:
+            raise RunConflict(
+                "Private reviews accept only reviewer operation evidence."
+            )
+    elif kind == "native_intent":
         from .factory_delivery import validate_delivery_policy
 
         validate_delivery_policy(run, value)
         authorize(run, document)
         validate_intent_binding(run, value, operation_id)
     elif kind == "native_agent":
+        if "report_digest" in value:
+            raise RunConflict("Only private workflows can bind a report digest.")
         validate_agent_binding(run, value)
     elif kind == "native_workspace":
+        authorize_fork(run, document)
         validate_workspace_binding(run, value)
     elif kind == "native_validation":
         validate_validation_binding(run, value)
@@ -1130,20 +1532,10 @@ def validate_delivery(run, value):
     }
     if value["runtime"] != expected_runtime:
         raise RunConflict("Native delivery runtime differs from its protected session.")
-    validation = next(
-        (
-            entry
-            for entry in run.evidence.filter(
-                kind="native_validation", payload__state="passed"
-            ).order_by("-pk")
-            if entry.payload["tree_sha"] == value["workspace"]["tree_sha"]
-            and entry.payload["source_digest"] == workspace.payload["source_digest"]
-        ),
-        None,
+    validation = passing_workspace_validation(
+        run, ctx, str(workspace.operation_id), workspace.payload
     )
-    if validation is None or value["validation"] != contract.validation_evidence(
-        validation.payload
-    ):
+    if value["validation"] != contract.validation_evidence(validation):
         raise RunConflict(
             "Native delivery lacks exact required committed-tree validation."
         )

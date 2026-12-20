@@ -6,6 +6,8 @@ from pathlib import Path
 from .contracts import Limits, Profile, Rejected, canonical, digest
 
 PROFILE_ID = "vibearr-python312-v1"
+STDLIB_PROFILE_ID = "python312-unittest-v1"
+STDLIB_DEPENDENCY_DIGEST = digest(b"python312-unittest-v1\0stdlib-only")
 CHECK_IDS = (
     "black",
     "ruff",
@@ -23,6 +25,13 @@ TASK_ARGV = (
     "-m",
     "vibearr_executor.validation_task",
 )
+STDLIB_ARGV = (
+    "/usr/local/bin/python3.12",
+    "-I",
+    "-S",
+    "-B",
+    "/opt/executor/vibearr_executor/validation_unittest.py",
+)
 BUILD_ARGV = (
     "/usr/local/bin/python3.12",
     "-I",
@@ -33,15 +42,19 @@ PACKAGE_HOSTS = ("pypi.org", "files.pythonhosted.org")
 VALIDATION_LIMITS = Limits(cpu=2, memory_mb=4096, pids=128, workspace_mb=2048)
 
 
-def recipe_digest() -> str:
+def recipe_digest(profile_id: str = PROFILE_ID) -> str:
     root = Path(__file__).parent
     files = (
-        "validation_profile.py",
-        "validation_task.py",
-        "validation_app.py",
-        "validation_black.toml",
-        "validation_ruff.toml",
-        "validation_mypy.ini",
+        ("validation_profile.py", "validation_unittest.py")
+        if profile_id == STDLIB_PROFILE_ID
+        else (
+            "validation_profile.py",
+            "validation_task.py",
+            "validation_app.py",
+            "validation_black.toml",
+            "validation_ruff.toml",
+            "validation_mypy.ini",
+        )
     )
     return digest(
         b"".join(name.encode() + b"\0" + (root / name).read_bytes() for name in files)
@@ -59,32 +72,57 @@ class ValidationProfile:
     def __post_init__(self):
         from .contracts import sha256
 
-        sha256(self.dependency_digest)
-        if not isinstance(
-            self.database_image, str
-        ) or not self.database_image.startswith("sha256:"):
-            raise Rejected(
-                "Trusted validation requires a pinned disposable PostgreSQL image."
-            )
-        sha256(self.database_image[7:])
         if (
-            self.profile_id != PROFILE_ID
+            self.profile_id not in (PROFILE_ID, STDLIB_PROFILE_ID)
             or type(self.version) is not int
             or self.version != 1
         ):
             raise Rejected("Unsupported trusted validation profile.")
+        sha256(self.dependency_digest)
+        if self.requires_dependencies:
+            if not isinstance(
+                self.database_image, str
+            ) or not self.database_image.startswith("sha256:"):
+                raise Rejected(
+                    "Trusted validation requires a pinned disposable PostgreSQL image."
+                )
+            sha256(self.database_image[7:])
+        elif (
+            self.database_image != ""
+            or self.dependency_digest != STDLIB_DEPENDENCY_DIGEST
+        ):
+            raise Rejected(
+                "Standard-library validation requires the installed dependency-free recipe."
+            )
         self.executor_profiles()
+
+    def for_recipe(self, profile_id: str) -> "ValidationProfile":
+        if profile_id == self.profile_id:
+            return self
+        if self.profile_id == PROFILE_ID and profile_id == STDLIB_PROFILE_ID:
+            return ValidationProfile(
+                self.image, "", STDLIB_DEPENDENCY_DIGEST, STDLIB_PROFILE_ID
+            )
+        raise Rejected("The selected validation recipe is not installed.")
+
+    @property
+    def check_ids(self) -> tuple[str, ...]:
+        return CHECK_IDS if self.requires_dependencies else ("unittest",)
+
+    @property
+    def requires_dependencies(self) -> bool:
+        return self.profile_id == PROFILE_ID
 
     def data(self) -> dict:
         return {
             "schema_version": 1,
             "profile_id": self.profile_id,
             "version": self.version,
-            "recipe_digest": recipe_digest(),
+            "recipe_digest": recipe_digest(self.profile_id),
             "image": self.image,
             "database_image": self.database_image,
             "dependency_digest": self.dependency_digest,
-            "required_checks": list(CHECK_IDS),
+            "required_checks": list(self.check_ids),
             "executor_profiles": [
                 profile.data() for profile in self.executor_profiles()
             ],
@@ -116,7 +154,7 @@ class ValidationProfile:
 
     def executor_profiles(self) -> list[Profile]:
         profiles = []
-        for check_id in CHECK_IDS:
+        for check_id in self.check_ids:
             database = (
                 self.database_image
                 if check_id in {"migrations", "system", "django", "mypy"}
@@ -129,7 +167,11 @@ class ValidationProfile:
                         "version": self.version,
                         "image": self.image,
                         "phase": "validation",
-                        "argv": [*TASK_ARGV, check_id],
+                        "argv": (
+                            [*TASK_ARGV, check_id]
+                            if self.requires_dependencies
+                            else list(STDLIB_ARGV)
+                        ),
                         "limits": VALIDATION_LIMITS.__dict__,
                         "network_hosts": [],
                         "backend_secret_env": "",
@@ -140,6 +182,8 @@ class ValidationProfile:
         return profiles
 
     def setup_profile(self) -> Profile:
+        if not self.requires_dependencies:
+            raise Rejected("Standard-library validation has no dependency setup.")
         return Profile.parse(
             {
                 "profile_id": f"{self.profile_id}.dependencies",

@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}{{ run.item.title }} · History{% endblock %}
+{% block history_current %} aria-current="page"{% endblock %}
+{% block heading %}
+<section class="page-heading"><div><h1>{{ run.item.title }}</h1><p class="subtitle">Private review{% if run.review.project_name %} · {{ run.review.project_name }}{% endif %}</p></div><a class="button-filter" href="{% url 'runner_plan_history' %}">Back to History</a></section>
+{% endblock %}
+{% block content %}
+<section class="panel plan-section">
+  <h2>{% include "runner_control/_review_outcome.html" %}</h2>
+  <p>{{ run.runner.name }} · Started {{ run.created_at }}{% if run.finished_at %} · Finished {{ run.finished_at }}{% endif %}</p>
+  {% if run.review.url %}<p><a href="{{ run.review.url }}" target="_blank" rel="noopener noreferrer">View upstream pull request {% include "_icon.html" with name="external" %}</a></p>{% endif %}
+  {% if run.review.head_sha and run.review.base_sha %}<dl class="run-facts"><div><dt>Base commit</dt><dd><code>{{ run.review.base_sha }}</code></dd></div><div><dt>Head commit</dt><dd><code>{{ run.review.head_sha }}</code></dd></div></dl>{% endif %}
+  {% if run.wait_reason %}<p role="status">{{ run.wait_reason }}</p>{% endif %}
+  {% if run.error_summary %}<p class="field-error" role="status">{{ run.error_summary }}</p>{% endif %}
+  {% if run.state == 'active' %}
+    {% if run.cancellation_requested_at %}<p role="status">Cancellation requested. {% if run.cancellation_confirmed_at %}Termination confirmed.{% else %}Waiting for termination confirmation.{% endif %}</p>
+    {% else %}<form method="post" class="operator-action" action="{% url 'runner_operator_cancel' run.pk %}">{% csrf_token %}<label for="cancel-reason">Cancellation reason</label><input id="cancel-reason" name="reason" maxlength="2000" required value="Operator requested cancellation"><button class="button-filter" type="submit">Request cancellation</button></form>{% endif %}
+  {% elif retry_review %}
+    <form method="post" class="operator-action" action="{% url 'runner_operator_retry' run.pk %}">{% csrf_token %}<button class="button-filter" type="submit" aria-describedby="retry-review-detail">Retry review</button></form>
+    <p class="field-hint" id="retry-review-detail">A new attempt uses the project’s current GitHub feedback setting.</p>
+  {% endif %}
+</section>
+{% if feedback %}
+<section class="panel plan-section" data-review-feedback aria-labelledby="review-feedback-heading">
+  <h2 id="review-feedback-heading">GitHub feedback</h2>
+  <p><strong>{{ feedback.label }}</strong>{% if feedback.review_id %} · {% if run.review.url %}<a href="{{ run.review.url }}#pullrequestreview-{{ feedback.review_id|stringformat:'d' }}" target="_blank" rel="noopener noreferrer">Review #{{ feedback.review_id|stringformat:"d" }} {% include "_icon.html" with name="external" %}</a>{% else %}Review #{{ feedback.review_id|stringformat:"d" }}{% endif %}{% endif %}</p>
+  {% if feedback.detail %}<p>{{ feedback.detail }}</p>{% endif %}
+</section>
+{% endif %}
+{% for finding in run.review.report.findings %}
+<section class="panel plan-section">
+  <h2><code>{{ finding.path }}:{{ finding.line }}</code></h2>
+  {% if finding.sensitive %}<p class="field-hint">Sensitive finding</p>{% endif %}
+  <p>{{ finding.impact }}</p>
+  <h3>Evidence</h3>
+  <p>{{ finding.evidence }}</p>
+</section>
+{% endfor %}
+{% endblock %}
