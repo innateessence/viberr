@@ -41,8 +41,11 @@ use the project rows to pause or resume monitoring, review the last successful
 sync, and open pending work. Select a separate GitHub issue-import credential
 and configure runner repository and issue credentials and schedules. Manual
 issue sync queues a durable job and shows its latest result in **Queue** at
-`/queue/`. The scheduler uses configured intervals, leases, idempotent imports
-and retry delays, independently of coding execution.
+`/queue/`. New settings use a 15-minute GitHub sync interval. Upgrades keep
+the saved interval, including 60 seconds. The scheduler wakes every five seconds
+between cycles and queues automatic imports when the interval is due and a
+monitored project is ready. It uses leases, idempotent imports and retry delays
+independently of coding execution.
 
 ## Subscription login
 

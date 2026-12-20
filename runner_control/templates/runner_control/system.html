@@ -14,7 +14,7 @@
   </section>
   <section class="panel plan-section"><h2>Connections and discovery</h2>
     <p>{{ connection_count }} saved, unrevoked connection{{ connection_count|pluralize }}. Connectivity has not been tested by this page.</p>
-    <p>GitHub sync interval · {{ sync.auto_sync_interval_seconds|default:"60" }} seconds</p>
+    <p>GitHub sync interval · {{ sync.auto_sync_interval_seconds }} seconds</p>
     <p>Last successful sync: {{ sync.last_auto_sync_success_at|default:"Not reported" }}</p>
     <div class="inline-actions"><a href="{% url 'credential_list' %}">Manage connections</a><a href="{% url 'project_list' %}">Project policy and backend</a><a href="{% url 'api_settings' %}">Import settings</a></div>
   </section>

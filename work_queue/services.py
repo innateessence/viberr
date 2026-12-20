@@ -58,8 +58,8 @@ ISSUE_LABEL_REASONS = (
 )
 
 
-def claim_auto_sync(saved):
-    now = timezone.now()
+def claim_auto_sync(saved, *, now=None):
+    now = now or timezone.now()
     cutoff = now - timedelta(seconds=saved.auto_sync_interval_seconds)
     due = Q(last_auto_sync_at__isnull=True) | Q(last_auto_sync_at__lte=cutoff)
     matching = APISettings.objects.filter(pk=saved.pk).filter(due)
