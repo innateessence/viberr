@@ -1,6 +1,7 @@
 (() => {
   const backend = document.querySelector("[data-model-backend]");
   const models = document.getElementById("runner-claude-models");
+  const connection = document.querySelector("[data-model-connection]");
   const choices = Array.from(models.options);
   const customValue = "__custom__";
 
@@ -15,8 +16,17 @@
     input.before(select);
 
     let customModel = "";
-    function updateChoices() {
-      const matching = choices.filter((option) => !backend.value || option.dataset.backend === backend.value);
+    let catalogModel = "";
+    function updateChoices(initial = false) {
+      const matching = choices.filter((option) =>
+        (!backend.value || option.dataset.backend === backend.value) &&
+        (!option.dataset.connection || option.dataset.connection === connection.value)
+      );
+      const selected = matching.find((option) => option.value === input.value);
+      if (catalogModel && !selected) input.value = "";
+      if (initial || catalogModel) {
+        catalogModel = selected?.dataset.connection ? selected.value : "";
+      }
       select.replaceChildren(
         new Option(input.dataset.modelBlank, ""),
         ...matching.map((option) => new Option(option.value, option.value)),
@@ -32,11 +42,15 @@
       if (!input.hidden) customModel = input.value;
       const usesCustomModel = select.value === customValue;
       input.value = usesCustomModel ? customModel : select.value;
+      catalogModel = choices.some((option) =>
+        option.dataset.connection === connection.value && option.value === select.value
+      ) ? select.value : "";
       input.hidden = !usesCustomModel;
       if (usesCustomModel) input.focus();
     });
 
-    backend.addEventListener("change", updateChoices);
-    updateChoices();
+    backend.addEventListener("change", () => updateChoices());
+    connection.addEventListener("change", () => updateChoices());
+    updateChoices(true);
   }
 })();

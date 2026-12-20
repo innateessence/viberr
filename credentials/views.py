@@ -10,7 +10,9 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_http_methods
 
+from .connection_views import connection_context
 from .forms import APISettingsForm, CredentialForm
+from .connection_presentation import present_connection_form, present_connection_labels
 from .models import APISettings, Credential
 
 logger = logging.getLogger(__name__)
@@ -50,8 +52,23 @@ def credential_list(request):
         logger.info("Credential %s created.", saved.pk)
         messages.success(request, "Connection saved.")
         return redirect("credential_list")
-    credentials = Credential.objects.defer("encrypted_payload")
-    context = {"form": form, "credentials": credentials}
+    credentials = list(Credential.objects.defer("encrypted_payload"))
+    names = present_connection_labels(
+        [credential.name for credential in credentials],
+        [f"Connection #{credential.pk}" for credential in credentials],
+    )
+    rows = [
+        {
+            "pk": credential.pk,
+            "safe_name": name,
+            "provider": credential.provider,
+            "provider_display": credential.get_provider_display(),
+            "kind": credential.kind,
+            "revoked_at": credential.revoked_at,
+        }
+        for credential, name in zip(credentials, names)
+    ]
+    context = {"form": present_connection_form(form), "credentials": rows}
     return render(request, "credentials/index.html", context)
 
 
@@ -61,7 +78,9 @@ def credential_list(request):
 def credential_edit(request, credential_id):
     credential = get_object_or_404(Credential, pk=credential_id)
     form = CredentialForm(
-        request.POST if request.method == "POST" else None, instance=credential
+        request.POST if request.method == "POST" else None,
+        instance=credential,
+        fixed_type=True,
     )
     if request.method == "POST" and form.is_valid():
         saved = form.save()
@@ -71,8 +90,15 @@ def credential_edit(request, credential_id):
             "Connection updated. Active runs use the current secret on their next retrieval.",
         )
         return redirect("credential_list")
+    if form.is_bound:
+        credential = get_object_or_404(Credential, pk=credential_id)
     return render(
-        request, "credentials/edit.html", {"form": form, "credential": credential}
+        request,
+        "credentials/edit.html",
+        {
+            **connection_context(request, credential),
+            "form": present_connection_form(form),
+        },
     )
 
 

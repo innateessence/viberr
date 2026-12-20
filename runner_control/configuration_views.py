@@ -6,6 +6,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods
 
 from vibearr_runner.policy import PolicyError
+from credentials.connection_scopes import ollama_model_choices
 
 from .configuration import configuration_for_settings, runner_settings
 from .deletion import lock_configuration
@@ -127,8 +128,11 @@ def edit(request, settings_id=None):
             if saved.identity_id
             else evidence.none()
         )
+    ollama_models, ollama_catalog_hidden = ollama_model_choices(request.session)
     context = {
         "settings_id": saved.pk,
+        "ollama_models": ollama_models,
+        "ollama_catalog_hidden": ollama_catalog_hidden,
         "runner_form": form,
         "runner_form_unavailable": form_presentation_error(form, configuration),
         "runner_configuration": present_configuration(configuration),

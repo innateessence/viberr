@@ -37,6 +37,11 @@ class SecretTextarea(forms.Textarea):
         return super().get_context(name, None, attrs)
 
 
+class SecretOriginInput(forms.TextInput):
+    def get_context(self, name, value, attrs):
+        return super().get_context(name, None, attrs)
+
+
 class CredentialForm(forms.ModelForm):
     secret = forms.CharField(
         required=False,
@@ -49,6 +54,13 @@ class CredentialForm(forms.ModelForm):
     connection_endpoint = forms.CharField(
         required=False,
         label="Ollama endpoint",
+        widget=SecretOriginInput(
+            attrs={
+                "autocomplete": "off",
+                "spellcheck": "false",
+                "placeholder": "http://ollama.example:11434",
+            }
+        ),
         help_text="Your external Ollama HTTP(S) origin and port. Vibearr does not provide Ollama or download models.",
     )
 
@@ -62,13 +74,17 @@ class CredentialForm(forms.ModelForm):
             )
         }
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, fixed_type=False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fixed_type = fixed_type
         for name, field in self.fields.items():
             field.widget.attrs["aria-describedby"] = (
                 f"id_{name}_helptext" if field.help_text else ""
             )
         if self.instance.pk:
+            if self.fixed_type:
+                self.fields["provider"].disabled = True
+                self.fields["kind"].disabled = True
             return
         self.fields["kind"].initial = Credential.Kind.TOKEN
         secret = self.fields["secret"]
@@ -79,6 +95,15 @@ class CredentialForm(forms.ModelForm):
     @sensitive_variables()
     def clean(self):
         data = super().clean()
+        if self.fixed_type:
+            for field in ("provider", "kind"):
+                current = getattr(self.instance, field)
+                if self.data.get(field, current) != current:
+                    self.add_error(
+                        field, "Create a new connection to change the provider or type."
+                    )
+            if self.errors:
+                return data
         if data.get("kind") == "login":
             if data.get("provider") not in {"codex", "claude"}:
                 self.add_error(

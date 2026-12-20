@@ -86,6 +86,9 @@ class RunnerSettingsForm(forms.ModelForm):
             "An assigned budget replaces the legacy single usage reserve below."
         )
         self.fields["implementation_backend"].widget.attrs["data-model-backend"] = ""
+        self.fields["implementation_credential"].widget.attrs[
+            "data-model-connection"
+        ] = ""
         self.fields["implementation_credential"].queryset = Credential.objects.filter(
             provider__in=BACKENDS
         ).defer("encrypted_payload")

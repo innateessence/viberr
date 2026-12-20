@@ -27,7 +27,10 @@ def external_endpoint(value):
         or any(char.isspace() for char in value)
     ):
         raise ValueError("Enter an external Ollama HTTP(S) URL.")
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        raise ValueError("Enter a valid external Ollama HTTP(S) URL.") from None
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.hostname
@@ -40,7 +43,11 @@ def external_endpoint(value):
         raise ValueError(
             "Use an external Ollama origin without credentials, query or fragment."
         )
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Enter a valid Ollama port from 1 through 65535.") from None
+    port = (443 if parsed.scheme == "https" else 80) if port is None else port
     if not 1 <= port <= 65535 or parsed.hostname in {
         "app",
         "postgres",

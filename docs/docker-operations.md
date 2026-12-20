@@ -49,9 +49,9 @@ independently of coding execution.
 
 ## Subscription login
 
-In **Connections**, add a connection with provider **Codex** or **Claude Code** and type **Runner
-subscription login**, leaving the secret blank. Save it, open its edit page, and
-use the displayed command with that credential's actual ID:
+In **Connections**, choose **Codex** or **Claude Code** as the provider. Save the
+subscription reference, open **Manage**, and expand **Subscription setup in
+Docker** to find the command for the connection's credential ID:
 
 ```sh
 docker compose exec runner python -I -m vibearr_executor.managed_login login codex --credential-id 12
@@ -70,9 +70,9 @@ provider/credential directories. Tasks receive a selected copy in an ephemeral
 home. After confirmed termination, refreshed login material is retained for the
 next task. Credential files never become source or Git delivery artifacts.
 
-Select the saved login and model in the coding-runner configuration. Add explicit
-preflight grants for each selected credential through Django admin, or provision
-those exact IDs with the existing command:
+Select the saved login and model in **Code Runners**. Open each selected
+connection, choose the provisioned runner under **Runner preflight**, and click
+**Allow preflight**. The existing CLI can also provision those exact grants:
 
 ```sh
 docker compose run --rm app python manage.py docker_bootstrap_runner docker-runner --credential-id 12 --credential-id 13
@@ -90,11 +90,12 @@ draining in [Token Budgets](runner-settings.md) to use it on an existing budget.
 
 ## External Ollama for OpenCode
 
-In **Connections**, add an **OpenCode connection** using **External Ollama** and the
-origin of your server, for example `http://192.168.1.20:11434` or
-`https://ollama.example`. Select the installed model in runner settings, such as
-`qwen3-coder:30b`. The endpoint must be reachable from the runner's Docker network;
-container loopback is not an external server. No host-discovery alias is supplied.
+In **Connections**, choose **OpenCode** and enter your external Ollama origin,
+for example `http://192.168.1.20:11434` or `https://ollama.example`. Open the
+saved connection, click **Test connection**, then select the same connection
+and an installed model in **Code Runners**. The app must reach the origin for
+the check. The runner must reach the origin for execution. See the
+[Connections guide](connections.md).
 
 The endpoint is explicit operator configuration, never issue/repository input.
 URL credentials, query strings, metadata addresses, internal service names and

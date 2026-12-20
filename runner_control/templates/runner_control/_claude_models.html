@@ -6,7 +6,8 @@
   <option value="claude-opus-5-5" data-backend="claude"></option>
   <option value="claude-sonnet-5-5" data-backend="claude"></option>
   <option value="claude-haiku-5-5" data-backend="claude"></option>
-  <option value="qwen3-coder:30b" data-backend="opencode"></option>
+  {% if task_models %}{% for connection_id, model in ollama_models %}<option value="{{ model }}" data-backend="opencode" data-connection="{{ connection_id }}"></option>{% endfor %}{% else %}<option value="qwen3-coder:30b" data-backend="opencode"></option>{% endif %}
 </datalist>
+{% if ollama_catalog_hidden %}<p class="field-hint">Some Ollama model suggestions could not be displayed. Test the connection again or enter the model ID directly.</p>{% endif %}
 <p class="field-hint">Codex and Claude Code use subscriptions connected inside the runner. Select the provider model identifier. Execution requires a qualified worker and a verified account connection.</p>
-<p class="field-hint">OpenCode uses an installed model on the selected external Ollama server. Configure its endpoint on the Connections page. Vibearr does not host Ollama or download models. Usage reserves require verifiable allowance information.</p>
+<p class="field-hint">OpenCode uses an installed model on the selected external Ollama server. Test the server on the <a href="{% url 'credential_list' %}">Connections</a> page to list installed models here in this browser. Vibearr does not host Ollama or download models. Usage reserves require verifiable allowance information.</p>

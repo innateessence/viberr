@@ -1,8 +1,12 @@
+from datetime import timedelta
+
+from django.db.models import F
+from django.db.models.functions import Greatest, Now
 from django.db.models.deletion import ProtectedError
-from django.db.models.signals import pre_delete
+from django.db.models.signals import post_delete, post_save, pre_delete
 from django.dispatch import receiver
 
-from .models import Credential
+from .models import Credential, RunnerPreflightGrant
 from .references import snapshot_redaction_credential_ids
 
 
@@ -46,4 +50,13 @@ def protect_runner_selection(sender, instance, **kwargs):
         raise ProtectedError(
             "Credential is selected by a retained run configuration snapshot.",
             [instance],
+        )
+
+
+@receiver(post_save, sender=RunnerPreflightGrant)
+@receiver(post_delete, sender=RunnerPreflightGrant)
+def invalidate_preflight_forms(sender, instance, using, raw=False, **kwargs):
+    if not raw:
+        Credential.all_objects.using(using).filter(pk=instance.credential_id).update(
+            updated_at=Greatest(Now(), F("updated_at") + timedelta(microseconds=1))
         )

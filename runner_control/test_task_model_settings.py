@@ -121,9 +121,9 @@ class CodingRunnerTaskModelsViewTests(TestCase):
             ("gpt-6.2-sol", "codex"),
             ("gpt-6.3-astra", "codex"),
             ("claude-sonnet-5-5", "claude"),
-            ("qwen3-coder:30b", "opencode"),
         ):
             self.assertContains(response, f'value="{example}" data-backend="{backend}"')
+        self.assertNotContains(response, 'data-backend="opencode"')
         for field in ("implementation_model", "review_model", "analysis_model"):
             with self.subTest(field=field):
                 self.assertContains(response, f'name="runner-{field}"', count=1)

@@ -71,6 +71,41 @@ async def check_task_models(page):
         )
 
 
+async def check_ollama_model_switch(page):
+    async def catalog_fixture(route):
+        response = await route.fetch()
+        catalog = """
+for (const [id, model] of [["90001", "first:latest"], ["90002", "second:latest"]]) {
+  document.querySelector("[data-model-connection]").append(new Option(model, id));
+  const choice = new Option(model, model);
+  Object.assign(choice.dataset, {backend: "opencode", connection: id});
+  document.getElementById("runner-claude-models").append(choice);
+}
+"""
+        await route.fulfill(
+            status=response.status,
+            content_type="application/javascript",
+            body=catalog + (await response.text()),
+        )
+
+    await page.route(
+        "**/static/runner_control/model_choices.js", catalog_fixture, times=1
+    )
+    await page.reload(wait_until="networkidle")
+    await page.get_by_role("combobox", name="Provider", exact=True).select_option(
+        "opencode"
+    )
+    account = page.get_by_role("combobox", name="Provider credential", exact=True)
+    implementation = page.locator("#id_runner-implementation_model_choice")
+    await account.select_option("90001")
+    await implementation.select_option("first:latest")
+    await account.select_option("90002")
+    await expect(implementation).to_have_value("")
+    await expect(implementation.locator('option[value="second:latest"]')).to_have_count(
+        1
+    )
+
+
 async def check_schedule_ranges(page, name):
     await page.goto(BASE + "/schedules/", wait_until="networkidle")
     await page.get_by_role("link", name="Add schedule", exact=True).click()
@@ -220,12 +255,24 @@ async def check_configuration(page, name, folder, *, disposable):
     await page.goto(BASE + "/credentials/", wait_until="networkidle")
     await page.get_by_role("link", name="Add connection", exact=True).click()
     await page.locator("#id_provider").select_option("codex")
-    await page.locator("#id_kind").select_option("login")
+    await expect(page.locator("#id_kind")).to_have_value("login")
     await page.locator("#id_name").fill("ChatGPT subscription")
     await screenshot("subscription")
+    if disposable:
+        account_name = f"ChatGPT subscription {name} {uuid4().hex[:8]}"
+        await page.locator("#id_name").fill(account_name)
+        await page.get_by_role("button", name="Save connection", exact=True).click()
+        await page.get_by_role("link", name=f"Manage {account_name}").click()
+        await page.get_by_role("button", name="Test connection", exact=True).click()
+        await expect(
+            page.get_by_role("heading", name="Reference verified")
+        ).to_be_visible()
+        await expect(page.get_by_role("link", name="Open Codex usage")).to_be_visible()
+        await page.goto(BASE + "/credentials/", wait_until="networkidle")
+        await page.get_by_role("link", name="Add connection", exact=True).click()
 
     await page.locator("#id_provider").select_option("opencode")
-    await page.locator("#id_kind").select_option("connection")
+    await expect(page.locator("#id_kind")).to_have_value("connection")
     await page.locator("#id_name").fill("External Ollama")
     await page.locator("#id_connection_endpoint").fill("http://192.168.1.20:11434")
     await screenshot("external-ollama")
@@ -252,6 +299,7 @@ async def check_configuration(page, name, folder, *, disposable):
         has_text="Code runner settings saved."
     ).wait_for()
     await check_task_models(page)
+    await check_ollama_model_switch(page)
 
     await page.goto(BASE + "/token-budgets/", wait_until="networkidle")
     row = page.get_by_role("row").filter(has_text=budget_name)
