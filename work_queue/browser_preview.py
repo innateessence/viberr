@@ -1,6 +1,7 @@
 """Disposable fixtures for the Docker UI browser check; never use production data."""
 
 import os
+from uuid import uuid4, uuid5
 
 
 def main():
@@ -13,7 +14,7 @@ def main():
     from django.utils import timezone
     from projects.models import Project
     from work_queue.models import QueueItem
-    from runner_control.models import Run, RunnerIdentity
+    from runner_control.models import Run, RunEvidence, RunnerIdentity
 
     database = connection.settings_dict
     if database["NAME"] != "vibearr_ui" or database["HOST"] != "vibearr-ui-check-db":
@@ -73,6 +74,80 @@ def main():
         finished_at=timezone.now(),
         configuration_snapshot={"execution_kind": "native"},
         native_status={"validation_status": "passed", "repair_count": 0},
+    )
+    review_project = Project.objects.create(
+        name="Community player",
+        repository_url="https://github.com/example/player",
+        monitored=True,
+        review_prs=True,
+        github_repository_id=40,
+        github_owner_id=41,
+    )
+    revision = {
+        "repository_id": 40,
+        "repository_owner_id": 41,
+        "number": 17,
+        "pull_id": 42,
+        "base_ref": "main",
+        "base_sha": "a" * 40,
+        "head_sha": "b" * 40,
+        "head_ref": "patch",
+        "head_repository_id": 43,
+        "head_owner_id": 44,
+        "draft": False,
+    }
+    review = QueueItem.objects.create(
+        project=review_project,
+        source=QueueItem.Source.PULL,
+        title="Review PR #17",
+        pull_number=17,
+        github_repository_id=40,
+        status=QueueItem.Status.SUCCEEDED,
+        source_metadata=revision,
+        source_snapshot=revision,
+    )
+    run = Run.objects.create(
+        runner=runner,
+        item=review,
+        state=Run.State.COMPLETED,
+        stage=Run.Stage.FINISHED,
+        result_status=QueueItem.Status.SUCCEEDED,
+        native_outcome="reviewed",
+        finished_at=timezone.now(),
+        source_snapshot=revision,
+        configuration_snapshot={
+            "execution_kind": "native",
+            "project_id": review_project.pk,
+            "project_name": review_project.name,
+            "repository_url": review_project.repository_url,
+            "review": revision,
+            "source_policy": {"repository_id": 40, "owner_id": 41},
+        },
+    )
+    RunEvidence.objects.create(
+        run=run,
+        operation_id=uuid5(run.pk, "review_input"),
+        kind="review_input",
+        payload={
+            "source_digest": "f" * 64,
+            "lines": {"player/playlist.py": {"side": "right", "ranges": [[12, 12]]}},
+        },
+    )
+    RunEvidence.objects.create(
+        run=run,
+        operation_id=uuid4(),
+        kind="review_report",
+        payload={
+            "findings": [
+                {
+                    "path": "player/playlist.py",
+                    "line": 12,
+                    "impact": "An empty playlist crashes on import.",
+                    "evidence": "The first item is read before the list length is checked.",
+                    "sensitive": False,
+                }
+            ]
+        },
     )
     call_command("runserver", "0.0.0.0:8000", use_reloader=False)
 

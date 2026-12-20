@@ -1,8 +1,31 @@
 {% extends "base.html" %}
 {% block title %}History · vibearr{% endblock %}
 {% block history_current %} aria-current="page"{% endblock %}
-{% block heading %}<section class="page-heading"><div><h1>History</h1><p class="subtitle">Attempts, validation results and delivery outcomes.</p></div><a class="button-filter" href="{% url 'runner_activity' %}">{% include "_icon.html" with name="activity" %}Current activity</a></section>{% endblock %}
+{% block heading %}<section class="page-heading"><div><h1>History</h1><p class="subtitle">Issue selection, execution attempts, PR reviews and project analysis.</p></div><a class="button-filter" href="{% url 'runner_activity' %}">{% include "_icon.html" with name="activity" %}Current activity</a></section>{% endblock %}
 {% block content %}
+{% if decision_page or decision_selected %}
+<section class="panel list-panel issue-decisions" aria-labelledby="issue-decisions" id="issue-selection">
+  <div class="list-toolbar">
+    <h2 id="issue-decisions">Skipped GitHub issues</h2>
+    {% if decision_selected %}<a href="?page={{ page.number }}&amp;state={{ state_filter|urlencode }}&amp;issue_page=1#issue-selection">Show all skipped issues</a>{% endif %}
+  </div>
+  {% if decision_page %}
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Issue selection decisions">
+    <table class="data-table">
+      <thead><tr><th scope="col">Issue</th><th scope="col">Reason</th><th scope="col">Recorded</th></tr></thead>
+      <tbody>{% for decision in decision_page %}<tr>
+        <td><a class="cell-title" href="{% url 'index' %}?project={{ decision.item.project_id }}">{{ decision.project_name }} · Issue #{{ decision.item.issue_number }}</a></td>
+        <td>{{ decision.reason }}</td>
+        <td class="date-cell">{{ decision.created_at|date:"M j, Y" }}<span class="cell-note">{{ decision.created_at|date:"H:i T" }}</span></td>
+      </tr>{% endfor %}</tbody>
+    </table>
+  </div>
+  {% if decision_page.has_other_pages %}<nav class="pagination table-footer" aria-label="Issue decision pages">{% if decision_page.has_previous %}<a href="?page={{ page.number }}&amp;state={{ state_filter|urlencode }}&amp;issue_page={{ decision_page.previous_page_number }}#issue-selection">Newer decisions</a>{% endif %}<span>Page {{ decision_page.number }} of {{ decision_page.paginator.num_pages }}</span>{% if decision_page.has_next %}<a href="?page={{ page.number }}&amp;state={{ state_filter|urlencode }}&amp;issue_page={{ decision_page.next_page_number }}#issue-selection">Older decisions</a>{% endif %}</nav>{% endif %}
+  {% else %}
+  <p class="filter-summary" role="status">This skipped issue decision is unavailable.</p>
+  {% endif %}
+</section>
+{% endif %}
 <section class="panel list-panel" aria-label="Run history">
   <form method="get" class="queue-filters"><label class="sr-only" for="run-state">Filter attempts by state</label><select id="run-state" name="state"><option value="">All attempts</option>{% for value, label in states %}<option value="{{ value }}"{% if value == state_filter %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><button class="button-filter" type="submit">{% include "_icon.html" with name="filter" %}Filter</button></form>
   {% if runs %}
@@ -11,10 +34,12 @@
     <table class="data-table history-table">
       <thead><tr><th scope="col">State</th><th scope="col" class="title-column">Work item / attempt</th><th scope="col">Outcome</th><th scope="col">Validation</th><th scope="col">Started</th><th scope="col">Runner</th></tr></thead>
       <tbody>{% for run in runs %}<tr>
-        <td><span class="status-pill status-{{ run.state }}">{{ run.get_state_display }}</span><span class="cell-note">{{ run.get_stage_display }}</span></td>
-        <td><a class="cell-title" href="{% url 'runner_plan_detail' run.pk %}">{{ run.item.title|default:"Empty queue" }}</a><span class="cell-note"><code>{{ run.pk }}</code></span>{% if run.wait_reason %}<p class="field-hint">Waiting: {{ run.wait_reason }}</p>{% endif %}{% if run.error_summary %}<p class="field-error">{{ run.error_summary }}</p>{% endif %}{% if run.cancellation_requested_at %}<p class="field-hint">Cancellation requested. {% if run.cancellation_confirmed_at %}Termination confirmed.{% else %}Waiting for termination confirmation.{% endif %}</p>{% endif %}{% if run.retry_requested_at %}<p class="field-hint">Retry requested; recovery must complete before another attempt.</p>{% endif %}</td>
-        <td><span class="status-pill status-{{ run.result_status }}">{{ run.native_outcome|default:run.result_status|default:"In progress" }}</span>{% include "runner_control/_factory_status.html" %}{% if run.result_url %}<span class="cell-note"><a href="{{ run.result_url }}" rel="noreferrer">View pull request {% include "_icon.html" with name="external" %}</a></span>{% endif %}</td>
-        <td>{{ run.native_status.validation_status|default:"Not reported" }}<span class="cell-note">Repairs: {{ run.native_status.repair_count|default:0 }}</span></td>
+        <td><span class="status-pill status-{{ run.state }}">{{ run.get_state_display }}</span><span class="cell-note">{% if run.analysis.private and run.stage == 'review' %}Analysis{% else %}{{ run.get_stage_display }}{% endif %}</span></td>
+        <td><a class="cell-title" href="{% url 'runner_plan_detail' run.pk %}">{{ run.item.title|default:"Empty queue" }}</a>{% if run.analysis.private %}<span class="cell-note">{{ run.analysis.project_name }}{% if run.analysis.sha %} · <code>{{ run.analysis.sha|slice:":12" }}</code>{% endif %}</span>{% elif run.review.private %}<span class="cell-note">{{ run.review.project_name }}{% if run.review.head_sha %} · <code>{{ run.review.head_sha|slice:":12" }}</code>{% endif %}</span>{% else %}<span class="cell-note"><code>{{ run.pk }}</code></span>{% endif %}{% if run.wait_reason %}<p class="field-hint">Waiting: {{ run.wait_reason }}</p>{% endif %}{% if run.error_summary %}<p class="field-error">{{ run.error_summary }}</p>{% endif %}{% if run.cancellation_requested_at %}<p class="field-hint">Cancellation requested. {% if run.cancellation_confirmed_at %}Termination confirmed.{% else %}Waiting for termination confirmation.{% endif %}</p>{% endif %}
+          {% if run.retry_requested_at %}<p class="field-hint">{% if run.review.private and run.state == 'completed' %}Queued again.{% else %}Retry requested; recovery must complete before another attempt.{% endif %}</p>{% endif %}
+        </td>
+        <td>{% if run.analysis.private %}<span class="status-pill {% if run.analysis.finding.verified %}status-succeeded{% elif run.analysis.finding %}status-blocked{% else %}status-{{ run.result_status }}{% endif %}">{% include "runner_control/_analysis_outcome.html" %}</span><span class="cell-note">Private analysis</span>{% if run.analysis.filing %}<span class="cell-note">{% include "runner_control/_issue_filing.html" with filing=run.analysis.filing %}</span>{% endif %}{% elif run.review.private %}<span class="status-pill status-{{ run.result_status }}">{% include "runner_control/_review_outcome.html" %}</span><span class="cell-note">Private review</span>{% else %}<span class="status-pill status-{{ run.result_status }}">{% if run.native_outcome == 'needs_info' %}Needs information{% elif run.native_outcome == 'rejected' %}Rejected{% else %}{{ run.native_outcome|default:run.result_status|default:"In progress" }}{% endif %}</span>{% include "runner_control/_factory_status.html" %}{% if run.result_url %}<span class="cell-note"><a href="{{ run.result_url }}" rel="noreferrer">View pull request {% include "_icon.html" with name="external" %}</a></span>{% endif %}{% endif %}</td>
+        <td>{% if run.review.private or run.analysis.private %}—{% else %}{{ run.native_status.validation_status|default:"Not reported" }}<span class="cell-note">Repairs: {{ run.native_status.repair_count|default:0 }}</span>{% endif %}</td>
         <td class="date-cell">{{ run.created_at|date:"M j, Y" }}<span class="cell-note">{{ run.created_at|date:"H:i T" }}</span></td>
         <td>{{ run.runner.name }}</td>
       </tr>{% endfor %}</tbody>

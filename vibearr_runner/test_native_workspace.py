@@ -124,7 +124,6 @@ class NativeWorkspaceTests(unittest.TestCase):
             self.workspace,
             base_tree=base_tree,
             operation_id=operation,
-            title="Change answer",
             journal=self.journal,
             state=self.state,
         )
@@ -132,7 +131,6 @@ class NativeWorkspaceTests(unittest.TestCase):
             self.workspace,
             base_tree=base_tree,
             operation_id=operation,
-            title="Change answer",
             journal=self.journal,
             state=self.state,
         )
@@ -148,7 +146,6 @@ class NativeWorkspaceTests(unittest.TestCase):
                 self.workspace,
                 base_tree=base_tree,
                 operation_id=str(uuid4()),
-                title="No change",
                 journal=self.journal,
                 state=self.state,
             )
@@ -170,6 +167,29 @@ class NativeWorkspaceTests(unittest.TestCase):
                     "branch_name": "task/existing",
                 },
             )
+
+    def test_detached_checkout_creates_task_branch_only_on_acceptance(self):
+        run_id = str(uuid4())
+        item = {
+            "repository_url": str(self.source),
+            "base_branch": "main",
+            "branch_name": "task/pending",
+        }
+        workspace = self.manager.prepare(run_id, item, detached=True)
+        checkout = workspace.checkout
+        self.assertEqual(
+            git(["rev-parse", "--symbolic-full-name", "HEAD"], checkout), "HEAD"
+        )
+        self.assertEqual(git(["branch", "--list", item["branch_name"]], checkout), "")
+        self.assertEqual(self.manager.prepare(run_id, item, detached=True), workspace)
+
+        with workspace.locked():
+            workspace.start_task_branch()
+            workspace.start_task_branch()
+        self.assertEqual(
+            git(["symbolic-ref", "--short", "HEAD"], checkout), item["branch_name"]
+        )
+        self.assertEqual(git(["rev-parse", "HEAD"], checkout), workspace.base_revision)
 
     def test_inventory_mismatch_preserves_original_checkout(self):
         result = pack({"new.py": (0o644, b"answer = 2\n")})

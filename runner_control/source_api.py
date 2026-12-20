@@ -1,3 +1,4 @@
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.debug import sensitive_variables
@@ -11,8 +12,15 @@ from work_queue.services import (
 
 from .api import run_response
 from .auth import runner_api_view
-from .secrets import secret_document
-from .services import lock_controller, owned_run, uuid_field, verify_active
+from .secrets import issue_source_credential
+from .services import (
+    is_analysis_run,
+    is_review_run,
+    lock_controller,
+    owned_run,
+    uuid_field,
+    verify_active,
+)
 from .services import RunConflict
 from projects.models import Project
 
@@ -20,14 +28,21 @@ from projects.models import Project
 @runner_api_view("POST")
 @sensitive_variables()
 def refresh_source(request, run_id):
-    data = read_body(request, ["claim_token", "mode"])
+    data = read_body(request, ["claim_token", "mode", "operation_id"])
     claim_token = uuid_field(data, "claim_token")
     mode = data.get("mode")
     if mode is not None and (
-        not isinstance(mode, str) or mode not in {"initial", "continuation"}
+        not isinstance(mode, str)
+        or mode not in {"initial", "continuation", "publication"}
     ):
         return JsonResponse(
-            {"error": "Choose initial or continuation source mode."}, status=400
+            {"error": "Choose initial, continuation or publication source mode."},
+            status=400,
+        )
+    operation_id = uuid_field(data, "operation_id") if mode == "publication" else None
+    if operation_id is None and "operation_id" in data:
+        raise ValidationError(
+            {"operation_id": "Use an operation ID with publication mode."}
         )
 
     def operation():
@@ -35,17 +50,24 @@ def refresh_source(request, run_id):
             lock_controller(request.runner_identity)
             run = owned_run(request.runner_identity, run_id)
             verify_active(run, claim_token)
-        token = ""
+            if is_review_run(run):
+                raise RunConflict("Use the private review source endpoint.")
+            if is_analysis_run(run):
+                raise RunConflict("Use the private analysis source endpoint.")
+            if (
+                mode is None
+                and run.configuration_snapshot.get("issue_intake_required") is True
+            ):
+                raise ValidationError(
+                    {"mode": "Choose initial or continuation source mode."}
+                )
+        token, credential = "", None
         if run.item.source == "github" or mode is not None:
-            selection = dict(
-                scope="run",
-                run_id=str(run_id),
-                claim_token=str(claim_token),
-                purpose="issue",
+            selected = issue_source_credential(
+                request.runner_identity, run_id, claim_token
             )
-            token = secret_document(selection, request.runner_identity)["material"][
-                "secret"
-            ]
+            token = selected["material"]["secret"]
+            credential = selected["credential"]
         try:
             snapshot = refresh_issue_for_launch(
                 item_id=run.item_id,
@@ -54,6 +76,8 @@ def refresh_source(request, run_id):
                 runner=request.runner_identity,
                 run_id=run_id,
                 mode=mode,
+                operation_id=operation_id,
+                credential=credential,
             )
         except RepositoryObservationSuperseded:
             return JsonResponse(
@@ -64,8 +88,11 @@ def refresh_source(request, run_id):
                 status=409,
             )
         except GitHubAPIError:
+            action = "publication" if mode == "publication" else "launch"
             return JsonResponse(
-                {"error": "Fresh GitHub context is unavailable; wait before launch."},
+                {
+                    "error": f"Fresh GitHub context is unavailable; wait before {action}."
+                },
                 status=503,
             )
         if mode is None:

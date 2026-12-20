@@ -16,7 +16,8 @@ class UnifiedQueueTests(TestCase):
         self.project = Project.objects.create(
             name="Auto",
             repository_url="https://github.com/example/repo",
-            autonomous=True,
+            monitored=True,
+            fix_issues=True,
             github_repository_id=99,
             github_owner_id=42,
             base_branch="main",
@@ -68,14 +69,23 @@ class UnifiedQueueTests(TestCase):
         self.assertNotContains(response, "<script>context</script>")
 
     def test_default_claim_processes_both_sources_oldest_first(self):
-        first = self.claim({}).json()["item"]
-        self.assertEqual(first["id"], self.imported.pk)
-        self.assertEqual(first["source"], "github")
-        self.assertEqual(first["issue_number"], 7)
-        second = self.claim({}).json()["item"]
-        self.assertEqual(second["id"], self.manual.pk)
-        self.assertEqual(second["source"], "manual")
+        first = claim_next()
+        self.assertEqual(first.pk, self.imported.pk)
+        self.assertEqual(first.source, "github")
+        self.assertEqual(first.issue_number, 7)
+        second = claim_next()
+        self.assertEqual(second.pk, self.manual.pk)
+        self.assertEqual(second.source, "manual")
+        self.assertIsNone(claim_next())
+
+    def test_generic_http_claim_leaves_imported_work_for_native_intake(self):
+        claimed = self.claim({}).json()["item"]
+        self.assertEqual(claimed["id"], self.manual.pk)
+        self.assertEqual(claimed["source"], "manual")
         self.assertIsNone(self.claim({}).json()["item"])
+        self.imported.refresh_from_db()
+        self.assertEqual(self.imported.status, QueueItem.Status.QUEUED)
+        self.assertIsNone(self.imported.claim_token)
 
     def test_earlier_manual_work_is_claimed_before_later_issue(self):
         QueueItem.objects.filter(pk=self.imported.pk).update(status="succeeded")
@@ -101,11 +111,24 @@ class UnifiedQueueTests(TestCase):
         QueueItem.objects.filter(pk=self.imported.pk).update(issue_state="closed")
         self.assertIsNone(claim_item(self.imported))
 
-    def test_disabling_autonomous_skips_imported_work_and_keeps_manual_work(self):
-        self.project.autonomous = False
-        self.project.save()
-        self.assertEqual(claim_next().pk, self.manual.pk)
-        self.assertIsNone(claim_next())
+    def test_pausing_either_switch_blocks_stale_issue_candidates_and_keeps_manual_work(
+        self,
+    ):
+        for field, manual in (
+            ("monitored", self.manual),
+            (
+                "fix_issues",
+                enqueue_item(project=self.project, title="More manual work"),
+            ),
+        ):
+            with self.subTest(field=field):
+                setattr(self.project, field, False)
+                self.project.save(update_fields=[field])
+                self.assertIsNone(claim_item(self.imported))
+                self.assertEqual(claim_next().pk, manual.pk)
+                setattr(self.project, field, True)
+                self.project.save(update_fields=[field])
+        self.assertEqual(claim_next().pk, self.imported.pk)
 
     def test_manual_submission_cannot_spoof_imported_source(self):
         self.client.post(

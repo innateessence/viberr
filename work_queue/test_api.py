@@ -185,12 +185,15 @@ class APITests(TestCase):
         response = self.post("api_claim", {})
         self.assertEqual(response.json()["item"]["id"], first.pk)
 
-    def test_claim_includes_current_project_autonomous_mode(self):
+    def test_claim_includes_current_project_monitoring_and_legacy_value(self):
         enqueue_item(project=self.project, title="Work")
-        self.project.autonomous = True
+        self.project.monitored = self.project.fix_issues = True
         self.project.save()
         response = self.post("api_claim", {})
-        self.assertIs(response.json()["item"]["project"]["autonomous"], True)
+        project = response.json()["item"]["project"]
+        self.assertIs(project["monitored"], True)
+        self.assertIs(project["fix_issues"], True)
+        self.assertIs(project["autonomous"], True)
 
     def test_claim_skips_running_items(self):
         first = enqueue_item(project=self.project, title="First")

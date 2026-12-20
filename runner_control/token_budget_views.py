@@ -23,6 +23,8 @@ def index(request):
                 "name": budget.name,
                 "weekly": budget.weekly_remaining_percent,
                 "five_hour": budget.five_hour_remaining_percent,
+                "drain_at_hours": budget.drain_at_hours,
+                "drain_remaining_percent": budget.drain_remaining_percent,
                 "runners": [
                     {"pk": runner.pk, "name": str(runner)}
                     for runner in budget.runners.all()

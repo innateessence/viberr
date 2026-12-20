@@ -10,7 +10,7 @@ from uuid import uuid4
 from .contracts import ArtifactRemoved, Conflict, NotFound, Rejected, digest
 from .dependency_artifacts import capture, manifest
 from .slot_artifacts import DependencyArtifacts
-from .validation_profile import ValidationProfile
+from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 
 
 class DependencyTransferTests(unittest.TestCase):
@@ -77,6 +77,16 @@ class DependencyTransferTests(unittest.TestCase):
             self.profile, image="sha256:" + "c" * 64
         ).data()
         with self.assertRaises(Rejected):
+            self.store.prepare(self.request)
+
+    def test_artifact_transfer_rejects_even_an_installed_stdlib_profile(self):
+        selected = self.profile.for_recipe(STDLIB_PROFILE_ID)
+        self.store.runtime.profiles.update(
+            {profile.profile_id: profile for profile in selected.executor_profiles()}
+        )
+        self.request["profile"] = selected.data()
+        self.request["artifact"]["requirements_digest"] = selected.dependency_digest
+        with self.assertRaisesRegex(Rejected, "cannot receive dependency"):
             self.store.prepare(self.request)
 
     def test_purged_artifact_cannot_be_reconstructed_by_repeating_prepare(self):

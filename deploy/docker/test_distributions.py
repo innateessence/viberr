@@ -139,10 +139,11 @@ class DistributionArtifactTests(unittest.TestCase):
         inventory += "assert actual == expected, 'Installed acceptance checks differ from the source distribution'"
         self.run_command([str(executable), "-I", "-c", inventory], root)
         missing = """
-import importlib.metadata
+import importlib.metadata, importlib.util
 from vibearr_runner.native_runtime import runtime_diagnostics
 from vibearr_runner.policy import default_execution_policy
 import vibearr_runner.native_contract
+assert importlib.util.find_spec('vibearr_executor') is None
 assert vibearr_runner.native_contract.status_document(sequence=1, stage='waiting')['sequence'] == 1
 requirements = importlib.metadata.requires('vibearr-runner') or []
 assert any('vibearr-executor' in value and 'native-runtime' in value for value in requirements)

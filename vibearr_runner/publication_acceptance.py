@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import math
 from uuid import UUID
 from urllib.parse import urlencode
+from .native_contract import validate_fork
 from .native_evidence import validate_native_evidence
 from .native_evidence import digest as validate_digest
 from .native_github import native_pull
@@ -45,13 +46,80 @@ def timestamp(value):
     return parsed
 
 
-def observe_pull(github, delivery, snapshot=None):
+def frozen_upstream_owner(run):
+    configuration = run["configuration_snapshot"]
+    if configuration.get("fork") is None:
+        return None
+    owner = run.get("source_snapshot", {}).get(
+        "repository_owner_id"
+    ) or configuration.get("source_policy", {}).get("owner_id")
+    if type(owner) is not int or not 0 < owner < 2**63:
+        raise ValueError("Fork acceptance requires a frozen upstream owner.")
+    return owner
+
+
+def fork_pull_arguments(github, workspace, *, upstream_owner_id=None):
+    if "fork" not in workspace:
+        if upstream_owner_id is not None:
+            raise ValueError("Acceptance lacks the frozen fork identity.")
+        return {}
+    fork = validate_fork(
+        workspace["fork"],
+        upstream_id=workspace["repository_id"],
+        upstream_repository=workspace["repository"],
+    )
+    upstream, _ = github.repository(repository_id=workspace["repository_id"])
+    if (
+        upstream["repository_id"] != workspace["repository_id"]
+        or upstream["repository"] != workspace["repository"]
+        or type(upstream_owner_id) is not int
+        or upstream["owner_id"] != upstream_owner_id
+    ):
+        raise ValueError("Acceptance upstream repository or frozen owner changed.")
+    if github.fork(fork, upstream) != fork:
+        raise ValueError("Acceptance fork repository identity changed.")
+    return {"fork": fork, "upstream_owner_id": upstream_owner_id}
+
+
+def require_workspace_route(workspace, item, repository, selection):
+    if (
+        workspace["repository_id"] != item["github_repository_id"]
+        or workspace["repository"] != repository["repository"]
+        or workspace["branch"] != item["branch_name"]
+        or (item.get("base_branch") and workspace["base_branch"] != item["base_branch"])
+    ):
+        raise ValueError(
+            "Acceptance workspace differs from the claimed upstream repository or branch."
+        )
+    if ("fork" in workspace) != (selection is not None):
+        raise ValueError("Acceptance workspace differs from the claimed fork route.")
+    if selection is None:
+        return
+    validate_fork(
+        selection,
+        upstream_id=workspace["repository_id"],
+        upstream_repository=workspace["repository"],
+        unresolved=True,
+    )
+    fork = workspace["fork"]
+    if (
+        selection["repository"].casefold() != fork["repository"].casefold()
+        or selection["repository_id"] not in (None, fork["repository_id"])
+        or selection["owner_id"] not in (None, fork["owner_id"])
+    ):
+        raise ValueError("Acceptance workspace differs from the claimed fork identity.")
+
+
+def observe_pull(github, delivery, snapshot=None, *, upstream_owner_id=None):
     if snapshot is not None and not isinstance(snapshot, dict):
         raise ValueError("Saved provider observation is not an acceptance record.")
     workspace = delivery["workspace"]
     pull = delivery["delivery"]["pull_request"]
     name = workspace["repository"]
     tested = workspace["commit_sha"]
+    binding = fork_pull_arguments(
+        github, workspace, upstream_owner_id=upstream_owner_id
+    )
     raw = github.pull(name, pull["number"])
     current = raw["head"]["sha"]
     validate_digest(current, git=True)
@@ -65,6 +133,7 @@ def observe_pull(github, delivery, snapshot=None):
         workspace["branch"],
         workspace["base_branch"],
         current,
+        **binding,
     )
     if snapshot is not None and snapshot.get("delivery") != delivery:
         raise ValueError(
@@ -96,8 +165,9 @@ def observe_pull(github, delivery, snapshot=None):
             raise ValueError(
                 "The provider head changed before an exact-head delivery observation was saved."
             )
+        head_repository = binding["fork"]["repository"] if binding else name
         comparison = github.request(
-            "GET", f"/repos/{name}/compare/{tested}...{current}"
+            "GET", f"/repos/{head_repository}/compare/{tested}...{current}"
         )
         if (
             comparison.get("status") != "ahead"
@@ -137,10 +207,11 @@ def observe_pull(github, delivery, snapshot=None):
     return raw, original, current_observation
 
 
-def pulls_for_branch(github, repository, branch, base=None):
+def pulls_for_branch(github, repository, branch, base=None, *, fork=None):
+    head = fork["repository"] if fork is not None else repository
     query = {
         "state": "all",
-        "head": repository.split("/")[0] + ":" + branch,
+        "head": head.split("/")[0] + ":" + branch,
         "per_page": 100,
     }
     if base is not None:
@@ -149,7 +220,7 @@ def pulls_for_branch(github, repository, branch, base=None):
 
 
 def changed_files(github, workspace):
-    name = workspace["repository"]
+    name = workspace.get("fork", workspace)["repository"]
     base, head = workspace["base_revision"], workspace["commit_sha"]
     comparison = github.request("GET", f"/repos/{name}/compare/{base}...{head}")
     if (
@@ -256,6 +327,10 @@ def collect_run(
         raise ValueError("Acceptance exceeded its frozen repair budget.")
     repository_id = item["github_repository_id"]
     repository, _ = github.repository(repository_id=repository_id)
+    selection = run["configuration_snapshot"].get("fork")
+    upstream_owner_id = frozen_upstream_owner(run)
+    if upstream_owner_id is not None and repository["owner_id"] != upstream_owner_id:
+        raise ValueError("Acceptance upstream repository owner changed.")
     name = repository["repository"]
     issue = github.request("GET", f"/repos/{name}/issues/{issue_number}")
     if (
@@ -273,6 +348,11 @@ def collect_run(
         "discovered_at": item["created_at"],
         "claimed_at": run["created_at"],
         "finished_at": run["finished_at"],
+        **(
+            {"upstream_owner_id": upstream_owner_id}
+            if upstream_owner_id is not None
+            else {}
+        ),
         "outcome": expected,
         "repair_attempt": max(attempts),
     }
@@ -316,7 +396,20 @@ def collect_run(
                 "The deliberate failure must use the operator's frozen zero-repair policy."
             )
         branch = item["branch_name"]
-        pulls = pulls_for_branch(github, name, branch)
+        fork = None
+        workspaces = facts.get("native_workspace", [])
+        if workspaces:
+            workspace = workspaces[-1]["data"]["workspace"]
+            require_workspace_route(workspace, item, repository, selection)
+            binding = fork_pull_arguments(
+                github, workspace, upstream_owner_id=upstream_owner_id
+            )
+            fork = binding.get("fork")
+        elif selection is not None:
+            raise ValueError(
+                "Acceptance lacks the failed candidate's frozen fork identity."
+            )
+        pulls = pulls_for_branch(github, name, branch, fork=fork)
         if not isinstance(pulls, list) or pulls:
             raise ValueError(
                 "The failed validation branch unexpectedly has a provider PR."
@@ -331,11 +424,7 @@ def collect_run(
     if len(verified) != 1:
         raise ValueError("Acceptance requires exactly one server-verified delivery.")
     delivery = validate_native_evidence(verified[0]["data"])
-    if (
-        delivery["run_id"] != run_id
-        or delivery["delivery"]["mode"] != "pull_request"
-        or delivery["workspace"]["repository_id"] != repository_id
-    ):
+    if delivery["run_id"] != run_id or delivery["delivery"]["mode"] != "pull_request":
         raise ValueError(
             "Acceptance requires the selected run/repository and requested delivery policy."
         )
@@ -367,9 +456,16 @@ def collect_run(
         )
     pull = delivery["delivery"]["pull_request"]
     workspace = delivery["workspace"]
-    observed, provider_snapshot, current = observe_pull(github, delivery, snapshot)
+    require_workspace_route(workspace, item, repository, selection)
+    observed, provider_snapshot, current = observe_pull(
+        github, delivery, snapshot, upstream_owner_id=upstream_owner_id
+    )
     matches = pulls_for_branch(
-        github, name, workspace["branch"], workspace["base_branch"]
+        github,
+        name,
+        workspace["branch"],
+        workspace["base_branch"],
+        fork=workspace.get("fork"),
     )
     if (
         not isinstance(matches, list)
@@ -377,6 +473,18 @@ def collect_run(
         or matches[0].get("number") != pull["number"]
     ):
         raise ValueError("Acceptance observed duplicate/missing provider PRs.")
+    if "fork" in workspace:
+        native_pull(
+            matches[0],
+            workspace["repository_id"],
+            name,
+            workspace["branch"],
+            workspace["base_branch"],
+            observed["head"]["sha"],
+            allow_closed=True,
+            fork=workspace["fork"],
+            upstream_owner_id=upstream_owner_id,
+        )
     started = agent["receipt"]["started_at"]
     created = timestamp(issue["created_at"])
     if timestamp(started) < created or timestamp(observed["created_at"]) < timestamp(

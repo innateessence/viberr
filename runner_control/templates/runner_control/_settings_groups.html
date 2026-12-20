@@ -18,14 +18,6 @@
 {% include "runner_control/_field.html" with field=runner_form.issue_credential %}
 {% include "runner_control/_field.html" with field=runner_form.repository_credential %}
 </fieldset>
-<fieldset class="settings-group" id="execution"><legend>Execution & delivery</legend>
-{% include "runner_control/_field.html" with field=runner_form.execution_policy %}
-{% include "runner_control/_field.html" with field=runner_form.setup_commands %}
-{% include "runner_control/_field.html" with field=runner_form.validation_commands %}
-{% include "runner_control/_field.html" with field=runner_form.task_timeout_seconds %}
-{% include "runner_control/_field.html" with field=runner_form.implementation_timeout_seconds %}
-{% include "runner_control/_field.html" with field=runner_form.validation_timeout_seconds %}
-</fieldset>
 <fieldset class="settings-group" id="retention"><legend>Retention</legend>
 {% include "runner_control/_field.html" with field=runner_form.workspace_retention_days %}
 {% include "runner_control/_field.html" with field=runner_form.plan_retention_days %}

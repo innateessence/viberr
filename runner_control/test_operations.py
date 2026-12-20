@@ -602,69 +602,64 @@ class OperatorPresentationTests(TestCase):
         self.current.save()
         return token
 
-    def assert_escaped_form_withheld(self, response, token):
+    def assert_escaped_secret_absent(self, response, token):
         from html import unescape
 
         self.assertEqual(response.status_code, 200)
         decoded = unescape(response.content.decode())
         self.assertNotIn(token, decoded)
         self.assertNotIn(json.dumps(token)[1:-1], decoded)
-        self.assertNotContains(response, "Save coding runner settings")
         self.assertIn("no-store", response["Cache-Control"])
 
-    def test_json_settings_withhold_escaped_current_selected_material(self):
+    def test_runner_editor_hides_saved_commands_with_selected_material(self):
         token = self.escaped_selected_token()
         commands = ["/usr/bin/echo " + token]
         self.settings.setup_commands = commands
         self.settings.save()
-        response = self.client.get(reverse("coding_runner_edit", args=[1]))
-        self.assert_escaped_form_withheld(response, token)
-        self.assertContains(response, "Selected credential content is withheld")
+        for current_value in (token, "new-current-value"):
+            with self.subTest(current=current_value == token):
+                if current_value != token:
+                    self.current.set_secret(current_value)
+                    self.current.save()
+                response = self.client.get(reverse("coding_runner_edit", args=[1]))
+                self.assert_escaped_secret_absent(response, token)
+                self.assertContains(response, "Save coding runner settings")
         self.settings.refresh_from_db()
         self.assertEqual(self.settings.setup_commands, commands)
         machine = self.client.get(reverse("runner_configuration"))
         self.assertEqual(machine.json()["global"]["setup_commands"], commands)
 
-    def test_json_settings_withhold_escaped_historical_selected_material(self):
-        token = self.escaped_selected_token()
-        self.current.set_secret("new-current-value")
-        self.current.save()
-        self.settings.setup_commands = ["/usr/bin/echo " + token]
-        self.settings.save()
-        response = self.client.get(reverse("coding_runner_edit", args=[1]))
-        self.assert_escaped_form_withheld(response, token)
-        self.assertContains(response, "Selected credential content is withheld")
-        self.settings.refresh_from_db()
-        self.assertEqual(self.settings.setup_commands, ["/usr/bin/echo " + token])
-
-    def test_bound_json_settings_inspect_decoded_selected_material(self):
+    def test_project_create_inspects_decoded_bound_json_for_selected_material(self):
         token = self.escaped_selected_token()
         response = self.client.post(
-            reverse("coding_runner_edit", args=[1]),
+            reverse("project_list"),
             {
-                "section": "runner",
+                "name": "",
+                "runner-setup_commands_mode": "replace",
                 "runner-setup_commands": json.dumps(["/usr/bin/echo " + token]),
             },
         )
-        self.assert_escaped_form_withheld(response, token)
+        self.assert_escaped_secret_absent(response, token)
+        self.assertNotContains(response, ">Create project</button>")
         self.assertContains(response, "Selected credential content is withheld")
-        self.settings.refresh_from_db()
-        self.assertEqual(self.settings.setup_commands, [])
+        self.assertEqual(Project.objects.count(), 1)
 
-    def test_invalid_bound_json_withholds_partially_escaped_selected_material(self):
+    def test_runner_editor_ignores_invalid_json_with_selected_material(self):
         token = self.escaped_selected_token()
         invalid = json.dumps(["/usr/bin/echo " + token])[:-1]
         response = self.client.post(
             reverse("coding_runner_edit", args=[1]),
-            {"section": "runner", "runner-setup_commands": invalid},
+            {"runner-name": "", "runner-setup_commands": invalid},
         )
-        self.assert_escaped_form_withheld(response, token)
-        self.assertContains(response, "Invalid JSON content is withheld")
+        self.assert_escaped_secret_absent(response, token)
+        self.assertContains(response, "Save coding runner settings")
+        self.assertFormError(response, "runner_form", "name", "This field is required.")
         self.settings.refresh_from_db()
         self.assertEqual(self.settings.setup_commands, [])
 
-    def test_unselected_corrupt_credential_does_not_block_safe_json_form(self):
+    def test_unselected_corrupt_credential_does_not_block_safe_project_json_form(self):
         from credentials.models import Credential
+        from .settings_models import ProjectRunnerSettings
 
         Credential.objects.create(
             name="Unselected corrupt JSON fixture",
@@ -672,11 +667,18 @@ class OperatorPresentationTests(TestCase):
             kind="token",
             encrypted_payload="invalid",
         )
-        self.settings.setup_commands = ['echo safe-quote-"-slash-\\-unicode-☃']
-        self.settings.save()
-        response = self.client.get(reverse("coding_runner_edit", args=[1]))
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Save coding runner settings")
+        ProjectRunnerSettings.objects.create(
+            project=self.project,
+            overrides={
+                "setup_commands": {
+                    "mode": "replace",
+                    "value": ['echo safe-quote-"-slash-\\-unicode-☃'],
+                },
+            },
+        )
+        response = self.client.get(reverse("edit_project", args=[self.project.pk]))
+        self.assertContains(response, "Save changes")
+        self.assertContains(response, "echo safe-quote-")
 
     def test_project_editor_redacts_inherited_effective_values_without_rewriting(self):
         self.settings.implementation_instructions = "current-global-selection"
@@ -723,7 +725,7 @@ class OperatorPresentationTests(TestCase):
             project=self.project, overrides=overrides
         )
         response = self.client.get(reverse("edit_project", args=[self.project.pk]))
-        self.assert_escaped_form_withheld(response, token)
+        self.assert_escaped_secret_absent(response, token)
         self.assertNotContains(response, ">Save changes</button>", html=False)
         self.assertContains(response, "[redacted]")
         saved.refresh_from_db()
@@ -747,7 +749,7 @@ class OperatorPresentationTests(TestCase):
                 "runner-setup_commands": invalid,
             },
         )
-        self.assert_escaped_form_withheld(response, token)
+        self.assert_escaped_secret_absent(response, token)
         self.assertNotContains(response, ">Create project</button>", html=False)
         self.assertContains(response, "Invalid JSON content is withheld")
         self.assertEqual(Project.objects.count(), 1)

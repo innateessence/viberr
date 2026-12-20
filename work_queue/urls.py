@@ -6,7 +6,7 @@ from runner_control import deletion_views
 
 urlpatterns = [
     path("items/<int:pk>/delete/", deletion_views.item, name="delete_item"),
-    path("", views.Index.as_view(), name="index"),
+    path("queue/", views.Index.as_view(), name="index"),
     path(
         "auto/",
         RedirectView.as_view(pattern_name="index", query_string=True),

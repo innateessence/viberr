@@ -88,7 +88,8 @@ def delete_project(project_id):
     ProjectRunnerSettings.objects.filter(project=project).delete()
     Project.objects.filter(pk=project.pk).update(
         deleted_at=now,
-        autonomous=False,
+        monitored=False,
+        fix_issues=False,
         credential=None,
         sync_lock_token=None,
         sync_lock_until=None,
@@ -109,12 +110,12 @@ def delete_credential(credential_id):
         )
     if APISettings.objects.filter(github_credential=saved).exists():
         Project.objects.select_for_update().filter(credential__isnull=True).update(
-            autonomous=False, sync_lock_token=None, sync_lock_until=None
+            monitored=False, sync_lock_token=None, sync_lock_until=None
         )
     for field in ("github_credential",):
         APISettings.objects.filter(**{field: saved}).update(**{field: None})
     Project.objects.select_for_update().filter(credential=saved).update(
-        credential=None, autonomous=False, sync_lock_token=None, sync_lock_until=None
+        credential=None, monitored=False, sync_lock_token=None, sync_lock_until=None
     )
     for field in (
         "implementation_credential",

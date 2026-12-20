@@ -70,7 +70,7 @@ class QueueStatusUITests(TestCase):
             reverse("index"), {"status": "failed", "q": "missing"}
         )
         self.assertEqual(response.context["clear_filters_query"], "status=failed")
-        self.assertContains(response, 'href="/?status=failed"')
+        self.assertContains(response, 'href="/queue/?status=failed"')
         cleared = self.client.get(
             reverse("index") + "?" + response.context["clear_filters_query"]
         )

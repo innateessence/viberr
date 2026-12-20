@@ -230,6 +230,7 @@ if [[ $mode == full || $mode == boundary || $mode == candidate || $mode == opera
   qualify_worker > "$output/requalified.json" 2>> "$output/qualification-stages.log"
   compose exec -T worker python -I -m vibearr_executor.compact_worker qualify-roles > "$output/role-qualification.json" 2>&1
   observe_phase boundary
+  compose exec -T worker python -I < deploy/docker/stdlib_validation_smoke.py > "$output/stdlib-validation-smoke.json" 2>&1
   compose exec -T worker python -I < deploy/docker/dependency_smoke.py > "$output/dependency-smoke.json" 2>&1
   worker_container=$(compose ps -q worker) || exit $?
   docker cp "$worker_container:/control/dependency-smoke-proof.json" "$output/dependency-smoke-proof.json" > "$output/dependency-smoke-export.log" 2>&1

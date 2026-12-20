@@ -1,5 +1,11 @@
 {% if run.factory.present %}
+{% if run.factory.intake_only %}
+{% if run.native_outcome != 'needs_info' and run.native_outcome != 'rejected' %}
+<span class="cell-note">Issue intake · {% if run.factory.unavailable %}Evidence unavailable{% else %}{{ run.factory.intake_report.label }}{% endif %}</span>
+{% endif %}
+{% else %}
 <span class="cell-note">Factory{% if run.factory.round %} round {{ run.factory.round }}{% endif %}: {% if run.factory.unavailable %}evidence unavailable{% elif run.factory.ready %}{% if run.publication.status == 'merged' or run.publication.status == 'closed_unmerged' %}evidence complete{% else %}ready for human review{% endif %}{% else %}current evidence incomplete{% endif %}</span>
 {% if not run.factory.unavailable %}{% for review in run.factory.reviewers %}<span class="cell-note">{{ review.label }}: {{ review.verdict }}</span>{% endfor %}{% endif %}
+{% endif %}
 {% endif %}
 {% if run.result_url %}<span class="cell-note">{{ run.publication.label }}</span>{% endif %}

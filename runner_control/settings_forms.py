@@ -19,6 +19,18 @@ class ConfigurationJSONField(forms.JSONField):
 
 
 class RunnerSettingsForm(forms.ModelForm):
+    def add_error(self, field, error):
+        if (
+            field is None
+            and isinstance(error, ValidationError)
+            and hasattr(error, "error_dict")
+        ):
+            # Model validation can report errors on settings outside this form.
+            for name, errors in error.error_dict.items():
+                super().add_error(name if name in self.fields else None, errors)
+            return
+        super().add_error(field, error)
+
     def clean_identity(self):
         from .models import Run
 
@@ -57,49 +69,98 @@ class RunnerSettingsForm(forms.ModelForm):
 
     class Meta:
         model = RunnerSettings
-        exclude = ["id"]
+        fields = [
+            "name",
+            "identity",
+            "enabled",
+            "paused",
+            "schedule",
+            "polling_interval_seconds",
+            "tasks_per_window",
+            "token_budget",
+            "reserve_enabled",
+            "minimum_remaining_usage_percent",
+            "implementation_backend",
+            "implementation_model",
+            "implementation_credential",
+            "implementation_instructions",
+            "issue_credential",
+            "repository_credential",
+            "workspace_retention_days",
+            "plan_retention_days",
+            "log_retention_days",
+        ]
         labels = {
+            "issue_credential": "GitHub read credential",
             "minimum_remaining_usage_percent": "Minimum remaining usage (%) (legacy)",
             "reserve_enabled": "Enable legacy single usage reserve",
         }
-        field_classes = {
-            field: ConfigurationJSONField
-            for field in (
-                "setup_commands",
-                "validation_commands",
-                "execution_policy",
-            )
-        }
         help_texts = {
+            "issue_credential": "Reads GitHub issues and private review source. Discovery uses the GitHub import credential in Settings.",
             "workspace_retention_days": "Remove only acknowledged terminal workspaces; active, waiting, and uncertain reporting remain protected.",
             "plan_retention_days": "Expire context and plan contents after this many days. Reconciliation evidence remains protected; history keeps tombstones.",
-            "log_retention_days": "Expire protected local logs and uploaded artifacts for acknowledged terminal runs. Keep delivery, validation, stage, and recovery summaries.",
+            "log_retention_days": "Expire logs and uploaded artifacts for acknowledged terminal runs. Keep private review reports and execution summaries.",
             "enabled": "Execution stays release-gated until live integration verification succeeds.",
             "paused": "Pause current work at the next safe checkpoint and prevent new claims.",
             "reserve_enabled": "Used when no token budget is assigned. Block all projects if any participating account lacks fresh allowance or is at/below the reserve.",
             "minimum_remaining_usage_percent": "40 permits work only while more than 40% remains. Zero still blocks exhausted accounts.",
-            "setup_commands": "JSON list of setup commands, restricted to the configured isolated task policy.",
-            "execution_policy": "Versioned native execution limits. Task content cannot change this policy. Runtime and agent installation are still required.",
-            "validation_commands": "JSON list of required validation commands.",
         }
         widgets = {
-            "setup_commands": forms.Textarea(attrs={"rows": 3}),
-            "validation_commands": forms.Textarea(attrs={"rows": 3}),
             "implementation_instructions": forms.Textarea(attrs={"rows": 4}),
         }
 
 
 class TokenBudgetForm(forms.ModelForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for name in ("drain_at_hours", "drain_remaining_percent"):
+            self.fields[name].required = False
+
+    def clean(self):
+        data = super().clean()
+        saved_hours = self.instance.drain_at_hours if self.instance.pk else 0
+        hours = data.get("drain_at_hours")
+        target = data.get("drain_remaining_percent")
+        if hours is None and "drain_at_hours" in data:
+            if self.add_prefix("drain_at_hours") in self.data:
+                self.add_error(
+                    "drain_at_hours",
+                    "Enter hours before reset or 0 to turn off weekly draining.",
+                )
+            else:
+                data["drain_at_hours"] = saved_hours
+        if target is None and "drain_remaining_percent" in data:
+            if data.get("drain_at_hours") and (
+                not saved_hours
+                or self.add_prefix("drain_remaining_percent") in self.data
+            ):
+                self.add_error(
+                    "drain_remaining_percent", "Enter a weekly drain target."
+                )
+            else:
+                data["drain_remaining_percent"] = self.instance.drain_remaining_percent
+        return data
+
     class Meta:
         model = TokenBudget
-        fields = ["name", "weekly_remaining_percent", "five_hour_remaining_percent"]
+        fields = [
+            "name",
+            "weekly_remaining_percent",
+            "five_hour_remaining_percent",
+            "drain_at_hours",
+            "drain_remaining_percent",
+        ]
         labels = {
             "weekly_remaining_percent": "Weekly usage remaining (%)",
             "five_hour_remaining_percent": "5-hour usage remaining (%)",
+            "drain_at_hours": "Drain tokens at",
+            "drain_remaining_percent": "Drain target (%)",
         }
         help_texts = {
-            "weekly_remaining_percent": "Wait before new work when weekly usage remaining is at or below this percentage.",
-            "five_hour_remaining_percent": "Zero permits work until the 5-hour allowance is exhausted. Both thresholds must pass.",
+            "weekly_remaining_percent": "Weekly reserve outside the drain period.",
+            "five_hour_remaining_percent": "Enter 0 to use the full 5-hour allowance.",
+            "drain_at_hours": "Hours before the account’s weekly reset (1–167). Enter 0 to turn off weekly draining.",
+            "drain_remaining_percent": "Weekly usage to keep during the drain. Enter 0 to use the full weekly allowance.",
         }
 
 

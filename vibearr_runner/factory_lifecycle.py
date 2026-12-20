@@ -6,7 +6,7 @@ import json
 from uuid import uuid4
 
 from .factory_contract import FactoryContractError, artifact_document, validate_payload
-from .factory_roles import prompt, retain_criteria, retain_requested_criteria
+from .factory_roles import prompt, retain_criteria, validate_issue_intake
 from .native_contract import agent_intent, agent_result, digest, plan_document
 from .native_sessions import NativeSession, NativeSessionError
 from .native_validation import CandidateSource
@@ -58,20 +58,31 @@ class FactoryLifecycle:
             if artifact is None:
                 return "running"
             result = artifact["document"]["payload"]
-            retain_requested_criteria(self.host.native["context"]["document"], result)
-            if previous and result["verdict"] == "accept":
-                retain_criteria(previous["document"]["payload"], result)
+            if not self.host.issue_intake_required:
+                validate_issue_intake(self.host.native["context"], result)
+                if previous and result["verdict"] == "accept":
+                    retain_criteria(previous["document"]["payload"], result)
             if result["verdict"] != "accept":
                 outcome = (
                     "needs_info" if result["verdict"] == "needs_info" else "rejected"
                 )
-                self.host.native.update(
-                    outcome=outcome, failure=f"Factory {outcome}: {result['rationale']}"
-                )
+                failure = f"Factory {outcome}: {result['rationale']}"
+                if self.host.issue_intake_required:
+                    decision = (
+                        "needs information"
+                        if outcome == "needs_info"
+                        else "rejected this issue"
+                    )
+                    failure = f"Intake {decision}. {result['rationale']}"
+                self.host.native.update(outcome=outcome, failure=failure[:2000])
                 self.state["stage"] = "finished"
                 self.host.save()
                 return self.host.finish_failure()
-            self.state["stage"] = "specification"
+            if self.host.factory_enabled:
+                self.state["stage"] = "specification"
+            else:
+                self.state["stage"] = "finished"
+                self.host.native["phase"] = "ordinary_plan"
             self.host.save()
             return "continue"
         if stage == "specification":
@@ -256,6 +267,8 @@ class FactoryLifecycle:
                 self.host.native["context"]["document"],
                 self.configuration,
                 payload,
+                issue_fix=self.host.issue_intake_required,
+                pull_request_feedback=self.host.native.get("followup_feedback"),
             )
             deadline = self.state.setdefault(
                 "agent_deadline",
@@ -363,17 +376,28 @@ class FactoryLifecycle:
         self.recovery().observe_role(request["operation_id"], observed)
         if observed["state"] == "not-started":
             self.host.require_human_dispatch()
-            if not self.recovery().before_dispatch(request["operation_id"]):
+
+            def before_start():
+                if not self.recovery().before_dispatch(
+                    request["operation_id"], start_issue_branch=role == "build"
+                ):
+                    return False
+                data["start_intent"] = True
+                self.host.save()
+                self.host.resources.dispatch(self.host.run_id, request["operation_id"])
+                return True
+
+            if adapter.start(session, before_start=before_start) is None:
                 return None
-            data["start_intent"] = True
-            self.host.save()
-            self.host.resources.dispatch(self.host.run_id, request["operation_id"])
-            adapter.start(session)
+            if role == "intake":
+                self.host.status("intake", force=True)
             return None
         if observed["state"] == "running":
-            events = adapter.events(session)
+            events = (
+                adapter.events(session) if "followup" not in self.host.snapshot else []
+            )
             self.host.status(
-                "implementation",
+                "intake" if role == "intake" else "implementation",
                 detail=str(events[-1])[:2000] if events else "Factory role is running.",
             )
             return None
@@ -400,6 +424,15 @@ class FactoryLifecycle:
             raise NativeSessionError(str(exc)) from None
         if role != "build" and outcome["source"] != original:
             raise NativeSessionError("Read-only factory role changed candidate source.")
+        if role == "intake":
+            validate_issue_intake(
+                self.host.native["context"],
+                payload,
+                intake_only=not self.host.factory_enabled,
+            )
+            previous = self.state.get("previous_specification")
+            if previous and payload["verdict"] == "accept":
+                retain_criteria(previous["document"]["payload"], payload)
         save_artifact(
             self.host.workspace(),
             request["operation_id"],
