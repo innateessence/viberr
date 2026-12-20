@@ -1,0 +1,67 @@
+import json
+
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.views.decorators.debug import sensitive_variables
+
+from runner_control.services import redact_payload
+
+from .models import Credential
+from .redaction import selected_credential_values
+
+
+@sensitive_variables()
+def external_origins(values):
+    for value in values:
+        if not value.startswith("{"):
+            continue
+        try:
+            options = json.loads(value)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(options, dict) and options.get("provider") == "ollama":
+            origin = options.get("base_url")
+            if isinstance(origin, str):
+                yield origin
+
+
+@transaction.atomic
+@sensitive_variables()
+def present_connection_labels(labels, fallback, extra=()):
+    if not labels:
+        return []
+    references = set(Credential.all_objects.values_list("pk", flat=True).order_by())
+    try:
+        secrets = selected_credential_values(references)
+        return redact_payload(labels, [*secrets, *external_origins(secrets), *extra])
+    except ValidationError:
+        return fallback
+
+
+def visible_model_ids(models):
+    return [
+        model
+        for model, safe in zip(models, present_connection_labels(models, []))
+        if model == safe
+    ]
+
+
+@sensitive_variables()
+def present_connection_form(form):
+    if form.is_bound:
+        data = form.data.copy()
+        name = form["name"].value()
+        safe = present_connection_labels(
+            [name],
+            [""],
+            [data.get("secret"), data.get("connection_endpoint")],
+        )
+        if name != safe[0]:
+            data["name"] = ""
+            form.data = data
+    elif form.instance.pk:
+        name = form.instance.name
+        safe = present_connection_labels([name], [""])
+        if name != safe[0]:
+            form.initial["name"] = ""
+    return form

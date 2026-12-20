@@ -61,3 +61,24 @@ class CredentialAdmin(admin.ModelAdmin):
 @admin.register(RunnerPreflightGrant)
 class RunnerPreflightGrantAdmin(admin.ModelAdmin):
     list_display = ("runner", "credential")
+
+    @transaction.atomic
+    def save_model(self, request, obj, form, change):
+        from runner_control.deletion import lock_configuration
+
+        lock_configuration()
+        super().save_model(request, obj, form, change)
+
+    @transaction.atomic
+    def delete_model(self, request, obj):
+        from runner_control.deletion import lock_configuration
+
+        lock_configuration()
+        super().delete_model(request, obj)
+
+    @transaction.atomic
+    def delete_queryset(self, request, queryset):
+        from runner_control.deletion import lock_configuration
+
+        lock_configuration()
+        super().delete_queryset(request, queryset)

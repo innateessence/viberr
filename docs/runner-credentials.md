@@ -19,7 +19,8 @@ take a quiesced backup that includes the stored credentials and encryption key
 before upgrading.
 See [drain, backup and upgrade](docker-operations.md#drain-backup-and-upgrade).
 
-![Subscription login credential form](images/vibearr-connections.png)
+Use [Connections](connections.md) to add an account, run a free check and grant
+preflight access to a provisioned runner.
 
 Sign in, reconnect and log out through the
 [Docker operations procedure](docker-operations.md#subscription-login). Managed
