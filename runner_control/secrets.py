@@ -153,6 +153,10 @@ def selected_reference(data, runner, document):
         unavailable(
             "The run backend selection changed; stop and reconcile configuration."
         )
+    if purpose == "implementation" and not (review or analysis):
+        from .native_services import authorize_factory_models
+
+        authorize_factory_models(run.configuration_snapshot, project)
     return reference, backend, run, private_only and reconciliation
 
 

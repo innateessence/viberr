@@ -4,6 +4,12 @@ Factory execution is disabled by default. Existing native configuration continue
 to work without role capabilities. Enabling factory execution requires qualified,
 boot-bound worker profiles; a setting does not grant tools or establish readiness.
 
+With factory execution enabled, reviewers and the decision role default to the
+coding runner's [Review model](runner-settings.md). They use the project's
+effective implementation model if **Review model** is blank or the project
+selects a different provider. Intake, specification and build default to the
+effective implementation model. The runner editor sets these defaults directly.
+
 Use the project's existing runner override form to replace `Factory` with JSON:
 
 ```json
@@ -20,10 +26,11 @@ Use the project's existing runner override form to replace `Factory` with JSON:
 }
 ```
 
-Select a model supported by the configured native provider. Roles inherit the
-implementation backend, selected connection, model and instructions unless their
-model/instructions are replaced. Role settings cannot select another account,
-backend, executable, network policy or tool grant. The resolved configuration and
+Select a model supported by the configured native provider. Explicit role models
+take precedence over the defaults. Roles share the effective implementation
+backend and account and inherit implementation instructions unless the role
+supplies its own. Role settings cannot select another account, backend, executable,
+network policy or tool grant. The resolved configuration and
 existing credential metadata are frozen in the run's claim snapshot. Editing an
 override invalidates preflight's revision and applies to later attempts.
 

@@ -65,6 +65,12 @@ class Executor:
         return {"execution_identity": self.identity(), "worker_boot": self.boot}
 
     def termination_receipt(self, operation):
+        from vibearr_executor.client import ExecutorRejected
+
+        if operation not in self.manifests:
+            raise ExecutorRejected(
+                "Fixture operation was not prepared.", http_status=404
+            )
         manifest = self.manifests[operation]
         stopped = operation in self.stopped
         return {
@@ -80,7 +86,7 @@ class Executor:
         }
 
     def status(self, operation):
-        if operation in self.stopped:
+        if operation in self.stopped and operation in self.manifests:
             return {
                 "state": "exited",
                 "descendants_terminated": True,
@@ -116,17 +122,20 @@ class Adapter:
         self.state = "not-started"
         self.starts = []
         self.prepared = []
+        self.prepared_models = []
         self.terminated = True
 
     def diagnostics(self, policy, grant, *, model, proof=None):
         return {
             "auth_available": True,
-            "native_agent_ready": bool(proof),
+            "native_agent_ready": bool(proof and proof["account"]["model"] == model),
             "reason": "fixture",
         }
 
     def prepare_auth_probe(self, **request):
         self.prepared.append(request["operation_id"])
+        self.prepared_models.append(request["model"])
+        self.state = "not-started"
         account = {
             "backend": "codex",
             "credential_id": 1,
@@ -180,6 +189,7 @@ class Queue:
         self.candidates = [1, 2]
         self.manual_candidates = None
         self.review_candidates = []
+        self.analysis_candidates = []
         self.calls = []
 
     def request(self, method, path, payload=None, *, query=None):
@@ -194,6 +204,7 @@ class Queue:
                 "configuration_revision": "revision",
                 "project_ids": candidates,
                 "review_project_ids": self.review_candidates,
+                "analysis_project_ids": self.analysis_candidates,
             }
         return {
             "credential": {"id": 1, "version": 2},
@@ -350,6 +361,26 @@ class NativePreflightTests(unittest.TestCase):
         self.assertEqual(self.adapter.starts, [operation])
         self.assertEqual(self.state["gates"]["counts"], {})
 
+    def test_candidate_removed_during_fresh_usage_read_cannot_start_authentication(
+        self,
+    ):
+        def read_usage(account, observed):
+            self.queue.candidates = []
+            return UsageReading(
+                True,
+                (
+                    UsageWindow("weekly", 90, observed),
+                    UsageWindow("five_hour", 90, observed),
+                ),
+            )
+
+        check = self.usage_checkpoint(read_usage)
+        self.assertEqual(self.select(dispatch_checkpoint=check), [])
+        self.assertEqual(len(self.adapter.prepared), 1)
+        self.assertEqual(self.adapter.starts, [])
+        self.assertEqual(self.select(dispatch_checkpoint=check), [])
+        self.assertEqual(self.executor.purged, self.adapter.prepared)
+
     def test_preflight_grant_revoked_during_usage_blocks_authentication(self):
         revoked = False
 
@@ -426,6 +457,83 @@ class NativePreflightTests(unittest.TestCase):
         self.assertNotIn("retry_at", entry)
         self.assertNotIn("failures", entry)
 
+    def test_candidate_removed_during_active_checkpoint_cannot_resume_authentication(
+        self,
+    ):
+        self.select()
+        [operation] = self.adapter.starts
+        self.assertEqual(self.select(dispatch_checkpoint=lambda **_: False), [])
+        self.assertEqual(self.executor.paused, {operation})
+
+        def checkpoint(*, active_prompt=False):
+            self.assertTrue(active_prompt)
+            self.queue.candidates = []
+            return True
+
+        self.assertEqual(self.select(dispatch_checkpoint=checkpoint), [])
+        self.assertEqual(self.executor.resumed, [])
+        self.assertEqual(self.executor.purged, [operation])
+        self.assertEqual(self.adapter.prepared, [operation])
+
+    def test_active_preflight_is_polled_before_a_long_idle_interval(self):
+        controller = Controller(self.queue, self.journal)
+        configuration = {"global": {"polling_interval_seconds": 600}}
+        with (
+            patch.object(controller, "probe", return_value=configuration),
+            patch.object(controller, "cycle", return_value="preflight_pending"),
+            patch.object(
+                controller.stop, "wait", side_effect=lambda _: controller.stop.set()
+            ) as wait,
+        ):
+            controller.run()
+        wait.assert_called_once_with(5)
+
+    def test_active_only_settlement_retains_pending_probe_when_worker_is_unavailable(
+        self,
+    ):
+        from vibearr_executor.client import ExecutorUnavailable
+
+        self.select()
+        [operation] = self.adapter.starts
+        checkpoint = Mock(return_value=True)
+        with patch.object(
+            self.executor,
+            "capabilities",
+            side_effect=ExecutorUnavailable("Fixture worker unavailable"),
+        ):
+            self.preflight.settle_pending(
+                self.state["native_preflight"],
+                self.state,
+                self.configuration,
+                dispatch_checkpoint=checkpoint,
+            )
+        [entry] = self.journal.load()["native_preflight"]["accounts"].values()
+        self.assertTrue(entry["pending"])
+        self.assertEqual(entry["request"]["operation_id"], operation)
+        self.assertIn("Fixture worker unavailable", entry["reason"])
+        checkpoint.assert_not_called()
+
+    def test_active_only_settlement_after_restart_filters_out_unqualified_issue_intake(
+        self,
+    ):
+        self.queue.manual_candidates = [1]
+        self.select()
+        [operation] = self.adapter.starts
+        self.select(dispatch_checkpoint=lambda **_: False)
+        self.state = self.journal.load()
+        self.preflight.manual_only = False
+        self.queue.manual_candidates = []
+
+        self.preflight.settle_pending(
+            self.state["native_preflight"],
+            self.state,
+            self.configuration,
+            dispatch_checkpoint=lambda **_: True,
+        )
+        self.assertTrue(self.preflight.manual_only)
+        self.assertEqual(self.executor.purged, [operation])
+        self.assertEqual(self.executor.resumed, [])
+
     def test_idle_queue_makes_no_secret_requests_or_paid_probe(self):
         self.queue.candidates = []
         self.assertEqual(self.select(), [])
@@ -458,6 +566,116 @@ class NativePreflightTests(unittest.TestCase):
             "Factory", self.state["native_preflight"]["reviews"]["1"]["reason"]
         )
         self.assertEqual(len(self.adapter.starts), 1)
+
+    def qualify_read_only_workflows(self):
+        self.enterContext(
+            patch(
+                "vibearr_runner.native_conformance.require_factory_capabilities",
+                return_value={
+                    "reviewer-code": {
+                        "qualification": {"image_digest": self.stdlib.image}
+                    }
+                },
+            )
+        )
+        self.enterContext(
+            patch("vibearr_runner.native_conformance.require_private_review")
+        )
+
+    def test_eligible_workflows_prove_only_their_distinct_models(self):
+        self.qualify_read_only_workflows()
+        first, second = self.configuration["projects"]
+        first.update(review_dispatch_available=True, analysis_dispatch_available=True)
+        first["effective"]["analysis_model"] = "analysis-model"
+        first["execution_policy"]["validation_profile"] = self.stdlib.profile_id
+        second["review_dispatch_available"] = True
+        second["effective"].update(
+            review_model="review-model", analysis_model="unused-model"
+        )
+        self.queue.candidates = [1]
+        self.queue.review_candidates = [1, 2]
+        self.queue.analysis_candidates = [1, 2]
+
+        for model in ("model", "review-model", "analysis-model"):
+            self.assertEqual(self.select(), [])
+            self.assertEqual(self.adapter.prepared_models[-1], model)
+            self.adapter.state = "exited"
+        self.assertEqual(self.select(), [1])
+        self.assertEqual(self.preflight.review_projects, [1, 2])
+        self.assertEqual(self.preflight.analysis_projects, [1])
+        self.assertEqual(
+            self.adapter.prepared_models, ["model", "review-model", "analysis-model"]
+        )
+
+    def test_restart_retires_review_probe_when_only_an_ineligible_project_keeps_its_model(
+        self,
+    ):
+        self.qualify_read_only_workflows()
+        first, second = self.configuration["projects"]
+        first["review_dispatch_available"] = True
+        first["effective"]["review_model"] = "former-review-model"
+        second["effective"]["implementation_model"] = "former-review-model"
+        self.queue.candidates = []
+        self.queue.review_candidates = [1]
+        self.assertEqual(self.select(), [])
+        [operation] = self.adapter.starts
+
+        self.state = self.journal.load()
+        first["effective"]["review_model"] = "replacement-review-model"
+        self.assertEqual(self.select(), [])
+        self.assertEqual(self.executor.stopped, [operation])
+        self.assertEqual(
+            self.adapter.prepared_models,
+            ["former-review-model", "replacement-review-model"],
+        )
+        self.adapter.state = "exited"
+        self.assertEqual(self.select(), [])
+        self.assertEqual(self.preflight.review_projects, [1])
+        proofs = [
+            entry["proof"]["account"]["model"]
+            for entry in self.state["native_preflight"]["accounts"].values()
+            if "proof" in entry
+        ]
+        self.assertEqual(proofs, ["replacement-review-model"])
+
+    def test_invalid_review_model_does_not_fall_back_or_request_credentials(self):
+        first = self.configuration["projects"][0]
+        first["review_dispatch_available"] = True
+        first["effective"]["review_model"] = ""
+        self.queue.candidates = []
+        self.queue.review_candidates = [1]
+
+        self.assertEqual(self.select(), [])
+        self.assertEqual(self.preflight.review_projects, [])
+        self.assertEqual(self.adapter.prepared, [])
+        self.assertEqual(len(self.queue.calls), 1)
+        self.assertIn(
+            "valid native CLI model",
+            self.state["native_preflight"]["reviews"]["1"]["reason"],
+        )
+
+    def test_reselected_model_waits_for_recorded_retirement_before_a_new_probe(self):
+        self.select()
+        [original] = self.adapter.starts
+        self.queue.candidates = []
+        with patch.object(
+            self.executor, "stop", return_value={"state": "running"}
+        ) as stop:
+            self.assertEqual(self.select(), [])
+            self.state = self.journal.load()
+            self.queue.candidates = [1]
+            checkpoint = Mock(return_value=True)
+            self.assertEqual(self.select(dispatch_checkpoint=checkpoint), [])
+            self.assertEqual(
+                [call.args for call in stop.call_args_list], [(original,), (original,)]
+            )
+            checkpoint.assert_not_called()
+            self.assertEqual(self.adapter.prepared, [original])
+
+        self.assertEqual(self.select(), [])
+        self.assertEqual(self.executor.purged, [original])
+        self.assertEqual(len(self.adapter.starts), 2)
+        self.assertNotEqual(self.adapter.starts[1], original)
 
     def test_merge_policy_is_rejected_before_secrets_or_paid_probe(self):
         for project in self.configuration["projects"]:
@@ -535,6 +753,25 @@ class NativePreflightTests(unittest.TestCase):
         self.select()
         self.assertEqual(self.executor.stopped, [request["operation_id"]])
         self.assertEqual(self.adapter.prepared, [])
+
+    def test_expired_unprepared_journal_retires_the_worker_record_before_replacement(
+        self,
+    ):
+        self.select(dispatch_checkpoint=lambda **_: False)
+        self.state = self.journal.load()
+        [entry] = self.state["native_preflight"]["accounts"].values()
+        original = entry["request"]["operation_id"]
+        entry.pop("session")
+        self.journal.save(self.state)
+        after_deadline = datetime.fromisoformat(
+            entry["request"]["deadline"]
+        ) + timedelta(seconds=1)
+
+        with patch("vibearr_runner.native_preflight.now", return_value=after_deadline):
+            self.assertEqual(self.select(), [])
+        self.assertEqual(self.executor.purged, [original])
+        [started] = self.adapter.starts
+        self.assertNotEqual(started, original)
 
     def test_exited_probe_without_descendant_proof_keeps_the_original_fence(self):
         self.select()

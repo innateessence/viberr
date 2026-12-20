@@ -84,6 +84,7 @@ class NativeCLIAdapter:
         self.client = client
         self.provider = provider
         self.version = VERSIONS[provider]
+        self.auth_proof_version = 1 if provider == "opencode" else 2
 
     def start(self, session: NativeSession, *, before_start=None) -> dict | None:
         capabilities = self.client.capabilities()
@@ -434,12 +435,28 @@ class NativeCLIAdapter:
             )
         login_digest = ""
         if self.provider != "opencode":
-            status = self.client.request(
-                f"/v3/logins/{self.provider}/{session.account['credential_id']}"
+            scope = {
+                "operation_id": session.manifest["operation_id"],
+                "phase": "agent",
+                "worker_instance": session.execution_identity["instance_id"],
+                "worker_boot": session.execution_identity["worker_boot"],
+                "binding_digest": session.runtime_binding_digest,
+                "source_digest": session.manifest["source_digest"],
+                "context_digest": session.manifest["context_digest"],
+            }
+            status = self.client.completed_login(
+                scope,
+                provider=self.provider,
+                credential_id=session.account["credential_id"],
+                model=session.account["model"],
             )
             login_digest = status.get("login_digest", "")
+            if status.get("available") is not True or not login_digest:
+                raise NativeSessionError(
+                    "The native probe's completed login could not be verified; repeat diagnostics."
+                )
         return {
-            "schema_version": 1,
+            "schema_version": self.auth_proof_version,
             "adapter": self.provider,
             "authenticated": True,
             "account": session.account,
@@ -488,7 +505,7 @@ class NativeCLIAdapter:
                 ready = all(
                     (
                         proof.get("adapter") == self.provider,
-                        proof.get("schema_version") == 1,
+                        proof.get("schema_version") == self.auth_proof_version,
                         proof.get("account") == account,
                         proof.get("auth_kind") == reference["kind"],
                         proof.get("authenticated") is True,

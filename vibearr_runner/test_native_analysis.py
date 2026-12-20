@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+import json
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 from uuid import UUID, uuid5
@@ -112,10 +113,14 @@ class NativeAnalysisTests(TestCase):
     def test_preflight_requires_exact_offline_profile_and_grants_only_model_access(
         self,
     ):
-        self.state.pop("run")
+        run = self.state.pop("run")
+        analysis_model = "analysis-model"
         project = {
             "project_id": 7,
-            "effective": self.snapshot["effective"],
+            "effective": {
+                **self.snapshot["effective"],
+                "analysis_model": analysis_model,
+            },
             "execution_policy": self.snapshot["execution_policy"],
             "analysis_dispatch_available": True,
             "analysis_errors": [],
@@ -141,6 +146,18 @@ class NativeAnalysisTests(TestCase):
         self.assertEqual(self.host.claim_review_project_ids, [])
         self.assertEqual(self.host.claim_analysis_project_ids, [7])
         self.assertTrue(self.host.claim_manual_only)
+        [probe] = self.executor.manifests.values()
+        self.assertEqual(
+            json.loads(self.executor.artifacts[probe["context_digest"]])["model"],
+            analysis_model,
+        )
+
+        self.snapshot["effective"]["implementation_model"] = analysis_model
+        self.state["run"] = run
+        self.assertEqual(self.step(), "wait")
+        session = self.state["native"]["analysis"]["session"]
+        self.assertEqual(session["manifest"]["profile_id"], "factory-reviewer-code")
+        self.assertEqual(session["account"]["model"], analysis_model)
 
     def test_restarts_reconcile_probe_intent_before_single_offline_dispatch(self):
         self.assertEqual(self.step(), "wait")

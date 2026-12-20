@@ -74,7 +74,7 @@ class ClaudeSettingsTests(TestCase):
         form = RunnerSettingsForm()
         model = form.fields["implementation_model"]
         self.assertEqual(model.widget.attrs["list"], "runner-claude-models")
-        self.assertIn("Native adapters", model.help_text)
+        self.assertIn("Plans, changes and repairs.", model.help_text)
 
     def test_project_model_choices_use_provider_list(self):
         form = ProjectRunnerSettingsForm()

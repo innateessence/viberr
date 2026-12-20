@@ -96,7 +96,7 @@ def authorize_analysis_configuration(run, document):
     ):
         raise RunConflict("Analysis repository or execution policy changed.")
     if snapshot.get("effective") != current["effective"]:
-        raise RunConflict("Analysis account or credential selection changed.")
+        raise RunConflict("Analysis account, model, or credential selection changed.")
     expected_versions = {
         entry["id"]: entry["secret_version"]
         for entry in snapshot["credential_references"]

@@ -27,6 +27,55 @@ def image_record(path, *, binding, url, viewport, theme):
     )
 
 
+async def check_task_models(page):
+    await page.wait_for_load_state("domcontentloaded")
+    provider = page.get_by_role("combobox", name="Provider", exact=True)
+    implementation = page.get_by_role(
+        "combobox", name="Implementation model", exact=True
+    )
+    review = page.get_by_role("combobox", name="Review model", exact=True)
+    analysis = page.get_by_role("combobox", name="Analysis model", exact=True)
+    submitted_models = """provider => {
+        const data = new FormData(provider.form);
+        return ["implementation_model", "review_model", "analysis_model"]
+            .map(field => data.getAll(`runner-${field}`));
+    }"""
+
+    await provider.select_option("codex")
+    await implementation.select_option("gpt-6.2-sol")
+    await review.select_option("gpt-6.3-astra")
+    await analysis.select_option(label="Enter a custom model ID")
+    await page.get_by_label("Custom analysis model ID", exact=True).fill(
+        "custom-analysis.v2"
+    )
+    if await provider.evaluate(submitted_models) != [
+        ["gpt-6.2-sol"],
+        ["gpt-6.3-astra"],
+        ["custom-analysis.v2"],
+    ]:
+        raise RuntimeError(
+            "Coding Runner dropdowns did not submit the three selected model IDs."
+        )
+
+    await review.select_option(label="Use implementation model")
+    await provider.select_option("claude")
+    options = await implementation.locator("option").evaluate_all(
+        "options => options.map(option => option.value)"
+    )
+    if "claude-sonnet-5-5" not in options or "gpt-6.2-sol" in options:
+        raise RuntimeError(
+            "Coding Runner model choices did not follow the selected provider."
+        )
+    if await provider.evaluate(submitted_models) != [
+        ["gpt-6.2-sol"],
+        [""],
+        ["custom-analysis.v2"],
+    ]:
+        raise RuntimeError(
+            "Coding Runner did not preserve model values or submit a blank inherited model."
+        )
+
+
 async def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, exist_ok=True)
@@ -162,6 +211,7 @@ async def main():
             await page.get_by_role("status").filter(
                 has_text="Coding runner settings saved."
             ).wait_for()
+            await check_task_models(page)
             await page.goto(
                 BASE + "/token-budgets/?theme=light", wait_until="networkidle"
             )

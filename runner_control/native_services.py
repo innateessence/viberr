@@ -12,6 +12,7 @@ from projects.models import Project
 from vibearr_runner import native_contract as contract
 from vibearr_runner.factory_contract import repair_limit
 from vibearr_runner.factory_delivery import factory_enabled
+from vibearr_runner.factory_routing import AGENT_ROLES
 from vibearr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import (
@@ -217,6 +218,26 @@ def pin_context_fork(run, fork):
     )
 
 
+def authorize_factory_models(snapshot, project):
+    frozen_enabled = factory_enabled(snapshot)
+    current = project["effective"].get("factory")
+    current_enabled = isinstance(current, dict) and current.get("enabled") is True
+    if frozen_enabled != current_enabled:
+        raise RunConflict("Factory enablement changed; retry explicitly.")
+    if not frozen_enabled:
+        return
+    if not project["structurally_valid"]:
+        raise RunConflict("Current factory configuration is unavailable.")
+    frozen_roles = snapshot["effective"]["factory"].get("roles", {})
+    current_roles = current.get("roles", {})
+    if any(
+        frozen_roles.get(role, {}).get("model")
+        != current_roles.get(role, {}).get("model")
+        for role in AGENT_ROLES
+    ):
+        raise RunConflict("Factory role model selection changed; retry explicitly.")
+
+
 def authorize(run, document=None):
     if is_review_run(run):
         raise RunConflict("Private reviews cannot start coding or publication.")
@@ -267,6 +288,7 @@ def authorize(run, document=None):
             raise RunConflict(
                 "Native account or credential selection changed; retry explicitly."
             )
+    authorize_factory_models(run.configuration_snapshot, project)
     versions = {entry["id"]: entry for entry in document["credentials"]}
     for entry in run.configuration_snapshot["credential_references"]:
         if entry["id"] not in {

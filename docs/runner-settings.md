@@ -7,6 +7,25 @@ There is no configured limit on the number of runners or schedules. Issue import
 credentials and intervals remain on **Settings** and are independent of execution
 schedules.
 
+Choose **Implementation model**, **Review model** and **Analysis model** in the
+coding runner editor. For example, select `gpt-6.2-sol` for implementation and
+`gpt-6.3-astra` for both review and analysis. The dropdowns list examples for
+the selected provider. Select **Enter a custom model ID** to use another model.
+All three use the same provider, account, schedule and token budget. See the
+editor on [desktop](screenshots/runner-settings/task-models-desktop.png) or
+[mobile](screenshots/runner-settings/task-models-mobile.png).
+
+Choose **Use implementation model** to let review or analysis inherit the
+project's effective implementation model independently. A project that selects
+a different provider uses its effective implementation model for both tasks.
+**Review model** applies to incoming pull requests and sets the default for
+reviewers and the decision role when a project has [factory execution](factory-routing.md)
+enabled. Explicit factory role models take precedence.
+
+The runner checks model access only for eligible work, and the check can use tokens.
+A valid result is shared across task types that use the same model and account on
+the same worker and runtime profile.
+
 Open **Configuration → Schedules**, directly below Coding Runners, to create,
 edit, and delete named schedules. A schedule owns its processing mode, timezone,
 and weekday windows. Choose it in the coding runner's Schedule field; multiple
@@ -114,8 +133,8 @@ Changing the recipe invalidates preflight for future claims and prevents further
 execution or publication under an incompatible active policy.
 
 **Review PRs** can run on monitored repositories with **No supported checks**.
-Private reviews use the selected implementation provider, account and model and
-the runner's issue-read GitHub connection. The app fetches the pinned pull request
+Private reviews use the resolved review model, the effective provider account,
+and the issue-read GitHub connection. The app fetches the pinned pull request
 revision and gives the qualified read-only reviewer a bounded file containing the
 diff and relevant source. The worker disables the reviewer's tools. Reviews
 require no repository publication credential.
@@ -177,8 +196,9 @@ reserved submission. If delivery remains uncertain, check the upstream PR.
 Turn on **Monitored** and **Analyze project** in **Projects** and select
 **Python 3.12 unittest** under **Checks**. Scheduled sync uses the configured
 base branch or the confirmed default branch. It queues at most one scan claim per
-project per UTC day. New scans share the reviewer's implementation account,
-model, release qualification, schedule, reserve and single active slot.
+project per UTC day. Scans use the resolved analysis model and share the provider
+account, release qualification, schedule, reserve and single active slot with
+the runner's other tasks.
 The app uses GitHub read access to fetch the pinned source. An explicit GitHub
 rate limit stops the current scan. Other transient source-read failures can be
 retried within the read deadline. The full report is saved privately in Vibearr.
@@ -304,8 +324,9 @@ supplies that revision. Inside the claim transaction,
 `locked_configuration_snapshot(project, expected_revision, runner)` locks settings
 and credentials, rejects stale/structurally incomplete configuration, and returns
 `(revision, snapshot)`. The run retains the selected configuration ID and settings
-snapshot. Later gates read that identity's current pause/schedule/reserve controls;
-backend, model, instruction and command edits affect future attempts. Native
+snapshot. Later gates read that identity's current pause, schedule and reserve controls.
+Backend, model, instruction and command edits apply to new attempts. Authority checks
+can also stop an active run if its effective provider or model changes. Native
 execution rejects a changed configuration assignment. Configuration/project saves
 share the default settings row lock. Direct SQL/bulk updates must coordinate this
 lock. Credential delivery validates the selected runner's references and grants.

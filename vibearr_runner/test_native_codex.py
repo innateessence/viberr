@@ -53,6 +53,8 @@ class ExecutorFixture:
         self.qualification_version = QUALIFICATION_VERSION
         self.binding_digest = "b" * 64
         self.export_unchanged = False
+        self.login_digest = LOGIN_DIGEST
+        self.returned_logins = {}
 
     def capabilities(self):
         return {
@@ -83,7 +85,13 @@ class ExecutorFixture:
         }
 
     def request(self, path):
-        return {"available": True, "login_digest": LOGIN_DIGEST}
+        return {"available": True, "login_digest": self.login_digest}
+
+    def completed_login(self, scope, *, provider, credential_id, model):
+        returned_digest = self.returned_logins.get(scope["operation_id"])
+        if returned_digest != self.login_digest:
+            return {"available": False}
+        return {"available": True, "login_digest": returned_digest}
 
     def supply_secret(self, operation, secret):
         self.secrets[operation] = secret
@@ -114,6 +122,7 @@ class ExecutorFixture:
 
     def complete(self, operation, *, exit_code=0, truncated=False):
         self.state = "exited"
+        self.returned_logins[operation] = self.login_digest
         self.receipt = {
             "run_id": self.prepared[operation]["run_id"],
             "operation_id": operation,
@@ -156,6 +165,20 @@ class NativeCodexTests(unittest.TestCase):
 
     def prepare(self):
         return self.adapter.prepare(**self.request)
+
+    def complete_probe(self, *, refreshed_digest=None):
+        request = {
+            key: value
+            for key, value in self.request.items()
+            if key not in {"source", "prompt"}
+        }
+        session = self.adapter.prepare_auth_probe(**request)
+        self.client.content = self.completed_events()
+        self.client.export_unchanged = True
+        if refreshed_digest is not None:
+            self.client.login_digest = refreshed_digest
+        self.client.complete(session.manifest["operation_id"])
+        return session
 
     def completed_events(self):
         return (
@@ -374,21 +397,48 @@ class NativeCodexTests(unittest.TestCase):
         self.assertFalse(result["native_agent_ready"])
 
     def test_authentication_probe_produces_bound_live_proof(self):
-        request = {
-            key: value
-            for key, value in self.request.items()
-            if key not in {"source", "prompt"}
-        }
-        session = self.adapter.prepare_auth_probe(**request)
-        self.client.content = self.completed_events()
-        self.client.export_unchanged = True
-        self.client.complete(session.manifest["operation_id"])
+        session = self.complete_probe()
         proof = self.adapter.authentication_result(session)
+        self.assertEqual(proof["schema_version"], 2)
         result = self.adapter.diagnostics(
             self.policy, credential(), model=self.request["model"], proof=proof
         )
         self.assertTrue(result["authenticated"])
         self.assertTrue(result["native_agent_ready"])
+
+    def test_legacy_subscription_proof_is_unready_with_a_matching_login(self):
+        session = self.complete_probe()
+        proof = self.adapter.authentication_result(session)
+        proof["schema_version"] = 1
+        result = self.adapter.diagnostics(
+            self.policy, credential(), model=self.request["model"], proof=proof
+        )
+        self.assertTrue(result["auth_available"])
+        self.assertFalse(result["authenticated"])
+        self.assertFalse(result["native_agent_ready"])
+
+    def test_authentication_probe_binds_the_login_refreshed_by_the_operation(self):
+        refreshed_digest = "e" * 64
+        session = self.complete_probe(refreshed_digest=refreshed_digest)
+        proof = self.adapter.authentication_result(session)
+        self.assertEqual(proof["login_digest"], refreshed_digest)
+        self.assertTrue(
+            self.adapter.diagnostics(
+                self.policy, credential(), model=self.request["model"], proof=proof
+            )["authenticated"]
+        )
+
+    def test_replacing_login_after_probe_exit_prevents_authentication_proof(self):
+        session = self.complete_probe()
+        self.client.login_digest = "e" * 64
+        with self.assertRaisesRegex(NativeSessionError, "completed login"):
+            self.adapter.authentication_result(session)
+
+    def test_authentication_probe_requires_completed_login_evidence(self):
+        session = self.complete_probe()
+        del self.client.returned_logins[session.manifest["operation_id"]]
+        with self.assertRaisesRegex(NativeSessionError, "completed login"):
+            self.adapter.authentication_result(session)
 
     def test_regular_task_cannot_be_used_as_fixed_authentication_probe(self):
         session = self.prepare()

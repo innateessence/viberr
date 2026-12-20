@@ -2,8 +2,9 @@
   {% if field.widget_type == "checkbox" %}
     <label class="checkbox-label" for="{{ field.id_for_label }}">{{ field }}<span class="checkbox-copy"><span>{{ field.label }}</span>{% if field.help_text %}<span class="field-hint">{{ field.help_text }}</span>{% endif %}</span></label>
   {% else %}
-    <label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
-    {% if field.help_text %}<p class="field-hint">{{ field.help_text }}</p>{% endif %}
+    <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+    {% if task_model %}<div class="runner-model-control">{{ field }}</div>{% else %}{{ field }}{% endif %}
+    {% if field.help_text %}<p class="field-hint"{% if task_model %} id="{{ field.auto_id }}_helptext"{% endif %}>{{ field.help_text }}{% if task_model and field.name != 'implementation_model' %}<noscript> Leave blank to use the implementation model.</noscript>{% endif %}</p>{% endif %}
   {% endif %}
   {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
 </div>

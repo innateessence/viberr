@@ -182,6 +182,30 @@ class CompactConnections:
                 return {"available": False}
             return {"available": True, "login_digest": digest(canonical(files))}
 
+    def completed_login(self, scope, *, provider, credential_id, model):
+        checked_scope(scope)
+        with self.lock:
+            try:
+                record = self._read(scope["operation_id"])
+                intent = record["intent"]
+                selected = intent["connection"]
+                if (
+                    scope["phase"] != "agent"
+                    or record["scope"] != scope
+                    or record["state"] != "finished"
+                    or selected["provider"] != provider
+                    or selected["credential_id"] != credential_id
+                    or intent["model"] != model
+                ):
+                    return {"available": False}
+                returned_digest = sha256(record["returned_digest"])
+                current = self.status(provider, credential_id)
+            except (OSError, ValueError, KeyError, TypeError):
+                return {"available": False}
+            if current.get("login_digest") != returned_digest:
+                return {"available": False}
+            return {"available": True, "login_digest": returned_digest}
+
     def usage(self, provider, credential_id):
         from datetime import UTC
         from .subscription_usage import read_subscription_usage
@@ -667,6 +691,13 @@ class ConnectionHandler(BaseHTTPRequestHandler):
                 "credential_id",
             }:
                 result = manager.status(data["provider"], data["credential_id"])
+            elif self.path == "/v4/connections/status" and set(data) == {
+                "scope",
+                "provider",
+                "credential_id",
+                "model",
+            }:
+                result = manager.completed_login(**data)
             elif self.path == "/v4/connections/prepare" and set(data) == {
                 "scope",
                 "connection",
@@ -809,6 +840,17 @@ class CompactClient:
                 {"provider": parts[3], "credential_id": int(parts[4])},
             )
         return self.worker.request(path, data)
+
+    def completed_login(self, scope, *, provider, credential_id, model):
+        return self.mediation.request(
+            "/v4/connections/status",
+            {
+                "scope": scope,
+                "provider": provider,
+                "credential_id": credential_id,
+                "model": model,
+            },
+        )
 
     def prepare(self, manifest):
         operation_id = identifier(manifest.get("operation_id"))

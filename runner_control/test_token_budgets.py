@@ -229,8 +229,11 @@ class WeeklyDrainMigrationTests(TransactionTestCase):
         saved = legacy.objects.create(name="Legacy", weekly_remaining_percent=0)
         executor = MigrationExecutor(connection)
         executor.migrate(after)
-        migrated = TokenBudget.objects.get(pk=saved.pk)
+        upgraded = executor.loader.project_state(after).apps.get_model(
+            "runner_control", "TokenBudget"
+        )
+        migrated = upgraded.objects.get(pk=saved.pk)
         self.assertEqual(
             (migrated.drain_at_hours, migrated.drain_remaining_percent), (0, 5)
         )
-        self.assertEqual(TokenBudget.objects.create(name="New").drain_at_hours, 24)
+        self.assertEqual(upgraded.objects.create(name="New").drain_at_hours, 24)

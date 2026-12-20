@@ -1,5 +1,7 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Coding runner · vibearr{% endblock %}
+{% block extra_styles %}<link rel="stylesheet" href="{% static 'runner_control/model_choices.css' %}">{% endblock %}
 {% block runners_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">{% if settings_id %}Edit coding runner{% else %}Add coding runner{% endif %}</h1><p class="subtitle">Execution scheduling is independent of issue discovery. Live execution remains release-gated.</p></div><a class="button-filter" href="{% url 'coding_runner_list' %}">All coding runners</a></section>
@@ -21,11 +23,12 @@
         {% include "runner_control/_settings_groups.html" %}
         <div class="form-actions"><button class="button-primary" type="submit">Save coding runner settings</button></div>
       </form>
-      {% include "runner_control/_claude_models.html" %}
+      {% include "runner_control/_claude_models.html" with task_models=True %}
+      <script src="{% static 'runner_control/model_choices.js' %}" defer></script>
       {% endif %}
     </section>
     <section class="panel composer" aria-labelledby="project-configuration">
-      <h2 id="project-configuration">Project configuration</h2><p>Project overrides apply on top of this runner's settings. Backend, model and instruction edits apply to future tasks. Pause, schedule and reserve changes apply at the next gate.</p>
+      <h2 id="project-configuration">Project configuration</h2><p>Project overrides apply on top of this runner's settings. New tasks use the saved settings. An active run can stop at its next configuration check if its provider or model changes. Pause, schedule and reserve changes apply at the next gate.</p>
       {% for project in runner_configuration.projects %}<p><a href="{% url 'edit_project' project.project_id %}">{{ project.project_name }}</a>: {{ project.structurally_valid|yesno:"Structurally valid,Missing configuration" }}</p>{% for error in project.errors %}<p class="field-error">{{ error.field }}: {{ error.message }}</p>{% endfor %}{% empty %}<p class="field-hint">Add a project to inspect effective configuration.</p>{% endfor %}
     </section>
     <section class="panel composer" id="diagnostics" aria-label="Runner diagnostics">

@@ -12,8 +12,10 @@
 </fieldset>
 <fieldset class="settings-group" id="backends"><legend>Coding backend</legend>
 {% include "runner_control/_field.html" with field=runner_form.implementation_backend %}
-{% include "runner_control/_field.html" with field=runner_form.implementation_model %}
 {% include "runner_control/_field.html" with field=runner_form.implementation_credential %}
+{% include "runner_control/_field.html" with field=runner_form.implementation_model task_model=True %}
+{% include "runner_control/_field.html" with field=runner_form.review_model task_model=True %}
+{% include "runner_control/_field.html" with field=runner_form.analysis_model task_model=True %}
 {% include "runner_control/_field.html" with field=runner_form.implementation_instructions %}
 {% include "runner_control/_field.html" with field=runner_form.issue_credential %}
 {% include "runner_control/_field.html" with field=runner_form.repository_credential %}

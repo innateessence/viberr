@@ -175,14 +175,18 @@ class NativeReviewTests(TestCase):
         return NativeLifecycle(self.host, executor=self.executor).step(self.state)
 
     def test_review_only_preflight_requires_selected_account_and_read_only_worker(self):
-        self.state.pop("run")
+        run = self.state.pop("run")
+        review_model = "review-model"
         config = {
             "revision": "fixture",
             "credentials": [{"id": 1, "secret_version": 2}],
             "projects": [
                 {
                     "project_id": 7,
-                    "effective": self.snapshot["effective"],
+                    "effective": {
+                        **self.snapshot["effective"],
+                        "review_model": review_model,
+                    },
                     "execution_policy": self.snapshot["execution_policy"],
                     "review_dispatch_available": True,
                     "native_dispatch_available": False,
@@ -211,9 +215,19 @@ class NativeReviewTests(TestCase):
             },
         )
         self.assertEqual(len(self.executor.started), 1)
+        [probe] = self.executor.manifests.values()
+        self.assertEqual(probe["profile_id"], "native-default")
         self.assertEqual(
-            next(iter(self.executor.manifests.values()))["profile_id"], "native-default"
+            json.loads(self.executor.artifacts[probe["context_digest"]])["model"],
+            review_model,
         )
+
+        self.snapshot["effective"]["implementation_model"] = review_model
+        self.state["run"] = run
+        self.assertEqual(self.step(), "wait")
+        session = self.state["native"]["review"]["session"]
+        self.assertEqual(session["manifest"]["profile_id"], "factory-reviewer-code")
+        self.assertEqual(session["account"]["model"], review_model)
 
     def test_review_uses_only_the_pinned_archive_and_rechecks_before_finishing(self):
         self.report["findings"].append(review_finding())

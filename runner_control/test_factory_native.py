@@ -30,7 +30,7 @@ from . import test_native_protocol as native_fixture
 from . import test_factory_artifacts as artifact_fixture
 from .factory_native import candidate_binding, require_artifact_binding
 from .factory_services import save_artifact
-from .configuration import configuration_document
+from .configuration import configuration_document, effective_project_configuration
 from .native_services import selected_account, update_status
 from .plan_services import save_context, save_plan
 from .retention import acknowledge, purge_run
@@ -43,13 +43,20 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
         super().setUp()
         self.executor = RoleExecutor(self.profile)
         self.worker_identity = self.executor.identity()
-        self.configuration = {
+        factory = {
             "schema_version": 1,
             "enabled": True,
             "roles": {
                 role: {"model": "role-model", "instructions": ""} for role in BASE_ROLES
             },
         }
+        ProjectRunnerSettings.objects.create(
+            project=self.project,
+            overrides={"factory": {"mode": "replace", "value": factory}},
+        )
+        self.configuration = effective_project_configuration(self.project)["effective"][
+            "factory"
+        ]
         self.run.configuration_snapshot["effective"]["factory"] = self.configuration
         self.run.save(update_fields=["configuration_snapshot"])
         self.criterion = "Pass the independent required validation checks."
@@ -673,25 +680,27 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         )
 
     def claim_issue(self, *, full_factory=False):
-        ProjectRunnerSettings.objects.create(
+        ProjectRunnerSettings.objects.update_or_create(
             project=self.project,
-            overrides={
-                "implementation_instructions": {
-                    "mode": "replace",
-                    "value": "Use the configured implementation instructions.",
-                },
-                "factory": {
-                    "mode": "replace",
-                    "value": {
-                        "enabled": full_factory,
-                        "roles": {
-                            "intake": {
-                                "model": "gpt-5.5",
-                                "instructions": "Use the configured factory instructions.",
-                            }
+            defaults={
+                "overrides": {
+                    "implementation_instructions": {
+                        "mode": "replace",
+                        "value": "Use the configured implementation instructions.",
+                    },
+                    "factory": {
+                        "mode": "replace",
+                        "value": {
+                            "enabled": full_factory,
+                            "roles": {
+                                "intake": {
+                                    "model": "gpt-5.5",
+                                    "instructions": "Use the configured factory instructions.",
+                                }
+                            },
                         },
                     },
-                },
+                }
             },
         )
         self.run = claim_run(
