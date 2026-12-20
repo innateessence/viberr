@@ -20,3 +20,9 @@ Release evidence also includes real account renewal, two dependent source tasks
 with verified human merges, and designated-repository demonstrations of fork
 delivery, private and authorized GitHub reviews, and verified issue filing.
 [Release contract](vibearr-mvp.md), [read-only acceptance observer](factory-acceptance.md).
+
+## Next roadmap
+
+The [shared runner and interface plan](shared-runner-plan.md) covers the proposed
+Dashboard, browser-managed connections, per-task models and priority selection on
+one runner. Its mockups and acceptance scenarios describe future work.

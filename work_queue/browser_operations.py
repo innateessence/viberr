@@ -40,8 +40,8 @@ class OperationsBrowserTests(unittest.TestCase):
         response = self.page.goto(self.base_url + path)
         self.assertEqual(response.status, 200)
 
-    def screenshot(self, name):
-        self.page.screenshot(path=str(self.artifacts / name), full_page=True)
+    def screenshot(self, name, *, full_page=True):
+        self.page.screenshot(path=str(self.artifacts / name), full_page=full_page)
 
     def test_queue_status_navigation_preserves_filters_and_clear_keeps_status(self):
         self.visit("/queue/?q=queue&priority=high&status=queued")
@@ -71,7 +71,7 @@ class OperationsBrowserTests(unittest.TestCase):
         self.visit("/system/")
         self.page.get_by_role("link", name="Configure runners", exact=True).click()
         expect(
-            self.page.get_by_role("heading", name="Coding Runners", exact=True)
+            self.page.get_by_role("heading", name="Code Runners", exact=True)
         ).to_be_visible()
         self.page.get_by_role("navigation", name="Main navigation").get_by_role(
             "link", name="Queue", exact=True
@@ -112,7 +112,7 @@ class OperationsBrowserTests(unittest.TestCase):
         self.page.reload()
         expect(
             self.page.get_by_role("navigation", name="Main navigation")
-        ).to_be_visible()
+        ).to_be_hidden()
         self.assertLessEqual(
             self.page.evaluate("document.documentElement.scrollWidth"), 390
         )
@@ -124,7 +124,7 @@ class OperationsBrowserTests(unittest.TestCase):
         expect(
             self.page.get_by_role("heading", name="Projects", exact=True)
         ).to_be_visible()
-        project = "vibearr UI preview"
+        project = "Vibearr UI preview"
         row = self.page.get_by_role("row").filter(has_text=project)
         row.get_by_role("button", name=f"Resume monitoring for {project}").click()
         expect(self.page.get_by_label("Search projects")).to_have_value("example/ui")
@@ -147,13 +147,12 @@ class OperationsBrowserTests(unittest.TestCase):
         expect(
             rows.get_by_text("Add keyboard shortcuts to the queue", exact=True)
         ).to_be_visible()
-        self.page.get_by_role("link", name="vibearr home").click()
+        self.page.get_by_role("link", name="Vibearr home").click()
         self.assertEqual(urlparse(self.page.url).path, "/")
 
     def test_projects_overview_filters_and_opens_findings_and_history(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.visit("/")
-        self.page.get_by_role("button", name="Switch to light theme").click()
         search = self.page.get_by_label("Search projects")
         workflow = self.page.get_by_label("Workflow", exact=True)
         state = self.page.get_by_label("State", exact=True)
@@ -171,11 +170,10 @@ class OperationsBrowserTests(unittest.TestCase):
         expect(state).to_have_value("findings")
         expect(rows).to_have_count(1)
         expect(rows).to_contain_text("Community player")
-        expect(self.page.locator("html")).to_have_attribute("data-theme", "light")
         self.assertLessEqual(
             self.page.evaluate("document.documentElement.scrollWidth"), 390
         )
-        self.screenshot("projects-filtered-mobile-light.png")
+        self.screenshot("projects-filtered-mobile.png")
         self.page.set_viewport_size({"width": 320, "height": 844})
         expect(self.page.get_by_role("link", name="Clear filters")).to_be_in_viewport(
             ratio=1
@@ -210,13 +208,12 @@ class OperationsBrowserTests(unittest.TestCase):
         state.select_option("waiting")
         self.page.get_by_role("button", name="Filter", exact=True).click()
         expect(rows).to_have_count(1)
-        expect(rows).to_contain_text("vibearr UI preview")
+        expect(rows).to_contain_text("Vibearr UI preview")
         expect(rows.locator(".project-wait")).to_contain_text("Active work is waiting")
 
-    def test_system_mobile_dark_theme_and_unknown_state(self):
+    def test_health_mobile_and_unknown_state(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
-        self.visit("/system/?theme=dark")
-        expect(self.page.locator("html")).to_have_attribute("data-theme", "dark")
+        self.visit("/system/")
         expect(
             self.page.get_by_text(
                 "Free space and worker health are unknown", exact=False
@@ -225,7 +222,7 @@ class OperationsBrowserTests(unittest.TestCase):
         self.assertLessEqual(
             self.page.evaluate("document.documentElement.scrollWidth"), 390
         )
-        self.screenshot("system-mobile-dark.png")
+        self.screenshot("health-mobile.png")
 
     def test_private_review_shows_read_only_history_on_mobile(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
@@ -257,6 +254,224 @@ class OperationsBrowserTests(unittest.TestCase):
         expect(form.locator('input[name="csrfmiddlewaretoken"]')).not_to_have_value("")
         self.assertEqual(form.get_attribute("method"), "post")
         self.screenshot("run-detail-desktop.png")
+
+    def test_desktop_sidebar_order_keyboard_and_current_destination(self):
+        self.visit("/")
+        nav = self.page.get_by_role("navigation", name="Main navigation")
+        paths = {
+            "Projects": "/",
+            "Queue": "/queue/",
+            "Activity": "/activity/",
+            "Findings": "/findings/",
+            "History": "/runner/runs/",
+            "Connections": "/credentials/",
+            "Code Runners": "/coding-runners/",
+            "Schedules": "/schedules/",
+            "Token Budgets": "/token-budgets/",
+            "Settings": "/settings/",
+            "Health": "/system/",
+            "Logs": "/logs/",
+        }
+        self.assertEqual(
+            [name.strip() for name in nav.get_by_role("link").all_text_contents()],
+            list(paths),
+        )
+        self.screenshot("projects-desktop.png")
+        self.page.keyboard.press("Tab")
+        skip = self.page.get_by_role("link", name="Skip to content")
+        expect(skip).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.get_by_role("main")).to_be_focused()
+        self.visit("/queue/")
+        self.visit("/")
+        self.page.keyboard.press("Tab")
+        self.page.keyboard.press("Tab")
+        expect(self.page.get_by_role("link", name="Vibearr home")).to_be_focused()
+        self.page.keyboard.press("Tab")
+        projects = nav.get_by_role("link", name="Projects", exact=True)
+        expect(projects).to_be_focused()
+        self.assertEqual(
+            projects.evaluate("element => getComputedStyle(element).outlineStyle"),
+            "solid",
+        )
+        for name, path in paths.items():
+            with self.subTest(destination=name):
+                link = nav.get_by_role("link", name=name, exact=True)
+                expect(link).to_have_attribute("href", path)
+                link.click()
+                self.assertEqual(urlparse(self.page.url).path, path)
+                expect(nav.locator('[aria-current="page"]')).to_have_text(name)
+                expect(
+                    self.page.get_by_role("main").get_by_role("heading", level=1)
+                ).to_be_visible()
+                self.assertLessEqual(
+                    self.page.evaluate("document.documentElement.scrollWidth"), 1440
+                )
+                if name == "Code Runners":
+                    self.screenshot("code-runners-desktop.png")
+
+    def test_mobile_menu_keyboard_focus_and_resizing(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.visit("/")
+        self.screenshot("projects-mobile.png")
+        nav = self.page.get_by_role("navigation", name="Main navigation")
+        menu = self.page.locator(".app-navigation > summary")
+        expect(menu).to_be_visible()
+        self.assertGreaterEqual(menu.bounding_box()["height"], 44)
+        self.page.keyboard.press("Tab")
+        self.page.keyboard.press("Tab")
+        self.page.keyboard.press("Tab")
+        expect(menu).to_be_focused()
+        expect(nav).to_be_hidden()
+        self.page.keyboard.press("Enter")
+        expect(nav).to_be_visible()
+        self.screenshot("navigation-mobile.png", full_page=False)
+        self.page.keyboard.press("Tab")
+        expect(nav.get_by_role("link", name="Projects")).to_be_focused()
+        self.page.keyboard.press("Escape")
+        expect(nav).to_be_hidden()
+        expect(menu).to_be_focused()
+        self.page.keyboard.press("Space")
+        connections = nav.get_by_role("link", name="Connections")
+        for _ in range(6):
+            self.page.keyboard.press("Tab")
+        expect(connections).to_be_focused()
+        self.page.keyboard.press("Enter")
+        self.page.wait_for_url(self.base_url + "/credentials/")
+        expect(nav).to_be_hidden()
+        self.page.set_viewport_size({"width": 1024, "height": 844})
+        expect(connections).to_have_attribute("aria-current", "page")
+        expect(connections).to_be_visible()
+        expect(menu).to_be_hidden()
+        connections.focus()
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        expect(nav).to_be_hidden()
+        expect(menu).to_be_focused()
+        self.page.keyboard.press("Enter")
+        self.assertLessEqual(
+            self.page.evaluate("document.documentElement.scrollWidth"), 390
+        )
+
+    def test_shell_remains_dark_under_color_preferences_and_old_bookmarks(self):
+        for width in (1024, 390):
+            for preference in ("light", "dark"):
+                with self.subTest(width=width, preference=preference):
+                    self.page.set_viewport_size({"width": width, "height": 844})
+                    self.page.emulate_media(color_scheme=preference)
+                    self.visit("/")
+                    self.page.evaluate("localStorage.setItem('theme', 'light')")
+                    self.visit("/queue/?theme=light&q=queue")
+                    self.assertEqual(
+                        parse_qs(urlparse(self.page.url).query),
+                        {"theme": ["light"], "q": ["queue"]},
+                    )
+                    self.assertTrue(
+                        self.page.evaluate(
+                            "value => matchMedia(`(prefers-color-scheme: ${value})`).matches",
+                            preference,
+                        )
+                    )
+                    style = self.page.locator("html").evaluate(
+                        """element => {
+                        const style = getComputedStyle(element);
+                        return [style.colorScheme, style.backgroundColor, style.color];
+                    }"""
+                    )
+                    self.assertNotIn("light", style[0])
+                    self.assertIn("dark", style[0])
+                    self.assertEqual(
+                        style[1:], ["rgb(17, 19, 26)", "rgb(240, 239, 247)"]
+                    )
+                    expect(
+                        self.page.get_by_role("button", name="Appearance")
+                    ).to_have_count(0)
+                    self.assertLessEqual(
+                        self.page.evaluate("document.documentElement.scrollWidth"),
+                        width,
+                    )
+
+    def test_shell_reflows_at_200_percent_equivalent_with_a_long_project_name(self):
+        # A 1240px-wide desktop at 200% zoom has 620 CSS pixels of layout width.
+        context = self.browser.new_context(
+            viewport={"width": 620, "height": 500}, device_scale_factor=2
+        )
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.goto(self.base_url + "/")
+        title = page.locator(".project-name .cell-title").first
+        title.evaluate("(element, name) => { element.textContent = name; }", "R" * 200)
+        self.assertGreater(title.bounding_box()["height"], 20)
+        self.assertEqual(page.evaluate("document.documentElement.scrollWidth"), 620)
+        menu = page.locator(".app-navigation > summary")
+        menu.click()
+        logs = page.get_by_role("navigation", name="Main navigation").get_by_role(
+            "link", name="Logs", exact=True
+        )
+        self.assertGreaterEqual(logs.bounding_box()["height"], 44)
+        logs.focus()
+        page.keyboard.press("Escape")
+        expect(menu).to_be_in_viewport()
+        expect(menu).to_be_focused()
+
+    def test_mobile_navigation_works_without_javascript(self):
+        context = self.browser.new_context(
+            java_script_enabled=False, viewport={"width": 390, "height": 844}
+        )
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.goto(self.base_url + "/")
+        nav = page.get_by_role("navigation", name="Main navigation")
+        expect(nav).to_be_visible()
+        page.locator(".app-navigation > summary").click()
+        expect(nav).to_be_hidden()
+        page.locator(".app-navigation > summary").click()
+        nav.get_by_role("link", name="Logs").click()
+        expect(page.get_by_role("heading", name="Logs", exact=True)).to_be_visible()
+
+    def test_brand_assets_preserve_the_open_v_at_tab_size(self):
+        self.visit("/")
+        favicon = self.page.locator('link[rel="icon"][type="image/svg+xml"]')
+        icon = favicon.get_attribute("href")
+        mark = self.page.locator(".brand-mark")
+        expect(mark).to_have_attribute("aria-hidden", "true")
+        self.assertEqual(
+            mark.evaluate("element => getComputedStyle(element).backgroundImage"),
+            f'url("{self.base_url}{icon}")',
+        )
+        pixels = self.page.evaluate(
+            """async url => {
+            const image = new Image();
+            image.src = url;
+            await image.decode();
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = 16;
+            const draw = canvas.getContext("2d");
+            draw.drawImage(image, 0, 0, 16, 16);
+            return [[3, 4], [8, 4], [12, 4], [8, 12]].map(([x, y]) =>
+                Array.from(draw.getImageData(x, y, 1, 1).data)
+            );
+        }""",
+            icon,
+        )
+        left, opening, right, base = pixels
+        self.assertGreater(left[3], 128)
+        self.assertGreater(left[0], left[1])
+        self.assertEqual(opening[3], 0)
+        self.assertGreater(right[3], 128)
+        self.assertGreater(right[2], right[0])
+        self.assertGreater(base[3], 128)
+        ico = self.page.locator('link[rel="icon"][type="image/x-icon"]').get_attribute(
+            "href"
+        )
+        ico_bytes = self.context.request.get(self.base_url + ico).body()
+        self.assertEqual(ico_bytes[:6], b"\0\0\1\0\3\0")
+        self.assertEqual(
+            [(ico_bytes[index], ico_bytes[index + 1]) for index in (6, 22, 38)],
+            [(16, 16), (32, 32), (48, 48)],
+        )
+        touch = self.page.locator('link[rel="apple-touch-icon"]').get_attribute("href")
+        png = self.context.request.get(self.base_url + touch).body()
+        self.assertEqual(png[16:24], b"\0\0\0\xb4\0\0\0\xb4")
 
 
 if __name__ == "__main__":

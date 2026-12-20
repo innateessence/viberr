@@ -65,7 +65,7 @@ class CodingRunnerConfigurationViewsTests(TestCase):
         ):
             with self.subTest(url=url):
                 response = self.client.get(url)
-                self.assertContains(response, "Save coding runner settings")
+                self.assertContains(response, "Save code runner settings")
                 self.assert_execution_controls_absent(response)
 
     def test_create_uses_model_defaults_when_execution_fields_are_submitted(self):
@@ -164,7 +164,7 @@ class CodingRunnerConfigurationViewsTests(TestCase):
             self.client.post(url, form_data(saved, paused="on")),
         ):
             self.assertContains(response, "A saved execution policy is invalid.")
-            self.assertNotContains(response, "Save coding runner settings")
+            self.assertNotContains(response, "Save code runner settings")
         saved.refresh_from_db()
         self.assertFalse(saved.paused)
         self.assertEqual(saved.execution_policy, {})

@@ -1,4 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="10" fill="#20242b"/>
-  <path d="m10 16 15 33h14l15-33M23 16l9 22 9-22" fill="none" stroke="#32c5d2" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Vibearr V">
+  <defs>
+    <linearGradient id="v" x1="6" y1="15" x2="53" y2="54" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#AA5CC3"/>
+      <stop offset="1" stop-color="#00A4DC"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#v)" d="M7.2 11h9.3a3 3 0 0 1 2.8 1.9L32 43.5l13.3-29.6a4.9 4.9 0 0 1 4.5-2.9h6.4a1.8 1.8 0 0 1 1.6 2.6L38.2 53a3.6 3.6 0 0 1-3.3 2h-6.5a3.6 3.6 0 0 1-3.3-2.1L5.5 13.6A1.8 1.8 0 0 1 7.2 11Z"/>
 </svg>

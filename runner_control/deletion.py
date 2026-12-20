@@ -61,7 +61,7 @@ def delete_schedule(schedule_id, replacement_id=None):
         )
         if replacement is None:
             raise ValidationError(
-                "Choose another schedule for the assigned coding runners before deleting this schedule."
+                "Choose another schedule for the assigned code runners before deleting this schedule."
             )
         for runner in runners:
             RunnerSettings.objects.filter(pk=runner.pk).update(schedule=replacement)

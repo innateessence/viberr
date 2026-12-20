@@ -508,7 +508,7 @@ class AnalysisViewsTests(TestCase):
         response = self.client.get(reverse("index"))
         self.assertContains(
             response,
-            '<span class="cell-note warning-text analysis-wait">Check the model and GitHub read access in Coding Runners.</span>',
+            '<span class="cell-note warning-text analysis-wait">Check the model and GitHub read access in Code Runners.</span>',
             html=True,
         )
 

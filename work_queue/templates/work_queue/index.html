@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Your queue · vibearr{% endblock %}
+{% block title %}Your queue · Vibearr{% endblock %}
 {% block queue_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading" aria-labelledby="page-title">
@@ -77,7 +77,7 @@
       {% endfor %}</tbody>
     </table>
   </div>
-  <div class="table-footer">{{ items|length }} work item{{ items|length|pluralize }}{% if mixed_runner_waits %}<span><a href="{% url 'runner_system' %}">See runner waits in System</a></span>{% elif has_task_details %}<span>Expand a task title for instructions and run details</span>{% endif %}</div>
+  <div class="table-footer">{{ items|length }} work item{{ items|length|pluralize }}{% if mixed_runner_waits %}<span><a href="{% url 'runner_system' %}">See runner waits in Health</a></span>{% elif has_task_details %}<span>Expand a task title for instructions and run details</span>{% endif %}</div>
   {% else %}
   <div class="empty-state">
     {% include "_icon.html" with name="queue" %}

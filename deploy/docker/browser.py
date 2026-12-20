@@ -7,24 +7,19 @@ from pathlib import Path
 from uuid import uuid4
 
 from playwright.async_api import async_playwright, expect
-from vibearr_runner.browser_receipts import capture_receipt, png_bytes, validate_binding
+from vibearr_runner.browser_receipts import (
+    APP_RECEIPT_SCHEMA,
+    COLOR_PREFERENCES,
+    VIEWPORTS,
+    capture_app_receipt,
+    png_bytes,
+    validate_binding,
+    validate_capture_receipts,
+)
 
 
 ROOT = Path("/artifacts")
 BASE = os.environ.get("VIBEARR_BROWSER_BASE_URL", "http://vibearr:8000")
-
-
-def image_record(path, *, binding, url, viewport, theme):
-    if binding is None:
-        return {"path": path.name, "bytes": len(png_bytes(path))}
-    return capture_receipt(
-        binding,
-        path,
-        receipt_path=Path("/screenshots") / path.relative_to(ROOT),
-        url=url,
-        viewport=viewport,
-        theme=theme,
-    )
 
 
 async def check_task_models(page):
@@ -54,7 +49,7 @@ async def check_task_models(page):
         ["custom-analysis.v2"],
     ]:
         raise RuntimeError(
-            "Coding Runner dropdowns did not submit the three selected model IDs."
+            "Code Runner dropdowns did not submit the three selected model IDs."
         )
 
     await review.select_option(label="Use implementation model")
@@ -64,7 +59,7 @@ async def check_task_models(page):
     )
     if "claude-sonnet-5-5" not in options or "gpt-6.2-sol" in options:
         raise RuntimeError(
-            "Coding Runner model choices did not follow the selected provider."
+            "Code Runner model choices did not follow the selected provider."
         )
     if await provider.evaluate(submitted_models) != [
         ["gpt-6.2-sol"],
@@ -72,7 +67,7 @@ async def check_task_models(page):
         ["custom-analysis.v2"],
     ]:
         raise RuntimeError(
-            "Coding Runner did not preserve model values or submit a blank inherited model."
+            "Code Runner did not preserve model values or submit a blank inherited model."
         )
 
 
@@ -129,6 +124,150 @@ async def check_schedule_ranges(page, name):
     await expect(second.get_by_label("End time", exact=True)).to_have_value("06:00")
 
 
+async def assert_dark_rendering(page, preference):
+    appearance = await page.evaluate(
+        """preference => {
+        const style = getComputedStyle(document.documentElement);
+        const channels = style.backgroundColor.match(/[0-9]+/g).slice(0, 3).map(Number);
+        return {
+            prefers: matchMedia(`(prefers-color-scheme: ${preference})`).matches,
+            dark: style.colorScheme.split(" ").includes("dark") &&
+                !style.colorScheme.split(" ").includes("light") &&
+                channels.every(channel => channel < 80)
+        };
+    }""",
+        preference,
+    )
+    if appearance != {"prefers": True, "dark": True}:
+        raise RuntimeError(
+            f"Vibearr must render dark with a {preference} browser preference."
+        )
+    return "dark"
+
+
+async def check_navigation(page, *, mobile):
+    nav = page.get_by_role("navigation", name="Main navigation")
+    menu = page.locator(".app-navigation > summary")
+    if mobile:
+        await expect(menu).to_be_visible()
+        await expect(nav).to_be_hidden()
+        for _ in range(3):
+            await page.keyboard.press("Tab")
+        await expect(menu).to_be_focused()
+        await page.keyboard.press("Enter")
+    await expect(nav).to_be_visible()
+    await expect(nav.locator('[aria-current="page"]')).to_have_text("Queue")
+    if mobile:
+        await page.keyboard.press("Tab")
+        await expect(nav.get_by_role("link").first).to_be_focused()
+        await page.keyboard.press("Escape")
+        await expect(nav).to_be_hidden()
+        await expect(menu).to_be_focused()
+
+
+async def capture_queue(context, page, *, path, binding, viewport, preference):
+    response = await page.goto(BASE + "/", wait_until="networkidle")
+    if response is None or response.status != 200 or page.url != BASE + "/":
+        raise RuntimeError(
+            "The Docker application did not serve its Projects home page."
+        )
+    await page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    await assert_dark_rendering(page, preference)
+
+    bookmarked_url = BASE + "/queue/?theme=light"
+    response = await page.goto(bookmarked_url, wait_until="networkidle")
+    if response is None or response.status != 200 or page.url != bookmarked_url:
+        raise RuntimeError(
+            "The Docker application did not serve its bookmarked Queue page."
+        )
+    await page.get_by_role("heading", name="Queue", exact=True).wait_for()
+    style = await context.request.get(BASE + "/static/work_queue/queue.css")
+    if style.status != 200 or "text/css" not in style.headers.get("content-type", ""):
+        raise RuntimeError(
+            "Released static styles are missing from the application image."
+        )
+    theme = await assert_dark_rendering(page, preference)
+    await page.screenshot(path=str(path), full_page=True)
+    if binding is None:
+        return {
+            "path": str(path.relative_to(ROOT)),
+            "bytes": len(png_bytes(path)),
+            "viewport": viewport,
+            "theme": theme,
+            "color_preference": preference,
+        }
+    return capture_app_receipt(
+        binding,
+        path,
+        receipt_path=Path("/screenshots") / path.relative_to(ROOT),
+        url=page.url,
+        viewport=viewport,
+        theme=theme,
+        color_preference=preference,
+    )
+
+
+async def check_configuration(page, name, folder, *, disposable):
+    captures = []
+
+    async def screenshot(prefix):
+        path = folder / f"{prefix}-{name}.png"
+        await page.screenshot(path=str(path), full_page=True)
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
+    await page.goto(BASE + "/credentials/", wait_until="networkidle")
+    await page.get_by_role("link", name="Add connection", exact=True).click()
+    await page.locator("#id_provider").select_option("codex")
+    await page.locator("#id_kind").select_option("login")
+    await page.locator("#id_name").fill("ChatGPT subscription")
+    await screenshot("subscription")
+
+    await page.locator("#id_provider").select_option("opencode")
+    await page.locator("#id_kind").select_option("connection")
+    await page.locator("#id_name").fill("External Ollama")
+    await page.locator("#id_connection_endpoint").fill("http://192.168.1.20:11434")
+    await screenshot("external-ollama")
+
+    await page.goto(BASE + "/token-budgets/", wait_until="networkidle")
+    await page.get_by_role("link", name="Add token budget", exact=True).click()
+    budget_name = "Weekly reserve " + name + " " + uuid4().hex[:8]
+    await page.locator("#id_name").fill(budget_name)
+    await page.locator("#id_weekly_remaining_percent").fill("40")
+    await page.locator("#id_five_hour_remaining_percent").fill("0")
+    await screenshot("token-budget-edit")
+    if not disposable:
+        return captures
+
+    await page.get_by_role("button", name="Save token budget", exact=True).click()
+    await page.get_by_role("status").filter(has_text="Token budget saved.").wait_for()
+
+    await page.goto(BASE + "/coding-runners/1/", wait_until="networkidle")
+    await page.locator("#id_runner-token_budget").select_option(label=budget_name)
+    await page.get_by_role(
+        "button", name="Save code runner settings", exact=True
+    ).click()
+    await page.get_by_role("status").filter(
+        has_text="Code runner settings saved."
+    ).wait_for()
+    await check_task_models(page)
+
+    await page.goto(BASE + "/token-budgets/", wait_until="networkidle")
+    row = page.get_by_role("row").filter(has_text=budget_name)
+    await row.get_by_role("link", name="Default runner", exact=True).wait_for()
+    await screenshot("token-budgets")
+    await check_schedule_ranges(page, name)
+    return captures
+
+
+async def route_read_only(route):
+    if route.request.method in {"GET", "HEAD"}:
+        await route.continue_()
+    else:
+        await route.abort()
+
+
 async def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, exist_ok=True)
@@ -136,153 +275,48 @@ async def main():
     if len(raw_binding) > 8192:
         raise ValueError("Browser source binding exceeds its byte limit.")
     binding = validate_binding(json.loads(raw_binding)) if raw_binding else None
-    capture = ROOT
+    disposable = os.environ.get("VIBEARR_DISPOSABLE_ACCEPTANCE") == "1"
+    capture = operations = ROOT
     if binding is not None:
-        capture = ROOT / ("capture-" + uuid4().hex)
+        identity = uuid4().hex
+        capture = ROOT / ("capture-" + identity)
+        operations = ROOT / ("operations-" + identity)
         capture.mkdir(mode=0o700)
-    errors, requests, images = [], [], []
+        operations.mkdir(mode=0o700)
+
+    errors, requests, frames, operation_images = [], [], [], []
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(
             args=["--no-sandbox", "--disable-dev-shm-usage"]
         )
-        for name, width, height in (("desktop", 1440, 1000), ("mobile", 390, 844)):
-            viewport = {"width": width, "height": height}
-            context = await browser.new_context(viewport=viewport, color_scheme="light")
-            page = await context.new_page()
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.on("requestfailed", lambda request: requests.append(request.url))
-            response = await page.goto(BASE + "/", wait_until="networkidle")
-            if response is None or response.status != 200 or page.url != BASE + "/":
-                raise RuntimeError(
-                    "The Docker application did not serve its Projects home page."
+        for name, viewport in VIEWPORTS.items():
+            for preference in COLOR_PREFERENCES:
+                context = await browser.new_context(
+                    viewport=viewport, color_scheme=preference
                 )
-            await page.get_by_role("heading", name="Projects", exact=True).wait_for()
-            response = await page.goto(
-                BASE + "/queue/?theme=light", wait_until="networkidle"
-            )
-            if response is None or response.status != 200:
-                raise RuntimeError(
-                    "The Docker application did not serve its queue page."
-                )
-            await page.get_by_role("heading", name="Queue", exact=True).wait_for()
-            style = await context.request.get(BASE + "/static/work_queue/queue.css")
-            if style.status != 200 or "text/css" not in style.headers.get(
-                "content-type", ""
-            ):
-                raise RuntimeError(
-                    "Released static styles are missing from the application image."
-                )
-            light = capture / ("queue-" + name + "-light.png")
-            await page.screenshot(path=str(light), full_page=True)
-            images.append(
-                image_record(
-                    light,
+                if not disposable:
+                    await context.route("**/*", route_read_only)
+                await context.add_init_script("localStorage.setItem('theme', 'light')")
+                page = await context.new_page()
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.on("requestfailed", lambda request: requests.append(request.url))
+                frame = await capture_queue(
+                    context,
+                    page,
+                    path=capture / f"queue-{name}-{preference}.png",
                     binding=binding,
-                    url=page.url,
                     viewport=viewport,
-                    theme="light",
+                    preference=preference,
                 )
-            )
-            await page.get_by_role("button", name="Switch to dark theme").click()
-            await page.get_by_role("button", name="Switch to light theme").wait_for()
-            dark = capture / ("queue-" + name + "-dark.png")
-            await page.screenshot(path=str(dark), full_page=True)
-            images.append(
-                image_record(
-                    dark, binding=binding, url=page.url, viewport=viewport, theme="dark"
-                )
-            )
-            await page.goto(
-                BASE + "/credentials/?theme=light", wait_until="networkidle"
-            )
-            await page.get_by_role("link", name="Add credential", exact=True).click()
-            await page.locator("#id_provider").select_option("codex")
-            await page.locator("#id_kind").select_option("login")
-            await page.locator("#id_name").fill("ChatGPT subscription")
-            login = capture / ("subscription-" + name + ".png")
-            await page.screenshot(path=str(login), full_page=True)
-            images.append(
-                image_record(
-                    login,
-                    binding=binding,
-                    url=page.url,
-                    viewport=viewport,
-                    theme="light",
-                )
-            )
-            await page.locator("#id_provider").select_option("opencode")
-            await page.locator("#id_kind").select_option("connection")
-            await page.locator("#id_name").fill("External Ollama")
-            await page.locator("#id_connection_endpoint").fill(
-                "http://192.168.1.20:11434"
-            )
-            ollama = capture / ("external-ollama-" + name + ".png")
-            await page.screenshot(path=str(ollama), full_page=True)
-            images.append(
-                image_record(
-                    ollama,
-                    binding=binding,
-                    url=page.url,
-                    viewport=viewport,
-                    theme="light",
-                )
-            )
-            await page.goto(
-                BASE + "/token-budgets/?theme=light", wait_until="networkidle"
-            )
-            await page.get_by_role("link", name="Add token budget", exact=True).click()
-            budget_name = "Weekly reserve " + name + " " + uuid4().hex[:8]
-            await page.locator("#id_name").fill(budget_name)
-            await page.locator("#id_weekly_remaining_percent").fill("40")
-            await page.locator("#id_five_hour_remaining_percent").fill("0")
-            budget_form = capture / ("token-budget-edit-" + name + ".png")
-            await page.screenshot(path=str(budget_form), full_page=True)
-            images.append(
-                image_record(
-                    budget_form,
-                    binding=binding,
-                    url=page.url,
-                    viewport=viewport,
-                    theme=await page.locator("html").get_attribute("data-theme"),
-                )
-            )
-            await page.get_by_role(
-                "button", name="Save token budget", exact=True
-            ).click()
-            await page.get_by_role("status").filter(
-                has_text="Token budget saved."
-            ).wait_for()
-            await page.goto(
-                BASE + "/coding-runners/1/?theme=light", wait_until="networkidle"
-            )
-            await page.locator("#id_runner-token_budget").select_option(
-                label=budget_name
-            )
-            await page.get_by_role(
-                "button", name="Save coding runner settings", exact=True
-            ).click()
-            await page.get_by_role("status").filter(
-                has_text="Coding runner settings saved."
-            ).wait_for()
-            await check_task_models(page)
-            await page.goto(
-                BASE + "/token-budgets/?theme=light", wait_until="networkidle"
-            )
-            row = page.get_by_role("row").filter(has_text=budget_name)
-            await row.get_by_role("link", name="Default runner", exact=True).wait_for()
-            budget_list = capture / ("token-budgets-" + name + ".png")
-            await page.screenshot(path=str(budget_list), full_page=True)
-            images.append(
-                image_record(
-                    budget_list,
-                    binding=binding,
-                    url=page.url,
-                    viewport=viewport,
-                    theme="light",
-                )
-            )
-            await check_schedule_ranges(page, name)
-            await context.close()
+                frames.append(frame)
+                await check_navigation(page, mobile=name == "mobile")
+                if preference == "dark":
+                    operation_images.extend(
+                        await check_configuration(
+                            page, name, operations, disposable=disposable
+                        )
+                    )
+                await context.close()
         await browser.close()
     if errors or requests:
         raise RuntimeError(
@@ -290,14 +324,21 @@ async def main():
             + json.dumps({"errors": errors, "requests": requests})
         )
     report = {
-        "schema_version": 2 if binding else 1,
+        "schema_version": APP_RECEIPT_SCHEMA if binding else 1,
         "kind": "docker-browser-acceptance" if binding else "docker-browser-smoke",
         "browser": "chromium",
-        "screenshots": images,
+        "screenshots": frames,
+        "operations_screenshots": operation_images,
         "page_errors": errors,
         "failed_requests": requests,
     }
     if binding:
+        validate_capture_receipts(
+            frames,
+            binding["revision"],
+            expected_tree=binding["tree_sha"],
+            storage_root=ROOT,
+        )
         report["source_binding"] = binding
         report["report_path"] = str(
             Path("/screenshots") / capture.relative_to(ROOT) / "browser.json"

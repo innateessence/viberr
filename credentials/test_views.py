@@ -26,7 +26,7 @@ class CredentialViewTests(TestCase):
         self.make_credential()
         response = self.client.get(self.url)
         self.assertContains(response, "Saved access")
-        self.assertContains(response, "Save credential")
+        self.assertContains(response, "Save connection")
 
     def test_creation_accepts_valid_csrf_without_login(self):
         client = Client(enforce_csrf_checks=True)
@@ -40,9 +40,9 @@ class CredentialViewTests(TestCase):
 
     def test_empty_page_explains_creation(self):
         response = self.client.get(self.url)
-        self.assertContains(response, "No credentials yet.")
-        self.assertContains(response, "Save credential")
-        self.assertContains(response, "0 credentials")
+        self.assertContains(response, "No connections yet.")
+        self.assertContains(response, "Save connection")
+        self.assertContains(response, "0 connections")
         self.assertFalse(response.context["form"].fields["secret"].required)
 
     def test_form_has_name_provider_and_type_in_order(self):
@@ -82,9 +82,9 @@ class CredentialViewTests(TestCase):
     def test_successful_creation_lists_metadata_without_secret(self):
         response = self.client.post(self.url, self.data, follow=True)
         self.assertRedirects(response, self.url)
-        self.assertContains(response, "Credential saved.")
+        self.assertContains(response, "Connection saved.")
         self.assertContains(response, "GitHub work account")
-        self.assertContains(response, "1 credential")
+        self.assertContains(response, "1 connection")
         credential = Credential.objects.get()
         self.assertNotContains(response, "private-token")
         self.assertNotContains(response, credential.encrypted_payload)

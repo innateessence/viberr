@@ -10,9 +10,13 @@ The stack has **four persistent containers**: `app`, `postgres`, `runner`, and
 inside the execution worker. No Docker daemon or host checkout is available to
 runtime code. See the [architecture](docs/architecture.md).
 
-![Vibearr Projects overview with workflow and state filters, outstanding PRs, findings, and recent activity across ten sample projects](docs/screenshots/overview/overview-all-desktop.png)
+![Vibearr Projects and desktop sidebar showing two sample projects, monitoring, and recent activity](docs/screenshots/shared-01/projects-desktop.png)
 
 ## Start with Docker
+
+**Keep Vibearr on a trusted private network or behind an authenticated proxy.**
+The routine browser UI opens without signing in. Django admin and the machine
+APIs require their own credentials.
 
 Docker Engine and Compose are the runtime prerequisites. All application, Git,
 coding, migration, test, packaging, browser and recovery processes run in Docker.
@@ -43,7 +47,8 @@ model. Starting Vibearr never calls a paid model, starts Ollama, or downloads a 
 1. In **Projects**, add an HTTPS GitHub repository and choose its base branch.
    New projects start with monitoring, all three workflows and optional GitHub
    posting turned off. They default to **No supported checks**.
-2. In **Settings**, select a GitHub import credential. In **Coding Runners**,
+2. Save a GitHub connection in **Connections** and select it for issue imports
+   in **Settings**. In **Code Runners**,
    select the provider, account, model, GitHub read credential and schedule.
    Use a separate publication credential for any authorized GitHub writes.
    See [runner settings](docs/runner-settings.md) and [credential grants](docs/runner-credentials.md).
@@ -60,10 +65,6 @@ its latest recorded activity and its last successful GitHub sync. Follow the
 pending count to queued tasks, or choose **View queue** for all work on that
 project. **Queue** at `/queue/` also accepts manual tasks.
 Existing filtered Queue bookmarks redirect there with their filters intact.
-
-This is a single-user application for a private network. The browser UI has no
-login requirement. Admin access and bearer-authenticated APIs have separate
-credentials. Keep it on a private network or behind an authenticated proxy.
 
 ## Factory workflow
 

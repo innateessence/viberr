@@ -4,7 +4,7 @@
 {% block history_current %} aria-current="page"{% endblock %}
 {% block heading %}<section class="page-heading"><div><p class="eyebrow">RUN HISTORY · {{ run.get_stage_display }}</p><h1>{{ run.item.title|default:"Runner attempt" }}</h1><p class="subtitle">{{ run.pk }} · {{ run.get_state_display }}</p></div></section>{% endblock %}
 {% block content %}
-<nav class="inline-actions" aria-label="Run navigation"><a href="{% url 'index' %}">Queue</a><a href="{% url 'runner_activity' %}">Activity</a><a href="{% url 'runner_plan_history' %}">History</a><a href="{% url 'runner_system' %}">System diagnostics</a></nav>
+<nav class="inline-actions" aria-label="Run navigation"><a href="{% url 'index' %}">Queue</a><a href="{% url 'runner_activity' %}">Activity</a><a href="{% url 'runner_plan_history' %}">History</a><a href="{% url 'runner_system' %}">Health diagnostics</a></nav>
 <section class="panel plan-section"><h2>Execution and delivery</h2>
 <p>{{ run.runner.name }} · Started {{ run.created_at }}{% if run.finished_at %} · Finished {{ run.finished_at }}{% endif %}</p>
 <p>{{ run.get_stage_display }} · {{ run.get_state_display }} · {{ run.result_status|default:"In progress" }}</p>

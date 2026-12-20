@@ -39,8 +39,8 @@ async def exercise(browser, name, width, height):
     prefix = name + " deletion "
 
     await delete_link(page, "/schedules/", prefix + "schedule", "schedule")
-    await expect(page.get_by_label("Move assigned coding runners to")).to_be_visible()
-    await page.get_by_label("Move assigned coding runners to").select_option(
+    await expect(page.get_by_label("Move assigned code runners to")).to_be_visible()
+    await page.get_by_label("Move assigned code runners to").select_option(
         label="Always on"
     )
     await page.screenshot(
@@ -55,8 +55,8 @@ async def exercise(browser, name, width, height):
     await expect(
         page.get_by_role("row").filter(has_text=prefix + "runner")
     ).to_contain_text("Always on")
-    await delete_link(page, "/coding-runners/", prefix + "runner", "coding runner")
-    await confirm(page, "coding runner")
+    await delete_link(page, "/coding-runners/", prefix + "runner", "code runner")
+    await confirm(page, "code runner")
     await expect(
         page.get_by_role("row").filter(has_text=prefix + "runner")
     ).to_have_count(0)
@@ -72,11 +72,11 @@ async def exercise(browser, name, width, height):
         page.get_by_role("row").filter(has_text=prefix + "work")
     ).to_have_count(0)
 
-    await delete_link(page, "/credentials/", prefix + "credential", "credential")
+    await delete_link(page, "/credentials/", prefix + "credential", "connection")
     await page.screenshot(
         path=str(ARTIFACTS / f"ui-delete-credential-{name}.png"), full_page=True
     )
-    await confirm(page, "credential")
+    await confirm(page, "connection")
     await expect(
         page.get_by_role("row").filter(has_text=prefix + "credential")
     ).to_have_count(0)
@@ -103,7 +103,7 @@ async def exercise(browser, name, width, height):
         "viewport": name,
         "width": width,
         "height": height,
-        "deleted": ["schedule", "coding runner", "work item", "credential", "project"],
+        "deleted": ["schedule", "code runner", "work item", "connection", "project"],
         "cancel_preserved_item": True,
         "page_errors": errors,
     }

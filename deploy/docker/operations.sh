@@ -74,9 +74,17 @@ case "$action" in
   browser)
     browser_image=${VIBEARR_BROWSER_IMAGE:-vibearr-browser:local}
     artifact_volume=${project}_browser-artifacts
+    disposable=0
+    if [[ ${VIBEARR_DISPOSABLE_ACCEPTANCE:-0} == 1 ]]; then
+      if [[ ! $project =~ ^vibearr-check-[a-z0-9-]+$ || ${facts[6]} != "${project}_app-egress" ]]; then
+        echo 'Browser write checks require the disposable check project and its own app-egress network.' >&2
+        exit 2
+      fi
+      disposable=1
+    fi
     docker build --file deploy/docker/Browser.Dockerfile --tag "$browser_image" . >&2
     docker volume create "$artifact_volume" >/dev/null
     docker run "${limits[@]}" --network none --volume "$artifact_volume:/artifacts" --entrypoint python3.12 "$backup_image" -I -c 'import os; os.chown("/artifacts",10001,10001); os.chmod("/artifacts",0o700)'
-    docker run --rm --network "${facts[6]}" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 1g --pids-limit 128 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m --volume "$artifact_volume:/artifacts" -e "VIBEARR_BROWSER_SOURCE_BINDING=${VIBEARR_BROWSER_SOURCE_BINDING:-}" "$browser_image"
+    docker run --rm --network "${facts[6]}" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 1g --pids-limit 128 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m --volume "$artifact_volume:/artifacts" -e "VIBEARR_BROWSER_SOURCE_BINDING=${VIBEARR_BROWSER_SOURCE_BINDING:-}" -e "VIBEARR_DISPOSABLE_ACCEPTANCE=$disposable" "$browser_image"
     ;;
 esac

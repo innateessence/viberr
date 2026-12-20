@@ -1,6 +1,6 @@
-# Coding runner configuration (schema 1)
+# Code runner configuration (schema 1)
 
-Open **Configuration → Coding Runners** to add, edit, or delete named runner
+Open **Configuration → Code Runners** to add, edit, or delete named runner
 configurations. Each selects one reusable schedule and has its own task-window
 limit, polling interval, pause controls, backend, credentials, and retention.
 There is no configured limit on the number of runners or schedules. Issue import
@@ -8,7 +8,7 @@ credentials and intervals remain on **Settings** and are independent of executio
 schedules.
 
 Choose **Implementation model**, **Review model** and **Analysis model** in the
-coding runner editor. For example, select `gpt-6.2-sol` for implementation and
+code runner editor. For example, select `gpt-6.2-sol` for implementation and
 `gpt-6.3-astra` for both review and analysis. The dropdowns list examples for
 the selected provider. Select **Enter a custom model ID** to use another model.
 All three use the same provider, account, schedule and token budget. See the
@@ -26,16 +26,16 @@ The runner checks model access only for eligible work, and the check can use tok
 A valid result is shared across task types that use the same model and account on
 the same worker and runtime profile.
 
-Open **Configuration → Schedules**, directly below Coding Runners, to create,
+Open **Configuration → Schedules**, directly below Code Runners, to create,
 edit, and delete named schedules. A schedule owns its processing mode, timezone,
-and time ranges. Choose it in the coding runner's Schedule field. Multiple
+and time ranges. Choose it in the code runner's Schedule field. Multiple
 runners may use the same schedule. Editing it updates every assigned runner at
 its next processing gate. Task-window limits are counted separately per runner.
 An assigned schedule cannot be deleted until its runners use another schedule.
 The default **Always on** schedule remains available for new runners.
 
 Open **Configuration → Token Budgets**, below Schedules, to create reusable named
-budgets. Select a budget in a coding runner's **Token budget** field. Each budget
+budgets. Select a budget in a code runner's **Token budget** field. Each budget
 has separate weekly and 5-hour percentages of subscription usage to keep remaining.
 For example, 40% weekly and 0% 5-hour permits new work only while more than 40%
 weekly and more than 0% 5-hour remains. Equality blocks work. A budget replaces
@@ -154,7 +154,7 @@ Enabling the switch leaves existing attempts unchanged. **Retry review** queues
 a new attempt after a failed review. That attempt uses the opt-in in effect at
 the new claim.
 
-Select a **Repository credential** in **Coding Runners** or its project override.
+Select a **Repository credential** in **Code Runners** or its project override.
 The GitHub account needs push access and the token needs pull request write
 permission on the upstream repository, including when a fork supplies the PR
 branch. Missing, changed, revoked or insufficient credentials hold GitHub
@@ -244,7 +244,7 @@ has saved a successful private scan and verified its authority again. Filing
 uses a 15-minute window after scan completion and ends when the runner
 acknowledges reporting.
 
-Select a **Repository credential** in **Coding Runners** or its project override.
+Select a **Repository credential** in **Code Runners** or its project override.
 The GitHub publication account needs push access on the upstream repository,
 and the token needs permission to create issues there. The upstream repository
 must be unarchived with issues enabled. A fork credential alone is insufficient.

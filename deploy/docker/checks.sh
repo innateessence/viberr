@@ -36,6 +36,7 @@ unset VIBEARR_API_TOKEN VIBEARR_POSTGRES_PASSWORD
 unset VIBEARR_CREDENTIAL_KEY DJANGO_SECRET_KEY VIBEARR_RUNNER_API_TOKEN
 unset COMPOSE_PROFILES COMPOSE_ENV_FILES
 export COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_PROJECT_NAME=$project VIBEARR_DATA_PROJECT=$project
+export COMPOSE_FILE="$recipe/docker-compose.yml"
 export PORT=0 VIBEARR_BIND=127.0.0.1 DJANGO_ALLOWED_HOSTS='*'
 export VIBEARR_POSTGRES_DB=vibearr_checks VIBEARR_POSTGRES_USER=vibearr_checks
 export VIBEARR_RUNNER_NAME=check-runner
@@ -269,7 +270,7 @@ if [[ $mode == full || $mode == operations ]]; then
     VIBEARR_BROWSER_SOURCE_BINDING=$(docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBEARR_TOOLS_IMAGE" -m deploy.docker.browser_binding --application-image "$application_image" --browser-image "$browser_image" < "$output/source.json")
     export VIBEARR_BROWSER_SOURCE_BINDING
   fi
-  bash deploy/docker/operations.sh browser > "$output/browser.log" 2>&1
+  VIBEARR_DISPOSABLE_ACCEPTANCE=1 bash deploy/docker/operations.sh browser > "$output/browser.log" 2>&1
   compose exec -T -e VIBEARR_DISPOSABLE_ACCEPTANCE=1 runner python -I - seed-state < deploy/docker/restore_check.py > "$output/recovery-private-seed.json" 2>&1
   compose exec -T --user 10001:10001 -e VIBEARR_DISPOSABLE_ACCEPTANCE=1 app python -m deploy.docker.entrypoint python -m deploy.docker.recovery_fixture seed > "$output/recovery-seed.json" 2>&1
   compose exec -T --user 10001:10001 runner python -I -m vibearr_runner.drain on > "$output/drain-request.json" 2>&1

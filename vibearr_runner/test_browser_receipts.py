@@ -10,8 +10,10 @@ import unittest
 from uuid import uuid4
 
 from vibearr_runner.browser_receipts import (
+    APP_RECEIPT_SCHEMA,
     VIEWPORTS,
     adopt_capture,
+    capture_app_receipt,
     capture_receipt,
     collect_report,
     validate_binding,
@@ -211,3 +213,62 @@ class DockerBrowserReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one complete"):
             adopt_capture(self.capture.name, artifact_root=self.root, uid=os.getuid())
         self.assertEqual(unexpected.stat().st_mode & 0o777, 0o644)
+
+    def dark_app_frames(self):
+        frames = []
+        for name, viewport in VIEWPORTS.items():
+            pixels = fixture_png(width=viewport["width"], height=viewport["height"])
+            for preference in ("light", "dark"):
+                path = self.capture / f"queue-{name}-{preference}.png"
+                path.write_bytes(pixels)
+                frames.append(
+                    capture_app_receipt(
+                        self.binding,
+                        path,
+                        receipt_path=path,
+                        url="http://vibearr:8000/queue/?theme=light",
+                        viewport=viewport,
+                        theme="dark",
+                        color_preference=preference,
+                    )
+                )
+        return frames
+
+    def test_dark_app_report_covers_each_viewport_and_preference(self):
+        frames = self.dark_app_frames()
+        report = self.capture / "browser.json"
+        report.write_text(
+            json.dumps(
+                {
+                    "schema_version": APP_RECEIPT_SCHEMA,
+                    "kind": "docker-browser-acceptance",
+                    "source_binding": self.binding,
+                    "screenshots": frames,
+                    "page_errors": [],
+                    "failed_requests": [],
+                }
+            )
+        )
+        adopt_capture(self.capture.name, artifact_root=self.root, uid=os.getuid())
+        state = self.directory / "runner-state"
+        run = str(uuid4())
+        output = collect_report(report, run, state, artifact_root=self.root)
+        self.assertEqual(json.loads(Path(output["path"]).read_bytes())[run], frames)
+
+    def test_dark_app_receipts_reject_invalid_preference_rendering_and_coverage(self):
+        frames = self.dark_app_frames()
+        frame = frames[0]
+        for invalid, error in (
+            ({"theme": "light"}, "render dark"),
+            ({"color_preference": "dark"}, "viewport or theme"),
+            ({"url": "http://vibearr:8000/?theme=light"}, "application Queue"),
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, error):
+                    self.validate({**frame, **invalid})
+        for incomplete in (frames[:-1], [*frames[:-1], frames[0]]):
+            with self.subTest(incomplete=len(incomplete)):
+                with self.assertRaisesRegex(ValueError, "captures|coverage"):
+                    validate_capture_receipts(
+                        incomplete, self.binding["revision"], artifact_root=self.root
+                    )

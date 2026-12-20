@@ -152,7 +152,7 @@ incomplete changes produce a reason in History.
 The qualified reviewer receives the verified input as inert standard input with
 tool execution disabled. It uses the selected review model, which defaults to
 the project's effective implementation model. Review and implementation share
-the project's selected provider account. See [Coding runner settings](runner-settings.md).
+the project's selected provider account. See [Code runner settings](runner-settings.md).
 A private review can run on a project with unsupported checks and read-only
 GitHub access. Reviews share the runner's schedule, usage reserves and single
 execution slot with coding tasks. A review-only project accepts review work

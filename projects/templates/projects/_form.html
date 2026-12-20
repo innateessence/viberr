@@ -32,7 +32,7 @@
   </div>
 {% endfor %}
 <details{% if runner_form.errors %} open{% endif %}>
-  <summary>Coding runner stage overrides</summary>
+  <summary>Code runner stage overrides</summary>
   <p class="field-hint">Inherit runner settings uses the assigned runner's value, including when the project input is blank. Use project value replaces it. Clear value, where available, explicitly removes it and may leave required configuration missing. The preview below uses the default runner.</p>
   {% include "runner_control/_claude_models.html" %}
   {{ runner_form.non_field_errors }}

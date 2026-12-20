@@ -5,7 +5,7 @@ to work without role capabilities. Enabling factory execution requires qualified
 boot-bound worker profiles; a setting does not grant tools or establish readiness.
 
 With factory execution enabled, reviewers and the decision role default to the
-coding runner's [Review model](runner-settings.md). They use the project's
+code runner's [Review model](runner-settings.md). They use the project's
 effective implementation model if **Review model** is blank or the project
 selects a different provider. Intake, specification and build default to the
 effective implementation model. The runner editor sets these defaults directly.

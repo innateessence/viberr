@@ -23,7 +23,7 @@ def main():
         )
     call_command("migrate", verbosity=0, interactive=False)
     project = Project.objects.create(
-        name="vibearr UI preview", repository_url="https://github.com/example/ui"
+        name="Vibearr UI preview", repository_url="https://github.com/example/ui"
     )
     QueueItem.objects.create(
         project=project, title="Add keyboard shortcuts to the queue", priority="high"

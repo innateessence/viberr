@@ -29,7 +29,7 @@ def safe_label(value, fallback):
 
 class ReplacementScheduleForm(forms.Form):
     replacement = forms.ChoiceField(
-        label="Move assigned coding runners to",
+        label="Move assigned code runners to",
         error_messages={"invalid_choice": "Choose an available replacement schedule."},
     )
 
@@ -80,7 +80,7 @@ def runner(request, settings_id):
     )
     return confirmation(
         request,
-        kind="coding runner",
+        kind="code runner",
         saved=saved,
         cancel="coding_runner_list",
         blocker=blocker,
@@ -118,7 +118,7 @@ def schedule(request, schedule_id):
         cancel="runner_schedule_list",
         blocker=blocker,
         form=form,
-        description="Delete this schedule. Assigned coding runners will use the replacement schedule at their next schedule check. Their other settings are preserved.",
+        description="Delete this schedule. Assigned code runners will use the replacement schedule at their next schedule check. Their other settings are preserved.",
         action=action,
     )
 
@@ -129,10 +129,10 @@ def credential(request, credential_id):
     saved = get_object_or_404(Credential, pk=credential_id)
     return confirmation(
         request,
-        kind="credential",
+        kind="connection",
         saved=saved,
         cancel="credential_list",
-        description="Remove this credential from saved credentials and all current selections. Affected coding runners are disabled and paused. Monitoring pauses for projects using this credential for issue imports. Preflight grants are removed. Active work must be stopped first. Encrypted material needed to redact retained run history is preserved with access revoked; otherwise the secret and its saved versions are erased. This does not revoke the credential at its provider.",
+        description="Remove this connection from saved connections and all current selections. Affected code runners are disabled and paused. Monitoring pauses for projects using this credential for issue imports. Preflight grants are removed. Active work must be stopped first. Encrypted material needed to redact retained run history is preserved with access revoked; otherwise the secret and its saved versions are erased. This does not revoke the credential at its provider.",
         action=lambda: deletion.delete_credential(saved.pk),
     )
 

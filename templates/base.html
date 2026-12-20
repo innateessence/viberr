@@ -1,59 +1,62 @@
 {% load static %}
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
-  <title>{% block title %}vibearr{% endblock %}</title>
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#151720">
+  <title>{% block title %}Vibearr{% endblock %}</title>
   <link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48" href="{% static 'work_queue/favicon.ico' %}">
-  <link rel="icon" type="image/svg+xml" href="{% static 'work_queue/favicon.svg' %}">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="{% static 'work_queue/favicon.svg' %}">
   <link rel="apple-touch-icon" sizes="180x180" href="{% static 'work_queue/apple-touch-icon.png' %}">
-  <script>
-    (function () {
-      var theme = new URLSearchParams(location.search).get('theme');
-      try { theme = theme || localStorage.getItem('theme'); } catch (e) {}
-      document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
-    })();
-  </script>
   <link rel="stylesheet" href="{% static 'work_queue/queue.css' %}">
   {% block extra_styles %}{% endblock %}
   <script src="{% static 'work_queue/app.js' %}" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
-  <header class="app-header">
-    <a class="brand" href="{% url 'home' %}" aria-label="vibearr home">
-      {% include "_icon.html" with name="logo" %}<span>vib<span class="brand-accent">earr</span></span>
-    </a>
-    <span class="app-description">Coding automation</span>
-    <button class="theme-toggle" type="button" aria-label="Switch to light theme" aria-pressed="true">{% include "_icon.html" with name="theme" %}<span class="theme-label">Appearance</span></button>
-  </header>
-  <aside class="sidebar" aria-label="Application sidebar">
-    <nav class="site-nav" aria-label="Main navigation">
-      <span class="nav-group">Workspace</span>
-      <a href="{% url 'home' %}"{% block projects_current %}{% endblock %}>{% include "_icon.html" with name="projects" %}Projects</a>
-      <a href="{% url 'index' %}"{% block queue_current %}{% endblock %}>{% include "_icon.html" with name="queue" %}Queue</a>
-      <a href="{% url 'findings' %}"{% block findings_current %}{% endblock %}>{% include "_icon.html" with name="findings" %}Findings</a>
-      <a href="{% url 'runner_activity' %}"{% block activity_current %}{% endblock %}>{% include "_icon.html" with name="activity" %}Activity</a>
-      <a href="{% url 'runner_plan_history' %}"{% block history_current %}{% endblock %}>{% include "_icon.html" with name="history" %}History</a>
-      <span class="nav-group">Configuration</span>
-      <a href="{% url 'credential_list' %}"{% block credentials_current %}{% endblock %}>{% include "_icon.html" with name="key" %}Credentials</a>
-      <a href="{% url 'coding_runner_list' %}"{% block runners_current %}{% endblock %}>{% include "_icon.html" with name="activity" %}Coding Runners</a>
-      <a href="{% url 'runner_schedule_list' %}"{% block schedules_current %}{% endblock %}>{% include "_icon.html" with name="history" %}Schedules</a>
-      <a href="{% url 'token_budget_list' %}"{% block budgets_current %}{% endblock %}>{% include "_icon.html" with name="activity" %}Token Budgets</a>
-      <a href="{% url 'api_settings' %}"{% block settings_current %}{% endblock %}>{% include "_icon.html" with name="settings" %}Settings</a>
-      <a href="{% url 'system_logs' %}"{% block logs_current %}{% endblock %}>{% include "_icon.html" with name="logs" %}Logs</a>
-      <a href="{% url 'runner_system' %}"{% block system_current %}{% endblock %}>{% include "_icon.html" with name="system" %}System</a>
-    </nav>
-    <div class="sidebar-footer">vibearr<span>Queue · Code · Validate · Deliver</span></div>
-  </aside>
-  <main id="main-content" tabindex="-1">
-    {% block heading %}{% endblock %}
-    {% for message in messages %}
-      <div class="notice notice-{{ message.tags }}" role="status">{{ message }}</div>
-    {% endfor %}
-    {% block content %}{% endblock %}
-  </main>
+  <div class="app-shell">
+    <div class="sidebar">
+      <header class="app-header">
+        <a class="brand" href="{% url 'home' %}" aria-label="Vibearr home">
+          <span class="brand-mark" aria-hidden="true"></span>Vibearr
+        </a>
+      </header>
+      <details class="app-navigation" open>
+        <summary aria-controls="site-navigation">{% include "_icon.html" with name="menu" %}Menu</summary>
+        <nav class="site-nav" id="site-navigation" aria-label="Main navigation">
+          <div role="group" aria-labelledby="nav-workspace">
+            <p class="nav-group" id="nav-workspace">Workspace</p>
+            <a href="{% url 'home' %}"{% block projects_current %}{% if request.resolver_match.url_name == 'delete_project' %} aria-current="page"{% endif %}{% endblock %}>{% include "_icon.html" with name="projects" %}Projects</a>
+            <a href="{% url 'index' %}"{% block queue_current %}{% if request.resolver_match.url_name == 'delete_item' %} aria-current="page"{% endif %}{% endblock %}>{% include "_icon.html" with name="queue" %}Queue</a>
+            <a href="{% url 'runner_activity' %}"{% block activity_current %}{% endblock %}>{% include "_icon.html" with name="activity" %}Activity</a>
+            <a href="{% url 'findings' %}"{% block findings_current %}{% endblock %}>{% include "_icon.html" with name="findings" %}Findings</a>
+            <a href="{% url 'runner_plan_history' %}"{% block history_current %}{% endblock %}>{% include "_icon.html" with name="history" %}History</a>
+          </div>
+          <div role="group" aria-labelledby="nav-configuration">
+            <p class="nav-group" id="nav-configuration">Configuration</p>
+            <a href="{% url 'credential_list' %}"{% block credentials_current %}{% if request.resolver_match.url_name == 'credential_delete' %} aria-current="page"{% endif %}{% endblock %}>{% include "_icon.html" with name="connection" %}Connections</a>
+            <a href="{% url 'coding_runner_list' %}"{% block runners_current %}{% if request.resolver_match.url_name == 'coding_runner_delete' %} aria-current="page"{% endif %}{% endblock %}>{% include "_icon.html" with name="terminal" %}Code Runners</a>
+            <a href="{% url 'runner_schedule_list' %}"{% block schedules_current %}{% if request.resolver_match.url_name == 'runner_schedule_delete' %} aria-current="page"{% endif %}{% endblock %}>{% include "_icon.html" with name="calendar" %}Schedules</a>
+            <a href="{% url 'token_budget_list' %}"{% block budgets_current %}{% endblock %}>{% include "_icon.html" with name="gauge" %}Token Budgets</a>
+            <a href="{% url 'api_settings' %}"{% block settings_current %}{% endblock %}>{% include "_icon.html" with name="settings" %}Settings</a>
+          </div>
+          <div role="group" aria-labelledby="nav-system">
+            <p class="nav-group" id="nav-system">System</p>
+            <a href="{% url 'runner_system' %}"{% block system_current %}{% endblock %}>{% include "_icon.html" with name="system" %}Health</a>
+            <a href="{% url 'system_logs' %}"{% block logs_current %}{% endblock %}>{% include "_icon.html" with name="logs" %}Logs</a>
+          </div>
+        </nav>
+      </details>
+    </div>
+    <main id="main-content" tabindex="-1">
+      {% block heading %}{% endblock %}
+      {% for message in messages %}
+        <div class="notice notice-{{ message.tags }}" role="status">{{ message }}</div>
+      {% endfor %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
 </body>
 </html>

@@ -67,7 +67,7 @@ def edit(request, schedule_id=None):
         form.save()
         messages.success(
             request,
-            "Schedule saved. Changes apply to every assigned coding runner at its next schedule check.",
+            "Schedule saved. Changes apply to every assigned code runner at its next schedule check.",
         )
         return redirect("runner_schedule_edit", schedule_id=saved.pk)
     document = presentation_configuration()

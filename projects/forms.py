@@ -173,7 +173,7 @@ class ProjectForm(forms.ModelForm):
         help_texts = {
             "repository_url": "Use the HTTPS URL of the repository you want pull requests to target.",
             "base_branch": "Leave blank to use the repository's default branch.",
-            "credential": "Choose a saved credential. Manage credentials on the Credentials page.",
+            "credential": "Choose a saved credential. Manage connections on the Connections page.",
             "monitored": (
                 "Turn off to pause discovery and new automatic work. "
                 "The runner stops active automatic work at its next source check. You can still submit manual tasks."
@@ -184,7 +184,7 @@ class ProjectForm(forms.ModelForm):
             ),
             "review_prs": (
                 "With Monitored on, review open pull requests, including forks. Vibearr saves a private report "
-                "in History. Reviews use the coding runner's review model and the GitHub read credential."
+                "in History. Reviews use the code runner's review model and the GitHub read credential."
             ),
             "publish_reviews": (
                 "With monitoring on, future reviews can share fixed suggestions on the upstream GitHub pull request. "
@@ -193,7 +193,7 @@ class ProjectForm(forms.ModelForm):
             ),
             "analyze_project": (
                 "With Monitored on, scan the base branch on a schedule and save reports privately in History. "
-                "Scans use the coding runner's analysis model. Select Python 3.12 unittest under Checks."
+                "Scans use the code runner's analysis model. Select Python 3.12 unittest under Checks."
             ),
             "file_issues": (
                 "Report eligible verified calculation failures from future scans to the upstream repository. "

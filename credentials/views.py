@@ -48,7 +48,7 @@ def credential_list(request):
     if request.method == "POST" and form.is_valid():
         saved = form.save()
         logger.info("Credential %s created.", saved.pk)
-        messages.success(request, "Credential saved.")
+        messages.success(request, "Connection saved.")
         return redirect("credential_list")
     credentials = Credential.objects.defer("encrypted_payload")
     context = {"form": form, "credentials": credentials}
@@ -68,7 +68,7 @@ def credential_edit(request, credential_id):
         logger.info("Credential %s updated.", saved.pk)
         messages.success(
             request,
-            "Credential updated. Active runs use the current secret on their next retrieval.",
+            "Connection updated. Active runs use the current secret on their next retrieval.",
         )
         return redirect("credential_list")
     return render(
@@ -84,6 +84,6 @@ def credential_revoke(request, credential_id):
     logger.info("Credential %s revoked.", credential.pk)
     messages.success(
         request,
-        "Credential revoked. Future runner secret retrieval is blocked; stop existing backend processes separately.",
+        "Connection revoked. Future runner secret retrieval is blocked; stop existing backend processes separately.",
     )
     return redirect("credential_list")
