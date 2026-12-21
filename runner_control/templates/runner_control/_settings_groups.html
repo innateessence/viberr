@@ -5,14 +5,11 @@
 <p class="field-hint"><a href="{% url 'runner_schedule_list' %}">Manage schedules</a></p>
 {% include "runner_control/_field.html" with field=runner_form.polling_interval_seconds %}
 {% include "runner_control/_field.html" with field=runner_form.tasks_per_window %}
-{% include "runner_control/_field.html" with field=runner_form.token_budget %}
-<p class="field-hint"><a href="{% url 'token_budget_list' %}">Manage token budgets</a></p>
-{% include "runner_control/_field.html" with field=runner_form.reserve_enabled %}
-{% include "runner_control/_field.html" with field=runner_form.minimum_remaining_usage_percent %}
 </fieldset>
 <fieldset class="settings-group" id="backends"><legend>Coding backend</legend>
 {% include "runner_control/_field.html" with field=runner_form.implementation_backend %}
 {% include "runner_control/_field.html" with field=runner_form.implementation_credential %}
+<p class="field-hint">Set a subscription’s token budget in <a href="{% url 'credential_list' %}">Connections</a>.</p>
 {% include "runner_control/_field.html" with field=runner_form.implementation_model task_model=True %}
 {% include "runner_control/_field.html" with field=runner_form.review_model task_model=True %}
 {% include "runner_control/_field.html" with field=runner_form.analysis_model task_model=True %}

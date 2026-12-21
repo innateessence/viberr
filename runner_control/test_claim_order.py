@@ -141,12 +141,16 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         obsolete = self.claim(run_id=first.pk)
         self.assertEqual(obsolete.state, Run.State.OBSOLETE)
         self.assertEqual(obsolete.created_at, first.created_at)
-        empty = self.claim(project_ids=[])
+        empty = self.claim(
+            project_ids=[], review_project_ids=[], analysis_project_ids=[]
+        )
         self.assertEqual(empty.state, Run.State.EMPTY)
         self.assertEqual(
             self.claim(run_id=empty.pk, project_ids=[project_b.pk]).state,
             Run.State.EMPTY,
         )
+        item_b.refresh_from_db()
+        self.assertEqual(item_b.status, QueueItem.Status.QUEUED)
         with self.assertRaisesMessage(ValidationError, "Configuration changed"):
             self.claim(configuration_revision="stale", project_ids=[project_b.pk])
 

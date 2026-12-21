@@ -5,7 +5,7 @@ import json
 import math
 import urllib.request
 
-from .gates import UsageReading, UsageWindow
+from .gates import SubscriptionBinding, UsageReading, UsageWindow
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -100,8 +100,8 @@ class SubscriptionUsage:
         self.mediation = mediation
         self.queue_client = queue_client
 
-    def read_usage(self, account, now):
-        grant = self.queue_client.request(
+    def grant(self, account):
+        return self.queue_client.request(
             "POST",
             "/api/v1/runner/secrets/",
             {
@@ -111,12 +111,29 @@ class SubscriptionUsage:
             },
             timeout=3,
         )
+
+    def bind(self, account):
+        grant = self.grant(account)
+        key = grant.get("subscription_account", "")
+        ids = grant.get("subscription_credential_ids", [])
+        if (
+            not isinstance(key, str)
+            or len(key) != 64
+            or any(char not in "0123456789abcdef" for char in key)
+            or not isinstance(ids, list)
+            or any(type(reference) is not int or reference < 1 for reference in ids)
+        ):
+            raise ValueError("The subscription authority grant is invalid.")
+        return SubscriptionBinding(key, tuple(sorted({account["credential_id"], *ids})))
+
+    def read_usage(self, account, now, *, binding=None):
+        key = (binding or self.bind(account)).key
         result = self.mediation.request(
             "/v4/usage/read",
             {
                 "provider": account["backend"],
                 "credential_id": account["credential_id"],
-                "account": grant.get("subscription_account", ""),
+                "account": key,
             },
         )
         if result["supported"] is not True:

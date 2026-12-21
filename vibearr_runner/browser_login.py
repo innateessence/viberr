@@ -11,9 +11,11 @@ import tempfile
 from vibearr_executor.contracts import Conflict, Rejected, canonical, digest, identifier
 from vibearr_executor.managed_login import (
     WrongAccount,
+    account_fingerprint,
     collect_authorized,
     login_disconnected,
     login_record,
+    matching_local_connections,
     remove_login,
     save_login,
 )
@@ -113,6 +115,15 @@ class BrowserLogin:
             self.update()
             return self._request(action, data)
 
+    def _account_result(self, state, provider, account):
+        return {
+            "state": state,
+            "account": account,
+            "matches": matching_local_connections(
+                self.manager.login_root, provider, account
+            ),
+        }
+
     def _request(self, action, data):
         provider, credential_id = data["provider"], data["credential_id"]
         path = self.manager._login_path(provider, credential_id)
@@ -123,8 +134,11 @@ class BrowserLogin:
                 path, record["changed_at"]
             )
             return {
-                "state": "connected" if available else "disconnected",
-                "account": record["account"],
+                **self._account_result(
+                    "connected" if available else "disconnected",
+                    provider,
+                    record["account"],
+                ),
                 "cli_at": record["changed_at"] if not record["receipt"] else 0,
             }
         if action == "disconnect" and set(data) in (
@@ -161,17 +175,27 @@ class BrowserLogin:
                     path, provider, before=None if data["permanent"] else data["before"]
                 )
             return {"state": "disconnected"}
-        if action not in {"start", "status", "cancel", "submit"}:
+        if action not in {"start", "status", "cancel", "submit", "commit"}:
             raise Rejected("Unsupported subscription operation.")
-        scope = {key: value for key, value in data.items() if key != "code"}
-        if set(scope) != identity | {
-            "operation",
-            "session",
-            "runner",
-            "version",
-            "expires_at",
-            "account",
-        } or set(data) != set(scope) | ({"code"} if action == "submit" else set()):
+        extras = (
+            {"code"}
+            if action == "submit"
+            else {"approved_account"} if action == "commit" else set()
+        )
+        scope = {key: value for key, value in data.items() if key not in extras}
+        if (
+            set(scope)
+            != identity
+            | {
+                "operation",
+                "session",
+                "runner",
+                "version",
+                "expires_at",
+                "account",
+            }
+            or set(data) != set(scope) | extras
+        ):
             raise Rejected("Invalid subscription operation.")
         identifier(scope["operation"])
         if (
@@ -192,7 +216,9 @@ class BrowserLogin:
             record["receipt"] == digest(canonical(scope))
             and record["files"] is not None
         ):
-            return {"state": "connected", "account": record["account"]}
+            if action == "commit" and data["approved_account"] != record["account"]:
+                raise Rejected("Subscription identity changed before approval.")
+            return self._account_result("connected", provider, record["account"])
         if self.scope != scope:
             if action != "start":
                 return {"state": "expired"}
@@ -206,8 +232,25 @@ class BrowserLogin:
                 raise Conflict("The authorization code is no longer required.")
             self.process.submit(data["code"])
             self.result = {"state": "authorizing"}
-        if action == "status" and self.candidate is not None:
-            return self._commit(path, scope)
+        if action in {"status", "commit"} and self.candidate is not None:
+            account = account_fingerprint(provider, self.candidate)
+            if not account or (
+                record["account"] == "unverified"
+                or record["files"] is not None
+                and not record["account"]
+            ):
+                self._finish("unverified_account")
+                return self.result
+            if any(
+                pin and account != pin for pin in (record["account"], scope["account"])
+            ):
+                self._finish("wrong_account")
+                return self.result
+            if action == "status":
+                return self._account_result("candidate", provider, account)
+            if data["approved_account"] != account:
+                raise Rejected("Subscription identity changed before approval.")
+            return self._commit(scope, account)
         return self.result
 
     def _start(self, scope):
@@ -227,21 +270,15 @@ class BrowserLogin:
             raise
         return self.result
 
-    def _commit(self, path, scope):
+    def _commit(self, scope, account):
         try:
-            previous = login_record(path, scope["provider"])
-            if previous["account"] == "unverified" or (
-                previous["files"] is not None and not previous["account"]
-            ):
-                self._finish("unverified_account")
-                return self.result
             save_login(
                 scope["provider"],
                 scope["credential_id"],
                 self.candidate,
                 root=self.manager.login_root,
                 receipt=digest(canonical(scope)),
-                expected=scope["account"],
+                expected=account,
                 started_at=scope["expires_at"] - LIFETIME,
             )
         except WrongAccount:
@@ -250,6 +287,5 @@ class BrowserLogin:
         except ValueError:
             self._finish("failed")
             return self.result
-        account = login_record(path, scope["provider"])["account"]
         self._finish("connected")
-        return {"state": "connected", "account": account}
+        return self._account_result("connected", scope["provider"], account)

@@ -7,6 +7,7 @@ from unittest.mock import patch
 from unittest import TestCase, main
 
 from vibearr_runner.gates import GateEvaluator, UsageReading, UsageWindow, schedule
+from vibearr_runner.client import InvalidResponse
 from vibearr_runner.journal import Journal, JournalError
 from vibearr_runner.controller import Controller
 from vibearr_runner.test_runtime import ServerCase
@@ -938,10 +939,17 @@ class ScheduleTests(TestCase):
 
 
 class ControllerGateTests(ServerCase):
+    def test_runner_rejects_old_configuration_before_dispatch(self):
+        self.server.responses["/api/v1/runner/configuration/"] = (200, CONFIG)
+        with Journal(self.path) as journal:
+            with self.assertRaisesRegex(InvalidResponse, "configuration version"):
+                Controller(self.client, journal).run(check=True)
+        self.assertFalse(any(method == "POST" for method, path in self.server.calls))
+
     def test_poll_persists_and_publishes_gates_without_claiming(self):
         config = copy.deepcopy(CONFIG)
+        config["schema_version"] = 2
         config["execution_ready"] = False
-        config["global"]["reserve_enabled"] = True
         self.server.responses["/api/v1/runner/configuration/"] = (200, config)
         self.server.responses["/api/v1/runner/gates/report/"] = (
             200,
@@ -953,7 +961,7 @@ class ControllerGateTests(ServerCase):
                 Controller(self.client, journal, stop).run()
             report = journal.load()["gates"]["checkpoint"]
         self.assertIn("release_disabled", report["reasons"])
-        self.assertIn("usage_missing", report["reasons"])
+        self.assertEqual(report["readings"], [])
         writes = [path for method, path in self.server.calls if method == "POST"]
         self.assertEqual(
             writes, ["/api/v1/runner/controller/", "/api/v1/runner/gates/report/"]
@@ -996,7 +1004,9 @@ class ControllerGateTests(ServerCase):
             with patch.object(
                 stop, "wait", side_effect=lambda delay: stop.set()
             ) as wait:
-                Controller(self.client, journal, stop, gates=gates).run()
+                controller = Controller(self.client, journal, stop, gates=gates)
+                with patch.object(controller, "probe", return_value=config):
+                    controller.run()
             wait.assert_called_once_with(3)
             self.assertEqual(
                 journal.load()["gates"]["checkpoint"]["reasons"], ["usage_reserve"]

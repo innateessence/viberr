@@ -1,0 +1,181 @@
+from copy import deepcopy
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.test import TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from credentials.models import Credential
+from credentials.test_models import TEST_KEY
+
+from .configuration import configuration_for_settings
+from .gate_models import RunnerGateEvidence
+from .models import RunnerIdentity
+from .settings_models import RunnerSettings, TokenBudget
+from .test_support import verify_fixture_subscription
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class ActivityBudgetTests(TestCase):
+    def setUp(self):
+        self.now = timezone.now().replace(microsecond=0)
+        self.checked = self.now - timedelta(seconds=30)
+        latest = self.now - timedelta(seconds=5)
+        reset = self.now + timedelta(hours=3)
+        budget = TokenBudget.objects.create(
+            name="Shared budget", drain_remaining_percent=0
+        )
+        credential = Credential(
+            name="Shared account", provider="codex", kind="login", token_budget=budget
+        )
+        credential.set_secret("managed-subscription-login")
+        credential.save()
+        verify_fixture_subscription(credential)
+        identity = RunnerIdentity.objects.create(
+            name="Fixture runner", token_digest="a" * 64
+        )
+        settings = RunnerSettings.objects.create(
+            name="Activity profile",
+            identity=identity,
+            implementation_backend="codex",
+            implementation_credential=credential,
+        )
+        configuration = configuration_for_settings(settings)
+        reading = {
+            "backend": "codex",
+            "credential_id": credential.pk,
+            "status": "ready",
+            "token_budget": configuration["accounts"][0]["token_budget"],
+            "windows": [
+                {
+                    "window_id": name,
+                    "remaining_percent": remaining,
+                    "observed_at": (self.checked + timedelta(seconds=1)).isoformat(),
+                    "reset_at": expiration.isoformat(),
+                    "unit": "percent",
+                    "status": "ready",
+                }
+                for name, remaining, expiration in (
+                    ("weekly", 23, reset),
+                    ("five_hour", 70, self.now + timedelta(hours=1)),
+                )
+            ],
+            "weekly_drain": {
+                "active": True,
+                "starts_at": (reset - timedelta(hours=24)).isoformat(),
+            },
+        }
+        self.evidence = RunnerGateEvidence.objects.create(
+            runner=identity,
+            checked_at=latest,
+            report={
+                "schema_version": 2,
+                "checkpoint": "idle",
+                "allowed": False,
+                "run_id": None,
+                "checked_at": latest.isoformat(),
+                "next_check_at": latest.isoformat(),
+                "configuration_revision": configuration["revision"],
+                "readings": [],
+                "account_readings": [
+                    {
+                        "reading": reading,
+                        "checked_at": self.checked.isoformat(),
+                        "configuration_revision": configuration["revision"],
+                    }
+                ],
+            },
+        )
+        clock = patch(
+            "runner_control.plan_presentation.timezone.now", return_value=self.now
+        )
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_activity_keeps_fresh_reading_after_other_or_empty_checkpoint(self):
+        other = Credential(name="Other account", provider="claude", kind="login")
+        other.set_secret("managed-subscription-login")
+        other.save()
+        unrelated = {
+            "backend": "claude",
+            "credential_id": other.pk,
+            "status": "unavailable",
+            "token_budget": None,
+            "windows": [],
+        }
+        for latest in ([], [unrelated]):
+            with self.subTest(latest=latest):
+                self.evidence.report["readings"] = latest
+                self.evidence.save(update_fields=["report"])
+                activity = self.client.get(reverse("runner_activity"))
+                self.assertContains(
+                    activity, "Weekly drain active · 23% weekly remaining · 0% target"
+                )
+                [reading] = activity.context["drain_reports"][0].activity_readings
+                self.assertEqual(reading["activity_checked_at"], self.checked)
+                health = self.client.get(reverse("runner_system"))
+                self.assertNotContains(health, "Shared account")
+                self.assertContains(
+                    health,
+                    (
+                        "Unavailable"
+                        if latest
+                        else "No participating allowance readings reported."
+                    ),
+                )
+
+    def test_activity_hides_expired_or_mismatched_retained_usage(self):
+        original = deepcopy(self.evidence.report)
+        for case in (
+            "revision",
+            "checked",
+            "observed",
+            "future",
+            "reset",
+            "start",
+            "suppression",
+        ):
+            with self.subTest(case=case):
+                self.evidence.report = deepcopy(original)
+                [entry] = self.evidence.report["account_readings"]
+                reading = entry["reading"]
+                weekly, five_hour = reading["windows"]
+                if case == "revision":
+                    entry["configuration_revision"] = "a" * 64
+                elif case == "checked":
+                    entry["checked_at"] = (self.now - timedelta(minutes=5)).isoformat()
+                    weekly["observed_at"] = five_hour["observed_at"] = entry[
+                        "checked_at"
+                    ]
+                elif case == "observed":
+                    weekly["observed_at"] = (
+                        self.now - timedelta(minutes=5)
+                    ).isoformat()
+                elif case == "future":
+                    weekly["observed_at"] = (
+                        self.now + timedelta(seconds=1)
+                    ).isoformat()
+                elif case == "reset":
+                    five_hour["reset_at"] = self.now.isoformat()
+                elif case == "start":
+                    weekly["reset_at"] = (self.now + timedelta(hours=24)).isoformat()
+                    reading["weekly_drain"] = {
+                        "active": False,
+                        "starts_at": self.now.isoformat(),
+                    }
+                else:
+                    reading["weekly_drain"].update(
+                        active=False, suppressed_until=self.now.isoformat()
+                    )
+                self.evidence.save(update_fields=["report"])
+                page = self.client.get(reverse("runner_activity"))
+                message = (
+                    "Budget changed. Waiting for a new report."
+                    if case == "revision"
+                    else "Waiting for fresh usage readings."
+                )
+                self.assertContains(page, message)
+                self.assertNotContains(page, "Weekly drain active")
+                self.assertNotContains(page, "Weekly allowance increased")
+                self.assertNotContains(page, "Drain starts")

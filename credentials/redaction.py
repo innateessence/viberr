@@ -1,9 +1,23 @@
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.views.decorators.debug import sensitive_variables
+from vibearr_runner.login_protocol import FINGERPRINT
 
-from .models import Credential, CredentialSecretVersion
+from .models import Credential, CredentialSecretVersion, SubscriptionLogin
 from .references import snapshot_redaction_credential_ids
 from .validation import validate_structured_secret
+
+
+@sensitive_variables()
+def retired_subscription_fingerprints():
+    accounts = (
+        SubscriptionLogin.objects.exclude(
+            credential_id__in=Credential.all_objects.values("pk")
+        )
+        .exclude(account="")
+        .values_list("account", flat=True)
+        .distinct()
+    )
+    return [account for account in accounts if FINGERPRINT.fullmatch(account)]
 
 
 @sensitive_variables()
@@ -37,6 +51,11 @@ def selected_credential_values(references, *, lock=True):
         )
     values = []
     try:
+        values.extend(
+            SubscriptionLogin.objects.filter(credential_id__in=references)
+            .exclude(account="")
+            .values_list("account", flat=True)
+        )
         for credential in credentials:
             values.extend(credential_values(credential))
         versions = CredentialSecretVersion.objects.filter(credential_id__in=references)

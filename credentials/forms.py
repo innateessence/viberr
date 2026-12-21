@@ -4,6 +4,9 @@ from django import forms
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.views.decorators.debug import sensitive_variables
 
+from runner_control.settings_models import TokenBudget
+
+from .connection_presentation import present_connection_labels
 from .models import APISettings, Credential
 
 
@@ -40,6 +43,43 @@ class SecretTextarea(forms.Textarea):
 class SecretOriginInput(forms.TextInput):
     def get_context(self, name, value, attrs):
         return super().get_context(name, None, attrs)
+
+
+class SubscriptionBudgetForm(forms.Form):
+    choose_budget = "choose-budget"
+    token_budget = forms.ModelChoiceField(
+        queryset=TokenBudget.objects.all(),
+        required=False,
+        label="Token budget",
+        empty_label="No token budget",
+        error_messages={
+            "invalid_choice": "Choose an available token budget or select No token budget."
+        },
+    )
+
+    def __init__(self, *args, conflict=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        field = self.fields["token_budget"]
+        budgets = list(field.queryset)
+        labels = present_connection_labels(
+            [budget.name for budget in budgets],
+            [f"Budget #{budget.pk}" for budget in budgets],
+        )
+        field.choices = [
+            ("", field.empty_label),
+            *((budget.pk, label) for budget, label in zip(budgets, labels)),
+        ]
+        if conflict:
+            field.choices = [
+                (self.choose_budget, "Choose a token budget"),
+                *field.choices,
+            ]
+            self.initial["token_budget"] = self.choose_budget
+
+    def clean_token_budget(self):
+        if len(self.data.getlist("token_budget")) != 1:
+            raise ValidationError("Choose one token budget or select No token budget.")
+        return self.cleaned_data["token_budget"]
 
 
 class CredentialForm(forms.ModelForm):
@@ -90,7 +130,7 @@ class CredentialForm(forms.ModelForm):
         secret = self.fields["secret"]
         secret.required = False
         secret.error_messages["required"] = "Enter a secret value."
-        secret.help_text = "For repository access, paste a GitHub token. For runner subscription login, leave blank and sign in inside the runner after saving. OpenCode uses the external Ollama fields."
+        secret.help_text = "For repository access, paste a GitHub token. For a subscription, leave this blank and choose Connect in Connections after saving. OpenCode uses the external Ollama fields."
 
     @sensitive_variables()
     def clean(self):
@@ -113,7 +153,7 @@ class CredentialForm(forms.ModelForm):
             if data.get("secret"):
                 self.add_error(
                     "secret",
-                    "Leave the secret blank and sign in with your subscription inside the runner.",
+                    "Leave the secret blank and choose Connect in Connections after saving.",
                 )
                 return data
             data["secret"] = "" if self.instance.pk else "managed-subscription-login"

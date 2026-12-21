@@ -4,6 +4,53 @@ import os
 from uuid import uuid4, uuid5
 
 
+def subscription_fixtures():
+    from credentials.models import Credential, SubscriptionLogin
+    from runner_control.settings_models import (
+        RunnerSchedule,
+        RunnerSettings,
+        TokenBudget,
+    )
+
+    weekly = TokenBudget.objects.create(name="Weekly reserve")
+    TokenBudget.objects.create(name="Preserve allowance", drain_at_hours=0)
+    TokenBudget.objects.create(
+        name="Use full weekly allowance", drain_remaining_percent=0
+    )
+    connections = []
+    for name, provider, policy in (
+        ("Team Codex", "codex", {"token_budget": weekly}),
+        ("Another Codex sign-in", "codex", {}),
+        ("Migrated Claude subscription", "claude", {"budget_conflict": True}),
+    ):
+        credential = Credential(name=name, provider=provider, kind="login", **policy)
+        credential.set_secret("managed-subscription-login")
+        credential.save()
+        connections.append(credential)
+    fingerprint = "4382167a" * 8
+    for credential, owner in zip(connections[:2], (True, False)):
+        SubscriptionLogin.objects.create(
+            credential_id=credential.pk,
+            provider=credential.provider,
+            account=fingerprint,
+            account_owner=owner,
+            available=owner,
+        )
+    schedule = RunnerSchedule.objects.create(
+        name="Weekday mornings",
+        schedule_mode="windows",
+        timezone="America/Los_Angeles",
+        windows=[{"days": [0, 1, 2, 3, 4], "start": "08:00", "end": "12:00"}],
+    )
+    RunnerSettings.objects.create(
+        name="Subscription example",
+        schedule=schedule,
+        tasks_per_window=6,
+        implementation_credential=connections[0],
+        implementation_backend="codex",
+    )
+
+
 def main():
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "vibearr_app.settings")
     import django
@@ -23,6 +70,7 @@ def main():
             "UI fixtures require the isolated vibearr-ui-check-db database."
         )
     call_command("migrate", verbosity=0, interactive=False)
+    subscription_fixtures()
     project = Project.objects.create(
         name="Vibearr UI preview", repository_url="https://github.com/example/ui"
     )

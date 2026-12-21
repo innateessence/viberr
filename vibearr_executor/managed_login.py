@@ -1,7 +1,6 @@
 """Persist only selected native subscription login material."""
 
 import argparse
-import base64
 import fcntl
 import hashlib
 import json
@@ -15,12 +14,13 @@ import sys
 import tempfile
 import time
 
-from vibearr_runner.login_protocol import LIFETIME
+from vibearr_runner.login_protocol import FINGERPRINT, LIFETIME
 
 from .contracts import Rejected, canonical
 from .login_lease import lease_owner
 from .provider_login import ProviderLogin
 from .runtime import durable
+from .secret_material import codex_user_identity
 from .worker import task_pids
 
 
@@ -33,6 +33,18 @@ FILES = {
 
 class WrongAccount(ValueError):
     pass
+
+
+class DuplicateAccount(ValueError):
+    def __init__(self, connections):
+        if len(connections) == 1:
+            message = f"This subscription belongs to connection #{connections[0]}. Use that connection in Vibearr."
+        else:
+            message = (
+                "More than one saved connection has this subscription. Use Test connection or Verify Docker login "
+                "in Connections on a stored connection before revoking any connection."
+            )
+        super().__init__(message)
 
 
 def bounded_json(path, *, directory=None):
@@ -100,14 +112,26 @@ def bounded_login(provider, files):
     return files
 
 
-def login_path(provider, credential_id):
-    if provider not in FILES or type(credential_id) is not int or credential_id < 1:
-        raise ValueError("Select a subscription provider and positive credential ID.")
-    return ROOT / provider / str(credential_id)
+def login_directory(root, provider):
+    if provider not in FILES:
+        raise Rejected("Select a subscription provider.")
+    directory = root / provider
+    if root.is_symlink() or directory.is_symlink():
+        raise Rejected("Login storage cannot contain links.")
+    return directory
+
+
+def login_file_path(provider, credential_id, *, root=None):
+    if type(credential_id) is not int or not 0 < credential_id < 2**63:
+        raise Rejected("Select a positive credential ID.")
+    directory = login_directory(root or ROOT, provider) / str(credential_id)
+    if directory.is_symlink():
+        raise Rejected("Login storage cannot contain links.")
+    return directory / "login.json"
 
 
 def read_login(provider, credential_id):
-    path = login_path(provider, credential_id) / "login.json"
+    path = login_file_path(provider, credential_id)
     return login_files(live_login_record(path, provider))
 
 
@@ -127,17 +151,8 @@ def read_login_record(path):
 def account_fingerprint(provider, files):
     if provider == "codex":
         tokens = files[".codex/auth.json"]["tokens"]
-        user = ""
-        try:
-            encoded = tokens["id_token"].split(".")[1]
-            claims = json.loads(
-                base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-            )
-            auth = claims.get("https://api.openai.com/auth", {})
-            user = auth.get("chatgpt_user_id") or claims.get("sub", "")
-        except (ValueError, IndexError, AttributeError):
-            pass
-        if not isinstance(user, str) or not user:
+        user = codex_user_identity(tokens["id_token"])
+        if not user:
             return ""
         identity = [tokens["account_id"], user]
     else:
@@ -200,6 +215,29 @@ def live_login_record(path, provider):
     if login_disconnected(path, record["changed_at"]):
         raise Rejected("Selected subscription login was disconnected.")
     return record
+
+
+def matching_local_connections(root, provider, account):
+    if not isinstance(account, str) or not FINGERPRINT.fullmatch(account):
+        return []
+    matches = []
+    for child in login_directory(root, provider).glob("*"):
+        name = child.name
+        if child.is_symlink() or not name.isascii() or not name.isdecimal():
+            continue
+        reference = int(name)
+        if not 0 < reference < 2**63 or str(reference) != name:
+            continue
+        path = login_file_path(provider, reference, root=root)
+        try:
+            record = login_record(path, provider)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if record["account"] == account:
+            cutoff = login_disconnect(path)
+            if cutoff is None or not cutoff["permanent"]:
+                matches.append(reference)
+    return sorted(matches)
 
 
 def encoded_login_record(record):
@@ -267,8 +305,8 @@ def save_login(
     started_at=None,
 ):
     bounded_login(provider, files)
-    relative = login_path(provider, credential_id).relative_to(ROOT)
-    path = (root or ROOT) / relative / "login.json"
+    root = root or ROOT
+    path = login_file_path(provider, credential_id, root=root)
     started_at = started_at if started_at is not None else time.time()
     if login_disconnected(path, started_at):
         raise Rejected("This sign-in predates the subscription disconnect.")
@@ -282,6 +320,11 @@ def save_login(
         raise WrongAccount(
             "Subscription login belongs to another or unverified account."
         )
+    # The app resolves local matches against its approved account ownership for browser receipts.
+    if not receipt:
+        matches = matching_local_connections(root, provider, account)
+        if any(reference != credential_id for reference in matches):
+            raise DuplicateAccount(matches)
     write_login_record(
         path,
         {
@@ -365,7 +408,7 @@ def main():
             raise SystemExit(
                 "A prior login process must be cleaned up before proceeding."
             )
-        target = login_path(args.provider, args.credential_id) / "login.json"
+        target = login_file_path(args.provider, args.credential_id)
         if args.action == "logout":
             remove_login(target, args.provider)
             print("Subscription login removed.")
@@ -426,6 +469,8 @@ def main():
                 started_at=started_at,
             )
             print("Subscription login saved in the runner volume.")
+        except DuplicateAccount as exc:
+            raise SystemExit(str(exc)) from None
         except (EOFError, OSError, ValueError, KeyError, TypeError):
             raise SystemExit(
                 "Subscription authorization could not be saved. Use the selected account and try again."

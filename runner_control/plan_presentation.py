@@ -14,7 +14,11 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings, Credential
-from credentials.redaction import redact_run_payload, redact_selected_payload
+from credentials.redaction import (
+    redact_run_payload,
+    redact_selected_payload,
+    retired_subscription_fingerprints,
+)
 from credentials.references import (
     configuration_credential_ids,
     snapshot_redaction_credential_ids,
@@ -29,6 +33,7 @@ from vibearr_runner.analysis_contract import (
     validate_analysis_path,
     validate_analysis_report,
 )
+from vibearr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS
 from vibearr_runner.native_contract import NativeContractError, validate_native_artifact
 from vibearr_runner.native_evidence import EvidenceError, validate_native_evidence
 from vibearr_runner.policy import PolicyError
@@ -69,6 +74,18 @@ GATE_WAIT_REASONS = (
     (("outside_window",), "Outside the processing schedule."),
     (("window_limit",), "Task limit reached for this processing window."),
     (("capacity",), "Waiting for runner capacity."),
+    (
+        ("usage_conflict",),
+        "Choose a token budget in Connections to resolve the subscription’s policy conflict.",
+    ),
+    (
+        ("usage_unverified", "usage_disconnected"),
+        "Open Connections to verify the selected subscription before processing resumes.",
+    ),
+    (
+        ("usage_selection_changed",),
+        "The selected subscription changed during this attempt. New prompts are on hold.",
+    ),
     (
         ("reconciliation_required", "resume_owned_run_first"),
         "Runner recovery must complete before new work can start.",
@@ -146,6 +163,13 @@ def gate_timestamp(value):
     return parsed if parsed is not None and timezone.is_aware(parsed) else None
 
 
+def usage_observation_expired(observed, now, reset=None):
+    return (
+        observed is not None
+        and now - observed >= timedelta(seconds=DEFAULT_USAGE_MAX_AGE_SECONDS)
+    ) or (reset is not None and now >= reset)
+
+
 def gate_wait_reason(runner, *, run_id=None):
     evidence = getattr(runner, "gate_evidence", None)
     if not runner.enabled or evidence is None:
@@ -153,7 +177,7 @@ def gate_wait_reason(runner, *, run_id=None):
     report = evidence.report
     if (
         not isinstance(report, dict)
-        or report.get("schema_version") != 1
+        or report.get("schema_version") not in (1, 2)
         or report.get("allowed") is not False
         or report.get("run_id") != run_id
     ):
@@ -252,7 +276,7 @@ def present_configuration_payload(
 ):
     references = configuration_credential_ids(configuration)
     selected_runs = [run] if run is not None else []
-    secrets = list(secrets)
+    secrets = [*secrets, *retired_subscription_fingerprints()]
     for selected in [*selected_runs, *runs]:
         references.update(
             snapshot_redaction_credential_ids(selected.configuration_snapshot)
@@ -342,6 +366,7 @@ def present_project_names(names):
     references = set(Credential.all_objects.values_list("pk", flat=True).order_by())
     try:
         safe = redact_selected_payload(references, list(names.values()))
+        safe = redact_payload(safe, retired_subscription_fingerprints())
     except ValidationError:
         return {pk: f"Project #{pk}" for pk in names}
     return dict(zip(names, safe))
@@ -913,25 +938,49 @@ def present_global_record(entry, configuration, *, field="report", run=None):
     return safe
 
 
+def gate_budget_metadata(container):
+    budget = container.get("token_budget")
+    if not isinstance(budget, dict):
+        return None
+    metadata = {
+        key: budget[key]
+        for key in GATE_BUDGET_FIELDS | GATE_DRAIN_FIELDS
+        if type(budget.get(key)) is int
+    }
+    budget_id = metadata.get("id")
+    metadata["name"] = f"Budget #{budget_id}" if budget_id else "Token budget"
+    return metadata
+
+
+def gate_budget_containers(report):
+    return [
+        report,
+        *report.get("readings", []),
+        *(entry["reading"] for entry in report.get("account_readings", [])),
+    ]
+
+
 def present_gate_payload(configuration, report, *, run=None, runner_name=None):
-    budget = report.get("token_budget")
-    budget_fields = GATE_BUDGET_FIELDS | GATE_DRAIN_FIELDS
-    metadata = (
-        {key: budget[key] for key in budget_fields - {"name"} if key in budget}
-        if isinstance(budget, dict)
-        else None
+    # Generic redaction hides token_budget fields. Reinsert only bounded policy metadata.
+    containers = gate_budget_containers(report)
+    budgets = [gate_budget_metadata(container) for container in containers]
+    names = (
+        {
+            str(entry["id"]): entry["name"]
+            for entry in configuration.get("credentials", [])
+        }
+        if runner_name is not None
+        else {}
     )
-    if metadata is not None:
-        budget_id = metadata.get("id")
-        metadata["name"] = (
-            f"Budget #{budget_id}" if type(budget_id) is int else "Token budget"
-        )
-    # Publish bounded budget metadata without using a name that may contain credentials.
     safe, error = present_configuration_payload(
-        configuration, [runner_name, report, metadata], run=run
+        configuration, [runner_name, report, names, budgets], run=run
     )
-    if safe is not None and isinstance(safe[2], dict):
-        safe[1]["token_budget"] = safe[2]
+    if safe is not None:
+        for raw, visible, budget in zip(
+            containers, gate_budget_containers(safe[1]), safe[3]
+        ):
+            if "token_budget" in raw:
+                visible["token_budget"] = budget
     return safe, error
 
 
@@ -949,14 +998,85 @@ def report_run(evidence):
         return None
 
 
-def present_gates(entries, configuration=None):
+def gate_account_key(reading):
+    return reading.get("backend"), reading.get("credential_id")
+
+
+def activity_usage_entries(report):
+    cached = report.get("account_readings", [])
+    retained = {gate_account_key(entry["reading"]) for entry in cached}
+    return [
+        *cached,
+        *(
+            {
+                "reading": reading,
+                "checked_at": report["checked_at"],
+                "configuration_revision": report["configuration_revision"],
+            }
+            for reading in report.get("readings", [])
+            if gate_account_key(reading) not in retained
+        ),
+    ]
+
+
+def activity_usage_fresh(reading, checked, now):
+    windows = {window["window_id"]: window for window in reading["windows"]}
+    if set(windows) != {"weekly", "five_hour"}:
+        return False
+    for window in windows.values():
+        observed = gate_timestamp(window.get("observed_at"))
+        reset = gate_timestamp(window.get("reset_at"))
+        if (
+            observed is None
+            or observed > now
+            or reset is None
+            or usage_observation_expired(observed, now, reset)
+            or window.get("status") not in {"ready", "reserve"}
+        ):
+            return False
+    drain = reading.get("weekly_drain") or {}
+    start = gate_timestamp(drain.get("starts_at"))
+    if start is None:
+        return False
+    if "suppressed_until" in drain:
+        until = gate_timestamp(drain["suppressed_until"])
+        return until is not None and now < until
+    return start <= checked or now < start
+
+
+def activity_gate_readings(report, current_accounts, revision, latest_checked, now):
+    readings = []
+    for entry in activity_usage_entries(report):
+        reading = entry["reading"]
+        if not current_accounts.get(gate_account_key(reading), {}).get(
+            "drain_at_hours"
+        ):
+            continue
+        if entry["configuration_revision"] != revision:
+            continue
+        checked = gate_timestamp(entry.get("checked_at"))
+        if (
+            checked is not None
+            and checked <= min(latest_checked, now)
+            and not usage_observation_expired(checked, now)
+            and activity_usage_fresh(reading, checked, now)
+        ):
+            readings.append({**reading, "activity_checked_at": checked})
+    return readings
+
+
+def present_gates(entries, configuration=None, *, for_activity=False):
     result = []
+    now = timezone.now()
     for entry in entries:
-        current = (
-            configuration
-            if configuration is not None
-            else configuration_document(entry.runner)
-        )
+        try:
+            current = (
+                configuration
+                if configuration is not None
+                else configuration_document(entry.runner)
+            )
+        except PolicyError:
+            continue
         data, error = present_gate_payload(
             current, entry.report, run=report_run(entry), runner_name=entry.runner.name
         )
@@ -965,14 +1085,50 @@ def present_gates(entries, configuration=None):
         safe.runner.name = data[0] if data is not None else "Runner"
         safe.report = data[1] if data is not None else {}
         safe.presentation_error = error
-        next_check = parse_datetime(entry.report["next_check_at"])
-        safe.stale = next_check is None or next_check <= timezone.now()
+        next_check = gate_timestamp(entry.report.get("next_check_at"))
+        safe.stale = next_check is None or next_check <= now
         safe.configuration_changed = (
             entry.report["configuration_revision"] != current["revision"]
         )
-        budget = current["global"].get("token_budget") or {}
-        safe.weekly_drain_configured = bool(budget.get("drain_at_hours"))
-        for reading in safe.report.get("readings", []):
+        current_accounts = {
+            (account["backend"], account["credential_id"]): account.get("token_budget")
+            or {}
+            for account in current.get("accounts", [])
+        }
+        raw_readings = entry.report.get("readings", [])
+        safe.activity_readings = safe.report.get("readings", [])
+        if for_activity and entry.report.get("schema_version") == 2:
+            usage_entries = activity_usage_entries(entry.report)
+            raw_readings = [row["reading"] for row in usage_entries]
+            matching = any(
+                row["configuration_revision"] == current["revision"]
+                and current_accounts.get(gate_account_key(row["reading"]), {}).get(
+                    "drain_at_hours"
+                )
+                for row in usage_entries
+            )
+            safe.activity_readings = activity_gate_readings(
+                safe.report,
+                current_accounts,
+                current["revision"],
+                entry.checked_at,
+                now,
+            )
+            safe.stale = not safe.activity_readings
+            safe.configuration_changed = not matching
+        safe.weekly_drain_configured = any(
+            current_accounts.get(gate_account_key(reading), {}).get("drain_at_hours")
+            for reading in raw_readings
+        )
+        readings = (
+            safe.activity_readings if for_activity else safe.report.get("readings", [])
+        )
+        for reading in readings:
+            if "token_budget" not in reading:
+                reading["token_budget"] = safe.report.get("token_budget")
+            reading["connection_name"] = data[2].get(
+                str(reading.get("credential_id")), "Subscription connection"
+            )
             drain = reading.get("weekly_drain")
             if drain:
                 reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))

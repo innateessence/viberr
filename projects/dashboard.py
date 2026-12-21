@@ -11,7 +11,7 @@ from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
-from credentials.models import APISettings, Credential
+from credentials.models import APISettings, Credential, SubscriptionLogin
 from runner_control.configuration import configuration_for_settings
 from runner_control.findings import active_findings
 from runner_control.models import Run, RunnerGateEvidence
@@ -20,10 +20,10 @@ from runner_control.plan_presentation import (
     eligible_queue_items,
     gate_timestamp,
     present_configuration_payload,
+    usage_observation_expired,
 )
 from runner_control.settings_models import RunnerSettings
 from vibearr_runner.gates import (
-    DEFAULT_USAGE_MAX_AGE_SECONDS,
     WAIT_FOR_PROCESSING_CONTROLS,
     WAIT_FOR_SUBSCRIPTION_RESERVES,
     permits_active_prompt,
@@ -48,6 +48,10 @@ USAGE_STATES = {
     "unsupported": ("Unsupported", "neutral"),
     "unavailable": ("Unavailable", "warning"),
     "stale": ("Stale", "warning"),
+    "invalid": ("Invalid reading", "warning"),
+    "unverified": ("Unverified subscription", "warning"),
+    "conflict": ("Budget needs attention", "warning"),
+    "disconnected": ("Disconnected", "warning"),
 }
 CONTRIBUTION_LABELS = {
     "pr": "Opened PR",
@@ -123,7 +127,7 @@ def _active_gate_wait(run, reports):
             continue
         reasons = set(data.get("reasons", ()))
         if data["checkpoint"] != "periodic" or not permits_active_prompt(
-            reasons, data.get("token_budget")
+            reasons, data.get("token_budget"), data.get("readings", ())
         ):
             return _gate_reason(reasons, "The runner blocked this checkpoint.")
     return ""
@@ -213,7 +217,7 @@ def _gate_reports(settings, now):
         runner__enabled=True, checked_at__lte=now
     ).order_by("-checked_at", "-pk"):
         data = evidence.report
-        if not isinstance(data, dict) or data.get("schema_version") != 1:
+        if not isinstance(data, dict) or data.get("schema_version") not in {1, 2}:
             continue
         profile = by_runner.get(evidence.runner_id) or settings.get(1)
         next_check = gate_timestamp(data.get("next_check_at"))
@@ -228,7 +232,7 @@ def _gate_reports(settings, now):
                 + timedelta(seconds=profile.polling_interval_seconds),
             )
         )
-        if fresh:
+        if profile is not None and (fresh or data.get("account_readings")):
             if profile.pk not in revisions:
                 try:
                     revisions[profile.pk] = configuration_for_settings(
@@ -236,7 +240,7 @@ def _gate_reports(settings, now):
                     )["revision"]
                 except (ValidationError, ValueError):
                     revisions[profile.pk] = None
-            fresh = bool(
+            fresh = fresh and bool(
                 revisions[profile.pk]
                 and revisions[profile.pk] == data.get("configuration_revision")
             )
@@ -246,6 +250,7 @@ def _gate_reports(settings, now):
                 "fresh": fresh,
                 "checked": evidence.checked_at,
                 "runner_id": evidence.runner_id,
+                "revision": revisions.get(profile.pk) if profile else None,
                 "active_profile": bool(
                     profile and profile.enabled and not profile.paused
                 ),
@@ -262,14 +267,7 @@ def _capacity_window(window, label, reserve, report_fresh, now):
     observed = gate_timestamp(window.get("observed_at"))
     reset = gate_timestamp(window.get("reset_at"))
     status = window.get("status", "missing")
-    if (
-        not report_fresh
-        or (
-            observed
-            and now >= observed + timedelta(seconds=DEFAULT_USAGE_MAX_AGE_SECONDS)
-        )
-        or (reset and now >= reset)
-    ):
+    if not report_fresh or usage_observation_expired(observed, now, reset):
         status = "stale"
     remaining = None
     if status in {"ready", "reserve"} and observed and observed <= now:
@@ -292,13 +290,43 @@ def _capacity_window(window, label, reserve, report_fresh, now):
 
 def _account_capacity(credentials, reports, now):
     readings = {}
+    disconnected = set(
+        SubscriptionLogin.objects.filter(disconnected_at__isnull=False).values_list(
+            "credential_id", flat=True
+        )
+    )
     for report in reports:
-        for reading in report["data"].get("readings") or ():
+        data = report["data"]
+        if data.get("schema_version") == 2:
+            rows = []
+            for entry in data.get("account_readings", []):
+                checked = gate_timestamp(entry.get("checked_at"))
+                if checked is None or checked > now:
+                    continue
+                fresh = entry.get("configuration_revision") == report[
+                    "revision"
+                ] and not usage_observation_expired(checked, now)
+                rows.append(
+                    ({**report, "fresh": fresh, "checked": checked}, entry["reading"])
+                )
+            present = {
+                (reading["backend"], reading["credential_id"]) for _, reading in rows
+            }
+            rows.extend(
+                (report, reading)
+                for reading in data.get("readings", [])
+                if (reading["backend"], reading["credential_id"]) not in present
+            )
+        else:
+            rows = [(report, reading) for reading in data.get("readings", [])]
+        for saved, reading in rows:
             key = (reading.get("backend"), reading.get("credential_id"))
-            if key not in readings or (
-                report["fresh"] and not readings[key][0]["fresh"]
+            previous = readings.get(key)
+            if previous is None or (saved["fresh"], saved["checked"]) > (
+                previous[0]["fresh"],
+                previous[0]["checked"],
             ):
-                readings[key] = report, reading
+                readings[key] = saved, reading
     accounts = []
     for credential in credentials:
         if credential.provider == Credential.Provider.GITHUB:
@@ -316,7 +344,7 @@ def _account_capacity(credentials, reports, now):
             "drain": None,
         }
         match = readings.get((credential.provider, credential.pk))
-        if credential.revoked_at:
+        if credential.revoked_at or credential.pk in disconnected:
             account.update(status="Disconnected", tone="warning")
         elif match:
             report, reading = match
@@ -330,10 +358,14 @@ def _account_capacity(credentials, reports, now):
                 account["status"] = "Connection unknown"
             if reading.get("windows"):
                 gate = report["data"]
-                budget = gate.get("token_budget") or {}
+                budget = (
+                    reading.get("token_budget")
+                    if gate.get("schema_version") == 2
+                    else gate.get("token_budget")
+                ) or {}
                 legacy_reserve = (
                     gate.get("minimum_remaining_usage_percent")
-                    if gate.get("reserve_enabled")
+                    if gate.get("schema_version") == 1 and gate.get("reserve_enabled")
                     else None
                 )
                 windows = {

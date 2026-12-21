@@ -74,6 +74,10 @@ class ReviewClaimFixture:
         credential = Credential(name=name, provider=provider, kind=kind)
         credential.set_secret(secret)
         credential.save()
+        if kind == "login":
+            from .test_support import verify_fixture_subscription
+
+            verify_fixture_subscription(credential)
         return credential
 
     def configured_review_claim(self, run_id=None, **selectors):

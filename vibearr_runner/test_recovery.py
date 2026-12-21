@@ -105,6 +105,79 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
     def setUp(self):
         self.create_recovery()
 
+    def scoped_pending_claim(self):
+        account = {"backend": "opencode", "credential_id": 7}
+        config = self.client.configuration_document
+        config.update(schema_version=2, accounts=[account])
+        decision = self.gates.evaluate(config, self.state, selected_accounts=[account])
+        self.gates.prepare_claim(self.state, self.run_id, decision)
+        self.journal.prepare(
+            self.state,
+            self.run_id,
+            "claim",
+            {
+                "run_id": self.run_id,
+                "configuration_revision": config["revision"],
+                "project_ids": [99],
+                "review_project_ids": [99],
+                "analysis_project_ids": [99],
+            },
+        )
+
+    def test_blocked_scoped_retry_reconciles_original_commit_after_negative_lookup(
+        self,
+    ):
+        self.scoped_pending_claim()
+        self.client.configuration_document["global"]["paused"] = True
+        original = copy.deepcopy(self.state["operation"])
+        request = self.client.request
+
+        def delayed_claim(method, path, payload=None):
+            if path.endswith("/runs/claim/"):
+                self.assertEqual(self.journal.load()["operation"], original)
+                self.assertEqual(
+                    payload,
+                    {
+                        "run_id": self.run_id,
+                        "configuration_revision": "test",
+                        "project_ids": [],
+                        "review_project_ids": [],
+                        "analysis_project_ids": [],
+                    },
+                )
+                self.client.claim_response = {
+                    "run": {"id": self.run_id, "state": "active"},
+                    "item": {"claim_token": "late-original"},
+                }
+                self.client.remote = copy.deepcopy(self.client.claim_response)
+            return request(method, path, payload)
+
+        with patch.object(self.client, "request", side_effect=delayed_claim):
+            self.recovery.reconcile(self.state)
+        self.assertEqual(self.state["run"]["item"]["claim_token"], "late-original")
+        self.assertEqual(sum(self.state["gates"]["counts"].values()), 1)
+        self.assertIsNone(self.state["operation"])
+
+    def test_changed_scoped_configuration_seals_without_selecting_new_work(self):
+        self.scoped_pending_claim()
+        self.client.configuration_document["revision"] = "updated"
+        self.client.claim_response = {"run": {"id": self.run_id, "state": "empty"}}
+        self.recovery.reconcile(self.state)
+        [(_, _, payload)] = self.client.calls
+        self.assertEqual(
+            payload,
+            {
+                "run_id": self.run_id,
+                "configuration_revision": "updated",
+                "project_ids": [],
+                "review_project_ids": [],
+                "analysis_project_ids": [],
+            },
+        )
+        self.assertNotIn("run", self.state)
+        self.assertEqual(self.state["gates"]["counts"], {})
+        self.assertIsNone(self.state["gates"]["pending_claim"])
+
     def test_loss_before_claim_reconciles_absence_then_claims_original_uuid(self):
         self.pending_claim()
         self.recovery.reconcile(self.state)

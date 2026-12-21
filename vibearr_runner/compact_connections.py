@@ -37,6 +37,7 @@ from vibearr_executor.managed_login import (
     encoded_login_record,
     live_login_record,
     login_disconnected,
+    login_file_path,
     login_files,
     login_record,
     mark_login_disconnected,
@@ -155,12 +156,7 @@ class CompactConnections:
             )
 
     def _login_path(self, provider, credential_id):
-        if provider not in FILES or type(credential_id) is not int or credential_id < 1:
-            raise Rejected("Choose a selected provider and positive credential ID.")
-        path = self.login_root / provider / str(credential_id)
-        if any(parent.is_symlink() for parent in (self.login_root, path.parent, path)):
-            raise Rejected("Login storage cannot contain links.")
-        return path / "login.json"
+        return login_file_path(provider, credential_id, root=self.login_root)
 
     def _login(self, provider, credential_id):
         return login_files(
@@ -212,10 +208,12 @@ class CompactConnections:
         with self.lock:
             if self.login_lock is None and (self._login_lease_held() or task_pids()):
                 raise Conflict("Subscription authorization owns the login lease.")
+            if not isinstance(account, str) or not FINGERPRINT.fullmatch(account):
+                raise Rejected("Verify the selected subscription before reading usage.")
             record = live_login_record(
                 self._login_path(provider, credential_id), provider
             )
-            if account and account != record["account"]:
+            if account != record["account"]:
                 raise Rejected("Selected subscription identity changed.")
             files = login_files(record)
         reading = read_subscription_usage(provider, files, datetime.now(UTC))
@@ -757,10 +755,11 @@ class ConnectionHandler(BaseHTTPRequestHandler):
                 result = manager.browser_login.request(
                     self.path.removeprefix(PREFIX), data
                 )
-            elif self.path == "/v4/usage/read" and set(data) in (
-                {"provider", "credential_id"},
-                {"provider", "credential_id", "account"},
-            ):
+            elif self.path == "/v4/usage/read" and set(data) == {
+                "provider",
+                "credential_id",
+                "account",
+            }:
                 result = manager.usage(**data)
             elif self.path == "/v4/logins/begin" and set(data) == {"provider", "owner"}:
                 result = manager.begin_login(**data)

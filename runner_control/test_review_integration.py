@@ -32,6 +32,7 @@ from vibearr_runner.journal import Journal
 from vibearr_runner.maintenance import Maintenance
 from vibearr_runner.native_contract import digest as evidence_digest
 from vibearr_runner.review_contract import REVIEW_PROMPT
+from vibearr_runner.subscription_usage import SubscriptionUsage
 from vibearr_runner.test_factory_spec_sessions import RoleExecutor
 from vibearr_runner.test_review_contract import review_finding
 from work_queue.github import GitHubAPIError
@@ -180,14 +181,32 @@ class ReviewWorker(RoleExecutor):
         )
         super().__init__(self.profile)
         self.credential_id = credential_id
+        self.subscription = hashlib.sha256(
+            f"fixture:{credential_id}".encode()
+        ).hexdigest()
         self.no_change = True
         self.results["reviewer-code"] = deepcopy(FINDINGS)
         self.after_review = None
 
-    def request(self, path):
+    def request(self, path, payload=None):
+        if path == "/v4/usage/read":
+            if payload != {
+                "provider": "codex",
+                "credential_id": self.credential_id,
+                "account": self.subscription,
+            }:
+                raise AssertionError("Usage requested a different subscription.")
+            return {"supported": False}
         if path != f"/v3/logins/codex/{self.credential_id}":
             raise AssertionError("Worker requested an unrelated login or endpoint.")
+        if payload is not None and payload != {"account": self.subscription}:
+            raise AssertionError("Worker requested a different subscription.")
         return super().request(path)
+
+    def usage_registry(self, client):
+        return BackendRegistry(
+            factories={"codex": lambda: SubscriptionUsage(self, queue_client=client)}
+        )
 
     def supply_secret(self, operation, secret):
         if json.loads(secret) != {
@@ -305,7 +324,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         controller = Controller(
             client,
             journal,
-            backends=BackendRegistry(factories={}),
+            backends=self.worker.usage_registry(client),
             completed=maintenance.acknowledge,
         )
         return controller, state

@@ -151,6 +151,7 @@ class NativePreflight:
         self.intake_readiness_error = ""
         self.review_projects = []
         self.analysis_projects = []
+        self.idle_usage_credential_ids = []
 
     def selected_grant(self, project, purpose):
         reference = project["effective"][f"{purpose}_credential_id"]
@@ -194,6 +195,7 @@ class NativePreflight:
         data["analyses"] = {}
         self.review_projects = []
         self.analysis_projects = []
+        self.idle_usage_credential_ids = []
         try:
             capabilities = self.executor.capabilities()
         except ExecutorUnavailable as exc:
@@ -213,6 +215,13 @@ class NativePreflight:
         )
         if candidates.get("configuration_revision") != configuration["revision"]:
             return []
+        usage_ids = candidates.get("usage_credential_ids", [])
+        if (
+            not self.pending_accounts(data)
+            and all(candidates.get(field) == [] for field, _ in WORKFLOWS.values())
+            and valid_identities(usage_ids)
+        ):
+            self.idle_usage_credential_ids = usage_ids
         ready = {
             workflow: self.select_projects(
                 configuration,
@@ -236,6 +245,7 @@ class NativePreflight:
         from vibearr_executor.client import ExecutorUnavailable
         from .native_conformance import require_factory_capabilities as require_roles
         from .native_conformance import require_private_review
+        from .gates import effective_account
 
         data = state["native_preflight"]
         reports = data[WORKFLOWS[workflow][1]]
@@ -281,6 +291,14 @@ class NativePreflight:
                         "Selected credential is revoked or disconnected."
                     )
                 grant = self.selected_grant(project, "implementation")
+                account = effective_account(project["effective"])
+
+                def scoped_checkpoint(**kwargs):
+                    if configuration.get("schema_version") == 2:
+                        if account is None:
+                            return False
+                        kwargs["selected_accounts"] = [account]
+                    return dispatch_checkpoint(**kwargs)
 
                 def verify_candidate():
                     candidates = self.candidates()
@@ -301,10 +319,11 @@ class NativePreflight:
                         policy,
                         capabilities,
                         state,
-                        dispatch_checkpoint,
+                        scoped_checkpoint,
                         model=model,
                         grant=grant,
                         verify_candidate=verify_candidate,
+                        check_before_preparing=configuration.get("schema_version") == 2,
                     )
                     if not available:
                         break
@@ -352,6 +371,7 @@ class NativePreflight:
         model,
         grant,
         verify_candidate,
+        check_before_preparing=False,
     ):
         provider = project["effective"]["implementation_backend"]
         adapter = self.registry.create(provider, self.executor)
@@ -406,6 +426,15 @@ class NativePreflight:
             other.get("pending") for other in accounts.values() if other is not entry
         ):
             return False, "Another selected account diagnostic is running."
+        if (
+            check_before_preparing
+            and not entry.get("pending")
+            and not dispatch_checkpoint()
+        ):
+            return (
+                False,
+                "The selected account is waiting for processing controls or usage.",
+            )
         self.probe(
             entry,
             adapter,
@@ -489,7 +518,7 @@ class NativePreflight:
             observed = adapter.reconcile(session)
             if observed["state"] == "not-started":
                 if now() >= datetime.fromisoformat(entry["request"]["deadline"]):
-                    self.retire_expired_probe(entry, session, observed, state)
+                    self.retire_unstarted_probe(entry, session, observed, state)
                     return False
 
                 def verify_authority():
@@ -507,7 +536,15 @@ class NativePreflight:
                     verify_candidate()
 
                 def before_start():
-                    if not dispatch_checkpoint(verify_authority=verify_authority):
+                    try:
+                        allowed = dispatch_checkpoint(verify_authority=verify_authority)
+                    except (APIError, NativeSessionError):
+                        entry["reason"] = (
+                            "Selected authentication authority could not be confirmed."
+                        )
+                        self.journal.save(state)
+                        return False
+                    if not allowed:
                         entry["reason"] = (
                             "Current processing controls are blocking authentication."
                         )
@@ -523,10 +560,11 @@ class NativePreflight:
                     return True
 
                 result = adapter.start(session, before_start=before_start)
-                if result is None and now() >= datetime.fromisoformat(
-                    entry["request"]["deadline"]
-                ):
-                    self.retire_expired_probe(entry, session, observed, state)
+                if result is None and not entry.get("start_intent"):
+                    reason = entry.get("reason", "Authentication expired before start.")
+                    self.retire_unstarted_probe(entry, session, observed, state)
+                    entry["reason"] = reason
+                    self.journal.save(state)
                 return bool(entry.get("pending"))
             if observed["state"] in {"running", "unknown"}:
                 entry["reason"] = (
@@ -554,7 +592,7 @@ class NativePreflight:
             self.journal.save(state)
             return True
 
-    def retire_expired_probe(self, entry, session, observed, state):
+    def retire_unstarted_probe(self, entry, session, observed, state):
         run_id = session.manifest["run_id"]
         operation = session.manifest["operation_id"]
         resources = self.resources.load(run_id)
@@ -564,7 +602,7 @@ class NativePreflight:
             )
             if prepared["state"] != "not-started":
                 raise ReconciliationRequired(
-                    "Expired authentication may have started; reconcile the original operation."
+                    "Authentication may have started; reconcile the original operation."
                 )
             entry["retiring_before_start"] = True
             self.journal.save(state)
@@ -583,7 +621,7 @@ class NativePreflight:
             or result["started_at"] is not None
         ):
             raise ReconciliationRequired(
-                "Expired authentication lacks verified termination before start."
+                "Authentication lacks verified termination before start."
             )
         self.clear_retired_probe(entry, state, run_id, operation, purge=True)
 
@@ -724,14 +762,19 @@ class NativePreflight:
                         entry.get("retiring_before_start")
                         or observed["state"] == "not-started"
                     ):
-                        self.retire_expired_probe(entry, session, observed, state)
+                        self.retire_unstarted_probe(entry, session, observed, state)
                         continue
                 adapter = self.registry.create(session.adapter, self.executor)
                 observed = adapter.reconcile(session)
                 if observed["state"] == "running":
+                    scope = (
+                        {"selected_accounts": [session.account]}
+                        if configuration.get("schema_version") == 2
+                        else {}
+                    )
                     allowed = (
                         now() < deadline
-                        and dispatch_checkpoint(active_prompt=True)
+                        and dispatch_checkpoint(active_prompt=True, **scope)
                         and now() < deadline
                     )
                     paused = observed.get("paused") is True

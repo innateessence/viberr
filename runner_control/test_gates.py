@@ -1,4 +1,8 @@
-from .test_support import CONTROLLER_SECRET, provision_controller
+from .test_support import (
+    CONTROLLER_SECRET,
+    provision_controller,
+    verify_fixture_subscription,
+)
 import copy
 import json
 from datetime import datetime, timedelta
@@ -7,7 +11,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from credentials.models import Credential
+from credentials.models import Credential, RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
 
 from .auth import token_digest
@@ -17,6 +21,7 @@ from .models import RunnerIdentity
 from .settings_models import RunnerSettings, TokenBudget
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class GateEvidenceTests(TestCase):
     def setUp(self):
         self.runner = RunnerIdentity.objects.create(
@@ -93,15 +98,32 @@ class GateEvidenceTests(TestCase):
 
     def weekly_drain_report(self, name="Keep spare usage", repository_credential=None):
         budget = TokenBudget.objects.create(name=name, drain_remaining_percent=0)
+        connection = Credential(
+            name="Test subscription",
+            provider="codex",
+            kind="login",
+            token_budget=budget,
+        )
+        connection.set_secret("managed-subscription-login")
+        connection.save()
+        verify_fixture_subscription(connection)
         settings = RunnerSettings.objects.get(pk=1)
-        settings.token_budget = budget
+        settings.implementation_backend = "codex"
+        settings.implementation_credential = connection
         settings.repository_credential = repository_credential
-        settings.save(update_fields=["token_budget", "repository_credential"])
+        settings.save(
+            update_fields=[
+                "implementation_backend",
+                "implementation_credential",
+                "repository_credential",
+            ]
+        )
         config = configuration_document(self.runner)
         self.report["configuration_revision"] = config["revision"]
-        self.report["token_budget"] = config["global"]["token_budget"]
+        self.report["token_budget"] = config["accounts"][0]["token_budget"]
         checked = datetime.fromisoformat(self.report["checked_at"])
         reading = self.report["readings"][0]
+        reading.update(backend="codex", credential_id=connection.pk)
         weekly = reading["windows"][0]
         weekly.update(
             remaining_percent=23,
@@ -123,6 +145,71 @@ class GateEvidenceTests(TestCase):
         }
         return budget
 
+    def test_scoped_report_enforces_the_database_budget_id_range(self):
+        self.weekly_drain_report()
+        self.report["schema_version"] = 2
+        budget = self.report.pop("token_budget")
+        self.report["readings"][0]["token_budget"] = budget
+        for invalid_id in (2**63, 10**3999):
+            budget["id"] = invalid_id
+            self.assertEqual(self.post().status_code, 400)
+        self.assertFalse(RunnerGateEvidence.objects.exists())
+
+        budget["id"] = 2**63 - 1
+        self.assertEqual(self.post().status_code, 200)
+
+    def test_scoped_report_retains_last_reading_after_an_unrelated_checkpoint(self):
+        self.weekly_drain_report()
+        self.report["schema_version"] = 2
+        reading = self.report["readings"][0]
+        reading["token_budget"] = self.report.pop("token_budget")
+        reading["token_budget"]["name"] = "Private budget title"
+        self.assertEqual(self.post().status_code, 200)
+        self.assertEqual(self.post().status_code, 200)
+        self.report["checked_at"] = (
+            datetime.fromisoformat(self.report["checked_at"])
+            + timedelta(microseconds=1)
+        ).isoformat()
+        self.report["readings"] = []
+        self.report["checkpoint"] = "idle"
+        result = self.post()
+        self.assertEqual(result.status_code, 200)
+        report = result.json()["evidence"]["report"]
+        self.assertEqual(report["readings"], [])
+        self.assertEqual(
+            report["account_readings"][0]["reading"]["token_budget"]["name"],
+            f"Budget #{reading['token_budget']['id']}",
+        )
+        self.assertNotContains(result, "Private budget title")
+
+    def test_idle_candidates_list_only_selected_granted_subscriptions(self):
+        self.weekly_drain_report()
+        reference = self.report["readings"][0]["credential_id"]
+        settings = RunnerSettings.objects.get(pk=1)
+        settings.enabled = True
+        settings.save(update_fields=["enabled"])
+        url = reverse("runner_candidates")
+        self.assertEqual(
+            self.client.get(url, **self.auth).json()["usage_credential_ids"], []
+        )
+        RunnerPreflightGrant.objects.create(runner=self.runner, credential_id=reference)
+        self.assertEqual(
+            self.client.get(url, **self.auth).json()["usage_credential_ids"],
+            [reference],
+        )
+        settings.paused = True
+        settings.save(update_fields=["paused"])
+        self.assertNotIn(
+            "usage_credential_ids", self.client.get(url, **self.auth).json()
+        )
+
+    def test_scoped_report_rejects_private_identity_fields(self):
+        self.weekly_drain_report()
+        self.report["schema_version"] = 2
+        self.report["readings"][0]["token_budget"] = self.report.pop("token_budget")
+        self.report["readings"][0]["subscription_key"] = "a" * 64
+        self.assertEqual(self.post().status_code, 400)
+
     def test_weekly_drain_roundtrips_and_renders_in_activity_and_system(self):
         budget = self.weekly_drain_report()
         label = f"Budget #{budget.pk}"
@@ -141,7 +228,7 @@ class GateEvidenceTests(TestCase):
                 )
                 if route == "runner_system":
                     self.assertContains(
-                        page, f"{label} · Usual weekly reserve 40% · 5-hour reserve 0%"
+                        page, "Usual weekly reserve 40% · 5-hour reserve 0%"
                     )
                     self.assertContains(page, "weekly: 23% remaining")
 

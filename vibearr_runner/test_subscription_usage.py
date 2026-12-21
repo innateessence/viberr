@@ -40,7 +40,7 @@ def login_files():
             "tokens": {
                 "access_token": "selected-access-token",
                 "refresh_token": "selected-refresh-token",
-                "id_token": "selected-identity-token",
+                "id_token": "fixture.eyJzdWIiOiJzZWxlY3RlZC11c2VyIn0.synthetic",
                 "account_id": "selected-account",
             },
         }
@@ -124,12 +124,15 @@ class SubscriptionUsageTests(unittest.TestCase):
     def test_authenticated_usage_channel_returns_no_login_material(self):
         try:
             from vibearr_executor.contracts import Rejected
+            from vibearr_executor.managed_login import account_fingerprint
             from .compact_connections import (
                 CompactConnections,
                 ConnectionServer,
                 MediationClient,
             )
-        except ModuleNotFoundError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "vibearr_executor":
+                raise
             self.skipTest(
                 "Install the native-runtime extra for private usage channel checks."
             )
@@ -157,7 +160,11 @@ class SubscriptionUsageTests(unittest.TestCase):
                 token_path = root / "controller-token"
                 token_path.write_text("c" * 48)
                 queue = Mock()
-                queue.request.return_value = {}
+                fingerprint = account_fingerprint("codex", login_files())
+                queue.request.return_value = {
+                    "subscription_account": fingerprint,
+                    "subscription_credential_ids": [7, 8],
+                }
                 with patch.dict(
                     "os.environ",
                     {
@@ -189,9 +196,11 @@ class SubscriptionUsageTests(unittest.TestCase):
                     "vibearr_runner.subscription_usage.read_subscription_usage",
                     return_value=reading,
                 ) as fetch:
-                    actual = adapter.read_usage(
-                        {"backend": "codex", "credential_id": 7}, NOW
-                    )
+                    account = {"backend": "codex", "credential_id": 7}
+                    binding = adapter.bind(account)
+                    self.assertEqual(binding.key, fingerprint)
+                    self.assertCountEqual(binding.credential_ids, [7, 8])
+                    actual = adapter.read_usage(account, NOW, binding=binding)
                     self.assertEqual(actual, reading)
                     self.assertEqual(fetch.call_args.args[:2], ("codex", login_files()))
                     self.assertNotIn("selected-access-token", repr(actual))

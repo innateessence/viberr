@@ -25,8 +25,9 @@ from vibearr_runner.login_protocol import PREFIX
 
 from .compact_connections import WorkerConnections
 from .contracts import Conflict, Rejected, canonical, digest
-from .managed_login import install_login, write_login_record
+from .managed_login import account_fingerprint, install_login, write_login_record
 from .secret_material import redact
+from .test_browser_login import CODEX_TEST_ID
 
 
 def login_files(account="selected-account", access="selected-access-token"):
@@ -347,6 +348,18 @@ class ConnectionTests(unittest.TestCase):
     def test_disconnect_before_a_delayed_prepare_or_usage_remains_fenced_after_restart(
         self,
     ):
+        self.files[".codex/auth.json"]["tokens"]["id_token"] = CODEX_TEST_ID
+        account = account_fingerprint("codex", self.files)
+        write_login_record(
+            self.manager._login_path("codex", 1),
+            {
+                "files": self.files,
+                "account": account,
+                "receipt": "",
+                "changed_at": 0,
+            },
+        )
+        self.connection["login_digest"] = digest(canonical(self.files))
         self.assertFalse(list(self.manager.directory.glob("*.json")))
         self.manager.revoke_login("codex", 1, before=1000, permanent=False)
         self.manager.revoke_login("codex", 1, before=999, permanent=False)
@@ -355,7 +368,7 @@ class ConnectionTests(unittest.TestCase):
             "vibearr_runner.subscription_usage.read_subscription_usage"
         ) as usage:
             with self.assertRaisesRegex(Rejected, "disconnected"):
-                self.manager.usage("codex", 1)
+                self.manager.usage("codex", 1, account)
             with self.assertRaisesRegex(Rejected, "disconnected"):
                 self.prepare()
             self.manager.close()
@@ -368,7 +381,7 @@ class ConnectionTests(unittest.TestCase):
             self.addCleanup(self.manager.close)
             self.assertFalse(self.manager.status("codex", 1)["available"])
             with self.assertRaisesRegex(Rejected, "disconnected"):
-                self.manager.usage("codex", 1)
+                self.manager.usage("codex", 1, account)
             with self.assertRaisesRegex(Rejected, "disconnected"):
                 self.prepare()
             usage.assert_not_called()
@@ -378,7 +391,9 @@ class ConnectionTests(unittest.TestCase):
             )
             usage.return_value = UsageReading(True)
             self.assertTrue(self.manager.status("codex", 1)["available"])
-            self.assertTrue(self.manager.usage("codex", 1)["supported"])
+            with self.assertRaisesRegex(Rejected, "Verify the selected subscription"):
+                self.manager.usage("codex", 1)
+            self.assertTrue(self.manager.usage("codex", 1, account)["supported"])
             self.assertEqual(self.prepare()["connection"]["files"], self.files)
 
     def test_wrong_worker_boot_is_rejected(self):

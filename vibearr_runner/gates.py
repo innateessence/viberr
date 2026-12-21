@@ -1,18 +1,22 @@
 """Processing policy only; callers still need release, ownership, and sandbox checks."""
 
 import hashlib
+import json
 import math
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from .journal import Journal, JournalError
 
 
 AccountKey = tuple[str, int | None]
+SUBSCRIPTION_BACKENDS = {"codex", "claude"}
 DEFAULT_USAGE_MAX_AGE_SECONDS = 300
+MAX_GATE_REPORT_BYTES = 65536
+MAX_GATE_REPORT_READINGS = 128
 WAIT_FOR_PROCESSING_CONTROLS = (
     "Waiting for processing controls to allow this operation."
 )
@@ -50,8 +54,22 @@ class UsageReading:
     windows: tuple[UsageWindow, ...] = ()
 
 
+@dataclass(frozen=True)
+class SubscriptionBinding:
+    key: str
+    credential_ids: tuple[int, ...]
+
+
 class UsageAdapter(Protocol):
     def read_usage(self, account: dict[str, Any], now: datetime) -> UsageReading: ...
+
+
+class VerifiedUsageAdapter(Protocol):
+    def bind(self, account: dict[str, Any]) -> SubscriptionBinding: ...
+
+    def read_usage(
+        self, account: dict[str, Any], now: datetime, *, binding: SubscriptionBinding
+    ) -> UsageReading: ...
 
 
 @dataclass(frozen=True)
@@ -80,30 +98,77 @@ class GateDecision:
     readings: tuple[dict[str, Any], ...]
     tasks_started: int
     token_budget: dict[str, Any] | None = None
+    schema_version: int = 1
+    accounts: tuple[dict[str, Any], ...] = ()
 
     @property
     def permits_active_prompt(self) -> bool:
-        return permits_active_prompt(self.reasons, self.token_budget)
+        return permits_active_prompt(self.reasons, self.token_budget, self.readings)
 
     def data(self) -> dict[str, Any]:
         result = asdict(self)
-        result["schema_version"] = 1
+        result.pop("accounts")
         result["reasons"] = list(self.reasons)
         result["readings"] = list(self.readings)
         if self.token_budget is None:
             result.pop("token_budget")
         return result
 
+    def report_data(self) -> dict[str, Any]:
+        report = self.data()
+        if self.schema_version == 1:
+            return report
+        report["readings"] = []
+        available = MAX_GATE_REPORT_BYTES - len(json.dumps({"report": report}).encode())
+        for reading in self.readings[:MAX_GATE_REPORT_READINGS]:
+            size = len(json.dumps(reading).encode()) + 2
+            if size > available:
+                break
+            available -= size
+            report["readings"].append(reading)
+        return report
+
 
 def permits_active_prompt(
-    reasons: Iterable[str], token_budget: dict[str, Any] | None
+    reasons: Iterable[str], token_budget: dict[str, Any] | None, readings=()
 ) -> bool:
     ignorable = {"checkpoint_expired"}
-    hours = (token_budget or {}).get("drain_at_hours")
-    if type(hours) is int and 1 <= hours <= 167:
+    budgets = [token_budget, *(row.get("token_budget") for row in readings)]
+    if any(drain_hours(budget) for budget in budgets):
         # A preflight prompt can still be running when the drain's cap exception ends.
         ignorable.add("window_limit")
-    return all(reason in ignorable or reason.startswith("usage_") for reason in reasons)
+    ignorable.update(
+        {
+            "usage_missing",
+            "usage_unsupported",
+            "usage_unavailable",
+            "usage_invalid",
+            "usage_stale",
+            "usage_reserve",
+        }
+    )
+    return all(reason in ignorable for reason in reasons)
+
+
+def account_key(account: dict[str, Any]) -> AccountKey:
+    return account["backend"], account.get("credential_id")
+
+
+def effective_account(effective: dict[str, Any]) -> dict[str, Any] | None:
+    backend = effective.get("implementation_backend")
+    return (
+        None
+        if not backend
+        else {
+            "backend": backend,
+            "credential_id": effective.get("implementation_credential_id"),
+        }
+    )
+
+
+def drain_hours(budget: dict[str, Any] | None) -> int:
+    hours = (budget or {}).get("drain_at_hours")
+    return hours if type(hours) is int and 1 <= hours <= 167 else 0
 
 
 def boundary(day: date, text: str, zone: ZoneInfo, opening: bool) -> datetime:
@@ -236,10 +301,14 @@ class GateEvaluator:
         active_count: int = 0,
         capacity: int = 1,
         retry_claim_id: str | None = None,
+        selected_accounts: list[dict[str, Any]] | None = None,
+        alternatives: bool = False,
+        defer_window_limit: bool = False,
     ) -> GateDecision:
-        if checkpoint not in {"claim", "stage", "model", "periodic"}:
+        owned_checkpoint = checkpoint in {"stage", "model", "periodic"}
+        if checkpoint not in {"claim", "idle"} and not owned_checkpoint:
             raise ValueError("Unknown gate checkpoint.")
-        if checkpoint != "claim" and not run_id:
+        if owned_checkpoint and not run_id:
             raise ValueError("Owned checkpoints require a run ID.")
         now = utc(self.clock())
         controls = configuration["global"]
@@ -275,9 +344,9 @@ class GateEvaluator:
             reasons.append("reconciliation_required")
         if checkpoint == "claim" and owned:
             reasons.append("resume_owned_run_first")
-        if checkpoint != "claim" and owned != run_id:
+        if owned_checkpoint and owned != run_id:
             reasons.append("ownership_unknown")
-        elif checkpoint != "claim" and run_id not in gate["attempts"]:
+        elif owned_checkpoint and run_id not in gate["attempts"]:
             reasons.append("claim_accounting_unknown")
         if (
             capacity < 1
@@ -287,31 +356,59 @@ class GateEvaluator:
         ):
             reasons.append("capacity")
         started = 0 if interval is None else gate["counts"].get(interval.id, 0)
-        usage_configuration = {
-            **configuration,
-            "accounts": list(configuration["accounts"]),
-        }
-        if retrying:
-            usage_configuration["accounts"].extend(pending.get("accounts", []))
-        if run_id:
-            original_accounts = gate.get("attempt_accounts", {}).get(run_id, [])
-            usage_configuration["accounts"].extend(original_accounts)
-        readings, usage_reasons = self._usage(usage_configuration, gate, now)
-        all_draining = bool(readings) and all(
-            reading.get("weekly_drain", {}).get("active") for reading in readings
-        )
-        if (
+        budget = controls.get("token_budget")
+        version = configuration.get("schema_version", 1)
+        allowed_accounts = []
+        at_window_limit = (
             checkpoint == "claim"
             and started >= controls["tasks_per_window"]
-            and not all_draining
-        ):
-            reasons.append("window_limit")
+            and not defer_window_limit
+        )
+        if version == 2:
+            frozen = (
+                pending.get("accounts", [])
+                if retrying
+                else (
+                    gate.get("attempt_accounts", {}).get(run_id, []) if run_id else None
+                )
+            )
+            readings, usage_reasons, allowed_accounts = self._subscription_usage(
+                configuration,
+                gate,
+                now,
+                selected_accounts,
+                frozen,
+                alternatives,
+                at_window_limit,
+            )
+            if at_window_limit and not readings:
+                reasons.append("window_limit")
+        else:
+            readings, usage_reasons = self._legacy_usage(
+                configuration, gate, now, pending if retrying else None, run_id
+            )
+            all_draining = bool(readings) and all(
+                reading.get("weekly_drain", {}).get("active") for reading in readings
+            )
+            if at_window_limit and not all_draining:
+                reasons.append("window_limit")
+            allowed_accounts = [
+                {"backend": row["backend"], "credential_id": row["credential_id"]}
+                for row in readings
+            ]
         reasons.extend(usage_reasons)
         poll = timedelta(seconds=controls["polling_interval_seconds"])
         next_check = now + poll
         if next_boundary is not None:
             next_check = min(next_check, next_boundary)
+        permitted_keys = {account_key(account) for account in allowed_accounts}
         for reading in readings:
+            if (
+                alternatives
+                and permitted_keys
+                and account_key(reading) not in permitted_keys
+            ):
+                continue
             drain = reading.get("weekly_drain")
             if drain:
                 start = datetime.fromisoformat(drain["starts_at"])
@@ -345,11 +442,15 @@ class GateEvaluator:
             None if interval is None else interval.data(),
             stamp(next_boundary),
             stamp(next_check) or "",
-            controls["reserve_enabled"] or controls.get("token_budget") is not None,
-            controls["minimum_remaining_usage_percent"],
+            controls.get("reserve_enabled", False)
+            or budget is not None
+            or any(row.get("token_budget") is not None for row in readings),
+            controls.get("minimum_remaining_usage_percent", 0),
             tuple(readings),
             started,
-            controls.get("token_budget"),
+            budget,
+            version,
+            tuple(allowed_accounts),
         )
         gate["checkpoint"] = decision.data()
         if run_id:
@@ -361,6 +462,169 @@ class GateEvaluator:
             self._wait(gate, run_id, waiting, now)
         self.journal.save(state)
         return decision
+
+    def _legacy_usage(self, configuration, gate, now, pending, run_id):
+        usage_configuration = {
+            **configuration,
+            "accounts": list(configuration["accounts"]),
+        }
+        if pending:
+            usage_configuration["accounts"].extend(pending.get("accounts", []))
+        if run_id:
+            original_accounts = gate.get("attempt_accounts", {}).get(run_id, [])
+            usage_configuration["accounts"].extend(original_accounts)
+        return self._usage(usage_configuration, gate, now)
+
+    def _subscription_usage(
+        self, configuration, gate, now, selected, frozen, alternatives, at_limit
+    ):
+        accounts = {
+            account_key(account): account for account in configuration["accounts"]
+        }
+        disconnected = {
+            row["id"]
+            for row in configuration.get("credentials", [])
+            if row.get("revoked_at")
+        }
+        fixed = {account_key(account): account for account in (frozen or [])}
+        refs = dict.fromkeys(
+            account_key(account)
+            for account in (
+                selected if selected is not None else configuration["accounts"]
+            )
+        )
+        history = {
+            key: entry
+            for key, entry in gate.get("weekly_drain_history", {}).items()
+            if now < datetime.fromisoformat(entry["reset_at"])
+        }
+        reports, reasons, permitted = [], [], []
+        for key in refs:
+            account = None if key[1] in disconnected else accounts.get(key)
+            budget = account.get("token_budget") if account else None
+            if budget:
+                budget = {**budget, "name": f"Budget #{budget['id']}"}
+            report = {
+                "backend": key[0],
+                "credential_id": key[1],
+                "status": "missing",
+                "windows": [],
+                "token_budget": budget,
+            }
+            pin = {"backend": key[0], "credential_id": key[1]}
+            reason = self._subscription_account(
+                account,
+                report,
+                pin,
+                now,
+                history,
+                None if frozen is None else fixed.get(key, {}),
+            )
+            if at_limit and not report.get("weekly_drain", {}).get("active"):
+                reasons.append("window_limit")
+                if reason:
+                    reasons.append(reason)
+            elif reason:
+                reasons.append(reason)
+            else:
+                permitted.append(pin)
+            reports.append(report)
+        if frozen is not None and not refs:
+            reasons.append("usage_selection_changed")
+        if alternatives and permitted:
+            reasons.clear()
+        if history:
+            gate["weekly_drain_history"] = history
+        else:
+            gate.pop("weekly_drain_history", None)
+        return reports, reasons, permitted
+
+    def _subscription_account(self, account, report, pin, now, history, fixed):
+        if fixed is not None and not fixed:
+            report["status"] = "disconnected"
+            return "usage_selection_changed"
+        if account is None:
+            report["status"] = "disconnected"
+            return "usage_disconnected"
+        if account.get("budget_conflict"):
+            report["status"] = "conflict"
+            return "usage_conflict"
+        if account["backend"] not in SUBSCRIPTION_BACKENDS:
+            report["status"] = "unsupported"
+            return None
+        if account.get("subscription_verified") is not True:
+            report["status"] = "unverified"
+            return "usage_unverified"
+        budget = report["token_budget"]
+        candidate = self.adapters.get(account_key(account))
+        if getattr(candidate, "bind", None) is None:
+            return "usage_missing" if fixed is None else "usage_selection_changed"
+        adapter = cast(VerifiedUsageAdapter, candidate)
+        try:
+            binding = adapter.bind(account)
+        except Exception:
+            # A missing authority grant cannot authenticate a subscription.
+            report["status"] = "unavailable"
+            return (
+                "usage_selection_changed" if fixed is not None else "usage_unavailable"
+            )
+        history_key = f"subscription:{account['backend']}:{binding.key}"
+        pin["subscription_key"] = history_key
+        if fixed is not None and fixed.get("subscription_key") != history_key:
+            report["status"] = "disconnected"
+            return "usage_selection_changed"
+        previous = self._fold_drain_history(history, history_key, account, binding)
+        hours = drain_hours(budget)
+        target = budget.get("drain_remaining_percent", 0) if budget else 0
+        thresholds = {
+            window: budget[f"{window}_remaining_percent"] if budget else 0
+            for window in ("weekly", "five_hour")
+        }
+        try:
+            reading = adapter.read_usage(account, now, binding=binding)
+            valid = self._reading(
+                report,
+                reading,
+                utc(self.clock()),
+                0,
+                thresholds,
+                drain_enabled=bool(hours),
+                require_reset=True,
+            )
+        except Exception:
+            report["status"] = "unavailable"
+            report["windows"] = []
+        else:
+            if hours or previous:
+                current = self._track_weekly_drain(
+                    report, now, hours, target, valid, previous
+                )
+                if current:
+                    history[history_key] = current
+        return (
+            f"usage_{report['status']}"
+            if budget is not None and report["status"] != "ready"
+            else None
+        )
+
+    def _fold_drain_history(self, history, history_key, account, binding):
+        previous = history.get(history_key)
+        for reference in binding.credential_ids:
+            old = history.pop(f"{account['backend']}:{reference}", None)
+            if old is None:
+                continue
+            if previous is None:
+                previous = old
+            elif previous != old:
+                # Multiple live legacy records can disagree about an in-progress refill.
+                previous = {
+                    **max((previous, old), key=lambda entry: entry["observed_at"]),
+                    "reset_at": max(previous["reset_at"], old["reset_at"]),
+                    "suppressed": True,
+                }
+        if previous:
+            history[history_key] = previous
+        return previous
 
     def _usage(self, configuration: dict[str, Any], gate, now: datetime):
         controls = configuration["global"]
@@ -454,6 +718,7 @@ class GateEvaluator:
         thresholds=None,
         *,
         drain_enabled=False,
+        require_reset=False,
     ) -> bool:
         if not reading.supported:
             report["status"] = "unsupported"
@@ -475,14 +740,20 @@ class GateEvaluator:
             threshold = (
                 reserve if thresholds is None else thresholds.get(window.window_id)
             )
-            observed = utc(window.observed_at)
-            reset = None if window.reset_at is None else utc(window.reset_at)
+            try:
+                observed = utc(window.observed_at)
+                reset = None if window.reset_at is None else utc(window.reset_at)
+            except (AttributeError, ValueError):
+                statuses.append("invalid")
+                continue
             remaining = window.remaining_percent
             status = "ready"
             if (
                 window.window_id in seen
                 or window.unit != "percent"
                 or threshold is None
+                or require_reset
+                and reset is None
             ):
                 status = "invalid"
             elif (
@@ -502,6 +773,20 @@ class GateEvaluator:
                 status = "reserve"
             seen.add(window.window_id)
             statuses.append(status)
+            if require_reset and (threshold is None or window.unit != "percent"):
+                continue
+            if require_reset and status == "invalid":
+                original = next(
+                    (
+                        row
+                        for row in report["windows"]
+                        if row["window_id"] == window.window_id
+                    ),
+                    None,
+                )
+                if original:
+                    original.update(status="invalid", remaining_percent=None)
+                    continue
             safe_remaining = remaining if status != "invalid" else None
             report["windows"].append(
                 {
@@ -535,6 +820,8 @@ class GateEvaluator:
         weekly = weekly_windows[0]
         if weekly["status"] not in {"ready", "reserve"}:
             return previous
+        if weekly["reset_at"] is None:
+            return previous
         observed = weekly["observed_at"]
         remaining = weekly["remaining_percent"]
         new_observation = previous is None or datetime.fromisoformat(
@@ -555,7 +842,13 @@ class GateEvaluator:
             active = self._apply_weekly_drain(
                 report, checked_at, hours, target, suppressed_until
             )
-        if new_observation and not suppressed_until and (active or previous):
+        opening = datetime.fromisoformat(weekly["reset_at"]) - timedelta(hours=hours)
+        inside_drain = bool(hours and opening <= checked_at)
+        if (
+            new_observation
+            and not suppressed_until
+            and (active or inside_drain or previous)
+        ):
             return {
                 "observed_at": observed,
                 "remaining_percent": remaining,
@@ -612,14 +905,13 @@ class GateEvaluator:
         gate["pending_claim"] = {
             "run_id": run_id,
             "interval_id": decision.interval["id"],
-            "accounts": [
-                {"backend": row["backend"], "credential_id": row["credential_id"]}
-                for row in decision.readings
-            ],
+            "accounts": list(decision.accounts),
         }
         self.journal.save(state)
 
-    def record_claim(self, state: dict[str, Any], run_id: str) -> None:
+    def record_claim(
+        self, state: dict[str, Any], run_id: str, account: dict[str, Any] | None = None
+    ) -> None:
         gate = state["gates"]
         if run_id in gate["attempts"]:
             return
@@ -629,7 +921,11 @@ class GateEvaluator:
         identity = pending["interval_id"]
         gate["attempts"][run_id] = identity
         gate["counts"][identity] = gate["counts"].get(identity, 0) + 1
-        gate.setdefault("attempt_accounts", {})[run_id] = pending["accounts"]
+        gate.setdefault("attempt_accounts", {})[run_id] = [
+            row
+            for row in pending["accounts"]
+            if account is None or account_key(row) == account_key(account)
+        ]
         gate["owned_run_id"] = run_id
         gate["pending_claim"] = None
         gate["checkpoint"] = None

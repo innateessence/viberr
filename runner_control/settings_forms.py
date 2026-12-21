@@ -81,10 +81,6 @@ class RunnerSettingsForm(forms.ModelForm):
         self.fields["schedule"].help_text = (
             "Choose a reusable schedule. Changes on the Schedules page apply to every assigned runner."
         )
-        self.fields["token_budget"].help_text = (
-            "Choose a shared token budget, checked before new tasks and prompts. "
-            "An assigned budget replaces the legacy single usage reserve below."
-        )
         self.fields["implementation_backend"].widget.attrs["data-model-backend"] = ""
         self.fields["implementation_credential"].widget.attrs[
             "data-model-connection"
@@ -117,9 +113,6 @@ class RunnerSettingsForm(forms.ModelForm):
             "schedule",
             "polling_interval_seconds",
             "tasks_per_window",
-            "token_budget",
-            "reserve_enabled",
-            "minimum_remaining_usage_percent",
             "implementation_backend",
             "implementation_model",
             "review_model",
@@ -136,8 +129,6 @@ class RunnerSettingsForm(forms.ModelForm):
             "implementation_backend": "Provider",
             "implementation_credential": "Provider credential",
             "issue_credential": "GitHub read credential",
-            "minimum_remaining_usage_percent": "Minimum remaining usage (%) (legacy)",
-            "reserve_enabled": "Enable legacy single usage reserve",
         }
         help_texts = {
             "implementation_model": "Plans, changes and repairs.",
@@ -149,8 +140,6 @@ class RunnerSettingsForm(forms.ModelForm):
             "log_retention_days": "Expire logs and uploaded artifacts for acknowledged terminal runs. Keep private review reports and execution summaries.",
             "enabled": "Execution stays release-gated until live integration verification succeeds.",
             "paused": "Pause current work at the next safe checkpoint and prevent new claims.",
-            "reserve_enabled": "Used when no token budget is assigned. Block all projects if any participating account lacks fresh allowance or is at/below the reserve.",
-            "minimum_remaining_usage_percent": "40 permits work only while more than 40% remains. Zero still blocks exhausted accounts.",
         }
         widgets = {
             "implementation_instructions": forms.Textarea(attrs={"rows": 4}),
@@ -165,7 +154,7 @@ class TokenBudgetForm(forms.ModelForm):
 
     def clean(self):
         data = super().clean()
-        saved_hours = self.instance.drain_at_hours if self.instance.pk else 0
+        saved_hours = self.instance.drain_at_hours
         hours = data.get("drain_at_hours")
         target = data.get("drain_remaining_percent")
         if hours is None and "drain_at_hours" in data:
@@ -198,8 +187,8 @@ class TokenBudgetForm(forms.ModelForm):
             "drain_remaining_percent",
         ]
         labels = {
-            "weekly_remaining_percent": "Weekly usage remaining (%)",
-            "five_hour_remaining_percent": "5-hour usage remaining (%)",
+            "weekly_remaining_percent": "Weekly reserve (%)",
+            "five_hour_remaining_percent": "5-hour reserve (%)",
             "drain_at_hours": "Drain tokens at",
             "drain_remaining_percent": "Drain target (%)",
         }

@@ -1,12 +1,16 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import time
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError
-from django.test import Client, TestCase, override_settings
+from django.db import connections
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -14,24 +18,23 @@ from runner_control.auth import token_digest
 from runner_control.configuration import configuration_document
 from runner_control.deletion import delete_credential
 from runner_control.models import Run, RunnerIdentity
-from runner_control.secrets import validate_credential
+from runner_control.secrets import secret_document, validate_credential
 from runner_control.services import RunConflict, claim_run
-from runner_control.settings_models import RunnerSettings
+from runner_control.settings_models import RunnerSettings, TokenBudget
 from vibearr_executor.contracts import Conflict
 from vibearr_executor.managed_login import remove_login, save_login
-from vibearr_executor.test_browser_login import LoginFixture, USER_CODE
+from vibearr_executor.test_browser_login import CODEX_TEST_ID, LoginFixture, USER_CODE
 from vibearr_runner.compact_connections import MediationClient
 from vibearr_runner.login_protocol import LIFETIME, authorization_key
 from work_queue.models import QueueItem
 from projects.models import Project
 
 from .browser_login import retry_cleanup
-from .models import Credential, SubscriptionLogin
+from .models import Credential, RunnerPreflightGrant, SubscriptionLogin
 from .test_models import TEST_KEY
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
-class BrowserLoginTests(TestCase):
+class BrowserLoginFixture:
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.runner_token = "r" * 64
@@ -110,7 +113,7 @@ class BrowserLoginTests(TestCase):
             if (
                 self.lose_response
                 and result["state"] == "connected"
-                and path.endswith("/status")
+                and path.endswith("/commit")
             ):
                 self.lose_response = False
                 raise Conflict("Fixture lost the commit acknowledgement.")
@@ -119,9 +122,9 @@ class BrowserLoginTests(TestCase):
         real.request = bridge
         return real
 
-    def connection(self, provider="codex"):
+    def connection(self, provider="codex", name=None):
         credential = Credential(
-            name=f"Test {provider} subscription",
+            name=name or f"Test {provider} subscription",
             provider=provider,
             kind=Credential.Kind.LOGIN,
         )
@@ -156,6 +159,235 @@ class BrowserLoginTests(TestCase):
         return self.until(
             credential, self.action(credential, "start", action), "challenge"
         )
+
+    def legacy_login(
+        self, credential, account="legacy-provider-account", token=CODEX_TEST_ID
+    ):
+        path = self.fixture.manager._login_path(credential.provider, credential.pk)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    ".codex/auth.json": {
+                        "tokens": {
+                            "access_token": "fixture-access",
+                            "refresh_token": "fixture-refresh",
+                            "id_token": token,
+                            "account_id": account,
+                        }
+                    }
+                }
+            )
+        )
+        return path
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class BrowserLoginTests(BrowserLoginFixture, TestCase):
+
+    def test_duplicate_sign_in_points_to_original_without_saving_second_login(self):
+        budget = TokenBudget.objects.create(name="Original reserve")
+        original = self.connection()
+        original.token_budget = budget
+        original.save(update_fields=["token_budget"])
+        challenge = self.begin(original)
+        self.fixture.control.write_text("approve")
+        self.until(original, challenge, "connected")
+        before = self.fixture.manager.status("codex", original.pk)
+        duplicate = self.connection(name="Duplicate subscription")
+        self.fixture.control.unlink()
+        challenge = self.begin(duplicate)
+        self.fixture.control.write_text("approve")
+        response = self.until(duplicate, challenge, "duplicate_account")
+        owner = SubscriptionLogin.objects.get(credential_id=original.pk)
+        self.assertContains(response, reverse("credential_edit", args=[original.pk]))
+        self.assertNotContains(response, owner.account)
+        self.assertNotContains(response, "fixture-account")
+        self.assertTrue(owner.account_owner)
+        self.assertFalse(
+            SubscriptionLogin.objects.get(credential_id=duplicate.pk).account_owner
+        )
+        self.assertFalse(
+            self.fixture.manager.status("codex", duplicate.pk)["available"]
+        )
+        self.assertEqual(self.fixture.manager.status("codex", original.pk), before)
+        original.refresh_from_db()
+        self.assertEqual(original.token_budget_id, budget.pk)
+
+    def test_verify_legacy_login_offline_and_reject_restored_duplicate(self):
+        original = self.connection()
+        path = self.legacy_login(original)
+        saved = path.read_bytes()
+        response = self.action(original, "inspect", self.actions(original)["inspect"])
+        self.assertContains(response, "stored subscription login")
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(self.fixture.commands, [])
+        owner = SubscriptionLogin.objects.get(credential_id=original.pk)
+        self.assertTrue(owner.account_owner)
+        duplicate = self.connection(name="Restored subscription")
+        self.legacy_login(duplicate)
+        response = self.action(duplicate, "recover", self.actions(duplicate)["recover"])
+        self.assertContains(response, reverse("credential_edit", args=[original.pk]))
+        self.assertFalse(
+            SubscriptionLogin.objects.filter(
+                credential_id=duplicate.pk, account_owner=True
+            ).exists()
+        )
+        self.assertEqual(self.fixture.commands, [])
+
+    def test_unverified_and_ambiguous_legacy_logins_remain_held(self):
+        original = self.connection()
+        path = self.legacy_login(original, token="unverified-token")
+        response = self.action(original, "inspect", self.actions(original)["inspect"])
+        self.assertContains(response, "no verified account identity")
+        self.assertFalse(
+            SubscriptionLogin.objects.filter(
+                credential_id=original.pk, account_owner=True
+            ).exists()
+        )
+        path.unlink()
+        self.legacy_login(original)
+        duplicate = self.connection(name="Other restored connection")
+        self.legacy_login(duplicate)
+        for connection in (original, duplicate):
+            response = self.action(
+                connection, "recover", self.actions(connection)["recover"]
+            )
+            self.assertContains(response, "More than one saved connection")
+        self.assertFalse(SubscriptionLogin.objects.filter(account_owner=True).exists())
+        self.assertEqual(self.fixture.commands, [])
+
+    def test_permanent_delete_preserves_history_alias_for_verified_subscription(self):
+        original = self.connection()
+        self.legacy_login(original)
+        self.action(original, "inspect", self.actions(original)["inspect"])
+        owner = SubscriptionLogin.objects.get(credential_id=original.pk)
+        delete_credential(original.pk)
+        retry_cleanup()
+        retired = SubscriptionLogin.objects.get(credential_id=original.pk)
+        self.assertFalse(retired.account_owner)
+        self.assertFalse(retired.cleanup_pending)
+        replacement = self.connection(name="Replacement subscription")
+        self.legacy_login(replacement)
+        response = self.action(
+            replacement, "inspect", self.actions(replacement)["inspect"]
+        )
+        self.assertContains(response, "stored subscription login")
+        self.assertEqual(
+            SubscriptionLogin.objects.get(credential_id=replacement.pk).account,
+            owner.account,
+        )
+
+    def test_ambiguous_legacy_recovery_carries_conflicts_and_history_to_the_survivor(
+        self,
+    ):
+        self.assert_legacy_duplicate_history(browser=False)
+
+    def test_browser_login_confirms_legacy_aliases_and_conflicts_before_revocation(
+        self,
+    ):
+        self.assert_legacy_duplicate_history(browser=True)
+
+    def assert_legacy_duplicate_history(self, *, browser):
+        original = self.connection()
+        redundant = self.connection(name="Redundant recovered connection")
+        stored = {}
+        for connection, name in (
+            (original, "Original reserve"),
+            (redundant, "Other reserve"),
+        ):
+            connection.token_budget = TokenBudget.objects.create(name=name)
+            connection.save(update_fields=["token_budget"])
+            path = self.legacy_login(connection, account=self.fixture.account)
+            stored[path] = path.read_bytes()
+
+        if browser:
+            challenge = self.begin(original)
+            self.fixture.control.write_text("approve")
+            response = self.until(original, challenge, "ambiguous_account")
+        else:
+            response = self.action(
+                original, "recover", self.actions(original)["recover"]
+            )
+        self.assertContains(response, "More than one saved connection")
+        self.assertContains(response, "Revoke the extra connections")
+        self.assertEqual({path: path.read_bytes() for path in stored}, stored)
+        aliases = SubscriptionLogin.objects.filter(
+            credential_id__in=[original.pk, redundant.pk]
+        )
+        self.assertEqual(aliases.count(), 2)
+        self.assertFalse(aliases.filter(account_owner=True).exists())
+        self.assertFalse(aliases.filter(attempt__isnull=False).exists())
+        account = aliases.get(credential_id=original.pk).account
+        self.assertTrue(account)
+        self.assertEqual(aliases.get(credential_id=redundant.pk).account, account)
+        for connection in (original, redundant):
+            connection.refresh_from_db()
+            self.assertTrue(connection.budget_conflict)
+
+        delete_credential(redundant.pk)
+        retry_cleanup()
+        response = self.action(original, "recover", self.actions(original)["recover"])
+        self.assertContains(response, "stored subscription login")
+        original.refresh_from_db()
+        self.assertTrue(original.budget_conflict)
+        with self.assertRaisesMessage(ValidationError, "resolve conflicting policies"):
+            validate_credential(original, "codex")
+        response = self.client.post(
+            reverse("credential_budget", args=[original.pk]),
+            {"token_budget": original.token_budget_id},
+        )
+        self.assertEqual(response.status_code, 302)
+        RunnerSettings.objects.filter(pk=1).update(
+            implementation_backend="codex", implementation_credential_id=original.pk
+        )
+        RunnerPreflightGrant.objects.create(runner=self.runner, credential=original)
+        grant = secret_document(
+            {"scope": "preflight", "backend": "codex", "credential_id": original.pk},
+            self.runner,
+        )
+        self.assertEqual(grant["subscription_account"], account)
+        self.assertEqual(
+            grant["subscription_credential_ids"], [original.pk, redundant.pk]
+        )
+        expected_commands = [["codex", "login", "--device-auth"]] if browser else []
+        self.assertEqual(self.fixture.commands, expected_commands)
+
+    def test_candidate_without_a_stored_login_cannot_approve_aliases_or_revocation(
+        self,
+    ):
+        first = self.connection()
+        second = self.connection(name="Another stored connection")
+        candidate = self.connection(name="New connection")
+        for connection in (first, second):
+            self.legacy_login(connection, account=self.fixture.account)
+        challenge = self.begin(candidate)
+        self.fixture.control.write_text("approve")
+        response = self.until(candidate, challenge, "verify_ambiguity")
+        self.assertContains(response, "Test connection or Verify Docker login")
+        self.assertNotContains(response, "Revoke the extra connections")
+        self.assertFalse(SubscriptionLogin.objects.exclude(account="").exists())
+        self.assertFalse(
+            SubscriptionLogin.objects.filter(attempt__isnull=False).exists()
+        )
+        self.assertFalse(
+            self.fixture.manager.status("codex", candidate.pk)["available"]
+        )
+
+    def test_offline_duplicate_inspection_preserves_a_different_saved_account_pin(self):
+        original = self.connection()
+        other = self.connection(name="Connection pinned to a different account")
+        self.legacy_login(original)
+        self.legacy_login(other)
+        previous = SubscriptionLogin.objects.create(
+            credential_id=other.pk, provider="codex", account="b" * 64
+        )
+        response = self.action(original, "inspect", self.actions(original)["inspect"])
+        self.assertContains(response, "Test connection or Verify Docker login")
+        self.assertNotContains(response, "Revoke the extra connections")
+        previous.refresh_from_db()
+        self.assertEqual(previous.account, "b" * 64)
+        self.assertFalse(previous.account_owner)
 
     def test_device_challenge_is_bound_and_success_survives_lost_ack_and_restart(self):
         credential = self.connection()
@@ -421,4 +653,46 @@ class BrowserLoginTests(TestCase):
         self.assertFalse(page.context["login_saved"])
         self.assertTrue(
             SubscriptionLogin.objects.get(credential_id=credential.pk).account
+        )
+
+
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class BrowserLoginConcurrencyTests(BrowserLoginFixture, TransactionTestCase):
+    def test_simultaneous_reconnects_share_one_login_attempt(self):
+        credential = self.connection()
+        self.legacy_login(credential)
+        self.action(credential, "inspect", self.actions(credential)["inspect"])
+        browsers = (Client(), Client())
+        url = reverse("credential_edit", args=[credential.pk])
+        grants = [
+            browser.get(url).context["login_actions"]["start"] for browser in browsers
+        ]
+        barrier = Barrier(2)
+
+        def reconnect(browser, grant):
+            try:
+                barrier.wait(timeout=5)
+                response = self.action(credential, "start", grant, browser=browser)
+                return response.content.decode()
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(reconnect, browser, grant)
+                for browser, grant in zip(browsers, grants)
+            ]
+            pages = [future.result(timeout=10) for future in futures]
+        self.assertEqual(
+            sum("Waiting for the runner to prepare sign-in" in page for page in pages),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                "This sign-in expired or the runner restarted" in page for page in pages
+            ),
+            1,
+        )
+        self.assertEqual(
+            SubscriptionLogin.objects.filter(account_owner=True).count(), 1
         )

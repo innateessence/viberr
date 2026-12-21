@@ -6,11 +6,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 from .managed_login import (
+    DuplicateAccount,
+    account_fingerprint,
     collect,
     install_login,
     login_record,
     main,
+    mark_login_disconnected,
     read_login,
+    remove_login,
     save_login,
     validate,
 )
@@ -84,6 +88,94 @@ class ManagedLoginTests(unittest.TestCase):
             save_login("codex", 1, self.codex())
             with self.assertRaises(FileNotFoundError):
                 read_login("codex", 2)
+            different = self.codex()
+            different[".codex/auth.json"]["tokens"]["account_id"] = "other-account"
+            save_login("codex", 2, different)
+            self.assertEqual(read_login("codex", 2), different)
+
+    def test_cli_duplicate_points_to_legacy_connection_without_exposing_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "logins"
+            scratch = root.parent / "scratch"
+            scratch.mkdir()
+            files = self.codex()
+            original = root / "codex/17/login.json"
+            original.parent.mkdir(parents=True)
+            original.write_text(json.dumps(files))
+            saved = original.read_bytes()
+            with (
+                patch("vibearr_executor.managed_login.ROOT", root),
+                patch("vibearr_executor.managed_login.task_pids", return_value=[]),
+                patch(
+                    "vibearr_executor.managed_login.tempfile.mkdtemp",
+                    return_value=str(scratch),
+                ),
+                patch("vibearr_executor.managed_login.os.chown"),
+                patch(
+                    "vibearr_executor.managed_login.ProviderLogin",
+                    return_value=Mock(outcome=True),
+                ),
+                patch(
+                    "vibearr_executor.managed_login.collect_authorized",
+                    return_value=files,
+                ),
+                patch.dict(
+                    "os.environ", {"VIBEARR_MEDIATION_CONTROLLER_TOKEN_FILE": ""}
+                ),
+                patch.object(
+                    sys,
+                    "argv",
+                    ["managed_login", "login", "codex", "--credential-id", "29"],
+                ),
+                self.assertRaisesRegex(SystemExit, "connection #17") as rejected,
+            ):
+                main()
+            message = str(rejected.exception)
+            self.assertNotIn(account_fingerprint("codex", files), message)
+            self.assertNotIn(CODEX_TEST_ID, message)
+            self.assertNotIn("/codex/17", message)
+            self.assertEqual(original.read_bytes(), saved)
+            self.assertFalse((root / "codex/29").exists())
+            self.assertFalse(scratch.exists())
+
+    def test_local_ownership_survives_disconnect_and_releases_after_permanent_revoke(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = self.codex()
+            original = root / "codex/17/login.json"
+            save_login("codex", 17, files, root=root, started_at=100)
+            mark_login_disconnected(original, 101, False)
+            remove_login(original, "codex", before=101)
+            with self.assertRaisesRegex(DuplicateAccount, "connection #17"):
+                save_login("codex", 29, files, root=root, started_at=102)
+            original.write_text(json.dumps(files))
+            mark_login_disconnected(original, 103, True)
+            save_login("codex", 29, files, root=root, started_at=104)
+            self.assertEqual(
+                login_record(root / "codex/29/login.json", "codex")["files"], files
+            )
+            self.assertEqual(login_record(original, "codex")["files"], files)
+
+    def test_ambiguous_legacy_duplicates_require_an_operator_choice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = self.codex()
+            for reference in (17, 29):
+                path = root / f"codex/{reference}/login.json"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(files))
+            with self.assertRaisesRegex(
+                DuplicateAccount, "More than one saved connection"
+            ) as rejected:
+                save_login("codex", 17, files, root=root)
+            self.assertIn(
+                "Test connection or Verify Docker login", str(rejected.exception)
+            )
+            self.assertNotIn("Revoke the extra connections", str(rejected.exception))
+            self.assertNotIn("#17", str(rejected.exception))
+            self.assertNotIn("#29", str(rejected.exception))
 
     def test_codex_api_key_is_rejected(self):
         files = self.codex()

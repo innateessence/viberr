@@ -412,7 +412,10 @@ class ProjectTests(TestCase):
 
 class ProjectMonitoringMigrationTests(TransactionTestCase):
     def test_migrates_legacy_settings_including_deleted_projects(self):
-        before = [("projects", "0001_initial")]
+        before = [
+            ("projects", "0001_initial"),
+            ("credentials", "0005_subscription_budgets"),
+        ]
         after = [("projects", "0003_project_max_open_prs")]
         executor = MigrationExecutor(connection)
         leaves = executor.loader.graph.leaf_nodes()

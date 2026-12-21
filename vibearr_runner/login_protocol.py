@@ -4,7 +4,7 @@ import hmac
 import re
 from urllib.parse import parse_qsl, urlsplit
 
-PREFIX = "/v4/browser-login/"
+PREFIX = "/v5/browser-login/"
 LIFETIME = 300
 CODEX_URL = "https://auth.openai.com/codex/device"
 CLAUDE_URL = "https://claude.com/cai/oauth/authorize"

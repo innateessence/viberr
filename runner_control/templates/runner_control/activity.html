@@ -12,13 +12,11 @@
       <h3>{{ evidence.runner.name }}</h3>
       {% if evidence.presentation_error %}<p role="status">{{ evidence.presentation_error }}</p>
       {% elif evidence.configuration_changed %}<p>Budget changed. Waiting for a new report.</p>
-      {% elif evidence.stale %}<p>Report expired. Waiting for fresh usage readings.</p>
+      {% elif evidence.stale %}<p>{% if evidence.report.schema_version != 2 %}Report expired. {% endif %}Waiting for fresh usage readings.</p>
       {% else %}
-        {% with budget=evidence.report.token_budget %}
-        <p>{% if budget.id %}<a href="{% url 'token_budget_edit' budget.id %}">{{ budget.name }}</a>{% else %}{{ budget.name }}{% endif %} · Usual weekly reserve {{ budget.weekly_remaining_percent }}% · 5-hour reserve {{ budget.five_hour_remaining_percent }}% · {{ budget.drain_remaining_percent }}% target {{ budget.drain_at_hours }}h before reset</p>
-        {% endwith %}
-        {% for reading in evidence.report.readings %}
-          <p>{{ reading.backend }} · Credential {{ reading.credential_id|default_if_none:"unselected" }}</p>
+        {% for reading in evidence.activity_readings %}
+          {% include "runner_control/_subscription_gate.html" %}
+          {% if reading.activity_checked_at %}<p class="field-hint">Checked <time datetime="{{ reading.activity_checked_at|date:'c' }}">{{ reading.activity_checked_at|date:"M j, H:i:s T" }}</time></p>{% endif %}
           {% include "runner_control/_weekly_drain_status.html" %}
         {% empty %}<p>Waiting for usage readings.</p>{% endfor %}
       {% endif %}

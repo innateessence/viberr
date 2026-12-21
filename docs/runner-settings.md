@@ -1,4 +1,4 @@
-# Code runner configuration (schema 1)
+# Code runner configuration
 
 Open **Configuration → Code Runners** to add, edit, or delete named runner
 configurations. Each selects one reusable schedule and has its own task-window
@@ -11,7 +11,8 @@ Choose **Implementation model**, **Review model** and **Analysis model** in the
 code runner editor. For example, select `gpt-6.2-sol` for implementation and
 `gpt-6.3-astra` for both review and analysis. The dropdowns list examples for
 the selected provider. Select **Enter a custom model ID** to use another model.
-All three use the same provider, account, schedule and token budget. See the
+All three use the same provider, account and schedule. The subscription’s connection
+supplies its token budget. See the
 editor on [desktop](screenshots/runner-settings/task-models-desktop.png) or
 [mobile](screenshots/runner-settings/task-models-mobile.png).
 
@@ -34,25 +35,32 @@ its next processing gate. Task-window limits are counted separately per runner.
 An assigned schedule cannot be deleted until its runners use another schedule.
 The default **Always on** schedule remains available for new runners.
 
+## Token Budgets
+
 Open **Configuration → Token Budgets**, below Schedules, to create reusable named
-budgets. Select a budget in a code runner's **Token budget** field. Each budget
-has separate weekly and 5-hour percentages of subscription usage to keep remaining.
+budgets. Open a subscription under **Connections → Manage** to choose its policy.
+Each budget has separate weekly and 5-hour percentages of subscription usage to keep remaining.
 For example, 40% weekly and 0% 5-hour permits new work only while more than 40%
-weekly and more than 0% 5-hour remains. Equality blocks work. A budget replaces
-the runner's legacy single reserve and is always enforced when assigned.
-Editing a shared budget applies to every assigned runner at its next gate. The
+weekly and more than 0% 5-hour remains. Equality blocks work. Profiles that use
+the same subscription share its readings and reset history. Separate subscriptions
+using the same policy each keep their own allowance. Editing a budget applies to
+every assigned connection at its next gate. The
 runner checks current processing controls and live usage before starting each
 prompt, including an authentication probe, issue intake, private pull request
 review or pull request repair.
 It checks again after preparing source and reading any pull request feedback.
 An active prompt may finish while usage is blocked, subject to cancellation,
-runner controls and its existing deadlines. A prepared operation keeps its
-identity and can start when fresh readings pass both thresholds within its deadline.
+runner controls and its existing deadlines. A prepared operation on a claimed
+task keeps its identity and can start when fresh readings pass both thresholds
+within its deadline. If an authentication diagnostic loses permission before its
+first start and the worker proves it never started, the runner retires it so a
+different eligible task can proceed.
 
-**Drain tokens at** sets how many hours before each account’s provider-reported
+**Weekly drain** sits below the reserves in the editor. **Drain tokens at**
+sets how many hours before each account’s provider-reported
 weekly reset the lower **Drain target (%)** takes effect. New budgets in the
 editor start at 24 hours and 5% remaining. Use 1–167 hours to drain or 0 hours
-to turn draining off. Existing budgets start with draining off. The target can
+to turn draining off. The budget list shows each policy’s timing and target. The target can
 be as low as 0% and must be at or below the usual weekly reserve while draining
 is enabled. New prompts wait when usage remaining reaches the target. A prompt
 already running may finish below the target. The 5-hour reserve applies throughout,
@@ -62,22 +70,39 @@ drain, the runner restores the usual weekly reserve for that account until the
 reset time first observed during that drain passes. An active prompt can finish, and
 new tasks and prompts follow the usual limits during that time.
 
-The runner can take eligible tasks one at a time past its task-window limit
-while all participating accounts are in their weekly drain periods. Every
+The runner can take an eligible task past its task-window limit while the
+subscriptions required by that task are in their weekly drain periods. Every
 claim counts toward the window limit when normal processing resumes. Pauses,
 processing schedules, project limits, and publication rules still apply.
-**Activity** shows each account's drain state from saved runner reports. Drain
-details appear after the first report for a budget with draining enabled. If no
-valid reset times are available, the runner retries on its usual polling interval.
+**Activity** and **Dashboard** show remaining allowances and drain state from saved
+per-connection reports. During an open processing window with no eligible work or
+pending authentication, the runner refreshes one authorized subscription per
+poll. Idle polling checks each account at most once every 150 seconds and can
+detect a refill without starting a model. The pages show stale readings when a
+connection has missed its freshness window.
 
 The trusted runner reads the selected Codex or Claude subscription's live usage
-endpoint through its private controller API; login tokens never enter usage reports.
-Usage reads do not start a model. Both windows must be present and fresh for each
-selected account and any account retained by the original claim. Missing, invalid,
-expired, unsupported or failed readings block new prompts.
-OpenCode has no subscription quota telemetry and waits when assigned a token budget.
+endpoint through its private controller API. The runner journals the private
+subscription binding and uses local connection references in reports. Both
+windows must be present and fresh for every budgeted subscription that the task
+requires. Missing, invalid, expired, unsupported or failed readings block new
+prompts on the affected account.
+An Ollama-only task uses no subscription budget. Every participating subscription
+with a budget must meet its own thresholds.
 Provider login expiry requires renewing the selected login. Budget changes do not
 enable processing or bypass runtime/account qualification.
+
+The upgrade carries a runner’s saved policy to its subscription when the assignment
+is unambiguous. When old runners assigned different policies to the same subscription,
+open its connection and save a budget selection to resume processing.
+The app and supervisor use version 2 of the machine configuration and gate
+report schema for account budgets. Keep their images on matching releases.
+Claim snapshots retain their existing version 1 schema and saved gate reports
+from version 1 remain readable.
+See the [budget list](screenshots/shared-07/token-budgets-desktop.png) and
+[mobile editor](screenshots/shared-07/token-budget-edit-mobile.png).
+
+## Runner identity and execution settings
 
 The built-in **Default runner** is the fallback configuration. Provision a
 dedicated identity using the app image entrypoint and a private runner token:
@@ -118,7 +143,7 @@ or [mobile](screenshots/runner-settings/schedule-ranges-mobile.png).
 Project fields can inherit runner settings, use a project value, or clear a value.
 A blank input with inheritance selected inherits from whichever runner claims the
 task. Clearing a required value produces structural errors. Overrides cannot
-change runner pause, schedule, or reserve controls. The project editor previews
+change runner pause, schedules, or connection budget policies. The project editor previews
 the default runner; each runner's editor shows its own effective project
 configuration. Setup/validation commands are lists of strings, executed only
 inside the configured isolated task policy.

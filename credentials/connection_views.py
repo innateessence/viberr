@@ -22,9 +22,10 @@ from .connection_scopes import grant_target, issue_grant, permits, record_models
 from .connection_presentation import (
     present_connection_form,
     present_connection_labels,
+    subscription_statuses,
     visible_model_ids,
 )
-from .forms import CredentialForm
+from .forms import CredentialForm, SubscriptionBudgetForm
 from .models import APISettings, Credential, RunnerPreflightGrant
 from .signals import selected_project_references
 
@@ -84,7 +85,9 @@ def connection_uses(credential):
     return uses
 
 
-def connection_context(request, credential, target="", result=None):
+def connection_context(
+    request, credential, target="", result=None, *, budget_form=None
+):
     github = credential.provider == Credential.Provider.GITHUB
     repositories = (
         list(repository_targets()) if github and not credential.revoked_at else []
@@ -105,6 +108,12 @@ def connection_context(request, credential, target="", result=None):
         else []
     )
     uses = connection_uses(credential)
+    login = login_context(request, credential)
+    if login.get("subscription") and budget_form is None:
+        budget_form = SubscriptionBudgetForm(
+            conflict=credential.budget_conflict,
+            initial={"token_budget": credential.token_budget_id},
+        )
     safe_names = iter(
         present_connection_labels(
             [
@@ -124,9 +133,11 @@ def connection_context(request, credential, target="", result=None):
         )
     )
     return {
-        **login_context(request, credential),
+        **login,
         "credential": credential,
         "connection_name": next(safe_names),
+        "subscription_status": subscription_statuses([credential]).get(credential.pk),
+        "budget_form": budget_form,
         "github": github,
         "ollama": credential.provider == Credential.Provider.OPENCODE,
         "usage_url": USAGE_URLS.get(credential.provider),

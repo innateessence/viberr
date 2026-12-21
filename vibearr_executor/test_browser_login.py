@@ -217,6 +217,10 @@ class RunnerBrowserLoginTests(TestCase):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             result = self.request("status", payload)
+            if state == "connected" and result["state"] == "candidate":
+                result = self.request(
+                    "commit", {**payload, "approved_account": result["account"]}
+                )
             if result["state"] == state:
                 return result
             time.sleep(0.02)
@@ -232,7 +236,13 @@ class RunnerBrowserLoginTests(TestCase):
         other = {**intent, "session": "a" * 64}
         self.assertEqual(self.request("status", other), {"state": "expired"})
         self.fixture.control.write_text("approve")
-        succeeded = self.until(intent, "connected")
+        candidate = self.until(intent, "candidate")
+        self.assertFalse(self.fixture.manager.status("codex", 1)["available"])
+        with self.assertRaises(ValueError):
+            self.request("commit", {**intent, "approved_account": "1" * 64})
+        succeeded = self.request(
+            "commit", {**intent, "approved_account": candidate["account"]}
+        )
         self.assertEqual(self.request("status", intent), succeeded)
         self.assertEqual(self.request("status", other), {"state": "expired"})
         self.assertEqual(self.fixture.commands, [["codex", "login", "--device-auth"]])

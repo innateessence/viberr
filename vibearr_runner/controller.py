@@ -1,6 +1,6 @@
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -11,7 +11,16 @@ from .client import (
     InvalidResponse,
 )
 from .journal import Journal, JournalError
-from .gates import CheckpointExpired, GateEvaluator
+from .gates import (
+    CheckpointExpired,
+    DEFAULT_USAGE_MAX_AGE_SECONDS,
+    GateEvaluator,
+    account_key,
+    effective_account,
+    permits_active_prompt,
+    stamp,
+    utc,
+)
 from .backend_registry import BackendRegistry
 from .drain import requested as drain_requested
 from .issue_filing import publish_issue
@@ -37,6 +46,22 @@ def processing_configuration(configuration):
 
 
 def budget_edit_only(previous, current):
+    if previous.get("schema_version") == current.get("schema_version") == 2:
+
+        def without_budgets(configuration):
+            return {
+                **configuration,
+                "revision": "",
+                "accounts": [
+                    {
+                        **account,
+                        "token_budget": (account.get("token_budget") or {}).get("id"),
+                    }
+                    for account in configuration["accounts"]
+                ],
+            }
+
+        return without_budgets(previous) == without_budgets(current)
     previous_controls = previous["global"]
     old_budget = previous_controls.get("token_budget")
     new_budget = current["global"].get("token_budget")
@@ -88,7 +113,7 @@ class Controller:
             raise JournalError("Journal belongs to a different runner identity.")
         self.check_shutdown()
         configuration = self.client.configuration()
-        if configuration.get("schema_version") != 1:
+        if configuration.get("schema_version") != 2:
             raise InvalidResponse("Runner configuration version is unsupported.")
         revision = configuration.get("revision")
         if not isinstance(revision, str) or not revision:
@@ -142,6 +167,11 @@ class Controller:
                 checkpoint == evidence.get("checkpoint") == "periodic"
                 and evidence.get("run_id") == run_id
                 and evidence.get("configuration_revision") == configuration["revision"]
+                and permits_active_prompt(
+                    evidence.get("reasons", ()),
+                    evidence.get("token_budget"),
+                    evidence.get("readings", ()),
+                )
                 and processing_configuration(configuration).get(
                     "execution_ready", False
                 )
@@ -169,10 +199,30 @@ class Controller:
             return self.gates.processing_window_open(configuration)
         return self.gates.current(decision)
 
-    def gate(self, configuration, state, *, checkpoint="claim", run_id=None):
+    def gate(
+        self,
+        configuration,
+        state,
+        *,
+        checkpoint="claim",
+        run_id=None,
+        selected_accounts=None,
+        alternatives=False,
+        defer_window_limit=False,
+    ):
         self.check_shutdown()
         accounts = configuration["accounts"]
-        if run_id is not None:
+        if configuration.get("schema_version") == 2:
+            if run_id is not None:
+                account = effective_account(
+                    state["run"]["run"]
+                    .get("configuration_snapshot", {})
+                    .get("effective", {})
+                )
+                selected_accounts = [] if account is None else [account]
+            if selected_accounts is not None:
+                accounts = selected_accounts
+        elif run_id is not None:
             frozen = state.get("gates", {}).get("attempt_accounts", {}).get(run_id, [])
             effective = (
                 state["run"]["run"]
@@ -200,18 +250,34 @@ class Controller:
             state,
             checkpoint=checkpoint,
             run_id=run_id,
+            selected_accounts=selected_accounts,
+            alternatives=alternatives,
+            defer_window_limit=defer_window_limit,
         )
         self.check_shutdown()
-        self.client.gate_report(decision.data())
+        self.client.gate_report(decision.report_data())
         self.check_shutdown()
         return decision
 
-    def fresh_claim_gate(self, state, revision, *, verify_authority=None):
+    def fresh_claim_gate(
+        self,
+        state,
+        revision,
+        *,
+        verify_authority=None,
+        selected_accounts=None,
+        alternatives=False,
+    ):
         self.check_shutdown()
         configuration = self.client.configuration()
         if configuration["revision"] != revision:
             return None
-        decision = self.gate(configuration, state)
+        decision = self.gate(
+            configuration,
+            state,
+            selected_accounts=selected_accounts,
+            alternatives=alternatives,
+        )
         if not decision.allowed:
             return None
         if verify_authority is not None:
@@ -226,6 +292,42 @@ class Controller:
         RecoveryCoordinator(
             self.client, self.journal, self.gates, check_shutdown=self.check_shutdown
         ).reconcile(state)
+
+    def refresh_idle_usage(self, configuration, state, authorized):
+        if not authorized:
+            return
+        accounts = {
+            str(account["credential_id"]): account
+            for account in configuration["accounts"]
+            if account["credential_id"] in authorized
+            and account.get("subscription_verified")
+            and not account.get("budget_conflict")
+        }
+        gate = state["gates"]
+        checked = {
+            key: time
+            for key, time in gate.get("idle_usage_checked", {}).items()
+            if key in accounts
+        }
+        now = utc(self.gates.clock())
+        interval = timedelta(seconds=DEFAULT_USAGE_MAX_AGE_SECONDS // 2)
+        due = [
+            key
+            for key in accounts
+            if key not in checked
+            or now >= datetime.fromisoformat(checked[key]) + interval
+        ]
+        if not due:
+            return
+        current = self.client.configuration()
+        if current["revision"] != configuration[
+            "revision"
+        ] or not self.gates.processing_window_open(current):
+            return
+        key = min(due, key=lambda ref: checked.get(ref, ""))
+        checked[key] = stamp(now)
+        gate["idle_usage_checked"] = checked
+        self.gate(current, state, checkpoint="idle", selected_accounts=[accounts[key]])
 
     def publication_gate(self, configuration):
         def allowed(*, refresh=False, unchanged=False):
@@ -242,7 +344,8 @@ class Controller:
                     )
                     revision = current.get("revision")
                     if (
-                        current.get("schema_version") != 1
+                        current.get("schema_version")
+                        != configuration.get("schema_version")
                         or not isinstance(revision, str)
                         or not revision
                         or unchanged
@@ -322,24 +425,43 @@ class Controller:
         if acknowledge(self.journal, state):
             return "drained"
         self.check_shutdown()
-        decision = self.gate(configuration, state)
         native = isinstance(lifecycle, Lifecycle)
+        scoped = native and configuration.get("schema_version") == 2
+        decision = self.gate(
+            configuration,
+            state,
+            selected_accounts=[] if scoped else None,
+            defer_window_limit=scoped,
+        )
         revision = configuration["revision"]
 
-        def auth_checkpoint(*, active_prompt=False, verify_authority=None):
+        def auth_checkpoint(
+            *, active_prompt=False, verify_authority=None, selected_accounts=None
+        ):
             if not active_prompt:
+                if scoped and not selected_accounts:
+                    return False
                 return (
                     self.fresh_claim_gate(
-                        state, revision, verify_authority=verify_authority
+                        state,
+                        revision,
+                        verify_authority=verify_authority,
+                        selected_accounts=selected_accounts,
                     )
                     is not None
                 )
             self.check_shutdown()
             current = self.client.configuration()
             self.check_shutdown()
+            if current["revision"] != revision:
+                return False
+            active_gate = (
+                self.gate(current, state, selected_accounts=selected_accounts)
+                if scoped and selected_accounts is not None
+                else decision
+            )
             return (
-                decision.permits_active_prompt
-                and current["revision"] == revision
+                active_gate.permits_active_prompt
                 and self.gates.processing_window_open(current)
             )
 
@@ -373,11 +495,48 @@ class Controller:
                     self.suspend_owned(state)
             elif not decision.allowed and not decision.permits_active_prompt:
                 self.suspend_owned(state)
+            elif scoped and decision.allowed and lifecycle.idle_usage_credential_ids:
+                self.refresh_idle_usage(
+                    configuration, state, set(lifecycle.idle_usage_credential_ids)
+                )
             elif native and self.maintenance and state.get("native_readiness_error"):
                 self.maintenance.blocked(state, state["native_readiness_error"])
             return "wait"
         if native:
-            decision = self.fresh_claim_gate(state, revision)
+            if scoped:
+                claim_lists = (
+                    lifecycle.claim_project_ids,
+                    lifecycle.claim_review_project_ids,
+                    lifecycle.claim_analysis_project_ids,
+                )
+                project_accounts = {
+                    project["project_id"]: effective_account(project["effective"])
+                    for project in configuration["projects"]
+                }
+                selected = [
+                    account
+                    for project_id in dict.fromkeys(
+                        project_id for ids in claim_lists for project_id in ids
+                    )
+                    if (account := project_accounts.get(project_id)) is not None
+                ]
+                if not selected:
+                    return "wait"
+                decision = self.fresh_claim_gate(
+                    state, revision, selected_accounts=selected, alternatives=True
+                )
+                if decision is None:
+                    return "wait"
+                permitted = {account_key(account) for account in decision.accounts}
+                for ids in claim_lists:
+                    ids[:] = [
+                        project_id
+                        for project_id in ids
+                        if (account := project_accounts.get(project_id)) is not None
+                        and account_key(account) in permitted
+                    ]
+            else:
+                decision = self.fresh_claim_gate(state, revision)
             if decision is None:
                 return "wait"
         self.check_shutdown()

@@ -43,10 +43,6 @@ class RunnerSettingsTests(TestCase):
         with self.assertRaises(ValidationError):
             RunnerSchedule(name="Invalid", timezone="Not/A_Timezone").full_clean()
 
-    def test_model_rejects_reserve_over_100(self):
-        with self.assertRaises(ValidationError):
-            RunnerSettings(minimum_remaining_usage_percent=101).full_clean()
-
     def test_model_rejects_stage_timeout_exceeding_task_timeout(self):
         with self.assertRaises(ValidationError):
             RunnerSettings(task_timeout_seconds=10).full_clean()
@@ -250,7 +246,8 @@ class RunnerSettingsTests(TestCase):
     def test_settings_page_shows_runner_controls(self):
         response = self.client.get("/coding-runners/1/")
         self.assertContains(response, "Code runner")
-        self.assertContains(response, "Minimum remaining usage (%)")
+        self.assertContains(response, "Set a subscription’s token budget")
+        self.assertContains(response, 'name="runner-tasks_per_window"')
         self.assertContains(response, "release-gated")
 
     def test_settings_post_does_not_modify_import_settings(self):
@@ -295,6 +292,9 @@ class ConfiguredProjectMixin:
             encrypted_payload="backend-encrypted-reference",
         )
         Credential.objects.bulk_create([self.backend])
+        from .test_support import verify_fixture_subscription
+
+        verify_fixture_subscription(self.backend)
         saved = RunnerSettings.objects.get(pk=1)
         saved.implementation_backend = "codex"
         saved.implementation_model = "implementation-model"
@@ -446,6 +446,9 @@ class EffectiveConfigurationTests(ConfiguredProjectTestCase):
                 "backend": "claude",
                 "credential_id": other.pk,
                 "project_ids": [self.project.pk],
+                "token_budget": None,
+                "budget_conflict": False,
+                "subscription_verified": False,
             },
             accounts,
         )
@@ -454,6 +457,9 @@ class EffectiveConfigurationTests(ConfiguredProjectTestCase):
                 "backend": "codex",
                 "credential_id": self.backend.pk,
                 "project_ids": [],
+                "token_budget": None,
+                "budget_conflict": False,
+                "subscription_verified": True,
             },
             accounts,
         )

@@ -295,15 +295,30 @@ async def check_configuration(page, name, folder, *, disposable):
     await page.locator("#id_name").fill(budget_name)
     await page.locator("#id_weekly_remaining_percent").fill("40")
     await page.locator("#id_five_hour_remaining_percent").fill("0")
+    await expect(page.get_by_role("group", name="Weekly drain")).to_be_visible()
+    await expect(page.get_by_label("Drain tokens at")).to_have_value("24")
+    await expect(page.get_by_label("Drain target (%)")).to_have_value("5")
     await screenshot("token-budget-edit")
     if not disposable:
         return captures
 
+    await page.get_by_label("Drain target (%)").fill("0")
     await page.get_by_role("button", name="Save token budget", exact=True).click()
     await page.get_by_role("status").filter(has_text="Token budget saved.").wait_for()
+    await page.goto(BASE + "/credentials/", wait_until="networkidle")
+    await page.get_by_role("link", name=f"Manage {account_name}").click()
+    await page.get_by_label("Token budget", exact=True).select_option(label=budget_name)
+    await page.get_by_role("button", name="Save budget selection").click()
+    await expect(page.get_by_text("Subscription token budget saved.")).to_be_visible()
+    await screenshot("subscription-budget")
+    await page.get_by_role("link", name="Edit selected budget").click()
+    await expect(page.get_by_label("Drain target (%)")).to_have_value("0")
+    await expect(
+        page.get_by_role("link", name=account_name, exact=True)
+    ).to_be_visible()
 
     await page.goto(BASE + "/coding-runners/1/", wait_until="networkidle")
-    await page.locator("#id_runner-token_budget").select_option(label=budget_name)
+    await expect(page.locator("#id_runner-token_budget")).to_have_count(0)
     await page.get_by_role(
         "button", name="Save code runner settings", exact=True
     ).click()
@@ -315,7 +330,8 @@ async def check_configuration(page, name, folder, *, disposable):
 
     await page.goto(BASE + "/token-budgets/", wait_until="networkidle")
     row = page.get_by_role("row").filter(has_text=budget_name)
-    await row.get_by_role("link", name="Default runner", exact=True).wait_for()
+    await expect(row.get_by_role("link", name=account_name, exact=True)).to_be_visible()
+    await expect(row).to_contain_text("24h before reset · 0% target")
     await screenshot("token-budgets")
     await check_schedule_ranges(page, name)
     return captures
