@@ -69,26 +69,57 @@ on narrow screens. See the synthetic [workspace previews](screenshots/shared-03/
 
 ## Subscription login
 
-In **Connections**, choose **Codex** or **Claude Code** as the provider. Save the
-subscription reference, open **Manage**, and expand **Subscription setup in
-Docker** to find the command for the connection's credential ID:
+In **Connections**, save a Codex or Claude Code subscription reference, open
+**Manage**, and choose **Connect**. The authenticated runner serves the short-lived
+authorization request while execution remains disabled. Complete the provider
+authorization from the same Vibearr browser session. See the
+[Connections guide](connections.md#codex-and-claude-code).
+
+For CLI recovery, expand **Subscription recovery in Docker** to find the
+command for the connection's credential ID:
 
 ```sh
 docker compose exec runner python -I -m vibearr_executor.managed_login login codex --credential-id 12
 docker compose exec runner python -I -m vibearr_executor.managed_login login claude --credential-id 13
 ```
 
-Complete the displayed vendor authorization link on your own device. Codex uses
-its device-code flow; enable that login method in the ChatGPT account/workspace
-when required. Claude Code uses its subscription browser/code flow. No host
-login files are scanned, mounted or copied. No model API key is required.
+Open the displayed provider link. Complete Codex's device code in ChatGPT, or
+enter Claude's full one-time authorization code at the Docker terminal prompt.
+Claude recovery needs an interactive terminal. After CLI recovery from a Vibearr
+disconnect, use **Verify Docker login** in **Manage**. A fresh login for the
+same subscription is required. No model API key is required.
+If the login volume was lost and Docker recovery selected a different
+account, create a new connection. Signing out locally preserves the account
+association.
 
 The same command accepts `status` or `logout` instead of `login`. Stop or drain
 active coding work before changing accounts; an execution lock prevents overlap.
+The CLI's proxy grant expires when its owning login process exits. If a prior
+CLI leaves a login process behind, recover or restart the isolated runner after
+active work ends before retrying the CLI.
 Only known authentication files are persisted in `runner-logins`, with separate
 provider/credential directories. Tasks receive a selected copy in an ephemeral
 home. After confirmed termination, refreshed login material is retained for the
-next task. Credential files never become source or Git delivery artifacts.
+next task. Credential files never become source or Git delivery artifacts. A
+permanently revoked or deleted connection cannot be recovered through the UI.
+The app retries runner cleanup for those connections, including during idle
+operation. For manual cleanup, use `logout` with the original provider and
+credential ID after active work ends.
+The runner persists the disconnect before returning an acknowledgement. It
+denies preparation and allowance checks using the old login after a restart,
+while a stopped worker can return its original login during reconciliation.
+
+Browser login uses the pinned Codex device command and Claude's fixed
+authorization control requests. Review the vendor's consent screen before
+authorizing Claude Code. Its login grant allows proxy access to the vendor
+token exchange at `platform.claude.com`. The runner excludes the API host
+from that grant. If the exchange cannot identify the account or issue
+subscription credentials, the login fails and the previous login is kept.
+The private proxy enforces destinations by host. The pinned CLI implements
+the vendor authentication exchange. Short-lived challenges and one-time codes
+stay outside
+persistent records and application logs. Fixture tests exercise the bridge
+without contacting either provider.
 
 Select the saved login and model in **Code Runners**. Open each selected
 connection, choose the provisioned runner under **Runner preflight**, and click

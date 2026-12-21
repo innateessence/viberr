@@ -475,6 +475,22 @@ class NativePreflightTests(unittest.TestCase):
         self.assertEqual(self.executor.purged, [operation])
         self.assertEqual(self.adapter.prepared, [operation])
 
+    def test_disconnected_subscription_cannot_resume_a_paused_preflight(self):
+        self.select()
+        [operation] = self.adapter.starts
+        self.assertEqual(self.select(dispatch_checkpoint=lambda **_: False), [])
+        self.assertEqual(self.executor.paused, {operation})
+        self.state = self.journal.load()
+        self.configuration["credentials"][0]["revoked_at"] = "2026-12-20T22:00:00+00:00"
+        self.assertEqual(
+            self.select(
+                dispatch_checkpoint=lambda active_prompt=False, **_: active_prompt
+            ),
+            [],
+        )
+        self.assertEqual(self.executor.resumed, [])
+        self.assertEqual(self.executor.stopped, [operation])
+
     def test_active_preflight_is_polled_before_a_long_idle_interval(self):
         controller = Controller(self.queue, self.journal)
         configuration = {"global": {"polling_interval_seconds": 600}}

@@ -16,6 +16,7 @@ from runner_control.deletion import lock_configuration
 from runner_control.models import RunnerIdentity
 from runner_control.settings_models import RunnerSettings
 
+from .browser_login import login_context
 from .connection_checks import USAGE_URLS, check_connection
 from .connection_scopes import grant_target, issue_grant, permits, record_models
 from .connection_presentation import (
@@ -123,6 +124,7 @@ def connection_context(request, credential, target="", result=None):
         )
     )
     return {
+        **login_context(request, credential),
         "credential": credential,
         "connection_name": next(safe_names),
         "github": github,

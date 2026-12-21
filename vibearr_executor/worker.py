@@ -6,24 +6,29 @@ import signal
 import time
 
 
+def task_pids() -> list[int]:
+    children = []
+    for path in Path("/proc").iterdir():
+        if not path.name.isdigit():
+            continue
+        try:
+            status = (path / "status").read_text()
+            uid = next(
+                line.split()[1]
+                for line in status.splitlines()
+                if line.startswith("Uid:")
+            )
+            if uid == "1000":
+                children.append(int(path.name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return children
+
+
 def terminate_children() -> None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        children = []
-        for path in Path("/proc").iterdir():
-            if not path.name.isdigit():
-                continue
-            try:
-                status = (path / "status").read_text()
-                uid = next(
-                    line.split()[1]
-                    for line in status.splitlines()
-                    if line.startswith("Uid:")
-                )
-                if uid == "1000":
-                    children.append(int(path.name))
-            except (FileNotFoundError, ProcessLookupError):
-                continue
+        children = task_pids()
         for child in children:
             try:
                 os.kill(child, signal.SIGKILL)

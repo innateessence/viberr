@@ -27,9 +27,28 @@ from vibearr_executor.contracts import (
     identifier,
     sha256,
 )
-from vibearr_executor.managed_login import FILES, ROOT, bounded_json, validate
+from vibearr_executor.login_lease import LoginLease
+from vibearr_executor.managed_login import (
+    FILES,
+    ROOT,
+    account_fingerprint,
+    bounded_json,
+    bounded_login,
+    encoded_login_record,
+    live_login_record,
+    login_disconnected,
+    login_files,
+    login_record,
+    mark_login_disconnected,
+    write_login_record,
+)
 from vibearr_executor.ollama_relay import external_endpoint
 from vibearr_executor.runtime import durable
+from vibearr_executor.worker import task_pids
+from .browser_login import BrowserLogin
+from .bootstrap_files import private_json
+from .environment import getenv
+from .login_protocol import FINGERPRINT, PREFIX, authorization_key
 
 
 SCOPE_FIELDS = {
@@ -47,6 +66,7 @@ HOSTS = {
     "setup": {"pypi.org", "files.pythonhosted.org"},
 }
 MAX_BODY = 32768
+LOGIN_HOSTS = {**HOSTS, "claude": {"platform.claude.com"}}
 
 
 def checked_scope(value):
@@ -59,36 +79,6 @@ def checked_scope(value):
     if value["phase"] not in {"agent", "setup", "validation"}:
         raise Rejected("Unknown connection phase.")
     return value
-
-
-def bounded_login(provider, files):
-    if not isinstance(files, dict) or provider not in FILES:
-        raise Rejected("Select a native subscription login.")
-    if set(files) - set(FILES[provider]) or len(canonical(files)) > 12000:
-        raise Rejected("Subscription login files differ from the registered profile.")
-    if any(not isinstance(value, dict) for value in files.values()):
-        raise Rejected("Subscription login files must be objects.")
-    if provider == "claude" and ".claude.json" in files:
-        settings = files[".claude.json"]
-        if set(settings) - {"hasCompletedOnboarding", "oauthAccount"}:
-            raise Rejected("Claude login cannot contain task settings.")
-        identity = settings.get("oauthAccount", {})
-        if not isinstance(identity, dict) or set(identity) - {
-            "accountUuid",
-            "organizationUuid",
-        }:
-            raise Rejected("Claude selected account identity is invalid.")
-        if any(
-            not isinstance(value, str) or not value or len(value) > 200
-            for value in identity.values()
-        ):
-            raise Rejected("Claude selected account identity is invalid.")
-    try:
-        json.dumps(files, allow_nan=False)
-        validate(provider, files)
-    except (KeyError, ValueError, TypeError):
-        raise Rejected("Subscription login is incomplete.") from None
-    return files
 
 
 class CompactConnections:
@@ -111,6 +101,7 @@ class CompactConnections:
         self.lock = threading.RLock()
         self.login_lock = None
         self.login_grants = {}
+        self.browser_login = BrowserLogin(self)
         self._restore_lock()
 
     def _restore_lock(self):
@@ -123,9 +114,8 @@ class CompactConnections:
     def _lock_login(self):
         if self.login_lock is not None:
             return
-        if any(
-            self.now() < grant["expires_at"] for grant in self.login_grants.values()
-        ):
+        self._prune_login_grants()
+        if self.login_grants:
             raise Conflict(
                 "A managed login operation still owns authentication egress."
             )
@@ -135,6 +125,9 @@ class CompactConnections:
         except BlockingIOError:
             stream.close()
             raise Conflict("Another native login operation owns the runner.") from None
+        if task_pids():
+            stream.close()
+            raise Conflict("A prior login process must be cleaned up before coding.")
         self.login_lock = stream
 
     def _unlock_if_idle(self):
@@ -170,15 +163,20 @@ class CompactConnections:
         return path / "login.json"
 
     def _login(self, provider, credential_id):
-        return bounded_login(
-            provider, bounded_json(self._login_path(provider, credential_id))
+        return login_files(
+            login_record(self._login_path(provider, credential_id), provider)
         )
 
-    def status(self, provider, credential_id):
+    def status(self, provider, credential_id, account=""):
         with self.lock:
             try:
-                files = self._login(provider, credential_id)
+                record = live_login_record(
+                    self._login_path(provider, credential_id), provider
+                )
+                files = login_files(record)
             except (OSError, ValueError, KeyError):
+                return {"available": False}
+            if account and account != record["account"]:
                 return {"available": False}
             return {"available": True, "login_digest": digest(canonical(files))}
 
@@ -206,13 +204,20 @@ class CompactConnections:
                 return {"available": False}
             return {"available": True, "login_digest": returned_digest}
 
-    def usage(self, provider, credential_id):
+    def usage(self, provider, credential_id, account=""):
         from datetime import UTC
         from .subscription_usage import read_subscription_usage
         from .gates import stamp
 
         with self.lock:
-            files = self._login(provider, credential_id)
+            if self.login_lock is None and (self._login_lease_held() or task_pids()):
+                raise Conflict("Subscription authorization owns the login lease.")
+            record = live_login_record(
+                self._login_path(provider, credential_id), provider
+            )
+            if account and account != record["account"]:
+                raise Rejected("Selected subscription identity changed.")
+            files = login_files(record)
         reading = read_subscription_usage(provider, files, datetime.now(UTC))
         return {
             "supported": reading.supported,
@@ -279,10 +284,15 @@ class CompactConnections:
                 raise Rejected("Selected native connection is invalid.")
             selected = dict(connection)
             files = None
+            login_started_at = None
             if provider == "opencode":
                 selected["endpoint"] = external_endpoint(selected["endpoint"])
             elif provider in FILES:
-                files = self._login(provider, selected["credential_id"])
+                login = live_login_record(
+                    self._login_path(provider, selected["credential_id"]), provider
+                )
+                files = login_files(login)
+                login_started_at = login["changed_at"]
                 if selected["login_digest"] != digest(canonical(files)):
                     raise Conflict("Selected login changed; repeat native readiness.")
             else:
@@ -321,6 +331,8 @@ class CompactConnections:
                     "expires_at": deadline,
                     "state": "prepared",
                 }
+                if login_started_at is not None:
+                    record["login_started_at"] = login_started_at
                 self._save(record)
             if files is not None:
                 selected["files"] = files
@@ -388,6 +400,7 @@ class CompactConnections:
             if (
                 record["state"] in {"finished", "revoked"}
                 or self.now() >= record["expires_at"]
+                or self._login_revoked(record)
             ):
                 raise Conflict("Connection grant expired or is terminal.")
             record["state"] = "active"
@@ -401,6 +414,8 @@ class CompactConnections:
     def suspend(self, scope, token):
         with self.lock:
             record = self._bound(scope, token)
+            if record["state"] == "revoked" or self._login_revoked(record):
+                return {"suspended": True}
             if record["state"] not in {"active", "suspended"}:
                 raise Conflict(
                     "Only an active operation can suspend its network grant."
@@ -417,18 +432,42 @@ class CompactConnections:
                 self._save(record)
             return {"revoked": True}
 
+    def revoke_login(self, provider, credential_id, *, before, permanent):
+        with self.lock:
+            mark_login_disconnected(
+                self._login_path(provider, credential_id), before, permanent
+            )
+            for path in self.directory.glob("*.json"):
+                record = self._read(path.stem)
+                connection = record["intent"]["connection"]
+                if (
+                    record["state"] in {"prepared", "active", "suspended"}
+                    and connection["provider"] == provider
+                    and connection.get("credential_id") == credential_id
+                    and (permanent or record.get("login_started_at", 0) <= before)
+                ):
+                    record["state"] = "revoked"
+                    self._save(record)
+
+    def _login_revoked(self, record):
+        selected = record["intent"]["connection"]
+        provider = selected["provider"]
+        return provider in FILES and login_disconnected(
+            self._login_path(provider, selected["credential_id"]),
+            record.get("login_started_at", 0),
+        )
+
     def grant(self, token, *, host=None, model=None):
         with self.lock:
             if not isinstance(token, str) or not token:
                 raise Rejected("Operation egress grant is missing.")
+            self._prune_login_grants()
             login = self.login_grants.get(token)
             if login is not None:
                 if (
-                    self.now() >= login["expires_at"]
-                    or self.login_lock is not None
-                    or not self._login_lease_held()
+                    self.login_lock is not None
                     or model is not None
-                    or host not in HOSTS[login["provider"]]
+                    or host not in LOGIN_HOSTS[login["provider"]]
                 ):
                     raise Rejected(
                         "Login grant is expired or outside provider authentication."
@@ -443,7 +482,11 @@ class CompactConnections:
             if len(matching) != 1:
                 raise Rejected("Operation egress grant is unknown.")
             record = matching[0]
-            if record["state"] != "active" or self.now() >= record["expires_at"]:
+            if (
+                record["state"] != "active"
+                or self.now() >= record["expires_at"]
+                or self._login_revoked(record)
+            ):
                 raise Rejected("Operation egress grant is inactive or expired.")
             bound = self._current_scope(record["scope"])
             if bound.get("state") != "running":
@@ -486,13 +529,14 @@ class CompactConnections:
                 "model": record["intent"]["model"],
             }
 
-    def begin_login(self, provider):
+    def _prune_login_grants(self):
+        for token, grant in tuple(self.login_grants.items()):
+            if self.now() >= grant["expires_at"] or not grant["lease"].live():
+                self.end_login(token)
+
+    def begin_login(self, provider, *, until=None, stream=None, owner=None):
         with self.lock:
-            self.login_grants = {
-                token: grant
-                for token, grant in self.login_grants.items()
-                if self.now() < grant["expires_at"]
-            }
+            self._prune_login_grants()
             if (
                 provider not in FILES
                 or self.login_lock is not None
@@ -501,10 +545,23 @@ class CompactConnections:
                 raise Conflict("Another coding or login operation owns the runner.")
             if not self._login_lease_held():
                 raise Conflict("A managed login process must hold the login lease.")
+            if task_pids():
+                raise Conflict(
+                    "A prior login process must be cleaned up before signing in."
+                )
+            lease = LoginLease(
+                self.login_root / "execution.lock", stream=stream, owner=owner
+            )
+            if not lease.live():
+                lease.close()
+                raise Conflict(
+                    "The managed login lease no longer belongs to this process."
+                )
             token = secrets.token_urlsafe(48)
             self.login_grants[token] = {
                 "provider": provider,
-                "expires_at": self.now() + 900,
+                "expires_at": until if until is not None else self.now() + 900,
+                "lease": lease,
             }
             return {
                 "token": token,
@@ -513,7 +570,9 @@ class CompactConnections:
 
     def end_login(self, token):
         with self.lock:
-            self.login_grants.pop(token, None)
+            grant = self.login_grants.pop(token, None)
+            if grant is not None:
+                grant["lease"].close()
             return {"revoked": True}
 
     def finish(self, scope, token, *, files=None, terminated=False):
@@ -542,10 +601,16 @@ class CompactConnections:
                 bounded_login(provider, files)
                 selected = record["intent"]["connection"]
                 current = self._login(provider, selected["credential_id"])
-                if (
-                    provider == "codex"
-                    and current[".codex/auth.json"]["tokens"]["account_id"]
+                path = self._login_path(provider, selected["credential_id"])
+                persisted = login_record(path, provider)
+                new_account = account_fingerprint(provider, files)
+                if persisted["account"] and persisted["account"] != new_account:
+                    raise Rejected("Refreshed login differs from the selected account.")
+                if provider == "codex" and (
+                    current[".codex/auth.json"]["tokens"]["account_id"]
                     != files[".codex/auth.json"]["tokens"]["account_id"]
+                    or not persisted["account"]
+                    and new_account
                 ):
                     raise Rejected("Refreshed login belongs to another account.")
                 if provider == "claude" and files != current:
@@ -565,18 +630,21 @@ class CompactConnections:
                 current_digest = digest(canonical(current))
                 if current_digest not in {selected["login_digest"], new_digest}:
                     raise Conflict("Selected login changed during the operation.")
+                persisted = {**persisted, "files": files}
+                encoded_login_record(persisted)
                 record["state"] = "returning"
                 record["returned_digest"] = new_digest
                 self._save(record)
-                path = self._login_path(provider, selected["credential_id"])
-                durable(path, canonical(files))
+                write_login_record(path, persisted)
             record.update(state="finished", returned_digest=new_digest)
             self._save(record)
             self._unlock_if_idle()
             return {"finished": True, "login_digest": new_digest}
 
     def close(self):
-        self.login_grants.clear()
+        self.browser_login.close()
+        for token in tuple(self.login_grants):
+            self.end_login(token)
         if self.login_lock is not None:
             self.login_lock.close()
             self.login_lock = None
@@ -584,6 +652,7 @@ class CompactConnections:
 
     def reconcile(self):
         with self.lock:
+            self._prune_login_grants()
             for path in self.directory.glob("*.json"):
                 record = self._read(path.stem)
                 if record["state"] == "finished":
@@ -615,7 +684,9 @@ class CompactConnections:
 class ConnectionServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, connections, controller_token, worker_token):
+    def __init__(
+        self, address, connections, controller_token, worker_token, *, browser_key=None
+    ):
         if (
             len(controller_token) < 32
             or len(worker_token) < 32
@@ -626,6 +697,7 @@ class ConnectionServer(ThreadingHTTPServer):
             )
         self.connections = connections
         self.controller_token, self.worker_token = controller_token, worker_token
+        self.browser_key = browser_key
         super().__init__(address, ConnectionHandler)
 
 
@@ -661,12 +733,16 @@ class ConnectionHandler(BaseHTTPRequestHandler):
                 "/v4/logins/begin",
                 "/v4/logins/end",
             }
-            token = (
-                self.server.controller_token
-                if self.path in controller_paths
-                else self.server.worker_token
-            )
-            if not hmac.compare_digest(
+            browser = self.path.startswith(PREFIX)
+            if browser:
+                token = self.server.browser_key() if self.server.browser_key else ""
+            else:
+                token = (
+                    self.server.controller_token
+                    if self.path in controller_paths
+                    else self.server.worker_token
+                )
+            if not token or not hmac.compare_digest(
                 self.headers.get("Authorization", ""), "Bearer " + token
             ):
                 raise Rejected("Mediation authentication failed.")
@@ -677,20 +753,24 @@ class ConnectionHandler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 raise Rejected("Invalid mediation request.")
             manager = self.server.connections
-            if self.path == "/v4/usage/read" and set(data) == {
-                "provider",
-                "credential_id",
-            }:
-                result = manager.usage(data["provider"], data["credential_id"])
-            elif self.path == "/v4/logins/begin" and set(data) == {"provider"}:
-                result = manager.begin_login(data["provider"])
+            if browser:
+                result = manager.browser_login.request(
+                    self.path.removeprefix(PREFIX), data
+                )
+            elif self.path == "/v4/usage/read" and set(data) in (
+                {"provider", "credential_id"},
+                {"provider", "credential_id", "account"},
+            ):
+                result = manager.usage(**data)
+            elif self.path == "/v4/logins/begin" and set(data) == {"provider", "owner"}:
+                result = manager.begin_login(**data)
             elif self.path == "/v4/logins/end" and set(data) == {"token"}:
                 result = manager.end_login(data["token"])
-            elif self.path == "/v4/connections/status" and set(data) == {
-                "provider",
-                "credential_id",
-            }:
-                result = manager.status(data["provider"], data["credential_id"])
+            elif self.path == "/v4/connections/status" and set(data) in (
+                {"provider", "credential_id"},
+                {"provider", "credential_id", "account"},
+            ):
+                result = manager.status(**data)
             elif self.path == "/v4/connections/status" and set(data) == {
                 "scope",
                 "provider",
@@ -750,9 +830,16 @@ class ConnectionHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(content)
         except (OSError, ValueError, KeyError, TypeError):
-            self.send_error(
-                409, "Connection operation rejected; reconcile the original operation."
-            )
+            if not self.path.startswith(PREFIX):
+                self.send_error(
+                    409,
+                    "Connection operation rejected; reconcile the original operation.",
+                )
+                return
+            self.send_response(409)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
 
 class MediationClient:
@@ -777,7 +864,7 @@ class MediationClient:
 
     def request(self, path, data=None):
         if not path.startswith(
-            ("/v4/connections/", "/v4/logins/", "/v4/usage/", "/health")
+            ("/v4/connections/", "/v4/logins/", "/v4/usage/", PREFIX, "/health")
         ):
             raise Rejected("Unknown mediation route.")
         request = urllib.request.Request(
@@ -831,13 +918,13 @@ class CompactClient:
         return getattr(self.worker, name)
 
     def request(self, path, data=None):
-        if path.startswith("/v3/logins/") and data is None:
+        if path.startswith("/v3/logins/"):
             parts = path.split("/")
-            if len(parts) != 5:
+            if len(parts) != 5 or data is not None and set(data) != {"account"}:
                 raise Rejected("Select a subscription login.")
             return self.mediation.request(
                 "/v4/connections/status",
-                {"provider": parts[3], "credential_id": int(parts[4])},
+                {"provider": parts[3], "credential_id": int(parts[4]), **(data or {})},
             )
         return self.worker.request(path, data)
 
@@ -958,9 +1045,26 @@ def main():
     durable(profile_path, canonical(profile.data()))
     os.chown(profile_path, 10001, 10001)
     stop = threading.Event()
+
+    def browser_key():
+        token = getenv("VIBEARR_RUNNER_API_TOKEN")
+        journal = private_json(state / "journal.json", owner=10001)
+        controller_secret = journal.get("controller_secret", "")
+        if not token or not FINGERPRINT.fullmatch(controller_secret):
+            return ""
+        return authorization_key(
+            token, journal["runner_id"], digest(controller_secret.encode())
+        )
+
     with ExitStack() as stack:
         server = stack.enter_context(
-            ConnectionServer(("0.0.0.0", 8792), manager, controller_token, worker_token)
+            ConnectionServer(
+                ("0.0.0.0", 8792),
+                manager,
+                controller_token,
+                worker_token,
+                browser_key=browser_key,
+            )
         )
         proxy = stack.enter_context(Proxy(("0.0.0.0", 3128), ProxyHandler))
         denied = set()
@@ -1009,6 +1113,7 @@ def main():
             while not stop.wait(0.5):
                 if controller.poll() is not None:
                     raise RuntimeError("Controller exited; restart the runner.")
+                manager.browser_login.update()
                 if time.monotonic() >= next_reconcile:
                     from vibearr_executor.client import ExecutorUnavailable
 

@@ -27,6 +27,9 @@ class Command(BaseCommand):
                 )
 
                 observe_delivered_publications(limit=1)
+                from credentials.browser_login import retry_cleanup
+
+                retry_cleanup()
                 Path("/tmp/vibearr-scheduler-heartbeat").write_text(str(time.time()))
             except DatabaseError:
                 logging.getLogger(__name__).warning(

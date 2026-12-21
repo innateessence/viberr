@@ -133,7 +133,13 @@ class SubscriptionUsageTests(unittest.TestCase):
             self.skipTest(
                 "Install the native-runtime extra for private usage channel checks."
             )
-        with tempfile.TemporaryDirectory() as directory:
+        # The fixture runner shares a process namespace with the packaging task.
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "vibearr_runner.compact_connections.task_pids", return_value=[4242]
+            ) as tasks,
+        ):
             root = Path(directory)
             manager = CompactConnections(
                 root / "connections", object(), login_root=root / "logins"
@@ -150,6 +156,8 @@ class SubscriptionUsageTests(unittest.TestCase):
                 origin = f"http://127.0.0.1:{server.server_port}"
                 token_path = root / "controller-token"
                 token_path.write_text("c" * 48)
+                queue = Mock()
+                queue.request.return_value = {}
                 with patch.dict(
                     "os.environ",
                     {
@@ -157,10 +165,19 @@ class SubscriptionUsageTests(unittest.TestCase):
                         "VIBEARR_MEDIATION_CONTROLLER_TOKEN_FILE": str(token_path),
                     },
                 ):
-                    adapter = BackendRegistry().usage_adapters(
+                    adapter = BackendRegistry(queue_client=queue).usage_adapters(
                         [{"backend": "codex", "credential_id": 7}]
                     )[("codex", 7)]
                 self.assertIsInstance(adapter, SubscriptionUsage)
+                with patch(
+                    "vibearr_runner.subscription_usage.read_subscription_usage"
+                ) as occupied_fetch:
+                    with self.assertRaises(Rejected):
+                        adapter.read_usage(
+                            {"backend": "codex", "credential_id": 7}, NOW
+                        )
+                    occupied_fetch.assert_not_called()
+                tasks.return_value = []
                 reading = UsageReading(
                     True,
                     (
@@ -183,9 +200,21 @@ class SubscriptionUsageTests(unittest.TestCase):
                             "/v4/usage/read", {"provider": "codex", "credential_id": 7}
                         )
                     self.assertEqual(fetch.call_count, 1)
+                    queue.request.return_value = {"subscription_account": "a" * 64}
+                    with self.assertRaises(Rejected):
+                        adapter.read_usage(
+                            {"backend": "codex", "credential_id": 7}, NOW
+                        )
+                    self.assertEqual(fetch.call_count, 1)
                     with self.assertRaises(Rejected):
                         adapter.read_usage(
                             {"backend": "codex", "credential_id": 8}, NOW
+                        )
+                    self.assertEqual(fetch.call_count, 1)
+                    queue.request.side_effect = ValueError("Preflight grant revoked.")
+                    with self.assertRaisesRegex(ValueError, "revoked"):
+                        adapter.read_usage(
+                            {"backend": "codex", "credential_id": 7}, NOW
                         )
                     self.assertEqual(fetch.call_count, 1)
             finally:

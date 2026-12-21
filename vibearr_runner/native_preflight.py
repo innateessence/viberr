@@ -272,6 +272,14 @@ class NativePreflight:
                         )
                 else:
                     self.check_coding_project(project, policy, capabilities, report)
+                reference = project["effective"]["implementation_credential_id"]
+                if any(
+                    credential["id"] == reference and credential.get("revoked_at")
+                    for credential in configuration["credentials"]
+                ):
+                    raise NativeSessionError(
+                        "Selected credential is revoked or disconnected."
+                    )
                 grant = self.selected_grant(project, "implementation")
 
                 def verify_candidate():

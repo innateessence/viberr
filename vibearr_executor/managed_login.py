@@ -1,15 +1,27 @@
 """Persist only selected native subscription login material."""
 
 import argparse
+import base64
 import fcntl
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
-import subprocess
+import signal
+from subprocess import TimeoutExpired
+import sys
+import tempfile
+import time
 
+from vibearr_runner.login_protocol import LIFETIME
+
+from .contracts import Rejected, canonical
+from .login_lease import lease_owner
+from .provider_login import ProviderLogin
 from .runtime import durable
-from .worker import terminate_children
+from .worker import task_pids
 
 
 ROOT = Path("/logins")
@@ -17,6 +29,10 @@ FILES = {
     "codex": (".codex/auth.json",),
     "claude": (".claude/.credentials.json", ".claude.json"),
 }
+
+
+class WrongAccount(ValueError):
+    pass
 
 
 def bounded_json(path, *, directory=None):
@@ -54,6 +70,36 @@ def validate(provider, files):
     return files
 
 
+def bounded_login(provider, files):
+    if not isinstance(files, dict) or provider not in FILES:
+        raise Rejected("Select a native subscription login.")
+    if set(files) - set(FILES[provider]) or len(canonical(files)) > 12000:
+        raise Rejected("Subscription login files differ from the registered profile.")
+    if any(not isinstance(value, dict) for value in files.values()):
+        raise Rejected("Subscription login files must be objects.")
+    if provider == "claude" and ".claude.json" in files:
+        settings = files[".claude.json"]
+        if set(settings) - {"hasCompletedOnboarding", "oauthAccount"}:
+            raise Rejected("Claude login cannot contain task settings.")
+        identity = settings.get("oauthAccount", {})
+        if not isinstance(identity, dict) or set(identity) - {
+            "accountUuid",
+            "organizationUuid",
+        }:
+            raise Rejected("Claude selected account identity is invalid.")
+        if any(
+            not isinstance(value, str) or not value or len(value) > 200
+            for value in identity.values()
+        ):
+            raise Rejected("Claude selected account identity is invalid.")
+    try:
+        json.dumps(files, allow_nan=False)
+        validate(provider, files)
+    except (KeyError, ValueError, TypeError):
+        raise Rejected("Subscription login is incomplete.") from None
+    return files
+
+
 def login_path(provider, credential_id):
     if provider not in FILES or type(credential_id) is not int or credential_id < 1:
         raise ValueError("Select a subscription provider and positive credential ID.")
@@ -62,7 +108,111 @@ def login_path(provider, credential_id):
 
 def read_login(provider, credential_id):
     path = login_path(provider, credential_id) / "login.json"
-    return validate(provider, bounded_json(path))
+    return login_files(live_login_record(path, provider))
+
+
+def login_files(record):
+    if record["files"] is None:
+        raise FileNotFoundError("Subscription login removed.")
+    return record["files"]
+
+
+def read_login_record(path):
+    value = bounded_json(path)
+    if set(value) == {"files", "account", "receipt", "changed_at"}:
+        return value
+    return {"files": value, "account": "", "receipt": "", "changed_at": 0}
+
+
+def account_fingerprint(provider, files):
+    if provider == "codex":
+        tokens = files[".codex/auth.json"]["tokens"]
+        user = ""
+        try:
+            encoded = tokens["id_token"].split(".")[1]
+            claims = json.loads(
+                base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+            )
+            auth = claims.get("https://api.openai.com/auth", {})
+            user = auth.get("chatgpt_user_id") or claims.get("sub", "")
+        except (ValueError, IndexError, AttributeError):
+            pass
+        if not isinstance(user, str) or not user:
+            return ""
+        identity = [tokens["account_id"], user]
+    else:
+        account = files.get(".claude.json", {}).get("oauthAccount", {})
+        if not account.get("accountUuid"):
+            return ""
+        identity = [account["accountUuid"], account.get("organizationUuid", "")]
+    return hashlib.sha256(json.dumps([provider, *identity]).encode()).hexdigest()
+
+
+def login_record(path, provider):
+    try:
+        record = read_login_record(path)
+    except FileNotFoundError:
+        return {"files": None, "account": "", "receipt": "", "changed_at": 0}
+    if record["files"] is not None:
+        bounded_login(provider, record["files"])
+        observed = account_fingerprint(provider, record["files"])
+        if record["account"] and record["account"] != observed:
+            raise ValueError("Stored login differs from the selected account.")
+        record["account"] = observed
+    return record
+
+
+def login_disconnect(path):
+    try:
+        cutoff = bounded_json(path.with_name("disconnect.json"))
+    except FileNotFoundError:
+        return None
+    if (
+        set(cutoff) != {"before", "permanent"}
+        or type(cutoff["before"]) not in {int, float}
+        or not math.isfinite(cutoff["before"])
+        or type(cutoff["permanent"]) is not bool
+    ):
+        raise Rejected("Subscription disconnect record is invalid.")
+    return cutoff
+
+
+def mark_login_disconnected(path, before, permanent):
+    previous = login_disconnect(path)
+    cutoff = {"before": before, "permanent": permanent}
+    if previous:
+        cutoff["before"] = max(previous["before"], before)
+        cutoff["permanent"] = previous["permanent"] or permanent
+    if cutoff != previous:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        durable(path.with_name("disconnect.json"), canonical(cutoff))
+
+
+def login_disconnected(path, started_at):
+    cutoff = login_disconnect(path)
+    return cutoff is not None and (
+        cutoff["permanent"] or started_at <= cutoff["before"]
+    )
+
+
+def live_login_record(path, provider):
+    record = login_record(path, provider)
+    if login_disconnected(path, record["changed_at"]):
+        raise Rejected("Selected subscription login was disconnected.")
+    return record
+
+
+def encoded_login_record(record):
+    payload = json.dumps(record, allow_nan=False, separators=(",", ":")).encode()
+    if len(payload) > 16384:
+        raise ValueError("Login material exceeds its bound.")
+    return payload
+
+
+def write_login_record(path, record):
+    payload = encoded_login_record(record)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    durable(path, payload)
 
 
 def collect(provider, home):
@@ -97,11 +247,72 @@ def collect(provider, home):
     return validate(provider, files)
 
 
-def save_login(provider, credential_id, files):
-    validate(provider, files)
-    path = login_path(provider, credential_id)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    durable(path / "login.json", json.dumps(files).encode())
+def collect_authorized(provider, home):
+    files = collect(provider, home)
+    if provider == "claude":
+        scopes = files[".claude/.credentials.json"]["claudeAiOauth"].get("scopes")
+        if not isinstance(scopes, list) or "user:inference" not in scopes:
+            raise ValueError("The provider did not return a Claude subscription login.")
+    return files
+
+
+def save_login(
+    provider,
+    credential_id,
+    files,
+    *,
+    root=None,
+    receipt="",
+    expected="",
+    started_at=None,
+):
+    bounded_login(provider, files)
+    relative = login_path(provider, credential_id).relative_to(ROOT)
+    path = (root or ROOT) / relative / "login.json"
+    started_at = started_at if started_at is not None else time.time()
+    if login_disconnected(path, started_at):
+        raise Rejected("This sign-in predates the subscription disconnect.")
+    old = login_record(path, provider)
+    account = account_fingerprint(provider, files)
+    if (
+        not account
+        or (old["files"] is not None and not old["account"])
+        or any(value and value != account for value in (old["account"], expected))
+    ):
+        raise WrongAccount(
+            "Subscription login belongs to another or unverified account."
+        )
+    write_login_record(
+        path,
+        {
+            "files": files,
+            "account": account,
+            "receipt": receipt,
+            "changed_at": started_at,
+        },
+    )
+
+
+def remove_login(path, provider, *, before=None):
+    try:
+        old = login_record(path, provider)
+    except (ValueError, KeyError, TypeError, OSError):
+        path.unlink(missing_ok=True)
+        path.with_suffix(".pending").unlink(missing_ok=True)
+        return
+    if before is not None and old["changed_at"] > before:
+        return
+    if old["files"] is not None:
+        write_login_record(
+            path,
+            {
+                "files": None,
+                "account": old["account"] or "unverified",
+                "receipt": "",
+                "changed_at": 0,
+            },
+        )
+    path.with_suffix(".pending").unlink(missing_ok=True)
 
 
 def install_login(provider, files, home):
@@ -112,6 +323,24 @@ def install_login(provider, files, home):
         path = home / relative
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         durable(path, json.dumps(value).encode())
+
+
+def manual_code(deadline):
+    from getpass import getpass
+
+    if not sys.stdin.isatty():
+        raise ValueError("Use an interactive Docker terminal for Claude sign-in.")
+
+    def expired(*_):
+        raise TimeoutError("The sign-in expired.")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, max(0.01, deadline - time.monotonic()))
+    try:
+        return getpass("One-time authorization code: ").strip()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def main():
@@ -132,9 +361,13 @@ def main():
             raise SystemExit(
                 "Reconcile the prior coding operation before changing a login."
             )
-        target = login_path(args.provider, args.credential_id)
+        if task_pids():
+            raise SystemExit(
+                "A prior login process must be cleaned up before proceeding."
+            )
+        target = login_path(args.provider, args.credential_id) / "login.json"
         if args.action == "logout":
-            shutil.rmtree(target, ignore_errors=True)
+            remove_login(target, args.provider)
             print("Subscription login removed.")
             return
         if args.action == "status":
@@ -144,22 +377,14 @@ def main():
                 raise SystemExit("Subscription login required.") from None
             print("Subscription login stored; live readiness is checked before coding.")
             return
-        home = Path("/login-work") / f"{args.provider}-{args.credential_id}"
-        home.mkdir(mode=0o700, parents=True, exist_ok=False)
+        started_at = time.time()
+        home = Path(tempfile.mkdtemp(prefix=args.provider + "-", dir="/login-work"))
         mediation = None
         grant = None
+        process = None
         try:
             os.chown(home, 1000, 1000)
-            environment = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "HOME": str(home),
-                "LANG": "C.UTF-8",
-                "DISABLE_AUTOUPDATER": "1",
-                "DISABLE_TELEMETRY": "1",
-                "HTTPS_PROXY": "http://127.0.0.1:3128",
-                "HTTP_PROXY": "http://127.0.0.1:3128",
-                "NO_PROXY": "localhost,127.0.0.1",
-            }
+            proxy = "http://127.0.0.1:3128"
             controller_token = os.environ.get("VIBEARR_MEDIATION_CONTROLLER_TOKEN_FILE")
             if controller_token:
                 from vibearr_runner.compact_connections import MediationClient
@@ -168,40 +393,57 @@ def main():
                     "http://127.0.0.1:8792", Path(controller_token).read_text().strip()
                 )
                 grant = mediation.request(
-                    "/v4/logins/begin", {"provider": args.provider}
+                    "/v4/logins/begin",
+                    {"provider": args.provider, "owner": lease_owner(lock)},
                 )
                 proxy = "http://grant:" + grant["token"] + "@127.0.0.1:3128"
-                environment.update(HTTPS_PROXY=proxy, HTTP_PROXY=proxy)
-            if args.provider == "codex":
-                config = home / ".codex"
-                config.mkdir(mode=0o700)
-                os.chown(config, 1000, 1000)
-                (config / "config.toml").write_text(
-                    'forced_login_method = "chatgpt"\ncli_auth_credentials_store = "file"\n'
-                )
-                command = ["codex", "login", "--device-auth"]
-            else:
-                command = ["claude", "auth", "login", "--claudeai"]
-            try:
-                subprocess.run(
-                    command,
-                    env=environment,
-                    cwd=home,
-                    user=1000,
-                    group=1000,
-                    extra_groups=[],
-                    check=True,
-                )
-            finally:
-                terminate_children()
-            save_login(args.provider, args.credential_id, collect(args.provider, home))
+            process = ProviderLogin(args.provider, home, proxy)
+            deadline = time.monotonic() + (
+                900 if args.provider == "codex" else LIFETIME
+            )
+            presented = False
+            while time.monotonic() < deadline and process.outcome is None:
+                process.update()
+                if process.response and not presented:
+                    print(process.response["url"], flush=True)
+                    if args.provider == "codex":
+                        print(
+                            f"One-time device code: {process.response['code']}",
+                            flush=True,
+                        )
+                    else:
+                        process.submit(manual_code(deadline))
+                    presented = True
+                time.sleep(0.1)
+            if process.outcome is not True or time.monotonic() >= deadline:
+                raise ValueError("Subscription authorization failed or expired.")
+            process.close()
+            process = None
+            save_login(
+                args.provider,
+                args.credential_id,
+                collect_authorized(args.provider, home),
+                started_at=started_at,
+            )
             print("Subscription login saved in the runner volume.")
+        except (EOFError, OSError, ValueError, KeyError, TypeError):
+            raise SystemExit(
+                "Subscription authorization could not be saved. Use the selected account and try again."
+            ) from None
         finally:
             try:
                 if mediation is not None and grant is not None:
                     mediation.request("/v4/logins/end", {"token": grant["token"]})
             finally:
-                shutil.rmtree(home)
+                try:
+                    if process is not None:
+                        process.close()
+                except (OSError, TimeoutExpired):
+                    raise SystemExit(
+                        "The login process has not stopped. Finish runner recovery before proceeding."
+                    ) from None
+                finally:
+                    shutil.rmtree(home)
 
 
 if __name__ == "__main__":

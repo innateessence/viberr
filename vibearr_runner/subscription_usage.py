@@ -96,15 +96,27 @@ def read_subscription_usage(provider, files, now, *, opener=None):
 
 
 class SubscriptionUsage:
-    def __init__(self, mediation):
+    def __init__(self, mediation, *, queue_client):
         self.mediation = mediation
+        self.queue_client = queue_client
 
     def read_usage(self, account, now):
+        grant = self.queue_client.request(
+            "POST",
+            "/api/v1/runner/secrets/",
+            {
+                "scope": "preflight",
+                "backend": account["backend"],
+                "credential_id": account["credential_id"],
+            },
+            timeout=3,
+        )
         result = self.mediation.request(
             "/v4/usage/read",
             {
                 "provider": account["backend"],
                 "credential_id": account["credential_id"],
+                "account": grant.get("subscription_account", ""),
             },
         )
         if result["supported"] is not True:

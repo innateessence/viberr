@@ -12,6 +12,7 @@ from django.utils.crypto import constant_time_compare
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import redact_run_payload
+from credentials.models import SubscriptionLogin
 
 from work_queue.models import QueueItem
 from work_queue.services import claim_item, claimable_items, finish_item
@@ -163,6 +164,10 @@ def claim_run(
     if Run.objects.filter(state=Run.State.ACTIVE).exists():
         raise RunConflict(
             "An active run already owns the controller; reconcile it first."
+        )
+    if SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists():
+        raise RunConflict(
+            "Finish or cancel the subscription sign-in before claiming work."
         )
     from .followup_services import followup_wait_reason
 

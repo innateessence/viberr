@@ -22,15 +22,44 @@ leaves code, issue, pull request and write permissions unverified.
 
 ## Codex and Claude Code
 
-Save a subscription reference and open **Subscription setup in Docker**.
-Its commands use your connection ID. The login command opens the provider
-authorization flow. The status command checks the stored login in the private
-runner volume while coding work is stopped. See
-[Docker subscription login](docker-operations.md#subscription-login).
+Save a subscription reference, open **Manage**, and choose **Connect**. Keep
+Vibearr open while you authorize the connection in the provider tab.
 
-The connection check reads the encrypted reference in the app. Open the
-provider usage link to review your account allowance. Actual runner login,
-account identity, usage and model access remain unverified by this check.
+- For Codex, enter the displayed device code in ChatGPT and then choose
+  **Check sign-in** in Vibearr. The ChatGPT account or workspace may require
+  you to enable device authorization.
+- For Claude Code, paste the full one-time authorization code from the provider
+  page into the sign-in form. It includes the text after `#`.
+
+Sign-in expires after five minutes. Use **Cancel sign-in** to abandon it, or
+open **Manage** again in the same browser to resume it. Finish or drain active
+coding work before changing a login. Sign-in is available while processing is
+paused or disabled.
+
+**Reconnect** refreshes a login for the same account. A failed or cancelled
+reconnect keeps the previous login. Save a separate connection to use
+another account. If the runner cannot identify a legacy subscription login, it
+preserves the previous login and requires a separate connection for a verified
+replacement.
+
+**Disconnect** blocks the subscription in Vibearr immediately and requests
+cancellation and egress revocation for active work using it. Requests already
+sent to the provider and data already sent through a TLS connection cannot
+be recalled. If work still holds the login lease or the runner is unavailable,
+the app retries cleanup when it returns. Disconnect and deletion do not
+sign out other devices or change the account at the provider.
+
+**Test connection** checks the runner's stored login without starting a model.
+Use the provider usage link to inspect your allowance. Model readiness and
+worker qualification are verified separately. The operation grants no project
+access or runner preflight permission. See [Docker recovery](docker-operations.md#subscription-login)
+if browser sign-in is unavailable.
+
+See the browser flow with fixture data on
+[Codex desktop](screenshots/shared-06/codex-device-desktop.png),
+[Codex mobile](screenshots/shared-06/codex-device-mobile.png),
+[Claude Code desktop](screenshots/shared-06/claude-code-desktop.png) and
+[Claude Code mobile](screenshots/shared-06/claude-code-mobile.png).
 
 ## Ollama through OpenCode
 
@@ -61,6 +90,9 @@ Remove preflight access for a particular runner or revoke the connection to
 block future secret retrieval from that credential. Create a replacement
 connection after revoking. Already running processes may have material from a
 prior retrieval. Use **Health** to inspect machine and worker readiness.
+Subscription usage reads require this preflight grant. Removing it makes the
+configured usage budget unavailable for that connection, including future
+budget checks on a run already in progress.
 
 ![Connections on desktop](screenshots/shared-05/connections-desktop.png)
 ![Connections on mobile](screenshots/shared-05/connections-mobile.png)

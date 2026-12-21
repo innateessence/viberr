@@ -28,8 +28,13 @@ persistent logins, production networks, trusted tools or worker control state.
 Only scoped phase mediation is reachable; direct network and metadata access are
 denied. Repository content and issue text cannot add permissions.
 
-Account login is explicit operator activity in the runner. Known authentication
-files persist in private per-provider/per-credential directories. Tasks receive
+Account login is explicit operator activity. The app binds browser login requests
+to one saved connection, version, browser session and the enrolled runner. The
+runner's existing internal mediation listener authenticates those requests with
+a separate key derived from the runner token and enrolled controller proof.
+The execution lease blocks account changes during work and keeps the selected
+provider CLI's challenge and staged login private until authority is confirmed.
+Known authentication files persist in private per-provider/per-credential directories. Tasks receive
 only a selected ephemeral copy. Subscription renewal is retained only after
 confirmed task termination. OpenCode's external Ollama endpoint/model is explicit
 configuration; redirects, metadata targets, arbitrary hosts and model-management
