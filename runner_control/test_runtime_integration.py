@@ -74,23 +74,19 @@ class RunnerStartupIntegrationTests(LiveServerTestCase):
         client = Client(self.live_server_url, self.token)
         stop = Event()
 
-        def ready(configuration, state, *, dispatch_checkpoint):
-            self.assertFalse(
-                dispatch_checkpoint(
-                    selected_accounts=[
-                        {"backend": "codex", "credential_id": connection.pk}
-                    ]
-                )
-            )
-            return False
-
         with Journal(self.state_path) as journal:
             with (
                 patch.object(stop, "wait", side_effect=lambda delay: stop.set()),
-                patch.object(Lifecycle, "ready", side_effect=ready),
+                patch.object(Lifecycle, "candidate_mode", return_value=True),
+                patch.object(Lifecycle, "ready") as ready,
+                patch.object(client, "request", wraps=client.request) as request,
             ):
                 Controller(client, journal, stop).run()
+            ready.assert_not_called()
             checkpoint = journal.load()["gates"]["checkpoint"]
+        paths = [call.args[1] for call in request.call_args_list]
+        self.assertIn("/api/v1/runner/candidates/", paths)
+        self.assertNotIn("/api/v1/runner/runs/claim/", paths)
         evidence = RunnerGateEvidence.objects.get(runner=self.runner)
         self.assertEqual(
             {

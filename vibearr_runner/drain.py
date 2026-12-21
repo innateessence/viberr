@@ -30,15 +30,24 @@ def requested(directory):
     return value["request_id"]
 
 
+def busy(state):
+    return bool(
+        state.get("run")
+        or state.get("operation")
+        or state.get("remote_active_run_id")
+        or state.get("gates", {}).get("pending_claim")
+        or any(
+            entry.get("pending")
+            for entry in state.get("native_preflight", {}).get("accounts", {}).values()
+        )
+    )
+
+
 def acknowledge(journal, state):
     identity = requested(journal.directory)
     if identity is None:
         return False
-    pending = (
-        state.get("run") or state.get("operation") or state.get("remote_active_run_id")
-    )
-    pending = pending or state.get("gates", {}).get("pending_claim")
-    if not pending and state.get("drain_ack") != identity:
+    if not busy(state) and state.get("drain_ack") != identity:
         state["drain_ack"] = identity
         journal.save(state)
     return True
@@ -86,14 +95,12 @@ def status(directory):
     identity = requested(directory)
     path = directory / "journal.json"
     state = private_json(path) if path.exists() else {}
-    idle = not (
-        state.get("run") or state.get("operation") or state.get("remote_active_run_id")
-    )
-    idle = idle and not state.get("gates", {}).get("pending_claim")
     return {
         "requested": identity is not None,
         "request_id": identity,
-        "drained": bool(identity and idle and state.get("drain_ack") == identity),
+        "drained": bool(
+            identity and not busy(state) and state.get("drain_ack") == identity
+        ),
     }
 
 

@@ -16,6 +16,7 @@ from credentials.models import (
     RunnerPreflightGrant,
 )
 from credentials.test_models import TEST_KEY
+from projects.access import recipient_approved, runner_choices
 from projects.models import Project
 from work_queue.models import QueueItem
 from work_queue.services import (
@@ -32,6 +33,7 @@ from .deletion import delete_credential, delete_project, delete_schedule
 from .models import Run, RunnerIdentity
 from .plan_presentation import present_payload
 from .settings_models import ProjectRunnerSettings, RunnerSchedule, RunnerSettings
+from .test_support import approve_test_project, provision_test_profile
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -121,15 +123,36 @@ class DeletionTests(TestCase):
                     self.client.post(reverse(route, args=[999999])).status_code, 404
                 )
 
-    def test_assigned_runner_deletion_disables_identity_and_preserves_history(self):
+    def test_assigned_runner_deletion_preserves_identity_sibling_access_and_history(
+        self,
+    ):
         saved = RunnerSettings.objects.create(name="Assigned", identity=self.identity)
+        sibling = provision_test_profile(self.identity, writer=False)
+        approve_test_project(self.project, sibling)
         run = self.make_run()
+        Run.objects.filter(pk=run.pk).update(
+            configuration_snapshot={"runner_configuration_id": saved.pk}
+        )
         response = self.client.post(reverse("coding_runner_delete", args=[saved.pk]))
         self.assertRedirects(response, reverse("coding_runner_list"))
         self.assertFalse(RunnerSettings.objects.filter(pk=saved.pk).exists())
         self.identity.refresh_from_db()
-        self.assertFalse(self.identity.enabled)
-        self.assertEqual(Run.objects.get(pk=run.pk).runner_id, self.identity.pk)
+        self.project.refresh_from_db()
+        sibling.refresh_from_db()
+        run.refresh_from_db()
+        choice = next(
+            choice
+            for choice in runner_choices(self.project)
+            if choice["id"] == sibling.pk
+        )
+        self.assertTrue(self.identity.enabled)
+        self.assertTrue(sibling.enabled)
+        self.assertEqual(sibling.identity_id, self.identity.pk)
+        self.assertTrue(recipient_approved(self.project, choice))
+        self.assertEqual(run.runner_id, self.identity.pk)
+        self.assertEqual(
+            run.configuration_snapshot["runner_configuration_id"], saved.pk
+        )
 
     def test_active_runner_deletion_is_blocked(self):
         saved = RunnerSettings.objects.create(name="Assigned", identity=self.identity)
@@ -139,6 +162,33 @@ class DeletionTests(TestCase):
         self.identity.refresh_from_db()
         self.assertTrue(self.identity.enabled)
         self.assertTrue(RunnerSettings.objects.filter(pk=saved.pk).exists())
+
+    def test_pinned_active_work_allows_deletion_of_an_idle_sibling(self):
+        pinned = RunnerSettings.objects.create(
+            name="Active profile", identity=self.identity
+        )
+        idle = RunnerSettings.objects.create(
+            name="Idle profile", identity=self.identity
+        )
+        run = self.make_run(active=True)
+        Run.objects.filter(pk=run.pk).update(
+            configuration_snapshot={"runner_configuration_id": pinned.pk}
+        )
+        response = self.client.post(reverse("coding_runner_delete", args=[pinned.pk]))
+        self.assertEqual(response.status_code, 409)
+        response = self.client.post(reverse("coding_runner_delete", args=[idle.pk]))
+        self.assertRedirects(response, reverse("coding_runner_list"))
+
+    def test_unpinned_active_work_allows_deletion_on_another_identity(self):
+        unrelated = RunnerIdentity.objects.create(
+            name="Unrelated machine", token_digest="b" * 64
+        )
+        idle = RunnerSettings.objects.create(
+            name="Unrelated profile", identity=unrelated
+        )
+        self.make_run(active=True)
+        response = self.client.post(reverse("coding_runner_delete", args=[idle.pk]))
+        self.assertRedirects(response, reverse("coding_runner_list"))
 
     def test_default_runner_and_schedule_explain_why_they_are_required(self):
         for route in ("coding_runner_delete", "runner_schedule_delete"):

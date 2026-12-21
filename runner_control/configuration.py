@@ -8,7 +8,7 @@ from django.forms.models import model_to_dict
 from django.db import transaction
 from django.views.decorators.debug import sensitive_variables
 
-from credentials.models import Credential
+from credentials.models import Credential, RunnerPreflightGrant
 from credentials.redaction import redact_selected_payload
 from credentials.subscription_authority import subscription_authority
 from projects.access import (
@@ -21,7 +21,7 @@ from projects.access import (
 from projects.models import Project, ProjectMode, ValidationChecks
 from projects.validators import normalize_fork_url
 from vibearr_runner.native_contract import NativeContractError, validate_fork
-from vibearr_runner.policy import ExecutionPolicy
+from vibearr_runner.policy import ExecutionPolicy, PolicyError
 from vibearr_runner.native_evidence import native_evidence_contract
 from vibearr_executor import (
     SLOT_QUALIFICATION_VERSION as QUALIFICATION_VERSION,
@@ -50,7 +50,6 @@ REVIEW_CONTROL_FIELDS = (
     "enabled",
     "paused",
     "polling_interval_seconds",
-    "tasks_per_window",
     "task_timeout_seconds",
     "implementation_timeout_seconds",
     "workspace_retention_days",
@@ -76,9 +75,10 @@ def settings_values(saved):
     values.pop("name", None)
     values.pop("identity", None)
     values["schedule_id"] = values.pop("schedule")
-    schedule = (
-        RunnerSchedule.objects.filter(pk=saved.schedule_id).first() or RunnerSchedule()
-    )
+    try:
+        schedule = saved.schedule
+    except RunnerSchedule.DoesNotExist:
+        schedule = RunnerSchedule()
     for field in ("schedule_mode", "timezone", "windows"):
         values[field] = getattr(schedule, field)
     for field in ("implementation", "issue", "repository"):
@@ -422,21 +422,145 @@ def project_configuration(project, defaults, overrides, credentials):
     }
 
 
+def profile_settings(runner):
+    return (
+        RunnerSettings.objects.filter(identity=runner)
+        .select_related("schedule")
+        .order_by("priority", "pk")
+    )
+
+
+def validate_machine_profile(profile, *, validate_schedule=True):
+    if validate_schedule:
+        profile.schedule.full_clean(validate_unique=False, validate_constraints=False)
+    ExecutionPolicy.from_data(profile.execution_policy)
+
+
 def runner_settings(runner=None):
     if runner is not None:
-        saved = RunnerSettings.objects.filter(identity=runner).first()
-        if saved is not None:
-            return saved
-    saved, _ = RunnerSettings.objects.get_or_create(pk=1)
-    return saved
+        profiles = list(profile_settings(runner)[:2])
+        return profiles[0] if len(profiles) == 1 else RunnerSettings()
+    return RunnerSettings.objects.get_or_create(pk=1)[0]
 
 
-def configuration_document(runner=None):
+def configuration_document(runner=None, *, profile_id=None, validate_schedule=True):
     with transaction.atomic():
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
-        saved = runner_settings(runner)
+        if runner is not None and profile_id is not None:
+            saved = (
+                profile_settings(runner).filter(pk=profile_id).first()
+                or RunnerSettings()
+            )
+            if saved.pk is not None:
+                validate_machine_profile(saved, validate_schedule=validate_schedule)
+        else:
+            saved = runner_settings(runner)
         return _configuration_document(saved, runner=runner)
+
+
+def configuration_for_run(run, *, validate_schedule=True):
+    from .services import RunConflict
+
+    profile_id = run.configuration_snapshot.get("runner_configuration_id")
+    try:
+        return configuration_document(
+            run.runner,
+            profile_id=profile_id or 0,
+            validate_schedule=validate_schedule,
+        )
+    except (PolicyError, ValidationError) as exc:
+        raise RunConflict(
+            "The pinned code runner has an invalid schedule or execution policy."
+        ) from exc
+
+
+@transaction.atomic
+def shared_configuration(runner, *, for_reports=False, read_only=False):
+    if not read_only:
+        RunnerSettings.objects.get_or_create(pk=1)
+        RunnerSettings.objects.select_for_update().get(pk=1)
+    profiles = list(profile_settings(runner)) if runner.enabled else []
+    inputs = configuration_inputs() if profiles else None
+    documents = []
+    for profile in profiles:
+        try:
+            validate_machine_profile(profile)
+            document = _configuration_document(
+                profile,
+                runner=runner,
+                inputs=inputs,
+                scoped=True,
+                lock_credentials=not read_only,
+            )
+        except (PolicyError, ValidationError):
+            continue
+        documents.append(document)
+    selected_references = {
+        entry["id"] for document in documents for entry in document["credentials"]
+    }
+    granted = set(
+        RunnerPreflightGrant.objects.filter(
+            runner=runner, credential_id__in=selected_references
+        ).values_list("credential_id", flat=True)
+    )
+    accounts = {}
+    credentials = {}
+    polling = []
+    for document in documents:
+        revision = {
+            key: value
+            for key, value in document.items()
+            if key not in {"revision", "priority", "profile_name"}
+        }
+        document["preflight_credential_ids"] = sorted(
+            entry["id"] for entry in document["credentials"] if entry["id"] in granted
+        )
+        revision["preflight_credential_ids"] = document["preflight_credential_ids"]
+        document["revision"] = configuration_revision(revision)
+        if document["global"]["enabled"] and not document["global"]["paused"]:
+            polling.append(document["global"]["polling_interval_seconds"])
+        for account in document["accounts"]:
+            key = (account["backend"], account["credential_id"])
+            shared = accounts.setdefault(key, {**account, "project_ids": []})
+            shared["project_ids"] = sorted(
+                set(shared["project_ids"] + account["project_ids"])
+            )
+        credentials.update((entry["id"], entry) for entry in document["credentials"])
+    result = {
+        "schema_version": 3,
+        "profiles": documents,
+        "accounts": list(accounts.values()),
+        "credentials": list(credentials.values()),
+        "global": {"polling_interval_seconds": min(polling, default=60)},
+        "native_dispatch_available": True,
+        "execution_kind": "native",
+        "execution_ready": False,
+    }
+    result["revision"] = configuration_revision(result)
+    if for_reports and inputs is not None:
+        available, _, _, overrides, _, _ = inputs
+        references = {
+            reference
+            for profile in profiles
+            for reference in (
+                profile.implementation_credential_id,
+                profile.issue_credential_id,
+                profile.repository_credential_id,
+            )
+            if reference in available
+        }
+        references.update(
+            entry.get("value")
+            for fields in overrides.values()
+            for field, entry in fields.items()
+            if field.endswith("credential_id")
+            and entry.get("mode") == "replace"
+            and isinstance(entry.get("value"), int)
+            and entry["value"] in available
+        )
+        result["redaction_credential_ids"] = references
+    return result
 
 
 def configuration_for_settings(saved, *, read_only=False):
@@ -463,9 +587,7 @@ def account_configuration(backend, reference, credentials, budgets, verified):
     }
 
 
-@sensitive_variables("projects")
-def _configuration_document(saved, *, lock_credentials=True, runner=None):
-    defaults = settings_values(saved)
+def configuration_inputs():
     credential_rows = Credential.objects.values(
         "id",
         "name",
@@ -506,15 +628,39 @@ def _configuration_document(saved, *, lock_credentials=True, runner=None):
     overrides = dict(
         ProjectRunnerSettings.objects.values_list("project_id", "overrides")
     )
+    return (
+        credentials,
+        verified,
+        budgets,
+        overrides,
+        github_read_references(),
+        list(Project.objects.order_by("pk")),
+    )
+
+
+def configuration_revision(document):
+    encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@sensitive_variables("projects")
+def _configuration_document(
+    saved, *, lock_credentials=True, runner=None, inputs=None, scoped=False
+):
+    defaults = settings_values(saved)
+    credentials, verified, budgets, overrides, read_references, all_projects = (
+        inputs if inputs is not None else configuration_inputs()
+    )
     identity = saved.identity if runner is None else runner
     identity_id = (
         identity.pk
         if identity and identity.enabled and saved.identity_id == identity.pk
         else None
     )
-    read_references = github_read_references()
     projects = []
-    for project in Project.objects.all():
+    for project in all_projects:
+        if scoped and str(saved.pk) not in project.runner_approvals:
+            continue
         configuration = project_configuration(
             project, defaults, overrides.get(project.pk, {}), credentials
         )
@@ -527,7 +673,8 @@ def _configuration_document(saved, *, lock_credentials=True, runner=None):
             read_references,
             verified,
         )
-        projects.append(configuration)
+        if not scoped or configuration["access_approved"]:
+            projects.append(configuration)
     exclude_unsafe_forks(projects, lock=lock_credentials)
     selected = set()
     accounts = {}
@@ -560,7 +707,7 @@ def _configuration_document(saved, *, lock_credentials=True, runner=None):
         "issue_credential_id",
         "repository_credential_id",
     ):
-        if defaults[field]:
+        if not scoped and defaults[field]:
             selected.add(defaults[field])
     document = {
         "schema_version": SCHEMA_VERSION,
@@ -598,8 +745,9 @@ def _configuration_document(saved, *, lock_credentials=True, runner=None):
         "requires_production_run": False,
     }
     document["readiness_reason"] = document["release_verification"]["reason"]
-    encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
-    document["revision"] = hashlib.sha256(encoded).hexdigest()
+    document["revision"] = configuration_revision(document)
+    if scoped:
+        document.update(priority=saved.priority, profile_name=saved.name)
     return document
 
 
@@ -732,13 +880,20 @@ def effective_project_configuration(project, runner=None):
 
 
 def locked_configuration_snapshot(
-    project, expected_revision, runner=None, *, review=False, analysis=False
+    project,
+    expected_revision,
+    runner=None,
+    *,
+    review=False,
+    analysis=False,
+    document=None,
 ):
     # The caller owns the claim transaction; configuration writers share this lock.
     RunnerSettings.objects.get_or_create(pk=1)
     list(RunnerSettings.objects.select_for_update().filter(pk=1))
     list(Credential.objects.select_for_update().values_list("pk", flat=True))
-    document = configuration_document(runner)
+    if document is None:
+        document = configuration_document(runner)
     if expected_revision != document["revision"]:
         raise ValidationError(
             {

@@ -7,7 +7,6 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from credentials.models import RunnerPreflightGrant, SubscriptionLogin
 from credentials.redaction import redact_run_payload
 from projects.models import Project
 from vibearr_runner import native_contract as contract
@@ -18,7 +17,6 @@ from vibearr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import (
     check_competing_work,
-    claimable_items,
     issue_work_wait_reason,
     native_delivery_exists,
     normalized_issue_revision,
@@ -28,7 +26,7 @@ from work_queue.services import (
 
 from .configuration import (
     authorize_project_access,
-    configuration_document,
+    configuration_for_run,
     private_fix_errors,
     project_fork,
 )
@@ -121,14 +119,14 @@ def selected_account(run):
     }
 
 
-def lock_scope(run, claim_token, *, reporting=False):
+def lock_scope(run, claim_token, *, reporting=False, require_configuration=True):
     analysis = is_analysis_run(run)
     document = None
-    if analysis:
+    if analysis or not require_configuration:
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
     else:
-        document = configuration_document(run.runner)
+        document = configuration_for_run(run)
     project_ids = {
         run.item.project_id,
         run.configuration_snapshot.get("project_id", run.item.project_id),
@@ -156,8 +154,8 @@ def lock_scope(run, claim_token, *, reporting=False):
     current.item = item
     verify_active(current, claim_token, allow_cancellation=reporting)
     native_policy(current)
-    if document is None:
-        document = configuration_document(run.runner)
+    if document is None and require_configuration:
+        document = configuration_for_run(current)
     return current, document
 
 
@@ -260,7 +258,7 @@ def authorize(run, document=None):
     if is_analysis_run(run):
         raise RunConflict("Private analysis cannot start coding or publication.")
     policy = native_policy(run)
-    document = document or configuration_document(run.runner)
+    document = document or configuration_for_run(run)
     if run.configuration_snapshot.get("runner_configuration_id", 1) != document.get(
         "runner_configuration_id", 1
     ):
@@ -348,103 +346,6 @@ def authorize(run, document=None):
             "Refresh the strict complete source before initial native dispatch."
         )
     return policy
-
-
-@transaction.atomic
-def candidates(
-    runner, *, manual_only=False, include_reviews=False, include_analysis=False
-):
-    from .followup_services import followup_wait_reason
-
-    lock_controller(runner)
-    document = configuration_document(runner)
-    response = {
-        "schema_version": 1,
-        "configuration_revision": document["revision"],
-        "project_ids": [],
-    }
-    if include_reviews:
-        response["review_project_ids"] = []
-    if include_analysis:
-        response["analysis_project_ids"] = []
-    if not document["global"]["enabled"] or document["global"]["paused"]:
-        return response
-    valid = {
-        entry["project_id"]: entry
-        for entry in document["projects"]
-        if entry["native_dispatch_available"] and not entry["errors"]
-    }
-    review_projects = (
-        {
-            entry["project_id"]
-            for entry in document["projects"]
-            if entry["review_dispatch_available"]
-        }
-        if include_reviews
-        else set()
-    )
-    analysis_projects = (
-        {
-            entry["project_id"]
-            for entry in document["projects"]
-            if entry["analysis_dispatch_available"]
-        }
-        if include_analysis
-        else set()
-    )
-    eligible = claimable_items(
-        native=True,
-        project_ids=valid,
-        manual_only=manual_only,
-        review_project_ids=review_projects,
-        analysis_project_ids=analysis_projects,
-    )
-    project_ids = {}
-    review_project_ids = {}
-    analysis_project_ids = {}
-    for item in eligible.select_related("project").iterator():
-        if item.source == QueueItem.Source.PULL:
-            if len(review_project_ids) < 1000:
-                review_project_ids[item.project_id] = None
-            continue
-        if item.source == QueueItem.Source.ANALYSIS:
-            if len(analysis_project_ids) < 1000:
-                analysis_project_ids[item.project_id] = None
-            continue
-        if item.project_id in project_ids or len(project_ids) == 1000:
-            continue
-        if item.followup and followup_wait_reason(
-            item,
-            {
-                **valid[item.project_id],
-                "credential_references": document["credentials"],
-            },
-        ):
-            continue
-        project_ids[item.project_id] = None
-    response["project_ids"] = list(project_ids)
-    if include_reviews:
-        response["review_project_ids"] = list(review_project_ids)
-    if include_analysis:
-        response["analysis_project_ids"] = list(analysis_project_ids)
-    if (
-        not any((project_ids, review_project_ids, analysis_project_ids))
-        and not SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists()
-    ):
-        selected = {
-            account["credential_id"]
-            for account in document["accounts"]
-            if account["subscription_verified"] and not account["budget_conflict"]
-        }
-        if selected:
-            response["usage_credential_ids"] = list(
-                RunnerPreflightGrant.objects.filter(
-                    runner=runner, credential_id__in=selected
-                )
-                .order_by("credential_id")
-                .values_list("credential_id", flat=True)
-            )
-    return response
 
 
 @transaction.atomic
@@ -1490,7 +1391,13 @@ def require_termination(run):
 @checked
 def bind_artifact(run, claim_token, kind, value, operation_id=None):
     contract.validate_native_artifact(kind, value)
-    run, document = lock_scope(run, claim_token, reporting=kind != "native_intent")
+    # These records settle existing bindings even when the current profile is invalid.
+    run, document = lock_scope(
+        run,
+        claim_token,
+        reporting=kind != "native_intent",
+        require_configuration=kind not in {"native_delivery", "native_termination"},
+    )
     if is_analysis_run(run):
         from .analysis_evidence import bind_artifact as bind_analysis_artifact
 

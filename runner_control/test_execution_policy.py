@@ -15,7 +15,7 @@ from .services import RunConflict, claim_run, record_evidence
 from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .settings_forms import ProjectRunnerSettingsForm
 from .test_settings import ConfiguredProjectTestCase
-from .test_support import approve_test_project, provision_controller
+from .test_support import claim_hints, approve_test_project, provision_controller
 
 
 class NativeConfigurationTests(ConfiguredProjectTestCase):
@@ -94,7 +94,7 @@ class NativePolicyOwnershipTests(ConfiguredProjectTestCase):
         self.run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            **claim_hints(self.runner),
         )
         self.item.refresh_from_db()
 

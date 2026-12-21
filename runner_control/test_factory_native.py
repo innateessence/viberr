@@ -30,11 +30,12 @@ from . import test_native_protocol as native_fixture
 from . import test_factory_artifacts as artifact_fixture
 from .factory_native import candidate_binding, require_artifact_binding
 from .factory_services import save_artifact
-from .configuration import configuration_document, effective_project_configuration
+from .configuration import effective_project_configuration
 from .native_services import selected_account, update_status
 from .plan_services import save_context, save_plan
 from .retention import acknowledge, purge_run
 from .services import RunConflict, claim_run, finish_run
+from .test_support import claim_hints
 from .settings_models import ProjectRunnerSettings
 
 
@@ -706,7 +707,7 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         self.run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            **claim_hints(self.runner),
         )
         self.item = self.run.item
         self.claim = self.item.claim_token
@@ -751,9 +752,16 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
 
     def test_manual_only_candidates_and_claims_exclude_github_issues(self):
         url = reverse("runner_candidates")
-        self.assertEqual(self.client.get(url).json()["project_ids"], [self.project.pk])
         self.assertEqual(
-            self.client.get(url, {"manual_only": "true"}).json()["project_ids"], []
+            [row["project_id"] for row in self.client.get(url).json()["items"]],
+            [self.project.pk],
+        )
+        self.assertEqual(
+            [
+                row["project_id"]
+                for row in self.client.get(url, {"manual_only": "true"}).json()["items"]
+            ],
+            [],
         )
         invalid = self.client.get(url, {"manual_only": "unknown"})
         self.assertEqual(invalid.status_code, 400)
@@ -762,13 +770,15 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
             project=self.project, title="Manual work", instructions="Review logs."
         )
         self.assertEqual(
-            self.client.get(url, {"manual_only": "true"}).json()["project_ids"],
+            [
+                row["project_id"]
+                for row in self.client.get(url, {"manual_only": "true"}).json()["items"]
+            ],
             [self.project.pk],
         )
         claim_data = {
             "run_id": str(uuid4()),
-            "project_ids": [self.project.pk],
-            "configuration_revision": configuration_document()["revision"],
+            **claim_hints(self.runner, manual_only=True),
         }
         invalid = self.client.post(
             reverse("runner_claim"),

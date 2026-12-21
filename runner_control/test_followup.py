@@ -6,6 +6,7 @@ from uuid import uuid4
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
+from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project
 from vibearr_executor.artifacts import pack
@@ -15,13 +16,14 @@ from work_queue.models import MergeEvidence, QueueItem
 from work_queue.services import claim_next, enqueue_item, import_issue
 from work_queue.test_selection import source_issue
 
-from .configuration import configuration_document
 from .models import Run
 from .publication_observations import claim_observation, finish_observation, observe_run
 from .publication_services import outstanding_pull_numbers
 from .recovery_services import request_cancellation
 from .secrets import secret_document
 from .services import RunConflict, claim_run, finish_run
+from .settings_models import RunnerSchedule, RunnerSettings
+from .test_support import approve_test_project, claim_hints
 from .test_factory_delivery import Provider, PublicationObservationMixin
 
 
@@ -69,8 +71,7 @@ class FollowupTests(PublicationObservationMixin, TestCase):
         return claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
-            manual_only=manual_only,
+            **claim_hints(self.runner, manual_only=manual_only),
         )
 
     def finish_failed_followup(self, run):
@@ -128,6 +129,123 @@ class FollowupTests(PublicationObservationMixin, TestCase):
         repair.refresh_from_db()
         self.assertIsNotNone(repair.cancellation_requested_at)
         self.assertEqual(repair.state, Run.State.ACTIVE)
+
+    def test_observations_keep_identical_pin_followup_queued_and_active_without_original_profile(
+        self,
+    ):
+        original_profile_id = self.run.configuration_snapshot["runner_configuration_id"]
+        values = RunnerSettings.objects.values().get(pk=original_profile_id)
+        values.pop("id")
+        values["name"] = "Fallback with original publication pins"
+        alternate = RunnerSettings.objects.create(**values)
+        approve_test_project(self.project, alternate, publish_prs=True)
+        RunnerSettings.objects.filter(pk=original_profile_id).update(paused=True)
+
+        original_request = self.provider.request
+        pull_path = self.provider.raw["url"].removeprefix("https://api.github.com")
+        reviews = [
+            {
+                "id": 255,
+                "submitted_at": "2026-11-22T12:00:00Z",
+                "state": "CHANGES_REQUESTED",
+                "pull_request_url": self.provider.raw["url"],
+                "commit_id": self.workspace["commit_sha"],
+                "body": "Cover the empty input.",
+                "user": {
+                    "id": self.provider.owner_id,
+                    "login": self.workspace["repository"].split("/")[0],
+                    "type": "User",
+                },
+            }
+        ]
+
+        def request(method, path):
+            self.assertEqual(method, "GET")
+            if path.startswith(f"{pull_path}/reviews?"):
+                return deepcopy(reviews)
+            if path.startswith(f"/repos/{self.workspace['repository']}/actions/runs?"):
+                return {"total_count": 0, "workflow_runs": []}
+            return original_request(method, path)
+
+        with (
+            patch.object(self.provider, "request", side_effect=request) as reads,
+            patch(
+                "runner_control.publication_observations.MergeGitHub",
+                return_value=self.provider,
+            ) as client,
+        ):
+            observed = observe_run(self.run.pk)
+            self.assertEqual(observed["followup_event"]["id"], 255)
+            self.item.refresh_from_db()
+            self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
+            pending = self.item.followup
+            replacement = Credential(
+                name="Different writer", provider="github", kind="token"
+            )
+            replacement.set_secret("different-writer-fixture-token")
+            replacement.save()
+            RunnerSettings.objects.filter(pk=original_profile_id).update(
+                repository_credential=replacement
+            )
+            self.make_due()
+            observe_run(self.run.pk)
+            self.item.refresh_from_db()
+            self.assertEqual(self.item.followup, pending)
+
+            schedule = RunnerSchedule.objects.create(
+                name="Original profile legacy schedule"
+            )
+            RunnerSchedule.objects.filter(pk=schedule.pk).update(
+                schedule_mode="windows",
+                windows={"invalid": True},
+            )
+            RunnerSettings.objects.filter(pk=original_profile_id).update(
+                schedule_id=schedule.pk
+            )
+            self.make_due()
+            observe_run(self.run.pk)
+            self.item.refresh_from_db()
+            self.assertEqual(self.item.followup, pending)
+
+            repair = self.claim_followup()
+            self.assertEqual(
+                repair.configuration_snapshot["runner_configuration_id"], alternate.pk
+            )
+            RunnerSettings.objects.filter(pk=original_profile_id).delete()
+            self.make_due()
+            observe_run(self.run.pk)
+            repair.refresh_from_db()
+            self.assertIsNone(repair.cancellation_requested_at)
+            self.assertEqual(repair.configuration_snapshot["followup"], pending)
+
+            reviews.clear()
+            self.make_due()
+            observe_run(self.run.pk)
+            repair.refresh_from_db()
+            self.assertIsNotNone(repair.cancellation_requested_at)
+            self.assertEqual(repair.state, Run.State.ACTIVE)
+
+            self.project.refresh_from_db()
+            self.project.runner_approvals.pop(str(alternate.pk))
+            self.project.save(update_fields=["runner_approvals"])
+            self.make_due()
+            self.assertEqual(observe_run(self.run.pk)["status"], "blocked")
+
+        self.assertEqual(
+            [
+                call.args[1].split("?")[0]
+                for call in reads.call_args_list
+                if "/reviews?" in call.args[1]
+            ],
+            [f"{pull_path}/reviews"] * 5,
+        )
+        self.assertEqual(
+            [
+                (call.args[0], call.kwargs["read_only"])
+                for call in client.call_args_list
+            ],
+            [(self.github.get_secret()["secret"], True)] * 5,
+        )
 
     def test_repository_grant_rechecks_monitoring_and_original_credentials_before_dispatch(
         self,
@@ -427,6 +545,6 @@ class MixedCaseForkFollowupTests(PublicationObservationMixin, TestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         self.assertEqual(run.state, Run.State.EMPTY)

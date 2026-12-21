@@ -135,17 +135,18 @@ class NativeAnalysisTests(TestCase):
         def checkpoint(**_):
             return True
 
-        with patch.object(self.host, "native_engine", return_value=self.engine()):
+        engine = self.engine()
+        with patch.object(self.host, "native_engine", return_value=engine):
             args = (configuration, self.state)
             self.assertFalse(self.host.ready(*args, dispatch_checkpoint=checkpoint))
             self.assertEqual(len(self.queue.calls), 1)
             self.executor.profiles.append(self.stdlib)
             self.host.ready(*args, dispatch_checkpoint=checkpoint)
             self.assertTrue(self.host.ready(*args, dispatch_checkpoint=checkpoint))
-        self.assertEqual(self.host.claim_project_ids, [])
-        self.assertEqual(self.host.claim_review_project_ids, [])
-        self.assertEqual(self.host.claim_analysis_project_ids, [7])
-        self.assertTrue(self.host.claim_manual_only)
+        self.assertEqual(engine.ready_projects, [])
+        self.assertEqual(engine.preflight.review_projects, [])
+        self.assertEqual(engine.preflight.analysis_projects, [7])
+        self.assertTrue(engine.preflight.manual_only)
         [probe] = self.executor.manifests.values()
         self.assertEqual(
             json.loads(self.executor.artifacts[probe["context_digest"]])["model"],

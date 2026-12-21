@@ -4,7 +4,11 @@ from vibearr_runner.factory_routing import AGENT_ROLES, REVIEWERS
 from work_queue.services import enqueue_item
 from work_queue.test_review_queue import pull, reconcile
 
-from .configuration import configuration_document, effective_project_configuration
+from .configuration import (
+    configuration_document,
+    effective_project_configuration,
+    shared_configuration,
+)
 from .models import Run
 from .native_services import authorize, selected_account
 from .services import RunConflict
@@ -32,10 +36,8 @@ class TaskModelRoutingTests(AnalysisFixture, TestCase):
 
     def claim_coding(self):
         approve_test_project(self.project, self.settings, publish_prs=True)
-        enqueue_item(project=self.project, title="Implementation task")
-        response = self.configured_review_claim(
-            project_ids=[self.project.pk], review_project_ids=[]
-        )
+        item = enqueue_item(project=self.project, title="Implementation task")
+        response = self.configured_review_claim(item_id=item.pk)
         self.assertEqual(response.status_code, 200, response.content)
         run = Run.objects.get(pk=response.json()["run"]["id"])
         self.assertEqual(run.state, Run.State.ACTIVE)
@@ -148,7 +150,7 @@ class TaskModelRoutingTests(AnalysisFixture, TestCase):
         self.project.save(update_fields=["review_prs"])
         reconcile(self.project.pk, pull())
         self.set_models(review_model="review-model", analysis_model="analysis-model")
-        revision = configuration_document(self.runner)["revision"]
+        revision = shared_configuration(self.runner)["revision"]
         self.set_models(review_model="review-next")
         stale = self.configured_review_claim(configuration_revision=revision)
         self.assertEqual(stale.status_code, 400, stale.content)

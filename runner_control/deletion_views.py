@@ -80,7 +80,7 @@ def confirmation(
 def runner(request, settings_id):
     saved = get_object_or_404(RunnerSettings, pk=settings_id)
     blocker = (
-        "The default runner is required as the fallback configuration and cannot be deleted."
+        "The default code runner is required and cannot be deleted."
         if saved.pk == 1
         else ""
     )
@@ -90,7 +90,7 @@ def runner(request, settings_id):
         saved=saved,
         cancel="coding_runner_list",
         blocker=blocker,
-        description="Delete this runner configuration and disable its assigned machine identity. Existing run history is retained. Stop and reconcile any active work first.",
+        description="Delete this runner profile. Existing run history is retained. Stop and reconcile active work on this profile first.",
         action=lambda: deletion.delete_runner(saved.pk),
     )
 

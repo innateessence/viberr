@@ -284,22 +284,36 @@ class Queue:
 
 class SubscriptionGate:
     def __init__(self, fixture, *, clock=lambda: datetime.now(timezone.utc)):
+        from .test_runtime import shared_configuration
+
         self.weekly, self.five_hour = 90, 90
         self.configuration = deepcopy(CONFIG)
-        self.configuration["accounts"] = [{"backend": "codex", "credential_id": 1}]
-        self.configuration["global"]["token_budget"] = {
+        self.configuration.update(
+            schema_version=2, runner_configuration_id=1, credentials=[]
+        )
+        run = fixture.state["run"]["run"]
+        snapshot = run["configuration_snapshot"]
+        snapshot["runner_configuration_id"] = 1
+        credential = snapshot["effective"].setdefault("implementation_credential_id", 1)
+        account = {
+            "backend": "codex",
+            "credential_id": credential,
+            "subscription_verified": True,
+        }
+        self.configuration["accounts"] = [account]
+        account["token_budget"] = {
             "id": 1,
             "name": "Fixture budget",
             "weekly_remaining_percent": 40,
             "five_hour_remaining_percent": 30,
         }
         queue = fixture.queue
-        queue.configuration = lambda: deepcopy(self.configuration)
+        queue.configuration = lambda: shared_configuration(deepcopy(self.configuration))
         queue.gate_report = Mock()
         queue.reconcile = lambda _run_id: {"run": deepcopy(fixture.state["run"]["run"])}
-        fixture.state["run"]["run"]["state"] = "active"
+        run["state"] = "active"
         gates = GateEvaluator(
-            fixture.journal, clock=clock, adapters={("codex", 1): self}
+            fixture.journal, clock=clock, adapters={("codex", credential): self}
         )
         decision = gates.evaluate(self.configuration, fixture.state)
         gates.prepare_claim(fixture.state, fixture.run_id, decision)
@@ -318,7 +332,12 @@ class SubscriptionGate:
 
         fixture.host.checkpoint = checkpoint
 
-    def read_usage(self, account, now):
+    def bind(self, account):
+        from .gates import SubscriptionBinding
+
+        return SubscriptionBinding("f" * 64, (account["credential_id"],))
+
+    def read_usage(self, account, now, *, binding=None):
         return UsageReading(
             True,
             tuple(

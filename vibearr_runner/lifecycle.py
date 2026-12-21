@@ -14,11 +14,6 @@ class Lifecycle:
         self.workspaces = workspace_manager or WorkspaceManager(
             journal.directory / "workspaces"
         )
-        self.claim_project_ids: list[int] = []
-        self.claim_review_project_ids: list[int] = []
-        self.claim_analysis_project_ids: list[int] = []
-        self.idle_usage_credential_ids: list[int] = []
-        self.claim_manual_only = False
 
     def native_engine(self):
         if not hasattr(self, "_native_engine"):
@@ -28,31 +23,48 @@ class Lifecycle:
         return self._native_engine
 
     def ready(
-        self, configuration, state=None, *, dispatch_checkpoint=lambda **_: False
+        self,
+        configuration,
+        state=None,
+        *,
+        dispatch_checkpoint=lambda **_: False,
+        selection=None,
     ):
         if state is None:
             return False
         try:
             engine = self.native_engine()
-            allowed = engine.ready(
-                configuration, state, dispatch_checkpoint=dispatch_checkpoint
+            scope = {} if selection is None else {"selection": selection}
+            return engine.ready(
+                configuration, state, dispatch_checkpoint=dispatch_checkpoint, **scope
             )
-            self.claim_project_ids = engine.ready_projects
-            self.claim_review_project_ids = engine.preflight.review_projects
-            self.claim_analysis_project_ids = engine.preflight.analysis_projects
-            self.idle_usage_credential_ids = engine.preflight.idle_usage_credential_ids
-            self.claim_manual_only = engine.preflight.manual_only
-            return allowed
         except (ImportError, OSError, ValueError) as exc:
             state["native_readiness_error"] = str(exc)[:500]
             self.journal.save(state)
             return False
 
-    def settle_preflight(self, configuration, state, *, dispatch_checkpoint):
+    def candidate_mode(self):
+        from vibearr_executor.client import ExecutorUnavailable
+
+        try:
+            engine = self.native_engine()
+            engine.preflight.select_candidate_mode(engine.executor.capabilities())
+            return engine.preflight.manual_only
+        except (ExecutorUnavailable, ImportError, OSError, ValueError):
+            return None
+
+    def claim_ready(self):
+        return self.native_engine().preflight.claim_ready()
+
+    def settle_preflight(self, configuration, state, *, dispatch_checkpoint, **scope):
         data = state["native_preflight"]
         if any(entry.get("pending") for entry in data.get("accounts", {}).values()):
             self.native_engine().preflight.settle_pending(
-                data, state, configuration, dispatch_checkpoint=dispatch_checkpoint
+                data,
+                state,
+                configuration,
+                dispatch_checkpoint=dispatch_checkpoint,
+                **scope,
             )
 
     def suspend_owned(self, state, *, ownership_lost=False):

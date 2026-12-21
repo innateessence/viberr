@@ -110,13 +110,30 @@ class OperationsBrowserTests(unittest.TestCase):
                 self.screenshot(f"token-budget-error-{device}.png")
                 self.visit("/coding-runners/")
                 self.page.get_by_role("link", name="Subscription example").click()
-                expect(self.page.locator("#id_runner-tasks_per_window")).to_have_value(
-                    "6"
-                )
+                expect(self.page.get_by_label("Tasks per turn")).to_have_value("6")
+                expect(self.page.locator("#id_runner-identity")).to_have_count(0)
                 expect(self.page.locator("#id_runner-token_budget")).to_have_count(0)
                 expect(
                     self.page.locator("#id_runner-schedule option:checked")
                 ).to_have_text("Weekday mornings")
+
+    def test_code_runner_priority_persists_and_restores_keyboard_focus(self):
+        self.visit("/coding-runners/")
+        rows = self.page.get_by_role("list", name="Runners in priority order")
+        names = rows.locator(".runner-edit-link").all_text_contents()
+        first, second, *rest = names
+        down = rows.get_by_role("button", name=f"Move {first} down", exact=True)
+        down.focus()
+        self.page.keyboard.press("Enter")
+        expect(rows.locator(".runner-edit-link")).to_have_text([second, first, *rest])
+        expect(self.page.get_by_role("status")).to_contain_text("Priority order saved")
+        self.page.reload()
+        expect(rows.locator(".runner-edit-link")).to_have_text([second, first, *rest])
+        up = rows.get_by_role("button", name=f"Move {first} up", exact=True)
+        up.focus()
+        self.page.keyboard.press("Enter")
+        expect(rows.locator(".runner-edit-link")).to_have_text(names)
+        expect(down).to_be_focused()
 
     def test_queue_status_navigation_preserves_filters_and_clear_keeps_status(self):
         self.visit("/queue/?q=queue&priority=high&status=queued")

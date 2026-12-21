@@ -42,7 +42,11 @@ from vibearr_runner.review_contract import git_sha
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 
-from .configuration import configuration_document, configuration_for_settings
+from .configuration import (
+    configuration_for_settings,
+    shared_configuration,
+    validate_machine_profile,
+)
 from .models import Run, RunEvidence, RunnerIdentity, RunnerSettings
 from .services import (
     ISSUE_FILING_DISPATCH,
@@ -73,7 +77,6 @@ GATE_WAIT_REASONS = (
     (("release_disabled",), "Execution is disabled pending release qualification."),
     (("paused",), "Processing is paused."),
     (("outside_window",), "Outside the processing schedule."),
-    (("window_limit",), "Task limit reached for this processing window."),
     (("capacity",), "Waiting for runner capacity."),
     (
         ("usage_conflict",),
@@ -126,7 +129,7 @@ def analysis_queue_project_ids():
     return set()
 
 
-def queue_project_access() -> dict[str, set[int]]:
+def queue_project_access(*, followup_configurations=None) -> dict[str, set[int]]:
     project_ids: dict[str, set[int]] = {
         "approved": set(),
         "native": set(),
@@ -137,11 +140,12 @@ def queue_project_access() -> dict[str, set[int]]:
         return project_ids
     profiles = RunnerSettings.objects.filter(
         enabled=True, identity__enabled=True
-    ).select_related("identity")
+    ).select_related("identity", "schedule")
     for profile in profiles:
         try:
+            validate_machine_profile(profile)
             document = configuration_for_settings(profile, read_only=True)
-        except PolicyError:
+        except (PolicyError, ValidationError):
             continue
         for project in document["projects"]:
             project_id = project["project_id"]
@@ -149,6 +153,14 @@ def queue_project_access() -> dict[str, set[int]]:
                 project_ids["approved"].add(project_id)
             if project["native_dispatch_available"] and not project["errors"]:
                 project_ids["native"].add(project_id)
+                if (
+                    followup_configurations is not None
+                    and project["publish_prs"]
+                    and not profile.paused
+                ):
+                    followup_configurations.setdefault(project_id, []).append(
+                        {**project, "credential_references": document["credentials"]}
+                    )
             if project["review_dispatch_available"]:
                 project_ids["review"].add(project_id)
             if project["analysis_dispatch_available"]:
@@ -156,14 +168,18 @@ def queue_project_access() -> dict[str, set[int]]:
     return project_ids
 
 
-def eligible_queue_items(project_access=None):
+def eligible_queue_items(project_access=None, *, followup_configurations=None):
     if project_access is None:
-        project_access = queue_project_access()
+        followup_configurations = {}
+        project_access = queue_project_access(
+            followup_configurations=followup_configurations
+        )
     return claimable_items(
         native=True,
         project_ids=project_access["native"],
         review_project_ids=project_access["review"],
         analysis_project_ids=project_access["analysis"],
+        followup_configurations=followup_configurations,
     )
 
 
@@ -208,14 +224,24 @@ def gate_wait_reason(runner, *, run_id=None):
         return ""
 
     try:
-        saved = getattr(runner, "configuration", None)
-        if saved is None:
-            saved = RunnerSettings.objects.filter(pk=1).first()
-        if saved is None:
-            return ""
-        current = configuration_for_settings(saved, read_only=True)
+        current = shared_configuration(runner, read_only=True)
     except PolicyError:
         return ""
+    profiles = [entry for entry in current["profiles"] if entry["global"]["enabled"]]
+    if run_id is not None:
+        profile_id = (
+            Run.objects.filter(pk=run_id, runner=runner)
+            .values_list("configuration_snapshot__runner_configuration_id", flat=True)
+            .first()
+        )
+        profiles = [
+            entry
+            for entry in profiles
+            if entry["runner_configuration_id"] == profile_id
+        ]
+    if len(profiles) != 1:
+        return ""
+    current = profiles[0]
     controls = current["global"]
     if (
         not controls["enabled"]
@@ -239,13 +265,12 @@ def gate_wait_reason(runner, *, run_id=None):
 
 def queued_gate_wait_reason(*, no_runners=""):
     configured = Q(configuration__enabled=True)
-    if RunnerSettings.objects.filter(pk=1, enabled=True).exists():
-        configured |= Q(configuration__isnull=True)
     runners = (
         RunnerIdentity.objects.filter(configured, enabled=True)
         .select_related("gate_evidence")
         .only("enabled", "gate_evidence__report", "gate_evidence__checked_at")
         .order_by("pk")
+        .distinct()
     )
     reasons = set()
     for runner in runners:
@@ -1071,7 +1096,7 @@ def activity_usage_fresh(reading, checked, now):
     return start <= checked or now < start
 
 
-def activity_gate_readings(report, current_accounts, revision, latest_checked, now):
+def activity_gate_readings(report, current_accounts, revisions, latest_checked, now):
     readings = []
     for entry in activity_usage_entries(report):
         reading = entry["reading"]
@@ -1079,7 +1104,9 @@ def activity_gate_readings(report, current_accounts, revision, latest_checked, n
             "drain_at_hours"
         ):
             continue
-        if entry["configuration_revision"] != revision:
+        if entry["configuration_revision"] not in revisions.get(
+            gate_account_key(reading), ()
+        ):
             continue
         checked = gate_timestamp(entry.get("checked_at"))
         if (
@@ -1092,6 +1119,15 @@ def activity_gate_readings(report, current_accounts, revision, latest_checked, n
     return readings
 
 
+def gate_account_revisions(configuration):
+    revisions = {}
+    for document in [configuration, *configuration.get("profiles", [])]:
+        for account in document.get("accounts", []):
+            key = (account["backend"], account["credential_id"])
+            revisions.setdefault(key, set()).add(document["revision"])
+    return revisions
+
+
 def present_gates(entries, configuration=None, *, for_activity=False):
     result = []
     now = timezone.now()
@@ -1100,7 +1136,7 @@ def present_gates(entries, configuration=None, *, for_activity=False):
             current = (
                 configuration
                 if configuration is not None
-                else configuration_document(entry.runner)
+                else shared_configuration(entry.runner, for_reports=True)
             )
         except PolicyError:
             continue
@@ -1114,9 +1150,11 @@ def present_gates(entries, configuration=None, *, for_activity=False):
         safe.presentation_error = error
         next_check = gate_timestamp(entry.report.get("next_check_at"))
         safe.stale = next_check is None or next_check <= now
-        safe.configuration_changed = (
-            entry.report["configuration_revision"] != current["revision"]
-        )
+        revisions = gate_account_revisions(current)
+        safe.configuration_changed = entry.report["configuration_revision"] not in {
+            current["revision"],
+            *(profile["revision"] for profile in current.get("profiles", [])),
+        }
         current_accounts = {
             (account["backend"], account["credential_id"]): account.get("token_budget")
             or {}
@@ -1128,7 +1166,8 @@ def present_gates(entries, configuration=None, *, for_activity=False):
             usage_entries = activity_usage_entries(entry.report)
             raw_readings = [row["reading"] for row in usage_entries]
             matching = any(
-                row["configuration_revision"] == current["revision"]
+                row["configuration_revision"]
+                in revisions.get(gate_account_key(row["reading"]), ())
                 and current_accounts.get(gate_account_key(row["reading"]), {}).get(
                     "drain_at_hours"
                 )
@@ -1137,7 +1176,7 @@ def present_gates(entries, configuration=None, *, for_activity=False):
             safe.activity_readings = activity_gate_readings(
                 safe.report,
                 current_accounts,
-                current["revision"],
+                revisions,
                 entry.checked_at,
                 now,
             )

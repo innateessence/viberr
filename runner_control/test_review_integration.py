@@ -507,17 +507,18 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
             if path.endswith("/runs/claim/")
         ]
         self.assertEqual(len(claim_requests), 1)
-        self.assertEqual(claim_requests[0]["project_ids"], [])
-        self.assertEqual(claim_requests[0]["review_project_ids"], [self.project.pk])
+        self.assertEqual(claim_requests[0]["item_id"], item.pk)
+        self.assertEqual(claim_requests[0]["profile_id"], self.settings.pk)
         candidate_queries = [
             query
             for _, path, _, query in self.requests
             if path.endswith("/candidates/")
         ]
         self.assertTrue(candidate_queries)
+        manual_only = "true" if claim_requests[0].get("manual_only") else "false"
         self.assertTrue(
             all(
-                query and query.get("include_reviews") == "true"
+                query and query.get("manual_only") == manual_only
                 for query in candidate_queries
             )
         )
@@ -943,8 +944,8 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.assert_failed_private_review(run, expected_starts=1)
 
     def test_changed_base_after_model_start_blocks_report(self):
-        self.settings.tasks_per_window = 2
-        self.settings.save(update_fields=["tasks_per_window"])
+        self.settings.tasks_per_turn = 2
+        self.settings.save(update_fields=["tasks_per_turn"])
         item = self.discover()
 
         def replace_base():
@@ -979,8 +980,8 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.verify_no_coding(replacement)
 
     def test_github_outage_before_start_expires_claim_and_releases_slot(self):
-        self.settings.tasks_per_window = 2
-        self.settings.save(update_fields=["tasks_per_window"])
+        self.settings.tasks_per_turn = 2
+        self.settings.save(update_fields=["tasks_per_turn"])
         item = self.discover()
 
         def disconnect_after_bundle(method, path, payload):

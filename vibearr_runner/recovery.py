@@ -13,6 +13,20 @@ class ReconciliationRequired(JournalError):
     pass
 
 
+def verify_claim_identity(saved, current):
+    if any(
+        saved.get(key) != current.get(key)
+        for key in (
+            "id",
+            "item_id",
+            "created_at",
+            "configuration_revision",
+            "configuration_snapshot",
+        )
+    ):
+        raise ReconciliationRequired("Owned claim identity or configuration changed.")
+
+
 class DurableClient:
     def __init__(self, client, journal: Journal, state: dict[str, Any]):
         self.client, self.journal, self.state = client, journal, state
@@ -153,54 +167,8 @@ class RecoveryCoordinator:
                     raise ReconciliationRequired(
                         "Remote owned work conflicts with the pending claim."
                     ) from None
-                from .backend_registry import BackendRegistry
-
-                self.check_shutdown()
-                configuration = self.client.configuration()
-                scoped = configuration.get("schema_version") == 2
-                if scoped and configuration["revision"] != operation["payload"].get(
-                    "configuration_revision"
-                ):
-                    self.seal_pending_claim(state, run_id, configuration["revision"])
-                    return state.get("run")
-                accounts = (
-                    [*configuration["accounts"], *pending_claim.get("accounts", [])]
-                    if pending_claim
-                    else configuration["accounts"]
-                )
-                selected = (
-                    pending_claim.get("accounts", [])
-                    if scoped and pending_claim
-                    else None
-                )
-                adapters = BackendRegistry(queue_client=self.client).usage_adapters(
-                    accounts
-                )
-                for key, adapter in adapters.items():
-                    self.gates.adapters.setdefault(key, adapter)
-                from .controller import processing_configuration
-
-                decision = self.gates.evaluate(
-                    processing_configuration(configuration),
-                    state,
-                    checkpoint="claim",
-                    retry_claim_id=run_id,
-                    selected_accounts=selected,
-                )
-                self.check_shutdown()
-                self.client.gate_report(decision.report_data())
-                if not decision.allowed or not self.gates.current(decision):
-                    if scoped:
-                        self.seal_pending_claim(
-                            state, run_id, configuration["revision"]
-                        )
-                        return state.get("run")
-                    raise ReconciliationRequired(
-                        "Pending claim retry is blocked by current processing gates."
-                    ) from None
-                result = self.request(
-                    "POST", "/api/v1/runner/runs/claim/", operation["payload"]
-                )
+                self.seal_pending_claim(state, run_id)
+                return state.get("run")
             self.accept_claim(state, result)
             local = state.get("run")
         if remote_id and (not local or local["run"]["id"] != remote_id):
@@ -213,6 +181,7 @@ class RecoveryCoordinator:
             return None
         run_id = local["run"]["id"]
         remote = self.remote_run(run_id)
+        verify_claim_identity(local["run"], remote["run"])
         if remote["run"]["state"] == "obsolete":
             from .controller import OwnershipLost
 
@@ -248,15 +217,9 @@ class RecoveryCoordinator:
         self.journal.save(state)
         return remote
 
-    def seal_pending_claim(self, state, run_id, revision):
+    def seal_pending_claim(self, state, run_id):
         # Lock and settle the original ID without letting this recovery request select work.
-        payload = {
-            "run_id": run_id,
-            "configuration_revision": revision,
-            "project_ids": [],
-            "review_project_ids": [],
-            "analysis_project_ids": [],
-        }
+        payload = {"run_id": run_id, "settle_empty": True}
         try:
             result = self.request("POST", "/api/v1/runner/runs/claim/", payload)
         except ConflictError:
@@ -273,16 +236,47 @@ class RecoveryCoordinator:
 
         run = result["run"]
         run_id = run["id"]
+        operation = state.get("operation") or {}
+        pending = state["gates"].get("pending_claim") or {}
+        if (operation or pending) and run_id != (operation or pending)["run_id"]:
+            raise ReconciliationRequired(
+                "Claim response differs from the original run identity."
+            )
         if run["state"] == "active":
+            expected = operation.get("payload", {})
+            snapshot = run.get("configuration_snapshot", {})
+            account = effective_account(snapshot.get("effective", {}))
+            if "profile_id" in expected:
+                from .gates import account_key
+
+                if (
+                    type(run.get("item_id")) is not int
+                    or run["item_id"] != expected["item_id"]
+                    or type(snapshot.get("runner_configuration_id")) is not int
+                    or snapshot.get("runner_configuration_id") != expected["profile_id"]
+                    or snapshot.get("turn")
+                    != ("drain" if expected["drain"] else "ordinary")
+                    or pending
+                    and (
+                        snapshot.get("revision")
+                        != pending.get("configuration_revision")
+                        or account is None
+                        or not any(
+                            account_key(value) == account_key(account)
+                            for value in pending["accounts"]
+                        )
+                    )
+                ):
+                    raise ReconciliationRequired(
+                        "Claim response differs from the selected item, profile or account."
+                    )
             if not result.get("item", {}).get("claim_token"):
                 result = self.request(
                     "POST", f"/api/v1/runner/runs/{run_id}/claim/", {}
                 )
+                verify_claim_identity(run, result["run"])
             state["run"] = result
             state["remote_active_run_id"] = run_id
-            account = effective_account(
-                run.get("configuration_snapshot", {}).get("effective", {})
-            )
             self.gates.record_claim(state, run_id, account)
         elif run["state"] == "empty":
             pending = state["gates"].get("pending_claim")

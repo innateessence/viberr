@@ -54,12 +54,12 @@
     <div class="project-access-runner">
       <label class="checkbox-label" for="{{ selection.id_for_label }}">
         {{ selection.tag }}
-        <span>{{ runner.name }}{% if runner.identity_name %} · {{ runner.identity_name }}{% endif %}</span>
+        <span>{{ runner.name }}</span>
       </label>
       {% if not access_error %}
         {% if not runner.repository_unverified %}
         <p class="field-hint">
-          {% if runner.subscription_unverified %}Verify the subscription login in <a href="{% url 'credential_list' %}">Connections</a> before allowing source access.{% elif runner.approved %}Source access allowed{% elif runner.previously_allowed %}Source access changed. Review required.{% elif not runner.available %}Configure an assigned identity, account and GitHub source credential to allow this profile.{% else %}Source access off{% endif %}
+          {% if runner.subscription_unverified %}Verify the subscription login in <a href="{% url 'credential_list' %}">Connections</a> before allowing source access.{% elif runner.approved %}Source access allowed{% elif runner.previously_allowed %}Source access changed. Review required.{% elif not runner.available %}Check the profile’s account, GitHub source connection and <a href="{% url 'runner_system' %}">Health</a> to allow this profile.{% else %}Source access off{% endif %}
           {% if runner.approved and not runner.publication_approved and runner.publication_name %} · Publication approval required{% endif %}
           {% if not runner.enabled %} · Runner disabled{% elif runner.paused %} · Runner paused{% endif %}
         </p>

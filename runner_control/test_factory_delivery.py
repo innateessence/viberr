@@ -25,7 +25,7 @@ from work_queue.test_selection import source_issue
 from .deletion import delete_project
 from .factory_delivery import validate_factory_workspace
 from .models import Run
-from .native_services import candidates
+from .shared_selection import candidates
 from .publication_observations import (
     claim_observation,
     finish_observation,
@@ -40,9 +40,8 @@ from .retention import acknowledge, purge_run
 from .secrets import secret_document
 from .services import RunConflict, claim_run, finish_run
 from .settings_models import ProjectRunnerSettings, RunnerSettings
-from .configuration import configuration_document
 from .test_native_protocol import NativeProtocolMixin
-from .test_support import approve_test_project
+from .test_support import approve_test_project, claim_hints
 
 
 class Provider(MergeGitHub):
@@ -264,7 +263,7 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
         next_run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         self.assertEqual(next_run.item_id, independent.pk)
         self.assertEqual(next_run.state, Run.State.ACTIVE)
@@ -289,14 +288,18 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
             self.client.get(reverse("index")), "open pull request limit (1)"
         )
         result = candidates(self.runner)
-        self.assertEqual(result["project_ids"], [other.pk])
+        self.assertEqual([row["project_id"] for row in result["items"]], [other.pk])
         self.assertEqual(
-            candidates(self.runner, manual_only=True)["project_ids"], [other.pk]
+            [
+                row["project_id"]
+                for row in candidates(self.runner, manual_only=True)["items"]
+            ],
+            [other.pk],
         )
         run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=result["configuration_revision"],
+            **claim_hints(self.runner),
         )
         self.assertEqual(run.item_id, independent.pk)
         self.assertEqual(claim_next(source=QueueItem.Source.MANUAL).pk, manual.pk)
@@ -317,7 +320,9 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
         self.assertEqual(outstanding_pull_numbers({123}), {123: {9}})
         self.assertIn("open pull request limit", capacity_wait_reason(replacement))
         enqueue_item(project=replacement, title="Replacement work")
-        self.assertEqual(candidates(self.runner)["project_ids"], [])
+        self.assertEqual(
+            [row["project_id"] for row in candidates(self.runner)["items"]], []
+        )
         self.assertIsNone(replacement.github_repository_id)
 
     def test_verified_replacement_grant_observes_after_project_deletion_and_rename(
@@ -708,7 +713,7 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         other.refresh_from_db()
         from .services import record_evidence

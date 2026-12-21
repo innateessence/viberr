@@ -76,9 +76,14 @@ class AnalysisFixture(ReviewClaimFixture):
         self.project.refresh_from_db()
 
     def claim_analysis(self, *, expected_state=Run.State.ACTIVE, **selectors):
-        response = self.configured_review_claim(
-            review_project_ids=[], analysis_project_ids=[self.project.pk], **selectors
-        )
+        if expected_state == Run.State.ACTIVE:
+            item = QueueItem.objects.get(
+                project=self.project,
+                source=QueueItem.Source.ANALYSIS,
+                status=QueueItem.Status.QUEUED,
+            )
+            selectors = {"item_id": item.pk, **selectors}
+        response = self.configured_review_claim(**selectors)
         self.assertEqual(response.status_code, 200, response.content)
         run = Run.objects.get(pk=response.json()["run"]["id"])
         self.assertEqual(run.state, expected_state, response.content)
@@ -122,33 +127,28 @@ class AnalysisClaimTests(AnalysisFixture, TestCase):
         self.assertEqual(self.grant(run, "repository").status_code, 400)
 
     def test_scan_is_explicit_and_coding_keeps_its_own_authority(self):
-        enqueue_item(project=self.project, title="Existing manual task")
-        legacy = self.candidates(include_reviews="true")
-        self.assertEqual(legacy["project_ids"], [])
-        self.assertEqual(legacy["review_project_ids"], [])
-        self.assertNotIn("analysis_project_ids", legacy)
-        self.assertEqual(
-            self.candidates(include_analysis="true", manual_only="true")[
-                "analysis_project_ids"
-            ],
-            [self.project.pk],
-        )
+        manual = enqueue_item(project=self.project, title="Existing manual task")
+        for ready in (self.candidates(), self.candidates(manual_only="true")):
+            [candidate] = ready["items"]
+            self.assertEqual(
+                (candidate["workflow"], candidate["project_id"]),
+                ("analysis", self.project.pk),
+            )
         for fields in (
             {"analysis_project_ids": [self.project.pk], "project_ids": None},
             {"analysis_project_ids": [True]},
             {"analysis_project_ids": [self.project.pk, self.project.pk]},
         ):
             self.assertEqual(self.configured_review_claim(**fields).status_code, 400)
-        self.assertEqual(
-            self.configured_review_claim(
-                project_ids=[self.project.pk], review_project_ids=[]
-            ).json()["run"]["state"],
-            Run.State.EMPTY,
-        )
+        response = self.configured_review_claim(settle_empty=True)
+        self.assertEqual(response.json()["run"]["state"], Run.State.EMPTY)
         approve_test_project(self.project, self.settings, publish_prs=True)
-        ready = self.candidates(include_analysis="true")
-        self.assertEqual(ready["project_ids"], [self.project.pk])
-        self.assertEqual(ready["analysis_project_ids"], [self.project.pk])
+        ready = self.candidates()["items"]
+        self.assertEqual(
+            {(row["workflow"], row["project_id"]) for row in ready},
+            {("native", self.project.pk), ("analysis", self.project.pk)},
+        )
+        self.assertIn(manual.pk, [row["item_id"] for row in ready])
 
         run = self.claim_analysis(manual_only=True)
         self.assertEqual(run.state, Run.State.ACTIVE)
@@ -186,7 +186,12 @@ class AnalysisClaimTests(AnalysisFixture, TestCase):
         self.project.analyze_project = False
         self.project.save(update_fields=["analyze_project", "validation_profile"])
         self.assertEqual(
-            self.candidates(include_analysis="true")["analysis_project_ids"], []
+            [
+                row
+                for row in self.candidates()["items"]
+                if row["workflow"] == "analysis"
+            ],
+            [],
         )
         self.claim_analysis(expected_state=Run.State.EMPTY)
 
@@ -197,7 +202,12 @@ class AnalysisClaimTests(AnalysisFixture, TestCase):
         self.project.save(update_fields=["monitored"])
         self.assertTrue(self.project.sync_analysis_failed)
         self.assertEqual(
-            self.candidates(include_analysis="true")["analysis_project_ids"], []
+            [
+                row
+                for row in self.candidates()["items"]
+                if row["workflow"] == "analysis"
+            ],
+            [],
         )
         self.claim_analysis(expected_state=Run.State.EMPTY)
         self.reconcile_scan()

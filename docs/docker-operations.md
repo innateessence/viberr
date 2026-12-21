@@ -271,6 +271,25 @@ becomes **Monitored** and **Fix issues**, both carrying its previous value.
 On upgrade from the baseline, PR reviews, analysis and their optional GitHub
 posting switches start off.
 
+The shared-runner upgrade disables profile processing. It retains saved
+schedules, existing assignments, grants and approvals. **Tasks per turn**
+starts blank, which allows unlimited work while a profile is eligible. Review
+priority and choose turn sizes before resuming. A lone previously assigned
+profile starts first in the list. Unassigned and disabled profiles stay dormant.
+
+If legacy profiles are assigned to several identities, review each affected
+profile. Reconcile pending work with the original controller before retiring
+its identity. When only the intended enrolled Docker identity is enabled, an
+operator can explicitly assign an existing disabled profile to it.
+
+```sh
+docker compose run --rm app python manage.py provision_runner <enrolled-name> --assign-profile <profile-id>
+```
+
+This keeps the profile disabled and leaves historical evidence and its original
+grants intact. Confirm affected project access and the intended preflight grants
+for the enrolled identity before enabling the reassigned profile.
+
 Before upgrading, drain while the trusted controller is running. Wait for
 confirmed idle state before stopping services and taking a quiesced backup.
 

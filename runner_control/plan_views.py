@@ -13,7 +13,7 @@ from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available
 
 from .models import Run, RunRetention, RunnerHealth
-from .configuration import configuration_document
+from .configuration import configuration_document, shared_configuration
 from .gate_models import RunnerGateEvidence
 from .plan_api import document_data
 from .plan_presentation import (
@@ -190,7 +190,9 @@ def system(request):
     reports = present_gates(RunnerGateEvidence.objects.select_related("runner"))
     health = [
         present_global_record(
-            entry, configuration_document(entry.runner), run=report_run(entry)
+            entry,
+            shared_configuration(entry.runner, for_reports=True),
+            run=report_run(entry),
         )
         for entry in RunnerHealth.objects.select_related("runner")
     ]

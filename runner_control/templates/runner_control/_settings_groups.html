@@ -4,7 +4,7 @@
 {% include "runner_control/_field.html" with field=runner_form.schedule %}
 <p class="field-hint"><a href="{% url 'runner_schedule_list' %}">Manage schedules</a></p>
 {% include "runner_control/_field.html" with field=runner_form.polling_interval_seconds %}
-{% include "runner_control/_field.html" with field=runner_form.tasks_per_window %}
+{% include "runner_control/_field.html" with field=runner_form.tasks_per_turn %}
 </fieldset>
 <fieldset class="settings-group" id="backends"><legend>Coding backend</legend>
 {% include "runner_control/_field.html" with field=runner_form.implementation_backend %}

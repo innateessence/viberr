@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ProjectMode, ValidationChecks
-from runner_control.configuration import configuration_document
+from runner_control.configuration import shared_configuration
 from runner_control.gate_models import RunnerGateEvidence
 from runner_control.models import RunnerIdentity
 from runner_control.test_support import approve_test_project, provision_test_profile
@@ -102,7 +102,9 @@ class ReviewDisplayTests(TestCase):
                 "reasons": ["outside_window"],
                 "run_id": None,
                 "checkpoint": "claim",
-                "configuration_revision": configuration_document(runner)["revision"],
+                "configuration_revision": shared_configuration(runner)["profiles"][0][
+                    "revision"
+                ],
                 "checked_at": checked.isoformat(),
                 "next_check_at": (checked + timedelta(seconds=60)).isoformat(),
             },

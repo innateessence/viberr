@@ -10,11 +10,11 @@ from unittest.mock import patch
 
 from .client import AmbiguousRequest, NotFoundError
 from .controller import Controller
-from .gates import GateEvaluator
+from .gates import GateEvaluator, UsageReading
 from .journal import ControllerLocked, Journal
 from .processes import ProcessTracker, current_tracker, popen, reaped, group_alive
 from .recovery import DurableClient, RecoveryCoordinator, ReconciliationRequired
-from .test_gates import CONFIG, NOW, FakeUsage
+from .test_gates import CONFIG, NOW
 from .backend_registry import BackendRegistry
 from .gates import UsageWindow
 
@@ -38,7 +38,11 @@ class Queue:
                 else self.results[operation]
             )
         if path.endswith("/runs/claim/"):
-            if self.claim_response is None:
+            if payload.get("settle_empty") and self.claim_response is None:
+                self.claim_response = {
+                    "run": {"id": payload["run_id"], "state": "empty"}
+                }
+            elif self.claim_response is None:
                 self.claim_response = {
                     "run": {"id": payload["run_id"], "state": "active"},
                     "item": {"claim_token": "claim"},
@@ -137,13 +141,7 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
                 self.assertEqual(self.journal.load()["operation"], original)
                 self.assertEqual(
                     payload,
-                    {
-                        "run_id": self.run_id,
-                        "configuration_revision": "test",
-                        "project_ids": [],
-                        "review_project_ids": [],
-                        "analysis_project_ids": [],
-                    },
+                    {"run_id": self.run_id, "settle_empty": True},
                 )
                 self.client.claim_response = {
                     "run": {"id": self.run_id, "state": "active"},
@@ -166,40 +164,53 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         [(_, _, payload)] = self.client.calls
         self.assertEqual(
             payload,
-            {
-                "run_id": self.run_id,
-                "configuration_revision": "updated",
-                "project_ids": [],
-                "review_project_ids": [],
-                "analysis_project_ids": [],
-            },
+            {"run_id": self.run_id, "settle_empty": True},
         )
         self.assertNotIn("run", self.state)
         self.assertEqual(self.state["gates"]["counts"], {})
         self.assertIsNone(self.state["gates"]["pending_claim"])
 
-    def test_loss_before_claim_reconciles_absence_then_claims_original_uuid(self):
+    def test_loss_before_claim_seals_absent_original_uuid(self):
         self.pending_claim()
         self.recovery.reconcile(self.state)
-        self.assertEqual(self.state["run"]["run"]["id"], self.run_id)
+        self.assertNotIn("run", self.state)
         claims = [
             call for call in self.client.calls if call[1].endswith("/runs/claim/")
         ]
-        self.assertEqual(len(claims), 1)
-        self.assertEqual(sum(self.state["gates"]["counts"].values()), 1)
+        self.assertEqual(
+            claims,
+            [
+                (
+                    "POST",
+                    "/api/v1/runner/runs/claim/",
+                    {"run_id": self.run_id, "settle_empty": True},
+                )
+            ],
+        )
+        self.assertEqual(self.state["gates"]["counts"], {})
 
     def test_no_claim_is_sent_when_weekly_drain_ends_while_persisting_intent(self):
-        config = self.client.configuration_document
+        from .test_shared_dispatch import (
+            ReadyLifecycle,
+            SharedQueue,
+            candidate,
+            profile,
+        )
+        from .test_subscription_gates import BoundUsage
+
+        config = profile(1, "codex", 1, 1)
+        queue = SharedQueue([config], [candidate(71, 1, [1], drain=[1])])
         now = NOW
         reset = NOW + timedelta(seconds=1)
         self.gates.clock = lambda: now
-        self.gates.adapters[("fake", 1)] = FakeUsage(
+        usage = BoundUsage(
+            "f" * 64,
             [
                 UsageWindow("weekly", 20, now, reset),
                 UsageWindow("five_hour", 70, now, now + timedelta(hours=1)),
-            ]
+            ],
         )
-        config["global"]["token_budget"] = {
+        config["accounts"][0]["token_budget"] = {
             "id": 1,
             "name": "Weekly reserve",
             "weekly_remaining_percent": 40,
@@ -208,12 +219,11 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
             "drain_remaining_percent": 5,
         }
         controller = Controller(
-            self.client,
+            queue,
             self.journal,
             gates=self.gates,
-            lifecycle_factory=lambda *args, **kwargs: SimpleNamespace(
-                ready=lambda config: True
-            ),
+            backends=BackendRegistry({"codex": lambda: usage}),
+            lifecycle_factory=lambda *_, **__: ReadyLifecycle(),
         )
         prepare = self.journal.prepare
 
@@ -223,127 +233,15 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
             now = reset
 
         with patch.object(self.journal, "prepare", side_effect=slow_prepare) as intent:
-            self.assertEqual(controller.cycle(self.state, config), "wait")
+            self.assertEqual(
+                controller.cycle(self.state, queue.configuration()), "wait"
+            )
         intent.assert_called_once()
-        self.assertFalse(
-            any(path.endswith("/runs/claim/") for _, path, _ in self.client.calls)
-        )
+        self.assertEqual(queue.claims, [])
         recovered = self.journal.load()
         self.assertIsNone(recovered["operation"])
         self.assertIsNone(recovered["gates"]["pending_claim"])
         self.assertEqual(recovered["gates"]["counts"], {})
-
-    def test_uncommitted_claim_is_not_replayed_when_current_controls_close(self):
-        self.pending_claim()
-        original = copy.deepcopy(self.state["operation"])
-        self.client.configuration_document["global"]["paused"] = True
-        with self.assertRaisesRegex(ReconciliationRequired, "processing gates"):
-            self.recovery.reconcile(self.state)
-        self.assertEqual(self.state["operation"], original)
-        self.assertEqual(self.state["gates"]["pending_claim"]["run_id"], self.run_id)
-        self.assertEqual(self.client.calls, [])
-        self.assertEqual(self.state["gates"]["counts"], {})
-
-    def test_uncommitted_claim_cannot_retry_outside_current_schedule(self):
-        self.pending_claim()
-        self.client.configuration_document["global"].update(
-            schedule_mode="windows", windows=[]
-        )
-        with self.assertRaisesRegex(ReconciliationRequired, "processing gates"):
-            self.recovery.reconcile(self.state)
-        self.assertIn("outside_window", self.state["gates"]["checkpoint"]["reasons"])
-        self.assertEqual(self.client.calls, [])
-
-    def test_uncommitted_claim_cannot_retry_after_weekly_drain_expires(self):
-        self.pending_claim()
-        now = NOW
-        reset = now + timedelta(seconds=1)
-        self.gates.clock = lambda: now
-        self.gates.adapters[("fake", 1)] = FakeUsage(
-            [
-                UsageWindow("weekly", 20, now, reset),
-                UsageWindow("five_hour", 70, now, now + timedelta(hours=1)),
-            ]
-        )
-        self.client.configuration_document["global"]["token_budget"] = {
-            "id": 1,
-            "name": "Weekly reserve",
-            "weekly_remaining_percent": 40,
-            "five_hour_remaining_percent": 0,
-            "drain_at_hours": 24,
-            "drain_remaining_percent": 5,
-        }
-
-        def delayed_report(report):
-            nonlocal now
-            self.assertTrue(report["allowed"])
-            now = reset
-
-        with patch.object(self.client, "gate_report", side_effect=delayed_report):
-            with self.assertRaisesRegex(ReconciliationRequired, "processing gates"):
-                self.recovery.reconcile(self.state)
-        self.assertEqual(self.client.calls, [])
-        self.assertEqual(self.state["gates"]["pending_claim"]["run_id"], self.run_id)
-
-    def test_uncommitted_claim_requires_current_and_original_account_usage(self):
-        from .gates import UsageReading, UsageWindow
-
-        self.pending_claim()
-        original_account = {"backend": "original", "credential_id": 99}
-        self.state["gates"]["pending_claim"]["accounts"] = [original_account]
-        self.client.configuration_document["global"]["reserve_enabled"] = True
-
-        class Available:
-            def read_usage(self, account, now):
-                return UsageReading(True, (UsageWindow("quota", 100, now),))
-
-        for account in CONFIG["accounts"]:
-            self.gates.adapters[(account["backend"], account["credential_id"])] = (
-                Available()
-            )
-        with self.assertRaisesRegex(ReconciliationRequired, "processing gates"):
-            self.recovery.reconcile(self.state)
-        self.assertIn("usage_missing", self.state["gates"]["checkpoint"]["reasons"])
-        self.assertEqual(self.client.calls, [])
-
-    def test_pending_claim_cannot_read_usage_after_its_grant_is_revoked(self):
-        try:
-            from .compact_connections import MediationClient
-        except ModuleNotFoundError as exc:
-            if exc.name != "vibearr_executor":
-                raise
-            self.skipTest(
-                "Install the native-runtime extra to exercise compact mediation."
-            )
-
-        self.pending_claim()
-        account = {"backend": "codex", "credential_id": 7}
-        self.state["gates"]["pending_claim"]["accounts"] = [account]
-        self.client.configuration_document["accounts"] = [account]
-        self.client.configuration_document["global"]["reserve_enabled"] = True
-        token = self.path / "mediation-token"
-        token.write_text("q" * 64)
-        with (
-            patch.dict(
-                "os.environ", {"VIBEARR_MEDIATION_CONTROLLER_TOKEN_FILE": str(token)}
-            ),
-            patch.object(
-                self.client,
-                "request",
-                side_effect=ValueError("Preflight access removed."),
-            ) as authorize,
-            patch.object(MediationClient, "request") as usage,
-        ):
-            with self.assertRaisesRegex(ReconciliationRequired, "processing gates"):
-                self.recovery.reconcile(self.state)
-        authorize.assert_called_once_with(
-            "POST",
-            "/api/v1/runner/secrets/",
-            {"scope": "preflight", "backend": "codex", "credential_id": 7},
-            timeout=3,
-        )
-        usage.assert_not_called()
-        self.assertIn("usage_unavailable", self.state["gates"]["checkpoint"]["reasons"])
 
     def test_retry_gate_cannot_ignore_a_different_pending_claim(self):
         from .journal import JournalError
@@ -354,17 +252,6 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
                 self.client.configuration(), self.state, retry_claim_id=str(uuid4())
             )
         self.assertEqual(self.state["operation"]["run_id"], self.run_id)
-
-    def test_paused_retry_can_resume_original_intent_and_count_once(self):
-        self.pending_claim()
-        original = copy.deepcopy(self.state["operation"])
-        self.client.configuration_document["global"]["paused"] = True
-        with self.assertRaises(ReconciliationRequired):
-            self.recovery.reconcile(self.state)
-        self.client.configuration_document["global"]["paused"] = False
-        self.recovery.reconcile(self.journal.load())
-        self.assertEqual(self.client.calls[-1][2], original["payload"])
-        self.assertEqual(sum(self.journal.load()["gates"]["counts"].values()), 1)
 
     def test_loss_after_claim_never_consumes_a_second_item(self):
         self.pending_claim()
@@ -438,10 +325,47 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         self.recovery.reconcile(self.journal.load())
         self.assertEqual(self.journal.load()["gates"]["counts"], original)
 
+    def owned_subscription(self):
+        from .test_runtime import shared_configuration
+        from .test_shared_dispatch import profile
+        from .test_subscription_gates import BoundUsage
+
+        configuration = profile(7, "codex", 1, 99)
+        self.client.configuration_document = shared_configuration(configuration)
+        usage = BoundUsage(
+            "f" * 64,
+            [
+                UsageWindow(window, 90, NOW, NOW + timedelta(hours=1))
+                for window in ("weekly", "five_hour")
+            ],
+        )
+        self.gates.adapters[("codex", 1)] = usage
+        decision = self.gates.evaluate(configuration, self.state)
+        self.gates.prepare_claim(self.state, self.run_id, decision)
+        self.client.remote = {
+            "run": {
+                "id": self.run_id,
+                "state": "active",
+                "configuration_snapshot": {
+                    "runner_configuration_id": 7,
+                    "effective": configuration["projects"][0]["effective"],
+                },
+            },
+            "item": {"claim_token": "claim"},
+        }
+        self.recovery.accept_claim(self.state, copy.deepcopy(self.client.remote))
+        usage.calls.clear()
+        return configuration, usage
+
     def test_global_pause_is_rechecked_before_owned_execution(self):
-        self.owned()
-        self.client.configuration_document["global"]["paused"] = True
-        controller = Controller(self.client, self.journal, gates=self.gates)
+        config, usage = self.owned_subscription()
+        config["global"]["paused"] = True
+        controller = Controller(
+            self.client,
+            self.journal,
+            gates=self.gates,
+            backends=BackendRegistry({"codex": lambda: usage}),
+        )
         controller.state = self.state
         self.assertFalse(controller.checkpoint())
         self.assertEqual(self.state["gates"]["checkpoint"]["reasons"], ["paused"])
@@ -453,34 +377,38 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         controller.state = self.state
         self.assertFalse(controller.checkpoint())
 
-    def test_restart_checks_usage_for_current_and_frozen_accounts(self):
-        self.owned()
-        configuration = self.client.configuration_document
-        configuration["accounts"] = [{"backend": "current", "credential_id": 2}]
-        configuration["global"]["token_budget"] = {
+    def test_restart_checks_only_the_frozen_account(self):
+        from .test_subscription_gates import BoundUsage
+
+        configuration, frozen = self.owned_subscription()
+        configuration["accounts"].append(
+            {"backend": "codex", "credential_id": 2, "subscription_verified": True}
+        )
+        configuration["accounts"][0]["token_budget"] = {
             "id": 1,
             "name": "Fixture budget",
             "weekly_remaining_percent": 40,
             "five_hour_remaining_percent": 30,
         }
-        current = FakeUsage(
-            [UsageWindow("weekly", 90, NOW), UsageWindow("five_hour", 90, NOW)]
+        frozen.reading = UsageReading(
+            True,
+            (
+                UsageWindow("weekly", 90, NOW, NOW + timedelta(hours=1)),
+                UsageWindow("five_hour", 30, NOW, NOW + timedelta(hours=1)),
+            ),
         )
-        frozen = FakeUsage(
-            [UsageWindow("weekly", 90, NOW), UsageWindow("five_hour", 30, NOW)]
-        )
+        current = BoundUsage("e" * 64, frozen.reading.windows)
+        adapters = {("codex", 1): frozen, ("codex", 2): current}
         controller = Controller(
             self.client,
             self.journal,
             gates=GateEvaluator(self.journal, clock=lambda: NOW),
-            backends=BackendRegistry(
-                {"current": lambda: current, "fake": lambda: frozen}
-            ),
+            backends=SimpleNamespace(usage_adapters=lambda _: adapters),
         )
         controller.state = self.journal.load()
         self.assertFalse(controller.checkpoint(checkpoint="model"))
         self.assertEqual([account["credential_id"] for account in frozen.calls], [1])
-        self.assertEqual([account["credential_id"] for account in current.calls], [2])
+        self.assertEqual(current.calls, [])
         self.assertEqual(
             controller.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
         )
@@ -500,12 +428,17 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         self.assertEqual(sum(controller.state["gates"]["counts"].values()), 1)
 
     def test_final_model_gate_rechecks_cancellation_after_usage_read(self):
-        self.owned()
+        _, usage = self.owned_subscription()
 
         def verify_authority():
             self.client.remote["run"]["cancellation_requested_at"] = "now"
 
-        controller = Controller(self.client, self.journal, gates=self.gates)
+        controller = Controller(
+            self.client,
+            self.journal,
+            gates=self.gates,
+            backends=BackendRegistry({"codex": lambda: usage}),
+        )
         controller.state = self.state
         self.assertFalse(
             controller.checkpoint(checkpoint="model", verify_authority=verify_authority)
@@ -513,23 +446,26 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         self.assertEqual(self.state["run"]["run"]["cancellation_requested_at"], "now")
 
     def test_slow_usage_failure_blocks_new_prompt_and_preserves_existing_prompt(self):
-        self.owned()
+        configuration, adapter = self.owned_subscription()
         now = NOW
-        configuration = self.client.configuration_document
-        configuration["global"].update(reserve_enabled=True, polling_interval_seconds=1)
+        configuration["global"]["polling_interval_seconds"] = 1
+        configuration["accounts"][0]["token_budget"] = {
+            "id": 1,
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 30,
+        }
 
-        def timeout(account, checked):
+        def timeout(account, checked, *, binding=None):
             nonlocal now
             now += timedelta(seconds=5)
             raise TimeoutError
 
-        adapter = FakeUsage()
         adapter.read_usage = timeout
         controller = Controller(
             self.client,
             self.journal,
             gates=GateEvaluator(self.journal, clock=lambda: now),
-            backends=BackendRegistry({"fake": lambda: adapter}),
+            backends=BackendRegistry({"codex": lambda: adapter}),
         )
         controller.state = self.state
         self.assertFalse(controller.checkpoint(checkpoint="model"))
@@ -551,23 +487,20 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         )
 
     def test_only_running_prompt_survives_a_concurrent_budget_only_edit(self):
-        self.owned()
-        configuration = self.client.configuration_document
+        configuration, adapter = self.owned_subscription()
         controls = configuration["global"]
+        account = configuration["accounts"][0]
         budget = {
             "id": 1,
             "name": "Fixture budget",
             "weekly_remaining_percent": 40,
             "five_hour_remaining_percent": 30,
         }
-        adapter = FakeUsage(
-            [UsageWindow("weekly", 90, NOW), UsageWindow("five_hour", 90, NOW)]
-        )
         controller = Controller(
             self.client,
             self.journal,
             gates=GateEvaluator(self.journal, clock=lambda: NOW),
-            backends=BackendRegistry({"fake": lambda: adapter}),
+            backends=BackendRegistry({"codex": lambda: adapter}),
         )
         controller.state = self.state
         for checkpoint, replacement_id, policy_change, allowed in (
@@ -582,13 +515,12 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
                 policy_change=policy_change,
             ):
                 configuration["revision"] = "before-read"
-                controls.update(
-                    token_budget=copy.deepcopy(budget), polling_interval_seconds=60
-                )
+                controls["polling_interval_seconds"] = 60
+                account["token_budget"] = copy.deepcopy(budget)
 
-                def read_usage(account, observed):
+                def read_usage(selected_account, observed, *, binding=None):
                     configuration["revision"] = "after-read"
-                    controls["token_budget"] = {
+                    account["token_budget"] = {
                         **budget,
                         "id": replacement_id,
                         "weekly_remaining_percent": 95,
@@ -603,7 +535,9 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
                     )
                 evidence = self.state["gates"]["checkpoint"]
                 self.assertEqual(evidence["configuration_revision"], "before-read")
-                self.assertEqual(evidence["token_budget"], budget)
+                self.assertEqual(
+                    evidence["readings"][0]["token_budget"]["id"], budget["id"]
+                )
                 self.assertFalse(
                     controller.checkpoint(checkpoint="periodic", resume=True)
                 )
@@ -616,6 +550,8 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         self.assertEqual(self.state["run"]["item"]["claim_token"], "claim")
 
     def test_completed_callback_receives_private_claim_after_lost_finish(self):
+        from .test_runtime import shared_configuration
+
         self.owned()
         self.state["controller_secret"] = "a" * 64
         self.client.remote["run"].update(state="completed", finish_digest="f" * 64)
@@ -629,7 +565,7 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
             self.client, self.journal, gates=self.gates, completed=completed
         )
         self.assertEqual(
-            controller.cycle(self.state, copy.deepcopy(CONFIG)), "completed"
+            controller.cycle(self.state, shared_configuration()), "completed"
         )
         self.assertEqual(callbacks, [(self.run_id, "claim", "f" * 64)])
         self.assertNotIn("run", self.state)

@@ -14,7 +14,7 @@ from work_queue.services import (
 
 from .api import run_response
 from .auth import runner_api_view
-from .configuration import authorize_project_access, configuration_document
+from .configuration import authorize_project_access, configuration_for_run
 from .native_services import authorize, authorize_fork, lock_scope, pending_publication
 from .secrets import issue_source_credential
 from .services import (
@@ -57,9 +57,7 @@ def refresh_source(request, run_id):
                 raise RunConflict("Use the private review source endpoint.")
             if is_analysis_run(run):
                 raise RunConflict("Use the private analysis source endpoint.")
-            authorize_project_access(
-                run, configuration_document(request.runner_identity), "native"
-            )
+            authorize_project_access(run, configuration_for_run(run), "native")
             previous_repository = run.item.project
             if (
                 mode is None

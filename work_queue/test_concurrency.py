@@ -10,7 +10,11 @@ from django.test import TransactionTestCase, override_settings
 from credentials.models import APISettings
 from credentials.test_models import TEST_KEY
 from projects.models import Project
-from runner_control.test_support import approve_test_project, provision_test_profile
+from runner_control.test_support import (
+    claim_hints,
+    approve_test_project,
+    provision_test_profile,
+)
 
 from .models import QueueItem
 from .test_selection import source_issue
@@ -172,13 +176,12 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         import uuid
         from threading import Event
         from django.db import transaction
-        from runner_control.configuration import configuration_document
-        from runner_control.services import claim_run, lock_controller
+        from runner_control.services import RunConflict, claim_run, lock_controller
         from runner_control.settings_models import RunnerSettings
 
         project_locked = Event()
         settings_locked = Event()
-        revision = configuration_document(self.runner)["revision"]
+        hints = claim_hints(self.runner)
 
         def importer():
             try:
@@ -199,12 +202,9 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
                     lock_controller(self.runner)
                     RunnerSettings.objects.select_for_update().get(pk=1)
                     settings_locked.set()
-                    run = claim_run(
-                        runner=self.runner,
-                        run_id=uuid.uuid4(),
-                        configuration_revision=revision,
-                    )
-                    return run.state
+                    claim_run(runner=self.runner, run_id=uuid.uuid4(), **hints)
+            except RunConflict as exc:
+                return str(exc)
             finally:
                 connections.close_all()
 
@@ -212,7 +212,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
             imported = pool.submit(importer)
             claimed = pool.submit(runner)
             imported.result(timeout=10)
-            self.assertEqual(claimed.result(timeout=10), "empty")
+            self.assertIn("fetch candidates again", claimed.result(timeout=10))
         self.item.refresh_from_db()
         self.assertEqual(self.item.issue_state, "closed")
         self.assertEqual(self.item.status, "closed")
@@ -268,13 +268,12 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
 
     def test_hold_requests_cancellation_without_rewriting_running_snapshot(self):
         import uuid
-        from runner_control.configuration import configuration_document
         from runner_control.services import claim_run
 
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         snapshot = run.item.source_snapshot
         import_issue(
@@ -288,13 +287,12 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
 
     def test_closure_requests_cancellation_and_preserves_running_attempt(self):
         import uuid
-        from runner_control.configuration import configuration_document
         from runner_control.services import claim_run
 
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         original = run.item
         import_issue(
@@ -311,7 +309,6 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
 
     def test_prior_delivery_cannot_be_selected_as_new_execution(self):
         import uuid
-        from runner_control.configuration import configuration_document
         from runner_control.models import RunEvidence
         from runner_control.services import claim_run
         from .services import requeue_items
@@ -319,7 +316,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         RunEvidence.objects.create(
             run=run,
@@ -334,13 +331,11 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         import uuid
         from unittest.mock import patch
         from runner_control.api import run_data
-        from runner_control.configuration import configuration_document
         from runner_control.services import claim_run
         from .services import refresh_issue_for_launch, requeue_items
 
-        revision = configuration_document(self.runner)["revision"]
         first = claim_run(
-            runner=self.runner, run_id=uuid.uuid4(), configuration_revision=revision
+            runner=self.runner, run_id=uuid.uuid4(), **claim_hints(self.runner)
         )
         original = source_issue(
             created_at=self.item.issue_created_at.isoformat(),
@@ -388,7 +383,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         import_issue(project=self.project, **changed)
         requeue_items(QueueItem.objects.filter(pk=self.item.pk))
         second = claim_run(
-            runner=self.runner, run_id=uuid.uuid4(), configuration_revision=revision
+            runner=self.runner, run_id=uuid.uuid4(), **claim_hints(self.runner)
         )
         first.refresh_from_db()
         self.assertEqual(first.source_snapshot, saved)
@@ -399,14 +394,13 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
 
     def test_claim_snapshot_survives_retry_without_successful_refresh(self):
         import uuid
-        from runner_control.configuration import configuration_document
         from runner_control.services import claim_run
         from .services import requeue_items
 
         first = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         saved = first.source_snapshot
         self.assertEqual(saved["body"], "Acceptance: tests pass")
@@ -481,14 +475,12 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         import uuid
         from threading import Event
         from unittest.mock import patch
-        from runner_control.configuration import configuration_document
         from runner_control.models import Run
         from runner_control.services import RunConflict, claim_run
         from .services import refresh_issue_for_launch, requeue_items
 
-        revision = configuration_document(self.runner)["revision"]
         first = claim_run(
-            runner=self.runner, run_id=uuid.uuid4(), configuration_revision=revision
+            runner=self.runner, run_id=uuid.uuid4(), **claim_hints(self.runner)
         )
         fetched = Event()
         reclaimed = Event()
@@ -527,7 +519,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
                 second = claim_run(
                     runner=self.runner,
                     run_id=uuid.uuid4(),
-                    configuration_revision=revision,
+                    **claim_hints(self.runner),
                 )
                 expected["item"] = QueueItem.objects.values().get(pk=second.item_id)
                 expected["first"] = Run.objects.values().get(pk=first.pk)
@@ -565,7 +557,6 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         import uuid
         from threading import Event
         from unittest.mock import patch
-        from runner_control.configuration import configuration_document
         from runner_control.models import Run
         from runner_control.services import RunConflict, claim_run
         from .services import refresh_issue_for_launch
@@ -576,7 +567,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         original = source_issue(
             created_at=self.item.issue_created_at.isoformat(),
@@ -650,7 +641,6 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         import uuid
         from threading import Event
         from unittest.mock import patch
-        from runner_control.configuration import configuration_document
         from runner_control.models import Run
         from runner_control.services import RunConflict, claim_run
         from .services import refresh_issue_for_launch, repository_authority_state
@@ -661,7 +651,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         expected_item = QueueItem.objects.values().get(pk=self.item.pk)
         expected_run = Run.objects.values().get(pk=run.pk)

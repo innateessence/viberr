@@ -12,10 +12,13 @@ from django.utils import timezone
 from credentials.test_models import TEST_KEY
 from projects.models import Project
 from runner_control.auth import token_digest
-from runner_control.configuration import configuration_document
 from runner_control.models import Run, RunnerIdentity
 from runner_control.services import RunConflict, claim_run, recover_claim
-from runner_control.test_support import approve_test_project, provision_test_profile
+from runner_control.test_support import (
+    approve_test_project,
+    claim_hints,
+    provision_test_profile,
+)
 
 from .models import QueueItem
 from .services import (
@@ -363,13 +366,18 @@ class ReviewQueueTests(TestCase):
         self.assertIsNone(claim_next())
         self.assertIsNone(claim_next(source=QueueItem.Source.PULL))
         self.assertIsNone(claim_next(source=QueueItem.Source.MANUAL))
-        revision = configuration_document(self.runner)["revision"]
-        self.assertEqual(
+        revision = claim_hints(self.runner, item_id=item.pk)["configuration_revision"]
+        legacy_run_id = uuid4()
+        with self.assertRaisesMessage(
+            ValidationError, "Select an exact item and profile"
+        ):
             claim_run(
-                runner=self.runner, run_id=uuid4(), configuration_revision=revision
-            ).state,
-            Run.State.EMPTY,
-        )
+                runner=self.runner,
+                run_id=legacy_run_id,
+                configuration_revision=revision,
+                project_ids=[self.project.pk],
+            )
+        self.assertFalse(Run.objects.filter(pk=legacy_run_id).exists())
         self.assertEqual(source_wait_reason(self.item()), "")
 
         manual = enqueue_item(project=self.project, title="Independent manual task")
@@ -379,9 +387,7 @@ class ReviewQueueTests(TestCase):
         review = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=revision,
-            project_ids=[],
-            review_project_ids=[self.project.pk],
+            **claim_hints(self.runner),
         )
         self.assertEqual(review.item_id, item.pk)
 

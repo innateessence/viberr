@@ -203,9 +203,9 @@ class NativeReviewTests(TestCase):
                     config, self.state, dispatch_checkpoint=lambda **_: True
                 )
             )
-        self.assertEqual(self.host.claim_project_ids, [])
-        self.assertEqual(self.host.claim_review_project_ids, [7])
-        self.assertTrue(self.host.claim_manual_only)
+        self.assertEqual(engine.ready_projects, [])
+        self.assertEqual(engine.preflight.review_projects, [7])
+        self.assertTrue(engine.preflight.manual_only)
         self.assertEqual(
             self.queue.calls[0][3],
             {

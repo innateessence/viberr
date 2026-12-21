@@ -10,11 +10,10 @@ from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, requeue_items
 
 from .auth import token_digest
-from .configuration import configuration_document
 from .models import ContextSnapshot, Run, RunnerIdentity
 from .recovery_services import request_cancellation
 from .test_native_protocol import NativeProtocolMixin
-from .test_support import approve_test_project, provision_test_profile
+from .test_support import approve_test_project, claim_hints, provision_test_profile
 from credentials.test_models import TEST_KEY
 from django.db import models
 
@@ -35,21 +34,8 @@ class ControllerOwnershipTests(TestCase):
         )
         self.item = enqueue_item(project=self.project, title="Recovery test")
         self.run_id = uuid4()
-        snapshot = patch(
-            "runner_control.services.locked_configuration_snapshot",
-            return_value=("", {}),
-        )
-        snapshot.start()
-        self.addCleanup(snapshot.stop)
 
     def post(self, name, body=None, run=False):
-        if name == "runner_claim":
-            body = {
-                "configuration_revision": configuration_document(self.runner)[
-                    "revision"
-                ],
-                **(body or {}),
-            }
         path = reverse(name, args=[self.run_id] if run else [])
         return self.client.post(
             path, json.dumps(body or {}), content_type="application/json"
@@ -58,9 +44,13 @@ class ControllerOwnershipTests(TestCase):
     def bind(self):
         self.client.defaults["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = self.proof
         self.assertEqual(self.post("runner_controller").status_code, 200)
+        self.runner.refresh_from_db()
+        self.runner.controller_proven = True
 
     def claim(self):
-        response = self.post("runner_claim", {"run_id": str(self.run_id)})
+        response = self.post(
+            "runner_claim", {"run_id": str(self.run_id), **claim_hints(self.runner)}
+        )
         self.assertEqual(response.status_code, 200, response.content)
         return response.json()["item"]["claim_token"]
 
@@ -119,11 +109,14 @@ class ControllerOwnershipTests(TestCase):
         self.bind()
         self.runner.refresh_from_db()
         self.runner.controller_proven = True
+        hints = claim_hints(self.runner, item_id=self.item.pk)
         RunnerIdentity.objects.filter(pk=self.runner.pk).update(
             controller_digest=token_digest("b" * 64)
         )
-        with self.assertRaises(RunConflict):
-            claim_run(runner=self.runner, run_id=self.run_id)
+        with self.assertRaisesMessage(
+            RunConflict, "Controller volume proof is required"
+        ):
+            claim_run(runner=self.runner, run_id=self.run_id, **hints)
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, "queued")
         self.assertFalse(Run.objects.filter(pk=self.run_id).exists())

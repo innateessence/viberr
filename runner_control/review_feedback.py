@@ -25,7 +25,7 @@ from work_queue.services import review_wait_reason
 
 from .api import run_response
 from .auth import runner_api_view, token_digest
-from .configuration import configuration_document, review_feedback_snapshot
+from .configuration import configuration_for_run, review_feedback_snapshot
 from .findings import (
     _completed_reviews,
     _finding_fingerprint,
@@ -358,7 +358,7 @@ def _feedback(runner, run_id, claim, data, request_secrets):
     ):
         return _done()
 
-    document = configuration_document(runner)
+    document = configuration_for_run(run)
     project = Project.all_objects.select_for_update().get(pk=run.item.project_id)
     run.item = QueueItem.all_objects.select_for_update().get(pk=run.item_id)
     if run.item.project_id != project.pk:

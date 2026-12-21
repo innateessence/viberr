@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
-from runner_control.configuration import configuration_document
+from runner_control.configuration import shared_configuration
 from runner_control.models import (
     Run,
     RunEvidence,
@@ -26,7 +26,11 @@ from runner_control.services import (
 )
 from runner_control.settings_models import RunnerSettings, TokenBudget
 from runner_control.test_findings import completed_review, finding
-from runner_control.test_support import approve_test_project, provision_test_profile
+from runner_control.test_support import (
+    approve_test_project,
+    provision_test_profile,
+    verify_fixture_subscription,
+)
 from vibearr_runner.gates import WAIT_FOR_PROCESSING_CONTROLS
 from work_queue.models import ImportJob, QueueItem
 from work_queue.test_review_queue import pull
@@ -371,7 +375,8 @@ class DashboardTests(TestCase):
         account = self.credential("Development subscription", Credential.Provider.CODEX)
         revoked = self.credential("Old subscription", Credential.Provider.CLAUDE)
         Credential.objects.filter(pk=revoked.pk).update(revoked_at=NOW - DAY)
-        settings = RunnerSettings.objects.get(pk=1)
+        verify_fixture_subscription(account)
+        settings = provision_test_profile(self.runner, account=account)
         settings.name = "Morning runner"
         settings.implementation_backend = "codex"
         settings.implementation_model = "gpt-6.2-sol"
@@ -379,6 +384,7 @@ class DashboardTests(TestCase):
         account.token_budget = TokenBudget.objects.create(name="Sample budget")
         account.save(update_fields=["token_budget"])
         settings.save()
+        approve_test_project(project, settings, publish_prs=True)
         run = self.run_for(
             project,
             runner_configuration_id=settings.pk,
@@ -404,7 +410,9 @@ class DashboardTests(TestCase):
             "checked_at": (NOW - timedelta(seconds=20)).isoformat(),
             "next_check_at": (NOW + timedelta(seconds=40)).isoformat(),
             "checkpoint": "stage",
-            "configuration_revision": configuration_document(self.runner)["revision"],
+            "configuration_revision": shared_configuration(self.runner)["profiles"][0][
+                "revision"
+            ],
             "readings": [
                 {
                     "backend": "codex",
@@ -475,7 +483,23 @@ class DashboardTests(TestCase):
     def test_capacity_keeps_each_subscription_policy_across_unrelated_checkpoints(self):
         first = self.credential("First subscription", Credential.Provider.CODEX)
         second = self.credential("Second subscription", Credential.Provider.CLAUDE)
-        revision = configuration_document(self.runner)["revision"]
+        project = self.project()
+        for account in (first, second):
+            verify_fixture_subscription(account)
+        primary = provision_test_profile(self.runner, account=first)
+        backup = RunnerSettings.objects.create(
+            name="Backup profile",
+            identity=self.runner,
+            enabled=True,
+            implementation_backend="claude",
+            implementation_model="claude-sonnet-4-6",
+            implementation_credential=second,
+            issue_credential=primary.issue_credential,
+            repository_credential=primary.repository_credential,
+        )
+        for profile in (primary, backup):
+            approve_test_project(project, profile, publish_prs=True)
+        revision = shared_configuration(self.runner)["revision"]
 
         def saved(connection, reserve, remaining, checked):
             return {
@@ -540,7 +564,10 @@ class DashboardTests(TestCase):
     def test_owned_gate_only_stops_the_matching_run_when_the_checkpoint_is_blocked(
         self,
     ):
-        run = self.run_for(self.project())
+        project = self.project()
+        profile = provision_test_profile(self.runner)
+        approve_test_project(project, profile, publish_prs=True)
+        run = self.run_for(project, runner_configuration_id=profile.pk)
         Run.objects.filter(pk=run.pk).update(
             state=Run.State.ACTIVE,
             active_slot=1,
@@ -550,7 +577,9 @@ class DashboardTests(TestCase):
             "schema_version": 1,
             "checked_at": NOW.isoformat(),
             "next_check_at": (NOW + timedelta(seconds=30)).isoformat(),
-            "configuration_revision": configuration_document(self.runner)["revision"],
+            "configuration_revision": shared_configuration(self.runner)["profiles"][0][
+                "revision"
+            ],
             "run_id": str(run.pk),
             "checkpoint": "periodic",
             "allowed": False,
@@ -582,7 +611,8 @@ class DashboardTests(TestCase):
     def test_queued_items_without_an_eligible_claim_do_not_display_schedule_wait(self):
         project = self.project(validation_profile="unsupported")
         QueueItem.objects.create(project=project, title="Queued work")
-        RunnerSettings.objects.filter(pk=1).update(enabled=True)
+        profile = provision_test_profile(self.runner)
+        approve_test_project(project, profile, publish_prs=True)
         response = self.client.get("/")
         self.assertContains(response, "No eligible queued work")
         self.assertEqual(response.context["queued"], 1)
@@ -602,9 +632,9 @@ class DashboardTests(TestCase):
                 "next_check_at": recheck.isoformat(),
                 "next_boundary": (NOW + HOUR).isoformat(),
                 "checkpoint": "claim",
-                "configuration_revision": configuration_document(self.runner)[
-                    "revision"
-                ],
+                "configuration_revision": shared_configuration(self.runner)["profiles"][
+                    0
+                ]["revision"],
                 "reasons": ["outside_window"],
                 "readings": [],
             },

@@ -20,7 +20,7 @@ from vibearr_runner.private_fix import (
 from vibearr_runner.private_fix import operation_id as private_fix_operation
 
 from work_queue.models import QueueItem
-from work_queue.services import claim_item, claimable_items, finish_item
+from work_queue.services import claim_item, finish_item
 
 from .auth import token_digest
 from .configuration import locked_configuration_snapshot
@@ -69,6 +69,7 @@ def lock_controller(runner=None):
         current.token_digest, runner.token_digest
     ):
         raise RunConflict("Runner authentication changed; authenticate again.")
+    return current
 
 
 def owned_run(runner, run_id):
@@ -112,25 +113,18 @@ def claim_run(
     runner,
     run_id,
     configuration_revision="",
-    project_ids=None,
+    selection_revision="",
+    item_id=None,
+    profile_id=None,
+    drain=False,
+    settle_empty=False,
     manual_only=False,
+    project_ids=None,
     review_project_ids=None,
     analysis_project_ids=None,
 ):
-    if type(manual_only) is not bool:
-        raise ValidationError({"manual_only": "Use a boolean manual-only selector."})
-    if review_project_ids is not None and project_ids is None:
-        raise ValidationError(
-            {
-                "project_ids": "Send an explicit coding project list with review project IDs."
-            }
-        )
-    if analysis_project_ids is not None and project_ids is None:
-        raise ValidationError(
-            {
-                "project_ids": "Send an explicit coding project list with analysis project IDs."
-            }
-        )
+    if any(type(value) is not bool for value in (manual_only, drain, settle_empty)):
+        raise ValidationError({"claim": "Send boolean claim options."})
     for field, values in (
         ("project_ids", project_ids),
         ("review_project_ids", review_project_ids),
@@ -145,27 +139,70 @@ def claim_run(
             raise ValidationError(
                 {field: "Use at most 1000 unique positive project IDs."}
             )
-    lock_controller(runner)
+    runner = lock_controller(runner)
+    exact = item_id is not None or profile_id is not None
     previous = Run.objects.filter(pk=run_id).first()
     if previous is not None:
         if previous.runner_id != runner.pk:
             raise RunNotFound("Run not found.")
         run = owned_run(runner, run_id)
-        if (
-            run.item is not None
-            and run.item.source == QueueItem.Source.PULL
-            and run.item.project_id not in (review_project_ids or [])
+        if settle_empty or run.state == Run.State.EMPTY:
+            return run
+        if exact:
+            if (
+                run.item_id != item_id
+                or run.configuration_snapshot.get("runner_configuration_id")
+                != profile_id
+                or run.configuration_snapshot.get("turn")
+                != ("drain" if drain else "ordinary")
+            ):
+                raise RunConflict("This claim UUID belongs to a different selection.")
+        elif is_review_run(run) and run.item.project_id not in (
+            review_project_ids or []
         ):
             raise RunConflict(
                 "Pull request reviews are unavailable through coding claims."
             )
-        if is_analysis_run(run) and run.item.project_id not in (
+        elif is_analysis_run(run) and run.item.project_id not in (
             analysis_project_ids or []
         ):
             raise RunConflict(
                 "Project analysis requires an explicit native analysis claim."
             )
         return run
+    if settle_empty:
+        if (
+            exact
+            or drain
+            or any(
+                values is not None
+                for values in (project_ids, review_project_ids, analysis_project_ids)
+            )
+        ):
+            raise ValidationError(
+                {"claim": "Use an empty settlement without selection options."}
+            )
+        return Run.objects.create(
+            id=run_id, runner=runner, state=Run.State.EMPTY, finished_at=timezone.now()
+        )
+    if (
+        not all(
+            type(value) is int and 0 < value < 2**63 for value in (item_id, profile_id)
+        )
+        or not selection_revision
+    ):
+        raise ValidationError(
+            {"claim": "Select an exact item and profile from current candidates."}
+        )
+    if any(
+        values is not None
+        for values in (project_ids, review_project_ids, analysis_project_ids)
+    ):
+        raise ValidationError(
+            {
+                "claim": "Use the current candidate selection without legacy project selectors."
+            }
+        )
     if Run.objects.filter(state=Run.State.ACTIVE).exists():
         raise RunConflict(
             "An active run already owns the controller; reconcile it first."
@@ -174,104 +211,91 @@ def claim_run(
         raise RunConflict(
             "Finish or cancel the subscription sign-in before claiming work."
         )
-    from .followup_services import followup_wait_reason
-    from .configuration import configuration_document
 
-    document = configuration_document(runner)
+    from projects.models import Project
+    from vibearr_runner.gates import schedule
+    from .configuration import shared_configuration
+    from .configuration_order import advance_turn
+    from .shared_selection import item_binding, selected_item
+
+    document = shared_configuration(runner)
     if configuration_revision != document["revision"]:
         raise ValidationError(
             {
                 "configuration_revision": "Configuration changed; fetch configuration and repeat preflight."
             }
         )
-
-    def allowed(workflow, requested):
-        return {
-            entry["project_id"]
-            for entry in document["projects"]
-            if entry[f"{workflow}_dispatch_available"]
-            and (requested is None or entry["project_id"] in requested)
-        }
-
-    eligible = claimable_items(
-        native=True,
-        project_ids=allowed("native", project_ids),
+    candidate, binding, profile = selected_item(
+        runner,
+        document,
+        selection_revision=selection_revision,
+        item_id=item_id,
+        profile_id=profile_id,
         manual_only=manual_only,
-        review_project_ids=allowed("review", review_project_ids or []),
-        analysis_project_ids=allowed("analysis", analysis_project_ids or []),
+        drain=drain,
     )
-    skipped_projects = set()
-    for candidate in eligible.select_related("project").iterator():
-        review = candidate.source == QueueItem.Source.PULL
-        analysis = candidate.source == QueueItem.Source.ANALYSIS
-        source = candidate.source if review or analysis else "coding"
-        project_kind = (candidate.project_id, source)
-        if project_kind in skipped_projects:
-            continue
-        try:
-            revision, snapshot = locked_configuration_snapshot(
-                candidate.project,
-                configuration_revision,
-                runner,
-                review=review,
-                analysis=analysis,
-            )
-        except ValidationError as exc:
-            if "configuration" not in getattr(exc, "message_dict", {}):
-                raise
-            skipped_projects.add(project_kind)
-            continue
-        defaults = snapshot.get("global", {})
-        if not defaults.get("enabled", True) or defaults.get("paused", False):
-            skipped_projects.add(project_kind)
-            continue
-        if candidate.followup and followup_wait_reason(candidate, snapshot):
-            continue
-        item = claim_item(
-            candidate,
-            execution_ref=f"runner:{run_id}",
-            native=True,
-            manual_only=manual_only,
-            review=review,
-            analysis=analysis,
+    project = (
+        Project.objects.select_for_update().filter(pk=candidate.project_id).first()
+    )
+    current = QueueItem.objects.select_for_update().filter(pk=candidate.pk).first()
+    if project is None or current is None or item_binding(current) != binding:
+        raise RunConflict("Candidate work changed; fetch candidates again.")
+    review = current.source == QueueItem.Source.PULL
+    analysis = current.source == QueueItem.Source.ANALYSIS
+    revision, snapshot = locked_configuration_snapshot(
+        project,
+        profile["revision"],
+        runner,
+        review=review,
+        analysis=analysis,
+        document=profile,
+    )
+    item = claim_item(
+        current,
+        execution_ref=f"runner:{run_id}",
+        native=True,
+        manual_only=manual_only,
+        review=review,
+        analysis=analysis,
+        followup_configuration=snapshot if current.followup else None,
+    )
+    if item is None:
+        raise RunConflict("Candidate work changed; fetch candidates again.")
+    if schedule(profile["global"], timezone.now())[0] is None:
+        raise RunConflict(
+            "The selected profile's processing window closed before claim."
         )
-        if item is None:
-            continue
-        if review:
-            snapshot["review"] = deepcopy(item.source_snapshot)
-        elif analysis:
-            snapshot["analysis"] = deepcopy(item.source_snapshot)
-        elif item.followup:
-            snapshot["followup"] = deepcopy(item.followup)
-        if (
-            item.source == QueueItem.Source.GITHUB
-            and snapshot.get("execution_kind") == "native"
-        ):
-            snapshot = {**snapshot, "issue_intake_required": True}
-            effective = deepcopy(snapshot["effective"])
-            factory = effective["factory"]
-            if factory.get("enabled") is not True:
-                factory["roles"]["intake"] = {
-                    "model": effective["implementation_model"],
-                    "instructions": effective["implementation_instructions"],
-                }
-                snapshot["effective"] = effective
-        return Run.objects.create(
-            id=run_id,
-            runner=runner,
-            item=item,
-            state=Run.State.ACTIVE,
-            active_slot=1,
-            configuration_revision=revision,
-            configuration_snapshot=snapshot,
-            source_snapshot=deepcopy(item.source_snapshot),
-            claim_digest=token_digest(str(item.claim_token)),
-        )
+    if review:
+        snapshot["review"] = deepcopy(item.source_snapshot)
+    elif analysis:
+        snapshot["analysis"] = deepcopy(item.source_snapshot)
+    elif item.followup:
+        snapshot["followup"] = deepcopy(item.followup)
+    if (
+        item.source == QueueItem.Source.GITHUB
+        and snapshot.get("execution_kind") == "native"
+    ):
+        snapshot = {**snapshot, "issue_intake_required": True}
+        effective = deepcopy(snapshot["effective"])
+        factory = effective["factory"]
+        if factory.get("enabled") is not True:
+            factory["roles"]["intake"] = {
+                "model": effective["implementation_model"],
+                "instructions": effective["implementation_instructions"],
+            }
+            snapshot["effective"] = effective
+    snapshot["turn"] = "drain" if drain else "ordinary"
+    advance_turn(runner, profile_id, drain=drain)
     return Run.objects.create(
         id=run_id,
         runner=runner,
-        state=Run.State.EMPTY,
-        finished_at=timezone.now(),
+        item=item,
+        state=Run.State.ACTIVE,
+        active_slot=1,
+        configuration_revision=revision,
+        configuration_snapshot=snapshot,
+        source_snapshot=deepcopy(item.source_snapshot),
+        claim_digest=token_digest(str(item.claim_token)),
     )
 
 
@@ -589,7 +613,12 @@ def _finish_run(
     if native:
         from .native_services import lock_scope, require_termination
 
-        run, document = lock_scope(run, claim_token, reporting=True)
+        run, document = lock_scope(
+            run,
+            claim_token,
+            reporting=True,
+            require_configuration=status == QueueItem.Status.SUCCEEDED,
+        )
         require_termination(run)
         if run.cancellation_requested_at and (
             status != QueueItem.Status.FAILED or not run.cancellation_confirmed_at

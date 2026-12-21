@@ -15,7 +15,7 @@ from vibearr_runner.gates import MAX_GATE_REPORT_BYTES, MAX_GATE_REPORT_READINGS
 from .auth import runner_api_view
 from .gate_models import RunnerGateEvidence
 from .models import Run, RunnerIdentity
-from .configuration import configuration_document
+from .configuration import shared_configuration
 from .plan_presentation import (
     GATE_BUDGET_FIELDS,
     GATE_DRAIN_FIELDS,
@@ -333,7 +333,7 @@ def evidence_data(evidence):
             )[:MAX_GATE_REPORT_READINGS],
         }
     safe, error = present_gate_payload(
-        configuration_document(evidence.runner),
+        shared_configuration(evidence.runner, for_reports=True),
         report,
         run=report_run(evidence),
     )

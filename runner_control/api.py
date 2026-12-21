@@ -137,6 +137,11 @@ def claim(request):
         [
             "run_id",
             "configuration_revision",
+            "selection_revision",
+            "item_id",
+            "profile_id",
+            "drain",
+            "settle_empty",
             "project_ids",
             "manual_only",
             "review_project_ids",
@@ -150,12 +155,18 @@ def claim(request):
             )
     run_id = uuid_field(data, "run_id")
     revision = string_field(data, "configuration_revision", max_length=64)
+    selection = string_field(data, "selection_revision", max_length=64)
 
     def operation():
         run = claim_run(
             runner=request.runner_identity,
             run_id=run_id,
             configuration_revision=revision,
+            selection_revision=selection,
+            item_id=data.get("item_id"),
+            profile_id=data.get("profile_id"),
+            drain=data.get("drain", False),
+            settle_empty=data.get("settle_empty", False),
             project_ids=data.get("project_ids"),
             manual_only=data.get("manual_only", False),
             review_project_ids=data.get("review_project_ids"),

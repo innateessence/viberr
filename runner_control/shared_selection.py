@@ -1,0 +1,235 @@
+from django.db import transaction
+from django.utils import timezone
+
+from credentials.models import RunnerPreflightGrant, SubscriptionLogin
+from work_queue.models import QueueItem
+from work_queue.services import claimable_items
+
+from .configuration import shared_configuration
+from .configuration_order import turn_order
+from .followup_services import followup_wait_reason
+from .models import Run
+from .services import RunConflict, json_digest, lock_controller
+
+
+PAGE_SIZE = 32
+WORKFLOWS = {QueueItem.Source.PULL: "review", QueueItem.Source.ANALYSIS: "analysis"}
+
+
+def item_workflow(item):
+    return WORKFLOWS.get(item.source, "native")
+
+
+def eligible_pairs(documents):
+    choices = {workflow: {} for workflow in ("native", "review", "analysis")}
+    for document in documents:
+        controls = document["global"]
+        if not controls["enabled"] or controls["paused"]:
+            continue
+        profile_id = document["runner_configuration_id"]
+        accounts = {
+            (account["backend"], account["credential_id"]): account
+            for account in document["accounts"]
+        }
+        for project in document["projects"]:
+            effective = project["effective"]
+            backend = effective["implementation_backend"]
+            account = accounts.get((backend, effective["implementation_credential_id"]))
+            if (
+                account is None
+                or account["budget_conflict"]
+                or backend in {"codex", "claude"}
+                and not account["subscription_verified"]
+            ):
+                continue
+            for workflow, projects in choices.items():
+                errors = "errors" if workflow == "native" else f"{workflow}_errors"
+                if project[f"{workflow}_dispatch_available"] and not project[errors]:
+                    projects.setdefault(project["project_id"], {})[profile_id] = (
+                        project,
+                        account,
+                    )
+    return choices
+
+
+def can_drain(account):
+    budget = account["token_budget"]
+    return bool(
+        account["subscription_verified"]
+        and budget
+        and budget["drain_at_hours"] > 0
+        and budget["drain_remaining_percent"] < 100
+    )
+
+
+def item_binding(item):
+    return json_digest(
+        [
+            item.pk,
+            item.project_id,
+            item.source,
+            item.priority,
+            item.issue_revision,
+            item.repository_url,
+            item.base_branch,
+            item.requested_branch,
+            item.branch_name,
+            item.source_metadata,
+            item.source_snapshot,
+            item.followup,
+            item.title,
+            item.instructions,
+        ]
+    )
+
+
+def selections(runner, configuration, *, manual_only):
+    documents = {
+        profile["runner_configuration_id"]: profile
+        for profile in configuration["profiles"]
+    }
+    if (
+        Run.objects.filter(state=Run.State.ACTIVE).exists()
+        or SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists()
+    ):
+        return [], documents
+    choices = eligible_pairs(documents.values())
+    limits = {
+        profile_id: profile["global"]["tasks_per_turn"]
+        for profile_id, profile in documents.items()
+    }
+    ordinary_order = turn_order(limits, runner.ordinary_turn)
+    drain_order = turn_order(limits, runner.drain_turn)
+    followup_configurations = {
+        project_id: {
+            profile_id: {
+                **project,
+                "credential_references": documents[profile_id]["credentials"],
+            }
+            for profile_id, (project, _) in by_profile.items()
+        }
+        for project_id, by_profile in choices["native"].items()
+    }
+    items = claimable_items(
+        native=True,
+        project_ids=choices["native"],
+        manual_only=manual_only,
+        review_project_ids=choices["review"],
+        analysis_project_ids=choices["analysis"],
+        followup_configurations={
+            project_id: configs.values()
+            for project_id, configs in followup_configurations.items()
+        },
+    )
+    result = []
+    for item in items.iterator():
+        workflow = item_workflow(item)
+        eligible = choices[workflow][item.project_id]
+        if item.followup:
+            eligible = {
+                profile_id: (project, account)
+                for profile_id, (project, account) in eligible.items()
+                if not followup_wait_reason(
+                    item,
+                    followup_configurations[item.project_id][profile_id],
+                )
+            }
+        if eligible:
+            result.append(
+                (
+                    item,
+                    {
+                        "item_id": item.pk,
+                        "project_id": item.project_id,
+                        "workflow": workflow,
+                        "profile_ids": [
+                            profile_id
+                            for profile_id in ordinary_order
+                            if profile_id in eligible
+                        ],
+                        "drain_profile_ids": [
+                            profile_id
+                            for profile_id in drain_order
+                            if profile_id in eligible
+                            and can_drain(eligible[profile_id][1])
+                        ],
+                    },
+                    item_binding(item),
+                )
+            )
+    return result, documents
+
+
+def selection_token(configuration, choices, manual_only):
+    return json_digest(
+        [
+            configuration["revision"],
+            manual_only,
+            [(row, binding) for _, row, binding in choices],
+        ]
+    )
+
+
+def selected_item(
+    runner,
+    configuration,
+    *,
+    selection_revision,
+    item_id,
+    profile_id,
+    manual_only=False,
+    drain=False,
+):
+    choices, documents = selections(runner, configuration, manual_only=manual_only)
+    if selection_revision != selection_token(configuration, choices, manual_only):
+        raise RunConflict("Candidate selection changed; fetch candidates again.")
+    key = "drain_profile_ids" if drain else "profile_ids"
+    for item, row, binding in choices:
+        if item.pk == item_id and profile_id in row[key]:
+            return item, binding, documents[profile_id]
+    raise RunConflict("This profile is not eligible for the selected work.")
+
+
+@transaction.atomic
+def candidates(runner, *, manual_only=False, after=None):
+    runner = lock_controller(runner)
+    configuration = shared_configuration(runner)
+    choices, _ = selections(runner, configuration, manual_only=manual_only)
+    revision = selection_token(configuration, choices, manual_only)
+    start = 0
+    if after is not None:
+        for index, (item, _, _) in enumerate(choices, 1):
+            if item.pk == after:
+                start = index
+                break
+        else:
+            raise RunConflict("Candidate cursor changed; fetch the first page again.")
+    page = [row for _, row, _ in choices[start : start + PAGE_SIZE]]
+    result = {
+        "schema_version": 2,
+        "configuration_revision": configuration["revision"],
+        "selection_revision": revision,
+        "items": page,
+        "next_after": page[-1]["item_id"] if start + PAGE_SIZE < len(choices) else None,
+    }
+    if (
+        not choices
+        and not Run.objects.filter(state=Run.State.ACTIVE).exists()
+        and not SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists()
+    ):
+        allowed = {
+            account["credential_id"]
+            for profile in configuration["profiles"]
+            if profile["global"]["enabled"] and not profile["global"]["paused"]
+            for account in profile["accounts"]
+            if account["subscription_verified"] and not account["budget_conflict"]
+        }
+        if allowed:
+            result["usage_credential_ids"] = list(
+                RunnerPreflightGrant.objects.filter(
+                    runner=runner, credential_id__in=allowed
+                )
+                .order_by("credential_id")
+                .values_list("credential_id", flat=True)
+            )
+    return result

@@ -21,13 +21,18 @@ from runner_control.models import Run, RunnerIdentity
 from runner_control.secrets import secret_document, validate_credential
 from runner_control.services import RunConflict, claim_run
 from runner_control.settings_models import RunnerSettings, TokenBudget
-from runner_control.test_support import approve_test_project, provision_test_profile
+from runner_control.test_support import (
+    claim_hints,
+    approve_test_project,
+    provision_test_profile,
+)
 from vibearr_executor.contracts import Conflict
 from vibearr_executor.managed_login import remove_login, save_login
 from vibearr_executor.test_browser_login import CODEX_TEST_ID, LoginFixture, USER_CODE
 from vibearr_runner.compact_connections import MediationClient
 from vibearr_runner.login_protocol import LIFETIME, authorization_key
 from work_queue.models import QueueItem
+from work_queue.services import enqueue_item
 from projects.models import Project
 
 from .browser_login import retry_cleanup
@@ -516,9 +521,17 @@ class BrowserLoginTests(BrowserLoginFixture, TestCase):
 
     def test_cancel_expiry_runner_restart_and_active_work(self):
         credential = self.connection()
+        project = Project.objects.create(
+            name="Login gate", repository_url="https://github.com/example/gate"
+        )
+        approve_test_project(
+            project, provision_test_profile(self.runner), publish_prs=True
+        )
+        item = enqueue_item(project=project, title="Hold while signing in")
+        hints = claim_hints(self.runner, item_id=item.pk)
         challenge = self.begin(credential)
         with self.assertRaisesMessage(RunConflict, "subscription sign-in"):
-            claim_run(runner=self.runner, run_id=uuid4())
+            claim_run(runner=self.runner, run_id=uuid4(), **hints)
         cancelled = self.action(
             credential, "cancel", challenge.context["grants"]["cancel"]
         )
@@ -593,7 +606,9 @@ class BrowserLoginTests(BrowserLoginFixture, TestCase):
         self.fixture.control.write_text("approve")
         self.until(credential, challenge, "connected")
         RunnerSettings.objects.filter(pk=1).update(
-            implementation_backend="codex", implementation_credential_id=credential.pk
+            identity=self.runner,
+            implementation_backend="codex",
+            implementation_credential_id=credential.pk,
         )
         project = Project.objects.create(
             name="Active fixture", repository_url="https://github.com/example/active"

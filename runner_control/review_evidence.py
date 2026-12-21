@@ -209,7 +209,12 @@ def complete_private_run(runner, run_id, claim_token, result):
             )
         return run
     verify_active(run, claim_token, allow_cancellation=True)
-    run, document = lock_scope(run, claim_token, reporting=True)
+    run, document = lock_scope(
+        run,
+        claim_token,
+        reporting=True,
+        require_configuration=result["status"] == QueueItem.Status.SUCCEEDED,
+    )
     require_termination(run)
     outcome = result["outcome"]
     canceled = run.cancellation_requested_at is not None

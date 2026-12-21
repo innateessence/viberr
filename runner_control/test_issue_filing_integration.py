@@ -54,8 +54,8 @@ class IssueFilingIntegrationFixture(AnalysisIntegrationFixture):
     def setUp(self):
         super().setUp()
         approve_test_project(self.project, self.settings, file_issues=True)
-        self.settings.tasks_per_window = 3
-        self.settings.save(update_fields=["tasks_per_window"])
+        self.settings.tasks_per_turn = 3
+        self.settings.save(update_fields=["tasks_per_turn"])
         self.publication = self.settings.repository_credential
         self.repository_url = self.project.repository_url.removesuffix(".git")
         self.repository_name = urlsplit(self.repository_url).path.strip("/")

@@ -1,20 +1,61 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Code Runners · Vibearr{% endblock %}
+{% block extra_styles %}<link rel="stylesheet" href="{% static 'runner_control/code_runners.css' %}">{% endblock %}
 {% block runners_current %} aria-current="page"{% endblock %}
 {% block heading %}
-<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">Code Runners</h1><p class="subtitle">Named runners with assigned schedules, backends and execution settings.</p></div><a class="button-primary" href="{% url 'coding_runner_add' %}">Add code runner</a></section>
+<section class="page-heading" aria-labelledby="page-title">
+  <div><h1 id="page-title">Code Runners</h1><p class="subtitle">Set priority, processing schedules and models for the shared queue.</p></div>
+  <a class="button-primary" href="{% url 'coding_runner_add' %}">{% include "_icon.html" with name="plus" %}Add code runner</a>
+</section>
 {% endblock %}
 {% block content %}
-<section class="panel plan-section"><h2>Runner configurations</h2>
-  <p class="field-hint">Choose one reusable schedule for each runner. Manage processing windows on <a href="{% url 'runner_schedule_list' %}">Schedules</a>. Identities without an assignment use the default runner configuration. Work runs one task at a time across the queue.</p>
-  <div class="table-scroll"><table class="data-table">
-    <thead><tr><th scope="col">Runner</th><th scope="col">Processing</th><th scope="col">Schedule</th><th scope="col">Identity</th><th scope="col">Actions</th></tr></thead>
-    <tbody>{% for runner in runners %}<tr>
-      <td><a href="{% url 'coding_runner_edit' runner.pk %}">{% if runner.metadata %}{{ runner.metadata.name }}{% else %}Runner{% endif %}</a>{% if runner.pk == 1 %} <span class="field-hint">Default</span>{% endif %}</td>
-      <td><span class="status-pill">{% if runner.paused %}Paused{% elif runner.enabled %}Enabled{% else %}Disabled{% endif %}</span></td>
-      {% if runner.error %}<td colspan="2">{{ runner.error }}</td>{% else %}<td><a href="{% url 'runner_schedule_edit' runner.schedule_id %}">{{ runner.metadata.schedule }}</a> · {{ runner.metadata.timezone }}{% for window in runner.metadata.windows %}<p class="field-hint">{{ window }}</p>{% endfor %}</td><td>{{ runner.metadata.identity }}</td>{% endif %}
-      <td class="row-actions"><a href="{% url 'coding_runner_edit' runner.pk %}">Edit</a>{% if runner.pk != 1 %}<a class="button-remove" href="{% url 'coding_runner_delete' runner.pk %}">Delete</a>{% else %}<span class="field-hint">Required default</span>{% endif %}</td>
-    </tr>{% endfor %}</tbody>
-  </table></div>
+<section class="panel plan-section code-runners" aria-labelledby="runner-priority">
+  <h2 id="runner-priority">Priority order</h2>
+  <p class="code-runner-intro">When all turns are disabled, the first eligible runner gets each task. Set Tasks per turn to rotate between eligible runners. Expiring weekly allowance can take priority.</p>
+  {% if order_error %}<p class="notice notice-error" role="alert" tabindex="-1" autofocus>{{ order_error }}</p>{% endif %}
+  {% if metadata_error %}<p class="notice notice-warning" role="status">{{ metadata_error }}</p>{% endif %}
+  <form method="post" action="{% url 'coding_runner_reorder' %}" data-runner-order>
+    {% csrf_token %}
+    <input type="hidden" name="expected_order" value="{{ expected_order }}">
+    <input type="hidden" name="order" disabled>
+    <input type="hidden" name="moved" disabled>
+    {% if runners|length > 1 %}
+      <p class="field-hint order-instructions"><span data-drag-help hidden>Drag the handle or use the arrow buttons to change priority.</span><span data-arrow-help>Use the arrow buttons to change priority.</span> Changes save immediately.</p>
+    {% endif %}
+    <ol class="code-runner-list" role="list" aria-label="Runners in priority order">
+      {% for runner in runners %}
+        {% with runner_name=runner.name %}
+        <li class="code-runner-row" data-profile="{{ runner.pk }}">
+          <div class="runner-position">
+            {% if runners|length > 1 %}<span class="runner-drag" data-drag-handle aria-hidden="true" hidden><span></span></span>{% endif %}
+            <span id="runner-priority-{{ runner.pk }}"><span class="sr-only">Priority </span>{{ forloop.counter }}</span>
+          </div>
+          <div class="runner-label">
+            <a class="runner-edit-link" href="{% url 'coding_runner_edit' runner.pk %}"{% if runner.focus == "name" %} autofocus{% endif %}>{{ runner_name }}</a>
+            {% if not runner.enabled %}<span class="status-pill">Disabled</span>{% elif runner.paused %}<span class="status-pill status-paused">Paused</span>{% else %}<span class="status-pill status-succeeded">Enabled</span>{% endif %}
+          </div>
+          <div class="runner-hours">
+            {% if runner.error %}<p class="field-error">{{ runner.error }}</p>{% elif runner.metadata %}
+              <a href="{% url 'runner_schedule_edit' runner.schedule_id %}">{{ runner.metadata.schedule }}</a>
+              <span class="field-hint">{{ runner.metadata.timezone }}</span>
+            {% else %}<a href="{% url 'runner_schedule_edit' runner.schedule_id %}">Schedule</a>{% endif %}
+          </div>
+          <div class="runner-turn">
+            <span class="field-hint">Tasks per turn</span>
+            <span>{{ runner.tasks_per_turn|default_if_none:"Disabled" }}</span>
+          </div>
+          {% if runners|length > 1 %}
+            <div class="runner-moves">
+              <button type="submit" name="move" value="{{ runner.pk }}:up" aria-label="Move {{ runner_name }} up" aria-describedby="runner-priority-{{ runner.pk }}" title="Move up"{% if forloop.first %} disabled{% elif runner.focus == "up" or runner.focus == "down" and forloop.last %} autofocus{% endif %}><span aria-hidden="true">↑</span></button>
+              <button type="submit" name="move" value="{{ runner.pk }}:down" aria-label="Move {{ runner_name }} down" aria-describedby="runner-priority-{{ runner.pk }}" title="Move down"{% if forloop.last %} disabled{% elif runner.focus == "down" or runner.focus == "up" and forloop.first %} autofocus{% endif %}><span aria-hidden="true">↓</span></button>
+            </div>
+          {% endif %}
+        </li>
+        {% endwith %}
+      {% endfor %}
+    </ol>
+  </form>
 </section>
+<script src="{% static 'runner_control/code_runners.js' %}" defer></script>
 {% endblock %}

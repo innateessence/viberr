@@ -103,7 +103,7 @@ class GateDecision:
 
     @property
     def permits_active_prompt(self) -> bool:
-        return permits_active_prompt(self.reasons, self.token_budget, self.readings)
+        return permits_active_prompt(self.reasons)
 
     def data(self) -> dict[str, Any]:
         result = asdict(self)
@@ -129,24 +129,16 @@ class GateDecision:
         return report
 
 
-def permits_active_prompt(
-    reasons: Iterable[str], token_budget: dict[str, Any] | None, readings=()
-) -> bool:
-    ignorable = {"checkpoint_expired"}
-    budgets = [token_budget, *(row.get("token_budget") for row in readings)]
-    if any(drain_hours(budget) for budget in budgets):
-        # A preflight prompt can still be running when the drain's cap exception ends.
-        ignorable.add("window_limit")
-    ignorable.update(
-        {
-            "usage_missing",
-            "usage_unsupported",
-            "usage_unavailable",
-            "usage_invalid",
-            "usage_stale",
-            "usage_reserve",
-        }
-    )
+def permits_active_prompt(reasons: Iterable[str]) -> bool:
+    ignorable = {
+        "checkpoint_expired",
+        "usage_missing",
+        "usage_unsupported",
+        "usage_unavailable",
+        "usage_invalid",
+        "usage_stale",
+        "usage_reserve",
+    }
     return all(reason in ignorable for reason in reasons)
 
 
@@ -303,7 +295,6 @@ class GateEvaluator:
         retry_claim_id: str | None = None,
         selected_accounts: list[dict[str, Any]] | None = None,
         alternatives: bool = False,
-        defer_window_limit: bool = False,
     ) -> GateDecision:
         owned_checkpoint = checkpoint in {"stage", "model", "periodic"}
         if checkpoint not in {"claim", "idle"} and not owned_checkpoint:
@@ -359,11 +350,6 @@ class GateEvaluator:
         budget = controls.get("token_budget")
         version = configuration.get("schema_version", 1)
         allowed_accounts = []
-        at_window_limit = (
-            checkpoint == "claim"
-            and started >= controls["tasks_per_window"]
-            and not defer_window_limit
-        )
         if version == 2:
             frozen = (
                 pending.get("accounts", [])
@@ -379,19 +365,11 @@ class GateEvaluator:
                 selected_accounts,
                 frozen,
                 alternatives,
-                at_window_limit,
             )
-            if at_window_limit and not readings:
-                reasons.append("window_limit")
         else:
             readings, usage_reasons = self._legacy_usage(
                 configuration, gate, now, pending if retrying else None, run_id
             )
-            all_draining = bool(readings) and all(
-                reading.get("weekly_drain", {}).get("active") for reading in readings
-            )
-            if at_window_limit and not all_draining:
-                reasons.append("window_limit")
             allowed_accounts = [
                 {"backend": row["backend"], "credential_id": row["credential_id"]}
                 for row in readings
@@ -476,7 +454,7 @@ class GateEvaluator:
         return self._usage(usage_configuration, gate, now)
 
     def _subscription_usage(
-        self, configuration, gate, now, selected, frozen, alternatives, at_limit
+        self, configuration, gate, now, selected, frozen, alternatives
     ):
         accounts = {
             account_key(account): account for account in configuration["accounts"]
@@ -520,11 +498,7 @@ class GateEvaluator:
                 history,
                 None if frozen is None else fixed.get(key, {}),
             )
-            if at_limit and not report.get("weekly_drain", {}).get("active"):
-                reasons.append("window_limit")
-                if reason:
-                    reasons.append(reason)
-            elif reason:
+            if reason:
                 reasons.append(reason)
             else:
                 permitted.append(pin)
@@ -906,6 +880,7 @@ class GateEvaluator:
             "run_id": run_id,
             "interval_id": decision.interval["id"],
             "accounts": list(decision.accounts),
+            "configuration_revision": decision.configuration_revision,
         }
         self.journal.save(state)
 

@@ -26,10 +26,15 @@ from vibearr_runner.journal import ControllerLocked, Journal, JournalError
 
 IDENTITY = {"schema_version": 1, "runner": {"id": 7, "name": "test"}}
 CONFIG = {
-    "schema_version": 2,
+    "schema_version": 3,
     "revision": "test-revision",
     "global": {"polling_interval_seconds": 1},
+    "profiles": [],
 }
+
+
+def shared_configuration(*profiles):
+    return {**CONFIG, "profiles": list(profiles)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -468,15 +473,19 @@ class ClientTests(ServerCase):
             )
         self.assertTrue(all(method == "GET" for method, _ in self.server.calls))
 
-    def test_restart_with_absent_claim_rechecks_current_pause_over_http(self):
+    def test_restart_with_absent_claim_seals_without_another_selection_over_http(self):
         import copy
         from vibearr_runner.gates import GateEvaluator
-        from vibearr_runner.recovery import RecoveryCoordinator, ReconciliationRequired
+        from vibearr_runner.recovery import RecoveryCoordinator
         from vibearr_runner.test_gates import CONFIG as GATE_CONFIG, NOW
 
         run_id = str(uuid4())
         configuration = copy.deepcopy(GATE_CONFIG)
         self.server.responses[f"/api/v1/runner/runs/{run_id}/"] = (404, {})
+        self.server.responses["/api/v1/runner/runs/claim/"] = (
+            200,
+            {"run": {"id": run_id, "state": "empty"}},
+        )
         with Journal(self.path) as journal:
             state = journal.load()
             gates = GateEvaluator(journal, clock=lambda: NOW)
@@ -492,17 +501,13 @@ class ClientTests(ServerCase):
                 200,
                 configuration,
             )
-            with self.assertRaisesRegex(ReconciliationRequired, "processing gates"):
-                RecoveryCoordinator(self.client, journal, gates).reconcile(
-                    journal.load()
-                )
-            self.assertEqual(journal.load()["operation"]["payload"], payload)
+            RecoveryCoordinator(self.client, journal, gates).reconcile(journal.load())
+            self.assertIsNone(journal.load()["operation"])
         self.assertEqual(
             self.server.calls,
             [
                 ("GET", f"/api/v1/runner/runs/{run_id}/"),
-                ("GET", "/api/v1/runner/configuration/"),
-                ("POST", "/api/v1/runner/gates/report/"),
+                ("POST", "/api/v1/runner/runs/claim/"),
             ],
         )
 

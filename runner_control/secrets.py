@@ -14,7 +14,11 @@ from work_queue.models import QueueItem
 
 from .api import run_response
 from .auth import runner_api_view
-from .configuration import authorize_project_access, configuration_document
+from .configuration import (
+    authorize_project_access,
+    configuration_for_run,
+    shared_configuration,
+)
 from .models import Run
 from .services import (
     RunConflict,
@@ -33,6 +37,66 @@ def unavailable(message="The selected credential is unavailable."):
     raise ValidationError({"credential": message})
 
 
+def preflight_configuration(data, runner):
+    from .shared_selection import item_workflow, selected_item
+
+    configuration = shared_configuration(runner)
+    exact_fields = {"item_id", "profile_id", "selection_revision", "manual_only"}
+    if exact_fields & data.keys():
+        revision = string_field(data, "selection_revision", max_length=64)
+        manual_only = data.get("manual_only", False)
+        item_id, profile_id = data.get("item_id"), data.get("profile_id")
+        if (
+            not revision
+            or type(manual_only) is not bool
+            or not all(
+                type(value) is int and 0 < value < 2**63
+                for value in (item_id, profile_id)
+            )
+        ):
+            unavailable("Select an exact item and profile for task preflight.")
+        item, _, profile = selected_item(
+            runner,
+            configuration,
+            selection_revision=revision,
+            item_id=item_id,
+            profile_id=profile_id,
+            manual_only=manual_only,
+        )
+        project = next(
+            entry
+            for entry in profile["projects"]
+            if entry["project_id"] == item.project_id
+        )
+        effective = project["effective"]
+        backend, reference = data.get("backend"), data.get("credential_id")
+        if backend == "github":
+            if (
+                data.get("project_id") != item.project_id
+                or item_workflow(item) != "native"
+            ):
+                unavailable("GitHub preflight does not match the selected coding task.")
+        elif (backend, reference) != (
+            effective["implementation_backend"],
+            effective["implementation_credential_id"],
+        ):
+            unavailable("The preflight account does not match the selected task.")
+        return {**profile, "projects": [project]}
+    profiles = [
+        profile
+        for profile in configuration["profiles"]
+        if profile["global"]["enabled"] and not profile["global"]["paused"]
+    ]
+    return {
+        "projects": [
+            project for profile in profiles for project in profile["projects"]
+        ],
+        "accounts": [
+            account for profile in profiles for account in profile["accounts"]
+        ],
+    }
+
+
 def selected_reference(data, runner, document):
     scope = string_field(data, "scope", max_length=20)
     if scope == "preflight":
@@ -40,7 +104,10 @@ def selected_reference(data, runner, document):
         expected = {"scope", "backend", "credential_id"} | (
             {"project_id"} if github else set()
         )
-        if set(data) != expected:
+        if (
+            set(data) - {"item_id", "profile_id", "selection_revision", "manual_only"}
+            != expected
+        ):
             unavailable("Preflight requires a configured backend account reference.")
         reference = data["credential_id"]
         backend = data["backend"]
@@ -314,7 +381,7 @@ def credential_document(credential):
 @sensitive_variables()
 def secret_document(data, runner):
     with transaction.atomic():
-        lock_controller(runner)
+        current = lock_controller(runner)
         if (
             data.get("scope") == "preflight"
             and data.get("backend") == "github"
@@ -334,7 +401,15 @@ def secret_document(data, runner):
             unavailable(
                 "Finish or cancel the subscription sign-in before runner preflight."
             )
-        document = configuration_document(runner)
+        if data.get("scope") == "preflight":
+            document = preflight_configuration(data, current)
+        elif data.get("scope") in {"run", "reconciliation"}:
+            document = configuration_for_run(
+                owned_run(runner, uuid_field(data, "run_id")),
+                validate_schedule=data["scope"] != "reconciliation",
+            )
+        else:
+            unavailable("Use a configured preflight account or an owned active run.")
         reference, backend, run, pin_version = selected_reference(
             data, runner, document
         )
@@ -390,14 +465,13 @@ def secret_document(data, runner):
         ):
             result["access_mode"] = "source-read-only"
         elif data["scope"] == "preflight" and data["backend"] == "github":
-            project = next(
-                entry
-                for entry in document["projects"]
-                if entry["project_id"] == data["project_id"]
-            )
             if (
-                project["publish_prs"]
-                and reference == project["effective"]["repository_credential_id"]
+                any(
+                    project["project_id"] == data["project_id"]
+                    and project["publish_prs"]
+                    and reference == project["effective"]["repository_credential_id"]
+                    for project in document["projects"]
+                )
                 and publication_token(reference, credential.secret_version) is None
             ):
                 unavailable("Select a separate GitHub publication connection.")
@@ -454,6 +528,10 @@ def selected_secret(request):
             "backend",
             "credential_id",
             "project_id",
+            "item_id",
+            "profile_id",
+            "selection_revision",
+            "manual_only",
             "run_id",
             "claim_token",
             "purpose",

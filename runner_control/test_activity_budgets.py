@@ -10,10 +10,10 @@ from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project
 
-from .configuration import configuration_for_settings
+from .configuration import shared_configuration
 from .gate_models import RunnerGateEvidence
 from .models import RunnerIdentity
-from .settings_models import TokenBudget
+from .settings_models import RunnerSettings, TokenBudget
 from .test_support import (
     approve_test_project,
     provision_test_profile,
@@ -41,7 +41,7 @@ class ActivityBudgetTests(TestCase):
             name="Fixture runner", token_digest="a" * 64
         )
         settings = provision_test_profile(identity, account=credential)
-        approve_test_project(
+        self.project = approve_test_project(
             Project.objects.create(
                 name="Activity fixture",
                 repository_url="https://github.com/example/activity",
@@ -49,7 +49,8 @@ class ActivityBudgetTests(TestCase):
             settings,
             publish_prs=True,
         )
-        configuration = configuration_for_settings(settings)
+        self.settings = settings
+        configuration = shared_configuration(identity)["profiles"][0]
         reading = {
             "backend": "codex",
             "credential_id": credential.pk,
@@ -132,6 +133,48 @@ class ActivityBudgetTests(TestCase):
                         else "No participating allowance readings reported."
                     ),
                 )
+
+    def test_retained_allowance_requires_the_revision_of_a_profile_using_that_account(
+        self,
+    ):
+        second = Credential(
+            name="Second profile account",
+            provider="codex",
+            kind="login",
+            token_budget=self.settings.implementation_credential.token_budget,
+        )
+        second.set_secret("managed-subscription-login")
+        second.save()
+        verify_fixture_subscription(second)
+        values = RunnerSettings.objects.values().get(pk=self.settings.pk)
+        values.pop("id")
+        values.update(name="Second profile", implementation_credential_id=second.pk)
+        alternate = RunnerSettings.objects.create(**values)
+        approve_test_project(self.project, alternate, publish_prs=True)
+        profiles = {
+            profile["runner_configuration_id"]: profile
+            for profile in shared_configuration(self.evidence.runner)["profiles"]
+        }
+        first_revision = profiles[self.settings.pk]["revision"]
+        second_revision = profiles[alternate.pk]["revision"]
+        [first] = self.evidence.report["account_readings"]
+        second_entry = deepcopy(first)
+        second_entry["reading"]["credential_id"] = second.pk
+        second_entry["reading"]["windows"][0]["remaining_percent"] = 31
+        second_entry["configuration_revision"] = second_revision
+        first["configuration_revision"] = second_revision
+        self.evidence.report["configuration_revision"] = second_revision
+        self.evidence.report["account_readings"] = [first, second_entry]
+        self.evidence.save(update_fields=["report"])
+        wrong_profile = self.client.get(reverse("runner_activity"))
+        self.assertNotContains(wrong_profile, "23% weekly remaining")
+        self.assertContains(wrong_profile, "31% weekly remaining")
+
+        first["configuration_revision"] = first_revision
+        self.evidence.save(update_fields=["report"])
+        correct_profiles = self.client.get(reverse("runner_activity"))
+        self.assertContains(correct_profiles, "23% weekly remaining", count=1)
+        self.assertContains(correct_profiles, "31% weekly remaining", count=1)
 
     def test_activity_hides_expired_or_mismatched_retained_usage(self):
         original = deepcopy(self.evidence.report)

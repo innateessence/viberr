@@ -14,9 +14,10 @@ from work_queue.models import QueueItem
 from work_queue.services import normalized_issue_revision
 
 from .configuration import (
-    configuration_document,
+    configuration_for_run,
     configuration_for_settings,
     project_fork,
+    shared_configuration,
 )
 from .models import Run
 from .publication_services import canonical_publication_facts, publication_facts
@@ -147,18 +148,19 @@ def reconciled_followup_delivery(run, observation):
         return False
 
 
-def current_configuration(item, runner, *, read_only=False):
+def current_configuration(item, run, *, read_only=False):
     if read_only:
-        saved = RunnerSettings.objects.filter(identity=runner).first()
-        if saved is None:
-            saved = RunnerSettings.objects.filter(pk=1).first()
+        saved = RunnerSettings.objects.filter(
+            identity_id=run.runner_id,
+            pk=run.configuration_snapshot.get("runner_configuration_id"),
+        ).first()
         if saved is None:
             raise RunConflict(
                 "Project native execution is disabled, paused or unavailable."
             )
         document = configuration_for_settings(saved, read_only=True)
     else:
-        document = configuration_document(runner)
+        document = configuration_for_run(run)
     project = next(
         (
             entry
@@ -312,7 +314,7 @@ def authorize_followup(
 ):
     previous = prior_run(item, followup)
     current = configuration or current_configuration(
-        item, run.runner if run else previous.runner, read_only=read_only
+        item, run or previous, read_only=read_only
     )
     limit = repair_allowance(
         item, previous, followup["workspace"], followup["owner_id"], current
@@ -348,10 +350,43 @@ def followup_wait_reason(item, configuration=None, *, lock=False):
     return ""
 
 
-def owned_followup_pull(item):
-    if item.followup and not followup_wait_reason(item):
+def owned_followup_pull(item, configuration=None):
+    if item.followup and not followup_wait_reason(item, configuration):
         return item.followup["workspace"]["repository_id"], item.followup["pull_number"]
     return None
+
+
+def compatible_repair_limit(run, workspace, owner_id):
+    limit = 0
+    for profile in shared_configuration(run.runner)["profiles"]:
+        controls = profile["global"]
+        if not controls["enabled"] or controls["paused"]:
+            continue
+        project = next(
+            (
+                entry
+                for entry in profile["projects"]
+                if entry["project_id"] == run.item.project_id
+                and entry["native_dispatch_available"]
+                and entry["publish_prs"]
+                and not entry["errors"]
+            ),
+            None,
+        )
+        if project is None:
+            continue
+        try:
+            allowed = repair_allowance(
+                run.item,
+                run,
+                workspace,
+                owner_id,
+                {**project, "credential_references": profile["credentials"]},
+            )
+        except RunConflict:
+            continue
+        limit = max(limit, allowed)
+    return limit
 
 
 def candidate_followup(run, events, owner_id):
@@ -359,8 +394,7 @@ def candidate_followup(run, events, owner_id):
         return None
     try:
         workspace, pull = verified_publication(run)
-        configuration = current_configuration(run.item, run.runner)
-        limit = repair_allowance(run.item, run, workspace, owner_id, configuration)
+        limit = compatible_repair_limit(run, workspace, owner_id)
         candidate = {
             "run_id": str(run.pk),
             "workspace": workspace,

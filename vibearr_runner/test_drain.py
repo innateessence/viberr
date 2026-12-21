@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 from vibearr_runner.controller import Controller
 from vibearr_runner.drain import acknowledge, change, requested, status
 from vibearr_runner.journal import Journal
+from vibearr_runner.test_runtime import shared_configuration
 
 
 class DrainTests(unittest.TestCase):
@@ -38,13 +39,27 @@ class DrainTests(unittest.TestCase):
         change(self.directory, True)
         self.assertFalse(status(self.directory)["drained"])
 
+    def test_pending_authentication_holds_the_drain(self):
+        change(self.directory, True)
+        with Journal(self.directory) as journal:
+            state = journal.load()
+            state["native_preflight"] = {"accounts": {"fixture": {"pending": True}}}
+            journal.save(state)
+            self.assertTrue(acknowledge(journal, state))
+            self.assertFalse(status(self.directory)["drained"])
+            state["native_preflight"]["accounts"]["fixture"]["pending"] = False
+            acknowledge(journal, state)
+            self.assertTrue(status(self.directory)["drained"])
+
     def test_drained_controller_does_not_request_new_work(self):
         change(self.directory, True)
         client = Mock()
         with Journal(self.directory) as journal:
             controller = Controller(client, journal, lifecycle_factory=Mock())
             with patch("vibearr_runner.controller.RecoveryCoordinator"):
-                result = controller.cycle({"version": 1, "operation": None}, {})
+                result = controller.cycle(
+                    {"version": 1, "operation": None}, shared_configuration()
+                )
         self.assertEqual(result, "drained")
         client.request.assert_not_called()
         self.assertTrue(status(self.directory)["drained"])
@@ -59,7 +74,7 @@ class DrainTests(unittest.TestCase):
                 Mock(), journal, lifecycle_factory=lambda *args, **kwargs: lifecycle
             )
             with patch("vibearr_runner.controller.RecoveryCoordinator"):
-                result = controller.cycle(state, {})
+                result = controller.cycle(state, shared_configuration())
         self.assertEqual(result, "owned-progress")
         lifecycle.step.assert_called_once_with(state)
         self.assertNotIn("drain_ack", state)

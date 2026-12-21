@@ -1,4 +1,5 @@
 from .test_support import (
+    claim_hints,
     CONTROLLER_SECRET,
     approve_test_project,
     provision_controller,
@@ -22,7 +23,6 @@ from work_queue.models import QueueItem
 from work_queue.services import claim_next, enqueue_item, requeue_items
 
 from .auth import token_digest
-from .configuration import configuration_document
 from .models import Run, RunEvidence, RunnerIdentity
 
 
@@ -31,12 +31,6 @@ from .models import Run, RunEvidence, RunnerIdentity
 )
 class RunnerAPITests(TestCase):
     def setUp(self):
-        snapshot = patch(
-            "runner_control.services.locked_configuration_snapshot",
-            return_value=("", {}),
-        )
-        snapshot.start()
-        self.addCleanup(snapshot.stop)
         self.token = "runner-test-token-" + "a" * 32
         self.runner = RunnerIdentity.objects.create(
             controller_digest=token_digest(CONTROLLER_SECRET),
@@ -53,15 +47,9 @@ class RunnerAPITests(TestCase):
         )
         self.item = enqueue_item(project=self.project, title="First")
         self.run_id = uuid.uuid4()
+        self.claim_requests = {}
 
     def post(self, name, data, run_id=None):
-        if name == "runner_claim":
-            data = {
-                "configuration_revision": configuration_document(self.runner)[
-                    "revision"
-                ],
-                **data,
-            }
         kwargs = (
             {"run_id": run_id or self.run_id} if name not in ["runner_claim"] else {}
         )
@@ -72,7 +60,15 @@ class RunnerAPITests(TestCase):
         )
 
     def claim(self, run_id=None):
-        return self.post("runner_claim", {"run_id": str(run_id or self.run_id)})
+        run_id = run_id or self.run_id
+        if run_id not in self.claim_requests:
+            selection = claim_hints(self.runner)
+            if Run.objects.filter(state=Run.State.ACTIVE).exists():
+                selection = self.claim_requests[self.run_id]
+            self.claim_requests[run_id] = selection
+        return self.post(
+            "runner_claim", {"run_id": str(run_id), **self.claim_requests[run_id]}
+        )
 
     def claim_token(self):
         response = self.claim()
@@ -168,7 +164,10 @@ class RunnerAPITests(TestCase):
         self.item.delete()
         self.assertIsNone(self.claim().json()["item"])
         new = enqueue_item(project=self.project, title="New")
-        replay = self.claim()
+        replay = self.post(
+            "runner_claim",
+            {"run_id": str(self.run_id), **claim_hints(self.runner, item_id=new.pk)},
+        )
         self.assertEqual(replay.json()["run"]["state"], "empty")
         self.assertIsNone(replay.json()["item"])
         new.refresh_from_db()
@@ -583,7 +582,7 @@ class RunnerAPITests(TestCase):
             self.claim_token()
         run = Run.objects.get(pk=self.run_id)
         self.assertEqual(run.configuration_revision, "a" * 64)
-        self.assertEqual(run.configuration_snapshot, snapshot)
+        self.assertEqual(run.configuration_snapshot, {**snapshot, "turn": "ordinary"})
 
     def test_active_database_constraint_rejects_missing_slot(self):
         with self.assertRaises(IntegrityError), transaction.atomic():

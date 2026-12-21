@@ -292,6 +292,7 @@ class OperatorPresentationTests(TestCase):
         self.historical.set_secret("current-run-selection")
         self.historical.save()
         self.settings = RunnerSettings.objects.get(pk=1)
+        self.settings.identity = self.runner
         self.settings.implementation_backend = "codex"
         self.settings.implementation_model = "fixture-model"
         self.settings.repository_credential = self.current
@@ -344,7 +345,9 @@ class OperatorPresentationTests(TestCase):
                 "next_boundary": None,
                 "tasks_started": 0,
                 "run_id": str(self.run.pk),
-                "configuration_revision": configuration_document()["revision"],
+                "configuration_revision": configuration_document(self.runner)[
+                    "revision"
+                ],
                 "next_check_at": (now + timedelta(seconds=60)).isoformat(),
                 "checked_at": now.isoformat(),
                 "allowed": False,
@@ -472,8 +475,8 @@ class OperatorPresentationTests(TestCase):
             self.health.report["blocking_reason"], "[redacted] [redacted] [redacted]"
         )
 
-    def test_settings_gate_sections_use_safe_presentation(self):
-        response = self.client.get(reverse("coding_runner_edit", args=[1]))
+    def test_health_gate_sections_use_safe_presentation(self):
+        response = self.client.get(reverse("runner_system"))
         self.assert_safe(response, global_values=True)
         self.assertContains(response, "Processing gates")
         self.assertContains(response, "[redacted]")
@@ -509,10 +512,10 @@ class OperatorPresentationTests(TestCase):
         self.assertContains(response, "unavailable")
 
     def test_machine_configuration_keeps_executable_contract(self):
-        from .configuration import configuration_document
+        from .configuration import shared_configuration
 
         self.approve_machine_project()
-        expected = configuration_document(self.runner)
+        expected = shared_configuration(self.runner)
         response = self.client.get(reverse("runner_configuration"))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), expected)
@@ -525,7 +528,7 @@ class OperatorPresentationTests(TestCase):
         self.settings.issue_credential.revoke()
         revoked = self.client.get(reverse("runner_configuration"))
         self.assertEqual(revoked.status_code, 200)
-        self.assertEqual(revoked.json()["projects"], [])
+        self.assertEqual(revoked.json()["profiles"][0]["projects"], [])
         self.assertEqual(revoked.json()["credentials"], [])
         self.assertNotContains(revoked, self.project.repository_url)
 
@@ -538,7 +541,7 @@ class OperatorPresentationTests(TestCase):
         self.assertNotContains(response, "Save code runner settings")
         machine = self.client.get(reverse("runner_configuration"))
         self.assertEqual(
-            machine.json()["global"]["implementation_instructions"],
+            machine.json()["profiles"][0]["global"]["implementation_instructions"],
             "previous-global-selection",
         )
         self.settings.refresh_from_db()
@@ -677,7 +680,9 @@ class OperatorPresentationTests(TestCase):
         self.settings.refresh_from_db()
         self.assertEqual(self.settings.setup_commands, commands)
         machine = self.client.get(reverse("runner_configuration"))
-        self.assertEqual(machine.json()["global"]["setup_commands"], commands)
+        self.assertEqual(
+            machine.json()["profiles"][0]["global"]["setup_commands"], commands
+        )
 
     def test_project_create_inspects_decoded_bound_json_for_selected_material(self):
         token = self.escaped_selected_token()
@@ -784,7 +789,7 @@ class OperatorPresentationTests(TestCase):
         machine = self.client.get(reverse("runner_configuration"))
         project = next(
             row
-            for row in machine.json()["projects"]
+            for row in machine.json()["profiles"][0]["projects"]
             if row["project_id"] == self.project.pk
         )
         self.assertEqual(project["effective"]["setup_commands"], commands)

@@ -28,11 +28,11 @@ from vibearr_runner.recovery import ReconciliationRequired
 from vibearr_runner.workspaces import git
 
 from .api import response_data
-from .configuration import configuration_document
 from .models import Run
 from .publication_observations import observe_run
 from .test_factory_delivery import Provider
 from .test_native_protocol import NativeProtocolMixin
+from .test_support import claim_hints
 
 
 class APIBridge:
@@ -195,9 +195,7 @@ class NativeSupervisionTests(NativeSupervisionFixture, TestCase):
             reverse("runner_claim"),
             {
                 "run_id": str(repair_id),
-                "configuration_revision": configuration_document(self.runner)[
-                    "revision"
-                ],
+                **claim_hints(self.runner),
             },
         )
         self.assertEqual(

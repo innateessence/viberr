@@ -31,6 +31,7 @@ def configuration_credential_ids(document):
         for row in document.get("credentials", [])
         if type(row.get("id")) is int
     }
+    references.update(document.get("redaction_credential_ids", ()))
     references.update(
         snapshot_credential_ids({"effective": document.get("global", {})})
     )

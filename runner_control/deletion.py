@@ -1,5 +1,6 @@
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from credentials.models import (
@@ -11,11 +12,18 @@ from credentials.models import (
 from credentials.references import snapshot_credential_ids
 from credentials.signals import selected_run_references
 from projects.models import Project
+from vibearr_runner.native_contract import PUBLICATION_WINDOW
 from work_queue.models import QueueItem
 
 from .configuration import runner_settings
-from .models import Run, RunnerIdentity
-from .services import lock_controller
+from .models import Run, RunEvidence
+from .services import (
+    ISSUE_FILING_DISPATCH,
+    ISSUE_FILING_RESULT,
+    REVIEW_FEEDBACK_DISPATCH,
+    REVIEW_FEEDBACK_RESULT,
+    lock_controller,
+)
 from .settings_models import ProjectRunnerSettings, RunnerSchedule, RunnerSettings
 
 
@@ -30,18 +38,54 @@ def delete_runner(settings_id):
     lock_configuration()
     saved = RunnerSettings.objects.select_for_update().get(pk=settings_id)
     if saved.pk == 1:
-        raise ValidationError(
-            "The default runner is required as the fallback configuration and cannot be deleted."
-        )
-    if saved.identity_id:
-        if Run.objects.filter(
-            runner_id=saved.identity_id, state=Run.State.ACTIVE
-        ).exists():
-            raise ValidationError(
-                "Stop and reconcile this runner's active work before deleting it."
-            )
-        RunnerIdentity.objects.filter(pk=saved.identity_id).update(enabled=False)
+        raise ValidationError("The default code runner record cannot be deleted.")
+    require_profile_settled(saved.pk)
     saved.delete()
+
+
+def require_profile_settled(profile_id):
+    from .native_services import resolved
+
+    pinned = Q(configuration_snapshot__runner_configuration_id=profile_id)
+    legacy = Q(runner__configuration__pk=profile_id) & (
+        Q(configuration_snapshot__runner_configuration_id__isnull=True)
+        | Q(configuration_snapshot__runner_configuration_id=None)
+    )
+    if Run.objects.filter(pinned | legacy, state=Run.State.ACTIVE).exists():
+        raise ValidationError(
+            "Stop and reconcile this profile's active work before deleting it."
+        )
+    runs = Run.objects.filter(pinned)
+    # Optional publication cannot resume once reporting was acknowledged or its window has elapsed.
+    reconcilable = runs.filter(
+        retention__reporting_acknowledged_at__isnull=True
+    ).exclude(finished_at__lt=timezone.now() - PUBLICATION_WINDOW)
+    for dispatch, result in (
+        (REVIEW_FEEDBACK_DISPATCH, REVIEW_FEEDBACK_RESULT),
+        (ISSUE_FILING_DISPATCH, ISSUE_FILING_RESULT),
+    ):
+        settled = RunEvidence.objects.filter(
+            run_id=OuterRef("run_id"),
+            kind=result,
+            payload__outcome__in=("posted", "rejected", "unknown"),
+        )
+        if (
+            RunEvidence.objects.filter(run__in=reconcilable, kind=dispatch)
+            .filter(~Exists(settled))
+            .exists()
+        ):
+            raise ValidationError(
+                "Resolve this profile's pending publication before deleting it."
+            )
+    for run in runs.filter(
+        evidence__kind="native_intent", evidence__payload__kind="delivery"
+    ).distinct():
+        _, publications = resolved(run)
+        intents = run.evidence.filter(kind="native_intent", payload__kind="delivery")
+        if any(str(entry.operation_id) not in publications for entry in intents):
+            raise ValidationError(
+                "Resolve this profile's pending publication before changing its assignment."
+            )
 
 
 @transaction.atomic

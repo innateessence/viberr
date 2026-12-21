@@ -26,17 +26,22 @@ from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, requeue_items, refresh_issue_for_launch
 
 from .auth import token_digest
-from .configuration import configuration_document
 from .models import Run, RunnerIdentity
-from .native_services import candidates, selected_account, update_status
+from .native_services import selected_account, update_status
+from .shared_selection import candidates
 from .plan_services import save_context, save_plan
 from .recovery_services import request_cancellation
 from .retention import acknowledge, purge_run
 from .secrets import secret_document
 from .services import RunConflict, claim_run, finish_run, record_evidence, recover_claim
-from .settings_models import RunnerSettings
+from .settings_models import RunnerSchedule, RunnerSettings
 from .test_settings import ConfiguredProjectMixin
-from .test_support import CONTROLLER_SECRET, approve_test_project, provision_controller
+from .test_support import (
+    claim_hints,
+    CONTROLLER_SECRET,
+    approve_test_project,
+    provision_controller,
+)
 
 
 class NativeProtocolMixin(ConfiguredProjectMixin):
@@ -101,7 +106,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         self.run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            **claim_hints(self.runner),
         )
         self.item.refresh_from_db()
         self.claim = self.item.claim_token
@@ -606,7 +611,7 @@ class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
         next_run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         self.assertEqual(next_run.item_id, next_item.pk)
         self.assertEqual(
@@ -805,6 +810,48 @@ class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
         self.github.save()
         with self.assertRaisesMessage(
             ValidationError, "separate GitHub publication connection"
+        ):
+            self.grant(scope="reconciliation")
+
+    def test_invalid_schedule_still_permits_only_pinned_reconciliation_reads(self):
+        self.complete_validation()
+        self.write(
+            "native_intent",
+            contract.delivery_intent(
+                **self.common(),
+                publication_id=str(uuid4()),
+                stage="push",
+                workspace_id=str(self.workspace_entry.operation_id),
+                workspace=self.workspace,
+            ),
+        )
+        schedule = RunnerSchedule.objects.create(name="Invalid legacy schedule")
+        RunnerSettings.objects.filter(pk=1).update(schedule_id=schedule.pk)
+        RunnerSchedule.objects.filter(pk=schedule.pk).update(
+            schedule_mode="windows",
+            windows={"invalid": True},
+        )
+        with self.assertRaisesMessage(RunConflict, "invalid schedule"):
+            self.grant()
+        writer = self.grant(scope="reconciliation")
+        self.assertEqual(writer["access_mode"], "reconciliation-read-only")
+        self.assertEqual(writer["credential"]["id"], self.github.pk)
+        source = self.grant(scope="reconciliation", purpose="issue")
+        self.assertEqual(source["credential"]["id"], self.source_read.pk)
+        self.assertEqual(source["access_mode"], "reconciliation-read-only")
+        with self.assertRaises(ValidationError):
+            self.grant(scope="reconciliation", purpose="implementation")
+        self.source_read.set_secret("rotated-source-read")
+        self.source_read.save()
+        with self.assertRaisesMessage(ValidationError, "credential changed"):
+            self.grant(scope="reconciliation", purpose="issue")
+        Project.objects.filter(pk=self.project.pk).update(github_owner_id=999)
+        with self.assertRaisesMessage(RunConflict, "Repository authority changed"):
+            self.grant(scope="reconciliation")
+        Project.objects.filter(pk=self.project.pk).update(github_owner_id=456)
+        RunnerSettings.objects.filter(pk=1).update(execution_policy={"invalid": True})
+        with self.assertRaisesMessage(
+            RunConflict, "invalid schedule or execution policy"
         ):
             self.grant(scope="reconciliation")
 
@@ -1120,15 +1167,27 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         self.assertTrue(self.run.evidence.filter(kind="native_termination").exists())
 
     def test_candidates_avoid_paid_idle_probes(self):
+        finish_run(
+            runner=self.runner,
+            run_id=self.run.pk,
+            claim_token=self.claim,
+            status="failed",
+        )
         other = Project.objects.create(
             name="Empty", repository_url="https://github.com/example/empty"
         )
         approve_test_project(other, RunnerSettings.objects.get(pk=1), publish_prs=True)
-        self.assertEqual(candidates(self.runner)["project_ids"], [])
+        self.assertEqual(
+            [row["project_id"] for row in candidates(self.runner)["items"]], []
+        )
         enqueue_item(project=other, title="Available work")
-        self.assertEqual(candidates(self.runner)["project_ids"], [other.pk])
+        self.assertEqual(
+            [row["project_id"] for row in candidates(self.runner)["items"]], [other.pk]
+        )
         RunnerSettings.objects.filter(pk=1).update(paused=True)
-        self.assertEqual(candidates(self.runner)["project_ids"], [])
+        self.assertEqual(
+            [row["project_id"] for row in candidates(self.runner)["items"]], []
+        )
 
     def test_continuation_is_not_an_initial_freshness_bypass(self):
         with self.assertRaisesMessage(ValidationError, "registered native intent"):
@@ -1190,8 +1249,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         empty = claim_run(
             runner=self.runner,
             run_id=run_id,
-            configuration_revision=configuration_document()["revision"],
-            project_ids=[],
+            settle_empty=True,
         )
         self.assertEqual(empty.state, "empty")
         replay = claim_run(
@@ -1201,10 +1259,14 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, "queued")
 
-    def test_project_filter_rejects_boolean_id(self):
+    def test_item_selector_rejects_boolean_id(self):
         requeue_items(QueueItem.objects.filter(pk=self.item.pk))
         with self.assertRaises(ValidationError):
-            claim_run(runner=self.runner, run_id=uuid4(), project_ids=[True])
+            claim_run(
+                runner=self.runner,
+                run_id=uuid4(),
+                **{**claim_hints(self.runner), "item_id": True},
+            )
 
     def github_source(self):
         from work_queue.services import import_issue
@@ -1385,7 +1447,9 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
             source_wait_reason(queued), "Waiting for successful GitHub reconciliation."
         )
         self.assertFalse(claimable_items().filter(pk=queued.pk).exists())
-        self.assertEqual(candidates(self.runner)["project_ids"], [])
+        self.assertEqual(
+            [row["project_id"] for row in candidates(self.runner)["items"]], []
+        )
 
     def test_active_source_health_does_not_excuse_closed_issue(self):
         fresh, observation = self.failed_import_during_native_attempt()
@@ -1604,7 +1668,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         newer = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            **claim_hints(self.runner),
         )
         frozen = copy.deepcopy(newer.source_snapshot)
         purge_run(self.run.pk, now=timezone.now() + timedelta(days=366))
@@ -2143,7 +2207,7 @@ class NativeHTTPTests(NativeProtocolMixin, TestCase):
         newer = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            **claim_hints(self.runner),
         )
         response = self.client.post(reverse("runner_operator_retry", args=[previous]))
         self.assertEqual(response.status_code, 409)

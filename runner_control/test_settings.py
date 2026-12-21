@@ -4,7 +4,9 @@ from threading import Event
 
 from django.core.exceptions import ValidationError
 from django.db import connection, connections, transaction
-from django.test import TestCase, TransactionTestCase
+from django.test import Client, TestCase, TransactionTestCase
+from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
 
 from credentials.models import APISettings, Credential
 from projects.models import Project
@@ -249,8 +251,20 @@ class RunnerSettingsTests(TestCase):
         response = self.client.get("/coding-runners/1/")
         self.assertContains(response, "Code runner")
         self.assertContains(response, "Set a subscription’s token budget")
-        self.assertContains(response, 'name="runner-tasks_per_window"')
-        self.assertContains(response, "release-gated")
+        self.assertContains(response, 'name="runner-tasks_per_turn"')
+        self.assertContains(response, 'placeholder="Disabled"')
+        self.assertContains(response, "Leave blank for unlimited work while eligible.")
+        self.assertContains(response, "The former task cap per window was removed.")
+        self.assertNotContains(response, 'name="runner-identity"')
+        self.assertContains(response, "Enabling can start eligible work.")
+        self.assertContains(
+            response,
+            "Leave disabled until the worker, connection and model pass acceptance.",
+        )
+        self.assertContains(response, "Queue polling interval (seconds)")
+        self.assertContains(
+            response, "GitHub discovery uses its own interval in Settings."
+        )
 
     def test_settings_post_does_not_modify_import_settings(self):
         APISettings.objects.create(auto_sync_interval_seconds=43200)
@@ -261,7 +275,7 @@ class RunnerSettingsTests(TestCase):
                 "runner-schedule": 1,
                 "runner-paused": "on",
                 "runner-polling_interval_seconds": 60,
-                "runner-tasks_per_window": 1,
+                "runner-tasks_per_turn": 1,
                 "runner-minimum_remaining_usage_percent": 40,
                 "runner-workspace_retention_days": 14,
                 "runner-plan_retention_days": 90,
@@ -273,6 +287,123 @@ class RunnerSettingsTests(TestCase):
         self.assertEqual(
             APISettings.objects.get(pk=1).auto_sync_interval_seconds, 43200
         )
+
+
+class CodeRunnerOrderViewTests(TestCase):
+    def setUp(self):
+        runner = RunnerIdentity.objects.create(name="synthetic-machine-name")
+        self.default = RunnerSettings.objects.get(pk=1)
+        self.default.identity = runner
+        self.default.priority = 0
+        self.default.save()
+        self.second = RunnerSettings.objects.create(name="Build", priority=1)
+        self.third = RunnerSettings.objects.create(
+            name="Review", priority=2, tasks_per_turn=4
+        )
+        self.index_url = reverse("coding_runner_list")
+        self.reorder_url = reverse("coding_runner_reorder")
+        self.original = f"{self.default.pk},{self.second.pk},{self.third.pk}"
+
+    def order(self):
+        return list(
+            RunnerSettings.objects.order_by("priority", "pk").values_list(
+                "pk", flat=True
+            )
+        )
+
+    def test_list_shows_priority_turns_and_labels_without_machine_identity(self):
+        response = self.client.get(self.index_url)
+        self.assertEqual(
+            [row["pk"] for row in response.context["runners"]], self.order()
+        )
+        self.assertContains(response, 'aria-label="Runners in priority order"')
+        self.assertContains(response, 'aria-label="Move Build up"')
+        self.assertContains(response, "<span>4</span>", html=True)
+        self.assertNotContains(response, "synthetic-machine-name")
+        response = self.client.get(
+            reverse("coding_runner_edit", args=[self.default.pk])
+        )
+        self.assertNotContains(response, "synthetic-machine-name")
+        self.assertContains(response, reverse("runner_system") + "#runner-gates")
+
+    def test_priority_list_reads_profiles_and_projects_in_constant_queries(self):
+        with CaptureQueriesContext(connection) as baseline:
+            self.client.get(self.index_url)
+        for number in range(8):
+            RunnerSettings.objects.create(name=f"Saved profile {number}")
+            Project.objects.create(
+                name=f"Project {number}",
+                repository_url=f"https://github.com/example/preview-{number}",
+            )
+        with self.assertNumQueries(len(baseline)) as queries:
+            response = self.client.get(self.index_url)
+        self.assertContains(response, "Saved profile 7")
+        self.assertFalse(any("FOR UPDATE" in query["sql"] for query in queries))
+
+    def test_move_and_drag_save_order_without_changing_turns(self):
+        response = self.client.post(
+            self.reorder_url,
+            {"expected_order": self.original, "move": f"{self.third.pk}:up"},
+            follow=True,
+        )
+        self.assertContains(response, "Priority order saved. Runner is now 2 of 3.")
+        self.assertEqual(self.order(), [self.default.pk, self.third.pk, self.second.pk])
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "expected_order": ",".join(map(str, self.order())),
+                "order": f"{self.second.pk},{self.third.pk},{self.default.pk}",
+                "moved": self.second.pk,
+            },
+            follow=True,
+        )
+        self.assertContains(response, "Priority order saved. Runner is now 1 of 3.")
+        self.assertEqual(self.order(), [self.second.pk, self.third.pk, self.default.pk])
+        self.third.refresh_from_db()
+        self.assertEqual(self.third.tasks_per_turn, 4)
+
+    def test_rejects_stale_order_and_renders_current_list(self):
+        self.client.post(
+            self.reorder_url,
+            {"expected_order": self.original, "move": f"{self.third.pk}:up"},
+        )
+        response = self.client.post(
+            self.reorder_url,
+            {"expected_order": self.original, "move": f"{self.default.pk}:down"},
+        )
+        self.assertContains(response, "The runner list changed", status_code=409)
+        self.assertEqual(self.order(), [self.default.pk, self.third.pk, self.second.pk])
+        self.assertEqual(
+            response.context["expected_order"], ",".join(map(str, self.order()))
+        )
+
+    def test_rejects_invalid_moves_without_changes(self):
+        for invalid in (
+            {"move": f"{self.default.pk}:up"},
+            {"move": "90000:down"},
+            {"move": f"{self.second.pk}:left"},
+            {
+                "order": f"{self.default.pk},{self.second.pk},90000",
+                "moved": self.second.pk,
+            },
+            {
+                "order": f"{self.default.pk},{self.second.pk},{self.second.pk}",
+                "moved": self.second.pk,
+            },
+        ):
+            with self.subTest(invalid=invalid):
+                response = self.client.post(
+                    self.reorder_url, {"expected_order": self.original, **invalid}
+                )
+                self.assertContains(response, "Invalid priority order", status_code=400)
+                self.assertEqual(
+                    self.order(), [self.default.pk, self.second.pk, self.third.pk]
+                )
+
+    def test_reorder_requires_post_and_csrf(self):
+        client = Client(enforce_csrf_checks=True)
+        self.assertEqual(client.get(self.reorder_url).status_code, 405)
+        self.assertEqual(client.post(self.reorder_url).status_code, 403)
 
 
 class ConfiguredProjectMixin:

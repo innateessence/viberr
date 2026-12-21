@@ -26,6 +26,9 @@ class Maintenance:
         self.workspaces = workspaces
         self.disk_usage = disk_usage
 
+    def has_disk_capacity(self) -> bool:
+        return self.disk_usage(self.journal.directory).free >= MINIMUM_FREE_BYTES
+
     def acknowledge(
         self, state, run_id: str, claim_token: str, finish_digest: str
     ) -> None:
@@ -69,7 +72,7 @@ class Maintenance:
         pending = gate.get("pending_claim") or {}
         if pending.get("interval_id"):
             referenced.add(pending["interval_id"])
-        current = (gate.get("checkpoint", {}).get("interval") or {}).get("id")
+        current = ((gate.get("checkpoint") or {}).get("interval") or {}).get("id")
         if current:
             referenced.add(current)
         for interval_id, end in list(gate.get("interval_ends", {}).items()):

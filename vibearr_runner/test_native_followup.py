@@ -461,11 +461,11 @@ class NativeFollowupTests(unittest.TestCase):
             feedback_read = True
             return feedback
 
-        def read_usage(account, now):
+        def read_usage(account, now, *, binding=None):
             nonlocal revoked
             if feedback_read:
                 revoked = True
-            return original_usage(account, now)
+            return original_usage(account, now, binding=binding)
 
         def request(method, path, payload=None):
             if (

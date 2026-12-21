@@ -27,7 +27,8 @@ from .recovery_services import record_cancellation_request, request_cancellation
 from .secrets import review_source_credential
 from .services import RunConflict, lock_controller
 from .settings_models import RunnerSettings
-from .test_support import approve_test_project, provision_controller
+from .shared_selection import candidates
+from .test_support import approve_test_project, claim_hints, provision_controller
 
 
 class ReviewClaimFixture:
@@ -82,26 +83,40 @@ class ReviewClaimFixture:
             verify_fixture_subscription(credential)
         return credential
 
-    def configured_review_claim(self, run_id=None, **selectors):
+    def configured_review_claim(
+        self, run_id=None, *, manual_only=False, item_id=None, **fields
+    ):
+        if run_id is None:
+            selectors = claim_hints(
+                self.runner, manual_only=manual_only, item_id=item_id
+            )
+        else:
+            selectors = {"project_ids": [], "review_project_ids": [self.project.pk]}
+        if fields.get("settle_empty"):
+            selectors = {}
         return self.client.post(
             reverse("runner_claim"),
             {
                 "run_id": str(run_id or uuid4()),
-                "configuration_revision": configuration_document(self.runner)[
-                    "revision"
-                ],
-                "project_ids": [],
-                "review_project_ids": [self.project.pk],
                 **selectors,
+                **fields,
             },
             content_type="application/json",
         )
 
     def claim_review(self):
-        response = self.configured_review_claim()
+        reviews = [
+            row["item_id"]
+            for row in candidates(self.runner)["items"]
+            if row["project_id"] == self.project.pk and row["workflow"] == "review"
+        ]
+        self.assertTrue(reviews, "Expected an eligible review for this project.")
+        item_id = reviews[0]
+        response = self.configured_review_claim(item_id=item_id)
         self.assertEqual(response.status_code, 200, response.content)
         run = Run.objects.get(pk=response.json()["run"]["id"])
         self.assertEqual(run.state, Run.State.ACTIVE)
+        self.assertEqual(run.item_id, item_id)
         return run
 
 
@@ -151,7 +166,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         self.project.save(update_fields=["validation_profile"])
         return repository
 
-    def test_only_opted_in_native_claim_pins_the_fork_review(self):
+    def test_explicit_candidate_claim_pins_the_fork_review(self):
         document = configuration_document(self.runner)
         [project] = document["projects"]
         self.assertEqual(project["errors"][0]["code"], "unsupported_checks")
@@ -159,12 +174,13 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         self.assertTrue(project["review_dispatch_available"])
         self.assertFalse(project["native_dispatch_available"])
         self.assertEqual(document["accounts"][0]["project_ids"], [self.project.pk])
-        legacy = self.candidates()
-        self.assertEqual(legacy["project_ids"], [])
-        self.assertNotIn("review_project_ids", legacy)
-        ready = self.candidates(manual_only="true", include_reviews="true")
-        self.assertEqual(ready["review_project_ids"], [self.project.pk])
-        response = self.configured_review_claim(review_project_ids=[])
+        for selection in (self.candidates(), self.candidates(manual_only="true")):
+            [ready] = selection["items"]
+            self.assertEqual(
+                (ready["item_id"], ready["project_id"], ready["workflow"]),
+                (self.item.pk, self.project.pk, "review"),
+            )
+        response = self.configured_review_claim(settle_empty=True)
         self.assertEqual(response.json()["run"]["state"], Run.State.EMPTY)
 
         run = self.claim_review()
@@ -204,26 +220,29 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
             200,
         )
 
-    def test_project_lists_are_explicit_and_validated_independently(self):
-        for selector in ("project_ids", "review_project_ids"):
-            for invalid in (None, True, "1", [True], [0], [2**63], [1, 1]):
+    def test_item_and_profile_ids_are_required_positive_integers(self):
+        hints = claim_hints(self.runner)
+        for selector in ("item_id", "profile_id"):
+            for invalid in (None, True, "1", 0, 2**63, [1, 1]):
                 with self.subTest(selector=selector, invalid=invalid):
-                    response = self.configured_review_claim(**{selector: invalid})
+                    response = self.client.post(
+                        reverse("runner_claim"),
+                        {"run_id": str(uuid4()), **hints, selector: invalid},
+                        content_type="application/json",
+                    )
                     self.assertEqual(response.status_code, 400)
-                    self.assertIn(selector, response.json()["errors"])
-        response = self.client.post(
-            reverse("runner_claim"),
-            {"run_id": str(uuid4()), "review_project_ids": [self.project.pk]},
-            content_type="application/json",
-        )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("project_ids", response.json()["errors"])
+                    self.assertIn("claim", response.json()["errors"])
         self.assertFalse(Run.objects.exists())
 
     def test_failed_review_scan_blocks_reviews_until_reconciled(self):
         Project.objects.filter(pk=self.project.pk).update(sync_review_failed=True)
         self.assertEqual(
-            self.candidates(include_reviews="true")["review_project_ids"], []
+            [
+                row["project_id"]
+                for row in self.candidates()["items"]
+                if row["workflow"] == "review"
+            ],
+            [],
         )
         self.assertEqual(
             self.configured_review_claim().json()["run"]["state"], Run.State.EMPTY
@@ -241,11 +260,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         )
         approve_test_project(coding_project, self.settings, publish_prs=True)
         manual = enqueue_item(project=coding_project, title="Manual task")
-        selectors = {
-            "project_ids": [coding_project.pk],
-            "review_project_ids": [self.project.pk],
-        }
-        first = self.configured_review_claim(**selectors).json()
+        first = self.configured_review_claim().json()
         self.assertEqual(first["item"]["id"], self.item.pk)
         response = self.client.post(
             reverse("runner_finish", args=[first["run"]["id"]]),
@@ -259,12 +274,14 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         reconcile(self.project.pk, pull(head_sha="c" * 40))
         self.assertEqual(
-            self.candidates(include_reviews="true")["review_project_ids"],
+            [
+                row["project_id"]
+                for row in self.candidates()["items"]
+                if row["workflow"] == "review"
+            ],
             [self.project.pk],
         )
-        self.assertEqual(
-            self.configured_review_claim(**selectors).json()["item"]["id"], manual.pk
-        )
+        self.assertEqual(self.configured_review_claim().json()["item"]["id"], manual.pk)
 
     def test_operator_cancellation_stays_held_on_the_same_revision(self):
         run = self.claim_review()
@@ -345,15 +362,28 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
             with self.subTest(monitored=monitored):
                 self.project.monitored = monitored
                 self.project.save(update_fields=["monitored"])
-                ready = self.candidates(include_reviews="true")
-                self.assertEqual(ready["project_ids"], [])
+                ready = self.candidates()["items"]
                 self.assertEqual(
-                    ready["review_project_ids"], [self.project.pk] if monitored else []
+                    [row for row in ready if row["workflow"] == "native"], []
                 )
-                response = self.configured_review_claim(
-                    project_ids=[self.project.pk], review_project_ids=[]
+                self.assertEqual(
+                    [row["project_id"] for row in ready if row["workflow"] == "review"],
+                    [self.project.pk] if monitored else [],
                 )
-                self.assertEqual(response.json()["run"]["state"], Run.State.EMPTY)
+                selection = self.candidates()
+                response = self.client.post(
+                    reverse("runner_claim"),
+                    {
+                        "run_id": str(uuid4()),
+                        "item_id": manual.pk,
+                        "profile_id": self.settings.pk,
+                        "configuration_revision": selection["configuration_revision"],
+                        "selection_revision": selection["selection_revision"],
+                    },
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 409, response.content)
+                self.assertFalse(Run.objects.filter(item=manual).exists())
                 for credential in (repository, self.issue):
                     response = self.selected_secret(
                         scope="preflight",
@@ -368,9 +398,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         self.enable_coding_requirements()
         approve_test_project(self.project, self.settings, publish_prs=True)
         manual = enqueue_item(project=self.project, title="Existing manual task")
-        response = self.configured_review_claim(
-            project_ids=[self.project.pk], review_project_ids=[]
-        )
+        response = self.configured_review_claim(item_id=manual.pk)
         self.assertEqual(response.json()["item"]["id"], manual.pk)
         run = Run.objects.get(pk=response.json()["run"]["id"])
         self.assertEqual(self.grant(run, "implementation").status_code, 200)

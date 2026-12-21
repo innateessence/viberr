@@ -8,7 +8,9 @@ from .client import (
     APIError,
     AuthenticationError,
     Client,
+    ConflictError,
     InvalidResponse,
+    UnavailableError,
 )
 from .journal import Journal, JournalError
 from .gates import (
@@ -24,9 +26,10 @@ from .gates import (
 from .backend_registry import BackendRegistry
 from .drain import requested as drain_requested
 from .issue_filing import publish_issue
-from .recovery import RecoveryCoordinator, ReconciliationRequired
+from .recovery import RecoveryCoordinator, ReconciliationRequired, verify_claim_identity
 from .lifecycle import Lifecycle
 from .review_feedback import REQUEST_TIMEOUT as FEEDBACK_TIMEOUT, publish_review
+from .shared_dispatch import TaskSelection, candidate_page, id_order, profile_documents
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +46,10 @@ def processing_configuration(configuration):
     if configuration.get("native_dispatch_available") is True:
         return {**configuration, "execution_ready": True}
     return configuration
+
+
+def run_configuration(configuration, snapshot):
+    return profile_documents(configuration).get(snapshot.get("runner_configuration_id"))
 
 
 def verify_project_access(configuration, snapshot):
@@ -89,37 +96,20 @@ def verify_project_access(configuration, snapshot):
 
 
 def budget_edit_only(previous, current):
-    if previous.get("schema_version") == current.get("schema_version") == 2:
-
-        def without_budgets(configuration):
-            return {
-                **configuration,
-                "revision": "",
-                "accounts": [
-                    {
-                        **account,
-                        "token_budget": (account.get("token_budget") or {}).get("id"),
-                    }
-                    for account in configuration["accounts"]
-                ],
-            }
-
-        return without_budgets(previous) == without_budgets(current)
-    previous_controls = previous["global"]
-    old_budget = previous_controls.get("token_budget")
-    new_budget = current["global"].get("token_budget")
-    return (
-        old_budget is not None
-        and new_budget is not None
-        and old_budget["id"] == new_budget["id"]
-        and old_budget != new_budget
-        and {
-            **previous,
-            "revision": current["revision"],
-            "global": {**previous_controls, "token_budget": new_budget},
+    def without_budgets(configuration):
+        return {
+            **configuration,
+            "revision": "",
+            "accounts": [
+                {
+                    **account,
+                    "token_budget": (account.get("token_budget") or {}).get("id"),
+                }
+                for account in configuration["accounts"]
+            ],
         }
-        == current
-    )
+
+    return without_budgets(previous) == without_budgets(current)
 
 
 class Controller:
@@ -156,13 +146,7 @@ class Controller:
             raise JournalError("Journal belongs to a different runner identity.")
         self.check_shutdown()
         configuration = self.client.configuration()
-        if configuration.get("schema_version") != 2:
-            raise InvalidResponse("Runner configuration version is unsupported.")
-        revision = configuration.get("revision")
-        if not isinstance(revision, str) or not revision:
-            raise InvalidResponse("Runner configuration revision is missing.")
-        if not isinstance(configuration.get("global"), dict):
-            raise InvalidResponse("Runner global configuration is missing.")
+        profile_documents(configuration)
         self.check_shutdown()
         active = self.client.active()
         if (
@@ -185,6 +169,7 @@ class Controller:
         remote = self.client.reconcile(run_id)
         if remote["run"]["state"] != "active":
             raise OwnershipLost("Remote run no longer owns execution.")
+        verify_claim_identity(state["run"]["run"], remote["run"])
         state["run"]["run"] = remote["run"]
         if remote["run"].get("cancellation_requested_at"):
             self.journal.save(state)
@@ -201,10 +186,11 @@ class Controller:
         if not self.reconcile_owned(run_id):
             return False
         self.check_shutdown()
-        configuration = self.client.configuration()
-        verify_project_access(
-            configuration, state["run"]["run"].get("configuration_snapshot", {})
-        )
+        snapshot = state["run"]["run"].get("configuration_snapshot", {})
+        configuration = run_configuration(self.client.configuration(), snapshot)
+        if configuration is None:
+            return False
+        verify_project_access(configuration, snapshot)
         if resume:
             self.check_shutdown()
             evidence = state.get("gates", {}).get("checkpoint") or {}
@@ -213,11 +199,7 @@ class Controller:
                 checkpoint == evidence.get("checkpoint") == "periodic"
                 and evidence.get("run_id") == run_id
                 and evidence.get("configuration_revision") == configuration["revision"]
-                and permits_active_prompt(
-                    evidence.get("reasons", ()),
-                    evidence.get("token_budget"),
-                    evidence.get("readings", ()),
-                )
+                and permits_active_prompt(evidence.get("reasons", ()))
                 and processing_configuration(configuration).get(
                     "execution_ready", False
                 )
@@ -234,9 +216,11 @@ class Controller:
         if checkpoint in {"model", "periodic"}:
             if not self.reconcile_owned(run_id):
                 return False
-            current = self.client.configuration()
-            if current["revision"] != configuration["revision"] and not (
-                active_prompt and budget_edit_only(configuration, current)
+            current = run_configuration(self.client.configuration(), snapshot)
+            if (
+                current is None
+                or current["revision"] != configuration["revision"]
+                and not (active_prompt and budget_edit_only(configuration, current))
             ):
                 return False
             configuration = current
@@ -253,85 +237,29 @@ class Controller:
         checkpoint="claim",
         run_id=None,
         selected_accounts=None,
-        alternatives=False,
-        defer_window_limit=False,
     ):
         self.check_shutdown()
-        accounts = configuration["accounts"]
-        if configuration.get("schema_version") == 2:
-            if run_id is not None:
-                account = effective_account(
-                    state["run"]["run"]
-                    .get("configuration_snapshot", {})
-                    .get("effective", {})
-                )
-                selected_accounts = [] if account is None else [account]
-            if selected_accounts is not None:
-                accounts = selected_accounts
-        elif run_id is not None:
-            frozen = state.get("gates", {}).get("attempt_accounts", {}).get(run_id, [])
-            effective = (
+        if run_id is not None:
+            account = effective_account(
                 state["run"]["run"]
                 .get("configuration_snapshot", {})
                 .get("effective", {})
             )
-            if effective.get("implementation_backend") and effective.get(
-                "implementation_credential_id"
-            ):
-                configuration = {
-                    **configuration,
-                    "accounts": [
-                        *accounts,
-                        {
-                            "backend": effective["implementation_backend"],
-                            "credential_id": effective["implementation_credential_id"],
-                        },
-                    ],
-                }
-                accounts = configuration["accounts"]
-            accounts = [*accounts, *frozen]
-        self.gates.adapters.update(self.backends.usage_adapters(accounts))
+            selected_accounts = [] if account is None else [account]
+        self.gates.adapters.update(
+            self.backends.usage_adapters(selected_accounts or [])
+        )
         decision = self.gates.evaluate(
             processing_configuration(configuration),
             state,
             checkpoint=checkpoint,
             run_id=run_id,
             selected_accounts=selected_accounts,
-            alternatives=alternatives,
-            defer_window_limit=defer_window_limit,
         )
         self.check_shutdown()
         self.client.gate_report(decision.report_data())
         self.check_shutdown()
         return decision
-
-    def fresh_claim_gate(
-        self,
-        state,
-        revision,
-        *,
-        verify_authority=None,
-        selected_accounts=None,
-        alternatives=False,
-    ):
-        self.check_shutdown()
-        configuration = self.client.configuration()
-        if configuration["revision"] != revision:
-            return None
-        decision = self.gate(
-            configuration,
-            state,
-            selected_accounts=selected_accounts,
-            alternatives=alternatives,
-        )
-        if not decision.allowed:
-            return None
-        if verify_authority is not None:
-            verify_authority()
-        if self.client.configuration()["revision"] != revision:
-            return None
-        self.check_shutdown()
-        return decision if self.gates.current(decision) else None
 
     def reconcile(self, state: dict[str, Any]) -> None:
         self.check_shutdown()
@@ -342,14 +270,17 @@ class Controller:
     def refresh_idle_usage(self, configuration, state, authorized):
         if not authorized:
             return
+        profiles = profile_documents(configuration).values()
         accounts = {
-            str(account["credential_id"]): account
-            for account in configuration["accounts"]
+            str(account["credential_id"]): (profile, account)
+            for profile in profiles
+            if self.profile_open(profile)
+            for account in profile["accounts"]
             if account["credential_id"] in authorized
             and account.get("subscription_verified")
             and not account.get("budget_conflict")
         }
-        gate = state["gates"]
+        gate = state.get("gates", {})
         checked = {
             key: time
             for key, time in gate.get("idle_usage_checked", {}).items()
@@ -366,16 +297,24 @@ class Controller:
         if not due:
             return
         current = self.client.configuration()
-        if current["revision"] != configuration[
-            "revision"
-        ] or not self.gates.processing_window_open(current):
+        if current["revision"] != configuration["revision"]:
             return
         key = min(due, key=lambda ref: checked.get(ref, ""))
+        profile, account = accounts[key]
+        if (
+            not self.profile_open(profile)
+            or drain_requested(self.journal.directory) is not None
+        ):
+            return
         checked[key] = stamp(now)
-        gate["idle_usage_checked"] = checked
-        self.gate(current, state, checkpoint="idle", selected_accounts=[accounts[key]])
+        self.gate(profile, state, checkpoint="idle", selected_accounts=[account])
+        state["gates"]["idle_usage_checked"] = checked
+        self.journal.save(state)
 
-    def publication_gate(self, configuration):
+    def publication_gate(self, configuration, snapshot=None):
+        snapshot = snapshot or {}
+        configuration = run_configuration(configuration, snapshot)
+
         def allowed(*, refresh=False, unchanged=False):
             nonlocal configuration
             try:
@@ -385,20 +324,21 @@ class Controller:
                 ):
                     return False
                 if refresh:
-                    current = self.client.request(
-                        "GET", "/api/v1/runner/configuration/", timeout=FEEDBACK_TIMEOUT
-                    )
+                    try:
+                        document = self.client.configuration(timeout=FEEDBACK_TIMEOUT)
+                    except ConflictError as exc:
+                        raise UnavailableError(
+                            "Runner configuration changed during publication refresh."
+                        ) from exc
+                    current = run_configuration(document, snapshot)
+                    if current is None or configuration is None:
+                        return False
                     revision = current.get("revision")
-                    if (
-                        current.get("schema_version")
-                        != configuration.get("schema_version")
-                        or not isinstance(revision, str)
-                        or not revision
-                        or unchanged
-                        and revision != configuration["revision"]
-                    ):
+                    if unchanged and revision != configuration["revision"]:
                         return False
                     configuration = current
+                if configuration is None:
+                    return False
                 controls = configuration["global"]
                 return (
                     processing_configuration(configuration).get("execution_ready")
@@ -409,20 +349,305 @@ class Controller:
                     and drain_requested(self.journal.directory) is None
                     and not self.stop.is_set()
                 )
-            except (KeyError, TypeError, ValueError, OSError):
+            except (InvalidResponse, KeyError, TypeError, ValueError, OSError):
                 return False
 
         return allowed
 
     def publish_review_feedback(self, local, configuration):
-        publish_review(self.client, local, self.publication_gate(configuration))
+        publish_review(
+            self.client,
+            local,
+            self.publication_gate(
+                configuration, local["run"].get("configuration_snapshot")
+            ),
+        )
 
     def publish_issue_filing(self, local, configuration):
-        return publish_issue(self.client, local, self.publication_gate(configuration))
+        return publish_issue(
+            self.client,
+            local,
+            self.publication_gate(
+                configuration, local["run"].get("configuration_snapshot")
+            ),
+        )
+
+    @staticmethod
+    def pending_preflight(state):
+        return [
+            entry
+            for entry in state.get("native_preflight", {}).get("accounts", {}).values()
+            if entry.get("pending")
+        ]
+
+    def shared_checkpoint(
+        self, state, selection, accounts, *, active_prompt=False, verify_authority=None
+    ):
+        self.check_shutdown()
+        if selection is None or drain_requested(self.journal.directory) is not None:
+            return None
+        configuration = self.client.configuration()
+        profiles = profile_documents(configuration)
+        profile = profiles.get(selection.profile_id)
+        if (
+            configuration["revision"] != selection.configuration_revision
+            or profile is None
+            or profile["revision"] != selection.profile_revision
+            or not self.profile_open(profile)
+        ):
+            return None
+        decision = self.gate(profile, state, selected_accounts=accounts)
+        if not (decision.permits_active_prompt if active_prompt else decision.allowed):
+            return None
+        if verify_authority is not None:
+            verify_authority()
+        if not selection.current(self.client, selection.manual_only):
+            return None
+        self.check_shutdown()
+        current = (
+            self.profile_open(profile)
+            if active_prompt
+            else self.gates.current(decision)
+        )
+        if drain_requested(self.journal.directory) is not None or not current:
+            return None
+        return decision
+
+    def profile_open(self, profile):
+        controls = profile["global"]
+        return (
+            processing_configuration(profile).get("execution_ready") is True
+            and controls["enabled"] is True
+            and controls["paused"] is False
+            and self.gates.processing_window_open(profile)
+        )
+
+    def settle_shared_preflight(self, state, configuration, lifecycle):
+        pending = self.pending_preflight(state)
+        if len(pending) != 1:
+            raise JournalError(
+                "Multiple pending authentication operations require reconciliation."
+            )
+        saved = pending[0].get("selection")
+        selection = TaskSelection.restore(saved)
+        profiles = profile_documents(configuration)
+        profile = profiles.get(selection.profile_id) if selection is not None else None
+        if (
+            profile is None
+            or configuration["revision"] != selection.configuration_revision
+            or profile["revision"] != selection.profile_revision
+            or state.get("run")
+            or drain_requested(self.journal.directory) is not None
+        ):
+            selection = None
+
+        def capacity_available():
+            try:
+                return self.maintenance is None or self.maintenance.has_disk_capacity()
+            except OSError:
+                return False
+
+        def checkpoint(
+            *, active_prompt=False, verify_authority=None, selected_accounts=None
+        ):
+            return (
+                selection is not None
+                and bool(selected_accounts)
+                and capacity_available()
+                and self.shared_checkpoint(
+                    state,
+                    selection,
+                    selected_accounts,
+                    active_prompt=active_prompt,
+                    verify_authority=verify_authority,
+                )
+                is not None
+            )
+
+        lifecycle.settle_preflight(
+            profile or {"revision": "", "projects": [], "credentials": []},
+            state,
+            dispatch_checkpoint=checkpoint,
+            scoped=True,
+            selection=selection,
+        )
+        if (
+            selection is not None
+            and pending[0].get("pending")
+            and not pending[0].get("start_intent")
+            and not pending[0].get("retiring")
+            and not pending[0].get("retiring_before_start")
+            and self.profile_open(profile)
+            and capacity_available()
+        ):
+            lifecycle.ready(
+                profile, state, dispatch_checkpoint=checkpoint, selection=selection
+            )
+
+    def select_shared_task(self, state, configuration, lifecycle, recovery):
+        profiles = profile_documents(configuration)
+        open_profiles = {
+            identity
+            for identity, profile in profiles.items()
+            if self.profile_open(profile)
+        }
+        if not open_profiles:
+            for profile in profiles.values():
+                self.gate(profile, state, selected_accounts=[])
+            return "wait"
+        manual_only = lifecycle.candidate_mode()
+        if manual_only is None:
+            return "wait"
+        after = None
+        visited = set()
+        decisions = {}
+        selection_revision = None
+        while True:
+            self.check_shutdown()
+            page = candidate_page(self.client, manual_only, after)
+            if page["configuration_revision"] != configuration["revision"] or (
+                selection_revision is not None
+                and selection_revision != page["selection_revision"]
+            ):
+                return "wait"
+            selection_revision = page["selection_revision"]
+            for item in page["items"]:
+                if not set(item["profile_ids"]).issubset(profiles):
+                    raise InvalidResponse("Candidates named an unknown runner profile.")
+                for drain, order in (
+                    (True, "drain_profile_ids"),
+                    (False, "profile_ids"),
+                ):
+                    for identity in item[order]:
+                        if identity not in open_profiles:
+                            continue
+                        profile = profiles[identity]
+                        project = next(
+                            (
+                                entry
+                                for entry in profile["projects"]
+                                if entry["project_id"] == item["project_id"]
+                            ),
+                            None,
+                        )
+                        if project is None:
+                            raise InvalidResponse(
+                                "Candidate project is missing from its approved profile."
+                            )
+                        account = effective_account(project["effective"])
+                        if account is None:
+                            continue
+                        key = identity, account_key(account)
+                        decision = decisions.get(key)
+                        if decision is None or not self.gates.current(decision):
+                            decision = self.gate(
+                                profile, state, selected_accounts=[account]
+                            )
+                            decisions[key] = decision
+                        draining = self.draining(decision)
+                        if not decision.allowed or draining != drain:
+                            continue
+                        selection = TaskSelection(
+                            item["item_id"],
+                            item["project_id"],
+                            item["workflow"],
+                            identity,
+                            profile["revision"],
+                            configuration["revision"],
+                            selection_revision,
+                            manual_only,
+                            after,
+                        )
+                        result = self.try_shared_task(
+                            state,
+                            lifecycle,
+                            recovery,
+                            profile,
+                            selection,
+                            account,
+                            drain,
+                        )
+                        if result is not None:
+                            return result
+            if not page["items"] and after is None:
+                usage_ids = page.get("usage_credential_ids", [])
+                if not id_order(usage_ids):
+                    raise InvalidResponse("Idle usage account references are invalid.")
+                self.refresh_idle_usage(configuration, state, set(usage_ids))
+            after = page["next_after"]
+            if after is None:
+                if self.maintenance and state.get("native_readiness_error"):
+                    self.maintenance.blocked(state, state["native_readiness_error"])
+                return "wait"
+            if after in visited:
+                raise InvalidResponse(
+                    "Shared runner candidate pagination did not advance."
+                )
+            visited.add(after)
+
+    @staticmethod
+    def draining(decision):
+        return any(
+            reading.get("weekly_drain", {}).get("active") is True
+            for reading in decision.readings
+        )
+
+    def try_shared_task(
+        self, state, lifecycle, recovery, profile, selection, account, drain
+    ):
+        def checkpoint(
+            *, active_prompt=False, verify_authority=None, selected_accounts=None
+        ):
+            if not selected_accounts or any(
+                account_key(value) != account_key(account)
+                for value in selected_accounts
+            ):
+                return False
+            return (
+                self.shared_checkpoint(
+                    state,
+                    selection,
+                    [account],
+                    active_prompt=active_prompt,
+                    verify_authority=verify_authority,
+                )
+                is not None
+            )
+
+        if not lifecycle.ready(
+            profile, state, dispatch_checkpoint=checkpoint, selection=selection
+        ):
+            return "preflight_pending" if self.pending_preflight(state) else None
+        if self.pending_preflight(state):
+            raise JournalError("Authentication still owns the execution slot.")
+        decision = self.shared_checkpoint(state, selection, [account])
+        if decision is None or self.draining(decision) != drain:
+            return "wait"
+        run_id = str(uuid4())
+        try:
+            self.gates.prepare_claim(state, run_id, decision)
+        except CheckpointExpired:
+            return "wait"
+        payload = {"run_id": run_id, **selection.claim_data(), "drain": drain}
+        self.journal.prepare(state, run_id, "claim", payload)
+        worker_ready = lifecycle.claim_ready()
+        self.check_shutdown()
+        if (
+            not worker_ready
+            or not self.gates.current(decision)
+            or drain_requested(self.journal.directory) is not None
+        ):
+            state["operation"] = None
+            self.gates.abandon_claim(state, run_id)
+            return "wait"
+        result = self.client.request("POST", "/api/v1/runner/runs/claim/", payload)
+        recovery.accept_claim(state, result)
+        return "claimed" if state.get("run") else "empty"
 
     def cycle(self, state, configuration):
         self.check_shutdown()
         self.state = state
+        profile_documents(configuration)
         recovery = RecoveryCoordinator(
             self.client, self.journal, self.gates, check_shutdown=self.check_shutdown
         )
@@ -433,6 +658,9 @@ class Controller:
         lifecycle = self.lifecycle_factory(
             self.client, self.journal, self.checkpoint, stop=self.stop
         )
+        if self.pending_preflight(state):
+            self.settle_shared_preflight(state, configuration, lifecycle)
+            return "preflight_pending"
         local = state.get("run")
         if local:
             if local["run"]["state"] == "completed":
@@ -471,147 +699,7 @@ class Controller:
         if acknowledge(self.journal, state):
             return "drained"
         self.check_shutdown()
-        native = isinstance(lifecycle, Lifecycle)
-        scoped = native and configuration.get("schema_version") == 2
-        decision = self.gate(
-            configuration,
-            state,
-            selected_accounts=[] if scoped else None,
-            defer_window_limit=scoped,
-        )
-        revision = configuration["revision"]
-
-        def auth_checkpoint(
-            *, active_prompt=False, verify_authority=None, selected_accounts=None
-        ):
-            if not active_prompt:
-                if scoped and not selected_accounts:
-                    return False
-                return (
-                    self.fresh_claim_gate(
-                        state,
-                        revision,
-                        verify_authority=verify_authority,
-                        selected_accounts=selected_accounts,
-                    )
-                    is not None
-                )
-            self.check_shutdown()
-            current = self.client.configuration()
-            self.check_shutdown()
-            if current["revision"] != revision:
-                return False
-            active_gate = (
-                self.gate(current, state, selected_accounts=selected_accounts)
-                if scoped and selected_accounts is not None
-                else decision
-            )
-            return (
-                active_gate.permits_active_prompt
-                and self.gates.processing_window_open(current)
-            )
-
-        ready = (
-            lifecycle.ready(
-                configuration,
-                state,
-                dispatch_checkpoint=auth_checkpoint,
-            )
-            if native and decision.allowed
-            else None
-        )
-        if not decision.allowed or not (
-            ready if native else lifecycle.ready(configuration)
-        ):
-            pending_auth = (
-                state.get("native_preflight", {}).get("accounts", {}).values()
-            )
-            if native and any(entry.get("pending") for entry in pending_auth):
-                if not decision.allowed:
-                    lifecycle.settle_preflight(
-                        configuration, state, dispatch_checkpoint=auth_checkpoint
-                    )
-                if auth_checkpoint(active_prompt=True):
-                    if any(
-                        entry.get("pending") and entry.get("start_intent")
-                        for entry in pending_auth
-                    ):
-                        return "preflight_pending"
-                else:
-                    self.suspend_owned(state)
-            elif not decision.allowed and not decision.permits_active_prompt:
-                self.suspend_owned(state)
-            elif scoped and decision.allowed and lifecycle.idle_usage_credential_ids:
-                self.refresh_idle_usage(
-                    configuration, state, set(lifecycle.idle_usage_credential_ids)
-                )
-            elif native and self.maintenance and state.get("native_readiness_error"):
-                self.maintenance.blocked(state, state["native_readiness_error"])
-            return "wait"
-        if native:
-            if scoped:
-                claim_lists = (
-                    lifecycle.claim_project_ids,
-                    lifecycle.claim_review_project_ids,
-                    lifecycle.claim_analysis_project_ids,
-                )
-                project_accounts = {
-                    project["project_id"]: effective_account(project["effective"])
-                    for project in configuration["projects"]
-                }
-                selected = [
-                    account
-                    for project_id in dict.fromkeys(
-                        project_id for ids in claim_lists for project_id in ids
-                    )
-                    if (account := project_accounts.get(project_id)) is not None
-                ]
-                if not selected:
-                    return "wait"
-                decision = self.fresh_claim_gate(
-                    state, revision, selected_accounts=selected, alternatives=True
-                )
-                if decision is None:
-                    return "wait"
-                permitted = {account_key(account) for account in decision.accounts}
-                for ids in claim_lists:
-                    ids[:] = [
-                        project_id
-                        for project_id in ids
-                        if (account := project_accounts.get(project_id)) is not None
-                        and account_key(account) in permitted
-                    ]
-            else:
-                decision = self.fresh_claim_gate(state, revision)
-            if decision is None:
-                return "wait"
-        self.check_shutdown()
-        run_id = str(uuid4())
-        try:
-            self.gates.prepare_claim(state, run_id, decision)
-        except CheckpointExpired:
-            return "wait"
-        payload = {
-            "run_id": run_id,
-            "configuration_revision": configuration["revision"],
-        }
-        if native:
-            payload["project_ids"] = lifecycle.claim_project_ids
-            if lifecycle.claim_review_project_ids:
-                payload["review_project_ids"] = lifecycle.claim_review_project_ids
-            if lifecycle.claim_analysis_project_ids:
-                payload["analysis_project_ids"] = lifecycle.claim_analysis_project_ids
-            if lifecycle.claim_manual_only:
-                payload["manual_only"] = True
-        self.journal.prepare(state, run_id, "claim", payload)
-        self.check_shutdown()
-        if not self.gates.current(decision):
-            state["operation"] = None
-            self.gates.abandon_claim(state, run_id)
-            return "wait"
-        result = self.client.request("POST", "/api/v1/runner/runs/claim/", payload)
-        recovery.accept_claim(state, result)
-        return "claimed" if state.get("run") else "empty"
+        return self.select_shared_task(state, configuration, lifecycle, recovery)
 
     def run(self, check: bool = False) -> None:
         state = self.journal.load()

@@ -165,8 +165,14 @@ class Index(ListView):
     def render_queue(self, request, form):
         items = QueueItem.objects.select_related("project")
         projects = Project.objects.all()
-        project_access = queue_project_access()
-        queue_count = eligible_queue_items(project_access).count()
+        followup_configurations: dict[int, list[dict]] = {}
+        project_access = queue_project_access(
+            followup_configurations=followup_configurations
+        )
+        queue_count = eligible_queue_items(
+            project_access,
+            followup_configurations=followup_configurations,
+        ).count()
         gate_reason = ""
         active_slot = False
         if queue_count:
@@ -263,8 +269,24 @@ class Index(ListView):
                 if label and type(pull_number) is int and pull_number > 0:
                     item.followup_number = pull_number
                     item.followup_label = label
+            selected_followup = (
+                next(
+                    (
+                        configuration
+                        for configuration in followup_configurations.get(
+                            item.project_id, ()
+                        )
+                        if not source_wait_reason(
+                            item, followup_configuration=configuration
+                        )
+                    ),
+                    None,
+                )
+                if item.status == QueueItem.Status.QUEUED and item.followup
+                else None
+            )
             item.waiting_reason = (
-                source_wait_reason(item)
+                source_wait_reason(item, followup_configuration=selected_followup)
                 or (
                     "Native coding requires Fix issues on this project."
                     if item.project.analyze_project and not item.project.fix_issues
@@ -290,7 +312,9 @@ class Index(ListView):
                     else ""
                 )
                 or queue_access_wait(item, "native", project_access)
-                or item_capacity_wait_reason(item, outstanding)
+                or item_capacity_wait_reason(
+                    item, outstanding, followup_configuration=selected_followup
+                )
                 if item.status == QueueItem.Status.QUEUED
                 else ""
             )

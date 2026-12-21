@@ -69,9 +69,10 @@ class NativeLifecycle:
         self.ready_projects = []
         self.preview_secrets = set()
 
-    def ready(self, configuration, state, *, dispatch_checkpoint):
+    def ready(self, configuration, state, *, dispatch_checkpoint, selection=None):
+        scope = {} if selection is None else {"selection": selection}
         self.ready_projects = self.preflight.select(
-            configuration, state, dispatch_checkpoint=dispatch_checkpoint
+            configuration, state, dispatch_checkpoint=dispatch_checkpoint, **scope
         )
         preflight = state.get("native_preflight", {})
         reports = [

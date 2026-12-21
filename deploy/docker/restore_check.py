@@ -119,7 +119,14 @@ def main():
     else:
         raise RuntimeError("The restored API accepted the retired runner token.")
     configuration = Client("http://app:8000", token).configuration()
-    if configuration["global"]["enabled"]:
+    if configuration.get("schema_version") != 3:
+        raise RuntimeError(
+            "The restored API did not return shared runner configuration."
+        )
+    if (
+        configuration.get("profiles") != []
+        or configuration.get("execution_ready") is not False
+    ):
         raise RuntimeError(
             "Restored processing was enabled without release acceptance."
         )

@@ -88,6 +88,7 @@ class FilingApp:
                 "finish_digest": self.finish_digest,
                 "configuration_snapshot": {
                     "analysis": deepcopy(ANALYSIS),
+                    "runner_configuration_id": 1,
                     "execution_kind": "native",
                     "filing": {"uses_default_branch": True},
                     "repository_url": f"https://github.com/{REPO}.git",
@@ -97,7 +98,11 @@ class FilingApp:
         }
         self.path = f"/api/v1/runner/runs/{self.run_id}/analysis/filing/"
         self.config = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "runner_configuration_id": 1,
+            "accounts": [],
+            "credentials": [],
+            "projects": [],
             "revision": "runner-configuration",
             "native_dispatch_available": True,
             "global": {
@@ -123,12 +128,17 @@ class FilingApp:
         assert run_id == self.run_id
         return {"run": deepcopy(self.local["run"]), "item": {"id": 7}}
 
+    def configuration(self, *, timeout=None):
+        from .test_runtime import shared_configuration
+
+        return shared_configuration(deepcopy(self.config))
+
     def request(self, method, path, payload=None, *, timeout=None):
         if (method, path, payload) == ("POST", "/api/v1/runner/controller/", {}):
             return {"status": "bound"}
         assert 0 < timeout <= 3
         if method == "GET" and path == "/api/v1/runner/configuration/":
-            return deepcopy(self.config)
+            return self.configuration()
         assert (method, path) == ("POST", self.path)
         fields = dict(payload)
         if (
@@ -628,7 +638,8 @@ class IssueFilingTests(TestCase):
                 journal.save(state)
                 controller = Controller(self.app, journal, completed=completed)
                 self.assertEqual(
-                    controller.cycle(state, self.app.config), "publication_pending"
+                    controller.cycle(state, self.app.configuration()),
+                    "publication_pending",
                 )
                 self.assertEqual(journal.load()["run"]["run"]["id"], self.app.run_id)
                 self.assertNotIn(TOKEN, journal.path.read_text())
@@ -639,7 +650,9 @@ class IssueFilingTests(TestCase):
             with Journal(Path(directory)) as journal:
                 state = journal.load()
                 restarted = Controller(self.app, journal, completed=completed)
-                self.assertEqual(restarted.cycle(state, self.app.config), "completed")
+                self.assertEqual(
+                    restarted.cycle(state, self.app.configuration()), "completed"
+                )
                 self.assertNotIn("run", journal.load())
         completed.assert_called_once_with(
             state, self.app.run_id, self.app.claim_token, self.app.finish_digest
@@ -659,10 +672,31 @@ class IssueFilingTests(TestCase):
             state.update({"run": self.app.local, "controller_secret": "a" * 64})
             journal.save(state)
             controller = Controller(self.app, journal, completed=completed)
-            self.assertEqual(controller.cycle(state, self.app.config), "completed")
+            self.assertEqual(
+                controller.cycle(state, self.app.configuration()), "completed"
+            )
             completed.assert_called_once()
             self.assertNotIn("run", journal.load())
         self.assertEqual(self.requests, [])
+
+    def test_paging_conflict_retries_configuration_before_issuing_one_write(self):
+        configuration = self.app.configuration()
+        with TemporaryDirectory() as directory:
+            controller = Controller(self.app, Journal(Path(directory)))
+            with patch.object(
+                self.app,
+                "configuration",
+                side_effect=[ConflictError(), configuration, configuration],
+            ) as refresh:
+                self.assertTrue(
+                    controller.publish_issue_filing(self.app.local, configuration)
+                )
+            self.assertEqual(refresh.call_count, 3)
+            self.assertTrue(
+                controller.publish_issue_filing(self.app.local, configuration)
+            )
+        self.assertEqual(self.writes(), [(ISSUES_PATH, PUBLICATION)])
+        self.assert_outcome("posted", issue_number=70)
 
     def test_restart_only_matches_closed_issue_with_exact_content_and_actor(self):
         self.app.dispatched = ACTOR
@@ -754,7 +788,7 @@ class IssueFilingTests(TestCase):
             self.app.after_dispatch = lambda: self.app.config["global"].update(
                 paused=True
             )
-            controller.publish_issue_filing(self.app.local, deepcopy(self.app.config))
+            controller.publish_issue_filing(self.app.local, self.app.configuration())
             self.assertEqual(self.writes(), [])
             self.assert_outcome("unknown")
 
@@ -770,7 +804,7 @@ class IssueFilingTests(TestCase):
                         journal.directory, True
                     )
                 controller.publish_issue_filing(
-                    self.app.local, deepcopy(self.app.config)
+                    self.app.local, self.app.configuration()
                 )
                 self.assertEqual(self.writes(), [])
                 self.assert_outcome("unknown")

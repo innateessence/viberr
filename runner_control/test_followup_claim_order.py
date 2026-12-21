@@ -13,14 +13,12 @@ from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, import_issue, source_wait_reason
 from work_queue.test_selection import source_issue
 
-from .auth import token_digest
-from .configuration import configuration_document
-from .models import Run, RunnerIdentity
-from .native_services import candidates
-from .services import claim_run, finish_run
+from .models import Run
+from .services import RunConflict, claim_run, finish_run
+from .shared_selection import candidates
 from .settings_models import RunnerSettings
 from .test_factory_delivery import PublicationObservationMixin
-from .test_support import approve_test_project
+from .test_support import approve_test_project, claim_hints, verify_fixture_subscription
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -69,8 +67,7 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
         return claim_run(
             runner=runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(runner)["revision"],
-            manual_only=manual_only,
+            **claim_hints(runner, manual_only=manual_only),
         )
 
     def test_priority_then_verified_followup_at_own_pull_capacity(self):
@@ -87,7 +84,8 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
         )
 
         self.assertEqual(
-            candidates(self.runner)["project_ids"], [self.other.pk, self.project.pk]
+            [row["item_id"] for row in candidates(self.runner)["items"]],
+            [higher.pk, self.item.pk, older.pk],
         )
         first = self.claim_next_run()
         self.assertEqual(first.item_id, higher.pk)
@@ -99,10 +97,15 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
             error_summary="No delivery",
         )
         self.assertEqual(
-            candidates(self.runner)["project_ids"], [self.project.pk, self.other.pk]
+            [row["item_id"] for row in candidates(self.runner)["items"]],
+            [self.item.pk, older.pk],
         )
         self.assertEqual(
-            candidates(self.runner, manual_only=True)["project_ids"], [self.other.pk]
+            [
+                row["project_id"]
+                for row in candidates(self.runner, manual_only=True)["items"]
+            ],
+            [self.other.pk],
         )
         self.assertEqual(self.claim_next_run().item_id, self.item.pk)
         for item in (older, blocked):
@@ -118,7 +121,10 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
         with patch(
             "work_queue.services.source_wait_reason", wraps=source_wait_reason
         ) as source_check:
-            self.assertEqual(candidates(self.runner)["project_ids"], [self.other.pk])
+            self.assertEqual(
+                [row["project_id"] for row in candidates(self.runner)["items"]],
+                [self.other.pk],
+            )
             self.assertEqual(self.claim_next_run().item_id, ready.pk)
         self.assertEqual(
             {call.args[0].pk for call in source_check.call_args_list}, {ready.pk}
@@ -137,11 +143,9 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
                 for query in queries
             )
         )
-        revision = configuration_document(self.runner)["revision"]
+        hints = claim_hints(self.runner)
         with CaptureQueriesContext(connection) as claim_queries:
-            claimed = claim_run(
-                runner=self.runner, run_id=uuid4(), configuration_revision=revision
-            )
+            claimed = claim_run(runner=self.runner, run_id=uuid4(), **hints)
         self.assertEqual(claimed.item_id, self.item.pk)
         self.assertTrue(
             any(
@@ -153,27 +157,59 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
 
     def test_followup_candidate_respects_selected_runner_account(self):
         self.queue_feedback()
-        runner = RunnerIdentity.objects.create(
-            name="other", token_digest=token_digest("test-other-account")
-        )
-        repository = Credential.objects.create(
-            name="Other repository",
-            provider="github",
-            kind="token",
-            encrypted_payload="unused-test-reference",
-        )
-        RunnerSettings.objects.create(
-            name="Other runner",
-            identity=runner,
-            enabled=True,
-            implementation_backend="codex",
-            implementation_model="implementation-model",
-            implementation_credential=self.backend,
-            issue_credential=self.source_read,
-            repository_credential=repository,
+        account = Credential(name="Other Codex account", provider="codex", kind="login")
+        account.set_secret("managed-subscription-login")
+        account.save()
+        verify_fixture_subscription(account)
+        alternate = self.alternate_profile(account_id=account.pk)
+
+        [candidate] = candidates(self.runner)["items"]
+        original_profile_id = self.run.configuration_snapshot["runner_configuration_id"]
+        self.assertEqual(candidate["item_id"], self.item.pk)
+        self.assertEqual(candidate["profile_ids"], [original_profile_id])
+        hints = {
+            **claim_hints(self.runner, item_id=self.item.pk),
+            "profile_id": alternate.pk,
+        }
+        rejected_id = uuid4()
+        with self.assertRaisesMessage(
+            RunConflict, "not eligible for the selected work"
+        ):
+            claim_run(runner=self.runner, run_id=rejected_id, **hints)
+        self.assertFalse(Run.objects.filter(pk=rejected_id).exists())
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
+        run = self.claim_next_run()
+        self.assertEqual(run.item_id, self.item.pk)
+        self.assertEqual(
+            run.configuration_snapshot["runner_configuration_id"], original_profile_id
         )
 
-        self.assertEqual(candidates(runner)["project_ids"], [])
-        self.assertEqual(self.claim_next_run(runner).state, Run.State.EMPTY)
-        self.assertEqual(candidates(self.runner)["project_ids"], [self.project.pk])
-        self.assertEqual(self.claim_next_run().item_id, self.item.pk)
+    def alternate_profile(self, *, account_id=None):
+        values = RunnerSettings.objects.values().get(identity=self.runner)
+        values.pop("id")
+        values["name"] = "Backup follow-up profile"
+        if account_id is not None:
+            values["implementation_credential_id"] = account_id
+        profile = RunnerSettings.objects.create(**values)
+        approve_test_project(self.project, profile, publish_prs=True)
+        return profile
+
+    def test_followup_can_use_approved_profile_with_the_same_pins(self):
+        self.queue_feedback()
+        alternate = self.alternate_profile()
+        original_profile_id = self.run.configuration_snapshot["runner_configuration_id"]
+        RunnerSettings.objects.filter(pk=original_profile_id).update(paused=True)
+
+        [candidate] = candidates(self.runner)["items"]
+        self.assertEqual(candidate["item_id"], self.item.pk)
+        self.assertEqual(candidate["profile_ids"], [alternate.pk])
+        run = self.claim_next_run()
+        self.assertEqual(run.item_id, self.item.pk)
+        self.assertEqual(
+            run.configuration_snapshot["runner_configuration_id"], alternate.pk
+        )
+        self.assertEqual(
+            run.configuration_snapshot["followup"],
+            self.item.followup,
+        )
