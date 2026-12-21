@@ -218,6 +218,12 @@ def display_runner(choice):
     providers = dict(Credential.Provider.choices) | {
         Credential.Provider.OPENCODE: "Ollama"
     }
+    reviewers = {
+        "reviewer-code": "Code review",
+        "reviewer-security": "Security review",
+        "reviewer-ux": "UX review",
+        "reviewer-ui": "Browser review",
+    }
     routes = []
     for key, label in (
         ("fix", "Fix issues"),
@@ -236,13 +242,15 @@ def display_runner(choice):
                 "approved": route["approved"],
                 "available": bool(route["recipient"]),
                 "subscription_unverified": route["subscription_unverified"],
+                "role_models": [
+                    {
+                        "label": reviewers.get(role, role.capitalize()),
+                        "model": model,
+                    }
+                    for role, model in route.get("role_models", {}).items()
+                ],
             }
         )
-    role_models = [
-        {"label": role.replace("_", " ").capitalize(), "model": model}
-        for role, model in choice["models"].items()
-        if role not in {"fix", "review", "analysis"}
-    ]
     return {
         key: choice[key]
         for key in (
@@ -252,10 +260,11 @@ def display_runner(choice):
             "publication_name",
             "enabled",
             "paused",
+            "fix_review_required",
+            "fix_review_available",
         )
     } | {
         "routes": routes,
-        "role_models": role_models,
     }
 
 
@@ -328,6 +337,7 @@ def preview_needed(previous, proposal, approvals, current, proposed):
         proposal.repository_url != previous.repository_url
         or proposal.fork_url != previous.fork_url
         or proposal.base_branch != previous.base_branch
+        or proposal.require_independent_review != previous.require_independent_review
         or any(selected.get(str(row["id"])) != row for row in proposed)
     )
 
@@ -375,6 +385,9 @@ def save_project_access(form, runner_form, previous, choices, edit_version=""):
             "branch": proposal.base_branch or proposal.github_default_branch,
             "push_target": proposal.fork_url or proposal.repository_url,
             "push_requested": proposal.publish_prs,
+            "fix_issues": proposal.fix_issues,
+            "require_independent_review": proposal.require_independent_review,
+            "review_prs": proposal.review_prs,
             "import_name": github_import["name"] if github_import else "",
             "runners": [review_runner(row, previous) for row in recipients],
             "writes": [
@@ -435,6 +448,7 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.updated_at.isoformat(),
             project.monitored,
             project.fix_issues,
+            project.require_independent_review,
             project.review_prs,
             project.analyze_project,
             project.publish_reviews,

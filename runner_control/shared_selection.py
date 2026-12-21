@@ -10,7 +10,7 @@ from .configuration_order import turn_order
 from .followup_services import followup_wait_reason
 from .models import Run
 from .services import RunConflict, json_digest, lock_controller
-from .task_routes import WORKFLOW_STAGES, route
+from .task_routes import route, workflow_stages
 
 
 PAGE_SIZE = 32
@@ -21,6 +21,17 @@ def item_workflow(item):
     return WORKFLOWS.get(item.source, "native")
 
 
+def eligible_account(account):
+    return (
+        account is not None
+        and not account["budget_conflict"]
+        and (
+            account["backend"] not in {"codex", "claude"}
+            or account["subscription_verified"]
+        )
+    )
+
+
 def eligible_pairs(documents):
     choices = {workflow: {} for workflow in ("native", "review", "analysis")}
     for document in documents:
@@ -28,29 +39,31 @@ def eligible_pairs(documents):
         if not controls["enabled"] or controls["paused"]:
             continue
         profile_id = document["runner_configuration_id"]
+        preflight = set(document["preflight_credential_ids"])
         accounts = {
             (account["backend"], account["credential_id"]): account
             for account in document["accounts"]
         }
         for project in document["projects"]:
             for workflow, projects in choices.items():
-                backend, _, reference = route(
-                    project["effective"], WORKFLOW_STAGES[workflow]
-                )
-                account = accounts.get((backend, reference))
-                if (
-                    account is None
-                    or account["budget_conflict"]
-                    or backend in {"codex", "claude"}
-                    and not account["subscription_verified"]
+                errors = "errors" if workflow == "native" else f"{workflow}_errors"
+                if not project[f"{workflow}_dispatch_available"] or project[errors]:
+                    continue
+                effective = project["effective"]
+                required = []
+                for stage in workflow_stages(effective, workflow):
+                    backend, _, reference = route(effective, stage)
+                    required.append(accounts.get((backend, reference)))
+                if not all(eligible_account(account) for account in required):
+                    continue
+                if len(required) > 1 and any(
+                    account["credential_id"] not in preflight for account in required
                 ):
                     continue
-                errors = "errors" if workflow == "native" else f"{workflow}_errors"
-                if project[f"{workflow}_dispatch_available"] and not project[errors]:
-                    projects.setdefault(project["project_id"], {})[profile_id] = (
-                        project,
-                        account,
-                    )
+                projects.setdefault(project["project_id"], {})[profile_id] = (
+                    project,
+                    required,
+                )
     return choices
 
 
@@ -153,7 +166,10 @@ def selections(runner, configuration, *, manual_only):
                             profile_id
                             for profile_id in drain_order
                             if profile_id in eligible
-                            and can_drain(eligible[profile_id][1])
+                            and any(
+                                can_drain(account)
+                                for account in eligible[profile_id][1]
+                            )
                         ],
                     },
                     item_binding(item),

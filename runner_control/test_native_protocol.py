@@ -98,6 +98,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         provision_controller(self)
         saved.identity = self.runner
         saved.save(update_fields=["identity"])
+        RunnerPreflightGrant.objects.create(runner=self.runner, credential=self.backend)
         if not self.publish_prs:
             saved.repository_credential = None
             saved.save(update_fields=["repository_credential"])

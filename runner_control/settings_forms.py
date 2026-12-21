@@ -625,7 +625,7 @@ class ProjectRunnerSettingsForm(forms.Form):
             if key == "factory":
                 value.help_text = (
                     "To disable factory execution for this project, choose Use project value "
-                    'and enter {"enabled": false}.'
+                    'and enter {"enabled": false}. Require independent review still applies.'
                 )
             self.fields[key] = value
             entry = saved.get(key, {})
@@ -643,7 +643,7 @@ class ProjectRunnerSettingsForm(forms.Form):
                 if key == "factory":
                     message = (
                         "Enter factory JSON or choose Inherit runner settings. "
-                        'To disable factory execution, use {"enabled": false}.'
+                        'To disable factory execution, use {"enabled": false}. Require independent review still applies.'
                     )
                 self.add_error(key, message)
                 continue

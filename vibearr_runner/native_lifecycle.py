@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import json
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -12,6 +13,7 @@ from .client import APIError, ConflictError, NotFoundError, SupersededSourceErro
 from .backends import BackendInterrupted
 from .budgets import BudgetExceeded
 from .delivery import DeliveryError, DeliveryReadUnavailable, SupervisorGit
+from .factory_routing import factory_role_stage
 from .gates import WAIT_FOR_PROCESSING_CONTROLS, WAIT_FOR_SUBSCRIPTION_RESERVES
 from .native_preflight import NativePreflight
 from .native_resources import NativeResources
@@ -27,7 +29,7 @@ from .native_workspace import (
 from .policy import ExecutionPolicy
 from .processes import ProcessTracker, current_execution, current_tracker
 from .recovery import DurableClient, ReconciliationRequired
-from .shared_dispatch import grant_matches, pinned_account, task_route
+from .shared_dispatch import grant_matches, pinned_account, routed_fix, task_route
 from .workspaces import Workspace, WorkspaceError, WorkspaceManager, git
 
 
@@ -193,7 +195,7 @@ class NativeLifecycle:
             )
         return profile
 
-    def secret(self, purpose, *, reconciliation=False, completion=False):
+    def secret(self, purpose, *, reconciliation=False, completion=False, role=None):
         if self.private_fix and (
             purpose == "repository" or reconciliation or completion
         ):
@@ -215,6 +217,7 @@ class NativeLifecycle:
                     "run_id": self.run_id,
                     "claim_token": self.token,
                     "purpose": purpose,
+                    **({"role": role} if role is not None else {}),
                 },
             )
         except APIError as exc:
@@ -233,6 +236,14 @@ class NativeLifecycle:
                 raise NativeFailure(
                     "The current grant differs from the frozen task connection."
                 )
+        if purpose == "review" and (
+            role is None
+            or grant.get("access_mode") != "review-read-only"
+            or not grant_matches(grant, self.factory_role_account(role))
+        ):
+            raise NativeFailure(
+                "The current grant differs from the frozen review connection."
+            )
         if self.private_fix:
             if purpose == "issue":
                 from .native_github import verified_source_grant
@@ -514,11 +525,13 @@ class NativeLifecycle:
             and self.local_checkpoint()
         )
 
-    def model_dispatch_checkpoint(self, deadline, *, start_issue_branch=False):
+    def model_dispatch_checkpoint(
+        self, deadline, *, start_issue_branch=False, role=None
+    ):
         if not self.local_checkpoint():
             return False
         self.check_model_deadline(deadline)
-        if not self.checkpoint(force_source=True):
+        if not self.checkpoint(force_source=True, role=role):
             return False
         if self.followup is not None:
             self.verify_followup()
@@ -528,7 +541,8 @@ class NativeLifecycle:
             return False
         self.check_model_deadline(deadline)
         if not self.host.checkpoint(
-            checkpoint="model", verify_authority=self.verify_model_authority
+            checkpoint="model",
+            verify_authority=partial(self.verify_model_authority, role),
         ):
             self.report_control_wait()
             return False
@@ -549,10 +563,41 @@ class NativeLifecycle:
             )
         return grant
 
-    def verify_model_authority(self):
+    def factory_role_account(self, role):
+        account = self.native["context"]["document"]["account"]
+        if routed_fix(self.snapshot):
+            workflow = "review" if factory_role_stage(role) == "review" else "native"
+            pinned = pinned_account(
+                task_route(self.snapshot["effective"], workflow),
+                self.snapshot["credential_references"],
+            )
+            if pinned is None or workflow == "native" and pinned != account:
+                raise NativeFailure(
+                    "The frozen fix has no matching connection for this factory role."
+                )
+            account = pinned
+        model = self.snapshot["effective"]["factory"]["roles"][role]["model"]
+        return {**account, "model": model}
+
+    def factory_role_grant(self, role):
+        account = self.factory_role_account(role)
+        if routed_fix(self.snapshot):
+            grant = self.secret(factory_role_stage(role), role=role)
+        else:
+            grant = self.secret("implementation")
+        if not grant_matches(grant, account):
+            raise NativeFailure(
+                "Factory backend credential changed; retry with a new context."
+            )
+        return grant
+
+    def verify_model_authority(self, role=None):
         if self.followup is not None:
             self.secret("repository")
-        self.implementation_grant(self.native["context"]["document"]["account"])
+        if role is None:
+            self.implementation_grant(self.native["context"]["document"]["account"])
+        else:
+            self.factory_role_grant(role)
 
     def report_control_wait(self):
         evidence = self.state.get("gates", {}).get("checkpoint") or {}
@@ -564,7 +609,12 @@ class NativeLifecycle:
         self.status("waiting", reason=reason)
 
     def checkpoint(
-        self, *, force_source=False, publication_intent=None, active_prompt=False
+        self,
+        *,
+        force_source=False,
+        publication_intent=None,
+        active_prompt=False,
+        role=None,
     ):
         if self.private_fix:
             self.resource_inventory_exists()
@@ -575,7 +625,8 @@ class NativeLifecycle:
         self.resources.verify_dispatched(self.run_id, self.executor)
         allowed = (
             self.host.checkpoint(
-                checkpoint="periodic", verify_authority=self.verify_model_authority
+                checkpoint="periodic",
+                verify_authority=partial(self.verify_model_authority, role),
             )
             if active_prompt
             else self.host.checkpoint()
@@ -611,8 +662,12 @@ class NativeLifecycle:
                         "Installed runtime changed; stop the original native attempt."
                     )
             if self.native.get("context"):
-                account = self.native["context"]["document"]["account"]
-                grant = self.implementation_grant(account)
+                if role is None:
+                    account = self.native["context"]["document"]["account"]
+                    grant = self.implementation_grant(account)
+                else:
+                    account = self.factory_role_account(role)
+                    grant = self.factory_role_grant(role)
                 adapter = self.registry.create(account["backend"], self.executor)
                 diagnostic = adapter.diagnostics(
                     self.policy.to_data(), grant, model=account["model"]
@@ -684,6 +739,20 @@ class NativeLifecycle:
             and operation["state"] in {"dispatching", "running", "unknown"}
             for operation in operations.values()
         )
+
+    def active_factory_role(self):
+        operations = self.native["factory"]["recovery"]["operations"]
+        active = [
+            operation["binding"]["role"]
+            for operation in operations.values()
+            if operation.get("dispatched_at") is not None
+            and operation["state"] in {"dispatching", "running", "unknown"}
+        ]
+        if len(active) != 1:
+            raise ReconciliationRequired(
+                "Reconcile the original factory role before resuming."
+            )
+        return active[0]
 
     @staticmethod
     def check_model_deadline(deadline):
@@ -874,7 +943,15 @@ class NativeLifecycle:
                 raise NativeFailure("Native task wall-clock deadline expired.")
             self.check_prepared_prompt_deadline(stage)
             if not self.checkpoint(
-                active_prompt=active_prompt, force_source=stage == "finish_private_fix"
+                active_prompt=active_prompt,
+                force_source=stage == "finish_private_fix",
+                role=(
+                    self.active_factory_role()
+                    if active_prompt
+                    and stage == "factory"
+                    and routed_fix(self.snapshot)
+                    else None
+                ),
             ):
                 return "wait"
             if stage == "context":

@@ -16,6 +16,7 @@ def project_data(project):
         "monitored": project.monitored,
         "mode": project.mode,
         "fix_issues": project.fix_issues,
+        "require_independent_review": project.require_independent_review,
         "publish_prs": project.publish_prs,
         "review_prs": project.review_prs,
         "publish_reviews": project.publish_reviews,

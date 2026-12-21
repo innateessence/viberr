@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import datetime, timedelta
 import json
 import shutil
@@ -14,6 +15,7 @@ from django.utils import timezone
 from credentials.models import Credential, RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
 from projects.models import ProjectMode
+from vibearr_executor.artifacts import digest, pack, result_manifest, unpack
 from vibearr_runner.client import AmbiguousRequest
 from vibearr_runner.controller import Controller
 from vibearr_runner.delivery import DeliveryError
@@ -31,7 +33,7 @@ from work_queue.models import QueueItem
 from work_queue.services import delete_queue_item, import_issue, requeue_items
 from work_queue.test_auto_import import issue
 
-from .configuration import configuration_document
+from .configuration import configuration_document, shared_configuration
 from .models import Run
 from .private_fix_evidence import private_fix_summary
 from .publication_services import publication_facts
@@ -39,7 +41,7 @@ from .retention import acknowledge, purge_run
 from .services import PUBLICATION_RECEIPTS
 from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .test_native_supervision import NativeSupervisionFixture
-from .test_support import approve_test_project
+from .test_support import approve_test_project, verify_fixture_subscription
 
 
 class PrivateFixWorker(RoleExecutor):
@@ -698,12 +700,13 @@ class PrivateFactoryWorker(PrivateFixWorker):
     def start(self, operation):
         role = self.manifests[operation]["profile_id"].removeprefix("factory-")
         if role == "decision":
-            artifacts = self.run_state["native"]["factory"]["artifacts"]
+            factory = self.run_state["native"]["factory"]
+            artifacts, round_number = factory["artifacts"], factory["round"]
             self.results["decision"] = {
                 "verdict": "ready",
                 "rationale": "The required check and review passed.",
                 "artifact_ids": [
-                    artifacts[f"{name}:1"]["id"]
+                    artifacts[f"{name}:{round_number}"]["id"]
                     for name in ("checks", "routing", "reviewer-code")
                 ],
             }
@@ -759,3 +762,152 @@ class PrivateFactoryFixTests(PrivateFixFixture, TestCase):
         )
         self.assertEqual(private_fix_summary(self.run)["diff_status"], "available")
         self.assert_no_publication()
+
+
+class MixedPrivateFactoryWorker(PrivateFactoryWorker):
+    def start(self, operation):
+        manifest = self.manifests[operation]
+        if self.states[operation]["state"] != "not-started" or not manifest[
+            "profile_id"
+        ].startswith("factory-"):
+            return super().start(operation)
+        context = json.loads(self.artifacts[manifest["context_digest"]])
+        role = context["factory_role"]
+        round_number = self.run_state["native"]["factory"]["round"]
+        if role == "reviewer-code":
+            changes_required = round_number == 1
+            self.results[role].update(
+                verdict="changes" if changes_required else "pass",
+                findings=(
+                    [
+                        {
+                            "id": "change-requested",
+                            "summary": "Use the requested constant in the new fixture module.",
+                            "evidence": ["unexpected.py holds the initial value."],
+                            "criterion_ids": ["answer-test"],
+                        }
+                    ]
+                    if changes_required
+                    else []
+                ),
+            )
+        super().start(operation)
+        result = self.states[operation]["result"]
+        if role == "build" and round_number == 2:
+            source = self.artifacts[manifest["source_digest"]]
+            files = unpack(self.outputs[operation])
+            files["unexpected.py"] = (0o644, b"unexpected = False\n")
+            self.outputs[operation] = pack(files)
+            result["artifact"] = result_manifest(source, self.outputs[operation])
+        if context["adapter"] == "claude":
+            event = {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": str(uuid4()),
+                "result": json.dumps(self.results[role]),
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }
+            self.logfiles[operation] = (json.dumps(event) + "\n").encode()
+            result["log_digest"] = digest(self.logfiles[operation])
+        return self.status(operation)
+
+
+@skipUnless(shutil.which("git"), "Private fix fixture requires Docker Git tooling")
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class MixedPrivateFactoryFixTests(PrivateFixFixture, TestCase):
+    def enqueue_native_task(self):
+        self.project.require_independent_review = True
+        self.reviewer = Credential(
+            name="Synthetic Claude review", provider="claude", kind="login"
+        )
+        self.reviewer.set_secret("managed-subscription-login")
+        self.reviewer.save()
+        verify_fixture_subscription(self.reviewer)
+        RunnerPreflightGrant.objects.create(
+            runner=self.runner, credential=self.reviewer
+        )
+        saved = RunnerSettings.objects.get(pk=1)
+        saved.review_mode = RunnerSettings.RouteMode.EXPLICIT
+        saved.review_credential = self.reviewer
+        saved.review_model = "claude-sonnet-4-6"
+        saved.save()
+        approve_test_project(self.project, saved, require_independent_review=True)
+        return super().enqueue_native_task()
+
+    def test_mixed_review_requests_repair_and_fresh_checks_through_restart(self):
+        self.executor = MixedPrivateFactoryWorker(self.profile, self.state)
+        self.project.require_independent_review = False
+        self.project.save(update_fields=["require_independent_review"])
+        configuration = shared_configuration(self.runner)
+        self.assertIn(
+            self.reviewer.pk,
+            {account["credential_id"] for account in configuration["accounts"]},
+        )
+        request = self.host.client.request
+        attempted_forgery = []
+
+        def reject_forged_reviewer(method, path, payload=None):
+            data = (
+                (payload or {}).get("data", {}).get("data", {})
+                if (payload or {}).get("kind") == "native_intent"
+                else {}
+            )
+            if (
+                data.get("factory", {}).get("role") == "reviewer-code"
+                and not attempted_forgery
+            ):
+                forged = deepcopy(payload)
+                forged_data = forged["data"]["data"]
+                forged_data["session"]["account"]["credential_id"] = self.backend.pk
+                response = self.client.post(
+                    path, forged, content_type="application/json"
+                )
+                self.assertEqual(response.status_code, 409, response.content)
+                self.assertIn(b"frozen role/account/worker binding", response.content)
+                attempted_forgery.append(True)
+            return request(method, path, payload)
+
+        with patch.object(
+            self.host.client, "request", side_effect=reject_forged_reviewer
+        ):
+            for _ in range(40):
+                if self.run.factory_artifacts.filter(
+                    role="reviewer-code", round=1
+                ).exists():
+                    break
+                self.engine().step(self.state)
+            else:
+                self.fail("Initial review was not recorded.")
+        self.assertEqual(attempted_forgery, [True])
+        self.assertEqual(self.finish().status_code, 409)
+        self.state = self.journal.load()
+        self.executor.run_state = self.state
+        self.run_to("finish_private_fix")
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.native_outcome, OUTCOME)
+        self.assert_no_publication()
+        configuration = shared_configuration(self.runner)
+        self.assertNotIn(
+            self.reviewer.pk,
+            {account["credential_id"] for account in configuration["accounts"]},
+        )
+        for role in ("build", "checks", "reviewer-code"):
+            first = self.run.factory_artifacts.get(role=role, round=1).document
+            second = self.run.factory_artifacts.get(role=role, round=2).document
+            self.assertNotEqual(first["head_sha"], second["head_sha"])
+            decision = self.run.factory_artifacts.get(role="decision", round=2).document
+            self.assertEqual(second["head_sha"], decision["head_sha"])
+        intents = self.run.evidence.filter(kind="native_intent", payload__kind="agent")
+        self.assertEqual(intents.count(), 7)
+        for entry in intents:
+            role = entry.payload["data"]["factory"]["role"]
+            account = entry.payload["data"]["session"]["account"]
+            expected = (
+                self.reviewer if role in {"reviewer-code", "decision"} else self.backend
+            )
+            self.assertEqual(
+                (account["backend"], account["credential_id"]),
+                (expected.provider, expected.pk),
+            )

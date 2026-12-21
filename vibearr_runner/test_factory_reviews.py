@@ -1,5 +1,6 @@
 import importlib.util
 from copy import deepcopy
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -15,6 +16,7 @@ from vibearr_runner.factory_reviews import (
     collect_factory_paths,
 )
 from vibearr_runner.factory_routing import default_configuration
+from vibearr_runner.client import ConflictError
 from vibearr_runner.native_contract import digest
 from vibearr_runner.native_validation import CandidateSource
 from vibearr_runner.recovery import ReconciliationRequired
@@ -1106,6 +1108,181 @@ class NativeFactoryEngineTests(unittest.TestCase):
             state["artifacts"]["checks:2"]["document"]["source_digest"],
         )
         self.assertIn("finding-1", self.fixture.state["native"]["repair_diagnostic"])
+
+    def set_mixed_factory(self):
+        snapshot = self.fixture.state["run"]["run"]["configuration_snapshot"]
+        snapshot["fix_review_routing"] = True
+        effective = snapshot["effective"]
+        effective.update(
+            implementation_backend="opencode",
+            implementation_credential_id=1,
+            implementation_model="fixture-builder:latest",
+            review_backend="codex",
+            review_credential_id=7,
+            review_model="fixture-review",
+        )
+        snapshot["credential_references"][0]["provider"] = "opencode"
+        snapshot["credential_references"].append(
+            {"id": 7, "provider": "codex", "secret_version": 3}
+        )
+        for role, options in effective["factory"]["roles"].items():
+            options["model"] = (
+                "fixture-review-override"
+                if role == "reviewer-code"
+                else (
+                    "fixture-review"
+                    if role.startswith("reviewer-") or role == "decision"
+                    else "fixture-builder:latest"
+                )
+            )
+        request = self.fixture.queue.request
+        grants = []
+
+        def scoped_credentials(method, path, payload=None):
+            purpose = payload.get("purpose") if path.endswith("/secrets/") else None
+            if purpose == "implementation":
+                self.assertIn(
+                    payload.get("role"), {None, "intake", "specification", "build"}
+                )
+                return {
+                    "credential": {
+                        "id": 1,
+                        "provider": "opencode",
+                        "kind": "connection",
+                        "version": 2,
+                    },
+                    "material": {
+                        "secret": json.dumps(
+                            {
+                                "provider": "ollama",
+                                "base_url": "http://models.invalid:11434",
+                            }
+                        )
+                    },
+                }
+            if purpose == "review":
+                grants.append(payload["role"])
+                self.assertIn(
+                    payload["role"], {"reviewer-code", "reviewer-security", "decision"}
+                )
+                return {
+                    "credential": {
+                        "id": 7,
+                        "provider": "codex",
+                        "kind": "login",
+                        "version": 3,
+                    },
+                    "material": {"secret": "selected-login-reference"},
+                    "access_mode": "review-read-only",
+                }
+            return request(method, path, payload)
+
+        self.fixture.queue.request = scoped_credentials
+        return grants
+
+    def test_mixed_factory_restarts_rejected_review_then_rechecks_the_repaired_candidate(
+        self,
+    ):
+        from vibearr_executor.compact_profiles import source_access
+
+        grants = self.set_mixed_factory()
+        fixture = self.fixture
+        fixture.executor.changes_once = True
+        self.advance(
+            lambda: fixture.state["native"].get("factory", {}).get("stage") == "review"
+        )
+        fixture.executor.lose_start = True
+        with self.assertRaises(ReconciliationRequired):
+            fixture.step()
+        fixture.state = fixture.journal.load()
+        review_request = fixture.state["native"]["factory"]["roles"]["reviewer-code:1"][
+            "request"
+        ]
+        review_operation = review_request["operation_id"]
+        original_deadline = review_request["deadline"]
+        self.advance(lambda: fixture.state["native"].get("phase") == "delivery")
+        self.assertEqual(
+            self.roles(),
+            [
+                "intake",
+                "specification",
+                "build",
+                "reviewer-code",
+                "build",
+                "reviewer-code",
+                "decision",
+            ],
+        )
+        self.assertEqual(set(grants), {"reviewer-code", "decision"})
+        factory = fixture.state["native"]["factory"]
+        artifacts = factory["artifacts"]
+        original = artifacts["reviewer-code:1"]["document"]
+        final = artifacts["reviewer-code:2"]["document"]
+        decision = artifacts["decision:2"]["document"]
+        self.assertEqual(original["payload"]["verdict"], "changes")
+        self.assertEqual(final["payload"]["verdict"], "pass")
+        self.assertNotEqual(original["source_digest"], final["source_digest"])
+        self.assertNotEqual(
+            original["execution"]["session_id"], final["execution"]["session_id"]
+        )
+        self.assertEqual(
+            final["source_digest"], artifacts["checks:2"]["document"]["source_digest"]
+        )
+        self.assertEqual(decision["source_digest"], final["source_digest"])
+        self.assertNotIn(
+            artifacts["reviewer-code:1"]["id"], decision["payload"]["artifact_ids"]
+        )
+        self.assertEqual(final["execution"]["model"], "fixture-review-override")
+        self.assertEqual(original["execution"]["operation_id"], review_operation)
+        record = factory["recovery"]["operations"][review_operation]
+        self.assertEqual(record["deadline"], original_deadline)
+        charges = fixture.state["budgets"][fixture.run_id]["charges"]
+        self.assertEqual(charges[review_operation]["elapsed"], record["elapsed"])
+        for operation in fixture.executor.started:
+            profile = fixture.executor.manifests[operation]["profile_id"]
+            if not profile.startswith("factory-"):
+                self.assertNotIn(operation, fixture.executor.connections)
+                continue
+            selected = fixture.executor.connections[operation]
+            if profile.startswith("factory-reviewer-") or profile == "factory-decision":
+                self.assertEqual(source_access(profile), "read_only")
+                self.assertEqual(
+                    set(selected), {"provider", "credential_id", "login_digest"}
+                )
+                self.assertEqual(
+                    (selected["provider"], selected["credential_id"]), ("codex", 7)
+                )
+            else:
+                self.assertEqual(
+                    set(selected), {"provider", "credential_id", "endpoint"}
+                )
+                self.assertEqual(
+                    (selected["provider"], selected["credential_id"]), ("opencode", 1)
+                )
+        self.assertEqual(
+            len(fixture.executor.started), len(set(fixture.executor.started))
+        )
+
+    def test_mixed_factory_review_authority_loss_stops_before_dispatch(self):
+        self.set_mixed_factory()
+        fixture = self.fixture
+        self.advance(
+            lambda: fixture.state["native"].get("factory", {}).get("stage") == "review"
+        )
+        request = fixture.queue.request
+
+        def revoke_review(method, path, payload=None):
+            if path.endswith("/secrets/") and payload["purpose"] == "review":
+                raise ConflictError()
+            return request(method, path, payload)
+
+        fixture.queue.request = revoke_review
+        self.advance(lambda: bool(fixture.queue.finishes))
+        self.assertEqual(self.roles(), ["intake", "specification", "build"])
+        self.assertEqual(fixture.queue.finishes[0]["outcome"], "failed")
+        self.assertNotIn(
+            "reviewer-code:1", fixture.state["native"]["factory"]["artifacts"]
+        )
 
     def test_actual_reviewer_source_modification_never_produces_a_pass_or_decision(
         self,

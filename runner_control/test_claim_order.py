@@ -324,6 +324,7 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
                     repository_url=url,
                     mode="contribute",
                     fix_issues=True,
+                    require_independent_review=False,
                     publish_prs=True,
                     runner_approvals={key: {**pin, "repository_url": url}},
                 )

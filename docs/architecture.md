@@ -20,12 +20,14 @@ requires a processing mode and an approved profile bound to the current runner
 identity. The app offers exact queue items in queue order and eligible profiles
 in turn order. Each profile resolves a connection and model for fixes, incoming
 PR reviews and project analysis. A task can run only if its route is enabled.
-Fixes with required factory review also need an enabled review route on the
-fixes connection. The runner evaluates schedule and qualification for the item
-and checks the allowance of its selected connection. An eligible subscription
-in weekly drain takes precedence for that item. PostgreSQL commits the claim
-and ordinary or drain turn together. A new claim pins the profile, connection
-version, model and GitHub read purpose across reordering and restart. Pending
+Factory fixes need both the fixes route and an approved review route. Intake,
+specification and build use the fixes connection. Reviewers and the decision
+role use the review connection in fresh read-only sessions. The runner checks
+schedule, worker qualification and allowance for all accounts the item needs.
+An eligible subscription in weekly drain takes precedence for that item.
+PostgreSQL commits the claim and ordinary or drain turn together. A new claim
+pins the profile, connection versions, role models and GitHub read purpose
+across reordering and restart. Pending
 or uncertain authentication holds the active slot until the runner can verify
 its disposition. The runner rechecks the exact item, profile, grant and
 schedule before starting or resuming an authentication probe. The app checks

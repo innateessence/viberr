@@ -4,6 +4,7 @@ from .services import RunConflict
 from vibearr_runner import native_contract as contract
 from vibearr_runner.factory_contract import repair_limit, validate_role_intent
 from vibearr_runner.factory_delivery import factory_enabled
+from vibearr_runner.factory_routing import factory_role_stage
 from vibearr_runner.factory_roles import (
     retain_criteria,
     retain_requested_criteria,
@@ -266,7 +267,12 @@ def dispatch_binding(run, value, ctx, policy):
     if not isinstance(selected, dict) or not selected.get("model"):
         raise RunConflict("Factory role has no frozen model selection.")
     session = NativeSession.from_data(value["data"]["session"])
-    account = {**selected_account(run), "model": selected["model"]}
+    stage = (
+        factory_role_stage(role)
+        if run.configuration_snapshot.get("fix_review_routing") is True
+        else "implementation"
+    )
+    account = {**selected_account(run, stage), "model": selected["model"]}
     entry = ctx.document["factory"]["profiles"].get(role)
     if entry is None:
         raise RunConflict("Factory role was not registered in this context.")

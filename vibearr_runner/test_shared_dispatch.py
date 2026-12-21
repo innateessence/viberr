@@ -9,7 +9,7 @@ from uuid import uuid4
 from .backend_registry import BackendRegistry
 from .client import AmbiguousRequest, InvalidResponse
 from .controller import Controller
-from .gates import GateEvaluator, UsageWindow
+from .gates import GateEvaluator, UsageReading, UsageWindow
 from .journal import Journal
 from .recovery import ReconciliationRequired, RecoveryCoordinator
 from .shared_dispatch import ROUTE_STAGES
@@ -69,7 +69,7 @@ class SharedQueue(Queue):
     def __init__(self, profiles, items):
         super().__init__()
         self.configuration_document = {
-            "schema_version": 4,
+            "schema_version": 5,
             "global": {"polling_interval_seconds": 15},
             "revision": "machine",
             "profiles": profiles,
@@ -131,6 +131,15 @@ class SharedQueue(Queue):
                     f"implementation_{field}": project["effective"][f"{stage}_{field}"]
                     for field in ("backend", "credential_id", "model")
                 }
+                factory = (
+                    workflow == "native"
+                    and project["effective"].get("factory", {}).get("enabled") is True
+                )
+                if factory:
+                    effective = deepcopy(project["effective"])
+                references = {effective["implementation_credential_id"]}
+                if factory:
+                    references.add(effective["review_credential_id"])
                 snapshot = {
                     "revision": selected["revision"],
                     "runner_configuration_id": identity,
@@ -142,11 +151,13 @@ class SharedQueue(Queue):
                     "credential_references": [
                         deepcopy(row)
                         for row in selected["credentials"]
-                        if row["id"] == effective["implementation_credential_id"]
+                        if row["id"] in references
                     ],
                 }
                 if workflow != "native":
                     snapshot[workflow] = {}
+                if factory:
+                    snapshot["fix_review_routing"] = True
                 self.claim_response = {
                     "run": {
                         "id": run_id,
@@ -281,13 +292,14 @@ class SharedDispatchTests(TestCase):
         self.assertEqual(len(usage.calls), read_count)
         self.assertEqual(selected.account["model"], "fixture-review")
 
-    def test_disabled_or_missing_route_and_mixed_factory_do_not_fall_back(self):
+    def test_disabled_or_missing_route_does_not_fall_back(self):
         usage = self.allowance()
         self.configure_mixed_profile()
         first, second = self.primary["projects"]
         first["effective"]["review_model"] = ""
         del first["effective"]["analysis_credential_id"]
         second["effective"]["factory"] = {"enabled": True}
+        second["route_approved"]["review"] = False
         self.wire(
             [
                 candidate(71, 1, [1], workflow="review"),
@@ -300,9 +312,67 @@ class SharedDispatchTests(TestCase):
         self.assertEqual(self.queue.claims, [])
         self.assertEqual(usage.calls, [])
 
+    def test_fix_reviewer_reserve_skips_to_the_next_unrelated_task(self):
+        self.allowance(five_hour=10)
+        self.configure_mixed_profile()
+        self.primary["projects"][0]["effective"]["factory"] = {"enabled": True}
+        self.wire([candidate(71, 1, [1], drain=[1]), candidate(72, 2, [1])])
+        self.assertEqual(self.cycle(), "claimed")
+        self.assertEqual(self.lifecycle.selected.item_id, 72)
+        self.assertEqual([claim["item_id"] for claim in self.queue.claims], [72])
+
+    def test_fix_reviewer_drain_and_reserve_remain_bound_across_lost_claim(self):
+        usage = self.allowance()
+        self.configure_mixed_profile()
+        project = self.primary["projects"][0]
+        project.update(review_prs=False, review_dispatch_available=False)
+        project["effective"]["factory"] = {"enabled": True}
+        self.wire([candidate(71, 1, [1], drain=[1])])
+        request = self.queue.request
+
+        def lose_claim(method, path, payload=None, **kwargs):
+            response = request(method, path, payload, **kwargs)
+            if path.endswith("/runs/claim/"):
+                raise AmbiguousRequest()
+            return response
+
+        with patch.object(self.queue, "request", side_effect=lose_claim):
+            with self.assertRaises(AmbiguousRequest):
+                self.cycle()
+        self.state = self.journal.load()
+        self.assertEqual(self.cycle(), "owned")
+        [claim] = self.queue.claims
+        self.assertTrue(claim["drain"])
+        run_id = claim["run_id"]
+        self.assertEqual(
+            {
+                pin["credential_id"]
+                for pin in self.state["gates"]["attempt_accounts"][run_id]
+            },
+            {11, 22},
+        )
+        self.assertTrue(self.controller.checkpoint(checkpoint="model"))
+        usage.reading = UsageReading(
+            True,
+            (
+                UsageWindow("weekly", 18, NOW, NOW + timedelta(hours=8)),
+                UsageWindow("five_hour", 10, NOW, NOW + timedelta(hours=2)),
+            ),
+        )
+        self.assertFalse(self.controller.checkpoint(checkpoint="model"))
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+        )
+        project["route_approved"]["review"] = False
+        from .native_lifecycle import NativeFailure
+
+        with self.assertRaisesRegex(NativeFailure, "Project access changed"):
+            self.controller.checkpoint(checkpoint="periodic")
+        self.assertEqual(self.journal.load()["gates"]["owned_run_id"], run_id)
+
     def test_shared_machine_rejects_legacy_schema_before_preflight(self):
         self.wire([candidate(71, 1, [1])])
-        for schema_version in (1, 2, 3, True):
+        for schema_version in (1, 2, 3, 4, True):
             with self.subTest(schema_version=schema_version):
                 self.queue.configuration_document["schema_version"] = schema_version
                 with self.assertRaisesRegex(InvalidResponse, "configuration version"):
@@ -406,6 +476,33 @@ class SharedDispatchTests(TestCase):
         self.assertNotIn("run", self.journal.load())
         pending = self.journal.load()["gates"]["pending_claim"]
         self.assertEqual(pending["selection"]["account"]["model"], "fixture-review")
+        self.assertEqual(len(self.queue.claims), 1)
+
+    def test_wrong_reviewer_version_in_lost_fix_claim_never_becomes_owned(self):
+        self.allowance()
+        self.configure_mixed_profile()
+        self.primary["projects"][0]["effective"]["factory"] = {"enabled": True}
+        self.wire([candidate(71, 1, [1], drain=[1])])
+        request = self.queue.request
+
+        def lose_claim(method, path, payload=None, **kwargs):
+            response = request(method, path, payload, **kwargs)
+            if path.endswith("/runs/claim/"):
+                snapshot = self.queue.remote["run"]["configuration_snapshot"]
+                snapshot["credential_references"][1]["secret_version"] = 3
+                raise AmbiguousRequest()
+            return response
+
+        with patch.object(self.queue, "request", side_effect=lose_claim):
+            with self.assertRaises(AmbiguousRequest):
+                self.cycle()
+        self.state = self.journal.load()
+        with self.assertRaisesRegex(ReconciliationRequired, "account or model"):
+            self.cycle()
+        saved = self.journal.load()
+        self.assertNotIn("run", saved)
+        selection = saved["gates"]["pending_claim"]["selection"]
+        self.assertEqual(selection["review_account"]["credential_version"], 2)
         self.assertEqual(len(self.queue.claims), 1)
 
     def test_queue_order_before_drain_and_only_the_task_account_is_read(self):

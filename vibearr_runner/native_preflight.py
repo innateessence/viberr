@@ -5,10 +5,15 @@ import hashlib
 import json
 from uuid import uuid4
 
-from .client import APIError
+from .client import APIError, ConflictError
 from .delivery import DeliveryError
 from .factory_roles import BASE_ROLES
-from .factory_routing import AGENT_ROLES, SURFACE_REVIEWERS, require_route_capabilities
+from .factory_routing import (
+    AGENT_ROLES,
+    SURFACE_REVIEWERS,
+    factory_role_stage,
+    require_route_capabilities,
+)
 from .native_github import preflight_repository, verified_source_grant
 from .native_resources import NativeResources
 from .native_sessions import NativeBackendRegistry, NativeSession, NativeSessionError
@@ -73,45 +78,60 @@ def workflow_enabled(project, workflow):
     )
 
 
-def selected_models(project, workflow, capabilities, route):
-    if route is None:
-        raise NativeSessionError(
-            f"Select a credential and valid native CLI model identifier for {workflow}."
-        )
+def selected_roles(project, capabilities):
     factory = project["effective"].get("factory")
-    if workflow != "coding":
-        models = [route["model"]]
-    elif factory is not None and (
+    if factory is not None and (
         not isinstance(factory, dict) or type(factory.get("enabled", False)) is not bool
     ):
         raise NativeSessionError("Factory model configuration is invalid.")
-    elif isinstance(factory, dict) and factory.get("enabled") is True:
-        roles = factory.get("roles")
-        if not isinstance(roles, dict) or any(
-            not isinstance(roles.get(role), dict) for role in AGENT_ROLES
-        ):
-            raise NativeSessionError(
-                "Enabled factory requires a resolved model for each role."
-            )
-        models = [roles[role].get("model") for role in BASE_ROLES]
-        for reviewers in SURFACE_REVIEWERS.values():
-            optional_models = [roles[role].get("model") for role in reviewers]
-            if all(model in models for model in optional_models):
-                continue
-            try:
-                require_route_capabilities(
-                    {"required_reviewers": ["reviewer-code", *reviewers]}, capabilities
-                )
-            except NativeSessionError:
-                continue
-            models.extend(optional_models)
-    else:
-        models = [route["model"]]
-    if any(not valid_backend_model(route["backend"], model) for model in models):
+    if not factory or factory.get("enabled") is not True:
+        return {}
+    roles = factory.get("roles")
+    if not isinstance(roles, dict) or any(
+        not isinstance(roles.get(role), dict) for role in AGENT_ROLES
+    ):
         raise NativeSessionError(
-            f"Select a valid native CLI model identifier for {workflow}."
+            "Enabled factory requires a resolved model for each role."
         )
-    return tuple(dict.fromkeys(models))
+    selected = list(BASE_ROLES)
+    for reviewers in SURFACE_REVIEWERS.values():
+        try:
+            require_route_capabilities(
+                {"required_reviewers": ["reviewer-code", *reviewers]}, capabilities
+            )
+        except NativeSessionError:
+            continue
+        selected.extend(reviewers)
+    return {role: roles[role].get("model") for role in selected}
+
+
+def model_routes(project, workflow, capabilities, *, split_review=False):
+    implementation = workflow_route(project, workflow)
+    roles = selected_roles(project, capabilities) if workflow == "coding" else {}
+    models_by_route: dict[str, list] = {"implementation": []}
+    if split_review:
+        models_by_route["review"] = []
+    for role, model in roles.items():
+        purpose = factory_role_stage(role) if split_review else "implementation"
+        models_by_route[purpose].append(model)
+    routes = {}
+    for purpose, models in models_by_route.items():
+        route = (
+            task_route(project["effective"], "review")
+            if purpose == "review"
+            else implementation
+        )
+        if route is None:
+            raise NativeSessionError(
+                f"Select a credential and valid native CLI model for {purpose}."
+            )
+        models = models or [route["model"]]
+        if any(not valid_backend_model(route["backend"], model) for model in models):
+            raise NativeSessionError(
+                f"Select a valid native CLI model identifier for {purpose}."
+            )
+        routes[purpose] = (route, tuple(dict.fromkeys(models)))
+    return routes
 
 
 def workflow_route(project, workflow):
@@ -126,25 +146,38 @@ def valid_identities(identities):
     )
 
 
-def account_selected(configuration, candidates, account, runtime_profile, capabilities):
+def account_selected(
+    configuration,
+    candidates,
+    account,
+    runtime_profile,
+    capabilities,
+    *,
+    purpose="implementation",
+    split_review=False,
+):
     for project in configuration["projects"]:
         if project["execution_policy"].get("runtime_profile") != runtime_profile:
             continue
         for workflow, (candidate_field, _) in WORKFLOWS.items():
             identities = candidates.get(candidate_field, [])
-            route = workflow_route(project, workflow)
             if (
-                route is None
-                or route["backend"] != account["backend"]
-                or route["credential_id"] != account["credential_id"]
-                or not valid_identities(identities)
+                not valid_identities(identities)
                 or project["project_id"] not in identities
                 or not workflow_enabled(project, workflow)
             ):
                 continue
             try:
-                if account["model"] in selected_models(
-                    project, workflow, capabilities, route
+                routes = model_routes(
+                    project, workflow, capabilities, split_review=split_review
+                )
+                if purpose not in routes:
+                    continue
+                route, models = routes[purpose]
+                if (
+                    route["backend"] == account["backend"]
+                    and route["credential_id"] == account["credential_id"]
+                    and account["model"] in models
                 ):
                     return True
             except NativeSessionError:
@@ -197,10 +230,17 @@ class NativePreflight:
         self.ready_worker = None
 
     def selected_grant(self, project, purpose, *, route=None):
-        account = self.selection.account if self.selection is not None else None
         if route is not None:
-            if account is not None and any(
-                account[key] != value for key, value in route.items()
+            account = None
+            if self.selection is not None:
+                account = (
+                    self.selection.review_account
+                    if purpose == "review"
+                    else self.selection.account
+                )
+            if self.selection is not None and (
+                account is None
+                or any(account[key] != value for key, value in route.items())
             ):
                 raise NativeSessionError(
                     "Preflight route differs from the selected task."
@@ -210,7 +250,10 @@ class NativePreflight:
                 "backend": route["backend"],
                 "credential_id": route["credential_id"],
             }
+            if purpose == "review":
+                payload["purpose"] = "review"
         else:
+            account = None
             payload = {
                 "scope": "preflight",
                 "backend": "github",
@@ -346,8 +389,13 @@ class NativePreflight:
                     raise NativeSessionError(
                         "Worker qualification or capacity blocks the selected task."
                     )
-                route = workflow_route(project, workflow)
-                models = selected_models(project, workflow, capabilities, route)
+                routes = model_routes(
+                    project,
+                    workflow,
+                    capabilities,
+                    split_review=self.selection is not None
+                    and self.selection.review_account is not None,
+                )
                 if workflow != "coding":
                     reviewer = require_roles(capabilities, ["reviewer-code"])[
                         "reviewer-code"
@@ -363,20 +411,23 @@ class NativePreflight:
                         )
                 else:
                     self.check_coding_project(project, policy, capabilities, report)
-                reference = route["credential_id"]
-                if any(
-                    credential["id"] == reference and credential.get("revoked_at")
-                    for credential in configuration["credentials"]
-                ):
-                    raise NativeSessionError(
-                        "Selected credential is revoked or disconnected."
-                    )
-                grant = self.selected_grant(project, "implementation", route=route)
+                grants = {}
+                for purpose, (route, _) in routes.items():
+                    reference = route["credential_id"]
+                    if any(
+                        credential["id"] == reference and credential.get("revoked_at")
+                        for credential in configuration["credentials"]
+                    ):
+                        raise NativeSessionError(
+                            "Selected credential is revoked or disconnected."
+                        )
+                    grants[purpose] = self.selected_grant(project, purpose, route=route)
 
                 def scoped_checkpoint(**kwargs):
                     if configuration.get("schema_version") == 2:
                         kwargs["selected_accounts"] = [
-                            {"backend": route["backend"], "credential_id": reference}
+                            {key: route[key] for key in ("backend", "credential_id")}
+                            for route, _ in routes.values()
                         ]
                     return dispatch_checkpoint(**kwargs)
 
@@ -393,19 +444,25 @@ class NativePreflight:
                             "Selected workflow has no current source candidate."
                         )
 
-                for model in models:
-                    available, reason = self.account_readiness(
-                        project,
-                        policy,
-                        capabilities,
-                        state,
-                        scoped_checkpoint,
-                        route=route,
-                        model=model,
-                        grant=grant,
-                        verify_candidate=verify_candidate,
-                        check_before_preparing=configuration.get("schema_version") == 2,
-                    )
+                available, reason = False, "Native preflight has not completed."
+                for purpose, (route, models) in routes.items():
+                    for model in models:
+                        available, reason = self.account_readiness(
+                            project,
+                            policy,
+                            capabilities,
+                            state,
+                            scoped_checkpoint,
+                            route=route,
+                            model=model,
+                            grant=grants[purpose],
+                            purpose=purpose,
+                            verify_candidate=verify_candidate,
+                            check_before_preparing=configuration.get("schema_version")
+                            == 2,
+                        )
+                        if not available:
+                            break
                     if not available:
                         break
                 report.update(ready=available, reason=reason)
@@ -463,6 +520,7 @@ class NativePreflight:
         route,
         model,
         grant,
+        purpose,
         verify_candidate,
         check_before_preparing=False,
     ):
@@ -538,6 +596,7 @@ class NativePreflight:
             dispatch_checkpoint,
             route=route,
             model=model,
+            purpose=purpose,
             verify_candidate=verify_candidate,
         )
         if entry.get("proof"):
@@ -559,6 +618,7 @@ class NativePreflight:
         *,
         route,
         model,
+        purpose,
         verify_candidate,
     ):
         from vibearr_executor.client import ExecutorUnavailable
@@ -572,12 +632,17 @@ class NativePreflight:
                 "policy": project["execution_policy"],
             }
             entry["pending"] = True
+            if purpose == "review":
+                entry["purpose"] = purpose
             if self.selection is not None:
                 entry["selection"] = self.selection.data()
             self.journal.save(state)
-        if entry["request"]["model"] != model:
+        if (
+            entry["request"]["model"] != model
+            or entry.get("purpose", "implementation") != purpose
+        ):
             raise ReconciliationRequired(
-                "Pending authentication request differs from the selected model."
+                "Pending authentication request differs from the selected route or model."
             )
         self.resources.bind(entry["request"]["run_id"], self.executor)
         self.resources.reserve(
@@ -620,9 +685,9 @@ class NativePreflight:
                     return False
 
                 def verify_authority():
-                    credential = self.selected_grant(
-                        project, "implementation", route=route
-                    )["credential"]
+                    credential = self.selected_grant(project, purpose, route=route)[
+                        "credential"
+                    ]
                     if (
                         credential["id"] != session.account["credential_id"]
                         or credential["version"]
@@ -838,12 +903,19 @@ class NativePreflight:
                         "Pending authentication model differs from its prepared session."
                     )
                 runtime_profile = request["policy"]["runtime_profile"]
+                purpose = entry.get("purpose", "implementation")
+                split_review = (
+                    self.selection is not None
+                    and self.selection.review_account is not None
+                )
                 selected = account_selected(
                     configuration,
                     candidates,
                     session.account,
                     runtime_profile,
                     capabilities,
+                    purpose=purpose,
+                    split_review=split_review,
                 )
                 credential: dict = next(
                     (
@@ -899,6 +971,24 @@ class NativePreflight:
                         and now() < deadline
                     )
                     paused = observed.get("paused") is True
+                    check_grant = allowed and (split_review or paused)
+                    if self.selection is not None and check_grant:
+                        project = task_project(configuration, self.selection.project_id)
+                        route = (
+                            self.selection.review_account
+                            if purpose == "review"
+                            else self.selection.account
+                        )
+                        try:
+                            grant = self.selected_grant(project, purpose, route=route)
+                        except (ConflictError, NativeSessionError):
+                            if not split_review:
+                                raise
+                            self.retire_stale_probe(entry, session, state)
+                            continue
+                        if not grant_matches(grant, session.account):
+                            self.retire_stale_probe(entry, session, state)
+                            continue
                     operation = session.manifest["operation_id"]
                     if allowed and paused:
                         candidates = self.candidates()
@@ -913,21 +1003,12 @@ class NativePreflight:
                             session.account,
                             runtime_profile,
                             capabilities,
+                            purpose=purpose,
+                            split_review=split_review,
                         ):
                             self.retire_stale_probe(entry, session, state)
                         elif now() < deadline:
                             if self.selection is not None:
-                                project = task_project(
-                                    configuration, self.selection.project_id
-                                )
-                                grant = self.selected_grant(
-                                    project,
-                                    "implementation",
-                                    route=self.selection.account,
-                                )
-                                if not grant_matches(grant, session.account):
-                                    self.retire_stale_probe(entry, session, state)
-                                    continue
                                 if (
                                     not dispatch_checkpoint(active_prompt=True, **scope)
                                     or now() >= deadline

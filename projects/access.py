@@ -5,6 +5,7 @@ from credentials.subscription_authority import (
     SUBSCRIPTION_PROVIDERS,
     subscription_authority,
 )
+from vibearr_runner.factory_routing import factory_role_stage
 
 from .models import Project
 
@@ -267,19 +268,20 @@ def runner_choices(project, overrides=None):
                     and reference not in verified
                 ),
             }
-        models = {
-            "fix": effective["implementation_model"],
-            "review": effective["review_model"],
-            "analysis": effective["analysis_model"],
-        }
-        if "factory_roles" in configuration["required_capabilities"]:
-            models.update(
-                {
-                    role: entry["model"]
-                    for role, entry in effective["factory"]["roles"].items()
-                    if entry["model"]
-                }
-            )
+        factory = effective["factory"]
+        fix_review_required = factory["enabled"]
+        factory_available = bool(factory["roles"]) and not any(
+            error["code"] != "unbound_repository"
+            for error in configuration["review_errors"]
+        )
+        if fix_review_required and factory_available:
+            for role, entry in factory["roles"].items():
+                route = routes[
+                    "review" if factory_role_stage(role) == "review" else "fix"
+                ]
+                model = entry["model"]
+                if model and model != route["model"]:
+                    route.setdefault("role_models", {})[role] = model
         choices.append(
             {
                 **choice,
@@ -296,8 +298,11 @@ def runner_choices(project, overrides=None):
                     row["subscription_unverified"] for row in routes.values()
                 ),
                 "recipient": recipient,
-                "models": models,
                 "routes": routes,
+                "fix_review_required": fix_review_required,
+                "fix_review_available": bool(
+                    recipients["review"] and factory_available
+                ),
                 "source": source,
                 "source_name": source["name"] if source else "",
                 "publication": publication,

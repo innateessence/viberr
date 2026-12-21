@@ -209,10 +209,11 @@ The model-free role probes qualify read-only intake for automatic issue fixes
 on the current boot, including projects with factory mode disabled.
 
 Native account/model probes run separately, only for eligible work with selected
-credentials/grants. Fixture responses, `--version`, stored auth files, and old
-fleet proofs are not live coding/delivery acceptance. Keep processing disabled
-until the selected real account/model and designated repository are accepted.
-Never interpret unverified quota as unlimited capacity.
+credentials and grants. Factory fix preflight covers the approved fixes and
+review connections on the same qualified boot. Live coding and delivery
+acceptance requires the real selected accounts, models and designated
+repository. Keep processing disabled until they pass. Never interpret
+unverified quota as unlimited capacity.
 
 The trusted runner owns controller state, persistent logins and scoped network
 mediation. The worker owns execution control, coding CLIs, temporary PostgreSQL,

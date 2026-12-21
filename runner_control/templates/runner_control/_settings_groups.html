@@ -10,7 +10,7 @@
 {% include "runner_control/_task_model.html" with title="Fix issues" connection=runner_form.implementation_credential model=runner_form.implementation_model %}
 {% include "runner_control/_task_model.html" with title="Review PRs" connection=runner_form.review_credential model=runner_form.review_model %}
 {% include "runner_control/_task_model.html" with title="Analyze project" connection=runner_form.analysis_credential model=runner_form.analysis_model %}
-<p class="field-hint">Fixes with required reviewer or decision roles need the review row enabled and using the fix connection. The project’s Review PRs switch controls incoming pull requests.</p>
+<p class="field-hint">The Review PRs row also supplies the connection and default model for required fix reviews and decisions. The project’s Review PRs switch controls incoming pull requests.</p>
 {% include "runner_control/_claude_models.html" with task_models=True %}
 </fieldset>
 <fieldset class="settings-group" id="github-access"><legend>Instructions and GitHub access</legend>

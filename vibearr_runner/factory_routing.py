@@ -18,6 +18,12 @@ AGENT_ROLES = (
     "decision",
 )
 REVIEWERS = tuple(role for role in AGENT_ROLES if role.startswith("reviewer-"))
+
+
+def factory_role_stage(role):
+    return "review" if role in (*REVIEWERS, "decision") else "implementation"
+
+
 SURFACE_REVIEWERS = {
     "security": ("reviewer-security",),
     "ui": ("reviewer-ux", "reviewer-ui"),

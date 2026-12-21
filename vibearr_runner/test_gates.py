@@ -956,7 +956,7 @@ class ControllerGateTests(ServerCase):
             credentials=[],
         )
         config = {
-            "schema_version": 4,
+            "schema_version": 5,
             "revision": "shared",
             "global": profile["global"],
             "profiles": [profile],

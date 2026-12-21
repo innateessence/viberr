@@ -5,6 +5,11 @@
       <dd>
         {% if route.disabled %}Disabled{% elif route.account_name %}{{ route.provider }} · {{ route.account_name }}{% else %}Connection unavailable{% endif %}
         {% if route.model %}<span class="cell-note">{{ route.model }}</span>{% endif %}
+        {% if route.key == 'review' and runner.fix_review_required %}
+          <span class="cell-note">Required for fix reviews and decisions</span>
+          {% if not runner.fix_review_available %}<span class="cell-note">Fixes will wait for an available review connection.</span>{% endif %}
+        {% endif %}
+        {% for role in route.role_models %}<span class="cell-note">{{ role.label }} · {{ role.model }}</span>{% endfor %}
         {% if route.connection_revision %}<span class="cell-note">Ollama connection revision {{ route.connection_revision }}</span>{% endif %}
         {% if route.subscription_unverified %}
           <span class="cell-note">Verify this login in <a href="{% url 'credential_list' %}">Connections</a> before allowing source access.</span>
@@ -16,7 +21,6 @@
       </dd>
     </div>
   {% endfor %}
-  {% for role in runner.role_models %}<div><dt>{{ role.label }} model</dt><dd>{{ role.model }}</dd></div>{% endfor %}
   <div><dt>GitHub source read</dt><dd>{{ runner.source_name|default:"Unavailable" }}</dd></div>
   <div><dt>GitHub publication</dt><dd>{{ runner.publication_name|default:"Unavailable" }}</dd></div>
 </dl>

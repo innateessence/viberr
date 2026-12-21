@@ -47,6 +47,7 @@ class Project(models.Model):
         max_length=10, choices=ProjectMode.choices, default=ProjectMode.OBSERVE
     )
     fix_issues = models.BooleanField(default=False)
+    require_independent_review = models.BooleanField(default=True)
     publish_prs = models.BooleanField(default=False)
     review_prs = models.BooleanField(default=False)
     publish_reviews = models.BooleanField(default=False)
@@ -125,7 +126,12 @@ class Project(models.Model):
 
     _workflow_fields = ("monitored", "fix_issues", "review_prs", "analyze_project")
     _publication_fields = ("publish_prs", "publish_reviews", "file_issues")
-    _access_fields = ("mode", "runner_approvals", *_publication_fields)
+    _access_fields = (
+        "mode",
+        "runner_approvals",
+        "require_independent_review",
+        *_publication_fields,
+    )
     _settings_fields = (
         *_workflow_fields,
         *_access_fields,

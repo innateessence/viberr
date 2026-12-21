@@ -477,6 +477,7 @@ class GateEvaluator:
             if now < datetime.fromisoformat(entry["reset_at"])
         }
         reports, reasons, permitted = [], [], []
+        usage = {}
         for key in refs:
             account = None if key[1] in disconnected else accounts.get(key)
             budget = account.get("token_budget") if account else None
@@ -497,6 +498,7 @@ class GateEvaluator:
                 now,
                 history,
                 None if frozen is None else fixed.get(key, {}),
+                usage,
             )
             if reason:
                 reasons.append(reason)
@@ -513,7 +515,7 @@ class GateEvaluator:
             gate.pop("weekly_drain_history", None)
         return reports, reasons, permitted
 
-    def _subscription_account(self, account, report, pin, now, history, fixed):
+    def _subscription_account(self, account, report, pin, now, history, fixed, usage):
         if fixed is not None and not fixed:
             report["status"] = "disconnected"
             return "usage_selection_changed"
@@ -555,10 +557,11 @@ class GateEvaluator:
             for window in ("weekly", "five_hour")
         }
         try:
-            reading = adapter.read_usage(account, now, binding=binding)
+            if history_key not in usage:
+                usage[history_key] = adapter.read_usage(account, now, binding=binding)
             valid = self._reading(
                 report,
-                reading,
+                usage[history_key],
                 utc(self.clock()),
                 0,
                 thresholds,

@@ -62,14 +62,31 @@ no model preflight access:
 ```
 
 GitHub preflight also requires the selected `project_id`. It returns read-only
-preflight authority for projects available for native coding. An active owned
-run supplies its claim and a current selected purpose:
+preflight authority for projects available for native coding. Exact task
+preflight includes `item_id`, `profile_id`, `selection_revision` and
+`manual_only` when applicable. Add `purpose: "review"` to retrieve the Review
+PRs connection for an exact factory fix. Both connections require preflight
+grants before a factory fix can be claimed.
+
+An active owned run supplies its claim and a current selected purpose:
 
 ```json
 {"scope":"run","run_id":"<uuid>","claim_token":"<uuid>","purpose":"implementation"}
 ```
 
-Run purposes are `implementation`, `issue` and `repository`. Reconciliation uses
+Run purposes include `implementation`, `issue` and `repository`. A native fix
+with `fix_review_routing: true` also permits `purpose: "review"` with a frozen
+reviewer role or `decision` in `role`. That grant returns only the pinned review
+account and uses `access_mode: "review-read-only"`. A role-scoped implementation
+grant accepts intake, specification or build. A factory fix rechecks current
+project approval, both runner preflight grants, and both pinned account selections
+and versions before further dispatch. Explicit role model choices use the approved
+connection for that role.
+The app can check that a role belongs to its frozen purpose before preparing a
+session, then verifies the session and candidate bindings when registering the
+dispatch.
+
+Reconciliation uses
 `scope: "reconciliation"` and permits only registered owned native work with an
 issue or repository read purpose. Reconciliation retains the original selected
 credential reference. The trusted runner can read back an original registered
@@ -85,7 +102,8 @@ There is no fallback to an import credential or another project's account.
 Responses and errors are non-cacheable.
 
 A private fix requires the selected GitHub source-read credential for preflight,
-issue refresh and upstream checkout, plus the approved implementation account.
+issue refresh and upstream checkout, plus the approved implementation account
+and, for factory review, the approved review account.
 The `repository` purpose and publication reconciliation are unavailable to a
 private fix even if the project later enables PR publication. While a private
 fix owns the active slot, GitHub preflight is paused. The existing account

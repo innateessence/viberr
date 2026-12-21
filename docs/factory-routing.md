@@ -1,15 +1,19 @@
 # Factory settings and review routing
 
-Factory execution is disabled by default. Existing native configuration continues
-to work without role capabilities. Enabling factory execution requires qualified,
-boot-bound worker profiles; a setting does not grant tools or establish readiness.
+New projects that fix issues require independent review by default. This uses the
+full factory pipeline once. Projects can turn off that requirement when their
+factory settings and execution policy otherwise permit it. Projects that already
+use the factory retain its required gates. Factory execution requires qualified,
+boot-bound worker profiles.
 
 With factory execution enabled, reviewers and the decision role default to the
 model in the code runner’s [Review PRs row](runner-settings.md#models-and-schedules).
 Set that row to **Same as fixes** to inherit the project’s effective fix connection.
-Required reviewer and decision roles hold fixes when the review row is disabled
-or selects a different connection. Intake, specification and build default to
-the effective fix model.
+Required reviewer and decision roles hold fixes when the review row is disabled,
+unavailable or lacks project approval. The project's **Review PRs** switch controls
+incoming PR discovery. Intake, specification and build use the effective fix
+connection and default model. Reviewers and decisions run in fresh read-only
+sessions using the approved review connection.
 
 Use the project's existing runner override form to replace `Factory` with JSON:
 
@@ -27,13 +31,14 @@ Use the project's existing runner override form to replace `Factory` with JSON:
 }
 ```
 
-Select a model supported by the configured native provider. Explicit role models
-take precedence over the defaults. Roles share the effective implementation
-backend and account and inherit implementation instructions unless the role
-supplies its own. Role settings cannot select another account, backend, executable,
-network policy or tool grant. The resolved configuration and
-existing credential metadata are frozen in the run's claim snapshot. Editing an
-override invalidates preflight's revision and applies to later attempts.
+Select a model supported by the role's provider. Explicit role models take
+precedence over the defaults. Roles inherit implementation instructions unless
+the role supplies its own. Role settings cannot select another account, backend,
+executable, network policy or tool grant. Before a claim, the supervisor checks
+both required connections and their allowance. The claim freezes the routes,
+credential versions and role models. Each worker session receives only the
+credential for its role. An authority change can hold or stop the active attempt
+under its original deadline.
 
 Code review always runs. Trusted changed paths and intake surfaces add security
 or both UX/UI reviewers. Renames inspect both old and new paths; deletions retain

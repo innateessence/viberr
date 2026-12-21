@@ -10,6 +10,7 @@ from credentials.redaction import selected_credential_values
 from credentials.subscription_authority import verified_subscription_owner
 from projects.access import github_read_references
 from vibearr_app.api import read_body, string_field
+from vibearr_runner.factory_routing import AGENT_ROLES, factory_role_stage
 from work_queue.models import QueueItem
 
 from .api import run_response
@@ -29,9 +30,15 @@ from .services import (
     verify_active,
 )
 from .settings_models import RunnerSettings
-from .task_routes import WORKFLOW_STAGES, route
+from .task_routes import WORKFLOW_STAGES, route, workflow_stages
 
-PURPOSES = ("implementation", "issue", "repository")
+PURPOSES = ("implementation", "review", "issue", "repository")
+PREFLIGHT_SELECTION_FIELDS = {
+    "item_id",
+    "profile_id",
+    "selection_revision",
+    "manual_only",
+}
 
 
 def unavailable(message="The selected credential is unavailable."):
@@ -42,8 +49,7 @@ def preflight_configuration(data, runner):
     from .shared_selection import item_workflow, selected_item
 
     configuration = shared_configuration(runner)
-    exact_fields = {"item_id", "profile_id", "selection_revision", "manual_only"}
-    if exact_fields & data.keys():
+    if PREFLIGHT_SELECTION_FIELDS & data.keys() or "purpose" in data:
         revision = string_field(data, "selection_revision", max_length=64)
         manual_only = data.get("manual_only", False)
         item_id, profile_id = data.get("item_id"), data.get("profile_id")
@@ -71,9 +77,19 @@ def preflight_configuration(data, runner):
         )
         backend, reference = data.get("backend"), data.get("credential_id")
         workflow = item_workflow(item)
-        selected_backend, _, selected_reference = route(
-            project["effective"], WORKFLOW_STAGES[workflow]
-        )
+        stage = WORKFLOW_STAGES[workflow]
+        if "purpose" in data:
+            if (
+                data["purpose"] != "review"
+                or workflow != "native"
+                or "review" not in workflow_stages(project["effective"], workflow)
+                or backend == "github"
+            ):
+                unavailable(
+                    "A review preflight grant requires an exact native fix with factory reviews."
+                )
+            stage = "review"
+        selected_backend, _, selected_reference = route(project["effective"], stage)
         if backend == "github":
             if data.get("project_id") != item.project_id or workflow != "native":
                 unavailable("GitHub preflight does not match the selected coding task.")
@@ -102,10 +118,9 @@ def selected_reference(data, runner, document):
         expected = {"scope", "backend", "credential_id"} | (
             {"project_id"} if github else set()
         )
-        if (
-            set(data) - {"item_id", "profile_id", "selection_revision", "manual_only"}
-            != expected
-        ):
+        if data.get("purpose") == "review" and not github:
+            expected.add("purpose")
+        if set(data) - PREFLIGHT_SELECTION_FIELDS != expected:
             unavailable("Preflight requires a configured backend account reference.")
         reference = data["credential_id"]
         backend = data["backend"]
@@ -140,7 +155,7 @@ def selected_reference(data, runner, document):
         if type(reference) is not int or not selected or not granted:
             unavailable("This account is not selected for runner preflight.")
         return reference, backend, None, False
-    if scope not in {"run", "reconciliation"} or set(data) != {
+    if scope not in {"run", "reconciliation"} or set(data) - {"role"} != {
         "scope",
         "run_id",
         "claim_token",
@@ -182,6 +197,21 @@ def selected_reference(data, runner, document):
     if purpose not in PURPOSES:
         unavailable("Choose a supported credential purpose.")
     workflow = "review" if review else "analysis" if analysis else "native"
+    split_factory = run.configuration_snapshot.get("fix_review_routing") is True
+    if purpose == "review" or "role" in data:
+        role = data.get("role")
+        if (
+            reconciliation
+            or workflow != "native"
+            or not split_factory
+            or role not in AGENT_ROLES
+            or factory_role_stage(role) != purpose
+            or "review"
+            not in workflow_stages(run.configuration_snapshot["effective"], workflow)
+        ):
+            unavailable(
+                "The selected grant purpose does not match a frozen factory role."
+            )
     current_purpose = (
         WORKFLOW_STAGES[workflow] if purpose == "implementation" else purpose
     )
@@ -262,17 +292,16 @@ def selected_reference(data, runner, document):
                 pass
             else:
                 pin_version = False
-    backend = (
-        effective.get(f"{purpose}_backend") if purpose == "implementation" else "github"
-    )
+    provider_purpose = purpose in {"implementation", "review"}
+    backend = effective.get(f"{purpose}_backend") if provider_purpose else "github"
     if (
-        purpose == "implementation"
+        provider_purpose
         and project["effective"].get(f"{current_purpose}_backend") != backend
     ):
         unavailable(
             "The run backend selection changed; stop and reconcile configuration."
         )
-    if purpose == "implementation" and not (review or analysis):
+    if workflow == "native" and not reconciliation and purpose != "issue":
         from .native_services import authorize_factory_models
 
         authorize_factory_models(run.configuration_snapshot, project)
@@ -441,12 +470,24 @@ def secret_document(data, runner):
             run, document = lock_scope(run, uuid_field(data, "claim_token"))
             authorize_review(run, document)
         elif data["scope"] == "run":
-            from .native_services import authorize_pending_repository_grant
+            from .native_services import (
+                authorize,
+                authorize_pending_repository_grant,
+                lock_scope,
+            )
 
             if data["purpose"] == "repository":
                 if publication_token(reference, credential.secret_version) is None:
                     unavailable("Select a separate GitHub publication connection.")
                 authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
+            elif data["purpose"] in {
+                "implementation",
+                "review",
+            } and "review" in workflow_stages(
+                run.configuration_snapshot["effective"], "native"
+            ):
+                run, document = lock_scope(run, uuid_field(data, "claim_token"))
+                authorize(run, document)
         result = credential_document(credential)
         if login is not None:
             result["subscription_account"] = login.account
@@ -459,6 +500,8 @@ def secret_document(data, runner):
             )
         if data["scope"] == "reconciliation":
             result["access_mode"] = "reconciliation-read-only"
+        elif data.get("purpose") == "review" and data["scope"] == "run":
+            result["access_mode"] = "review-read-only"
         elif (
             run is not None
             and run.configuration_snapshot.get("fix_intent") == "private"
@@ -536,6 +579,7 @@ def selected_secret(request):
             "run_id",
             "claim_token",
             "purpose",
+            "role",
         ],
     )
     return run_response(

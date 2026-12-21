@@ -30,7 +30,7 @@ have their own authenticated POST contracts and idempotency identities.
 
 ## Selection and claim
 
-`GET configuration/` returns schema version 4, a shared `revision` and an ordered
+`GET configuration/` returns schema version 5, a shared `revision` and an ordered
 `profiles` list. Each entry contains its stable `runner_configuration_id`, its
 own `revision`, schema version 2, controls, approved project configurations and
 selected credential metadata. Each project's `effective` object resolves
@@ -83,9 +83,19 @@ version can fence owned work. Availability and reserves for an unrelated
 connection do not change the current task's account authority.
 Incoming reviews and analysis freeze only their own model route and GitHub
 reader. Their frozen route uses the snapshot's `implementation_*` fields.
-Only fixes with an available same-connection review route can use required
-factory reviewers and decision roles. The app keeps one active slot across
-all profiles, including frozen or unknown
+A fix that uses factory review requires approved implementation and Review PRs
+routes and preflight grants for both connections. The Review PRs row supplies
+the review account even when project PR discovery is off. New factory fix
+snapshots set `fix_review_routing: true`, retain both effective routes and pin
+both credential versions. Their `effective.factory.roles` gives each role's
+resolved model and instructions. Intake, specification and build use the
+implementation connection. Reviewers and decision use the review connection
+with read-only sessions. A same-connection setup still uses separate sessions.
+Previously claimed factory fixes retain their original account binding.
+Turning off a project's independent review requirement applies to later claims.
+The owned attempt keeps its review gates and can refresh allowance for its pinned
+review connection while both preflight grants and project approvals remain valid.
+The app keeps one active slot across all profiles, including frozen or unknown
 operations. A rejected claim leaves the turn unchanged.
 
 Repeating a committed UUID returns its original attempt, even after later
@@ -98,6 +108,9 @@ claim token. Ordinary readbacks omit claim tokens and credentials.
 Exact task preflight uses `item_id`, `profile_id`, `selection_revision` and
 `manual_only` when applicable, in addition to the existing credential grant
 fields. The grant must already permit the account selected for that exact task.
+For a factory fix's review connection, add `purpose: "review"` to the exact
+preflight request. Either required connection can make a factory fix eligible
+for the drain turn if it meets the current drain conditions.
 GitHub preflight also checks the approved coding project's exact source or
 publication selection. The account-only grant supports connection status and allowance
 reads. The supervisor rechecks task eligibility before any paid preflight.
@@ -144,7 +157,8 @@ applicable retention period before recording the result.
 
 New coding snapshots pin `fix_intent` to `private` or `publish`. Private projects
 and Contribute projects without PR permission pin private intent. The active
-claim can use the selected GitHub source-read and implementation grants.
+claim can use the selected GitHub source-read and implementation grants and
+the role-scoped review grant when factory review is required.
 It has no publication grant, fork checkout or publication operation. Later
 permission changes cannot change the recorded intent.
 

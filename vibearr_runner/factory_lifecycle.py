@@ -12,6 +12,7 @@ from .native_sessions import NativeSession, NativeSessionError
 from .native_validation import CandidateSource
 from .native_workspace import artifact_file, save_artifact
 from .recovery import ReconciliationRequired
+from .shared_dispatch import routed_fix
 from .workspaces import git
 
 
@@ -258,7 +259,7 @@ class FactoryLifecycle:
             raise ReconciliationRequired(
                 "Factory role registration changed; reconcile the original worker boot."
             )
-        account = self.host.native["context"]["document"]["account"]
+        account = self.host.factory_role_account(role)
         underlying = self.host.registry.create(account["backend"], self.host.executor)
         adapter = FactoryNativeAdapter(underlying, role, capabilities)
         if not data.get("request"):
@@ -313,22 +314,22 @@ class FactoryLifecycle:
             request["operation_id"],
             request["deadline"],
             binding={
-                key: request[key]
-                for key in ("source_digest", "specification_id", "specification_digest")
+                **{
+                    key: request[key]
+                    for key in (
+                        "source_digest",
+                        "specification_id",
+                        "specification_digest",
+                    )
+                },
+                **({"account": account} if routed_fix(self.host.snapshot) else {}),
             },
         )
         self.host.save()
-        self.host.resources.reserve(self.host.run_id, request["operation_id"])
         if not data.get("session"):
             self.host.require_human_dispatch()
-            grant = self.host.secret("implementation")
-            if (
-                grant["credential"]["id"] != account["credential_id"]
-                or grant["credential"]["version"] != account["credential_version"]
-            ):
-                raise NativeSessionError(
-                    "Factory backend credential changed; retry with a new context."
-                )
+            grant = self.host.factory_role_grant(role)
+            self.host.resources.reserve(self.host.run_id, request["operation_id"])
             options = (
                 {"browser_capture": request["browser_capture"]}
                 if request["browser_capture"] is not None
@@ -339,7 +340,7 @@ class FactoryLifecycle:
                 operation_id=request["operation_id"],
                 source=original,
                 prompt=request["prompt"],
-                model=self.configuration["roles"][role]["model"],
+                model=account["model"],
                 policy=self.host.policy.to_data(),
                 deadline=request["deadline"],
                 credential=grant,
@@ -352,6 +353,10 @@ class FactoryLifecycle:
             request["native_input_digest"] = session.manifest["context_digest"]
             self.host.save()
         session = NativeSession.from_data(data["session"])
+        if session.account != account:
+            raise ReconciliationRequired(
+                "Prepared factory session differs from the frozen role connection."
+            )
         if request.get("native_input_digest") != session.manifest["context_digest"]:
             raise ReconciliationRequired("Frozen factory native input binding changed.")
         descriptor = {

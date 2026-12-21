@@ -7,9 +7,11 @@ Issue → Intake → Specification → Build → Trusted checks → Reviews → 
 ```
 
 Intake and specification freeze scope, risk, acceptance criteria and affected
-surfaces. Only the builder may modify candidate source. Code review always runs;
-trusted paths and intake surfaces add security and UX/UI reviewers. Missing
-required role or browser capability stops dispatch. Role settings cannot change
+surfaces. Only the builder may modify candidate source. Code review always runs.
+Trusted paths and intake surfaces add security and UX/UI reviewers. Missing
+required role or browser capability stops dispatch. Review and decision sessions
+each use the approved review connection with read-only source. Intake,
+specification and build use the fixes connection. Role settings cannot change
 the selected account, backend, executable, network policy or tool grants.
 
 Automatic issue fixes run qualified read-only intake before creating a task
@@ -21,7 +23,7 @@ model and instructions. Run the model-free `compact_worker qualify-roles`
 step after worker boundary qualification on each boot.
 
 Contexts, plans, role outputs, routing records and round decisions are immutable
-and bound to the owning run, selected connection, configuration, specification,
+and bound to the owning run, selected connections, configuration, specification,
 candidate and protected worker identity. A model's narrative, `passed` boolean or
 PR URL cannot replace trusted execution, validation or delivery evidence.
 
@@ -35,10 +37,12 @@ contract. Unknown execution retains its fence; lost responses never authorize a
 replacement invocation. Worker termination, source exports, complete bounded
 transcripts and usage evidence remain distinct authorities.
 
-The runtime is the [four-container architecture](architecture.md). Factory mode
-is disabled by default. Enabling a setting does not establish a qualified worker,
-account, model, browser or release. Engineering evidence is source/image/boot
-bound and cannot substitute for live selected-provider acceptance.
+The runtime is the [four-container architecture](architecture.md). New projects
+that fix issues require independent review by default and use this pipeline.
+Existing factory settings continue to require the pipeline. Worker, account,
+model, browser and release qualification each require their own evidence.
+Engineering evidence is bound to the source, image and boot. Live acceptance
+must also verify the selected providers.
 
 Publication uses the tested commit and a fixed PR description. The PR targets the
 upstream repository and an issue fix includes `Fixes #N` for the verified upstream

@@ -21,6 +21,7 @@ from projects.access import (
 from projects.models import Project, ProjectMode, ValidationChecks
 from projects.validators import normalize_fork_url
 from vibearr_runner.native_contract import NativeContractError, validate_fork
+from vibearr_runner.factory_delivery import factory_enabled as frozen_factory_enabled
 from vibearr_runner.policy import ExecutionPolicy, PolicyError
 from vibearr_runner.native_evidence import native_evidence_contract
 from vibearr_executor import (
@@ -44,11 +45,12 @@ from .task_routes import (
     route,
     route_errors,
     set_route,
+    workflow_stages,
 )
 
 
 SCHEMA_VERSION = 2
-SHARED_SCHEMA_VERSION = 4
+SHARED_SCHEMA_VERSION = 5
 SNAPSHOT_SCHEMA_VERSION = 1
 REVIEW_EFFECTIVE_FIELDS = (
     "implementation_backend",
@@ -167,7 +169,9 @@ def exclude_unsafe_forks(projects, *, lock=True):
             entry["errors"].append(dict(INVALID_FORK))
 
 
-def project_configuration(project, defaults, overrides, credentials):
+def project_configuration(
+    project, defaults, overrides, credentials, *, keep_factory=False
+):
     effective = {field: defaults[field] for field in OVERRIDE_FIELDS}
     sources = {field: "global" for field in OVERRIDE_FIELDS}
     for field, entry in overrides.items():
@@ -183,29 +187,28 @@ def project_configuration(project, defaults, overrides, credentials):
     errors = route_errors(effective, "implementation", defaults, credentials)
     review_errors = route_errors(effective, "review", defaults, credentials)
     analysis_errors = route_errors(effective, "analysis", defaults, credentials)
-    review_on_fixes = not review_errors and (
-        effective["review_backend"],
-        effective["review_credential_id"],
-    ) == (
-        effective["implementation_backend"],
-        effective["implementation_credential_id"],
+    review_required = project.fix_issues and project.require_independent_review
+    factory_required = review_required or keep_factory
+    factory_enabled = factory_required or (
+        isinstance(effective["factory"], dict)
+        and effective["factory"].get("enabled") is True
     )
-    factory_enabled = False
     try:
-        effective["factory"] = effective_factory_configuration(
-            effective["factory"],
-            effective if review_on_fixes else {**effective, "review_model": ""},
-        )
-        factory_enabled = effective["factory"].get("enabled") is True
-        if factory_enabled and not review_on_fixes:
+        if factory_enabled and review_errors:
+            effective["factory"] = {**factory_defaults(), "enabled": True}
             errors.append(
                 {
                     "field": "factory",
                     "code": "factory_review_route_unavailable",
-                    "message": "Required fix reviewers need an available review route on the fixes connection.",
+                    "message": "Required fix reviewers need an available Review PRs route.",
                 }
             )
+        else:
+            effective["factory"] = effective_factory_configuration(
+                effective["factory"], effective, required=factory_required
+            )
     except ValidationError as exc:
+        effective["factory"] = {**factory_defaults(), "enabled": factory_enabled}
         errors.append(
             {
                 "field": "factory",
@@ -223,11 +226,14 @@ def project_configuration(project, defaults, overrides, credentials):
     ]
     if factory_enabled:
         capabilities.append("factory_roles")
-    backend, _, reference = route(effective, "implementation")
-    if backend:
-        capabilities.append(f"backend:{backend}")
-    if credentials.get(reference, {}).get("token_budget_id"):
-        capabilities.append(f"usage:{backend}")
+    for stage in (
+        ("implementation", "review") if factory_enabled else ("implementation",)
+    ):
+        backend, _, reference = route(effective, stage)
+        if backend:
+            capabilities.append(f"backend:{backend}")
+        if credentials.get(reference, {}).get("token_budget_id"):
+            capabilities.append(f"usage:{backend}")
     for field in ("issue_credential_id", "repository_credential_id"):
         reference = effective[field]
         credential = credentials.get(reference)
@@ -329,6 +335,7 @@ def project_configuration(project, defaults, overrides, credentials):
         "autonomous": project.issue_monitoring_enabled and checks_supported,
         "monitored": project.monitored,
         "fix_issues": project.fix_issues,
+        "require_independent_review": project.require_independent_review,
         "review_prs": project.review_prs,
         "publish_reviews": project.publish_reviews,
         "review_errors": review_errors,
@@ -385,7 +392,9 @@ def runner_settings(runner=None):
     return RunnerSettings.objects.get_or_create(pk=1)[0]
 
 
-def configuration_document(runner=None, *, profile_id=None, validate_schedule=True):
+def configuration_document(
+    runner=None, *, profile_id=None, validate_schedule=True, factory_project_id=None
+):
     with transaction.atomic():
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
@@ -398,23 +407,98 @@ def configuration_document(runner=None, *, profile_id=None, validate_schedule=Tr
                 validate_machine_profile(saved, validate_schedule=validate_schedule)
         else:
             saved = runner_settings(runner)
-        return _configuration_document(saved, runner=runner)
+        return _configuration_document(
+            saved, runner=runner, factory_project_id=factory_project_id
+        )
 
 
 def configuration_for_run(run, *, validate_schedule=True):
     from .services import RunConflict
 
     profile_id = run.configuration_snapshot.get("runner_configuration_id")
+    # An owned factory fix retains its review requirements if the project opts out.
     try:
         return configuration_document(
             run.runner,
             profile_id=profile_id or 0,
             validate_schedule=validate_schedule,
+            factory_project_id=(
+                run.item.project_id
+                if frozen_factory_enabled(run.configuration_snapshot)
+                else None
+            ),
         )
     except (PolicyError, ValidationError) as exc:
         raise RunConflict(
             "The pinned code runner has an invalid schedule or execution policy."
         ) from exc
+
+
+def factory_preflight_approved(runner_id, effective):
+    references = {
+        effective["implementation_credential_id"],
+        effective["review_credential_id"],
+    }
+    return (
+        set(
+            RunnerPreflightGrant.objects.filter(
+                runner_id=runner_id, credential_id__in=references
+            ).values_list("credential_id", flat=True)
+        )
+        == references
+    )
+
+
+def active_factory_snapshot(runner):
+    from .models import Run
+
+    owned = (
+        Run.objects.filter(
+            runner=runner,
+            state=Run.State.ACTIVE,
+            cancellation_requested_at__isnull=True,
+            configuration_snapshot__fix_review_routing=True,
+        )
+        .values_list("configuration_snapshot", "item__project_id")
+        .first()
+    )
+    if owned:
+        snapshot, project_id = owned
+        if snapshot.get("project_id") == project_id and factory_preflight_approved(
+            runner.pk, snapshot["effective"]
+        ):
+            return snapshot
+    return None
+
+
+def retains_review_account(owned, project, credentials):
+    if (
+        not owned
+        or owned["project_id"] != project["project_id"]
+        or owned["access_version"] != project["access_version"]
+        or owned["policy_digest"] != project["policy_digest"]
+        or project["mode"] == ProjectMode.OBSERVE
+        or owned["fix_intent"] == "publish"
+        and (
+            not project["publish_prs"]
+            or owned["pr_access_version"] != project["pr_access_version"]
+        )
+    ):
+        return False
+    pinned = {
+        entry["id"]: entry["secret_version"] for entry in owned["credential_references"]
+    }
+    for stage in ("implementation", "review"):
+        selected = route(owned["effective"], stage)
+        reference = selected[2]
+        if (
+            not project["route_approved"][stage]
+            or selected != route(project["effective"], stage)
+            or reference not in pinned
+            or pinned[reference] != credentials.get(reference, {}).get("secret_version")
+        ):
+            return False
+    return True
 
 
 @transaction.atomic
@@ -424,6 +508,7 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
         RunnerSettings.objects.select_for_update().get(pk=1)
     profiles = list(profile_settings(runner)) if runner.enabled else []
     inputs = configuration_inputs() if profiles else None
+    owned = active_factory_snapshot(runner) if profiles else None
     documents = []
     for profile in profiles:
         try:
@@ -434,6 +519,11 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
                 inputs=inputs,
                 scoped=True,
                 lock_credentials=not read_only,
+                owned_factory=(
+                    owned
+                    if owned and owned["runner_configuration_id"] == profile.pk
+                    else None
+                ),
             )
         except (PolicyError, ValidationError):
             continue
@@ -589,7 +679,14 @@ def configuration_revision(document):
 
 @sensitive_variables("projects")
 def _configuration_document(
-    saved, *, lock_credentials=True, runner=None, inputs=None, scoped=False
+    saved,
+    *,
+    lock_credentials=True,
+    runner=None,
+    inputs=None,
+    scoped=False,
+    factory_project_id=None,
+    owned_factory=None,
 ):
     defaults = settings_values(saved)
     credentials, verified, budgets, overrides, read_references, all_projects = (
@@ -606,7 +703,11 @@ def _configuration_document(
         if scoped and str(saved.pk) not in project.runner_approvals:
             continue
         configuration = project_configuration(
-            project, defaults, overrides.get(project.pk, {}), credentials
+            project,
+            defaults,
+            overrides.get(project.pk, {}),
+            credentials,
+            keep_factory=project.pk == factory_project_id,
         )
         apply_project_access(
             project,
@@ -624,6 +725,12 @@ def _configuration_document(
     accounts = {}
     for project in projects:
         effective = project["effective"]
+        retain_review = retains_review_account(owned_factory, project, credentials)
+        native_stages = (
+            workflow_stages(effective, "native")
+            if project["native_dispatch_available"]
+            else ()
+        )
         selected.update(
             (effective["issue_credential_id"], effective["repository_credential_id"])
         )
@@ -635,7 +742,11 @@ def _configuration_document(
                     effective["implementation_instructions"] = ""
                 continue
             selected.add(reference)
-            if not project[f"{workflow}_dispatch_available"]:
+            if (
+                not project[f"{workflow}_dispatch_available"]
+                and stage not in native_stages
+                and not (stage == "review" and retain_review)
+            ):
                 continue
             if backend:
                 key = (backend, reference)
@@ -918,18 +1029,18 @@ def locked_configuration_snapshot(
                 ]
             }
         )
-    selected_backend, _, selected_credential = route(
-        effective["effective"], WORKFLOW_STAGES[mode]
-    )
-    if selected_backend in {"codex", "claude"} and not any(
-        account["backend"] == selected_backend
-        and account["credential_id"] == selected_credential
-        and account["subscription_verified"]
-        for account in document["accounts"]
-    ):
-        raise ValidationError(
-            {"configuration": "Verify the selected subscription in Connections."}
-        )
+    stages = workflow_stages(effective["effective"], mode)
+    for stage in stages:
+        backend, _, reference = route(effective["effective"], stage)
+        if backend in {"codex", "claude"} and not any(
+            account["backend"] == backend
+            and account["credential_id"] == reference
+            and account["subscription_verified"]
+            for account in document["accounts"]
+        ):
+            raise ValidationError(
+                {"configuration": "Verify the selected subscription in Connections."}
+            )
     if analysis:
         snapshot = analysis_configuration_snapshot(document, effective)
         if effective["file_issues"]:
@@ -951,15 +1062,17 @@ def locked_configuration_snapshot(
             "effective": {**effective["effective"], "repository_credential_id": None},
             "fork": None,
         }
+    factory_review = "review" in stages
     effective = {
         **effective,
         "effective": {
             key: value
             for key, value in effective["effective"].items()
-            if not key.startswith(("review_", "analysis_"))
+            if not key.startswith("analysis_")
+            and (factory_review or not key.startswith("review_"))
         },
         "route_approved": {
-            "implementation": effective["route_approved"]["implementation"]
+            stage: effective["route_approved"][stage] for stage in stages
         },
     }
     selected = {
@@ -977,6 +1090,8 @@ def locked_configuration_snapshot(
         "global": runtime_controls(document["global"]),
         **effective,
     }
+    if factory_review:
+        snapshot["fix_review_routing"] = True
     return document["revision"], snapshot
 
 

@@ -15,6 +15,13 @@ ROUTE_FIELDS = ("backend", "model", "credential_id")
 EMPTY_ROUTE = ("", "", None)
 
 
+def workflow_stages(effective, workflow):
+    primary = WORKFLOW_STAGES[workflow]
+    if workflow == "native" and effective.get("factory", {}).get("enabled") is True:
+        return (primary, "review")
+    return (primary,)
+
+
 def route(effective, stage):
     return tuple(effective[f"{stage}_{field}"] for field in ROUTE_FIELDS)
 

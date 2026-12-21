@@ -27,6 +27,7 @@ from work_queue.services import (
 from .configuration import (
     authorize_project_access,
     configuration_for_run,
+    factory_preflight_approved,
     private_fix_errors,
     project_fork,
 )
@@ -41,6 +42,7 @@ from .services import (
     verify_active,
 )
 from .settings_models import RunnerSettings
+from .task_routes import route
 
 
 def checked(operation):
@@ -98,9 +100,9 @@ def native_policy(run):
     return policy
 
 
-def selected_account(run):
+def selected_account(run, stage="implementation"):
     effective = run.configuration_snapshot["effective"]
-    reference = effective["implementation_credential_id"]
+    backend, model, reference = route(effective, stage)
     metadata = next(
         (
             entry
@@ -112,10 +114,10 @@ def selected_account(run):
     if metadata is None:
         raise RunConflict("Native account metadata is missing.")
     return {
-        "backend": effective["implementation_backend"],
+        "backend": backend,
         "credential_id": reference,
         "credential_version": metadata["secret_version"],
-        "model": effective["implementation_model"],
+        "model": model,
     }
 
 
@@ -254,6 +256,25 @@ def authorize_factory_models(snapshot, project):
         for role in AGENT_ROLES
     ):
         raise RunConflict("Factory role model selection changed; retry explicitly.")
+    effective = snapshot["effective"]
+    current_review = route(project["effective"], "review")
+    if snapshot.get("fix_review_routing") is True:
+        if current_review != route(effective, "review"):
+            raise RunConflict(
+                "Factory review account or default model changed; retry explicitly."
+            )
+    else:
+        review_backend, _, review_reference = current_review
+        implementation_backend, _, implementation_reference = route(
+            effective, "implementation"
+        )
+        if (review_backend, review_reference) != (
+            implementation_backend,
+            implementation_reference,
+        ):
+            raise RunConflict(
+                "Legacy factory review requires its original fixes connection."
+            )
 
 
 def authorize(run, document=None):
@@ -300,13 +321,27 @@ def authorize(run, document=None):
             )
     authorize_factory_models(run.configuration_snapshot, project)
     versions = {entry["id"]: entry for entry in document["credentials"]}
-    required = {effective[key] for key in keys if key.endswith("_credential_id")}
-    for entry in run.configuration_snapshot["credential_references"]:
-        if entry["id"] not in required:
-            continue
-        actual = versions.get(entry["id"])
+    required = {
+        effective[key]
+        for key in keys
+        if key.endswith("_credential_id") and effective[key]
+    }
+    if run.configuration_snapshot.get("fix_review_routing") is True:
+        if not factory_preflight_approved(run.runner_id, effective):
+            raise RunConflict(
+                "A required factory connection lost runner preflight approval."
+            )
+        required.add(effective["review_credential_id"])
+    pinned = {
+        entry["id"]: entry
+        for entry in run.configuration_snapshot["credential_references"]
+    }
+    for reference in required:
+        entry = pinned.get(reference)
+        actual = versions.get(reference)
         if (
-            not actual
+            not entry
+            or not actual
             or actual.get("revoked_at")
             or actual["secret_version"] != entry["secret_version"]
         ):
@@ -799,14 +834,15 @@ def authorize_pending_repository_grant(run, claim_token):
         return
     require_publication_intent(run)
     followup = run.configuration_snapshot.get("followup")
+    factory = factory_enabled(run.configuration_snapshot)
     intents = list(run.evidence.filter(kind="native_intent", payload__kind="delivery"))
-    if not intents and not followup:
+    if not intents and not (followup or factory):
         return
     _, terminal = resolved(run)
     pending = next(
         (entry for entry in intents if str(entry.operation_id) not in terminal), None
     )
-    if pending is not None or followup:
+    if pending is not None or followup or factory:
         run, document = lock_scope(run, claim_token)
         authorize(run, document)
     if pending is None and followup and run.item.source == QueueItem.Source.GITHUB:

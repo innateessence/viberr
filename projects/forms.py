@@ -28,6 +28,7 @@ class ProjectForm(forms.ModelForm):
     _workflow_switches = (
         "monitored",
         "fix_issues",
+        "require_independent_review",
         "review_prs",
         "analyze_project",
         *publication_workflows,
@@ -94,11 +95,18 @@ class ProjectForm(forms.ModelForm):
     def _normalize_workflow_switches(self):
         # CheckboxInput treats most non-empty submitted strings as checked.
         data = self.data.copy()
+        review = self.add_prefix("require_independent_review")
+        if review not in data and self.instance.require_independent_review:
+            data[review] = "on"
         for field in self._workflow_switches:
             name = self.add_prefix(field)
             if name not in data:
                 continue
             values = data.getlist(name) if hasattr(data, "getlist") else [data[name]]
+            if name == review and values == ["off", "on"]:
+                # The project editor submits a hidden off value before the checkbox.
+                data[name] = "on"
+                continue
             if values == ["on"]:
                 continue
             if len(values) != 1 or str(values[0]).casefold() not in {
@@ -179,6 +187,7 @@ class ProjectForm(forms.ModelForm):
             "mode",
             "monitored",
             "fix_issues",
+            "require_independent_review",
             "review_prs",
             "analyze_project",
             "allowed_runners",
@@ -196,6 +205,7 @@ class ProjectForm(forms.ModelForm):
             "credential": "Reserved GitHub credential",
             "monitored": "Monitored",
             "fix_issues": "Fix issues",
+            "require_independent_review": "Require independent review",
             "review_prs": "Review PRs",
             "publish_prs": "Open and maintain Vibearr pull requests",
             "publish_reviews": "Post reviews on GitHub",
@@ -216,10 +226,16 @@ class ProjectForm(forms.ModelForm):
             ),
             "fix_issues": (
                 "With Monitored on, Vibearr imports GitHub issues. Private fixes and their checks appear in History. "
-                "Opening a pull request requires passing checks, approved publication access and room under the open PR limit."
+                "Opening a pull request requires passing checks and required reviews, approved publication access "
+                "and room under the open PR limit."
+            ),
+            "require_independent_review": (
+                "With Fix issues on, require a separate review before each fix can finish or open a pull request. "
+                "Uses the Code Runner’s Review PRs connection even when incoming PR monitoring is off. "
+                "Any other required checks and reviews still apply."
             ),
             "review_prs": (
-                "With Monitored on, review open pull requests, including forks. Vibearr saves a private report "
+                "With Monitored on, review incoming pull requests, including forks. Vibearr saves a private report "
                 "in History. Reviews use the code runner's review model and the GitHub read credential."
             ),
             "publish_reviews": (
@@ -259,6 +275,12 @@ class ProjectForm(forms.ModelForm):
                 attrs={
                     "aria-labelledby": "id_fix_issues_label",
                     "aria-describedby": "id_fix_issues_helptext",
+                }
+            ),
+            "require_independent_review": forms.CheckboxInput(
+                attrs={
+                    "aria-labelledby": "id_require_independent_review_label",
+                    "aria-describedby": "id_require_independent_review_helptext",
                 }
             ),
             "review_prs": forms.CheckboxInput(

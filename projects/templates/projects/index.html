@@ -149,5 +149,5 @@
   <div class="panel empty-state projects-no-matches"><h2>No projects match these filters.</h2><p>Try a different search, workflow, or state.</p></div>
   {% else %}<div class="panel empty-state">{% include "_icon.html" with name="projects" %}<h2>No projects yet.</h2><p>Add a GitHub repository to queue work for it.</p></div>{% endif %}
 </section>
-{% if projects %}<p class="page-note">Pausing monitoring stops new automatic work and keeps your workflow selections. Publishing pull requests requires passing checks and runner publication access. Native runners can process manual tasks on projects that allow coding while monitoring is paused. Use the queue API to claim manual tasks on review-only projects.</p>{% endif %}
+{% if projects %}<p class="page-note">Pausing monitoring stops new automatic work and keeps your workflow selections. Publishing pull requests requires passing checks and required reviews, plus runner publication access. Native runners can process manual tasks on projects that allow coding while monitoring is paused.</p>{% endif %}
 {% endblock %}
