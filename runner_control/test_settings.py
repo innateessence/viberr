@@ -410,7 +410,9 @@ class ConfiguredProjectMixin:
     def setUp(self):
         super().setUp()
         self.project = Project.objects.create(
-            name="Configured", repository_url="https://github.com/example/configured"
+            name="Configured",
+            repository_url="https://github.com/example/configured",
+            require_independent_review=False,
         )
         self.github = Credential.objects.create(
             name="Repository",

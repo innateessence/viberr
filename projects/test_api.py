@@ -75,6 +75,7 @@ class ProjectAPITests(TestCase):
             "monitored": False,
             "mode": ProjectMode.OBSERVE,
             "fix_issues": False,
+            "require_independent_review": True,
             "publish_prs": False,
             "review_prs": False,
             "publish_reviews": False,
@@ -104,6 +105,7 @@ class ProjectAPITests(TestCase):
         self.assertIs(project["analyze_project"], True)
         self.assertIs(project["file_issues"], True)
         self.assertIs(project["fix_issues"], False)
+        self.assertIs(project["require_independent_review"], False)
         self.assertIs(project["autonomous"], False)
 
     def test_project_listing_exposes_fork_url_and_keeps_fork_identity_private(self):

@@ -59,15 +59,30 @@ Each workflow uses the profile’s schedule. A subscription’s connection suppl
 its token budget. In **Projects**, review the provider, connection and model for
 each workflow before confirming source access. Changing the recipient can require
 new approval. An unverified login appears with a warning and cannot receive source.
-Open **History** to see the connection and model pinned to an attempt. See project access review on
-[desktop](screenshots/shared-11/project-access-desktop.png) and
-[mobile](screenshots/shared-11/project-access-mobile.png).
+Open **History** to see the connection and model pinned to an attempt.
 
-The runner’s **Review PRs** row supplies the default review and decision model for
-fixes that require [factory roles](factory-routing.md). Compatible factory role
-model overrides take precedence. Required reviewer and decision roles hold a fix
-when the review row is disabled or uses a different connection. The project’s
-**Review PRs** switch controls incoming pull requests.
+In **Projects**, with **Fix issues** enabled, keep **Require independent review**
+on to require a separate review of each fix before it can finish or publish.
+New projects start with independent review on. Existing projects keep their
+previous requirements until you enable it.
+Any mandatory [factory roles](factory-routing.md) still apply when the project
+switch is off. The project’s **Review PRs** switch controls incoming pull request
+discovery and can stay off.
+
+Independent review uses the full factory workflow. It adds intake and
+specification on the fix connection, then reviews and a decision on the review
+connection. These stages use model time and, for subscriptions, count against the
+selected accounts’ allowances. Additional required reviews and repairs can use
+more of both.
+
+The Code Runner’s **Review PRs** row supplies the connection and default model
+for fix reviewers and decisions. Compatible role model overrides take
+precedence. For example, Ollama can build the fix and a Codex subscription can
+review it in a separate read-only session. Fixes that need review wait if the
+review row is disabled or its connection is unavailable. In the project access
+confirmation, check the account and models that will receive the fix.
+See the confirmation on [desktop](screenshots/shared-12/fix-review-access-desktop.png)
+and [mobile](screenshots/shared-12/fix-review-access-mobile.png).
 
 The runner checks model access only for eligible work, and the check can use tokens.
 A valid result is shared across task types that use the same model and account on
@@ -350,8 +365,8 @@ rules. Analysis never queues a coding task directly. Only a human merges PRs.
 `GET /api/v1/projects/` exposes the saved selection as `validation_profile`.
 `null` indicates legacy inheritance. The runner configuration reports the effective
 selection for the authenticated runner and binds it to the claimed policy digest.
-The project fields `review_prs`, `publish_reviews`, `analyze_project` and
-`file_issues` report the saved switches.
+The project fields `require_independent_review`, `review_prs`, `publish_reviews`,
+`analyze_project` and `file_issues` report the saved switches.
 
 In **Projects**, enter the original repository in **Upstream GitHub repository URL**
 and optionally enter an existing GitHub fork in **Fork URL**. Both use HTTPS URLs.

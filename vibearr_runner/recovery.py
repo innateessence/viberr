@@ -235,7 +235,9 @@ class RecoveryCoordinator:
         from .gates import account_key, effective_account
         from .shared_dispatch import (
             TaskSelection,
+            factory_enabled,
             pinned_account,
+            routed_fix,
             task_route,
             workflow_of_snapshot,
         )
@@ -279,9 +281,13 @@ class RecoveryCoordinator:
                     )
             selection = TaskSelection.restore(pending.get("selection"))
             if selection is not None:
-                actual = pinned_account(
-                    task_route(snapshot.get("effective", {}), "native"),
-                    snapshot.get("credential_references", []),
+                references = snapshot.get("credential_references", [])
+                effective = snapshot.get("effective", {})
+                actual = pinned_account(task_route(effective, "native"), references)
+                review = (
+                    pinned_account(task_route(effective, "review"), references)
+                    if routed_fix(snapshot)
+                    else None
                 )
                 if (
                     type(run.get("item_id")) is not int
@@ -293,6 +299,14 @@ class RecoveryCoordinator:
                     or snapshot.get("revision") != selection.profile_revision
                     or workflow_of_snapshot(snapshot) != selection.workflow
                     or actual != selection.account
+                    or routed_fix(snapshot) != (selection.review_account is not None)
+                    or review != selection.review_account
+                    or routed_fix(snapshot)
+                    and (
+                        not factory_enabled(effective)
+                        or {account_key(value) for value in pending["accounts"]}
+                        != {account_key(value) for value in selection.accounts}
+                    )
                 ):
                     raise ReconciliationRequired(
                         "Claim response differs from the selected project, workflow, account or model."
@@ -308,7 +322,9 @@ class RecoveryCoordinator:
                 verify_claim_identity(run, result["run"])
             state["run"] = result
             state["remote_active_run_id"] = run_id
-            self.gates.record_claim(state, run_id, account)
+            self.gates.record_claim(
+                state, run_id, None if routed_fix(snapshot) else account
+            )
         elif run["state"] == "empty":
             pending = state["gates"].get("pending_claim")
             if pending and pending["run_id"] == run_id:

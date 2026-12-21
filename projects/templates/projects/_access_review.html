@@ -5,6 +5,11 @@
     <div><dt>Project mode</dt><dd>{{ access_review.mode }}</dd></div>
     <div><dt>Upstream repository</dt><dd>{{ access_review.upstream }}</dd></div>
     <div><dt>Base branch</dt><dd>{{ access_review.branch|default:"Repository default" }}</dd></div>
+    <div>
+      <dt>Independent fix review</dt>
+      <dd>{% if access_review.require_independent_review %}{% if access_review.fix_issues %}Required{% else %}On when Fix issues is enabled{% endif %}{% else %}Off<p class="field-hint">Other required reviews still apply.</p>{% endif %}</dd>
+    </div>
+    <div><dt>Incoming PR review</dt><dd>{{ access_review.review_prs|yesno:"On when monitored,Off" }}</dd></div>
     <div><dt>GitHub issue import</dt><dd>{{ access_review.import_name|default:"No import credential available" }}<p class="field-hint">{{ access_review.import_name|yesno:"Change,Choose" }} in <a href="{% url 'api_settings' %}">Settings</a>.</p></dd></div>
     {% if access_review.push_requested %}
       <div><dt>GitHub branch push target</dt><dd>{{ access_review.push_target }}{% if access_review.push_target != access_review.upstream %}<p class="field-hint">GitHub sync verifies the fork before use.</p>{% endif %}</dd></div>
@@ -13,6 +18,7 @@
   {% if access_review.writes %}
     <h4>Allow these writes to the upstream repository</h4>
     <ul>{% for write in access_review.writes %}<li>{{ write }}</li>{% endfor %}</ul>
+    {% if access_review.push_requested %}<p class="field-hint">Pull requests can open after the required checks and reviews pass.</p>{% endif %}
   {% else %}
     <p>GitHub writes are off.</p>
   {% endif %}

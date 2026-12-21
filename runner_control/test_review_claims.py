@@ -64,6 +64,7 @@ class ReviewClaimFixture:
         self.project = review_project(
             credential=self.import_token,
             validation_profile=ValidationChecks.UNSUPPORTED,
+            require_independent_review=False,
         )
         approve_test_project(self.project, self.settings)
         if self.make_review_item:

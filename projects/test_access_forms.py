@@ -16,7 +16,7 @@ from work_queue.services import (
     revoke_observed_repository_owner,
 )
 
-from .models import Project, ProjectMode
+from .models import Project, ProjectMode, ValidationChecks
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -193,6 +193,8 @@ class ProjectAccessFormTests(TestCase):
             analyze_project="on",
         )
         preview = self.preview(url, data)
+        self.assertContains(preview, "On when Fix issues is enabled")
+        self.assertNotContains(preview, "Required for fix reviews and decisions")
         routes = preview.context["access_review"]["runners"][0]["routes"]
         self.assertEqual(
             [(route["key"], route["account_name"], route["model"]) for route in routes],
@@ -233,6 +235,97 @@ class ProjectAccessFormTests(TestCase):
         self.assertRedirects(self.confirm(url, data, preview), url)
         approvals = Project.objects.get().runner_approvals["1"]["routes"]
         self.assertEqual(set(approvals), {"implementation", "analysis"})
+
+    def test_required_fix_review_uses_the_review_connection_with_incoming_prs_off(self):
+        local = Credential(name="Local builder", provider="opencode", kind="connection")
+        local.set_secret(
+            json.dumps({"provider": "ollama", "base_url": "http://192.0.2.42:11434"})
+        )
+        local.save()
+        RunnerSettings.objects.filter(pk=1).update(
+            implementation_credential=local,
+            implementation_backend="opencode",
+            implementation_model="bonsai:2.5",
+            review_mode="explicit",
+            review_credential=self.account,
+            review_model="gpt-6.3-astra",
+        )
+        url = reverse("project_list")
+        data = self.project_data(
+            mode=ProjectMode.CONTRIBUTE,
+            allowed_runners=["1"],
+            fix_issues="on",
+            require_independent_review=["off", "on"],
+            publish_prs="on",
+            validation_profile=ValidationChecks.STDLIB,
+            **{
+                "runner-factory_mode": "replace",
+                "runner-factory": json.dumps(
+                    {"roles": {"reviewer-code": {"model": "gpt-6.2-sol"}}}
+                ),
+            },
+        )
+        preview = self.preview(url, data)
+        summary = preview.context["access_review"]
+        self.assertTrue(summary["require_independent_review"])
+        self.assertFalse(summary["review_prs"])
+        runner = summary["runners"][0]
+        self.assertTrue(runner["fix_review_required"])
+        self.assertTrue(runner["fix_review_available"])
+        self.assertEqual(runner["routes"][1]["account_name"], self.account.name)
+        self.assertEqual(runner["routes"][1]["model"], "gpt-6.3-astra")
+        self.assertEqual(
+            runner["routes"][1]["role_models"],
+            [{"label": "Code review", "model": "gpt-6.2-sol"}],
+        )
+        self.assertContains(
+            preview,
+            "Pull requests can open after the required checks and reviews pass.",
+        )
+        self.assertNotContains(preview, "192.0.2.42")
+        self.assertRedirects(self.confirm(url, data, preview), url)
+        project = Project.objects.get()
+        self.assertEqual(
+            project.runner_approvals["1"]["routes"]["review"]["credential_id"],
+            self.account.pk,
+        )
+        self.assertTrue(project.require_independent_review)
+        self.assertFalse(project.review_prs or project.publish_reviews)
+
+    def test_preview_keeps_mandatory_fix_review_when_independent_review_is_off(self):
+        RunnerSettings.objects.filter(pk=1).update(
+            review_mode="disabled",
+        )
+        url = reverse("project_list")
+        data = self.project_data(
+            mode=ProjectMode.CONTRIBUTE,
+            allowed_runners=["1"],
+            fix_issues="on",
+            require_independent_review="off",
+            publish_prs="on",
+            validation_profile=ValidationChecks.STDLIB,
+            **{
+                "runner-factory_mode": "replace",
+                "runner-factory": '{"enabled": true}',
+            },
+        )
+        preview = self.preview(url, data)
+        summary = preview.context["access_review"]
+        self.assertFalse(summary["require_independent_review"])
+        runner = summary["runners"][0]
+        self.assertTrue(runner["fix_review_required"])
+        self.assertFalse(runner["fix_review_available"])
+        self.assertTrue(runner["routes"][1]["disabled"])
+        self.assertContains(
+            preview, "Fixes will wait for an available review connection."
+        )
+        changed = self.confirm(
+            url, {**data, "require_independent_review": ["off", "on"]}, preview
+        )
+        self.assertContains(changed, "Project access changed or the review expired.")
+        self.assertFalse(Project.objects.exists())
+        self.assertRedirects(self.confirm(url, data, preview), url)
+        self.assertFalse(Project.objects.get().require_independent_review)
 
     def test_review_uses_settings_import_and_reserves_project_credential_from_publication(
         self,

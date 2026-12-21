@@ -65,19 +65,25 @@ def grant_matches(grant, account):
 
 
 def factory_review_available(project):
-    effective = project["effective"]
-    review = task_route(effective, "review")
     return (
         project.get("route_approved", {}).get("review") is True
-        and review is not None
-        and review["backend"] == effective.get("implementation_backend")
-        and review["credential_id"] == effective.get("implementation_credential_id")
+        and task_route(project["effective"], "review") is not None
     )
 
 
 def factory_enabled(effective):
     factory = effective.get("factory")
     return isinstance(factory, dict) and factory.get("enabled") is True
+
+
+def routed_fix(snapshot):
+    return snapshot.get("fix_review_routing") is True
+
+
+def selected_review_account(project, credentials, workflow):
+    if workflow == "native" and factory_enabled(project["effective"]):
+        return pinned_account(task_route(project["effective"], "review"), credentials)
+    return None
 
 
 def task_available(project, workflow):
@@ -113,7 +119,7 @@ def workflow_of_snapshot(snapshot):
 
 def profile_documents(configuration):
     version = configuration.get("schema_version")
-    if type(version) is not int or version != 4:
+    if type(version) is not int or version != 5:
         raise InvalidResponse("Runner configuration version is unsupported.")
     if (
         not revision(configuration.get("revision"))
@@ -218,6 +224,7 @@ class TaskSelection:
     manual_only: bool
     after: int | None
     account: dict
+    review_account: dict | None = None
 
     @classmethod
     def restore(cls, saved):
@@ -245,32 +252,48 @@ class TaskSelection:
             or type(scope.manual_only) is not bool
             or scope.after is not None
             and not positive_id(scope.after)
-            or not isinstance(scope.account, dict)
-            or set(scope.account)
-            != {"backend", "credential_id", "credential_version", "model"}
-            or not isinstance(scope.account["backend"], str)
-            or scope.account["backend"] not in PROVIDERS
-            or not positive_id(scope.account["credential_id"])
-            or not positive_id(scope.account["credential_version"])
-            or not valid_backend_model(scope.account["backend"], scope.account["model"])
+            or not valid_pinned_account(scope.account)
+            or scope.review_account is not None
+            and (
+                scope.workflow != "native"
+                or not valid_pinned_account(scope.review_account)
+            )
         ):
             return None
         return scope
 
     def data(self):
-        return asdict(self)
+        saved = asdict(self)
+        if self.review_account is None:
+            saved.pop("review_account")
+        return saved
+
+    @property
+    def accounts(self):
+        return (
+            (self.account,)
+            if self.review_account is None
+            else (self.account, self.review_account)
+        )
 
     def matches_profile(self, profile):
         if profile is None or profile["revision"] != self.profile_revision:
             return False
         project = task_project(profile, self.project_id)
+        if project is None or (
+            self.workflow == "native"
+            and factory_enabled(project["effective"])
+            and self.review_account is None
+        ):
+            return False
         return (
-            project is not None
-            and task_available(project, self.workflow)
+            task_available(project, self.workflow)
             and pinned_account(
                 task_route(project["effective"], self.workflow), profile["credentials"]
             )
             == self.account
+            and selected_review_account(project, profile["credentials"], self.workflow)
+            == self.review_account
         )
 
     def claim_data(self):
@@ -308,3 +331,15 @@ class TaskSelection:
                 for item in page["items"]
             )
         )
+
+
+def valid_pinned_account(account):
+    return (
+        isinstance(account, dict)
+        and set(account) == {"backend", "credential_id", "credential_version", "model"}
+        and isinstance(account["backend"], str)
+        and account["backend"] in PROVIDERS
+        and positive_id(account["credential_id"])
+        and positive_id(account["credential_version"])
+        and valid_backend_model(account["backend"], account["model"])
+    )

@@ -489,6 +489,51 @@ class ProjectViewTests(TestCase):
         self.assertRedirects(response, self.url)
         self.assertTrue(Project.objects.get().issue_monitoring_enabled)
 
+    def test_independent_review_defaults_on_without_enabling_pr_monitoring(self):
+        response = self.client.get(self.url)
+        self.assertTrue(response.context["form"]["require_independent_review"].value())
+        self.assertContains(response, "when incoming PR monitoring is off")
+
+        data = {
+            **self.data,
+            "fix_issues": "on",
+            "require_independent_review": ["off", "on"],
+        }
+        self.assertRedirects(self.client.post(self.url, data), self.url)
+        project = Project.objects.get()
+        self.assertTrue(project.require_independent_review)
+        self.assertFalse(project.review_prs)
+
+    def test_independent_review_can_be_turned_off_and_preserved_on_unrelated_edit(self):
+        data = {**self.data, "fix_issues": "on", "require_independent_review": "off"}
+        self.assertRedirects(self.client.post(self.url, data), self.url)
+        project = Project.objects.get()
+        self.assertFalse(project.require_independent_review)
+        self.assertRedirects(self.submit_edit(project), self.url)
+        project.refresh_from_db()
+        self.assertFalse(project.require_independent_review)
+
+    def test_forged_independent_review_values_are_rejected(self):
+        self.assert_invalid_field("require_independent_review", ["on", "off"])
+
+    def test_stale_project_edit_cannot_weaken_independent_review(self):
+        project = self.create_project()
+        Project.objects.filter(pk=project.pk).update(require_independent_review=False)
+        url = reverse("edit_project", args=[project.pk])
+        edit_version = self.client.get(url).context["edit_version"]
+        Project.objects.filter(pk=project.pk).update(require_independent_review=True)
+        response = self.client.post(
+            url,
+            {
+                **self.data,
+                "edit_version": edit_version,
+                "require_independent_review": "off",
+            },
+        )
+        self.assertRedirects(response, url)
+        project.refresh_from_db()
+        self.assertTrue(project.require_independent_review)
+
     def test_invalid_form_preserves_monitoring_controls(self):
         self.data.update(monitored="on", fix_issues="on", review_prs="on", name="")
         response = self.client.post(self.url, self.data)
@@ -715,7 +760,10 @@ class ProjectViewTests(TestCase):
         self.assertContains(response, "Last sync")
         self.assertContains(response, "Never")
         self.assertContains(response, "Pull requests if authorized")
-        self.assertContains(response, "passing checks and runner publication access")
+        self.assertContains(
+            response,
+            "passing checks and required reviews, plus runner publication access",
+        )
         self.assertContains(response, 'aria-label="Pause monitoring for Nightly"')
 
     def test_list_shows_paused_issue_monitoring(self):
@@ -1298,6 +1346,7 @@ class ProjectViewTests(TestCase):
         fields = response.context["adminform"].form.fields
         self.assertNotIn("monitored", fields)
         self.assertNotIn("fix_issues", fields)
+        self.assertNotIn("require_independent_review", fields)
         self.assertNotIn("review_prs", fields)
         self.assertNotIn("publish_reviews", fields)
         self.assertNotIn("analyze_project", fields)

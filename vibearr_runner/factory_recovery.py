@@ -10,6 +10,7 @@ from .budgets import ActiveBudget, BudgetExceeded
 from .factory_contract import repair_limit
 from .native_contract import digest, receipt_summary
 from .recovery import ReconciliationRequired
+from .shared_dispatch import routed_fix
 
 
 class FactoryRecovery:
@@ -184,7 +185,9 @@ class FactoryRecovery:
         if record.get("session") not in (None, selected):
             raise ReconciliationRequired("Prepared factory session identity changed.")
         if not self.native.model_dispatch_checkpoint(
-            record["deadline"], start_issue_branch=start_issue_branch
+            record["deadline"],
+            start_issue_branch=start_issue_branch,
+            **({"role": frozen["role"]} if routed_fix(self.native.snapshot) else {}),
         ):
             return False
         if self.clock() >= datetime.fromisoformat(record["deadline"]).timestamp():

@@ -14,6 +14,7 @@ from vibearr_runner.journal import Journal
 from vibearr_runner.backend_registry import BackendRegistry
 from vibearr_runner.controller import Controller
 from vibearr_runner.client import ConflictError, UnavailableError
+from vibearr_runner.factory_routing import AGENT_ROLES, factory_role_stage
 from vibearr_runner.gates import GateEvaluator, UsageReading, UsageWindow
 from vibearr_runner.native_preflight import NativePreflight
 from vibearr_runner.native_sessions import NativeSession
@@ -422,6 +423,114 @@ class NativePreflightTests(unittest.TestCase):
     def test_mixed_profile_preflights_inherited_ollama_analysis(self):
         self.assert_mixed_task_preflight(
             "analysis", "opencode", 8, "fixture-ollama:latest"
+        )
+
+    def test_factory_preflight_requires_and_recovers_both_exact_stage_grants(self):
+        self.qualify_read_only_workflows()
+        queue, controller = self.shared_controller()
+        selected = queue.configuration_document["profiles"][0]
+        selected["accounts"].append({"backend": "opencode", "credential_id": 8})
+        selected["credentials"].append(
+            {"id": 8, "provider": "opencode", "secret_version": 2}
+        )
+        project = selected["projects"][0]
+        project.update(review_dispatch_available=False, review_prs=False)
+        project["effective"].update(
+            implementation_backend="opencode",
+            implementation_credential_id=8,
+            implementation_model="fixture-ollama:latest",
+            review_model="fixture-astra",
+            factory={
+                "enabled": True,
+                "roles": {
+                    role: {
+                        "model": (
+                            "fixture-astra"
+                            if factory_role_stage(role) == "review"
+                            else "fixture-ollama:latest"
+                        )
+                    }
+                    for role in AGENT_ROLES
+                },
+            },
+        )
+        project["effective"]["factory"]["roles"]["reviewer-code"][
+            "model"
+        ] = "fixture-review-override"
+        queue.pages[None] = ([candidate(31, 1, [7])], None)
+        request = queue.request
+
+        def refuse_review(method, path, payload=None, **kwargs):
+            if path.endswith("/secrets/") and payload.get("purpose") == "review":
+                raise ConflictError()
+            return request(method, path, payload, **kwargs)
+
+        with patch.object(queue, "request", side_effect=refuse_review):
+            self.assertEqual(
+                controller.cycle(self.state, queue.configuration()), "wait"
+            )
+        self.assertFalse(self.adapter.prepared)
+        self.assertFalse(queue.claims)
+        state = self.state
+        for index, (backend, credential, model) in enumerate(
+            (
+                ("opencode", 8, "fixture-ollama:latest"),
+                ("codex", 1, "fixture-review-override"),
+                ("codex", 1, "fixture-astra"),
+            )
+        ):
+            self.assertEqual(
+                controller.cycle(state, queue.configuration()), "preflight_pending"
+            )
+            self.assertEqual(len(self.adapter.starts), index + 1)
+            operation = self.adapter.starts[-1]
+            self.assertEqual(
+                self.adapter.prepared_accounts[-1],
+                {
+                    "backend": backend,
+                    "credential_id": credential,
+                    "credential_version": 2,
+                    "model": model,
+                },
+            )
+            self.assertFalse(queue.claims)
+            state = self.journal.load()
+            [pending] = controller.pending_preflight(state)
+            self.assertEqual(
+                pending.get("purpose"), "review" if backend == "codex" else None
+            )
+            self.assertEqual(
+                controller.cycle(state, queue.configuration()), "preflight_pending"
+            )
+            self.assertEqual(len(self.adapter.starts), index + 1)
+            self.adapter.state = "exited"
+            receipt = self.executor.termination_receipt(operation)
+            receipt.update(state="exited", resources_terminated=True)
+            with patch.object(
+                self.executor, "termination_receipt", return_value=receipt
+            ):
+                self.assertEqual(
+                    controller.cycle(state, queue.configuration()), "preflight_pending"
+                )
+        self.assertEqual(controller.cycle(state, queue.configuration()), "claimed")
+        self.assertEqual(len(queue.claims), 1)
+        provider_grants = [
+            grant
+            for _, path, grant in queue.calls
+            if path.endswith("/secrets/") and grant["backend"] != "github"
+        ]
+        self.assertEqual(
+            {
+                (
+                    grant["item_id"],
+                    grant["profile_id"],
+                    grant["backend"],
+                    grant["credential_id"],
+                    grant.get("purpose"),
+                )
+                for grant in provider_grants
+            },
+            {(31, 7, "opencode", 8, None), (31, 7, "codex", 1, "review")},
         )
 
     def test_shared_probe_rejects_a_forged_grant_version_before_preparation(self):

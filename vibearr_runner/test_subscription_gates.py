@@ -87,6 +87,18 @@ class SubscriptionGateTests(TestCase):
     def sample(self, adapter, weekly, reset, five=70):
         adapter.reading = UsageReading(True, self.allowance(reset, weekly, five))
 
+    def test_two_selected_aliases_bind_separately_and_read_shared_allowance_once(self):
+        implementation, first = self.subscription(aliases=(2,))
+        review, second = self.subscription(2, aliases=(1,))
+        other, unrelated = self.subscription(3, key="a" * 64)
+        decision = self.evaluate(selected_accounts=[implementation, review])
+        self.assertTrue(decision.allowed)
+        self.assertEqual([row["credential_id"] for row in decision.accounts], [1, 2])
+        self.assertEqual(len({row["subscription_key"] for row in decision.accounts}), 1)
+        self.assertEqual(len(first.calls) + len(second.calls), 1)
+        self.assertFalse(unrelated.calls)
+        self.assertEqual(other["credential_id"], 3)
+
     def test_refill_survives_restart_and_shared_budget_is_independent(self):
         first, usage = self.subscription()
         other, other_usage = self.subscription(2, key="e" * 64)

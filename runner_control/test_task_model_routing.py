@@ -2,6 +2,7 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
+from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.test import TestCase
@@ -208,7 +209,7 @@ class MixedTaskModelRoutingTests(AnalysisFixture, TestCase):
         RunnerPreflightGrant.objects.create(runner=self.runner, credential=ollama)
         return ollama
 
-    def exact_preflight(self, item, credential):
+    def exact_preflight(self, item, credential, **fields):
         selection = claim_hints(self.runner, item_id=item.pk)
         selection.pop("configuration_revision")
         return self.client.post(
@@ -218,6 +219,7 @@ class MixedTaskModelRoutingTests(AnalysisFixture, TestCase):
                 "scope": "preflight",
                 "backend": credential.provider,
                 "credential_id": credential.pk,
+                **fields,
             },
             content_type="application/json",
         )
@@ -353,7 +355,7 @@ class MixedTaskModelRoutingTests(AnalysisFixture, TestCase):
         run = self.claim_review()
         self.assertEqual(selected_account(run)["credential_id"], self.login.pk)
 
-    def test_required_factory_review_holds_fix_with_different_or_disabled_route(self):
+    def test_explicit_factory_requires_an_enabled_review_route(self):
         self.configure_mixed()
         ProjectRunnerSettings.objects.create(
             project=self.project,
@@ -367,8 +369,248 @@ class MixedTaskModelRoutingTests(AnalysisFixture, TestCase):
             approve_test_project(self.project, self.settings)
             self.assertEqual(
                 fix.pk in {row["item_id"] for row in self.candidates()["items"]},
-                mode == "inherit",
+                mode != "disabled",
             )
+
+    def required_fix(self, **factory):
+        builder = self.configure_mixed()
+        self.project.review_prs = False
+        self.project.require_independent_review = True
+        self.project.save(update_fields=["review_prs", "require_independent_review"])
+        if factory:
+            ProjectRunnerSettings.objects.create(
+                project=self.project,
+                overrides={"factory": {"mode": "replace", "value": factory}},
+            )
+        return builder, enqueue_item(
+            project=self.project, title="Requires independent review"
+        )
+
+    def role_grant(self, run, purpose, **fields):
+        return self.client.post(
+            reverse("runner_selected_secret"),
+            {
+                "scope": "run",
+                "purpose": purpose,
+                "run_id": str(run.pk),
+                "claim_token": str(run.item.claim_token),
+                **fields,
+            },
+            content_type="application/json",
+        )
+
+    def claim_fix(self, item):
+        response = self.configured_review_claim(item_id=item.pk)
+        self.assertEqual(response.status_code, 200, response.content)
+        return Run.objects.get(pk=response.json()["run"]["id"])
+
+    def test_required_factory_review_pins_both_routes_without_incoming_reviews(self):
+        builder, item = self.required_fix(
+            enabled=False,
+            max_repairs=0,
+            roles={"reviewer-code": {"model": "gpt-6.2-sol"}},
+        )
+        self.assertEqual(self.exact_preflight(item, self.login).status_code, 400)
+        self.assertEqual(
+            self.exact_preflight(item, builder, purpose="review").status_code, 400
+        )
+        self.assertEqual(
+            self.exact_preflight(item, self.login, purpose="review").status_code, 200
+        )
+        self.assertEqual(self.exact_preflight(item, builder).status_code, 200)
+        run = self.claim_fix(item)
+        snapshot = run.configuration_snapshot
+        self.assertIs(snapshot["fix_review_routing"], True)
+        self.assertIs(snapshot["review_prs"], False)
+        effective = snapshot["effective"]
+        self.assertEqual(effective["review_backend"], "codex")
+        self.assertEqual(effective["review_model"], "gpt-6.3-astra")
+        self.assertEqual(effective["review_credential_id"], self.login.pk)
+        self.assertIs(effective["factory"]["enabled"], True)
+        self.assertEqual(effective["factory"]["max_repairs"], 0)
+        self.assertEqual(
+            effective["factory"]["roles"]["reviewer-code"]["model"], "gpt-6.2-sol"
+        )
+        self.assertEqual(
+            effective["factory"]["roles"]["decision"]["model"], "gpt-6.3-astra"
+        )
+        self.assertEqual(effective["factory"]["roles"]["build"]["model"], "bonsai:2.5")
+        self.assertEqual(
+            {
+                entry["id"]: entry["secret_version"]
+                for entry in snapshot["credential_references"]
+            },
+            {
+                entry.pk: entry.secret_version
+                for entry in (builder, self.login, self.issue)
+            },
+        )
+        build = self.role_grant(run, "implementation", role="build")
+        self.assertEqual(build.status_code, 200, build.content)
+        self.assertEqual(build.json()["credential"]["id"], builder.pk)
+        review = self.role_grant(run, "review", role="reviewer-code")
+        self.assertEqual(review.status_code, 200, review.content)
+        self.assertEqual(review.json()["credential"]["id"], self.login.pk)
+        self.assertEqual(review.json()["access_mode"], "review-read-only")
+        for purpose, fields in (
+            ("review", {}),
+            ("review", {"role": "build"}),
+            ("review", {"role": "reviewer-any"}),
+            ("review", {"role": "decision", "scope": "reconciliation"}),
+            ("review", {"role": "decision", "credential_id": builder.pk}),
+            ("implementation", {"role": "decision"}),
+            ("repository", {"role": "decision"}),
+        ):
+            self.assertEqual(self.role_grant(run, purpose, **fields).status_code, 400)
+
+    def test_required_reviewer_drain_and_preflight_revision_follow_exact_item(self):
+        _, fix = self.required_fix()
+        self.login.token_budget = TokenBudget.objects.create(
+            name="Review drains", drain_at_hours=24, drain_remaining_percent=5
+        )
+        self.login.save(update_fields=["token_budget"])
+        page = self.candidates()
+        rows = {row["workflow"]: row for row in page["items"]}
+        self.assertEqual(rows["native"]["drain_profile_ids"], [self.settings.pk])
+        self.assertEqual(rows["analysis"]["drain_profile_ids"], [])
+        selectors = claim_hints(self.runner, item_id=fix.pk)
+        RunnerPreflightGrant.objects.filter(
+            runner=self.runner, credential=self.login
+        ).delete()
+        response = self.client.post(
+            reverse("runner_claim"),
+            {**selectors, "run_id": str(uuid4())},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("configuration_revision", response.json()["errors"])
+        self.assertNotIn(
+            "native", {row["workflow"] for row in self.candidates()["items"]}
+        )
+        exact = {
+            key: value
+            for key, value in selectors.items()
+            if key != "configuration_revision"
+        }
+        response = self.client.post(
+            reverse("runner_selected_secret"),
+            {
+                **exact,
+                "scope": "preflight",
+                "purpose": "review",
+                "backend": "codex",
+                "credential_id": self.login.pk,
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 409, response.content)
+
+    def test_existing_fix_retains_review_when_project_preference_is_turned_off(self):
+        _, item = self.required_fix()
+        run = self.claim_fix(item)
+        self.project.require_independent_review = False
+        self.project.save(update_fields=["require_independent_review"])
+        [profile] = shared_configuration(self.runner)["profiles"]
+        [project] = profile["projects"]
+        self.assertFalse(project["review_dispatch_available"])
+        self.assertFalse(project["effective"]["factory"]["enabled"])
+        self.assertIn(
+            self.login.pk, {account["credential_id"] for account in profile["accounts"]}
+        )
+        usage = self.client.post(
+            reverse("runner_selected_secret"),
+            {"scope": "preflight", "backend": "codex", "credential_id": self.login.pk},
+            content_type="application/json",
+        )
+        self.assertEqual(usage.status_code, 200, usage.content)
+        self.assertIn("subscription_account", usage.json())
+        response = self.role_grant(run, "review", role="decision")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.login.revoke()
+        for purpose, role in (("review", "decision"), ("implementation", "build")):
+            response = self.role_grant(run, purpose, role=role)
+            self.assertEqual(response.status_code, 409, response.content)
+
+    def test_losing_either_preflight_grant_fences_both_active_factory_roles(self):
+        builder, item = self.required_fix()
+        run = self.claim_fix(item)
+        for account in (builder, self.login):
+            with self.subTest(provider=account.provider):
+                RunnerPreflightGrant.objects.filter(
+                    runner=self.runner, credential=account
+                ).delete()
+                for purpose, role in (
+                    ("implementation", "build"),
+                    ("review", "decision"),
+                ):
+                    response = self.role_grant(run, purpose, role=role)
+                    self.assertEqual(response.status_code, 409, response.content)
+                    self.assertIn(b"lost runner preflight approval", response.content)
+                self.assertEqual(self.grant(run, "issue").status_code, 200)
+                run.refresh_from_db()
+                self.assertEqual(run.state, Run.State.ACTIVE)
+                RunnerPreflightGrant.objects.create(
+                    runner=self.runner, credential=account
+                )
+
+    def test_tightening_project_preference_fences_existing_ordinary_fix(self):
+        self.configure_mixed()
+        run = self.claim_fix(enqueue_item(project=self.project, title="Ordinary fix"))
+        self.assertEqual(self.grant(run, "implementation").status_code, 200)
+        self.assertEqual(
+            self.role_grant(run, "review", role="decision").status_code, 400
+        )
+        self.project.require_independent_review = True
+        self.project.save(update_fields=["require_independent_review"])
+        response = self.grant(run, "implementation")
+        self.assertEqual(response.status_code, 409, response.content)
+
+    def test_rotating_review_connection_fences_builder_despite_unchanged_own_grant(
+        self,
+    ):
+        _, item = self.required_fix()
+        run = self.claim_fix(item)
+        self.login.set_secret("managed-subscription-login")
+        self.login.save(update_fields=["encrypted_payload"])
+        build = self.role_grant(run, "implementation", role="build")
+        self.assertEqual(build.status_code, 409, build.content)
+        self.assertIn(b"selected credential changed", build.content)
+        review = self.role_grant(run, "review", role="decision")
+        self.assertEqual(review.status_code, 400, review.content)
+        self.assertIn(b"run credential changed", review.content)
+
+    def test_review_route_change_fences_factory_publication_grants(self):
+        _, item = self.required_fix()
+        approve_test_project(
+            self.project,
+            self.settings,
+            publish_prs=True,
+            require_independent_review=True,
+        )
+        run = self.claim_fix(item)
+        self.assertEqual(self.grant(run, "repository").status_code, 200)
+        self.settings.review_model = "gpt-6.3-astra-next"
+        self.settings.save(update_fields=["review_model"])
+        response = self.grant(run, "repository")
+        self.assertEqual(response.status_code, 409, response.content)
+        self.settings.review_model = "gpt-6.3-astra"
+        self.settings.save(update_fields=["review_model"])
+        self.login.set_secret("managed-subscription-login")
+        self.login.save(update_fields=["encrypted_payload"])
+        response = self.grant(run, "repository")
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn(b"selected credential changed", response.content)
+
+    def test_incompatible_explicit_reviewer_model_holds_only_the_fix(self):
+        _, item = self.required_fix(
+            roles={"reviewer-code": {"model": "claude-sonnet-4-6"}}
+        )
+        [project] = shared_configuration(self.runner)["profiles"][0]["projects"]
+        self.assertEqual(project["errors"][0]["code"], "invalid_factory")
+        self.assertTrue(project["analysis_dispatch_available"])
+        page = self.candidates()["items"]
+        self.assertNotIn(item.pk, {row["item_id"] for row in page})
+        self.assertEqual({row["workflow"] for row in page}, {"analysis"})
 
     def test_controller_skips_reserved_review_and_claims_with_ollama_only(self):
         ollama = self.configure_mixed()

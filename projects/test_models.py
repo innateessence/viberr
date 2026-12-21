@@ -588,3 +588,54 @@ class ProjectFilingMigrationTests(TransactionTestCase):
         self.assertTrue(project.analyze_project)
         self.assertTrue(project.publish_reviews)
         self.assertFalse(project.file_issues)
+
+
+class IndependentReviewMigrationTests(TransactionTestCase):
+    def test_populated_projects_keep_their_existing_review_requirements(self):
+        before = [("projects", "0010_project_access")]
+        after = [("projects", "0011_project_require_independent_review")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        available = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        existing = []
+        for name, mode, monitored, deleted_at in (
+            ("Publishing", "contribute", True, None),
+            ("Private", "private", False, None),
+            ("Deleted", "observe", False, timezone.now()),
+        ):
+            existing.append(
+                available.all_objects.create(
+                    name=name,
+                    repository_url=f"https://github.com/example/{name.lower()}.git",
+                    mode=mode,
+                    monitored=monitored,
+                    fix_issues=True,
+                    publish_prs=mode == "contribute",
+                    pr_access_version=3,
+                    review_prs=mode == "private",
+                    deleted_at=deleted_at,
+                )
+            )
+
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        migrated = executor.loader.project_state(after).apps.get_model(
+            "projects", "Project"
+        )
+        fields = [field.attname for field in available._meta.concrete_fields]
+        for original in existing:
+            with self.subTest(project=original.name):
+                project = migrated.all_objects.get(pk=original.pk)
+                self.assertFalse(project.require_independent_review)
+                self.assertEqual(
+                    {field: getattr(project, field) for field in fields},
+                    {field: getattr(original, field) for field in fields},
+                )
+        fresh = migrated.objects.create(
+            name="New project", repository_url="https://github.com/example/new.git"
+        )
+        self.assertTrue(fresh.require_independent_review)

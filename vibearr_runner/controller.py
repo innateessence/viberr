@@ -37,6 +37,8 @@ from .shared_dispatch import (
     id_order,
     pinned_account,
     profile_documents,
+    routed_fix,
+    selected_review_account,
     task_available,
     task_project,
     task_route,
@@ -64,6 +66,18 @@ def run_configuration(configuration, snapshot):
     return profile_documents(configuration).get(snapshot.get("runner_configuration_id"))
 
 
+def verify_fix_review(project, credentials, snapshot, account):
+    if not factory_review_available(project):
+        return False
+    current = task_route(project["effective"], "review")
+    if not routed_fix(snapshot):
+        return account_key(current) == account_key(account)
+    review = pinned_account(
+        task_route(snapshot["effective"], "review"), snapshot["credential_references"]
+    )
+    return review is not None and pinned_account(current, credentials) == review
+
+
 def verify_project_access(configuration, snapshot):
     if "access_version" not in snapshot:
         return
@@ -85,7 +99,9 @@ def verify_project_access(configuration, snapshot):
         or not (private or task_available(project, workflow))
         or workflow == "native"
         and factory_enabled(snapshot["effective"])
-        and not factory_review_available(project)
+        and not verify_fix_review(
+            project, configuration["credentials"], snapshot, account
+        )
         or private
         and (
             project.get("route_approved", {}).get("implementation") is not True
@@ -253,12 +269,14 @@ class Controller:
     ):
         self.check_shutdown()
         if run_id is not None:
-            account = effective_account(
-                state["run"]["run"]
-                .get("configuration_snapshot", {})
-                .get("effective", {})
-            )
+            snapshot = state["run"]["run"].get("configuration_snapshot", {})
+            effective = snapshot.get("effective", {})
+            account = effective_account(effective)
             selected_accounts = [] if account is None else [account]
+            if routed_fix(snapshot):
+                review = task_route(effective, "review")
+                if review is not None:
+                    selected_accounts.append(review)
         self.gates.adapters.update(
             self.backends.usage_adapters(selected_accounts or [])
         )
@@ -400,11 +418,12 @@ class Controller:
         if (
             not accounts
             or any(
-                account_key(account) != account_key(selection.account)
-                or account.get(
-                    "credential_version", selection.account["credential_version"]
+                not any(
+                    account_key(account) == account_key(pinned)
+                    and account.get("credential_version", pinned["credential_version"])
+                    == pinned["credential_version"]
+                    for pinned in selection.accounts
                 )
-                != selection.account["credential_version"]
                 for account in accounts
             )
             or drain_requested(self.journal.directory) is not None
@@ -419,7 +438,7 @@ class Controller:
             or not self.profile_open(profile)
         ):
             return None
-        decision = self.gate(profile, state, selected_accounts=[selection.account])
+        decision = self.gate(profile, state, selected_accounts=selection.accounts)
         if not (decision.permits_active_prompt if active_prompt else decision.allowed):
             return None
         if verify_authority is not None:
@@ -557,15 +576,14 @@ class Controller:
                         )
                         if account is None or not task_available(project, workflow):
                             continue
-                        key = identity, account_key(account)
-                        decision = decisions.get(key)
-                        if decision is None or not self.gates.current(decision):
-                            decision = self.gate(
-                                profile, state, selected_accounts=[account]
-                            )
-                            decisions[key] = decision
-                        draining = self.draining(decision)
-                        if not decision.allowed or draining != drain:
+                        review = selected_review_account(
+                            project, profile["credentials"], workflow
+                        )
+                        if (
+                            workflow == "native"
+                            and factory_enabled(project["effective"])
+                            and review is None
+                        ):
                             continue
                         selection = TaskSelection(
                             item["item_id"],
@@ -578,7 +596,17 @@ class Controller:
                             manual_only,
                             after,
                             account,
+                            review,
                         )
+                        key = identity, frozenset(map(account_key, selection.accounts))
+                        decision = decisions.get(key)
+                        if decision is None or not self.gates.current(decision):
+                            decision = self.gate(
+                                profile, state, selected_accounts=selection.accounts
+                            )
+                            decisions[key] = decision
+                        if not decision.allowed or self.draining(decision) != drain:
+                            continue
                         result = self.try_shared_task(
                             state,
                             lifecycle,
@@ -633,7 +661,7 @@ class Controller:
             return "preflight_pending" if self.pending_preflight(state) else None
         if self.pending_preflight(state):
             raise JournalError("Authentication still owns the execution slot.")
-        decision = self.shared_checkpoint(state, selection, [selection.account])
+        decision = self.shared_checkpoint(state, selection, selection.accounts)
         if decision is None or self.draining(decision) != drain:
             return "wait"
         run_id = str(uuid4())

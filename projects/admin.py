@@ -40,6 +40,7 @@ class ProjectAdmin(admin.ModelAdmin):
         "monitored",
         "mode",
         "fix_issues",
+        "require_independent_review",
         "publish_prs",
         "validation_profile",
         "max_open_prs",

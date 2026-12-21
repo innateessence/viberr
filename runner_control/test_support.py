@@ -46,7 +46,13 @@ def verify_fixture_subscription(credential):
 
 
 def approve_test_project(
-    project, profile, *, publish_prs=False, publish_reviews=False, file_issues=False
+    project,
+    profile,
+    *,
+    publish_prs=False,
+    publish_reviews=False,
+    file_issues=False,
+    require_independent_review=False,
 ):
     project.mode = (
         ProjectMode.CONTRIBUTE
@@ -55,6 +61,7 @@ def approve_test_project(
     )
     if publish_prs:
         project.fix_issues = True
+    project.require_independent_review = require_independent_review
     project.publish_prs = publish_prs
     project.publish_reviews = publish_reviews
     project.file_issues = file_issues

@@ -140,6 +140,7 @@ class RoleExecutor(native_fixture.Executor):
             "specification": deepcopy(SPECIFICATION),
         }
         self.payloads = {}
+        self.connections = {}
         self.lose_prepare = False
         self.lose_start = False
         self.mutate_source = False
@@ -192,6 +193,10 @@ class RoleExecutor(native_fixture.Executor):
             raise ExecutorUnavailable("Fixture lost the prepare response.")
         return result
 
+    def supply_secret(self, operation, value):
+        self.connections[operation] = json.loads(value)
+        return super().supply_secret(operation, value)
+
     def status(self, identity):
         value = super().status(identity)
         value.pop("container_id", None)
@@ -238,6 +243,22 @@ class RoleExecutor(native_fixture.Executor):
                 "usage": {"input_tokens": 10, "output_tokens": 5},
             },
         ]
+        context = json.loads(self.artifacts[manifest["context_digest"]])
+        if context["adapter"] == "opencode":
+            session = "ses_" + uuid4().hex
+            events = [
+                {"type": "step_start", "sessionID": session},
+                {
+                    "type": "text",
+                    "sessionID": session,
+                    "part": {"text": json.dumps(self.results[role])},
+                },
+                {
+                    "type": "step_finish",
+                    "sessionID": session,
+                    "part": {"reason": "stop", "tokens": {"input": 10, "output": 5}},
+                },
+            ]
         self.logfiles[identity] = (
             b"\n".join(json.dumps(entry).encode() for entry in events) + b"\n"
         )

@@ -29,6 +29,8 @@
   </dl>
   {% include "projects/_field.html" with field=form.monitored %}
   {% include "projects/_field.html" with field=form.fix_issues %}
+  <input type="hidden" name="{{ form.require_independent_review.html_name }}" value="off">
+  {% include "projects/_field.html" with field=form.require_independent_review %}
   {% include "projects/_field.html" with field=form.review_prs %}
   {% include "projects/_field.html" with field=form.analyze_project %}
 </fieldset>
