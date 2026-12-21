@@ -147,10 +147,11 @@ class ProjectAccessFormTests(TestCase):
             summary["push_target"], "https://github.com/fictional-studio/library.git"
         )
         profile = summary["runners"][0]
-        self.assertEqual(profile["provider"], "Codex")
         self.assertNotContains(response, "Ollama connection revision")
-        self.assertEqual(profile["account_name"], self.account.name)
-        self.assertEqual(profile["models"]["review"], "gpt-5.4-mini")
+        review = profile["routes"][1]
+        self.assertEqual(review["provider"], "Codex")
+        self.assertEqual(review["account_name"], self.account.name)
+        self.assertEqual(review["model"], "gpt-5.4-mini")
         self.assertEqual(profile["source_name"], self.reader.name)
         self.assertEqual(profile["publication_name"], self.writer.name)
         self.assertEqual(summary["writes"], ["Open and maintain Vibearr pull requests"])
@@ -167,6 +168,71 @@ class ProjectAccessFormTests(TestCase):
         )
         self.assertTrue(project.publish_prs)
         self.assertFalse(project.publish_reviews or project.file_issues)
+
+    def test_preview_identifies_the_account_and_model_for_each_workflow(self):
+        local = Credential(name="Home lab", provider="opencode", kind="connection")
+        local.set_secret(
+            json.dumps({"provider": "ollama", "base_url": "http://192.0.2.41:11434"})
+        )
+        local.save()
+        RunnerSettings.objects.filter(pk=1).update(
+            implementation_credential=local,
+            implementation_backend="opencode",
+            implementation_model="bonsai:2.5",
+            review_mode="explicit",
+            review_credential=self.account,
+            review_model="gpt-6.3-astra",
+            analysis_mode="inherit",
+            analysis_model="",
+        )
+        url = reverse("project_list")
+        data = self.project_data(
+            mode=ProjectMode.PRIVATE,
+            allowed_runners=["1"],
+            review_prs="on",
+            analyze_project="on",
+        )
+        preview = self.preview(url, data)
+        routes = preview.context["access_review"]["runners"][0]["routes"]
+        self.assertEqual(
+            [(route["key"], route["account_name"], route["model"]) for route in routes],
+            [
+                ("fix", local.name, "bonsai:2.5"),
+                ("review", self.account.name, "gpt-6.3-astra"),
+                ("analysis", local.name, "bonsai:2.5"),
+            ],
+        )
+        self.assertNotContains(preview, "192.0.2.41")
+        self.assertRedirects(self.confirm(url, data, preview), url)
+        approvals = Project.objects.get().runner_approvals["1"]["routes"]
+        self.assertEqual(approvals["review"]["credential_id"], self.account.pk)
+        self.assertEqual(approvals["analysis"]["credential_id"], local.pk)
+
+    def test_unverified_review_does_not_prevent_approval_of_fixes_and_analysis(self):
+        unverified = self.credential(
+            "Pending login",
+            "managed-subscription-login",
+            provider="codex",
+            verified=False,
+        )
+        RunnerSettings.objects.filter(pk=1).update(
+            review_mode="explicit", review_credential=unverified
+        )
+        url = reverse("project_list")
+        data = self.project_data(
+            mode=ProjectMode.PRIVATE,
+            allowed_runners=["1"],
+            review_prs="on",
+            analyze_project="on",
+        )
+        preview = self.preview(url, data)
+        review = preview.context["access_review"]["runners"][0]["routes"][1]
+        self.assertTrue(review["subscription_unverified"])
+        self.assertFalse(review["available"])
+        self.assertContains(preview, "Verify this login in")
+        self.assertRedirects(self.confirm(url, data, preview), url)
+        approvals = Project.objects.get().runner_approvals["1"]["routes"]
+        self.assertEqual(set(approvals), {"implementation", "analysis"})
 
     def test_review_uses_settings_import_and_reserves_project_credential_from_publication(
         self,
@@ -391,9 +457,7 @@ class ProjectAccessFormTests(TestCase):
             mode=ProjectMode.PRIVATE, allowed_runners=["1"], review_prs="on"
         )
         initial = self.preview(url, data)
-        self.assertContains(
-            initial, "<dt>Ollama connection revision</dt><dd>1</dd>", html=True
-        )
+        self.assertContains(initial, "Ollama connection revision 1")
         self.assertNotContains(initial, "Ollama connection details changed.")
         self.assertRedirects(self.confirm(url, data, initial), url)
         project = Project.objects.get()
@@ -408,9 +472,7 @@ class ProjectAccessFormTests(TestCase):
         self.assertNotContains(ordinary, "Ollama connection revision")
         self.assertNotContains(ordinary, "Ollama connection details changed.")
         review = self.preview(editor, data)
-        self.assertContains(
-            review, "<dt>Ollama connection revision</dt><dd>2</dd>", html=True
-        )
+        self.assertContains(review, "Ollama connection revision 2")
         self.assertContains(review, "Ollama connection details changed.")
         self.assertContains(review, account.name)
         project.refresh_from_db()
@@ -421,9 +483,7 @@ class ProjectAccessFormTests(TestCase):
         stale = self.confirm(editor, data, review)
         self.assertContains(stale, "Project access changed or the review expired.")
         self.assertContains(stale, "Ollama connection details changed.")
-        self.assertContains(
-            stale, "<dt>Ollama connection revision</dt><dd>3</dd>", html=True
-        )
+        self.assertContains(stale, "Ollama connection revision 3")
         project.refresh_from_db()
         self.assertEqual(project.runner_approvals["1"]["connection_version"], 1)
         for response in (initial, ordinary, review, stale):
@@ -482,7 +542,9 @@ class ProjectAccessFormTests(TestCase):
         self.assertContains(response, "Project access changed or the review expired.")
         self.assertFalse(Project.objects.exists())
         summary = response.context["access_review"]
-        self.assertEqual(summary["runners"][0]["account_name"], account.name)
+        self.assertEqual(
+            summary["runners"][0]["routes"][0]["account_name"], account.name
+        )
         self.assertEqual(
             summary["push_target"],
             "https://github.com/fictional-maintainers/library.git",

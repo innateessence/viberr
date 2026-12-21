@@ -30,10 +30,15 @@ have their own authenticated POST contracts and idempotency identities.
 
 ## Selection and claim
 
-`GET configuration/` returns schema version 3, a shared `revision` and an ordered
+`GET configuration/` returns schema version 4, a shared `revision` and an ordered
 `profiles` list. Each entry contains its stable `runner_configuration_id`, its
-own `revision` and controls, approved project configurations and selected
-credential metadata. Profile revisions include applicable preflight grants, so
+own `revision`, schema version 2, controls, approved project configurations and
+selected credential metadata. Each project's `effective` object resolves
+`implementation`, `review` and `analysis` separately with `_backend`, `_model`
+and `_credential_id` fields. A disabled or unapproved route has empty backend
+and model strings and a null credential ID. Check `native_dispatch_available`,
+`review_dispatch_available` or `analysis_dispatch_available` for the selected
+workflow. Profile revisions include applicable preflight grants, so
 revoking one invalidates earlier selections. Shared account and credential
 inventories are deduplicated. An identity with no assigned profiles receives an
 empty list.
@@ -72,7 +77,15 @@ Persist a run UUID before sending `POST runs/claim/` with `run_id`,
 specific selection, project permissions, pause and revisions inside the claim
 transaction. The claim pins the profile, account, model, credential versions,
 source and publication authority. It updates the matching turn cursor once.
-The app keeps one active slot across all profiles, including frozen or unknown
+Confirm a changed route account or Ollama endpoint before it can receive project
+source. When an operator changes saved project approvals, the project's access
+version can fence owned work. Availability and reserves for an unrelated
+connection do not change the current task's account authority.
+Incoming reviews and analysis freeze only their own model route and GitHub
+reader. Their frozen route uses the snapshot's `implementation_*` fields.
+Only fixes with an available same-connection review route can use required
+factory reviewers and decision roles. The app keeps one active slot across
+all profiles, including frozen or unknown
 operations. A rejected claim leaves the turn unchanged.
 
 Repeating a committed UUID returns its original attempt, even after later
@@ -84,9 +97,9 @@ claim token. Ordinary readbacks omit claim tokens and credentials.
 
 Exact task preflight uses `item_id`, `profile_id`, `selection_revision` and
 `manual_only` when applicable, in addition to the existing credential grant
-fields. The grant must already permit the account. GitHub preflight also checks
-the approved coding project's exact source or publication selection. The
-existing account-only grant supports authorized connection status and allowance
+fields. The grant must already permit the account selected for that exact task.
+GitHub preflight also checks the approved coding project's exact source or
+publication selection. The account-only grant supports connection status and allowance
 reads. The supervisor rechecks task eligibility before any paid preflight.
 
 Ownership is bound to a private controller secret and durable local journal.

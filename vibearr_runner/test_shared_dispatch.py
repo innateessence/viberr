@@ -3,6 +3,7 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 from uuid import uuid4
 
 from .backend_registry import BackendRegistry
@@ -11,6 +12,7 @@ from .controller import Controller
 from .gates import GateEvaluator, UsageWindow
 from .journal import Journal
 from .recovery import ReconciliationRequired, RecoveryCoordinator
+from .shared_dispatch import ROUTE_STAGES
 from .test_gates import CONFIG, NOW
 from .test_recovery import Queue
 from .test_subscription_gates import BoundUsage
@@ -28,13 +30,24 @@ def profile(identity, backend, credential, *projects):
         "revision": f"profile-{identity}",
         "runner_configuration_id": identity,
         "accounts": [account],
-        "credentials": [],
+        "credentials": [{"id": credential, "provider": backend, "secret_version": 2}],
         "projects": [
             {
                 "project_id": project,
+                "access_version": 1,
+                "pr_access_version": 1,
+                "native_dispatch_available": True,
+                "review_dispatch_available": True,
+                "analysis_dispatch_available": True,
+                "route_approved": dict.fromkeys(ROUTE_STAGES.values(), True),
                 "effective": {
-                    "implementation_backend": backend,
-                    "implementation_credential_id": credential,
+                    f"{stage}_{field}": value
+                    for stage in ROUTE_STAGES.values()
+                    for field, value in (
+                        ("backend", backend),
+                        ("credential_id", credential),
+                        ("model", "fixture-model"),
+                    )
                 },
             }
             for project in projects
@@ -56,7 +69,7 @@ class SharedQueue(Queue):
     def __init__(self, profiles, items):
         super().__init__()
         self.configuration_document = {
-            "schema_version": 3,
+            "schema_version": 4,
             "global": {"polling_interval_seconds": 15},
             "revision": "machine",
             "profiles": profiles,
@@ -82,7 +95,11 @@ class SharedQueue(Queue):
         if path.endswith("/secrets/"):
             self.calls.append((method, path, payload))
             return {
-                "credential": {"id": payload["credential_id"], "version": 2},
+                "credential": {
+                    "id": payload["credential_id"],
+                    "provider": payload["backend"],
+                    "version": 2,
+                },
                 "material": {"secret": "fixture"},
             }
         if path.endswith("/runs/claim/"):
@@ -108,18 +125,35 @@ class SharedQueue(Queue):
                     for p in selected["projects"]
                     if p["project_id"] == item["project_id"]
                 )
+                workflow = item["workflow"]
+                stage = ROUTE_STAGES[workflow]
+                effective = {
+                    f"implementation_{field}": project["effective"][f"{stage}_{field}"]
+                    for field in ("backend", "credential_id", "model")
+                }
+                snapshot = {
+                    "revision": selected["revision"],
+                    "runner_configuration_id": identity,
+                    "turn": "drain" if payload["drain"] else "ordinary",
+                    "project_id": project["project_id"],
+                    "access_version": project["access_version"],
+                    "pr_access_version": project["pr_access_version"],
+                    "effective": effective,
+                    "credential_references": [
+                        deepcopy(row)
+                        for row in selected["credentials"]
+                        if row["id"] == effective["implementation_credential_id"]
+                    ],
+                }
+                if workflow != "native":
+                    snapshot[workflow] = {}
                 self.claim_response = {
                     "run": {
                         "id": run_id,
                         "state": "active",
                         "item_id": item["item_id"],
                         "created_at": NOW.isoformat(),
-                        "configuration_snapshot": {
-                            "revision": selected["revision"],
-                            "runner_configuration_id": identity,
-                            "turn": "drain" if payload["drain"] else "ordinary",
-                            "effective": deepcopy(project["effective"]),
-                        },
+                        "configuration_snapshot": snapshot,
                     },
                     "item": {"claim_token": "fixture-claim"},
                 }
@@ -187,6 +221,192 @@ class SharedDispatchTests(TestCase):
             ],
         )
         return usage
+
+    def configure_mixed_profile(self):
+        self.primary["accounts"].extend(self.backup["accounts"])
+        self.primary["credentials"].extend(self.backup["credentials"])
+        for project in self.primary["projects"]:
+            project["effective"].update(
+                implementation_model="fixture-ollama",
+                review_backend="codex",
+                review_credential_id=22,
+                review_model="fixture-review",
+                analysis_model="fixture-ollama",
+            )
+
+    def test_codex_review_reserve_does_not_block_ollama_analysis_on_same_profile(self):
+        usage = self.allowance(five_hour=10)
+        self.configure_mixed_profile()
+        self.wire(
+            [
+                candidate(71, 1, [1], drain=[1], workflow="review"),
+                candidate(72, 2, [1], workflow="analysis"),
+            ]
+        )
+        self.assertEqual(self.cycle(), "claimed")
+        self.assertTrue(usage.calls)
+        self.assertEqual(self.queue.claims[0]["item_id"], 72)
+        self.assertFalse(self.queue.claims[0]["drain"])
+        self.assertEqual(
+            self.lifecycle.selected.account,
+            {
+                "backend": "opencode",
+                "credential_id": 11,
+                "credential_version": 2,
+                "model": "fixture-ollama",
+            },
+        )
+        run = self.state["run"]["run"]
+        self.assertEqual(
+            self.state["gates"]["attempt_accounts"][run["id"]],
+            [{"backend": "opencode", "credential_id": 11}],
+        )
+
+    def test_review_uses_its_own_drain_and_blocks_on_a_live_route_change(self):
+        usage = self.allowance()
+        self.configure_mixed_profile()
+        self.wire([candidate(71, 1, [1], drain=[1], workflow="review")])
+        self.assertEqual(self.cycle(), "claimed")
+        self.assertTrue(self.queue.claims[0]["drain"])
+        selected = self.lifecycle.selected
+        self.assertEqual(selected.account["model"], "fixture-review")
+        self.assertEqual(selected.account["credential_id"], 22)
+        self.assertTrue(self.controller.checkpoint(checkpoint="model"))
+        read_count = len(usage.calls)
+        self.primary["projects"][0]["effective"]["review_model"] = "different-model"
+        from .native_lifecycle import NativeFailure
+
+        with self.assertRaisesRegex(NativeFailure, "Project access changed"):
+            self.controller.checkpoint(checkpoint="model")
+        self.assertEqual(len(usage.calls), read_count)
+        self.assertEqual(selected.account["model"], "fixture-review")
+
+    def test_disabled_or_missing_route_and_mixed_factory_do_not_fall_back(self):
+        usage = self.allowance()
+        self.configure_mixed_profile()
+        first, second = self.primary["projects"]
+        first["effective"]["review_model"] = ""
+        del first["effective"]["analysis_credential_id"]
+        second["effective"]["factory"] = {"enabled": True}
+        self.wire(
+            [
+                candidate(71, 1, [1], workflow="review"),
+                candidate(72, 1, [1], workflow="analysis"),
+                candidate(73, 2, [1], workflow="native"),
+            ]
+        )
+        self.assertEqual(self.cycle(), "wait")
+        self.assertIsNone(self.lifecycle.selected)
+        self.assertEqual(self.queue.claims, [])
+        self.assertEqual(usage.calls, [])
+
+    def test_shared_machine_rejects_legacy_schema_before_preflight(self):
+        self.wire([candidate(71, 1, [1])])
+        for schema_version in (1, 2, 3, True):
+            with self.subTest(schema_version=schema_version):
+                self.queue.configuration_document["schema_version"] = schema_version
+                with self.assertRaisesRegex(InvalidResponse, "configuration version"):
+                    self.cycle()
+        self.assertIsNone(self.lifecycle.selected)
+        self.assertFalse(self.queue.calls)
+
+    def test_malformed_profile_configuration_blocks_new_dispatch(self):
+        self.wire([candidate(71, 1, [1])])
+        for group, fields in (
+            ("projects", None),
+            ("projects", {"effective": None}),
+            ("projects", {"route_approved": None}),
+            ("projects", {"project_id": []}),
+            ("credentials", None),
+            ("credentials", {"id": []}),
+            ("accounts", None),
+            ("accounts", {"credential_id": []}),
+            ("accounts", {"backend": []}),
+        ):
+            with self.subTest(group=group, fields=fields):
+                configuration = self.queue.configuration()
+                rows = configuration["profiles"][0][group]
+                if fields is None:
+                    rows[0] = None
+                else:
+                    rows[0].update(fields)
+                with self.assertRaisesRegex(InvalidResponse, "Runner profile"):
+                    self.controller.cycle(self.state, configuration)
+        self.assertIsNone(self.lifecycle.selected)
+        self.assertFalse(self.queue.calls)
+        self.assertFalse(self.queue.claims)
+
+    def test_malformed_configuration_during_owned_checkpoint_suspends_the_run(self):
+        self.wire([candidate(71, 1, [1])])
+        self.assertEqual(self.cycle(), "claimed")
+        original = self.queue.configuration()
+        owned_id = self.state["run"]["run"]["id"]
+        self.state["native"] = {"run_id": owned_id}
+        self.journal.save(self.state)
+        self.primary["projects"][0]["route_approved"] = None
+
+        def checkpoint(_):
+            return self.controller.checkpoint(checkpoint="periodic")
+
+        with (
+            patch.object(self.controller, "probe", return_value=original),
+            patch.object(self.lifecycle, "step", side_effect=checkpoint) as step,
+            patch.object(self.lifecycle, "suspend_owned", create=True) as suspend,
+            patch.object(
+                self.controller.stop,
+                "wait",
+                side_effect=lambda _: self.controller.stop.set(),
+            ),
+        ):
+            self.controller.run()
+        step.assert_called_once()
+        suspend.assert_called_once_with(self.controller.state, ownership_lost=False)
+        self.assertEqual(self.journal.load()["run"]["run"]["id"], owned_id)
+        self.assertEqual(len(self.queue.claims), 1)
+
+    def test_review_requires_a_compatible_model_and_its_own_approval_before_allowance(
+        self,
+    ):
+        usage = self.allowance()
+        self.configure_mixed_profile()
+        project = self.primary["projects"][0]
+        self.wire([candidate(71, 1, [1], drain=[1], workflow="review")])
+        for model, approved in (
+            ("claude-sonnet-5-5", True),
+            ("fixture-review", False),
+        ):
+            with self.subTest(model=model, approved=approved):
+                project["effective"]["review_model"] = model
+                project["route_approved"]["review"] = approved
+                self.assertEqual(self.cycle(), "wait")
+        self.assertIsNone(self.lifecycle.selected)
+        self.assertEqual(self.queue.claims, [])
+        self.assertEqual(usage.calls, [])
+
+    def test_wrong_model_in_lost_review_claim_never_becomes_owned(self):
+        self.allowance()
+        self.configure_mixed_profile()
+        self.wire([candidate(71, 1, [1], drain=[1], workflow="review")])
+        request = self.queue.request
+
+        def lose_claim(method, path, payload=None, **kwargs):
+            response = request(method, path, payload, **kwargs)
+            if path.endswith("/runs/claim/"):
+                snapshot = self.queue.remote["run"]["configuration_snapshot"]
+                snapshot["effective"]["implementation_model"] = "other-model"
+                raise AmbiguousRequest()
+            return response
+
+        with patch.object(self.queue, "request", side_effect=lose_claim):
+            with self.assertRaises(AmbiguousRequest):
+                self.cycle()
+        self.state = self.journal.load()
+        with self.assertRaisesRegex(ReconciliationRequired, "account or model"):
+            self.cycle()
+        self.assertNotIn("run", self.journal.load())
+        pending = self.journal.load()["gates"]["pending_claim"]
+        self.assertEqual(pending["selection"]["account"]["model"], "fixture-review")
+        self.assertEqual(len(self.queue.claims), 1)
 
     def test_queue_order_before_drain_and_only_the_task_account_is_read(self):
         usage = self.allowance()

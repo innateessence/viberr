@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from vibearr_runner.client import AuthenticationError, Client
+from vibearr_runner.shared_dispatch import profile_documents
 
 
 def login_digest():
@@ -119,14 +120,8 @@ def main():
     else:
         raise RuntimeError("The restored API accepted the retired runner token.")
     configuration = Client("http://app:8000", token).configuration()
-    if configuration.get("schema_version") != 3:
-        raise RuntimeError(
-            "The restored API did not return shared runner configuration."
-        )
-    if (
-        configuration.get("profiles") != []
-        or configuration.get("execution_ready") is not False
-    ):
+    profiles = profile_documents(configuration)
+    if profiles or configuration.get("execution_ready") is not False:
         raise RuntimeError(
             "Restored processing was enabled without release acceptance."
         )

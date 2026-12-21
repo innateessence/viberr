@@ -5,10 +5,11 @@ to work without role capabilities. Enabling factory execution requires qualified
 boot-bound worker profiles; a setting does not grant tools or establish readiness.
 
 With factory execution enabled, reviewers and the decision role default to the
-code runner's [Review model](runner-settings.md). They use the project's
-effective implementation model if **Review model** is blank or the project
-selects a different provider. Intake, specification and build default to the
-effective implementation model. The runner editor sets these defaults directly.
+model in the code runner’s [Review PRs row](runner-settings.md#models-and-schedules).
+Set that row to **Same as fixes** to inherit the project’s effective fix connection.
+Required reviewer and decision roles hold fixes when the review row is disabled
+or selects a different connection. Intake, specification and build default to
+the effective fix model.
 
 Use the project's existing runner override form to replace `Factory` with JSON:
 

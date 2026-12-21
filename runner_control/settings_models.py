@@ -126,6 +126,11 @@ class TokenBudget(models.Model):
 
 
 class RunnerSettings(models.Model):
+    class RouteMode(models.TextChoices):
+        DISABLED = "disabled", "Disabled"
+        INHERIT = "inherit", "Use fixes connection"
+        EXPLICIT = "explicit", "Choose a connection"
+
     id = models.BigAutoField(primary_key=True)
     name = models.CharField(max_length=100, default="Default runner")
     identity = models.ForeignKey(
@@ -160,13 +165,20 @@ class RunnerSettings(models.Model):
     validation_timeout_seconds = models.PositiveIntegerField(
         default=1800, validators=[MinValueValidator(1)]
     )
+    implementation_enabled = models.BooleanField(default=True)
     implementation_backend = models.CharField(
         max_length=30,
         choices=[(backend, backend.title()) for backend in BACKENDS],
         blank=True,
     )
     implementation_model = models.CharField(max_length=200, blank=True)
+    review_mode = models.CharField(
+        max_length=8, choices=RouteMode.choices, default=RouteMode.INHERIT
+    )
     review_model = models.CharField(max_length=200, blank=True)
+    analysis_mode = models.CharField(
+        max_length=8, choices=RouteMode.choices, default=RouteMode.INHERIT
+    )
     analysis_model = models.CharField(max_length=200, blank=True)
     implementation_instructions = models.TextField(blank=True, max_length=20000)
     implementation_credential = models.ForeignKey(
@@ -175,6 +187,20 @@ class RunnerSettings(models.Model):
         null=True,
         blank=True,
         related_name="implementation_runner_settings",
+    )
+    review_credential = models.ForeignKey(
+        "credentials.Credential",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="review_runner_settings",
+    )
+    analysis_credential = models.ForeignKey(
+        "credentials.Credential",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="analysis_runner_settings",
     )
     issue_credential = models.ForeignKey(
         "credentials.Credential",
@@ -220,9 +246,12 @@ class RunnerSettings(models.Model):
     def clean(self):
         super().clean()
         from credentials.models import Credential
+        from projects.access import ACCOUNT_KINDS
 
         for field in (
             "implementation_credential",
+            "review_credential",
+            "analysis_credential",
             "issue_credential",
             "repository_credential",
         ):
@@ -242,16 +271,39 @@ class RunnerSettings(models.Model):
                 validator(value)
             except ValidationError as exc:
                 raise ValidationError({field: exc.messages}) from None
-        model_errors = {}
-        for field in ("implementation_model", "review_model", "analysis_model"):
-            try:
-                validate_backend_model(
-                    self.implementation_backend, getattr(self, field)
+        route_errors = {}
+        backends = {"implementation": self.implementation_backend}
+        for stage in ("review", "analysis"):
+            mode = getattr(self, f"{stage}_mode")
+            if mode == self.RouteMode.DISABLED:
+                continue
+            if mode == self.RouteMode.INHERIT:
+                if not self.implementation_enabled:
+                    route_errors[f"{stage}_mode"] = (
+                        "Enable fixes or choose a connection."
+                    )
+                backends[stage] = self.implementation_backend
+                continue
+            credential = getattr(self, f"{stage}_credential")
+            if (
+                not credential
+                or ACCOUNT_KINDS.get(credential.provider) != credential.kind
+            ):
+                route_errors[f"{stage}_credential"] = (
+                    "Select a supported model connection."
                 )
+            else:
+                backends[stage] = credential.provider
+            if not getattr(self, f"{stage}_model"):
+                route_errors[f"{stage}_model"] = "Select a model for this connection."
+        for stage, backend in backends.items():
+            field = f"{stage}_model"
+            try:
+                validate_backend_model(backend, getattr(self, field))
             except ValidationError as exc:
-                model_errors[field] = exc.messages
-        if model_errors:
-            raise ValidationError(model_errors)
+                route_errors[field] = exc.messages
+        if route_errors:
+            raise ValidationError(route_errors)
         for field in (
             "implementation_timeout_seconds",
             "validation_timeout_seconds",

@@ -4,6 +4,7 @@ from functools import cached_property
 
 from django import forms
 from django.core.exceptions import ValidationError
+from django.forms.models import ModelChoiceIterator, ModelChoiceIteratorValue
 
 from credentials.models import Credential
 
@@ -34,6 +35,62 @@ class ConfigurationJSONField(forms.JSONField):
         return prepared.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
+class RouteConnectionSelect(forms.Select):
+    def create_option(
+        self, name, value, label, selected, index, subindex=None, attrs=None
+    ):
+        option = super().create_option(
+            name, value, label, selected, index, subindex, attrs
+        )
+        if isinstance(value, ModelChoiceIteratorValue):
+            option["attrs"]["data-provider"] = value.instance.provider
+        return option
+
+
+class RouteConnectionIterator(ModelChoiceIterator):
+    def __iter__(self):
+        yield "", self.field.empty_label
+        yield self.field.disabled_choice, "Disabled"
+        if self.field.can_inherit:
+            yield "inherit", "Same as fixes"
+        for credential in self.queryset.iterator():
+            yield self.choice(credential)
+
+    def __len__(self):
+        return super().__len__() + 1 + self.field.can_inherit
+
+
+class RouteConnectionField(forms.ModelChoiceField):
+    iterator = RouteConnectionIterator
+    widget = RouteConnectionSelect
+    disabled_choice = "disabled"
+
+    def __init__(self, *, can_inherit):
+        self.can_inherit = can_inherit
+        super().__init__(
+            queryset=Credential.objects.filter(
+                provider__in=BACKENDS, revoked_at__isnull=True
+            ).defer("encrypted_payload"),
+            required=False,
+            empty_label="Choose a connection",
+            label="Connection",
+            widget=self.widget(attrs={"data-route-connection": ""}),
+        )
+
+    def to_python(self, value):
+        if value == self.disabled_choice or (self.can_inherit and value == "inherit"):
+            return value
+        return super().to_python(value)
+
+    def label_from_instance(self, obj):
+        provider = (
+            "Ollama"
+            if obj.provider == Credential.Provider.OPENCODE
+            else obj.get_provider_display()
+        )
+        return f"{provider} · {obj.name}"
+
+
 class RunnerSettingsForm(forms.ModelForm):
     tasks_per_turn = forms.IntegerField(
         label="Tasks per turn",
@@ -56,6 +113,8 @@ class RunnerSettingsForm(forms.ModelForm):
         ):
             # Model validation can report errors on settings outside this form.
             for name, errors in error.error_dict.items():
+                if name in ("implementation_backend", "review_mode", "analysis_mode"):
+                    name = name.split("_", 1)[0] + "_credential"
                 super().add_error(name if name in self.fields else None, errors)
             return
         super().add_error(field, error)
@@ -77,15 +136,49 @@ class RunnerSettingsForm(forms.ModelForm):
                     "aria-describedby": f"{turns.auto_id}_helptext {turns.auto_id}_errors",
                 }
             )
+        for name in self.fields:
+            if name in (
+                "issue_credential",
+                "repository_credential",
+            ) or not name.endswith(("_credential", "_model")):
+                continue
+            if name in self.errors:
+                field = self[name]
+                field.field.widget.attrs.update(
+                    {
+                        "aria-invalid": "true",
+                        "aria-describedby": f"{field.auto_id}_errors",
+                    }
+                )
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, ollama_models=(), **kwargs):
         super().__init__(*args, **kwargs)
-        optional_models = ("review_model", "analysis_model")
+        self.ollama_models = {}
+        for reference, model in ollama_models:
+            self.ollama_models.setdefault(reference, set()).add(model)
+        routes = ("implementation", "review", "analysis")
+        self.submitted_connections = {
+            route: self.data.get(self.add_prefix(f"{route}_credential"))
+            for route in routes
+        }
         if self.is_bound:
-            # Older forms omit these fields. A submitted blank explicitly clears the saved value.
+            # Preserve stored values for older submissions that omit the newer task fields.
             missing = {
-                self.add_prefix(name): getattr(self.instance, name)
-                for name in (*optional_models, "tasks_per_turn")
+                self.add_prefix(name): self.initial.get(
+                    name, getattr(self.instance, name)
+                )
+                for name in (
+                    "implementation_enabled",
+                    "implementation_backend",
+                    "implementation_credential",
+                    "review_mode",
+                    "review_credential",
+                    "review_model",
+                    "analysis_mode",
+                    "analysis_credential",
+                    "analysis_model",
+                    "tasks_per_turn",
+                )
                 if self.add_prefix(name) not in self.data
             }
             if missing:
@@ -98,27 +191,102 @@ class RunnerSettingsForm(forms.ModelForm):
         self.fields["schedule"].help_text = (
             "Choose a reusable schedule. Changes on the Schedules page apply to every assigned runner."
         )
-        self.fields["implementation_backend"].widget.attrs["data-model-backend"] = ""
-        self.fields["implementation_credential"].widget.attrs[
-            "data-model-connection"
-        ] = ""
-        self.fields["implementation_credential"].queryset = Credential.objects.filter(
-            provider__in=BACKENDS
-        ).defer("encrypted_payload")
-        for name in ("implementation_model", *optional_models):
+        for route in routes:
+            credential = f"{route}_credential"
+            self.fields[credential] = RouteConnectionField(
+                can_inherit=route != "implementation"
+            )
+            if route == "implementation":
+                if not self.instance.implementation_enabled:
+                    self.initial[credential] = "disabled"
+            else:
+                mode = getattr(self.instance, f"{route}_mode")
+                if mode != "explicit":
+                    self.initial[credential] = mode
+            name = f"{route}_model"
             field = self.fields[name]
             field.strip = False
-            field.widget.attrs.update(
-                {
-                    "list": "runner-claude-models",
-                    "aria-describedby": f"{self[name].auto_id}_helptext",
-                    "data-model-blank": (
-                        "Choose a model"
-                        if name == "implementation_model"
-                        else "Use implementation model"
-                    ),
-                }
+            field.widget.attrs["data-route-model"] = ""
+        self.fields["implementation_credential"].widget.attrs[
+            "data-saved-provider"
+        ] = self.instance.implementation_backend
+
+    def clean(self):
+        data = super().clean()
+        connection = data.get("implementation_credential")
+        if connection == "disabled":
+            data.update(
+                implementation_enabled=False,
+                implementation_backend="",
+                implementation_credential=None,
+                implementation_model="",
             )
+        elif connection:
+            data.update(
+                implementation_enabled=True, implementation_backend=connection.provider
+            )
+        previous = self.instance
+        if connection is None and previous.implementation_credential_id:
+            self.add_error(
+                "implementation_credential", "Choose a connection or select Disabled."
+            )
+        previous_fix = (
+            previous.implementation_credential_id,
+            previous.implementation_backend,
+        )
+        current_fix = (
+            connection.pk if isinstance(connection, Credential) else None,
+            data.get("implementation_backend"),
+        )
+        self.clear_stale_model(data, "implementation_model", previous_fix, current_fix)
+        for route in ("review", "analysis"):
+            credential = f"{route}_credential"
+            mode = f"{route}_mode"
+            model = f"{route}_model"
+            selected = data.get(credential)
+            if isinstance(selected, Credential):
+                data[mode] = "explicit"
+            elif selected in ("inherit", "disabled"):
+                data[mode] = selected
+                data[credential] = None
+            elif self.submitted_connections[route] == "":
+                self.add_error(
+                    credential, "Choose a connection, Same as fixes or Disabled."
+                )
+            if data.get(mode) == "disabled":
+                data[model] = ""
+            old_account = (
+                getattr(previous, credential)
+                if getattr(previous, mode) == "explicit"
+                else None
+            )
+            previous_route = (
+                (old_account.pk, old_account.provider) if old_account else previous_fix
+            )
+            current_route = (
+                (selected.pk, selected.provider)
+                if isinstance(selected, Credential)
+                else current_fix
+            )
+            self.clear_stale_model(data, model, previous_route, current_route)
+        return data
+
+    def clear_stale_model(self, data, field, previous, selected):
+        model = data.get(field)
+        if not model or model != getattr(self.instance, field) or previous == selected:
+            return
+        old_account, old_provider = previous
+        account, provider = selected
+        account_models = self.ollama_models.get(account, set())
+        catalog_changed = (
+            model in self.ollama_models.get(old_account, ())
+            and model not in account_models
+        )
+        if model in account_models or not (old_provider != provider or catalog_changed):
+            return
+        self.data = self.data.copy()
+        self.data[self.add_prefix(field)] = ""
+        self.add_error(field, "Choose a model for this connection.")
 
     class Meta:
         model = RunnerSettings
@@ -129,9 +297,14 @@ class RunnerSettingsForm(forms.ModelForm):
             "schedule",
             "polling_interval_seconds",
             "tasks_per_turn",
+            "implementation_enabled",
             "implementation_backend",
             "implementation_model",
+            "review_mode",
+            "review_credential",
             "review_model",
+            "analysis_mode",
+            "analysis_credential",
             "analysis_model",
             "implementation_credential",
             "implementation_instructions",
@@ -143,16 +316,14 @@ class RunnerSettingsForm(forms.ModelForm):
         ]
         labels = {
             "polling_interval_seconds": "Queue polling interval (seconds)",
-            "implementation_backend": "Provider",
-            "implementation_credential": "Provider credential",
+            "implementation_model": "Model",
+            "review_model": "Model",
+            "analysis_model": "Model",
             "issue_credential": "GitHub read credential",
         }
         help_texts = {
             "polling_interval_seconds": "The shared runner checks for queued work at the shortest interval "
             "from enabled, unpaused profiles. GitHub discovery uses its own interval in Settings.",
-            "implementation_model": "Plans, changes and repairs.",
-            "review_model": "Incoming pull request reviews. Also used by reviewers and the decision role when factory execution is enabled.",
-            "analysis_model": "Scheduled repository scans.",
             "issue_credential": "Reads GitHub issues and private review source. Discovery uses the GitHub import credential in Settings.",
             "workspace_retention_days": "Remove only acknowledged terminal workspaces; active, waiting, and uncertain reporting remain protected.",
             "plan_retention_days": "Expire context and plan contents after this many days. Reconciliation evidence remains protected; history keeps tombstones.",

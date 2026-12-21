@@ -15,7 +15,7 @@ from projects.models import Project
 from vibearr_runner.native_contract import PUBLICATION_WINDOW
 from work_queue.models import QueueItem
 
-from .configuration import runner_settings
+from .configuration import configuration_for_settings, runner_settings
 from .models import Run, RunEvidence
 from .services import (
     ISSUE_FILING_DISPATCH,
@@ -166,17 +166,10 @@ def delete_credential(credential_id):
     Project.objects.select_for_update().filter(credential=saved).update(
         credential=None, monitored=False, sync_lock_token=None, sync_lock_until=None
     )
-    for field in (
-        "implementation_credential",
-        "issue_credential",
-        "repository_credential",
-    ):
-        for runner in RunnerSettings.objects.filter(**{field: saved}):
-            RunnerSettings.objects.filter(pk=runner.pk).update(
-                **{field: None, "enabled": False, "paused": True}
-            )
-            setattr(runner, field, None)
-            runner.enabled, runner.paused = False, True
+    for field in ("issue_credential", "repository_credential"):
+        RunnerSettings.objects.filter(**{field: saved}).update(
+            **{field: None, "enabled": False, "paused": True}
+        )
     for settings in ProjectRunnerSettings.objects.select_for_update():
         overrides = dict(settings.overrides)
         for field, entry in overrides.items():
@@ -190,6 +183,7 @@ def delete_credential(credential_id):
             ProjectRunnerSettings.objects.filter(pk=settings.pk).update(
                 overrides=overrides
             )
+    clear_model_connection(saved.pk)
     RunnerPreflightGrant.objects.filter(credential=saved).delete()
     retained = next(selected_run_references({saved.pk}), None) is not None
     if retained:
@@ -203,3 +197,48 @@ def delete_credential(credential_id):
         return
     CredentialSecretVersion.objects.filter(credential=saved).delete()
     saved.delete()
+
+
+def clear_model_connection(reference):
+    profiles = RunnerSettings.objects.filter(
+        Q(implementation_credential_id=reference)
+        | Q(review_credential_id=reference)
+        | Q(analysis_credential_id=reference)
+    )
+    modes = RunnerSettings.RouteMode
+    for profile in profiles:
+        changes = {}
+        fixes_remain = profile.implementation_enabled
+        if profile.implementation_credential_id == reference:
+            profile.implementation_credential_id = None
+            changes["implementation_credential_id"] = None
+            dependent_stages = ["implementation"] + [
+                stage
+                for stage in ("review", "analysis")
+                if getattr(profile, f"{stage}_mode") == modes.INHERIT
+            ]
+            fixes_remain = fixes_remain and any(
+                project["sources"]["implementation_credential_id"] == "replace"
+                and any(project["route_approved"][stage] for stage in dependent_stages)
+                for project in configuration_for_settings(profile, read_only=True)[
+                    "projects"
+                ]
+            )
+            changes["implementation_enabled"] = fixes_remain
+        independent_routes = False
+        for stage in ("review", "analysis"):
+            field = f"{stage}_credential_id"
+            selected = getattr(profile, field)
+            mode_field = f"{stage}_mode"
+            mode = getattr(profile, mode_field)
+            if selected == reference:
+                changes[field] = None
+            if (mode == modes.INHERIT and not fixes_remain) or (
+                mode == modes.EXPLICIT and selected == reference
+            ):
+                changes[mode_field] = modes.DISABLED
+            elif mode == modes.EXPLICIT and selected:
+                independent_routes = True
+        if not (fixes_remain or independent_routes):
+            changes.update(enabled=False, paused=True)
+        RunnerSettings.objects.filter(pk=profile.pk).update(**changes)

@@ -29,6 +29,7 @@ from .services import (
     verify_active,
 )
 from .settings_models import RunnerSettings
+from .task_routes import WORKFLOW_STAGES, route
 
 PURPOSES = ("implementation", "issue", "repository")
 
@@ -68,18 +69,15 @@ def preflight_configuration(data, runner):
             for entry in profile["projects"]
             if entry["project_id"] == item.project_id
         )
-        effective = project["effective"]
         backend, reference = data.get("backend"), data.get("credential_id")
+        workflow = item_workflow(item)
+        selected_backend, _, selected_reference = route(
+            project["effective"], WORKFLOW_STAGES[workflow]
+        )
         if backend == "github":
-            if (
-                data.get("project_id") != item.project_id
-                or item_workflow(item) != "native"
-            ):
+            if data.get("project_id") != item.project_id or workflow != "native":
                 unavailable("GitHub preflight does not match the selected coding task.")
-        elif (backend, reference) != (
-            effective["implementation_backend"],
-            effective["implementation_credential_id"],
-        ):
+        elif (backend, reference) != (selected_backend, selected_reference):
             unavailable("The preflight account does not match the selected task.")
         return {**profile, "projects": [project]}
     profiles = [
@@ -183,6 +181,10 @@ def selected_reference(data, runner, document):
             )
     if purpose not in PURPOSES:
         unavailable("Choose a supported credential purpose.")
+    workflow = "review" if review else "analysis" if analysis else "native"
+    current_purpose = (
+        WORKFLOW_STAGES[workflow] if purpose == "implementation" else purpose
+    )
     effective = run.configuration_snapshot.get("effective", {})
     reference = effective.get(f"{purpose}_credential_id")
     project = next(
@@ -196,12 +198,11 @@ def selected_reference(data, runner, document):
     if (
         not project
         or not reference
-        or project["effective"].get(f"{purpose}_credential_id") != reference
+        or project["effective"].get(f"{current_purpose}_credential_id") != reference
     ):
         unavailable(
             "The run credential selection changed; stop and reconcile configuration."
         )
-    workflow = "review" if review else "analysis" if analysis else "native"
     pin_version = True
     if not reconciliation:
         if workflow == "native":
@@ -266,7 +267,7 @@ def selected_reference(data, runner, document):
     )
     if (
         purpose == "implementation"
-        and project["effective"].get(f"{purpose}_backend") != backend
+        and project["effective"].get(f"{current_purpose}_backend") != backend
     ):
         unavailable(
             "The run backend selection changed; stop and reconcile configuration."

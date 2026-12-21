@@ -461,7 +461,7 @@ class FactoryNativeAdapterTests(unittest.TestCase):
             "operation_id": str(uuid4()),
             "source": self.executor.source,
             "prompt": "Return only a JSON review.",
-            "model": "test-model",
+            "model": "claude-sonnet-5-5" if provider == "claude" else "test-model",
             "policy": default_execution_policy(),
             "deadline": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
             "credential": {"credential": reference, "material": material},

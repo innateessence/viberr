@@ -18,15 +18,18 @@ using publication credentials selected separately from discovery and source read
 Project discovery follows monitoring and workflow switches. A claim additionally
 requires a processing mode and an approved profile bound to the current runner
 identity. The app offers exact queue items in queue order and eligible profiles
-in turn order. The runner evaluates schedule, qualification and subscriptions
-for each item before choosing its profile. An eligible subscription in weekly
-drain takes precedence for that item. PostgreSQL commits the claim and ordinary
-or drain turn together. A new claim pins the selected profile and its task
-configuration across reordering and restart. Pending or uncertain authentication
-holds the active slot until the runner can verify its disposition. The runner
-rechecks the exact item, profile, grant and schedule before starting or resuming
-an authentication probe. The app checks the pinned source recipient before
-protected actions.
+in turn order. Each profile resolves a connection and model for fixes, incoming
+PR reviews and project analysis. A task can run only if its route is enabled.
+Fixes with required factory review also need an enabled review route on the
+fixes connection. The runner evaluates schedule and qualification for the item
+and checks the allowance of its selected connection. An eligible subscription
+in weekly drain takes precedence for that item. PostgreSQL commits the claim
+and ordinary or drain turn together. A new claim pins the profile, connection
+version, model and GitHub read purpose across reordering and restart. Pending
+or uncertain authentication holds the active slot until the runner can verify
+its disposition. The runner rechecks the exact item, profile, grant and
+schedule before starting or resuming an authentication probe. The app checks
+the pinned source recipient before protected actions.
 GitHub publication requires a separate approved credential and explicit
 permission for the particular write. Read-only reconciliation retains the
 original registered effect and author.

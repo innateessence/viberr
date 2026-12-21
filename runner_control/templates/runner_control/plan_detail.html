@@ -8,6 +8,7 @@
 {% if run.private_fix_attempt %}{% include "runner_control/_private_fix_result.html" %}{% endif %}
 <section class="panel plan-section"><h2 id="execution">Execution{% if not run.private_fix_attempt %} and delivery{% endif %}</h2>
 <p>Started {{ run.created_at }}{% if run.finished_at %} · Finished {{ run.finished_at }}{% endif %}</p>
+{% if run.claimed_model.model %}<p>Model at claim · {% include "runner_control/_claimed_model.html" %}</p>{% endif %}
 {% if not run.private_fix_attempt %}<p>{{ run.result_status|default:"In progress" }}</p>{% endif %}
 {% if run.wait_reason %}<p role="status">Waiting: {{ run.wait_reason }}</p>{% endif %}
 {% if native_run %}

@@ -8,6 +8,7 @@
 <section class="panel plan-section">
   <h2>{% include "runner_control/_review_outcome.html" %}</h2>
   <p>{{ run.runner.name }} · Started {{ run.created_at }}{% if run.finished_at %} · Finished {{ run.finished_at }}{% endif %}</p>
+  {% if run.claimed_model.model %}<p>Model at claim · {% include "runner_control/_claimed_model.html" %}</p>{% endif %}
   {% if run.review.url %}<p><a href="{{ run.review.url }}" target="_blank" rel="noopener noreferrer">View upstream pull request {% include "_icon.html" with name="external" %}</a></p>{% endif %}
   {% if run.review.head_sha and run.review.base_sha %}<dl class="run-facts"><div><dt>Base commit</dt><dd><code>{{ run.review.base_sha }}</code></dd></div><div><dt>Head commit</dt><dd><code>{{ run.review.head_sha }}</code></dd></div></dl>{% endif %}
   {% if run.wait_reason %}<p role="status">{{ run.wait_reason }}</p>{% endif %}

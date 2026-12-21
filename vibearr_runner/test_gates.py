@@ -952,10 +952,11 @@ class ControllerGateTests(ServerCase):
             schema_version=2,
             execution_ready=False,
             runner_configuration_id=1,
+            accounts=[],
             credentials=[],
         )
         config = {
-            "schema_version": 3,
+            "schema_version": 4,
             "revision": "shared",
             "global": profile["global"],
             "profiles": [profile],

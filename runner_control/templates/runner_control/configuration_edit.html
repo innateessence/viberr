@@ -8,7 +8,7 @@
 {% endblock %}
 {% block content %}
 <div class="settings-layout">
-  <nav class="section-nav" aria-label="Runner settings sections"><a href="#runner-title">Runner &amp; schedule</a><a href="#backends">Backend</a><a href="#retention">Retention</a><a href="{% url 'runner_system' %}#runner-gates">Diagnostics</a></nav>
+  <nav class="section-nav" aria-label="Runner settings sections"><a href="#runner-title">Runner &amp; schedule</a><a href="#task-models">Task models</a><a href="#retention">Retention</a><a href="{% url 'runner_system' %}#runner-gates">Diagnostics</a></nav>
   <div class="settings-content">
     <section class="panel composer" aria-labelledby="runner-title">
       <div class="section-heading"><div><h2 id="runner-title">Code runner</h2><p>Choose when this profile can work and which connection and models it uses.</p></div></div>
@@ -20,13 +20,21 @@
         {% include "runner_control/_settings_groups.html" %}
         <div class="form-actions"><button class="button-primary" type="submit">Save code runner settings</button></div>
       </form>
-      {% include "runner_control/_claude_models.html" with task_models=True %}
       <script src="{% static 'runner_control/model_choices.js' %}" defer></script>
       {% endif %}
     </section>
     <section class="panel composer" aria-labelledby="project-configuration">
       <h2 id="project-configuration">Project configuration</h2><p>Project overrides apply on top of this runner's settings. New tasks use the saved settings. An active run can stop at its next configuration check if its provider or model changes. Pause, schedule and reserve changes apply at the next gate.</p>
-      {% for project in runner_configuration.projects %}<p><a href="{% url 'edit_project' project.project_id %}">{{ project.project_name }}</a>: {{ project.structurally_valid|yesno:"Structurally valid,Missing configuration" }}</p>{% for error in project.errors %}<p class="field-error">{{ error.field }}: {{ error.message }}</p>{% endfor %}{% empty %}<p class="field-hint">Add a project to inspect effective configuration.</p>{% endfor %}
+      {% for project in project_workflows %}
+        <div class="project-access-runner">
+          <h3><a href="{% url 'edit_project' project.id %}">{{ project.name }}</a></h3>
+          <dl class="project-access-facts">
+            {% for row in project.workflows %}
+              <div><dt>{{ row.label }}</dt><dd>{{ row.status }}{% for message in row.detail %}<span class="cell-note">{{ message }}</span>{% endfor %}</dd></div>
+            {% endfor %}
+          </dl>
+        </div>
+      {% empty %}<p class="field-hint">Add a project to inspect effective configuration.</p>{% endfor %}
     </section>
     {% if settings_id and settings_id != 1 %}<section class="panel plan-section"><h2>Delete configuration</h2><p>Deleting this profile removes it from future selection. Run history is retained.</p><a class="button-danger" href="{% url 'coding_runner_delete' settings_id %}">Delete code runner</a></section>{% endif %}
   </div>

@@ -11,6 +11,7 @@
 <section class="panel plan-section">
   <h2>{% if run.analysis.finding %}Scan details{% else %}{% include "runner_control/_analysis_outcome.html" %}{% endif %}</h2>
   <p>{{ run.runner.name }} · Started {{ run.created_at }}{% if run.finished_at %} · Finished {{ run.finished_at }}{% endif %}</p>
+  {% if run.claimed_model.model %}<p>Model at claim · {% include "runner_control/_claimed_model.html" %}</p>{% endif %}
   {% if run.analysis.sha %}
     <dl class="run-facts analysis-revision">
       <div><dt>Base branch</dt><dd><code>{{ run.analysis.branch }}</code></dd></div>

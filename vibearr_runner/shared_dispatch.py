@@ -1,6 +1,7 @@
 from dataclasses import asdict, dataclass
 
 from .client import InvalidResponse
+from .opencode_connection import valid_backend_model
 
 
 WORKFLOWS = {
@@ -8,6 +9,8 @@ WORKFLOWS = {
     "review": "review_project_ids",
     "analysis": "analysis_project_ids",
 }
+ROUTE_STAGES = {"native": "implementation", "review": "review", "analysis": "analysis"}
+PROVIDERS = {"codex", "claude", "opencode"}
 
 
 def positive_id(value):
@@ -18,9 +21,99 @@ def revision(value):
     return isinstance(value, str) and 0 < len(value) <= 64
 
 
+def task_route(effective, workflow):
+    stage = ROUTE_STAGES[workflow]
+    backend = effective.get(f"{stage}_backend")
+    credential_id = effective.get(f"{stage}_credential_id")
+    model = effective.get(f"{stage}_model")
+    if (
+        not isinstance(backend, str)
+        or backend not in PROVIDERS
+        or not positive_id(credential_id)
+        or not valid_backend_model(backend, model)
+    ):
+        return None
+    return {"backend": backend, "credential_id": credential_id, "model": model}
+
+
+def pinned_account(route, credentials):
+    if route is None:
+        return None
+    for credential in credentials:
+        version = credential.get("secret_version")
+        if (
+            positive_id(credential.get("id"))
+            and credential["id"] == route["credential_id"]
+            and credential.get("provider") == route["backend"]
+            and positive_id(version)
+            and not credential.get("revoked_at")
+        ):
+            return {**route, "credential_version": version}
+    return None
+
+
+def grant_matches(grant, account):
+    credential = grant.get("credential")
+    return (
+        isinstance(credential, dict)
+        and positive_id(credential.get("id"))
+        and credential["id"] == account["credential_id"]
+        and credential.get("provider") == account["backend"]
+        and positive_id(credential.get("version"))
+        and credential["version"] == account["credential_version"]
+    )
+
+
+def factory_review_available(project):
+    effective = project["effective"]
+    review = task_route(effective, "review")
+    return (
+        project.get("route_approved", {}).get("review") is True
+        and review is not None
+        and review["backend"] == effective.get("implementation_backend")
+        and review["credential_id"] == effective.get("implementation_credential_id")
+    )
+
+
+def factory_enabled(effective):
+    factory = effective.get("factory")
+    return isinstance(factory, dict) and factory.get("enabled") is True
+
+
+def task_available(project, workflow):
+    return (
+        project.get(f"{workflow}_dispatch_available") is True
+        and project.get("route_approved", {}).get(ROUTE_STAGES[workflow]) is True
+        and (
+            workflow != "native"
+            or not factory_enabled(project["effective"])
+            or factory_review_available(project)
+        )
+    )
+
+
+def task_project(profile, project_id):
+    return next(
+        (
+            project
+            for project in profile["projects"]
+            if project["project_id"] == project_id
+        ),
+        None,
+    )
+
+
+def workflow_of_snapshot(snapshot):
+    if "review" in snapshot:
+        return "review"
+    if "analysis" in snapshot:
+        return "analysis"
+    return "native"
+
+
 def profile_documents(configuration):
     version = configuration.get("schema_version")
-    if type(version) is not int or version != 3:
+    if type(version) is not int or version != 4:
         raise InvalidResponse("Runner configuration version is unsupported.")
     if (
         not revision(configuration.get("revision"))
@@ -42,10 +135,28 @@ def profile_documents(configuration):
             or not isinstance(profile.get("global"), dict)
             or any(
                 not isinstance(profile.get(key), list)
+                or any(not isinstance(row, dict) for row in profile[key])
                 for key in ("accounts", "credentials", "projects")
             )
         ):
             raise InvalidResponse("Runner profile configuration is invalid.")
+        if any(
+            not isinstance(account.get("backend"), str)
+            or account["backend"] not in PROVIDERS
+            or not positive_id(account.get("credential_id"))
+            for account in profile["accounts"]
+        ) or any(
+            not positive_id(credential.get("id"))
+            for credential in profile["credentials"]
+        ):
+            raise InvalidResponse("Runner profile connection references are invalid.")
+        if any(
+            not positive_id(project.get("project_id"))
+            or not isinstance(project.get("effective"), dict)
+            or not isinstance(project.get("route_approved"), dict)
+            for project in profile["projects"]
+        ):
+            raise InvalidResponse("Runner profile project configuration is invalid.")
         profiles[identity] = profile
     return profiles
 
@@ -106,6 +217,7 @@ class TaskSelection:
     selection_revision: str
     manual_only: bool
     after: int | None
+    account: dict
 
     @classmethod
     def restore(cls, saved):
@@ -133,12 +245,33 @@ class TaskSelection:
             or type(scope.manual_only) is not bool
             or scope.after is not None
             and not positive_id(scope.after)
+            or not isinstance(scope.account, dict)
+            or set(scope.account)
+            != {"backend", "credential_id", "credential_version", "model"}
+            or not isinstance(scope.account["backend"], str)
+            or scope.account["backend"] not in PROVIDERS
+            or not positive_id(scope.account["credential_id"])
+            or not positive_id(scope.account["credential_version"])
+            or not valid_backend_model(scope.account["backend"], scope.account["model"])
         ):
             return None
         return scope
 
     def data(self):
         return asdict(self)
+
+    def matches_profile(self, profile):
+        if profile is None or profile["revision"] != self.profile_revision:
+            return False
+        project = task_project(profile, self.project_id)
+        return (
+            project is not None
+            and task_available(project, self.workflow)
+            and pinned_account(
+                task_route(project["effective"], self.workflow), profile["credentials"]
+            )
+            == self.account
+        )
 
     def claim_data(self):
         return {

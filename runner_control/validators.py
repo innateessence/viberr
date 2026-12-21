@@ -142,27 +142,18 @@ def validate_overrides(value):
 def validate_backend_model(backend, model):
     if not model:
         return
-    if backend == "claude":
-        if (
-            len(model) > 200
-            or re.fullmatch(r"claude-[a-z0-9]+(?:-[a-z0-9]+)*", model) is None
-        ):
-            raise ValidationError(
-                "Enter a Claude API model ID, such as claude-sonnet-5-5; endpoint URLs and CLI aliases are unsupported."
-            )
+    from vibearr_runner.opencode_connection import valid_backend_model, valid_model
+
+    if valid_backend_model(backend, model):
         return
-
-    from vibearr_runner.opencode_connection import valid_model
-
-    if not valid_model(model):
-        if backend == "opencode":
-            raise ValidationError(
-                "Enter a provider model ID, such as qwen3-coder:30b; URLs, whitespace and CLI arguments are unsupported."
-            )
+    if backend == "claude":
         raise ValidationError(
-            "Enter a model ID without URLs, whitespace or CLI arguments."
+            "Enter a Claude API model ID, such as claude-sonnet-5-5; endpoint URLs and CLI aliases are unsupported."
         )
-    if backend == "codex" and (
-        model.lower().startswith("claude-") or ":" in model or "/" in model
-    ):
+    if backend == "opencode":
+        raise ValidationError(
+            "Enter a provider model ID, such as qwen3-coder:30b; URLs, whitespace and CLI arguments are unsupported."
+        )
+    if backend == "codex" and valid_model(model):
         raise ValidationError("Enter a Codex model ID, such as gpt-6.3-astra.")
+    raise ValidationError("Enter a model ID without URLs, whitespace or CLI arguments.")

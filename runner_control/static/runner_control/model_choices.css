@@ -1,3 +1,37 @@
-.runner-model-control select + input:not([hidden]) {
+.task-model-row {
+  min-width: 0;
+  margin: 0 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px 12px;
+}
+
+.task-models .task-model-row legend {
+  padding-inline: 4px;
+}
+
+.task-model-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 10px 14px;
+}
+
+.settings-fields .task-model-fields .field {
+  display: block;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.settings-fields .task-model-fields .field > label {
+  padding: 0;
+}
+
+.task-model-row:has([data-route-connection] option[value="disabled"]:checked) .task-model-value {
+  display: none;
+}
+
+.task-model-value select + input:not([hidden]) {
   margin-top: 8px;
 }

@@ -119,6 +119,8 @@ class NativeAnalysisTests(TestCase):
             "project_id": 7,
             "effective": {
                 **self.snapshot["effective"],
+                "analysis_backend": "codex",
+                "analysis_credential_id": 1,
                 "analysis_model": analysis_model,
             },
             "execution_policy": self.snapshot["execution_policy"],

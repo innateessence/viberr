@@ -10,6 +10,7 @@ from .configuration_order import turn_order
 from .followup_services import followup_wait_reason
 from .models import Run
 from .services import RunConflict, json_digest, lock_controller
+from .task_routes import WORKFLOW_STAGES, route
 
 
 PAGE_SIZE = 32
@@ -32,17 +33,18 @@ def eligible_pairs(documents):
             for account in document["accounts"]
         }
         for project in document["projects"]:
-            effective = project["effective"]
-            backend = effective["implementation_backend"]
-            account = accounts.get((backend, effective["implementation_credential_id"]))
-            if (
-                account is None
-                or account["budget_conflict"]
-                or backend in {"codex", "claude"}
-                and not account["subscription_verified"]
-            ):
-                continue
             for workflow, projects in choices.items():
+                backend, _, reference = route(
+                    project["effective"], WORKFLOW_STAGES[workflow]
+                )
+                account = accounts.get((backend, reference))
+                if (
+                    account is None
+                    or account["budget_conflict"]
+                    or backend in {"codex", "claude"}
+                    and not account["subscription_verified"]
+                ):
+                    continue
                 errors = "errors" if workflow == "native" else f"{workflow}_errors"
                 if project[f"{workflow}_dispatch_available"] and not project[errors]:
                     projects.setdefault(project["project_id"], {})[profile_id] = (

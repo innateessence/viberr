@@ -18,7 +18,7 @@ from .native_codex import (
 )
 from .native_sessions import NativeSession, NativeSessionError
 from .policy import ExecutionPolicy
-from .opencode_connection import valid_model
+from .opencode_connection import valid_backend_model
 from .native_claude import consume_claude
 
 
@@ -258,7 +258,7 @@ class NativeCLIAdapter:
         factory_role=None,
         browser_capture=None,
     ):
-        if not valid_model(model):
+        if not valid_backend_model(self.provider, model):
             raise NativeSessionError(
                 "Select a native CLI model identifier without URLs or arguments."
             )
@@ -483,7 +483,7 @@ class NativeCLIAdapter:
 
     def diagnostics(self, policy, credential, *, model=None, proof=None):
         try:
-            if not valid_model(model):
+            if not valid_backend_model(self.provider, model):
                 raise NativeSessionError("Select a valid native CLI model identifier.")
             connection = self.connection(credential)
             reference = credential["credential"]

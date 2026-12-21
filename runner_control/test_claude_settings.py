@@ -73,8 +73,9 @@ class ClaudeSettingsTests(TestCase):
     def test_model_choices_are_web_managed(self):
         form = RunnerSettingsForm()
         model = form.fields["implementation_model"]
-        self.assertEqual(model.widget.attrs["list"], "runner-claude-models")
-        self.assertIn("Plans, changes and repairs.", model.help_text)
+        connection = form.fields["implementation_credential"]
+        self.assertIn("data-route-model", model.widget.attrs)
+        self.assertIn("data-route-connection", connection.widget.attrs)
 
     def test_project_model_choices_use_provider_list(self):
         form = ProjectRunnerSettingsForm()

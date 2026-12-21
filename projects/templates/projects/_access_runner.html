@@ -1,10 +1,21 @@
 <dl class="project-access-facts">
-  <div><dt>Provider</dt><dd>{{ runner.provider|default:"Unconfigured" }}</dd></div>
-  <div><dt>Model account</dt><dd>{{ runner.account_name|default:"Unconfigured" }}</dd></div>
-  {% if runner.connection_revision %}<div><dt>Ollama connection revision</dt><dd>{{ runner.connection_revision }}</dd></div>{% endif %}
-  <div><dt>Fix model</dt><dd>{{ runner.models.fix|default:"Unconfigured" }}</dd></div>
-  <div><dt>PR review model</dt><dd>{{ runner.models.review|default:"Unconfigured" }}</dd></div>
-  <div><dt>Analysis model</dt><dd>{{ runner.models.analysis|default:"Unconfigured" }}</dd></div>
+  {% for route in runner.routes %}
+    <div>
+      <dt>{{ route.label }}</dt>
+      <dd>
+        {% if route.disabled %}Disabled{% elif route.account_name %}{{ route.provider }} · {{ route.account_name }}{% else %}Connection unavailable{% endif %}
+        {% if route.model %}<span class="cell-note">{{ route.model }}</span>{% endif %}
+        {% if route.connection_revision %}<span class="cell-note">Ollama connection revision {{ route.connection_revision }}</span>{% endif %}
+        {% if route.subscription_unverified %}
+          <span class="cell-note">Verify this login in <a href="{% url 'credential_list' %}">Connections</a> before allowing source access.</span>
+        {% elif not route.disabled and not route.available and route.account_name %}
+          <span class="cell-note">Source access unavailable</span>
+        {% elif runner.previously_allowed and route.available and not route.approved %}
+          <span class="cell-note">Confirm source access</span>
+        {% endif %}
+      </dd>
+    </div>
+  {% endfor %}
   {% for role in runner.role_models %}<div><dt>{{ role.label }} model</dt><dd>{{ role.model }}</dd></div>{% endfor %}
   <div><dt>GitHub source read</dt><dd>{{ runner.source_name|default:"Unavailable" }}</dd></div>
   <div><dt>GitHub publication</dt><dd>{{ runner.publication_name|default:"Unavailable" }}</dd></div>
