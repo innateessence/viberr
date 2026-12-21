@@ -15,6 +15,7 @@ def main():
     from projects.models import Project
     from work_queue.models import QueueItem
     from runner_control.models import Run, RunEvidence, RunnerIdentity
+    from vibearr_runner.native_contract import delivery_record
 
     database = connection.settings_dict
     if database["NAME"] != "vibearr_ui" or database["HOST"] != "vibearr-ui-check-db":
@@ -75,18 +76,34 @@ def main():
         configuration_snapshot={"execution_kind": "native"},
         native_status={"validation_status": "passed", "repair_count": 0},
     )
+    workspace = {
+        "repository": "example/ui",
+        "repository_id": 30,
+        "base_branch": "main",
+        "branch": "vibearr/queue-filters",
+        "base_revision": "a" * 40,
+        "tree_sha": "b" * 40,
+        "commit_sha": "c" * 40,
+    }
     RunEvidence.objects.create(
         run=delivered,
         operation_id=uuid4(),
         kind="native_delivery",
-        payload={
-            "workspace": {"repository": "example/ui", "repository_id": 30},
-            "pull_request": {
+        payload=delivery_record(
+            intent_ids=[str(uuid4()), str(uuid4())],
+            workspace_id=str(uuid4()),
+            publication_id=str(uuid4()),
+            workspace=workspace,
+            pushed_sha=workspace["commit_sha"],
+            pull_request={
                 "number": 7,
                 "repository_id": 30,
                 "url": "https://github.com/example/ui/pull/7",
+                "base": workspace["base_branch"],
+                "head": workspace["branch"],
+                "head_sha": workspace["commit_sha"],
             },
-        },
+        ),
     )
     review_project = Project.objects.create(
         name="Community player",

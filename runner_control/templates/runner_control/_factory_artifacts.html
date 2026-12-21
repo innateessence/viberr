@@ -31,8 +31,8 @@
   </details>
   {% empty %}{% if run.factory.present and not factory_error %}<p>No artifacts on this page.</p>{% endif %}{% endfor %}
   <nav class="pagination" aria-label="{% if run.factory.intake_only %}Intake artifact pages{% else %}Factory artifact pages{% endif %}">
-    {% if factory_artifacts.has_previous %}<a href="?factory_page={{ factory_artifacts.previous_page_number }}&amp;context_page={{ contexts.number }}&amp;plan_page={{ plans.number }}&amp;page={{ evidence_page.number }}">Newer artifacts</a>{% endif %}
+    {% if factory_artifacts.has_previous %}<a href="?factory_page={{ factory_artifacts.previous_page_number }}&amp;context_page={{ contexts.number }}&amp;plan_page={{ plans.number }}&amp;page={{ evidence_page.number }}{% if back_query %}&amp;{{ back_query }}{% endif %}#role-evidence-heading">Newer artifacts</a>{% endif %}
     <span>Artifact page {{ factory_artifacts.number }} of {{ factory_artifacts.paginator.num_pages }}</span>
-    {% if factory_artifacts.has_next %}<a href="?factory_page={{ factory_artifacts.next_page_number }}&amp;context_page={{ contexts.number }}&amp;plan_page={{ plans.number }}&amp;page={{ evidence_page.number }}">Older artifacts</a>{% endif %}
+    {% if factory_artifacts.has_next %}<a href="?factory_page={{ factory_artifacts.next_page_number }}&amp;context_page={{ contexts.number }}&amp;plan_page={{ plans.number }}&amp;page={{ evidence_page.number }}{% if back_query %}&amp;{{ back_query }}{% endif %}#role-evidence-heading">Older artifacts</a>{% endif %}
   </nav>
 </section>

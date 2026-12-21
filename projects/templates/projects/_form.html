@@ -47,7 +47,7 @@
 {% endif %}
 {% if effective_unavailable %}<p role="status">{{ effective_unavailable }}</p>{% endif %}
 {% if effective_configuration %}
-  <details open>
+  <details>
     <summary>Saved effective runner configuration</summary>
     <p class="field-hint">Live execution remains release-gated. These saved values apply to future tasks.</p>
     {% for row in effective_display %}<div class="field"><strong>{{ row.label }}</strong><p class="field-hint">{{ row.value|default:"Not configured" }}</p></div>{% endfor %}

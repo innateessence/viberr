@@ -1,8 +1,24 @@
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect
+from django.urls import reverse
 from django.views.decorators.http import require_POST
 
+from vibearr_app.workspace_navigation import return_link
+
 from .services import RunConflict, RunNotFound
+
+
+def attempt_redirect(request, run_id):
+    _, _, back_query = return_link(
+        request,
+        "runner_plan_history",
+        "index",
+        "runner_activity",
+        "findings",
+        "project_list",
+    )
+    url = reverse("runner_plan_detail", args=[run_id])
+    return redirect(f"{url}?{back_query}" if back_query else url)
 
 
 @require_POST
@@ -17,7 +33,7 @@ def cancel(request, run_id):
         raise Http404 from None
     except RunConflict as exc:
         return HttpResponse(str(exc), status=409, content_type="text/plain")
-    return redirect("runner_plan_detail", run_id=run_id)
+    return attempt_redirect(request, run_id)
 
 
 @require_POST
@@ -53,4 +69,4 @@ def retry(request, run_id):
         messages.success(request, "Work queued for a new attempt.")
     else:
         messages.info(request, "This work is not retryable.")
-    return redirect("runner_plan_detail", run_id=run_id)
+    return attempt_redirect(request, run_id)

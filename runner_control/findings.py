@@ -405,10 +405,12 @@ def _redacted_group(group, safe):
 
 
 @sensitive_variables()
-def _redacted_groups(candidates, *, read_only=False):
+def _redacted_groups(candidates, *, read_only=False, configuration=None):
     if not candidates:
         return []
-    if read_only:
+    if configuration is not None:
+        configuration = project_presentation_configuration(configuration)
+    elif read_only:
         references = Credential.all_objects.values_list("pk", flat=True).order_by()
         configuration = {"credentials": [{"id": pk} for pk in references]}
     else:
@@ -438,7 +440,9 @@ def _redacted_groups(candidates, *, read_only=False):
 
 @transaction.atomic
 @sensitive_variables()
-def _active_findings(*, project_id=None, item_id=None, read_only=False):
+def _active_findings(
+    *, project_id=None, item_id=None, read_only=False, configuration=None
+):
     runs = list(_completed_reviews(project_id=project_id, item_id=item_id))
     analysis_runs = list(_completed_analysis(project_id=project_id, item_id=item_id))
     if not runs and not analysis_runs:
@@ -467,7 +471,7 @@ def _active_findings(*, project_id=None, item_id=None, read_only=False):
         if group is not None:
             candidates.append((run, group))
     ordered = sorted(
-        _redacted_groups(candidates, read_only=read_only),
+        _redacted_groups(candidates, read_only=read_only, configuration=configuration),
         key=lambda group: (
             group["project_name"].casefold(),
             group["project_id"],
@@ -502,9 +506,11 @@ def _active_findings(*, project_id=None, item_id=None, read_only=False):
     return visible
 
 
-def active_findings(*, project_id=None, read_only=False):
+def active_findings(*, project_id=None, read_only=False, configuration=None):
     """Return current private findings grouped by project and reviewed source."""
-    return _active_findings(project_id=project_id, read_only=read_only)
+    return _active_findings(
+        project_id=project_id, read_only=read_only, configuration=configuration
+    )
 
 
 @transaction.atomic

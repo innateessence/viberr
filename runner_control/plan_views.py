@@ -1,10 +1,12 @@
 import json
 import re
+from urllib.parse import urlencode
 
 from django.core.paginator import Paginator
-from django.db.models import prefetch_related_objects
+from django.db.models import Case, When, prefetch_related_objects
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
+from vibearr_app.workspace_navigation import return_link, return_query
 
 from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available
@@ -14,6 +16,7 @@ from .configuration import configuration_document
 from .gate_models import RunnerGateEvidence
 from .plan_api import document_data
 from .plan_presentation import (
+    NO_ENABLED_RUNNER,
     analysis_report_evidence,
     eligible_queue_items,
     gate_wait_reason,
@@ -22,6 +25,7 @@ from .plan_presentation import (
     present_run,
     report_run,
     present_payload,
+    present_delivery_evidence,
     present_evidence,
     present_global_record,
     present_gates,
@@ -52,7 +56,9 @@ def activity(request):
             safe.gate_wait_reason = gate_wait_reason(run.runner, run_id=str(run.pk))
         active_runs.append(safe)
     page.object_list = active_runs
-    queue_wait = queued_gate_wait_reason() if not active_runs else ""
+    queue_wait = (
+        queued_gate_wait_reason(no_runners=NO_ENABLED_RUNNER) if not active_runs else ""
+    )
     if queue_wait and not eligible_queue_items().exists():
         queue_wait = ""
     drain_reports = present_gates(
@@ -68,7 +74,12 @@ def activity(request):
         {
             "runs": page.object_list,
             "page": page,
+            "back_query": return_query(
+                "runner_activity",
+                urlencode({"page": page.number}) if page.number > 1 else "",
+            ),
             "queue_wait_reason": queue_wait,
+            "no_enabled_runner": queue_wait == NO_ENABLED_RUNNER,
             "drain_reports": [
                 report for report in drain_reports if report.weekly_drain_configured
             ],
@@ -131,6 +142,16 @@ def history(request):
     )
     for decision in decision_page:
         decision.project_name = names[decision.item.project_id]
+    run_filters = {}
+    if status:
+        run_filters["state"] = status
+    if selection and decision_id is not None:
+        run_filters["decision"] = str(decision_id)
+    elif issue_page:
+        run_filters["issue_page"] = str(decision_page.number)
+    history_query = urlencode(run_filters)
+    if page.number > 1:
+        run_filters["page"] = str(page.number)
     response = render(
         request,
         "runner_control/plan_history.html",
@@ -141,6 +162,12 @@ def history(request):
             "decision_selected": bool(selection),
             "state_filter": status,
             "states": Run.State.choices,
+            "history_query": history_query,
+            "back_query": (
+                return_query("runner_plan_history", urlencode(run_filters))
+                if run_filters
+                else ""
+            ),
         },
     )
     response["Cache-Control"] = "no-store"
@@ -181,10 +208,25 @@ def detail(request, run_id):
     run = get_object_or_404(
         Run.objects.select_related("item__project", "runner"), pk=run_id
     )
+    back_url, back_label, back_query = return_link(
+        request,
+        "runner_plan_history",
+        "index",
+        "runner_activity",
+        "findings",
+        "project_list",
+    )
+    return_context = {
+        "back_url": back_url,
+        "back_label": back_label,
+        "back_query": back_query,
+    }
     if is_analysis_run(run):
         prefetch_related_objects([run], analysis_report_evidence())
         response = render(
-            request, "runner_control/analysis_detail.html", {"run": present_run(run)}
+            request,
+            "runner_control/analysis_detail.html",
+            {"run": present_run(run), **return_context},
         )
         response["Cache-Control"] = "no-store"
         return response
@@ -197,6 +239,7 @@ def detail(request, run_id):
                 "run": present_run(run),
                 "retry_review": review_retry_available(run.item, run),
                 "feedback": review_feedback(run),
+                **return_context,
             },
         )
         response["Cache-Control"] = "no-store"
@@ -238,8 +281,17 @@ def detail(request, run_id):
         run, run.configuration_snapshot, preserve_secret_versions=True
     )
     delivery = (
-        run.evidence.filter(kind__in=["delivery", "verified_delivery"])
-        .order_by("-pk")
+        run.evidence.filter(
+            kind__in=["delivery", "verified_delivery", "native_delivery"]
+        )
+        .order_by(
+            Case(
+                When(kind="verified_delivery", then=0),
+                When(kind="native_delivery", then=1),
+                default=2,
+            ),
+            "-pk",
+        )
         .first()
     )
     response = render(
@@ -259,7 +311,10 @@ def detail(request, run_id):
                 if configuration is not None
                 else error
             ),
-            "delivery": present_evidence(delivery) if delivery is not None else None,
+            "delivery": (
+                present_delivery_evidence(delivery) if delivery is not None else None
+            ),
+            **return_context,
         },
     )
     response["Cache-Control"] = "no-store"

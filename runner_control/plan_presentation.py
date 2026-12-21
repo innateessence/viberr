@@ -1,3 +1,4 @@
+import json
 import re
 from copy import copy
 from datetime import timedelta
@@ -28,6 +29,8 @@ from vibearr_runner.analysis_contract import (
     validate_analysis_path,
     validate_analysis_report,
 )
+from vibearr_runner.native_contract import NativeContractError, validate_native_artifact
+from vibearr_runner.native_evidence import EvidenceError, validate_native_evidence
 from vibearr_runner.policy import PolicyError
 from vibearr_runner.review_contract import git_sha
 from work_queue.models import QueueItem
@@ -49,6 +52,10 @@ REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
 )
 MIXED_RUNNER_WAITS = "Enabled runners report different waits."
+NO_ENABLED_RUNNER = "Native work is waiting for an enabled runner."
+CLAIM_TOKEN_TEXT = re.compile(
+    r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+)
 GATE_BUDGET_FIELDS = {
     "id",
     "name",
@@ -163,7 +170,12 @@ def gate_wait_reason(runner, *, run_id=None):
         return ""
 
     try:
-        current = configuration_document(runner)
+        saved = getattr(runner, "configuration", None)
+        if saved is None:
+            saved = RunnerSettings.objects.filter(pk=1).first()
+        if saved is None:
+            return ""
+        current = configuration_for_settings(saved, read_only=True)
     except PolicyError:
         return ""
     controls = current["global"]
@@ -264,6 +276,37 @@ def present_configuration_payload(
         )
     except ValidationError:
         return None, REDACTION_UNAVAILABLE
+
+
+@sensitive_variables()
+def present_workspace_payload(payload, *, secrets=()):
+    references = Credential.all_objects.values_list("pk", flat=True).order_by()
+    # Manual API claims may run alongside the single native attempt.
+    text = json.dumps(payload, ensure_ascii=False).lower()
+    matching = []
+    if CLAIM_TOKEN_TEXT.search(text):
+        active_tokens = (
+            QueueItem.objects.filter(
+                Q(status=QueueItem.Status.RUNNING)
+                | Q(pk__in=Run.objects.filter(active_slot=1).values("item_id")),
+                claim_token__isnull=False,
+            )
+            .order_by()
+            .values_list("claim_token", flat=True)
+            .iterator(chunk_size=128)
+        )
+        matching = [
+            value
+            for token in active_tokens
+            for value in (str(token), token.hex)
+            if value in text
+        ]
+    return present_configuration_payload(
+        {"credentials": [{"id": pk} for pk in references]},
+        payload,
+        secrets=[*secrets, *matching],
+        lock_credentials=False,
+    )
 
 
 def project_presentation_configuration(configuration):
@@ -828,6 +871,36 @@ def present_evidence(entry):
     return safe
 
 
+@sensitive_variables()
+def present_delivery_evidence(entry):
+    safe = present_evidence(entry)
+    safe.label = "Saved delivery evidence"
+    safe.pull_request_url = ""
+    if safe.kind != entry.kind:
+        return safe
+    try:
+        if safe.kind == "verified_delivery":
+            data = validate_native_evidence(safe.payload)
+            if (
+                data["run_id"] == str(entry.run_id)
+                and data["runner_id"] == entry.run.runner_id
+                and data["operation_id"] == str(entry.operation_id)
+                and data["configuration_revision"] == entry.run.configuration_revision
+            ):
+                safe.pull_request_url = data["delivery"]["pull_request"]["url"]
+        elif safe.kind == "native_delivery":
+            data = validate_native_artifact("native_delivery", safe.payload)
+            if data["pull_request"] is None:
+                safe.label = "Branch push receipt"
+            else:
+                safe.pull_request_url = data["pull_request"]["url"]
+    except (EvidenceError, NativeContractError):
+        return safe
+    if safe.pull_request_url:
+        safe.label = "Pull request receipt"
+    return safe
+
+
 def present_global_record(entry, configuration, *, field="report", run=None):
     safe = copy(entry)
     data, error = present_configuration_payload(
@@ -921,7 +994,7 @@ def present_configuration(configuration):
     }
 
 
-def form_presentation_error(form, configuration):
+def form_presentation_error(form, configuration, *, lock_credentials=True):
     values = []
     for name, field in form.fields.items():
         bound = form[name]
@@ -936,7 +1009,10 @@ def form_presentation_error(form, configuration):
         if isinstance(field, forms.ModelChoiceField):
             values.extend(str(label) for _, label in field.choices)
     safe, error = present_configuration_payload(
-        configuration, values, preserve_secret_versions=True
+        configuration,
+        values,
+        preserve_secret_versions=True,
+        lock_credentials=lock_credentials,
     )
     if error:
         return error

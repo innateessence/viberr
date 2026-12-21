@@ -4,7 +4,7 @@
 {% block heading %}
 <section class="page-heading">
   <div><h1>Project analysis</h1><p class="subtitle">Private analysis{% if run.analysis.project_name %} · {{ run.analysis.project_name }}{% endif %}</p></div>
-  <a class="button-filter" href="{% url 'runner_plan_history' %}">Back to History</a>
+  <a class="button-filter" href="{{ back_url }}">Back to {{ back_label }}</a>
 </section>
 {% endblock %}
 {% block content %}
@@ -24,7 +24,7 @@
     {% if run.cancellation_requested_at %}
       <p role="status">Cancellation requested. {% if run.cancellation_confirmed_at %}Termination confirmed.{% else %}Waiting for termination confirmation.{% endif %}</p>
     {% else %}
-      <form method="post" class="operator-action" action="{% url 'runner_operator_cancel' run.pk %}">{% csrf_token %}<label for="cancel-reason">Cancellation reason</label><input id="cancel-reason" name="reason" maxlength="2000" required value="Operator requested cancellation"><button class="button-filter" type="submit">Request cancellation</button></form>
+      <form method="post" class="operator-action" action="{% url 'runner_operator_cancel' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<label for="cancel-reason">Cancellation reason</label><input id="cancel-reason" name="reason" maxlength="2000" required value="Operator requested cancellation"><button class="button-filter" type="submit">Request cancellation</button></form>
     {% endif %}
   {% endif %}
 </section>

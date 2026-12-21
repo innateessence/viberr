@@ -7,6 +7,7 @@ from django.utils import timezone
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project
+from vibearr_runner.native_contract import delivery_record
 from work_queue.models import QueueItem
 from .models import Run, RunEvidence, RunnerHealth, RunnerIdentity
 
@@ -154,6 +155,55 @@ class OperationsUITests(TestCase):
             response, reverse("runner_operator_retry", args=[self.attempt.pk])
         )
         self.assertContains(response, 'name="csrfmiddlewaretoken"')
+
+    def test_publication_facts_distinguish_push_from_validated_pull(self):
+        workspace = {
+            "repository_id": 30,
+            "repository": "example/ui",
+            "branch": "vibearr/queue",
+            "base_branch": "main",
+            "base_revision": "a" * 40,
+            "tree_sha": "b" * 40,
+            "commit_sha": "c" * 40,
+        }
+        payload = delivery_record(
+            publication_id=str(uuid4()),
+            workspace_id=str(uuid4()),
+            workspace=workspace,
+            intent_ids=[str(uuid4())],
+            pushed_sha=workspace["commit_sha"],
+        )
+        detail = reverse("runner_plan_detail", args=[self.attempt.pk])
+        entry = RunEvidence.objects.create(
+            run=self.attempt,
+            operation_id=uuid4(),
+            kind="native_delivery",
+            payload=payload,
+        )
+        push = self.client.get(detail)
+        self.assertContains(push, "<summary>Branch push receipt</summary>")
+        self.assertContains(push, "Delivery is still in progress.")
+        self.assertNotContains(push, "Completion reporting pending.")
+        self.assertNotContains(push, "Pull request receipt")
+        pull = {
+            "repository_id": 30,
+            "number": 7,
+            "url": "https://github.com/example/ui/pull/7",
+            "base": workspace["base_branch"],
+            "head": workspace["branch"],
+            "head_sha": workspace["commit_sha"],
+        }
+        for fact, label in (
+            ({**pull, "repository_id": 31}, "Saved delivery evidence"),
+            (pull, "Pull request receipt"),
+        ):
+            with self.subTest(label=label):
+                RunEvidence.objects.filter(pk=entry.pk).update(
+                    payload={**payload, "pull_request": fact}
+                )
+                response = self.client.get(detail)
+                self.assertContains(response, f"<summary>{label}</summary>")
+                self.assertNotContains(response, "Branch push receipt")
 
     def test_operator_mutations_require_csrf(self):
         client = Client(enforce_csrf_checks=True)

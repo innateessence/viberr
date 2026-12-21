@@ -118,6 +118,72 @@ class OperationsBrowserTests(unittest.TestCase):
         )
         self.screenshot("queue-mobile.png")
 
+    def test_workspace_wait_reflows_and_attempt_returns_to_filters(self):
+        for width in (1024, 620, 390):
+            with self.subTest(width=width):
+                self.page.set_viewport_size({"width": width, "height": 844})
+                self.visit("/queue/?q=shortcuts&status=queued")
+                table = self.page.get_by_role("region", name="Work items table")
+                expect(
+                    table.get_by_text(
+                        "Waiting for the active task to finish.", exact=False
+                    )
+                ).to_be_visible()
+                self.assertEqual(
+                    table.evaluate("element => element.scrollWidth"),
+                    table.evaluate("element => element.clientWidth"),
+                )
+                table.get_by_role("link", name="Activity", exact=True).click()
+                expect(
+                    self.page.get_by_text("Waiting for required CI checks", exact=False)
+                ).to_be_visible()
+
+        self.visit("/queue/?q=Improve&priority=high&status=running")
+        filtered = self.page.url
+        self.page.locator(".item-details summary").focus()
+        self.page.keyboard.press("Enter")
+        self.page.get_by_role("link", name="View latest attempt and controls").click()
+        expect(
+            self.page.get_by_role("heading", name="Execution and delivery")
+        ).to_be_visible()
+        self.page.get_by_role("link", name="Back to Queue").click()
+        self.assertEqual(
+            parse_qs(urlparse(self.page.url).query), parse_qs(urlparse(filtered).query)
+        )
+
+    def test_workspace_findings_and_project_confirmation_keep_origin(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.visit("/projects/?search=example%2Fplayer&workflow=review")
+        filtered = self.page.url
+        self.page.get_by_role("link", name="Community player", exact=True).click()
+        self.page.get_by_text("Delete project", exact=True).click()
+        self.page.get_by_role("link", name="Review project deletion").click()
+        expect(
+            self.page.get_by_role("button", name="Delete project", exact=True)
+        ).to_be_visible()
+        self.page.get_by_role("link", name="Cancel", exact=True).click()
+        self.assertEqual(self.page.url, filtered)
+        self.page.get_by_role(
+            "link", name="1 active finding for Community player"
+        ).click()
+        findings = self.page.url
+        self.page.get_by_role("link", name="View in History").click()
+        expect(
+            self.page.get_by_role("heading", name="Evidence", exact=True)
+        ).to_be_visible()
+        self.page.get_by_role("link", name="Back to Findings").click()
+        self.assertEqual(self.page.url, findings)
+
+    def test_workspace_empty_status_can_return_to_all_work(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.visit("/queue/?status=closed")
+        expect(
+            self.page.get_by_role("heading", name="No matching work items.")
+        ).to_be_visible()
+        self.page.get_by_role("link", name="Show all work", exact=True).click()
+        self.assertEqual(urlparse(self.page.url).query, "")
+        expect(self.page.get_by_role("region", name="Work items table")).to_be_visible()
+
     def test_projects_home_links_to_pending_work_and_controls_monitoring(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.visit("/?search=example%2Fui")
@@ -298,7 +364,7 @@ class OperationsBrowserTests(unittest.TestCase):
         self.visit("/activity/")
         expect(self.page.locator(".run-card script")).to_have_count(0)
         self.page.get_by_role("link", name="Details, evidence and controls").click()
-        form = self.page.locator('form[action$="/cancel/"]')
+        form = self.page.locator('form[action*="/cancel/"]')
         expect(form.locator('input[name="csrfmiddlewaretoken"]')).not_to_have_value("")
         self.assertEqual(form.get_attribute("method"), "post")
         self.screenshot("run-detail-desktop.png")

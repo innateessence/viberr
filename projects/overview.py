@@ -10,6 +10,7 @@ from django.urls import reverse
 
 from runner_control.models import Run, RunEvidence
 from runner_control.plan_presentation import (
+    NO_ENABLED_RUNNER,
     analysis_queue_project_ids,
     gate_wait_reason,
     queued_gate_wait_reason,
@@ -597,9 +598,7 @@ def fill_overview(rows, projects):
         queue_wait = (
             "Waiting for the active task to finish."
             if Run.objects.filter(active_slot=1).exists()
-            else queued_gate_wait_reason(
-                no_runners="Native work is waiting for an enabled runner."
-            )
+            else queued_gate_wait_reason(no_runners=NO_ENABLED_RUNNER)
         )
     active = next(
         (runs[row.active_run_id] for row in rows if row.active_run_id in runs), None

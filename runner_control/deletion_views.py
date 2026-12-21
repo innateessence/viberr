@@ -9,6 +9,7 @@ from django.views.decorators.http import require_http_methods
 
 from credentials.models import Credential
 from projects.models import Project
+from vibearr_app.workspace_navigation import return_link
 from work_queue.models import QueueItem
 from work_queue.services import delete_queue_item
 
@@ -44,6 +45,11 @@ class ReplacementScheduleForm(forms.Form):
 def confirmation(
     request, *, kind, saved, cancel, description, action, blocker="", form=None
 ):
+    cancel_url = (
+        return_link(request, cancel)[0]
+        if cancel in ("project_list", "index")
+        else reverse(cancel)
+    )
     status = 200
     if request.method == "POST":
         status = 409
@@ -56,12 +62,12 @@ def confirmation(
                 blocker = " ".join(error.messages)
             else:
                 messages.success(request, f"{kind.capitalize()} deleted.")
-                return redirect(cancel)
+                return redirect(cancel_url)
     name = saved.title if isinstance(saved, QueueItem) else str(saved)
     context = {
         "kind": kind,
         "object_name": safe_label(name, f"{kind.capitalize()} #{saved.pk}"),
-        "cancel_url": reverse(cancel),
+        "cancel_url": cancel_url,
         "description": description,
         "blocker": blocker,
         "form": form,

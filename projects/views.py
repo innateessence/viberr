@@ -12,16 +12,23 @@ from django.urls import reverse
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from django.views.decorators.http import require_http_methods, require_POST
 
-from credentials.models import APISettings, Credential
-from runner_control.configuration import configuration_document, redact_fork_urls
+from credentials.models import APISettings
+from runner_control.configuration import (
+    configuration_document,
+    configuration_for_settings,
+    redact_fork_urls,
+)
 from runner_control.findings import active_findings
 from runner_control.plan_presentation import (
+    NO_ENABLED_RUNNER,
     form_presentation_error,
     present_configuration_payload,
+    present_workspace_payload,
 )
 from runner_control.services import json_digest
 from runner_control.settings_forms import ProjectRunnerSettingsForm
 from runner_control.settings_models import ProjectRunnerSettings, RunnerSettings
+from vibearr_app.workspace_navigation import return_link, return_query
 from work_queue.models import QueueItem
 
 from .api import project_fork_url
@@ -90,21 +97,13 @@ def present_project(project, configuration, configured):
 
 
 @sensitive_variables()
-def present_list_payload(payload):
-    credentials = Credential.all_objects.values_list("pk", flat=True).order_by()
-    return present_configuration_payload(
-        {"credentials": [{"id": pk} for pk in credentials]}, payload
-    )
-
-
-@sensitive_variables()
 def overview_display(projects, configuration, publications, search):
     configured = {entry["project_id"]: entry for entry in configuration["projects"]}
     values = [
         project_display_values(project, configured.get(project.pk, {}))
         for project in projects
     ]
-    data, error = present_list_payload(
+    data, error = present_workspace_payload(
         [
             search,
             *(
@@ -137,10 +136,12 @@ def project_forms_valid(form, runner_form):
     return project_valid and runner_valid and not form.errors
 
 
-def present_form_errors(form, runner_form, configuration):
+def present_form_errors(form, runner_form, configuration, *, lock_credentials=True):
     fields = [*form.errors.values(), *runner_form.errors.values()]
     errors = [str(error) for error in chain.from_iterable(fields)]
-    safe, error = present_configuration_payload(configuration, errors)
+    safe, error = present_configuration_payload(
+        configuration, errors, lock_credentials=lock_credentials
+    )
     return safe if safe is not None else []
 
 
@@ -193,15 +194,24 @@ def project_list(request):
         request.POST if request.method == "POST" else None, prefix="runner"
     )
     with transaction.atomic():
-        configuration = configuration_document()
-        if request.method == "POST" and project_forms_valid(form, runner_form):
-            project = form.save()
-            runner_form.save(project)
-            messages.success(request, "Project created. You can now add work to it.")
-            return redirect(route)
+        if request.method == "POST":
+            configuration = configuration_document()
+            if project_forms_valid(form, runner_form):
+                project = form.save()
+                runner_form.save(project)
+                messages.success(
+                    request, "Project created. You can now add work to it."
+                )
+                return redirect(route)
+        else:
+            saved = RunnerSettings.objects.filter(pk=1).first() or RunnerSettings(pk=1)
+            configuration = configuration_for_settings(saved, read_only=True)
+    lock_credentials = request.method == "POST"
     form_error = form_presentation_error(
-        form, configuration
-    ) or form_presentation_error(runner_form, configuration)
+        form, configuration, lock_credentials=lock_credentials
+    ) or form_presentation_error(
+        runner_form, configuration, lock_credentials=lock_credentials
+    )
     import_credential = import_credential_version()
     projects = list(overview_projects())
     publications = project_publications(projects)
@@ -215,7 +225,7 @@ def project_list(request):
         project.review_monitoring_enabled or project.analysis_monitoring_enabled
         for project in projects
     ):
-        for group in active_findings():
+        for group in active_findings(read_only=True, configuration=configuration):
             finding_counts[group["project_id"]] += len(group["findings"])
     rows = []
     for project, values in zip(projects, display_values, strict=True):
@@ -249,11 +259,14 @@ def project_list(request):
         rows.append(row)
     fill_overview(rows, projects)
     rows.sort(key=lambda row: (row.name.casefold(), row.pk))
+    filter_query = filters.query_string()
     context = {
         "form": form,
         "runner_form": runner_form,
         "projects": [row for row in rows if filters.includes(row)],
         "project_total": len(rows),
+        "monitoring_total": sum(row.monitored for row in rows),
+        "project_return_query": return_query("project_list", filter_query),
         "search": filters.search,
         "workflow": filters.workflow,
         "view": filters.view,
@@ -261,9 +274,14 @@ def project_list(request):
         "workflow_options": WORKFLOW_OPTIONS,
         "view_options": VIEW_OPTIONS,
         "queued_status": QueueItem.Status.QUEUED,
+        "no_enabled_runner": NO_ENABLED_RUNNER,
         "form_unavailable": form_error,
         "form_presentation_errors": (
-            present_form_errors(form, runner_form, configuration) if form_error else []
+            present_form_errors(
+                form, runner_form, configuration, lock_credentials=lock_credentials
+            )
+            if form_error
+            else []
         ),
     }
     response = render(request, "projects/index.html", context)
@@ -294,7 +312,7 @@ def set_monitoring(request, pk):
             )
     filters = ProjectFilters.from_query(request.POST)
     if filters.search:
-        search, _ = present_list_payload(filters.search)
+        search, _ = present_workspace_payload(filters.search)
         filters = replace(filters, search=search or "")
     url = reverse("project_list")
     query = filters.query_string()
@@ -305,6 +323,7 @@ def set_monitoring(request, pk):
 @sensitive_post_parameters("fork_url")
 def edit_project(request, pk):
     data = request.POST if request.method == "POST" else None
+    back_url, _, back_query = return_link(request, "project_list")
     with transaction.atomic():
         projects = locked_projects() if data is not None else Project.objects.all()
         project = get_object_or_404(projects, pk=pk)
@@ -323,7 +342,8 @@ def edit_project(request, pk):
                 request,
                 "This project edit is out of date. Review the current settings and submit your changes again.",
             )
-            return redirect("edit_project", pk=pk)
+            editor = reverse("edit_project", args=[pk])
+            return redirect(f"{editor}?{back_query}" if back_query else editor)
         form = ProjectForm(data, instance=project, current_checks=current_checks)
         saved = ProjectRunnerSettings.objects.filter(project=project).first()
         runner_form = ProjectRunnerSettingsForm(data, instance=saved, prefix="runner")
@@ -337,7 +357,7 @@ def edit_project(request, pk):
             form.save()
             runner_form.save(project)
             messages.success(request, "Project updated.")
-            return redirect("project_list")
+            return redirect(back_url)
         displayed_project = present_project(project, configuration, effective)
     safe, error = present_configuration_payload(
         configuration, effective, preserve_secret_versions=True
@@ -355,6 +375,8 @@ def edit_project(request, pk):
         "runner_form": runner_form,
         "edit_version": edit_version,
         "project": displayed_project,
+        "back_url": back_url,
+        "back_query": back_query,
         "form_unavailable": form_error,
         "form_presentation_errors": (
             present_form_errors(form, runner_form, configuration) if form_error else []
