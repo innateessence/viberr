@@ -84,11 +84,11 @@
           <span class="workspace-cell-label" aria-hidden="true">GitHub writes</span>
           {% if project.native_issue_work_available %}Pull requests if authorized{% else %}No automatic PRs{% endif %}
           {% if project.fix_issues and project.mode != 'observe' and not project.publish_prs %}
-          <span class="cell-note">Private fixes held</span>
+          <span class="cell-note">Private fixes in History</span>
           {% endif %}
           {% if project.fix_issues or not project.review_prs and not project.analyze_project %}
           <span class="cell-note">{{ project.checks_label }}</span>
-          <span class="cell-note">Limit of {{ project.max_open_prs }} open Vibearr PR{{ project.max_open_prs|pluralize }}</span>
+          <span class="cell-note">Limit of {{ project.max_open_prs }} open Vibearr PR{{ project.max_open_prs|pluralize }} when PR publication is enabled</span>
           {% endif %}
           {% if project.review_prs %}
           <span class="cell-note">{% if project.mode == 'observe' %}PR discovery only{% elif project.publish_reviews %}{% if project.monitored %}GitHub reviews if eligible{% else %}GitHub reviews paused{% endif %}{% else %}Private PR reviews{% endif %}</span>

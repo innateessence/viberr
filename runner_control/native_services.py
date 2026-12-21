@@ -29,6 +29,7 @@ from work_queue.services import (
 from .configuration import (
     authorize_project_access,
     configuration_document,
+    private_fix_errors,
     project_fork,
 )
 from .factory_native import intake_only
@@ -181,6 +182,12 @@ def validate_claimed_fork(run, fork):
 def authorize_fork(run, document=None):
     if run.configuration_snapshot.get("execution_kind") != "native":
         return
+    if run.configuration_snapshot.get("fix_intent") == "private":
+        if run.configuration_snapshot.get("fork") or run.configuration_snapshot.get(
+            "followup"
+        ):
+            raise RunConflict("Private fixes require an upstream checkout.")
+        return
     project = run.item.project
     if document is not None and any(
         entry["project_id"] == project.pk
@@ -231,7 +238,11 @@ def authorize_factory_models(snapshot, project):
         raise RunConflict("Factory enablement changed; retry explicitly.")
     if not frozen_enabled:
         return
-    if not project["structurally_valid"]:
+    if (
+        private_fix_errors(project)
+        if snapshot.get("fix_intent") == "private"
+        else project["errors"]
+    ):
         raise RunConflict("Current factory configuration is unavailable.")
     frozen_roles = snapshot["effective"]["factory"].get("roles", {})
     current_roles = current.get("roles", {})
@@ -258,7 +269,9 @@ def authorize(run, document=None):
     if not controls["enabled"] or controls["paused"]:
         raise RunConflict("Native execution is disabled or paused.")
     project = authorize_project_access(run, document, "native")
-    if project["errors"]:
+    private = run.configuration_snapshot.get("fix_intent") == "private"
+    errors = private_fix_errors(project) if private else project["errors"]
+    if errors:
         raise RunConflict("Native project configuration is unavailable.")
     if (
         project["project_id"] != run.configuration_snapshot["project_id"]
@@ -270,25 +283,24 @@ def authorize(run, document=None):
     authorize_fork(run)
     effective = run.configuration_snapshot["effective"]
     current = project["effective"]
-    for key in (
+    keys = [
         "implementation_backend",
         "implementation_model",
         "implementation_credential_id",
         "issue_credential_id",
-        "repository_credential_id",
-    ):
+    ]
+    if not private:
+        keys.append("repository_credential_id")
+    for key in keys:
         if current.get(key) != effective.get(key):
             raise RunConflict(
                 "Native account or credential selection changed; retry explicitly."
             )
     authorize_factory_models(run.configuration_snapshot, project)
     versions = {entry["id"]: entry for entry in document["credentials"]}
+    required = {effective[key] for key in keys if key.endswith("_credential_id")}
     for entry in run.configuration_snapshot["credential_references"]:
-        if entry["id"] not in {
-            effective["implementation_credential_id"],
-            effective["issue_credential_id"],
-            effective["repository_credential_id"],
-        }:
+        if entry["id"] not in required:
             continue
         actual = versions.get(entry["id"])
         if (
@@ -840,6 +852,7 @@ def passing_workspace_validation(run, ctx, workspace_id, workspace):
 
 @checked
 def pending_publication(run, operation_id):
+    require_publication_intent(run)
     authorize_fork(run)
     intent = saved(run, operation_id, "native_intent").payload
     if intent["kind"] != "delivery" or str(operation_id) in resolved(run)[1]:
@@ -853,6 +866,11 @@ def pending_publication(run, operation_id):
     workspace = workspace_fact(run, data["workspace_id"], ctx).payload
     validate_publication_workspace(run, data, ctx, workspace)
     return data
+
+
+def require_publication_intent(run):
+    if run.configuration_snapshot.get("fix_intent") == "private":
+        raise RunConflict("Private fixes cannot publish or reconcile publication.")
 
 
 def authorize_delivery(run, data):
@@ -874,6 +892,7 @@ def authorize_delivery(run, data):
 def authorize_pending_repository_grant(run, claim_token):
     if run.configuration_snapshot.get("execution_kind") != "native":
         return
+    require_publication_intent(run)
     followup = run.configuration_snapshot.get("followup")
     intents = list(run.evidence.filter(kind="native_intent", payload__kind="delivery"))
     if not intents and not followup:
@@ -997,6 +1016,8 @@ def validate_intent_binding(run, value, operation_id=None):
     ):
         raise RunConflict("Native dispatch exceeds its frozen policy/repair limit.")
     kind, data = value["kind"], value["data"]
+    if kind == "delivery":
+        require_publication_intent(run)
     followup = run.configuration_snapshot.get("followup")
     if followup and value["attempt"] != 0:
         raise RunConflict("A publication follow-up permits a single build attempt.")
@@ -1451,7 +1472,9 @@ def validate_termination_binding(run, value):
 
 
 def require_termination(run):
-    if not registered(run):
+    if run.configuration_snapshot.get("fix_intent") != "private" and not registered(
+        run
+    ):
         return
     for entry in run.evidence.filter(kind="native_termination").order_by("-pk"):
         try:
@@ -1488,6 +1511,17 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
     elif kind == "native_intent":
         from .factory_delivery import validate_delivery_policy
 
+        if run.configuration_snapshot.get("fix_intent") == "private" and (
+            timezone.now()
+            >= run.created_at
+            + timedelta(
+                seconds=run.configuration_snapshot["global"]["task_timeout_seconds"]
+            )
+            or run.evidence.filter(kind="native_termination").exists()
+        ):
+            raise RunConflict(
+                "Private fix dispatch ended before this intent was registered."
+            )
         validate_delivery_policy(run, value)
         authorize(run, document)
         validate_intent_binding(run, value, operation_id)
@@ -1500,7 +1534,12 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
         validate_workspace_binding(run, value)
     elif kind == "native_validation":
         validate_validation_binding(run, value)
+    elif kind == "native_private_fix":
+        from .private_fix_evidence import bind_private_fix
+
+        bind_private_fix(run, document, operation_id, value)
     elif kind == "native_delivery":
+        require_publication_intent(run)
         validate_delivery_binding(run, value)
     elif kind == "native_termination":
         validate_termination_binding(run, value)
@@ -1513,6 +1552,7 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
 def validate_delivery(run, value):
     from vibearr_runner.native_evidence import validate_native_evidence
 
+    require_publication_intent(run)
     validate_native_evidence(value)
     if (
         value["run_id"] != str(run.pk)

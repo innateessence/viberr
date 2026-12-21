@@ -122,24 +122,6 @@ class MergeGitHub(NativeGitHub):
             ) from None
 
     @observed
-    def base_sha(self, workspace):
-        path = quote(workspace["base_branch"], safe="")
-        raw = self.request(
-            "GET", f"/repos/{workspace['repository']}/git/ref/heads/{path}"
-        )
-        if (
-            raw.get("ref") != "refs/heads/" + workspace["base_branch"]
-            or raw.get("object", {}).get("type") != "commit"
-        ):
-            raise DeliveryError("Base branch identity is invalid.")
-        value = raw["object"].get("sha")
-        if not isinstance(value, str) or not re.fullmatch(
-            r"[0-9a-f]{40}|[0-9a-f]{64}", value
-        ):
-            raise DeliveryError("Base branch revision is invalid.")
-        return value
-
-    @observed
     def checks(self, workspace, pull_number, profile, *, upstream_owner_id=None):
         repository = workspace["repository"]
         head = workspace["commit_sha"]

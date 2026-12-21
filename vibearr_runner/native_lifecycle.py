@@ -4,6 +4,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+from subprocess import TimeoutExpired
 import time
 from uuid import uuid4
 
@@ -66,6 +67,7 @@ class NativeLifecycle:
         )
         self.state = None
         self.ready_projects = []
+        self.preview_secrets = set()
 
     def ready(self, configuration, state, *, dispatch_checkpoint):
         self.ready_projects = self.preflight.select(
@@ -137,6 +139,10 @@ class NativeLifecycle:
         return self.is_review or self.is_analysis
 
     @property
+    def private_fix(self):
+        return not self.read_only and self.snapshot.get("fix_intent") == "private"
+
+    @property
     def followup(self):
         if "followup" not in self.snapshot:
             return None
@@ -186,12 +192,16 @@ class NativeLifecycle:
         return profile
 
     def secret(self, purpose, *, reconciliation=False, completion=False):
+        if self.private_fix and (
+            purpose == "repository" or reconciliation or completion
+        ):
+            raise NativeFailure("Private fixes cannot request publication credentials.")
         if self.is_analysis and purpose != "implementation":
             raise NativeFailure(
                 "Project analysis grants only the selected implementation credential."
             )
         try:
-            return self.client.request(
+            grant = self.client.request(
                 "POST",
                 "/api/v1/runner/secrets/",
                 {
@@ -212,10 +222,44 @@ class NativeLifecycle:
             if reconciliation or completion:
                 raise ReconciliationRequired(reason) from None
             raise NativeFailure(reason) from None
+        if self.private_fix:
+            if purpose == "issue":
+                from .native_github import verified_source_grant
+
+                reference = self.snapshot["effective"].get("issue_credential_id")
+                pin = next(
+                    (
+                        entry
+                        for entry in self.snapshot["credential_references"]
+                        if entry["id"] == reference
+                    ),
+                    None,
+                )
+                if (
+                    not pin
+                    or type(pin.get("secret_version")) is not int
+                    or not verified_source_grant(
+                        grant,
+                        reference,
+                        "source-read-only",
+                        version=pin["secret_version"],
+                    )
+                ):
+                    raise NativeFailure(
+                        "Source grant differs from the frozen GitHub source reader."
+                    )
+            secret = grant["material"]["secret"]
+            if secret:
+                self.preview_secrets.add(secret)
+        return grant
 
     def refresh_source(self, mode, *, operation_id=None):
         from .native_reads import NativeReadWait
 
+        if self.private_fix and mode == "publication":
+            raise NativeFailure(
+                "Private fixes cannot request publication source authority."
+            )
         request = {"claim_token": self.token, "mode": mode}
         if operation_id is not None:
             request["operation_id"] = operation_id
@@ -312,7 +356,8 @@ class NativeLifecycle:
             raise ReconciliationRequired(
                 "Native metadata operation changed before acknowledgement."
             )
-        if not record["acknowledged"]:
+        acknowledge = not record["acknowledged"]
+        if acknowledge:
             response = self.metadata_request(
                 f"/api/v1/runner/runs/{self.run_id}/artifacts/",
                 {
@@ -331,11 +376,27 @@ class NativeLifecycle:
                 raise ReconciliationRequired(
                     "Native metadata acknowledgement differs from the frozen operation."
                 )
+        if kind == "native_intent":
+            intents = self.native.setdefault("intents", {})
+            identity = record["operation_id"]
+            if identity in intents and intents[identity] != payload:
+                raise ReconciliationRequired(
+                    "Acknowledged native intent differs from its journal binding."
+                )
+            acknowledge = acknowledge or identity not in intents
+            intents[identity] = payload
+        if acknowledge:
             record["acknowledged"] = True
             self.save()
         return record["operation_id"]
 
     def metadata_request(self, path, payload):
+        if self.private_fix and (
+            payload.get("kind") in {"native_delivery", "verified_delivery"}
+            or payload.get("kind") == "native_intent"
+            and payload.get("data", {}).get("kind") == "delivery"
+        ):
+            raise NativeFailure("Private fixes cannot register publication metadata.")
         durable = DurableClient(self.client, self.journal, self.state)
         try:
             return durable.request("POST", path, payload)
@@ -366,10 +427,55 @@ class NativeLifecycle:
             return response
 
     def intent(self, payload, key):
-        identity = self.artifact("native_intent", payload, key)
-        self.native.setdefault("intents", {})[identity] = payload
-        self.save()
-        return identity
+        return self.artifact("native_intent", payload, key)
+
+    def recover_private_intents(self, *, stopping):
+        request = self.state.get("request") or {}
+        body = request.get("payload", {})
+        if body.get("kind") != "native_intent":
+            request = {}
+        path = f"/api/v1/runner/runs/{self.run_id}/artifacts/"
+        for key, record in self.native.get("metadata", {}).items():
+            if record["kind"] != "native_intent":
+                continue
+            identity = record["operation_id"]
+            matching = request and body.get("operation_id") == identity
+            if matching:
+                if request["path"] != path or body != {
+                    "operation_id": identity,
+                    "claim_token": self.token,
+                    "kind": "native_intent",
+                    "data": record["payload"],
+                }:
+                    raise ReconciliationRequired(
+                        "Pending native intent differs from its journal binding."
+                    )
+                if stopping and request["status"] == "pending":
+                    # Cancellation and deadlines allow recovery of committed facts only.
+                    try:
+                        result = self.client.request(
+                            "GET",
+                            f"/api/v1/runner/runs/{self.run_id}/operations/{identity}/",
+                        )["response"]
+                    except NotFoundError:
+                        if record["acknowledged"] or identity in self.native.get(
+                            "intents", {}
+                        ):
+                            raise ReconciliationRequired(
+                                "Confirmed native intent is missing."
+                            )
+                        self.state["request"] = None
+                        self.save()
+                        request = {}
+                        continue
+                    request.update(status="received", response=result)
+                request = {}
+            if matching or record["acknowledged"]:
+                self.intent(record["payload"], key)
+        if request:
+            raise ReconciliationRequired(
+                "Pending native intent has no owned journal record."
+            )
 
     def context_binding(self):
         context = self.native["context"]
@@ -449,7 +555,12 @@ class NativeLifecycle:
     def checkpoint(
         self, *, force_source=False, publication_intent=None, active_prompt=False
     ):
+        if self.private_fix:
+            self.resource_inventory_exists()
         self.resources.bind(self.run_id, self.executor)
+        if self.private_fix and not self.native.get("resources_bound"):
+            self.native["resources_bound"] = True
+            self.save()
         self.resources.verify_dispatched(self.run_id, self.executor)
         allowed = (
             self.host.checkpoint(
@@ -687,6 +798,14 @@ class NativeLifecycle:
         )
         try:
             private_workflow = None
+            if self.private_fix:
+                self.resource_inventory_exists()
+                self.recover_private_intents(
+                    stopping=(
+                        bool(self.run["run"].get("cancellation_requested_at"))
+                        or utcnow() >= datetime.fromisoformat(self.native["deadline"])
+                    )
+                )
             if self.read_only:
                 identity = "analysis" if self.is_analysis else "review"
                 if identity not in self.snapshot or (
@@ -743,7 +862,9 @@ class NativeLifecycle:
                     return "wait"
                 raise NativeFailure("Native task wall-clock deadline expired.")
             self.check_prepared_prompt_deadline(stage)
-            if not self.checkpoint(active_prompt=active_prompt):
+            if not self.checkpoint(
+                active_prompt=active_prompt, force_source=stage == "finish_private_fix"
+            ):
                 return "wait"
             if stage == "context":
                 return self.context()
@@ -790,6 +911,7 @@ class NativeLifecycle:
             self.wait_status(str(exc))
             raise
         finally:
+            self.preview_secrets.clear()
             current_execution.reset(execution)
             current_tracker.reset(tracker)
 
@@ -810,7 +932,7 @@ class NativeLifecycle:
             pass
 
     def checkout_identity(self, github, repository, branch):
-        selection = self.snapshot.get("fork")
+        selection = None if self.private_fix else self.snapshot.get("fork")
         followup = self.followup
         identity, _ = github.repository(
             repository_id=repository["repository_id"],
@@ -901,8 +1023,12 @@ class NativeLifecycle:
         repository = source_response["repository"]
         from .native_github import NativeGitHub, fork_url
 
-        publication_token = self.secret("repository")["material"]["secret"]
         source_token = self.secret("issue")["material"]["secret"]
+        publication_token = (
+            source_token
+            if self.private_fix
+            else self.secret("repository")["material"]["secret"]
+        )
         github = NativeGitHub(publication_token, read_only=True, read=self.read)
         item = {**self.run["item"], "repository_url": repository["repository_url"]}
         identity, fork = self.checkout_identity(github, repository, item["branch_name"])
@@ -966,7 +1092,7 @@ class NativeLifecycle:
                     )
 
                 options = {"followup": prior, "fetch_followup": fetch_head}
-            elif fork is not None:
+            elif fork is not None or self.private_fix:
                 options["start_from_base"] = True
             workspace = manager.prepare(self.run_id, item, **options)
         finally:
@@ -1612,7 +1738,7 @@ class NativeLifecycle:
         if observed["state"] != "passed":
             return self.repair(observed)
         data["evidence"] = observed["validation"]
-        self.native["phase"] = "delivery"
+        self.native["phase"] = "finish_private_fix" if self.private_fix else "delivery"
         self.save()
         return "continue"
 
@@ -1658,6 +1784,121 @@ class NativeLifecycle:
 
         return NativeDelivery(self).step()
 
+    def finish_private_fix(self):
+        from .native_contract import sha
+        from .private_fix import KIND, OUTCOME, candidate_diff, operation_id, safe_diff
+
+        if not self.private_fix or self.followup or self.native.get("delivery"):
+            raise NativeFailure(
+                "Private completion requires a frozen nonpublishing fix."
+            )
+        binding = {
+            "schema_version": 1,
+            "workspace_id": self.native["workspace_id"],
+            "validation_id": self.native["validation"]["result_id"],
+            "context_id": self.native["context"]["id"],
+            "context_digest": self.native["context"]["digest"],
+        }
+        identity = str(operation_id(self.run_id))
+        prefix = f"/api/v1/runner/runs/{self.run_id}"
+        workspace = self.native["candidate"]["workspace"]
+        checkout = self.workspace().checkout
+        commit = workspace["commit_sha"]
+        base = self.native["context"]["document"]["repository"]["base_revision"]
+        sha(base, git=True)
+        sha(commit, git=True)
+        try:
+            verified = (
+                base == workspace["base_revision"]
+                and git(
+                    ["--no-replace-objects", "rev-parse", "--verify", "HEAD"], checkout
+                )
+                == commit
+                and git(
+                    [
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--verify",
+                        commit + "^{tree}",
+                    ],
+                    checkout,
+                )
+                == workspace["tree_sha"]
+                and git(["--no-replace-objects", "merge-base", base, commit], checkout)
+                == base
+            )
+        except TimeoutExpired:
+            raise NativeFailure(
+                "Timed out checking the local private candidate."
+            ) from None
+        if not verified:
+            raise NativeFailure(
+                "Private completion differs from the inspected validated candidate."
+            )
+        try:
+            response = self.client.request("GET", f"{prefix}/operations/{identity}/")[
+                "response"
+            ]
+        except NotFoundError:
+            diff, status = candidate_diff(checkout, base, commit)
+            control = (
+                self.token,
+                self.token.replace("-", ""),
+                getattr(self.client, "token", ""),
+                getattr(self.client, "controller_secret", ""),
+            )
+            if diff and not safe_diff(diff, (*self.preview_secrets, *control)):
+                diff, status = "", "withheld"
+            # The app redacts against stored credentials. Never journal the raw patch.
+            try:
+                response = self.client.request(
+                    "POST",
+                    f"{prefix}/artifacts/",
+                    {
+                        "operation_id": identity,
+                        "claim_token": self.token,
+                        "kind": KIND,
+                        "data": {**binding, "diff": diff, "diff_status": status},
+                    },
+                )
+            except APIError as exc:
+                if type(exc) is not APIError and not isinstance(exc, ConflictError):
+                    raise
+                raise NativeFailure(
+                    "Private fix evidence was rejected; stop and retry explicitly."
+                ) from None
+        evidence = response.get("evidence", {})
+        if (
+            evidence.get("operation_id") != identity
+            or evidence.get("kind") != KIND
+            or any(
+                evidence.get("data", {}).get(key) != value
+                for key, value in binding.items()
+            )
+        ):
+            raise ReconciliationRequired(
+                "Private fix evidence differs from the original candidate."
+            )
+        self.status("validation", validation_status="passed", force=True)
+        self.terminate()
+        try:
+            self.client.request(
+                "POST",
+                f"{prefix}/finish/",
+                {
+                    "claim_token": self.token,
+                    "status": "succeeded",
+                    "outcome": OUTCOME,
+                },
+            )
+        except APIError as exc:
+            if type(exc) is not APIError and not isinstance(exc, ConflictError):
+                raise
+            raise NativeFailure(
+                "Private fix authority or evidence changed before completion."
+            ) from None
+        return "reporting_pending"
+
     def finish_failure(self):
         remote = self.run["run"]
         if remote.get("cancellation_requested_at"):
@@ -1692,7 +1933,13 @@ class NativeLifecycle:
                     "termination_confirmed": True,
                 },
             )
-        url = (self.native.get("delivery", {}).get("pull_request") or {}).get("url", "")
+        url = (
+            ""
+            if self.private_fix
+            else (self.native.get("delivery", {}).get("pull_request") or {}).get(
+                "url", ""
+            )
+        )
         self.client.request(
             "POST",
             f"/api/v1/runner/runs/{self.run_id}/finish/",
@@ -1706,11 +1953,34 @@ class NativeLifecycle:
         )
         return "reporting_pending"
 
+    def resource_inventory_exists(self):
+        exists = self.resources.path(self.run_id).exists()
+        if (
+            self.private_fix
+            and not exists
+            and (
+                self.native.get("resources_bound")
+                or self.native["phase"] != "context"
+                or self.native.get("source_checked_at")
+                or self.native.get("clone")
+                or self.state.get("processes")
+            )
+        ):
+            raise ReconciliationRequired(
+                "Private fix resource inventory is missing after execution preparation."
+            )
+        return exists
+
     def stop_resources(self):
         if self.read_only:
             if not self.resources.path(self.run_id).exists():
                 return {"operations": [], "builds": []}
             return self.resources.reconcile(self.run_id, self.executor, stop=True)
+        if (
+            self.snapshot.get("fix_intent") == "private"
+            and not self.resource_inventory_exists()
+        ):
+            return {"operations": [], "builds": []}
         if self.native.get("factory") and (
             self.native["phase"] == "factory" or self.factory_enabled
         ):
@@ -1745,7 +2015,7 @@ class NativeLifecycle:
             if value["operation_id"] in expected
         ]
         publications = []
-        if not self.read_only:
+        if not (self.read_only or self.private_fix):
             from .native_delivery import NativeDelivery
 
             publications = NativeDelivery(self).reconcile_publications()

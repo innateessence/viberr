@@ -9,7 +9,7 @@ from vibearr_app.api import read_body, string_field
 
 from .api import bounded_data, response_data, run_response
 from .auth import runner_api_view, token_digest
-from .models import Run, RunnerIdentity
+from .models import Run, RunnerController, RunnerIdentity
 from .recovery_services import (
     record_cancellation_request,
     requested_cancellation_reason,
@@ -111,8 +111,15 @@ def operation_detail(request, run_id, operation_id):
     from .api import evidence_data
     from .plan_api import document_data, request_bearer
 
+    @transaction.atomic
     def operation():
         run = owned_run(request.runner_identity, run_id)
+        if (
+            run.configuration_snapshot.get("fix_intent") == "private"
+            and run.active_slot
+        ):
+            # Serialize a missing result with any in-flight intent write.
+            RunnerController.objects.select_for_update().get(pk=1)
         context = run.contexts.filter(operation_id=operation_id).first()
         if context:
             return JsonResponse(

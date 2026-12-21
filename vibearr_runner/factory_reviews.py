@@ -508,7 +508,11 @@ class FactoryReviewLoop:
             )
         self.state["current_decision"] = saved["id"]
         self.state["stage"] = "delivered-ready"
-        self.host.native["phase"] = "delivery"
+        self.host.native["phase"] = (
+            "finish_private_fix"
+            if self.host.snapshot.get("fix_intent") == "private"
+            else "delivery"
+        )
         self.host.save()
         return "continue"
 

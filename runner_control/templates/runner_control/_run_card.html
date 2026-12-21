@@ -1,11 +1,11 @@
 <article class="panel queue-item run-card">
   <div class="item-meta"><span class="status-pill status-{{ run.state }}">{{ run.get_state_display }}</span><span>{% if run.analysis.private and run.stage == 'review' %}Analysis{% else %}{{ run.get_stage_display }}{% endif %}</span></div>
   <h2><a href="{% url 'runner_plan_detail' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{{ run.item.title|default:"Empty queue" }}</a></h2>
-  <p class="item-project">{% if run.analysis.private %}Private analysis{% if run.analysis.project_name %} · {{ run.analysis.project_name }}{% endif %} · {% elif run.review.private %}Private review · {% endif %}{{ run.runner.name }} · Started {{ run.created_at|date:"M j, H:i T" }}</p>
+  <p class="item-project">{% if run.analysis.private %}Private analysis{% if run.analysis.project_name %} · {{ run.analysis.project_name }}{% endif %} · {% elif run.review.private %}Private review · {% elif run.private_fix_attempt %}Private fix · {% endif %}{{ run.runner.name }} · Started {{ run.created_at|date:"M j, H:i T" }}</p>
   {% if run.wait_reason %}<p class="notice notice-warning" role="status">Waiting: {{ run.wait_reason }}</p>{% endif %}
   {% if run.gate_wait_reason %}<p class="notice" role="status">Runner wait · {{ run.gate_wait_reason }}</p>{% endif %}
   <dl class="run-facts">
-    <div><dt>Outcome</dt><dd>{% if run.analysis.private %}{% include "runner_control/_analysis_outcome.html" %}{% elif run.review.private %}{% include "runner_control/_review_outcome.html" %}{% else %}{{ run.native_outcome|default:run.result_status|default:"In progress" }}{% endif %}</dd></div>
+    <div><dt>Outcome</dt><dd>{% if run.analysis.private %}{% include "runner_control/_analysis_outcome.html" %}{% elif run.review.private %}{% include "runner_control/_review_outcome.html" %}{% elif run.private_fix_attempt %}{% include "runner_control/_private_fix_outcome.html" %}{% else %}{{ run.native_outcome|default:run.result_status|default:"In progress" }}{% endif %}</dd></div>
     {% if not run.review.private and not run.analysis.private %}
     <div><dt>Validation</dt><dd>{{ run.native_status.validation_status|default:"Not reported" }}</dd></div>
     <div><dt>Repair attempts</dt><dd>{{ run.native_status.repair_count|default:0 }}</dd></div>

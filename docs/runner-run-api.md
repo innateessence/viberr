@@ -49,12 +49,40 @@ to change tools or permissions. New source needs new trusted validation/review
 evidence before native delivery can be marked ready.
 
 Native success requires protected actual execution/termination receipts, current
-source/export checks, registered worker profiles and qualified roles. Coding
+source/export checks, registered worker profiles and qualified roles. PR
 delivery requires verified Git/PR evidence. Client-supplied summaries,
 public/redacted display documents or agent-created URLs cannot grant success.
 Read complete paginated artifacts and
 original authenticated worker statuses for recovery, rather than treating a
 truncated inline history as complete evidence.
+
+## Private fixes
+
+New coding snapshots pin `fix_intent` to `private` or `publish`. Private projects
+and Contribute projects without PR permission pin private intent. The active
+claim can use the selected GitHub source-read and implementation grants.
+It has no publication grant, fork checkout or publication operation. Later
+permission changes cannot change the recorded intent.
+
+After intake, implementation, trusted checks and any required reviews, the
+supervisor builds a preview between the frozen base and the final inspected
+commit. It posts one `native_private_fix` artifact under the UUIDv5 derived
+from the run UUID and the name `native_private_fix`. The version 1 payload
+binds `context_id`, `context_digest`, `workspace_id` and the latest passing
+`validation_id`. The artifact accepts a UTF-8 `diff` of up to 16 KiB with
+`diff_status: "available"`. Binary, oversized, unsafe or unavailable
+previews use an empty diff and an omission status. The app withholds previews
+that contain known or recognizable credentials. Machine readbacks omit the
+preview body. Document retention removes this artifact after acknowledged
+completion.
+
+Send `status: "succeeded"` and `outcome: "fixed_privately"` to `finish/` with
+the active claim token and an empty result URL. The app verifies current
+authority, the saved candidate and checks, and confirmed resource termination
+before releasing the slot. Exact completion replays remain idempotent after
+the preview expires. A private completion has no publication receipt.
+An active private retry keeps the original claim until the supervisor reports
+termination, including when a checkout is still in progress.
 
 ## Private pull request reviews
 

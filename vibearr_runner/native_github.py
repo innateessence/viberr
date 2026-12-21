@@ -4,7 +4,7 @@ from urllib.parse import quote
 
 from .context import repository_path
 from .delivery import DeliveryError, DeliveryUnknown, GitHubDeliveryClient
-from .native_contract import NativeContractError, positive, validate_fork
+from .native_contract import NativeContractError, positive, sha, validate_fork
 from .workspaces import WorkspaceError, validate_branch
 
 
@@ -96,6 +96,23 @@ class NativeGitHub(GitHubDeliveryClient):
                 "Selected GitHub account lacks verified repository push access."
             )
         return identity, permissions
+
+    def base_sha(self, workspace):
+        path = quote(workspace["base_branch"], safe="")
+        raw = self.request(
+            "GET", f"/repos/{workspace['repository']}/git/ref/heads/{path}"
+        )
+        value = raw.get("object") if isinstance(raw, dict) else None
+        if (
+            not isinstance(value, dict)
+            or raw.get("ref") != "refs/heads/" + workspace["base_branch"]
+            or value.get("type") != "commit"
+        ):
+            raise DeliveryError("Base branch identity is invalid.")
+        try:
+            return sha(value.get("sha"), git=True)
+        except NativeContractError:
+            raise DeliveryError("Base branch revision is invalid.") from None
 
     def fork(
         self, selection, upstream, *, require_push=False, branch=None, exact_name=True
@@ -316,15 +333,57 @@ def native_pull(
     }
 
 
+def verified_source_grant(grant, reference, access_mode, *, version=None):
+    if not isinstance(grant, dict):
+        return False
+    selected = grant.get("credential")
+    material = grant.get("material")
+    return (
+        isinstance(selected, dict)
+        and isinstance(material, dict)
+        and isinstance(material.get("secret"), str)
+        and bool(material["secret"])
+        and type(reference) is int
+        and type(selected.get("id")) is int
+        and selected.get("id") == reference
+        and selected.get("provider") == "github"
+        and selected.get("kind") == "token"
+        and grant.get("access_mode") == access_mode
+        and type(selected.get("version")) is int
+        and selected["version"] > 0
+        and (version is None or selected["version"] == version)
+    )
+
+
 def preflight_repository(grant, project):
     github = NativeGitHub(grant["material"]["secret"], read_only=True)
     source_policy = project.get("source_policy", {})
-    selection = project.get("fork")
+    private = project.get("fix_intent") == "private"
+    selection = None if private else project.get("fork")
     repository, permissions = github.repository(
         repository_id=source_policy.get("repository_id"),
         repository_url=project["repository_url"],
         require_available=selection is not None,
     )
+    if private:
+        owner = source_policy.get("owner_id")
+        if owner is not None and repository["owner_id"] != owner:
+            raise DeliveryError(
+                "GitHub upstream owner changed before source qualification."
+            )
+        github.base_sha(
+            {
+                "repository": repository["repository"],
+                "base_branch": project.get("base_branch")
+                or repository["default_branch"],
+            }
+        )
+        return {
+            "repository": repository,
+            "read_verified": True,
+            "write_verified": False,
+            "reason": "Repository and base ref read verified for private implementation.",
+        }
     fork = None
     if selection is not None:
         owner = source_policy.get("owner_id")

@@ -25,6 +25,8 @@ def publication_facts():
             payload__delivery__mode="pull_request",
             payload__delivery__pull_request__number__isnull=False,
         ),
+        Q(run__configuration_snapshot__fix_intent__isnull=True)
+        | ~Q(run__configuration_snapshot__fix_intent="private"),
         run__configuration_snapshot__execution_kind="native",
     )
 

@@ -98,7 +98,7 @@ class ProjectAccessTests(TestCase):
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
 
-    def test_contribute_requires_a_confirmed_profile_and_explicit_pr_permission(self):
+    def test_publication_requires_a_confirmed_profile_and_explicit_pr_permission(self):
         self.project.mode = ProjectMode.CONTRIBUTE
         self.project.fix_issues = self.project.publish_prs = True
         self.project.save()
@@ -107,9 +107,33 @@ class ProjectAccessTests(TestCase):
         )
         self.assertIsNone(self.claim()["item"])
         approve_test_project(self.project, self.profile)
+        self.project.mode = ProjectMode.CONTRIBUTE
+        self.project.publish_prs = True
+        self.project.runner_approvals[str(self.profile.pk)]["publication"] = None
+        self.project.save()
         self.assertIsNone(self.claim()["item"])
         approve_test_project(self.project, self.profile, publish_prs=True)
-        self.assertEqual(self.claim()["item"]["id"], self.item.pk)
+        claim = self.claim()
+        self.assertEqual(claim["item"]["id"], self.item.pk)
+        self.assertEqual(
+            claim["run"]["configuration_snapshot"]["fix_intent"], "publish"
+        )
+
+    def test_contribute_without_pr_permission_claims_private_work(self):
+        self.profile.repository_credential = None
+        self.profile.save(update_fields=["repository_credential"])
+        approve_test_project(self.project, self.profile)
+        self.project.mode = ProjectMode.CONTRIBUTE
+        self.project.fix_issues = True
+        self.project.save()
+        claim = self.claim()
+        self.assertEqual(claim["item"]["id"], self.item.pk)
+        self.assertEqual(
+            claim["run"]["configuration_snapshot"]["fix_intent"], "private"
+        )
+        self.assertEqual(self.secret(claim, "implementation").status_code, 200)
+        self.assertEqual(self.secret(claim, "issue").status_code, 200)
+        self.assertEqual(self.secret(claim, "repository").status_code, 400)
 
     def test_same_verified_subscription_can_reconnect_with_existing_approval(self):
         approve_test_project(self.project, self.profile, publish_prs=True)

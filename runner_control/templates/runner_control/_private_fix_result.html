@@ -1,0 +1,32 @@
+<section class="panel plan-section" aria-labelledby="private-fix">
+  <h2 id="private-fix">Private fix</h2>
+  <p><span class="status-pill {% if run.result_status == 'succeeded' and not run.private_fix %}status-blocked{% else %}status-{{ run.result_status }}{% endif %}">{% include "runner_control/_private_fix_outcome.html" %}</span></p>
+  {% if run.private_fix %}
+  <dl class="run-facts private-fix-revisions">
+    <div><dt>Candidate commit</dt><dd>{% if run.private_fix.workspace %}<code>{{ run.private_fix.workspace.commit_sha }}</code>{% else %}Unavailable{% endif %}</dd></div>
+    <div><dt>Base commit</dt><dd>{% if run.private_fix.workspace %}<code>{{ run.private_fix.workspace.base_revision }}</code>{% else %}Unavailable{% endif %}</dd></div>
+  </dl>
+  <h3>Trusted checks</h3>
+  {% if run.private_fix.checks %}
+  <ul class="private-fix-checks" role="list">{% for check in run.private_fix.checks %}<li><code>{{ check.id }}</code> <span class="status-pill {% if check.exit_code == 0 %}status-succeeded{% else %}status-failed{% endif %}">{% if check.exit_code == 0 %}Passed{% else %}Failed · exit {{ check.exit_code }}{% endif %}</span></li>{% endfor %}</ul>
+  {% else %}
+  <p>Candidate check evidence is unavailable.</p>
+  {% endif %}
+  <h3 id="private-fix-diff">Redacted diff</h3>
+  {% if run.private_fix.diff_status == 'available' %}
+  <pre class="private-fix-diff" role="region" aria-labelledby="private-fix-diff" tabindex="0"><code>{{ run.private_fix.diff }}</code></pre>
+  {% elif run.private_fix.diff_status == 'expired' %}
+  <p>This diff expired under artifact retention.</p>
+  {% elif run.private_fix.diff_status == 'binary' %}
+  <p>This candidate contains binary changes. History can display text diffs.</p>
+  {% elif run.private_fix.diff_status == 'oversize' %}
+  <p>This diff exceeds the size limit for History.</p>
+  {% elif run.private_fix.diff_status == 'withheld' %}
+  <p>This diff was withheld by redaction.</p>
+  {% else %}
+  <p>Candidate diff evidence is unavailable.</p>
+  {% endif %}
+  {% elif run.state != 'active' %}
+  <p>A completed private candidate is unavailable for this attempt.</p>
+  {% endif %}
+</section>

@@ -31,6 +31,8 @@ from .factory_delivery import (
 
 class NativeDelivery:
     def __init__(self, lifecycle):
+        if getattr(lifecycle, "snapshot", {}).get("fix_intent") == "private":
+            raise DeliveryError("Private fixes cannot enter the publication lifecycle.")
         self.host = lifecycle
         self.native = lifecycle.native
         self.data = self.native.setdefault("delivery", {})

@@ -4,17 +4,18 @@
 {% block history_current %} aria-current="page"{% endblock %}
 {% block heading %}<section class="page-heading"><div><h1>{{ run.item.title|default:"Runner attempt" }}</h1><p class="subtitle">{{ run.runner.name }} · {{ run.get_state_display }} · {{ run.get_stage_display }}</p></div><a class="button-filter" href="{{ back_url }}">Back to {{ back_label }}</a></section>{% endblock %}
 {% block content %}
-<nav class="inline-actions attempt-sections" aria-label="Run sections"><a href="#execution">Execution</a><a href="#role-evidence-heading">Role evidence</a><a href="#run-evidence">Run evidence</a><a href="#recovery">Recovery</a><a href="#frozen-task">Frozen task</a><a href="{% url 'runner_system' %}">Health diagnostics</a></nav>
-<section class="panel plan-section"><h2 id="execution">Execution and delivery</h2>
+<nav class="inline-actions attempt-sections" aria-label="Run sections">{% if run.private_fix_attempt %}<a href="#private-fix">Private fix</a>{% endif %}<a href="#execution">Execution</a><a href="#role-evidence-heading">Role evidence</a><a href="#run-evidence">Run evidence</a><a href="#recovery">Recovery</a><a href="#frozen-task">Frozen task</a><a href="{% url 'runner_system' %}">Health diagnostics</a></nav>
+{% if run.private_fix_attempt %}{% include "runner_control/_private_fix_result.html" %}{% endif %}
+<section class="panel plan-section"><h2 id="execution">Execution{% if not run.private_fix_attempt %} and delivery{% endif %}</h2>
 <p>Started {{ run.created_at }}{% if run.finished_at %} · Finished {{ run.finished_at }}{% endif %}</p>
-<p>{{ run.result_status|default:"In progress" }}</p>
+{% if not run.private_fix_attempt %}<p>{{ run.result_status|default:"In progress" }}</p>{% endif %}
 {% if run.wait_reason %}<p role="status">Waiting: {{ run.wait_reason }}</p>{% endif %}
 {% if native_run %}
-<p>Native session · {{ run.native_outcome|default:"In progress" }} · Validation {{ run.native_status.validation_status|default:"not started" }} · Repairs {{ run.native_status.repair_count|default:0 }} / 2</p>
+<p>Native session · {% if not run.private_fix_attempt %}{{ run.native_outcome|default:"In progress" }} · Validation {{ run.native_status.validation_status|default:"not started" }} · {% endif %}Repairs {{ run.native_status.repair_count|default:0 }} / 2</p>
 {% if run.heartbeat_at %}<p>Last heartbeat <time datetime="{{ run.heartbeat_at|date:'c' }}">{{ run.heartbeat_at }}</time></p>{% endif %}
 {% if run.native_status.session_id %}<p>Session <code>{{ run.native_status.session_id }}</code></p>{% endif %}
 {% if run.native_status.detail %}<details><summary>Latest reported activity</summary><pre>{{ run.native_status.detail }}</pre></details>{% endif %}
-{% if run.retry_requested_at %}<p role="status">Retry requested {{ run.retry_requested_at }}. The current claim remains owned until native work and publication outcomes are reconciled.</p>{% endif %}
+{% if run.retry_requested_at %}<p role="status">Retry requested {{ run.retry_requested_at }}. The current claim remains owned until {% if run.private_fix_attempt %}the runner resolves the active work{% else %}native work and publication outcomes are reconciled{% endif %}.</p>{% endif %}
 {% endif %}
 {% if run.error_summary %}<pre role="status">{{ run.error_summary }}</pre>{% endif %}
 {% if delivery %}

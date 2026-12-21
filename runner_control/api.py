@@ -5,6 +5,7 @@ from django.http import JsonResponse
 from django.views.decorators.debug import sensitive_variables
 
 from vibearr_app.api import read_body, string_field
+from vibearr_runner.private_fix import KIND as PRIVATE_FIX
 from work_queue.api import item_data
 from work_queue.github import GitHubAPIError
 
@@ -26,11 +27,20 @@ from .services import (
 
 
 def evidence_data(evidence):
+    payload = evidence.payload
+    if evidence.kind == PRIVATE_FIX:
+        from vibearr_runner.private_fix import BINDING_FIELDS
+
+        payload = {
+            key: payload[key]
+            for key in BINDING_FIELDS | {"diff_status"}
+            if key in payload
+        }
     return {
         "id": evidence.pk,
         "operation_id": str(evidence.operation_id),
         "kind": evidence.kind,
-        "data": evidence.payload,
+        "data": payload,
         "created_at": evidence.created_at.isoformat(),
     }
 
@@ -243,6 +253,11 @@ def bounded_data(request, fields):
         bearer,
         request.headers.get("X-Vibearr-Controller-Secret", ""),
     ]
+    if data.get("kind") == PRIVATE_FIX:
+        from .native_services import checked
+        from .private_fix_evidence import sanitize_preview
+
+        data["data"] = checked(sanitize_preview)(payload, control_secrets=secrets)
     for field in ("review_report", "analysis_report"):
         if field not in data:
             continue

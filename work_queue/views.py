@@ -70,8 +70,8 @@ def queue_access_wait(
         return f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Code Runners."
     if workflow == "analysis":
         return "Check the model and GitHub read access in Code Runners."
-    if not item.project.publish_prs:
-        return "Private fixes are waiting for private implementation support."
+    if item.project.mode != ProjectMode.CONTRIBUTE or not item.project.publish_prs:
+        return "Check the implementation model, supported checks and GitHub read access in Code Runners."
     return "Check Code Runners and GitHub publication access in Projects."
 
 
@@ -208,6 +208,9 @@ class Index(ListView):
         )
         items = items.annotate(
             latest_run_id=Subquery(latest_run.values("pk")[:1]),
+            latest_fix_intent=Subquery(
+                latest_run.values("configuration_snapshot__fix_intent")[:1]
+            ),
             latest_followup=Subquery(
                 latest_run.values("configuration_snapshot__followup")[:1]
             ),
@@ -275,6 +278,15 @@ class Index(ListView):
                 or (
                     UNSUPPORTED_CHECKS_MESSAGE
                     if item.project.validation_profile == ValidationChecks.UNSUPPORTED
+                    else ""
+                )
+                or (
+                    "Pull request repairs require GitHub pull request publication."
+                    if item.followup
+                    and (
+                        item.project.mode != ProjectMode.CONTRIBUTE
+                        or not item.project.publish_prs
+                    )
                     else ""
                 )
                 or queue_access_wait(item, "native", project_access)
