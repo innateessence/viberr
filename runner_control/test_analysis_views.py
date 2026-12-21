@@ -315,7 +315,7 @@ class AnalysisViewsTests(TestCase):
         self.assertContains(
             self.client.get(reverse("runner_plan_history")), "Private analysis"
         )
-        response = self.client.get(reverse("home"))
+        response = self.client.get(reverse("project_list"))
         self.assertContains(response, "1 active finding for Weather station")
         self.assertContains(response, 'name="analyze_project"')
         self.assertContains(response, 'name="file_issues"')
@@ -466,7 +466,7 @@ class AnalysisViewsTests(TestCase):
             response, "Project analysis requires the Python 3.12 unittest checks."
         )
         self.assertNotContains(response, reverse("delete_item", args=[self.item.pk]))
-        summary = self.client.get(reverse("home"))
+        summary = self.client.get(reverse("project_list"))
         self.assertContains(
             summary, "Select Python 3.12 unittest checks to run analysis."
         )
@@ -478,7 +478,7 @@ class AnalysisViewsTests(TestCase):
         project = Project.objects.get(pk=self.project.pk)
         project.monitored = False
         project.save(update_fields=["monitored"])
-        home = reverse("home")
+        home = reverse("project_list")
         paused = self.client.get(home)
         message = "Waiting for a successful scheduled base branch sync."
         self.assertNotContains(paused, message)

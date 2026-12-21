@@ -125,7 +125,7 @@ class FindingViewTests(TestCase):
         )
         label = "Audio Player [redacted] [redacted]"
 
-        projects = self.client.get(reverse("home"))
+        projects = self.client.get(reverse("project_list"))
         self.assertContains(projects, f'href="{self.filtered_url}"')
         self.assertContains(projects, f'aria-label="1 active finding for {label}"')
         unfiltered = self.client.get(self.url)
@@ -161,7 +161,7 @@ class FindingViewTests(TestCase):
         )
 
         label = "Audio Player [redacted]"
-        projects = self.client.get(reverse("home"))
+        projects = self.client.get(reverse("project_list"))
         self.assertContains(projects, f'aria-label="1 active finding for {label}"')
         self.assertNotContains(projects, secret)
         for value in (other.pk, "invalid"):
@@ -189,7 +189,7 @@ class FindingViewTests(TestCase):
         )
         completed_review(self.project, self.runner, pull(), [finding()])
 
-        response = self.client.get(reverse("home"))
+        response = self.client.get(reverse("project_list"))
         self.assertContains(response, self.project.repository_url)
         self.assertContains(response, self.project.name)
         Credential.objects.filter(pk=credential.pk).update(encrypted_payload="invalid")
@@ -197,7 +197,7 @@ class FindingViewTests(TestCase):
         response = self.client.get(self.filtered_url)
         self.assertContains(response, f"<h2>Project #{self.project.pk}</h2>")
         self.assertContains(response, "Empty input triggers a crash.")
-        response = self.client.get(reverse("home"))
+        response = self.client.get(reverse("project_list"))
         self.assertContains(
             response, f"1 active finding for Project #{self.project.pk}"
         )

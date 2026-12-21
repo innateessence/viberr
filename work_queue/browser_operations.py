@@ -149,10 +149,58 @@ class OperationsBrowserTests(unittest.TestCase):
         ).to_be_visible()
         self.page.get_by_role("link", name="Vibearr home").click()
         self.assertEqual(urlparse(self.page.url).path, "/")
+        expect(
+            self.page.get_by_role("heading", name="Dashboard", level=1)
+        ).to_be_visible()
+
+    def test_dashboard_period_links_and_responsive_layout(self):
+        self.visit("/")
+        expect(
+            self.page.get_by_role("heading", name="Dashboard", level=1)
+        ).to_be_visible()
+        period = self.page.get_by_role("navigation", name="Contribution period")
+        expect(period.get_by_role("link", name="24 hours")).to_have_attribute(
+            "aria-current", "true"
+        )
+        expect(self.page.get_by_role("link", name="Opened PR #7")).to_have_attribute(
+            "href", "https://github.com/example/ui/pull/7"
+        )
+        work = self.page.get_by_text("Improve queue navigation", exact=True)
+        expect(work).to_be_visible()
+        period.get_by_role("link", name="7 days").click()
+        expect(period.get_by_role("link", name="7 days")).to_have_attribute(
+            "aria-current", "true"
+        )
+        self.assertEqual(parse_qs(urlparse(self.page.url).query), {"period": ["7d"]})
+        expect(work).to_be_visible()
+        for width in (1024, 390, 320):
+            with self.subTest(width=width):
+                self.page.set_viewport_size({"width": width, "height": 844})
+                self.assertLessEqual(
+                    self.page.evaluate("document.documentElement.scrollWidth"), width
+                )
+                expect(
+                    self.page.get_by_role("heading", name="Needs attention")
+                ).to_be_visible()
+                expect(
+                    self.page.get_by_role("heading", name="Contributions")
+                ).to_be_visible()
+        run = self.page.get_by_role("link", name="View run", exact=True)
+        run.focus()
+        attention = self.page.get_by_role("region", name="Needs attention")
+        for link in attention.get_by_role("link").all():
+            self.page.keyboard.press("Tab")
+            expect(link).to_be_focused()
+        self.page.keyboard.press("Tab")
+        expect(period.get_by_role("link", name="24 hours")).to_be_focused()
+        run.click()
+        expect(
+            self.page.get_by_role("heading", name="Improve queue navigation")
+        ).to_be_visible()
 
     def test_projects_overview_filters_and_opens_findings_and_history(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
-        self.visit("/")
+        self.visit("/projects/")
         search = self.page.get_by_label("Search projects")
         workflow = self.page.get_by_label("Workflow", exact=True)
         state = self.page.get_by_label("State", exact=True)
@@ -226,7 +274,7 @@ class OperationsBrowserTests(unittest.TestCase):
 
     def test_private_review_shows_read_only_history_on_mobile(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
-        self.visit("/")
+        self.visit("/projects/")
         row = self.page.get_by_role("row").filter(has_text="Community player")
         expect(row.get_by_text("Review PRs on", exact=True)).to_be_visible()
         expect(row.get_by_text("Private PR reviews", exact=True)).to_be_visible()
@@ -259,7 +307,8 @@ class OperationsBrowserTests(unittest.TestCase):
         self.visit("/")
         nav = self.page.get_by_role("navigation", name="Main navigation")
         paths = {
-            "Projects": "/",
+            "Dashboard": "/",
+            "Projects": "/projects/",
             "Queue": "/queue/",
             "Activity": "/activity/",
             "Findings": "/findings/",
@@ -276,7 +325,6 @@ class OperationsBrowserTests(unittest.TestCase):
             [name.strip() for name in nav.get_by_role("link").all_text_contents()],
             list(paths),
         )
-        self.screenshot("projects-desktop.png")
         self.page.keyboard.press("Tab")
         skip = self.page.get_by_role("link", name="Skip to content")
         expect(skip).to_be_focused()
@@ -288,10 +336,10 @@ class OperationsBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Tab")
         expect(self.page.get_by_role("link", name="Vibearr home")).to_be_focused()
         self.page.keyboard.press("Tab")
-        projects = nav.get_by_role("link", name="Projects", exact=True)
-        expect(projects).to_be_focused()
+        dashboard = nav.get_by_role("link", name="Dashboard", exact=True)
+        expect(dashboard).to_be_focused()
         self.assertEqual(
-            projects.evaluate("element => getComputedStyle(element).outlineStyle"),
+            dashboard.evaluate("element => getComputedStyle(element).outlineStyle"),
             "solid",
         )
         for name, path in paths.items():
@@ -309,10 +357,12 @@ class OperationsBrowserTests(unittest.TestCase):
                 )
                 if name == "Code Runners":
                     self.screenshot("code-runners-desktop.png")
+                if name == "Projects":
+                    self.screenshot("projects-desktop.png")
 
     def test_mobile_menu_keyboard_focus_and_resizing(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
-        self.visit("/")
+        self.visit("/projects/")
         self.screenshot("projects-mobile.png")
         nav = self.page.get_by_role("navigation", name="Main navigation")
         menu = self.page.locator(".app-navigation > summary")
@@ -327,13 +377,13 @@ class OperationsBrowserTests(unittest.TestCase):
         expect(nav).to_be_visible()
         self.screenshot("navigation-mobile.png", full_page=False)
         self.page.keyboard.press("Tab")
-        expect(nav.get_by_role("link", name="Projects")).to_be_focused()
+        expect(nav.get_by_role("link", name="Dashboard")).to_be_focused()
         self.page.keyboard.press("Escape")
         expect(nav).to_be_hidden()
         expect(menu).to_be_focused()
         self.page.keyboard.press("Space")
         connections = nav.get_by_role("link", name="Connections")
-        for _ in range(6):
+        for _ in range(7):
             self.page.keyboard.press("Tab")
         expect(connections).to_be_focused()
         self.page.keyboard.press("Enter")
@@ -397,7 +447,7 @@ class OperationsBrowserTests(unittest.TestCase):
         )
         self.addCleanup(context.close)
         page = context.new_page()
-        page.goto(self.base_url + "/")
+        page.goto(self.base_url + "/projects/")
         title = page.locator(".project-name .cell-title").first
         title.evaluate("(element, name) => { element.textContent = name; }", "R" * 200)
         self.assertGreater(title.bounding_box()["height"], 20)

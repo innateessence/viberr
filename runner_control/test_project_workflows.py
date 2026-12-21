@@ -254,7 +254,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
         )
 
     def rows(self, **filters):
-        response = self.client.get(reverse("home"), filters)
+        response = self.client.get(reverse("project_list"), filters)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["project_total"], 10)
         self.assertNotContains(response, PUBLICATION_TOKEN)
@@ -267,7 +267,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             reverse("set_monitoring", args=[row.pk]),
             {"monitored": "off", "edit_version": row.edit_version},
         )
-        self.assertRedirects(response, reverse("home"))
+        self.assertRedirects(response, reverse("project_list"))
         self.pausing_review.refresh_from_db()
         self.assertFalse(self.pausing_review.monitored)
 

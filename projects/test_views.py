@@ -45,7 +45,7 @@ class ProjectViewTests(TestCase):
         )
 
     def monitoring_data(self, project, state):
-        rows = self.client.get("/").context["projects"]
+        rows = self.client.get(self.url).context["projects"]
         row = next(row for row in rows if row.pk == project.pk)
         return {"monitored": state, "edit_version": row.edit_version}
 
@@ -316,11 +316,12 @@ class ProjectViewTests(TestCase):
         )
         self.assertContains(response, "No supported checks selected for this project.")
 
-    def test_home_serves_projects_directly_and_can_create_a_project(self):
+    def test_legacy_home_post_can_create_a_project(self):
         response = self.client.get("/")
-        self.assertTemplateUsed(response, "projects/index.html")
+        self.assertTemplateUsed(response, "projects/dashboard.html")
         self.assertContains(response, 'class="brand" href="/"')
         self.assertContains(response, 'href="/" aria-current="page"')
+        self.assertContains(response, 'href="/projects/"')
         self.assertContains(response, 'href="/queue/"')
         response = self.client.post("/", self.data, follow=True)
         self.assertRedirects(response, "/")
@@ -329,6 +330,16 @@ class ProjectViewTests(TestCase):
         queue = self.client.get("/queue/")
         self.assertTemplateUsed(queue, "work_queue/index.html")
         self.assertContains(queue, 'href="/queue/" aria-current="page"')
+
+    def test_home_preserves_legacy_project_bookmarks(self):
+        query = "search=nightly&workflow=fix&view=paused&theme=light"
+        self.assertRedirects(self.client.get(f"/?{query}"), f"/projects/?{query}")
+        self.assertRedirects(
+            self.client.get("/?search=test&q=queue"), "/queue/?q=queue"
+        )
+        response = self.client.post("/", {})
+        self.assertTemplateUsed(response, "projects/index.html")
+        self.assertIn("name", response.context["form"].errors)
 
     def test_home_preserves_legacy_queue_bookmarks(self):
         for key in ("q", "status", "project", "priority"):
@@ -343,12 +354,14 @@ class ProjectViewTests(TestCase):
         self.assertEqual(response.context["priority"], "high")
         self.assertEqual(response.context["status"], "queued")
 
-    def test_theme_only_and_projects_alias_still_serve_projects_directly(self):
-        for path in ("/?theme=light", "/projects/?status=queued&theme=dark"):
-            with self.subTest(path=path):
-                response = self.client.get(path)
-                self.assertEqual(response.status_code, 200)
-                self.assertTemplateUsed(response, "projects/index.html")
+    def test_obsolete_theme_parameter_keeps_each_page(self):
+        self.assertTemplateUsed(
+            self.client.get("/?theme=light"), "projects/dashboard.html"
+        )
+        self.assertTemplateUsed(
+            self.client.get("/projects/?status=queued&theme=dark"),
+            "projects/index.html",
+        )
 
     def test_base_branch_is_optional(self):
         del self.data["base_branch"]
@@ -687,7 +700,7 @@ class ProjectViewTests(TestCase):
         Project.objects.filter(pk=project.pk).update(
             sync_error="GitHub import secret private-token"
         )
-        response = self.client.get("/")
+        response = self.client.get(self.url)
         self.assertContains(
             response,
             "GitHub issue sync failed. Check issue import access and retry from Queue.",
@@ -747,7 +760,7 @@ class ProjectViewTests(TestCase):
         enqueue_item(project=other, title="Unrelated work")
 
         with CaptureQueriesContext(connection) as queries:
-            response = self.client.get("/")
+            response = self.client.get(self.url)
         queue_queries = [
             query["sql"]
             for query in queries
@@ -798,7 +811,7 @@ class ProjectViewTests(TestCase):
         url = reverse("set_monitoring", args=[project.pk])
         self.assertIsNone(project.enabled_at)
         self.assertRedirects(
-            self.client.post(url, self.monitoring_data(project, "on")), "/"
+            self.client.post(url, self.monitoring_data(project, "on")), self.url
         )
         project.refresh_from_db()
         enabled_at = project.enabled_at
@@ -815,7 +828,7 @@ class ProjectViewTests(TestCase):
         response = self.client.post(
             url, self.monitoring_data(project, "off"), follow=True
         )
-        self.assertRedirects(response, "/")
+        self.assertRedirects(response, self.url)
         project.refresh_from_db()
         self.assertFalse(project.monitored)
         self.assertTrue(project.fix_issues)
@@ -829,7 +842,7 @@ class ProjectViewTests(TestCase):
         self.assertContains(response, "Monitoring paused.")
 
         self.assertRedirects(
-            self.client.post(url, self.monitoring_data(project, "on")), "/"
+            self.client.post(url, self.monitoring_data(project, "on")), self.url
         )
         project.refresh_from_db()
         self.assertTrue(project.issue_monitoring_enabled)
@@ -909,7 +922,7 @@ class ProjectViewTests(TestCase):
                 response = self.client.post(url, {**data, "monitored": invalid})
                 self.assertEqual(response.status_code, 400)
         response = self.client.post(url, {"monitored": "on"}, follow=True)
-        self.assertRedirects(response, "/")
+        self.assertRedirects(response, self.url)
         self.assertContains(response, "This monitoring change is out of date.")
         project.refresh_from_db()
         self.assertFalse(project.monitored)
@@ -1145,7 +1158,7 @@ class ProjectViewTests(TestCase):
         pause_data = self.monitoring_data(project, "off")
         self.assertRedirects(
             self.client.post(reverse("set_monitoring", args=[project.pk]), pause_data),
-            "/",
+            self.url,
         )
         project.refresh_from_db()
         self.assertTrue(project.review_prs)

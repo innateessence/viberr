@@ -108,7 +108,7 @@ def _read_only_queue_project_ids(source, dispatch_key):
     return {
         project["project_id"]
         for saved in settings
-        for project in configuration_for_settings(saved)["projects"]
+        for project in configuration_for_settings(saved, read_only=True)["projects"]
         if project[dispatch_key]
     }
 
@@ -236,6 +236,7 @@ def present_configuration_payload(
     runs=(),
     secrets=(),
     preserve_secret_versions=False,
+    lock_credentials=True,
 ):
     references = configuration_credential_ids(configuration)
     selected_runs = [run] if run is not None else []
@@ -250,7 +251,10 @@ def present_configuration_payload(
             )
     try:
         safe = redact_selected_payload(
-            references, payload, preserve_secret_versions=preserve_secret_versions
+            references,
+            payload,
+            preserve_secret_versions=preserve_secret_versions,
+            lock=lock_credentials,
         )
         return (
             redact_payload(

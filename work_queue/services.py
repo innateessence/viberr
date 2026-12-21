@@ -438,7 +438,7 @@ def issue_source_wait_reason(item):
     return ""
 
 
-def source_wait_reason(item, *, check_issue_work=None, run=None):
+def source_wait_reason(item, *, check_issue_work=None, run=None, lock_followup=False):
     if item.deleted_at or item.project.deleted_at:
         return "This work item or project was deleted."
     if item.source == QueueItem.Source.PULL:
@@ -451,7 +451,7 @@ def source_wait_reason(item, *, check_issue_work=None, run=None):
         if item.followup:
             from runner_control.followup_services import followup_wait_reason
 
-            reason = followup_wait_reason(item)
+            reason = followup_wait_reason(item, lock=lock_followup)
             if reason:
                 return reason
             followup = item.followup
@@ -1156,8 +1156,12 @@ def claim_item(
     ):
         return None
     now = timezone.now()
+    # The claim rechecks follow-up authority under the settings lock before
+    # applying any own-PR capacity exemption.
     reason = (
-        analysis_wait_reason(item, now=now) if analysis else source_wait_reason(item)
+        analysis_wait_reason(item, now=now)
+        if analysis
+        else source_wait_reason(item, lock_followup=native and bool(item.followup))
     )
     if reason:
         return None

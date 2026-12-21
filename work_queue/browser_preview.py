@@ -63,7 +63,7 @@ def main():
             "detail": "Candidate tests passed. Waiting for remote CI before delivery completes.",
         },
     )
-    Run.objects.create(
+    delivered = Run.objects.create(
         runner=runner,
         item=completed,
         state="completed",
@@ -74,6 +74,19 @@ def main():
         finished_at=timezone.now(),
         configuration_snapshot={"execution_kind": "native"},
         native_status={"validation_status": "passed", "repair_count": 0},
+    )
+    RunEvidence.objects.create(
+        run=delivered,
+        operation_id=uuid4(),
+        kind="native_delivery",
+        payload={
+            "workspace": {"repository": "example/ui", "repository_id": 30},
+            "pull_request": {
+                "number": 7,
+                "repository_id": 30,
+                "url": "https://github.com/example/ui/pull/7",
+            },
+        },
     )
     review_project = Project.objects.create(
         name="Community player",

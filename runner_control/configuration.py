@@ -122,8 +122,8 @@ def project_fork(project):
 
 
 @sensitive_variables()
-def redact_fork_urls(values):
-    """Check shared fork URLs against stored GitHub tokens under the settings lock."""
+def redact_fork_urls(values, *, lock=True):
+    """Check shared fork URLs against stored GitHub tokens."""
     if not values:
         return values
     # A local revocation or retained deletion can leave the token valid on GitHub.
@@ -132,11 +132,11 @@ def redact_fork_urls(values):
             provider=Credential.Provider.GITHUB, kind=Credential.Kind.TOKEN
         ).values_list("pk", flat=True)
     )
-    return redact_selected_payload(references, values)
+    return redact_selected_payload(references, values, lock=lock)
 
 
 @sensitive_variables()
-def exclude_unsafe_forks(projects):
+def exclude_unsafe_forks(projects, *, lock=True):
     configured = [entry for entry in projects if entry["fork"] is not None]
     if not configured:
         return
@@ -144,7 +144,7 @@ def exclude_unsafe_forks(projects):
         f"https://github.com/{entry['fork']['repository']}.git" for entry in configured
     ]
     try:
-        safe = redact_fork_urls(original)
+        safe = redact_fork_urls(original, lock=lock)
     except ValidationError:
         safe = [None] * len(original)
     for entry, before, after in zip(configured, original, safe):
@@ -432,7 +432,9 @@ def configuration_document(runner=None):
         return _configuration_document(saved)
 
 
-def configuration_for_settings(saved):
+def configuration_for_settings(saved, *, read_only=False):
+    if read_only:
+        return _configuration_document(saved, lock_credentials=False)
     with transaction.atomic():
         RunnerSettings.objects.select_for_update().get(pk=1)
         saved = (
@@ -442,7 +444,7 @@ def configuration_for_settings(saved):
 
 
 @sensitive_variables("projects")
-def _configuration_document(saved):
+def _configuration_document(saved, *, lock_credentials=True):
     defaults = settings_values(saved)
     credential_rows = Credential.objects.values(
         "id", "name", "provider", "kind", "updated_at", "revoked_at", "secret_version"
@@ -464,7 +466,7 @@ def _configuration_document(saved):
         )
         for project in Project.objects.all()
     ]
-    exclude_unsafe_forks(projects)
+    exclude_unsafe_forks(projects, lock=lock_credentials)
     selected = set()
     accounts = {}
     for project in projects:
