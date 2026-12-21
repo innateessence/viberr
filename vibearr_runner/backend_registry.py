@@ -13,8 +13,9 @@ class UnsupportedUsage:
 
 
 class BackendRegistry:
-    def __init__(self, factories=None):
+    def __init__(self, factories=None, *, queue_client=None):
         self.native_usage = factories is None
+        self.queue_client = queue_client
         self.factories = (
             factories
             if factories is not None
@@ -37,8 +38,9 @@ class BackendRegistry:
             )
             return {
                 (account["backend"], account["credential_id"]): (
-                    SubscriptionUsage(mediation)
-                    if account["backend"] in {"codex", "claude"}
+                    SubscriptionUsage(mediation, queue_client=self.queue_client)
+                    if self.queue_client is not None
+                    and account["backend"] in {"codex", "claude"}
                     else UnsupportedUsage()
                 )
                 for account in accounts

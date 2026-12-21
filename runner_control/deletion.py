@@ -144,6 +144,10 @@ def delete_credential(credential_id):
     RunnerPreflightGrant.objects.filter(credential=saved).delete()
     retained = next(selected_run_references({saved.pk}), None) is not None
     if retained:
+        if saved.kind == Credential.Kind.LOGIN:
+            from credentials.browser_login import queue_cleanup
+
+            queue_cleanup(saved, timezone.now())
         Credential.objects.filter(pk=saved.pk).update(
             deleted_at=timezone.now(), revoked_at=saved.revoked_at or timezone.now()
         )

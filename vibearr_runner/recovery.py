@@ -162,7 +162,9 @@ class RecoveryCoordinator:
                     if pending_claim
                     else configuration["accounts"]
                 )
-                adapters = BackendRegistry().usage_adapters(accounts)
+                adapters = BackendRegistry(queue_client=self.client).usage_adapters(
+                    accounts
+                )
                 for key, adapter in adapters.items():
                     self.gates.adapters.setdefault(key, adapter)
                 from .controller import processing_configuration

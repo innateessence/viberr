@@ -8,7 +8,7 @@ from django.forms.models import model_to_dict
 from django.db import transaction
 from django.views.decorators.debug import sensitive_variables
 
-from credentials.models import Credential
+from credentials.models import Credential, SubscriptionLogin
 from credentials.redaction import redact_selected_payload
 from projects.models import Project, ValidationChecks
 from projects.validators import normalize_fork_url
@@ -457,6 +457,13 @@ def _configuration_document(saved, *, lock_credentials=True):
         }
         for row in credential_rows
     }
+    for reference, disconnected_at in SubscriptionLogin.objects.filter(
+        disconnected_at__isnull=False
+    ).values_list("credential_id", "disconnected_at"):
+        credential = credentials.get(reference)
+        if credential is not None and not credential["revoked_at"]:
+            # The live runner must fence a reversible disconnect like a revocation.
+            credential["revoked_at"] = disconnected_at.isoformat()
     overrides = dict(
         ProjectRunnerSettings.objects.values_list("project_id", "overrides")
     )

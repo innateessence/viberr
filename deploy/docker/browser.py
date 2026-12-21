@@ -263,11 +263,23 @@ async def check_configuration(page, name, folder, *, disposable):
         await page.locator("#id_name").fill(account_name)
         await page.get_by_role("button", name="Save connection", exact=True).click()
         await page.get_by_role("link", name=f"Manage {account_name}").click()
+        await expect(
+            page.get_by_role("link", name="Open Codex usage")
+        ).to_have_attribute("href", "https://chatgpt.com/codex/settings/usage")
         await page.get_by_role("button", name="Test connection", exact=True).click()
         await expect(
-            page.get_by_role("heading", name="Reference verified")
+            page.get_by_role("heading", name="Codex sign-in", exact=True)
         ).to_be_visible()
-        await expect(page.get_by_role("link", name="Open Codex usage")).to_be_visible()
+        await expect(page.get_by_role("status")).to_have_text(
+            "The runner has no usable login for this connection."
+        )
+        await page.get_by_role("link", name="Back to connection", exact=True).click()
+        await expect(
+            page.get_by_role("heading", name=account_name, exact=True)
+        ).to_be_visible()
+        await expect(
+            page.get_by_role("button", name="Connect", exact=True)
+        ).to_be_visible()
         await page.goto(BASE + "/credentials/", wait_until="networkidle")
         await page.get_by_role("link", name="Add connection", exact=True).click()
 

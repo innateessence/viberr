@@ -156,6 +156,13 @@ class NativeCLIAdapter:
             }
         return {"provider": self.provider, "credential_id": reference["id"]}
 
+    def login_status(self, credential, credential_id):
+        path = f"/v3/logins/{self.provider}/{credential_id}"
+        account = credential.get("subscription_account")
+        if account:
+            return self.client.request(path, {"account": account})
+        return self.client.request(path)
+
     def selected_profile(self, policy, _kind):
         capabilities = self.client.capabilities()
         versions = {
@@ -258,9 +265,7 @@ class NativeCLIAdapter:
         selected = ExecutionPolicy.from_data(policy)
         connection = self.connection(credential)
         if self.provider != "opencode":
-            status = self.client.request(
-                f"/v3/logins/{self.provider}/{connection['credential_id']}"
-            )
+            status = self.login_status(credential, connection["credential_id"])
             if not status.get("available"):
                 raise NativeSessionError("Subscription login required.")
             connection["login_digest"] = status["login_digest"]
@@ -486,9 +491,7 @@ class NativeCLIAdapter:
                 ExecutionPolicy.from_data(policy), reference["kind"]
             )
             if self.provider != "opencode":
-                status = self.client.request(
-                    f"/v3/logins/{self.provider}/{connection['credential_id']}"
-                )
+                status = self.login_status(credential, connection["credential_id"])
                 if not status.get("available"):
                     raise NativeSessionError(
                         "Subscription login required; connect the selected account inside the runner."

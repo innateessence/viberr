@@ -189,9 +189,14 @@ class Credential(models.Model):
             self._saved_encrypted_payload = self.encrypted_payload
             return result
 
+    @transaction.atomic
     def revoke(self):
         self.revoked_at = timezone.now()
         self.save(update_fields=["revoked_at", "updated_at"])
+        if self.kind == self.Kind.LOGIN:
+            from .browser_login import queue_cleanup
+
+            queue_cleanup(self, self.revoked_at)
 
     def __str__(self):
         return self.name
@@ -262,6 +267,26 @@ class RunnerPreflightGrant(models.Model):
 
     def __str__(self):
         return f"{self.runner}: {self.credential}"
+
+
+class SubscriptionLogin(models.Model):
+    # A cleanup request must survive deletion of the connection.
+    credential_id = models.PositiveBigIntegerField(primary_key=True)
+    provider = models.CharField(max_length=20)
+    runner = models.ForeignKey(
+        "runner_control.RunnerIdentity", on_delete=models.SET_NULL, null=True
+    )
+    attempt = models.UUIDField(null=True)
+    cancel_requested = models.BooleanField(default=False)
+    expires_at = models.DateTimeField(null=True, db_index=True)
+    session = models.CharField(max_length=64, blank=True)
+    runner_proof = models.CharField(max_length=64, blank=True)
+    version = models.PositiveIntegerField(default=0)
+    account = models.CharField(max_length=64, blank=True)
+    available = models.BooleanField(default=False)
+    disconnected_at = models.DateTimeField(null=True)
+    cleanup_pending = models.BooleanField(default=False)
+    cleanup_checked_at = models.DateTimeField(null=True)
 
 
 class CredentialSecretVersion(models.Model):

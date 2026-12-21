@@ -5,6 +5,7 @@ from django.db.models.functions import Greatest, Now
 from django.db.models.deletion import ProtectedError
 from django.db.models.signals import post_delete, post_save, pre_delete
 from django.dispatch import receiver
+from django.utils import timezone
 
 from .models import Credential, RunnerPreflightGrant
 from .references import snapshot_redaction_credential_ids
@@ -51,6 +52,10 @@ def protect_runner_selection(sender, instance, **kwargs):
             "Credential is selected by a retained run configuration snapshot.",
             [instance],
         )
+    if instance.kind == Credential.Kind.LOGIN:
+        from .browser_login import queue_cleanup
+
+        queue_cleanup(instance, timezone.now())
 
 
 @receiver(post_save, sender=RunnerPreflightGrant)

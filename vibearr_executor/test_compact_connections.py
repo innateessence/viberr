@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -18,10 +20,12 @@ from vibearr_runner.compact_connections import (
     prepare_state_directory,
 )
 from vibearr_runner.journal import Journal, JournalError
+from vibearr_runner.gates import UsageReading
+from vibearr_runner.login_protocol import PREFIX
 
 from .compact_connections import WorkerConnections
 from .contracts import Conflict, Rejected, canonical, digest
-from .managed_login import install_login
+from .managed_login import install_login, write_login_record
 from .secret_material import redact
 
 
@@ -151,6 +155,9 @@ class Worker:
 
 class ConnectionTests(unittest.TestCase):
     def setUp(self):
+        from .test_browser_login import idle_login_processes
+
+        self.enterContext(idle_login_processes())
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -225,26 +232,154 @@ class ConnectionTests(unittest.TestCase):
     def test_only_one_managed_login_grant_is_active(self):
         with (self.root / "logins/execution.lock").open("a") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            grant = self.manager.begin_login("codex")
+            grant = self.manager.begin_login("codex", stream=stream)
             with self.assertRaises(Conflict):
-                self.manager.begin_login("claude")
+                self.manager.begin_login("claude", stream=stream)
             self.manager.end_login(grant["token"])
-            self.assertTrue(self.manager.begin_login("claude")["token"])
+            self.assertTrue(self.manager.begin_login("claude", stream=stream)["token"])
 
     def test_managed_login_grant_cannot_outlive_its_process_lease(self):
         with (self.root / "logins/execution.lock").open("a") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            grant = self.manager.begin_login("codex")
+            grant = self.manager.begin_login("codex", stream=stream)
             self.assertEqual(
                 self.manager.grant(grant["token"], host="chatgpt.com"),
                 {"provider": "codex"},
             )
         with self.assertRaises(Rejected):
             self.manager.grant(grant["token"], host="chatgpt.com")
-        with self.assertRaises(Conflict):
-            self.prepare()
-        self.manager.end_login(grant["token"])
         self.assertTrue(self.prepare())
+
+    def test_abandoned_cli_grant_cannot_follow_the_next_lease(self):
+        lock = self.root / "logins/execution.lock"
+        holder = (
+            "import fcntl, json, sys; "
+            "from vibearr_executor.login_lease import lease_owner; "
+            "stream = open(sys.argv[1], 'a'); fcntl.flock(stream, fcntl.LOCK_EX); "
+            "print(json.dumps(lease_owner(stream)), flush=True); sys.stdin.read()"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", holder, str(lock)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as previous:
+            try:
+                owner = json.loads(previous.stdout.readline())
+                grant = self.manager.begin_login("codex", owner=owner)
+                self.assertTrue(self.manager.grant(grant["token"], host="chatgpt.com"))
+            finally:
+                previous.kill()
+                previous.wait(timeout=5)
+        with lock.open("a") as replacement:
+            fcntl.flock(replacement, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(Rejected):
+                self.manager.grant(grant["token"], host="chatgpt.com")
+            fresh = self.manager.begin_login("codex", stream=replacement)
+            self.assertTrue(self.manager.grant(fresh["token"], host="chatgpt.com"))
+            self.assertNotIn(grant["token"], self.manager.login_grants)
+
+    def test_disconnect_revokes_only_worker_egress_using_the_older_selected_login(self):
+        path = self.root / "logins/codex/1/login.json"
+        write_login_record(
+            path, {"files": self.files, "account": "", "receipt": "", "changed_at": 999}
+        )
+        token = self.activate()
+        channel_key = "b" * 48
+        with ConnectionServer(
+            ("127.0.0.1", 0),
+            self.manager,
+            "c" * 48,
+            "w" * 48,
+            browser_key=lambda: channel_key,
+        ) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                browser = MediationClient(
+                    f"http://127.0.0.1:{server.server_port}", channel_key
+                )
+                request = {
+                    "provider": "codex",
+                    "credential_id": 1,
+                    "before": 1000,
+                    "permanent": False,
+                    "remove": False,
+                }
+                for unrelated in (
+                    {"provider": "claude"},
+                    {"credential_id": 2},
+                    {"before": 998},
+                ):
+                    self.assertEqual(
+                        browser.request(
+                            PREFIX + "disconnect", {**request, **unrelated}
+                        ),
+                        {"state": "cleanup_pending"},
+                    )
+                    self.assertTrue(self.manager.grant(token, host="chatgpt.com"))
+                self.assertEqual(
+                    browser.request(PREFIX + "disconnect", request),
+                    {"state": "cleanup_pending"},
+                )
+                with self.assertRaises(Rejected):
+                    self.manager.grant(token, host="chatgpt.com")
+                with self.assertRaises(Conflict):
+                    self.manager.activate(
+                        self.worker.scope, token, model=self.worker.model
+                    )
+                self.assertFalse(self.manager.status("codex", 1)["available"])
+                self.assertEqual(self.manager._login("codex", 1), self.files)
+                self.worker.exited = True
+                self.assertTrue(
+                    self.manager.finish(
+                        self.worker.scope, token, files=self.files, terminated=True
+                    )["finished"]
+                )
+                self.assertEqual(
+                    browser.request(PREFIX + "disconnect", {**request, "remove": True}),
+                    {"state": "disconnected"},
+                )
+                self.assertFalse(self.manager.status("codex", 1)["available"])
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_disconnect_before_a_delayed_prepare_or_usage_remains_fenced_after_restart(
+        self,
+    ):
+        self.assertFalse(list(self.manager.directory.glob("*.json")))
+        self.manager.revoke_login("codex", 1, before=1000, permanent=False)
+        self.manager.revoke_login("codex", 1, before=999, permanent=False)
+        self.assertEqual(self.manager._login("codex", 1), self.files)
+        with patch(
+            "vibearr_runner.subscription_usage.read_subscription_usage"
+        ) as usage:
+            with self.assertRaisesRegex(Rejected, "disconnected"):
+                self.manager.usage("codex", 1)
+            with self.assertRaisesRegex(Rejected, "disconnected"):
+                self.prepare()
+            self.manager.close()
+            self.manager = CompactConnections(
+                self.root / "connections",
+                self.worker,
+                login_root=self.root / "logins",
+                now=lambda: self.clock,
+            )
+            self.addCleanup(self.manager.close)
+            self.assertFalse(self.manager.status("codex", 1)["available"])
+            with self.assertRaisesRegex(Rejected, "disconnected"):
+                self.manager.usage("codex", 1)
+            with self.assertRaisesRegex(Rejected, "disconnected"):
+                self.prepare()
+            usage.assert_not_called()
+            write_login_record(
+                self.manager._login_path("codex", 1),
+                {"files": self.files, "account": "", "receipt": "", "changed_at": 1001},
+            )
+            usage.return_value = UsageReading(True)
+            self.assertTrue(self.manager.status("codex", 1)["available"])
+            self.assertTrue(self.manager.usage("codex", 1)["supported"])
+            self.assertEqual(self.prepare()["connection"]["files"], self.files)
 
     def test_wrong_worker_boot_is_rejected(self):
         scope = dict(self.worker.scope, worker_boot=str(uuid4()))

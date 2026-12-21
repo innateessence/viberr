@@ -4,7 +4,7 @@ from django.http import JsonResponse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_variables
 
-from credentials.models import Credential, RunnerPreflightGrant
+from credentials.models import Credential, RunnerPreflightGrant, SubscriptionLogin
 from vibearr_app.api import read_body, string_field
 from work_queue.models import QueueItem
 
@@ -165,6 +165,13 @@ def validate_credential(credential, backend):
         unavailable("The selected credential is missing or revoked.")
     if credential.provider != backend:
         unavailable("The selected credential provider does not match its purpose.")
+    if (
+        credential.kind == Credential.Kind.LOGIN
+        and SubscriptionLogin.objects.filter(
+            credential_id=credential.pk, disconnected_at__isnull=False
+        ).exists()
+    ):
+        unavailable("The selected subscription is disconnected.")
     try:
         credential.validate_provider_kind()
     except ValidationError:
@@ -216,6 +223,15 @@ def secret_document(data, runner):
         lock_controller(runner)
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
+        from django.utils import timezone
+
+        if (
+            data.get("scope") == "preflight"
+            and SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists()
+        ):
+            unavailable(
+                "Finish or cancel the subscription sign-in before runner preflight."
+            )
         document = configuration_document(runner)
         reference, backend, run, pin_reconciliation_version = selected_reference(
             data, runner, document
@@ -254,6 +270,14 @@ def secret_document(data, runner):
             if data["purpose"] == "repository":
                 authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
         result = credential_document(credential)
+        if credential.kind == Credential.Kind.LOGIN:
+            account = (
+                SubscriptionLogin.objects.filter(credential_id=credential.pk)
+                .values_list("account", flat=True)
+                .first()
+            )
+            if account:
+                result["subscription_account"] = account
         if data["scope"] == "reconciliation":
             result["access_mode"] = "reconciliation-read-only"
         elif data["scope"] == "preflight" and data["backend"] == "github":

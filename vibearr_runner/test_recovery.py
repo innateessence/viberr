@@ -233,6 +233,45 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         self.assertIn("usage_missing", self.state["gates"]["checkpoint"]["reasons"])
         self.assertEqual(self.client.calls, [])
 
+    def test_pending_claim_cannot_read_usage_after_its_grant_is_revoked(self):
+        try:
+            from .compact_connections import MediationClient
+        except ModuleNotFoundError as exc:
+            if exc.name != "vibearr_executor":
+                raise
+            self.skipTest(
+                "Install the native-runtime extra to exercise compact mediation."
+            )
+
+        self.pending_claim()
+        account = {"backend": "codex", "credential_id": 7}
+        self.state["gates"]["pending_claim"]["accounts"] = [account]
+        self.client.configuration_document["accounts"] = [account]
+        self.client.configuration_document["global"]["reserve_enabled"] = True
+        token = self.path / "mediation-token"
+        token.write_text("q" * 64)
+        with (
+            patch.dict(
+                "os.environ", {"VIBEARR_MEDIATION_CONTROLLER_TOKEN_FILE": str(token)}
+            ),
+            patch.object(
+                self.client,
+                "request",
+                side_effect=ValueError("Preflight access removed."),
+            ) as authorize,
+            patch.object(MediationClient, "request") as usage,
+        ):
+            with self.assertRaisesRegex(ReconciliationRequired, "processing gates"):
+                self.recovery.reconcile(self.state)
+        authorize.assert_called_once_with(
+            "POST",
+            "/api/v1/runner/secrets/",
+            {"scope": "preflight", "backend": "codex", "credential_id": 7},
+            timeout=3,
+        )
+        usage.assert_not_called()
+        self.assertIn("usage_unavailable", self.state["gates"]["checkpoint"]["reasons"])
+
     def test_retry_gate_cannot_ignore_a_different_pending_claim(self):
         from .journal import JournalError
 

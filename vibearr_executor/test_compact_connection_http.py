@@ -1,6 +1,9 @@
 import json
 import socket
+import subprocess
+import sys
 import threading
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -13,14 +16,15 @@ from vibearr_runner.compact_connections import (
     MediationClient,
 )
 from vibearr_runner.native_sessions import NativeBackendRegistry
+from vibearr_runner.login_protocol import PREFIX
 from vibearr_runner.native_cli import NativeCLIAdapter
 from vibearr_runner.policy import default_execution_policy
 
-from .client import Client
+from .client import Client, ExecutorRejected
 from .compact_connections import WorkerConnections
 from .compact_worker import CompactHandler
 from .contracts import Conflict, Rejected, canonical
-from .managed_login import install_login
+from .managed_login import install_login, write_login_record
 from .proxy import Handler, Proxy, resolve_public
 from .slot_http import SlotServer
 from . import test_compact_connections as connection_fixtures
@@ -57,6 +61,9 @@ class CompactConnectionHTTPTests(unittest.TestCase):
         return f"http://127.0.0.1:{server.server_port}"
 
     def stack(self):
+        from .test_browser_login import idle_login_processes
+
+        self.enterContext(idle_login_processes())
         self.report()
         worker_server = SlotServer(("127.0.0.1", 0), CompactHandler)
         worker_server.runtime, worker_server.token = self.runtime, "w" * 48
@@ -73,7 +80,9 @@ class CompactConnectionHTTPTests(unittest.TestCase):
         login = self.root / "runner/logins/codex/1"
         login.mkdir(parents=True)
         login.joinpath("login.json").write_bytes(canonical(login_files()))
-        mediation = ConnectionServer(("127.0.0.1", 0), manager, "c" * 48, "m" * 48)
+        mediation = ConnectionServer(
+            ("127.0.0.1", 0), manager, "c" * 48, "m" * 48, browser_key=lambda: "b" * 48
+        )
         origin = self.serve(mediation)
         connections = WorkerConnections(origin, "m" * 48)
         connections.bind(self.runtime)
@@ -198,6 +207,91 @@ class CompactConnectionHTTPTests(unittest.TestCase):
         self.assertEqual(manager._login("codex", 1), login_files())
         self.assertFalse(connections._path(operation).exists())
         self.assertFalse((manager.login_root / "execution-lease.json").exists())
+        self.assertFalse(self.runtime.fenced)
+
+    def test_disconnect_then_pause_and_stop_keeps_worker_available(self):
+        client, manager, connections = self.stack()
+        operation = self.prepare(client).manifest["operation_id"]
+        launched = threading.Event()
+        self.runtime.home = self.root / "operation-home"
+        self.runtime.home.mkdir()
+        popen = subprocess.Popen
+        processes = []
+
+        def prepare_phase(operation_id, profile, _record):
+            self.assertEqual(operation_id, operation)
+            connections.network(operation_id, profile)
+            install_login("codex", login_files(), self.runtime.home)
+            return {}, b""
+
+        def launch(_command, **options):
+            options["cwd"] = self.root
+            process = popen(
+                [sys.executable, "-I", "-c", "import time; time.sleep(30)"], **options
+            )
+            processes.append(process)
+            launched.set()
+            return process
+
+        with (
+            patch.object(self.runtime, "prepare_phase", side_effect=prepare_phase),
+            patch.object(self.runtime, "reset"),
+            patch("vibearr_executor.slots.terminate_children"),
+            patch("vibearr_executor.slot_processes.signal_tasks"),
+            patch(
+                "vibearr_executor.compact_connections.address",
+                return_value="172.20.0.2",
+            ),
+            patch("vibearr_executor.slots.subprocess.Popen", side_effect=launch),
+        ):
+            try:
+                client.start(operation)
+                self.assertTrue(launched.wait(5))
+                cutoff = time.time()
+                browser = MediationClient(client.mediation.origin, "b" * 48)
+                result = browser.request(
+                    PREFIX + "disconnect",
+                    {
+                        "provider": "codex",
+                        "credential_id": 1,
+                        "before": cutoff,
+                        "permanent": False,
+                        "remove": False,
+                    },
+                )
+                self.assertEqual(result, {"state": "cleanup_pending"})
+                self.assertTrue(client.pause(operation)["paused"])
+                self.assertEqual(manager._read(operation)["state"], "revoked")
+                self.assertFalse(self.runtime.fenced)
+                with self.assertRaises(ExecutorRejected):
+                    client.resume(operation)
+                outcome = client.stop(operation)
+                self.assertEqual(outcome["state"], "exited")
+                self.assertTrue(outcome["descendants_terminated"])
+                self.assertFalse(self.runtime.fenced)
+                self.assertFalse(connections._path(operation).exists())
+            finally:
+                self.runtime.cancel.set()
+                if self.runtime.thread is not None:
+                    self.runtime.thread.join(5)
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                    process.stdout.close()
+        self.assertEqual(manager._login("codex", 1), login_files())
+        self.assertFalse(manager.status("codex", 1)["available"])
+        write_login_record(
+            manager._login_path("codex", 1),
+            {
+                "files": login_files(),
+                "account": "",
+                "receipt": "",
+                "changed_at": cutoff + 1,
+            },
+        )
+        replacement = self.prepare(client).manifest["operation_id"]
+        self.assertEqual(client.stop(replacement)["state"], "exited")
         self.assertFalse(self.runtime.fenced)
 
     def test_connection_lookup_does_not_wait_on_worker_start_lock(self):

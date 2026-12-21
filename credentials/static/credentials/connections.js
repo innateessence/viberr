@@ -22,4 +22,12 @@
     provider.addEventListener("change", () => updateFields(true));
     updateFields(false);
   }
+
+  const check = document.querySelector("[data-login-auto-check]");
+  if (check) {
+    const timer = window.setTimeout(() => check.requestSubmit(), 2500);
+    for (const form of document.querySelectorAll(".subscription-login form")) {
+      form.addEventListener("submit", () => window.clearTimeout(timer), {once: true});
+    }
+  }
 })();

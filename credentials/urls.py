@@ -1,9 +1,14 @@
 from django.urls import path
 
-from . import connection_views, views
+from . import browser_login, connection_views, views
 from runner_control import deletion_views
 
 urlpatterns = [
+    path(
+        "credentials/<int:credential_id>/login/<str:action>/",
+        browser_login.credential_login,
+        name="credential_login",
+    ),
     path(
         "credentials/<int:credential_id>/check/",
         connection_views.credential_check,

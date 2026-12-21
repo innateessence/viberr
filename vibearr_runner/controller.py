@@ -70,7 +70,9 @@ class Controller:
         self.journal = journal
         self.gates = gates if gates is not None else GateEvaluator(journal)
         self.stop = stop if stop is not None else threading.Event()
-        self.backends = backends if backends is not None else BackendRegistry()
+        self.backends = (
+            backends if backends is not None else BackendRegistry(queue_client=client)
+        )
         self.maintenance, self.completed = maintenance, completed
         self.lifecycle_factory = lifecycle_factory
         self.state: dict[str, Any] = {}
@@ -357,11 +359,11 @@ class Controller:
                 state.get("native_preflight", {}).get("accounts", {}).values()
             )
             if native and any(entry.get("pending") for entry in pending_auth):
+                if not decision.allowed:
+                    lifecycle.settle_preflight(
+                        configuration, state, dispatch_checkpoint=auth_checkpoint
+                    )
                 if auth_checkpoint(active_prompt=True):
-                    if not decision.allowed:
-                        lifecycle.settle_preflight(
-                            configuration, state, dispatch_checkpoint=auth_checkpoint
-                        )
                     if any(
                         entry.get("pending") and entry.get("start_intent")
                         for entry in pending_auth
