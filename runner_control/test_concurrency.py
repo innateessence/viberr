@@ -1,4 +1,5 @@
 from .test_support import (
+    claim_hints,
     CONTROLLER_SECRET,
     approve_test_project,
     provision_test_profile,
@@ -7,7 +8,6 @@ import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from unittest.mock import patch
 
 from django.db import connection, connections
 from django.test import Client, TransactionTestCase, override_settings
@@ -19,19 +19,12 @@ from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, requeue_items
 
 from .auth import token_digest
-from .configuration import configuration_document
 from .models import Run, RunEvidence, RunnerController, RunnerIdentity
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class RunConcurrencyTests(TransactionTestCase):
     def setUp(self):
-        snapshot = patch(
-            "runner_control.services.locked_configuration_snapshot",
-            return_value=("", {}),
-        )
-        snapshot.start()
-        self.addCleanup(snapshot.stop)
         self.token = "runner-concurrency-token-" + "a" * 32
         self.runner = RunnerIdentity.objects.create(
             name="controller",
@@ -44,14 +37,15 @@ class RunConcurrencyTests(TransactionTestCase):
         approve_test_project(
             self.project, provision_test_profile(self.runner), publish_prs=True
         )
-        self.revision = configuration_document(self.runner)["revision"]
         self.first = enqueue_item(project=self.project, title="First")
         self.second = enqueue_item(project=self.project, title="Second")
         RunnerController.objects.get_or_create(pk=1)
+        self.runner.controller_proven = True
+        self.claim_hints = claim_hints(self.runner)
 
     def post(self, name, data, barrier=None, run_id=None):
         if name == "runner_claim":
-            data = {"configuration_revision": self.revision, **data}
+            data = {**self.claim_hints, **data}
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SET statement_timeout = '5s'")

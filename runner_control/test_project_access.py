@@ -23,6 +23,7 @@ from .configuration import configuration_document
 from .models import Run, RunnerIdentity
 from .settings_models import ProjectRunnerSettings
 from .test_support import (
+    claim_hints,
     approve_test_project,
     provision_controller,
     provision_test_profile,
@@ -47,9 +48,7 @@ class ProjectAccessTests(TestCase):
     def claim(self, **changes):
         data = {
             "run_id": str(uuid4()),
-            "configuration_revision": configuration_document(self.runner)["revision"],
-            "project_ids": [self.project.pk],
-            "manual_only": True,
+            **claim_hints(self.runner, manual_only=True),
             **changes,
         }
         response = self.client.post(
@@ -82,11 +81,8 @@ class ProjectAccessTests(TestCase):
         self.assertEqual(
             self.client.get(reverse("runner_configuration")).json()["accounts"], []
         )
-        candidates = self.client.get(
-            reverse("runner_candidates"),
-            {"include_reviews": "true", "include_analysis": "true"},
-        ).json()
-        self.assertEqual(candidates["project_ids"], [])
+        candidates = self.client.get(reverse("runner_candidates")).json()
+        self.assertEqual(candidates["items"], [])
         self.assertNotIn("usage_credential_ids", candidates)
         response = self.client.post(
             reverse("runner_selected_secret"),
@@ -103,7 +99,10 @@ class ProjectAccessTests(TestCase):
         self.project.fix_issues = self.project.publish_prs = True
         self.project.save()
         self.assertEqual(
-            self.client.get(reverse("runner_configuration")).json()["projects"], []
+            self.client.get(reverse("runner_configuration")).json()["profiles"][0][
+                "projects"
+            ],
+            [],
         )
         self.assertIsNone(self.claim()["item"])
         approve_test_project(self.project, self.profile)
@@ -216,7 +215,10 @@ class ProjectAccessTests(TestCase):
         )
         self.assertEqual(transferred.runner_approvals, {})
         self.assertEqual(
-            self.client.get(reverse("runner_configuration")).json()["projects"], []
+            self.client.get(reverse("runner_configuration")).json()["profiles"][0][
+                "projects"
+            ],
+            [],
         )
         self.assertEqual(self.secret(run, "implementation").status_code, 409)
 
@@ -273,7 +275,10 @@ class ProjectAccessTests(TestCase):
         self.profile.save(update_fields=["implementation_credential"])
 
         self.assertEqual(
-            self.client.get(reverse("runner_configuration")).json()["projects"], []
+            self.client.get(reverse("runner_configuration")).json()["profiles"][0][
+                "projects"
+            ],
+            [],
         )
         self.assertIsNone(self.claim()["item"])
         choices = runner_choices(self.project)
@@ -396,5 +401,10 @@ class ProjectAccessMigrationTests(TransactionTestCase):
         self.assertEqual(
             list(project.runner_approvals), [str(profile.pk)] if approved else []
         )
-        profile.refresh_from_db()
-        self.assertEqual(profile.identity_id, runner.pk if assigned else None)
+        restored_settings = executor.loader.project_state(after).apps.get_model(
+            "runner_control", "RunnerSettings"
+        )
+        self.assertEqual(
+            restored_settings.objects.get(pk=profile.pk).identity_id,
+            runner.pk if assigned else None,
+        )

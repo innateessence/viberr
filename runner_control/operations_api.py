@@ -69,7 +69,7 @@ def health(request):
         if type(data.get(key)) is not int or not 0 <= data[key] < 2**63:
             raise ValidationError({key: "Send a nonnegative integer."})
     data["blocking_reason"] = string_field(data, "blocking_reason", max_length=500)
-    from .configuration import configuration_document
+    from .configuration import shared_configuration
 
     secrets = [
         request.headers.get("Authorization", "").split()[-1],
@@ -81,7 +81,7 @@ def health(request):
         runner=request.runner_identity, state=Run.State.ACTIVE
     ).first()
     safe, error = present_configuration_payload(
-        configuration_document(request.runner_identity),
+        shared_configuration(request.runner_identity, for_reports=True),
         data,
         run=active,
         secrets=secrets,

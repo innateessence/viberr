@@ -17,6 +17,24 @@ def provision_controller(test):
     test.client.defaults["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = CONTROLLER_SECRET
 
 
+def claim_hints(runner, *, manual_only=False, item_id=None):
+    from .shared_selection import candidates
+
+    selection = candidates(runner, manual_only=manual_only)
+    for item in selection["items"]:
+        if item["profile_ids"] and (item_id is None or item["item_id"] == item_id):
+            return {
+                "item_id": item["item_id"],
+                "profile_id": item["profile_ids"][0],
+                "configuration_revision": selection["configuration_revision"],
+                "selection_revision": selection["selection_revision"],
+                "manual_only": manual_only,
+            }
+    if item_id is not None:
+        raise AssertionError(f"Queue item {item_id} was not offered to {runner}.")
+    return {"settle_empty": True}
+
+
 def verify_fixture_subscription(credential):
     return SubscriptionLogin.objects.create(
         credential_id=credential.pk,

@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
-from runner_control.configuration import configuration_document
+from runner_control.configuration import shared_configuration
 from runner_control.models import Run, RunEvidence, RunnerGateEvidence, RunnerIdentity
 from runner_control.plan_presentation import queued_gate_wait_reason
 from runner_control.services import ISSUE_FILING_DISPATCH, ISSUE_FILING_RESULT
@@ -467,7 +467,9 @@ class ProjectOverviewTests(TestCase):
             "reasons": ["outside_window"],
             "run_id": None,
             "checkpoint": "claim",
-            "configuration_revision": configuration_document(self.runner)["revision"],
+            "configuration_revision": shared_configuration(self.runner)["profiles"][0][
+                "revision"
+            ],
             "checked_at": checked.isoformat(),
             "next_check_at": (checked + timedelta(seconds=60)).isoformat(),
         }

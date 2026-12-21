@@ -28,7 +28,7 @@ from .services import RunConflict, claim_run
 from .settings_forms import RunnerSettingsForm
 from .settings_models import RunnerSettings, RunnerSchedule
 from .test_settings import ConfiguredProjectTestCase
-from .test_support import approve_test_project, provision_controller
+from .test_support import claim_hints, approve_test_project, provision_controller
 
 
 def form_data(saved, **changes):
@@ -229,14 +229,14 @@ class CodingRunnerConfigurationViewsTests(TestCase):
             name="Replacement", timezone="America/New_York"
         )
         other = RunnerSettings.objects.create(name="Other", schedule=original)
-        data = form_data(other, schedule=replacement.pk, tasks_per_window=5)
+        data = form_data(other, schedule=replacement.pk, tasks_per_turn=5)
         response = self.client.post(
             reverse("coding_runner_edit", args=[other.pk]), data
         )
         self.assertEqual(response.status_code, 302)
         other.refresh_from_db()
         self.assertEqual(other.schedule.timezone, "America/New_York")
-        self.assertEqual(other.tasks_per_window, 5)
+        self.assertEqual(other.tasks_per_turn, 5)
         self.assertEqual(RunnerSettings.objects.get(pk=1).schedule.timezone, "UTC")
 
     def test_invalid_schedule_does_not_create_runner(self):
@@ -252,13 +252,18 @@ class CodingRunnerConfigurationViewsTests(TestCase):
         )
         self.assertFalse(RunnerSchedule.objects.filter(name="Invalid").exists())
 
-    def test_identity_cannot_be_assigned_to_two_configurations(self):
-        identity = RunnerIdentity.objects.create(name="night", token_digest="a" * 64)
+    def test_machine_enrollment_is_shared_and_ignores_submitted_identity(self):
+        identity = RunnerIdentity.objects.create(
+            name="controller", token_digest="a" * 64
+        )
         RunnerSettings.objects.create(name="First", identity=identity)
-        data = form_data(RunnerSettings(name="Second"), identity=identity.pk)
+        data = form_data(RunnerSettings(name="Second"), identity=identity.pk + 10)
         response = self.client.post(reverse("coding_runner_add"), data)
-        self.assertIn("identity", response.context["runner_form"].errors)
-        self.assertFalse(RunnerSettings.objects.filter(name="Second").exists())
+        saved = RunnerSettings.objects.get(name="Second")
+        self.assertRedirects(response, reverse("coding_runner_edit", args=[saved.pk]))
+        self.assertEqual(saved.identity_id, identity.pk)
+        editor = self.client.get(reverse("coding_runner_edit", args=[saved.pk]))
+        self.assertNotIn("identity", editor.context["runner_form"].fields)
 
     def test_unassigned_runner_can_be_deleted(self):
         saved = RunnerSettings.objects.create(name="Unused")
@@ -271,14 +276,20 @@ class CodingRunnerConfigurationViewsTests(TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertTrue(RunnerSettings.objects.filter(pk=1).exists())
 
-    def test_assigned_runner_is_disabled_when_configuration_is_deleted(self):
+    def test_deleting_profile_leaves_shared_runner_and_other_profiles_enabled(self):
         identity = RunnerIdentity.objects.create(name="night", token_digest="a" * 64)
         saved = RunnerSettings.objects.create(name="Assigned", identity=identity)
+        remaining = RunnerSettings.objects.create(
+            name="Another profile", identity=identity, enabled=True
+        )
         response = self.client.post(reverse("coding_runner_delete", args=[saved.pk]))
         self.assertEqual(response.status_code, 302)
         self.assertFalse(RunnerSettings.objects.filter(pk=saved.pk).exists())
         identity.refresh_from_db()
-        self.assertFalse(identity.enabled)
+        self.assertTrue(identity.enabled)
+        remaining.refresh_from_db()
+        self.assertTrue(remaining.enabled)
+        self.assertEqual(remaining.identity_id, identity.pk)
 
 
 @skipUnless(connection.vendor == "postgresql", "Requires PostgreSQL row locks")
@@ -350,25 +361,38 @@ class MultipleRunnerExecutionTests(ConfiguredProjectTestCase):
     def test_machine_configuration_selects_authenticated_identity(self):
         response = self.client.get(reverse("runner_configuration"))
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["runner_configuration_id"], self.settings.pk)
-        self.assertEqual(response.json()["global"]["timezone"], "America/Los_Angeles")
         self.assertEqual(
-            response.json()["projects"][0]["effective"]["implementation_model"],
+            response.json()["profiles"][0]["runner_configuration_id"], self.settings.pk
+        )
+        self.assertEqual(
+            response.json()["profiles"][0]["global"]["timezone"], "America/Los_Angeles"
+        )
+        self.assertEqual(
+            response.json()["profiles"][0]["projects"][0]["effective"][
+                "implementation_model"
+            ],
             "night-model",
         )
         self.assertFalse(configuration_document()["global"]["enabled"])
 
-    def test_unassigned_identity_uses_existing_default(self):
-        identity = RunnerIdentity.objects.create(name="legacy", token_digest="b" * 64)
-        self.assertEqual(configuration_document(identity), configuration_document())
+    def test_unassigned_identity_has_no_machine_profiles(self):
+        RunnerIdentity.objects.create(
+            name="legacy", token_digest=token_digest("legacy-token")
+        )
+        result = self.client.get(
+            reverse("runner_configuration"), HTTP_AUTHORIZATION="Bearer legacy-token"
+        )
+        self.assertEqual(result.status_code, 200, result.content)
+        self.assertEqual(result.json()["profiles"], [])
+        self.assertEqual(result.json()["credentials"], [])
 
     def test_claim_snapshots_selected_configuration_while_default_disabled(self):
         item = enqueue_item(project=self.project, title="Night work")
-        document = configuration_document(self.runner)
+        hints = claim_hints(self.runner)
         run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=document["revision"],
+            **hints,
         )
         self.assertEqual(run.item_id, item.pk)
         self.assertEqual(
@@ -381,27 +405,25 @@ class MultipleRunnerExecutionTests(ConfiguredProjectTestCase):
 
     def test_other_runner_edit_does_not_invalidate_preflight(self):
         enqueue_item(project=self.project, title="Night work")
-        document = configuration_document(self.runner)
+        hints = claim_hints(self.runner)
         default = RunnerSettings.objects.get(pk=1)
         default.schedule.timezone = "Europe/London"
         default.schedule.save()
         run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=document["revision"],
+            **hints,
         )
         self.assertEqual(run.state, Run.State.ACTIVE)
 
     def test_selected_runner_edit_invalidates_preflight(self):
         item = enqueue_item(project=self.project, title="Wait")
-        document = configuration_document(self.runner)
+        hints = claim_hints(self.runner)
         self.settings.paused = True
         self.settings.save()
         response = self.client.post(
             reverse("runner_claim"),
-            json.dumps(
-                {"run_id": str(uuid4()), "configuration_revision": document["revision"]}
-            ),
+            {"run_id": str(uuid4()), **hints},
             content_type="application/json",
         )
         self.assertEqual(response.status_code, 400)
@@ -420,18 +442,20 @@ class MultipleRunnerExecutionTests(ConfiguredProjectTestCase):
         self.assertIsNone(night_interval)
         self.assertIsNotNone(default_interval)
 
-    def test_assignment_cannot_change_during_active_work(self):
+    def test_submitted_machine_assignment_is_ignored_during_active_work(self):
         enqueue_item(project=self.project, title="Active")
         claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         data = form_data(self.settings, identity="")
         response = self.client.post(
             reverse("coding_runner_edit", args=[self.settings.pk]), data
         )
-        self.assertIn("identity", response.context["runner_form"].errors)
+        self.assertRedirects(
+            response, reverse("coding_runner_edit", args=[self.settings.pk])
+        )
         self.settings.refresh_from_db()
         self.assertEqual(self.settings.identity, self.runner)
 
@@ -440,7 +464,7 @@ class MultipleRunnerExecutionTests(ConfiguredProjectTestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         self.assertEqual(
             authorize(*lock_scope(run, run.item.claim_token)).digest,
@@ -456,7 +480,7 @@ class MultipleRunnerExecutionTests(ConfiguredProjectTestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         self.settings.identity = None
         self.settings.save()

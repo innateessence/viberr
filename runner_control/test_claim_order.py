@@ -21,13 +21,12 @@ from work_queue.services import (
 from work_queue.test_selection import selected_project, source_issue
 
 from .auth import token_digest
-from .configuration import configuration_document
 from .models import Run, RunnerController, RunnerIdentity
-from .native_services import candidates
+from .shared_selection import PAGE_SIZE, candidates
 from .services import RunConflict, claim_run, finish_run, recover_claim
 from .settings_models import RunnerSettings
 from .test_settings import ConfiguredProjectMixin
-from .test_support import approve_test_project
+from .test_support import claim_hints, approve_test_project
 
 
 class ClaimOrderMixin(ConfiguredProjectMixin):
@@ -84,11 +83,15 @@ class ClaimOrderMixin(ConfiguredProjectMixin):
             self.approve(project)
         return runner
 
-    def claim(self, *, runner=None, **fields):
+    def claim(self, *, runner=None, manual_only=False, **fields):
         runner = runner or self.runner
         data = {
             "run_id": uuid4(),
-            "configuration_revision": configuration_document(runner)["revision"],
+            **(
+                claim_hints(runner, manual_only=manual_only)
+                if "run_id" not in fields and not fields.get("settle_empty")
+                else {}
+            ),
             **fields,
         }
         return claim_run(runner=runner, **data)
@@ -123,7 +126,8 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         ):
             with self.subTest(task=expected.title):
                 self.assertEqual(
-                    candidates(self.runner)["project_ids"][0], expected.project_id
+                    candidates(self.runner)["items"][0]["project_id"],
+                    expected.project_id,
                 )
                 run = self.claim()
                 self.assertEqual(run.item_id, expected.pk)
@@ -141,7 +145,8 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         self.assertEqual(run.item_id, high.pk)
         self.finish_failed(run)
         self.assertEqual(
-            candidates(self.runner)["project_ids"], [project_b.pk, self.project.pk]
+            [row["item_id"] for row in candidates(self.runner)["items"]],
+            [newer_normal.pk, older_normal.pk, low.pk],
         )
         manual = claim_next(source=QueueItem.Source.MANUAL)
         self.assertEqual(manual.pk, older_normal.pk)
@@ -169,9 +174,7 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         obsolete = self.claim(run_id=first.pk)
         self.assertEqual(obsolete.state, Run.State.OBSOLETE)
         self.assertEqual(obsolete.created_at, first.created_at)
-        empty = self.claim(
-            project_ids=[], review_project_ids=[], analysis_project_ids=[]
-        )
+        empty = self.claim(settle_empty=True)
         self.assertEqual(empty.state, Run.State.EMPTY)
         self.assertEqual(
             self.claim(run_id=empty.pk, project_ids=[project_b.pk]).state,
@@ -180,12 +183,13 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         item_b.refresh_from_db()
         self.assertEqual(item_b.status, QueueItem.Status.QUEUED)
         with self.assertRaisesMessage(ValidationError, "Configuration changed"):
-            self.claim(configuration_revision="stale", project_ids=[project_b.pk])
+            self.claim(configuration_revision="stale")
 
         other = self.another_runner()
         for _ in range(2):
             self.assertEqual(
-                candidates(other)["project_ids"], [project_b.pk, self.project.pk]
+                [row["project_id"] for row in candidates(other)["items"]],
+                [project_b.pk, self.project.pk],
             )
         self.assertEqual(Run.objects.filter(item__isnull=False).count(), 1)
         second = self.claim(runner=other)
@@ -209,7 +213,8 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         QueueItem.objects.filter(pk=newest.pk).update(created_at=timezone.now())
 
         self.assertEqual(
-            candidates(self.runner)["project_ids"], [project_b.pk, self.project.pk]
+            [row["item_id"] for row in candidates(self.runner)["items"]],
+            [older.pk, same_time.pk, newest.pk],
         )
         run = self.claim()
         self.assertEqual(run.item_id, older.pk)
@@ -234,19 +239,20 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         )
 
         self.assertEqual(
-            candidates(self.runner)["project_ids"], [monitored.pk, self.project.pk]
+            [row["project_id"] for row in candidates(self.runner)["items"]],
+            [monitored.pk, self.project.pk],
         )
         self.assertEqual(
-            candidates(self.runner, manual_only=True)["project_ids"], [self.project.pk]
+            [
+                row["project_id"]
+                for row in candidates(self.runner, manual_only=True)["items"]
+            ],
+            [self.project.pk],
         )
-        self.assertEqual(
-            self.claim(manual_only=True, project_ids=[monitored.pk]).state,
-            Run.State.EMPTY,
-        )
-        self.assertEqual(
-            self.claim(project_ids=[unsupported.pk]).state, Run.State.EMPTY
-        )
-        self.assertEqual(self.claim(project_ids=[self.project.pk]).item_id, eligible.pk)
+        for skipped in (queued_issue, unavailable):
+            with self.assertRaisesMessage(RunConflict, "not eligible"):
+                self.claim(manual_only=True, item_id=skipped.pk)
+        self.assertEqual(self.claim(manual_only=True).item_id, eligible.pk)
         for item in (unavailable, queued_issue):
             item.refresh_from_db()
             self.assertEqual(item.status, QueueItem.Status.QUEUED)
@@ -271,7 +277,10 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         import_issue(project=paused, **source_issue(3, labels=high))
         eligible = enqueue_item(project=self.project, title="Unblocked", priority="low")
 
-        self.assertEqual(candidates(self.runner)["project_ids"], [self.project.pk])
+        self.assertEqual(
+            [row["project_id"] for row in candidates(self.runner)["items"]],
+            [self.project.pk],
+        )
         self.assertEqual(self.claim().item_id, eligible.pk)
         self.assertEqual(
             Run.objects.filter(item__project__in=(monitored, paused)).count(), 0
@@ -288,7 +297,10 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
             return claim_item(candidate, **kwargs)
 
         with patch("runner_control.services.claim_item", side_effect=lock_and_claim):
-            run = self.claim()
+            with self.assertRaisesMessage(RunConflict, "Candidate work changed"):
+                self.claim()
+        QueueItem.objects.filter(pk=first.pk).update(requested_branch="HEAD")
+        run = self.claim()
         self.assertEqual(run.item_id, second.pk)
         self.assertFalse(Run.objects.filter(item=first).exists())
         self.finish_failed(run)
@@ -304,7 +316,7 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         key = str(self.profile.pk)
         pin = self.project.runner_approvals[key]
         rows = []
-        for index in range(1000):
+        for index in range(PAGE_SIZE + 1):
             url = f"https://github.com/example/p{index}.git"
             rows.append(
                 Project(
@@ -322,11 +334,14 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         )
 
         result = candidates(self.runner)
-        self.assertEqual(result["project_ids"], [project.pk for project in projects])
-        run = self.claim(
-            project_ids=result["project_ids"],
-            configuration_revision=result["configuration_revision"],
+        self.assertEqual(
+            [row["project_id"] for row in result["items"]],
+            [project.pk for project in projects[:PAGE_SIZE]],
         )
+        second = candidates(self.runner, after=result["next_after"])
+        self.assertEqual(second["items"][0]["project_id"], projects[PAGE_SIZE].pk)
+        self.assertEqual(second["selection_revision"], result["selection_revision"])
+        run = self.claim()
         self.assertEqual(run.item.project_id, projects[0].pk)
 
 
@@ -339,10 +354,7 @@ class ConcurrentClaimOrderTests(ClaimOrderMixin, TransactionTestCase):
         item_a = enqueue_item(project=self.project, title="A")
         enqueue_item(project=self.project, title="More A")
         item_b = enqueue_item(project=project_b, title="B")
-        revisions = {
-            runner.pk: configuration_document(runner)["revision"]
-            for runner in (self.runner, other)
-        }
+        hints = {runner.pk: claim_hints(runner) for runner in (self.runner, other)}
         barrier = Barrier(2)
 
         def compete(runner):
@@ -353,7 +365,7 @@ class ConcurrentClaimOrderTests(ClaimOrderMixin, TransactionTestCase):
                 return claim_run(
                     runner=runner,
                     run_id=uuid4(),
-                    configuration_revision=revisions[runner.pk],
+                    **hints[runner.pk],
                 )
             except RunConflict as exc:
                 self.assertIn("An active run already owns the controller", str(exc))

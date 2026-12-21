@@ -128,13 +128,15 @@ class TokenBudget(models.Model):
 class RunnerSettings(models.Model):
     id = models.BigAutoField(primary_key=True)
     name = models.CharField(max_length=100, default="Default runner")
-    identity = models.OneToOneField(
+    identity = models.ForeignKey(
         "runner_control.RunnerIdentity",
         on_delete=models.PROTECT,
         null=True,
         blank=True,
+        editable=False,
         related_name="configuration",
     )
+    priority = models.PositiveIntegerField(default=2147483647, editable=False)
     enabled = models.BooleanField(default=False)
     paused = models.BooleanField(default=False)
     schedule = models.ForeignKey(
@@ -146,8 +148,8 @@ class RunnerSettings(models.Model):
     polling_interval_seconds = models.PositiveIntegerField(
         default=60, validators=[MinValueValidator(1), MaxValueValidator(86400)]
     )
-    tasks_per_window = models.PositiveIntegerField(
-        default=1, validators=[MinValueValidator(1)]
+    tasks_per_turn = models.PositiveIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1)]
     )
     task_timeout_seconds = models.PositiveIntegerField(
         default=7200, validators=[MinValueValidator(1)]
@@ -205,6 +207,15 @@ class RunnerSettings(models.Model):
     log_retention_days = models.PositiveIntegerField(
         default=30, validators=[MinValueValidator(1)]
     )
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(tasks_per_turn__isnull=True)
+                | models.Q(tasks_per_turn__gt=0),
+                name="runner_tasks_per_turn_positive",
+            ),
+        ]
 
     def clean(self):
         super().clean()
@@ -267,7 +278,15 @@ class RunnerSettings(models.Model):
             if self.schedule_id == 1:
                 ensure_default_schedule()
             self.full_clean()
-            return super().save(*args, **kwargs)
+            seed = self.pk == 1 and self._state.adding
+            saved = super().save(*args, **kwargs)
+            if seed:
+                with connection.cursor() as cursor:
+                    for statement in connection.ops.sequence_reset_sql(
+                        no_style(), [RunnerSettings]
+                    ):
+                        cursor.execute(statement)
+            return saved
 
     def __str__(self):
         return self.name or "Default runner"

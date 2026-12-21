@@ -232,10 +232,10 @@ def latest_workspace(run):
 
 @sensitive_variables()
 def provider(run):
-    from .configuration import configuration_document
+    from .configuration import configuration_for_run
 
     reference = run.configuration_snapshot["effective"]["repository_credential_id"]
-    document = configuration_document(run.runner)
+    document = configuration_for_run(run)
     current = next(
         (
             entry

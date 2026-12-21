@@ -8,6 +8,7 @@ from uuid import uuid4
 
 NAME = "Docker backup acceptance fixture"
 SECRET = "synthetic-backup-proof-without-provider-access"
+PROFILES = (("Restore fixture A", 45), ("Restore fixture B", 90))
 
 
 def main():
@@ -27,6 +28,7 @@ def main():
     from credentials.models import Credential
     from projects.models import Project
     from runner_control.models import Run, RunEvidence, RunnerIdentity
+    from runner_control.settings_models import RunnerSettings
     from work_queue.models import QueueItem
 
     if sys.argv[1] == "seed":
@@ -59,6 +61,13 @@ def main():
             identity = RunnerIdentity.objects.create(
                 name="backup-fixture-runner", enabled=False, token_digest="f" * 64
             )
+            for name, polling_interval in PROFILES:
+                RunnerSettings.objects.create(
+                    name=name,
+                    identity=identity,
+                    enabled=True,
+                    polling_interval_seconds=polling_interval,
+                )
             run = Run.objects.create(
                 runner=identity,
                 item=finished,
@@ -94,6 +103,16 @@ def main():
         or run.evidence.get(kind="backup_fixture").payload.get("synthetic") is not True
     ):
         raise RuntimeError("Run history or evidence changed during restoration.")
+    restored = sys.argv[1] == "verify"
+    profiles = list(
+        RunnerSettings.objects.filter(identity=run.runner)
+        .order_by("name")
+        .values_list("name", "polling_interval_seconds", "enabled")
+    )
+    if profiles != [(name, interval, not restored) for name, interval in PROFILES]:
+        raise RuntimeError("Saved code runner profiles were not preserved and fenced.")
+    if restored and RunnerSettings.objects.filter(enabled=True).exists():
+        raise RuntimeError("A restored code runner still has processing enabled.")
     print(
         json.dumps(
             {
@@ -101,6 +120,7 @@ def main():
                 "action": sys.argv[1],
                 "credential_decrypted": True,
                 "queue_and_history_preserved": True,
+                "shared_profiles_preserved": True,
             }
         )
     )

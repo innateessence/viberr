@@ -4,6 +4,8 @@ from http.client import HTTPException
 import socket
 import threading
 import time
+from base64 import b64decode
+from hashlib import sha256
 from typing import Any, Callable, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -231,8 +233,73 @@ class Client:
     def identity(self) -> dict[str, Any]:
         return self.request("GET", "/api/v1/runner/identity/")
 
-    def configuration(self) -> dict[str, Any]:
-        return self.request("GET", "/api/v1/runner/configuration/")
+    def configuration(self, *, timeout: float | None = None) -> dict[str, Any]:
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("Request timeout must be finite and positive.")
+        deadline = time.monotonic() + (
+            self.timeout if timeout is None else min(self.timeout, timeout)
+        )
+        path = "/api/v1/runner/configuration/"
+        query: dict[str, str | int] = (
+            {"limit": self.max_bytes} if self.max_bytes < 1048576 else {}
+        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            self._unavailable(False)
+        page = self.request("GET", path, query=query, timeout=remaining)
+        if not {"chunk", "offset", "size"}.intersection(page):
+            return page
+
+        revision, size = page.get("revision"), page.get("size")
+        if (
+            not isinstance(revision, str)
+            or len(revision) != 64
+            or any(character not in "0123456789abcdef" for character in revision)
+            or type(size) is not int
+            or not 0 < size <= 16 * 1048576
+        ):
+            raise InvalidResponse("Invalid configuration page metadata.")
+
+        content = bytearray()
+        while True:
+            offset, chunk = page.get("offset"), page.get("chunk")
+            if (
+                set(page) != {"revision", "offset", "size", "chunk"}
+                or page["revision"] != revision
+                or type(page["size"]) is not int
+                or page["size"] != size
+                or type(offset) is not int
+                or offset != len(content)
+                or not isinstance(chunk, str)
+            ):
+                raise InvalidResponse("Invalid configuration page metadata.")
+            try:
+                decoded = b64decode(chunk, validate=True)
+            except ValueError:
+                raise InvalidResponse("Invalid configuration chunk.") from None
+            if not decoded or offset + len(decoded) > size:
+                raise InvalidResponse("Invalid configuration chunk length.")
+            content.extend(decoded)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._unavailable(False)
+            if len(content) == size:
+                break
+            query.update(revision=revision, offset=len(content))
+            page = self.request("GET", path, query=query, timeout=remaining)
+
+        if sha256(content).hexdigest() != revision:
+            raise InvalidResponse("Configuration content does not match its revision.")
+        try:
+            document = json.loads(content)
+        except (ValueError, RecursionError):
+            raise InvalidResponse("Invalid configuration document.") from None
+        if not isinstance(document, dict) or "revision" in document:
+            raise InvalidResponse("Invalid configuration document.")
+        if time.monotonic() >= deadline:
+            self._unavailable(False)
+        document["revision"] = revision
+        return document
 
     def active(self) -> dict[str, Any]:
         return self.request("GET", "/api/v1/runner/runs/active/")

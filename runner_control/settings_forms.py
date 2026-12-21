@@ -35,6 +35,19 @@ class ConfigurationJSONField(forms.JSONField):
 
 
 class RunnerSettingsForm(forms.ModelForm):
+    tasks_per_turn = forms.IntegerField(
+        label="Tasks per turn",
+        required=False,
+        min_value=1,
+        widget=forms.NumberInput(attrs={"placeholder": "Disabled", "step": 1}),
+        help_text="Enter a positive whole number to yield after that many new tasks. "
+        "Leave blank for unlimited work while eligible.",
+        error_messages={
+            "invalid": "Enter a positive whole number.",
+            "min_value": "Enter a positive whole number.",
+        },
+    )
+
     def add_error(self, field, error):
         if (
             field is None
@@ -47,37 +60,41 @@ class RunnerSettingsForm(forms.ModelForm):
             return
         super().add_error(field, error)
 
-    def clean_identity(self):
-        from .models import Run
+    def clean_tasks_per_turn(self):
+        value = self.cleaned_data["tasks_per_turn"]
+        raw = str(self["tasks_per_turn"].data).strip()
+        if value is not None and not (raw.isascii() and raw.isdecimal()):
+            raise ValidationError("Enter a positive whole number.")
+        return value
 
-        identity = self.cleaned_data.get("identity")
-        if self.instance.identity_id == getattr(identity, "pk", None):
-            return identity
-        affected = [self.instance.identity_id, getattr(identity, "pk", None)]
-        if Run.objects.filter(runner_id__in=affected, state=Run.State.ACTIVE).exists():
-            raise ValidationError(
-                "Finish or cancel active work before changing runner assignments."
+    def full_clean(self):
+        super().full_clean()
+        if "tasks_per_turn" in self.errors:
+            turns = self["tasks_per_turn"]
+            turns.field.widget.attrs.update(
+                {
+                    "aria-invalid": "true",
+                    "aria-describedby": f"{turns.auto_id}_helptext {turns.auto_id}_errors",
+                }
             )
-        return identity
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         optional_models = ("review_model", "analysis_model")
         if self.is_bound:
-            # Older forms omit these fields. A submitted blank explicitly clears the override.
+            # Older forms omit these fields. A submitted blank explicitly clears the saved value.
             missing = {
                 self.add_prefix(name): getattr(self.instance, name)
-                for name in optional_models
+                for name in (*optional_models, "tasks_per_turn")
                 if self.add_prefix(name) not in self.data
             }
             if missing:
                 self.data = self.data.copy()
                 self.data.update(missing)
         self.fields["name"].required = True
-        self.fields["identity"].help_text = (
-            "Assign a provisioned runner identity to use this configuration. "
-            "Unassigned identities use the default runner configuration."
-        )
+        self.fields["tasks_per_turn"].widget.attrs[
+            "aria-describedby"
+        ] = f"{self['tasks_per_turn'].auto_id}_helptext"
         self.fields["schedule"].help_text = (
             "Choose a reusable schedule. Changes on the Schedules page apply to every assigned runner."
         )
@@ -107,12 +124,11 @@ class RunnerSettingsForm(forms.ModelForm):
         model = RunnerSettings
         fields = [
             "name",
-            "identity",
             "enabled",
             "paused",
             "schedule",
             "polling_interval_seconds",
-            "tasks_per_window",
+            "tasks_per_turn",
             "implementation_backend",
             "implementation_model",
             "review_model",
@@ -126,11 +142,14 @@ class RunnerSettingsForm(forms.ModelForm):
             "log_retention_days",
         ]
         labels = {
+            "polling_interval_seconds": "Queue polling interval (seconds)",
             "implementation_backend": "Provider",
             "implementation_credential": "Provider credential",
             "issue_credential": "GitHub read credential",
         }
         help_texts = {
+            "polling_interval_seconds": "The shared runner checks for queued work at the shortest interval "
+            "from enabled, unpaused profiles. GitHub discovery uses its own interval in Settings.",
             "implementation_model": "Plans, changes and repairs.",
             "review_model": "Incoming pull request reviews. Also used by reviewers and the decision role when factory execution is enabled.",
             "analysis_model": "Scheduled repository scans.",
@@ -138,7 +157,7 @@ class RunnerSettingsForm(forms.ModelForm):
             "workspace_retention_days": "Remove only acknowledged terminal workspaces; active, waiting, and uncertain reporting remain protected.",
             "plan_retention_days": "Expire context and plan contents after this many days. Reconciliation evidence remains protected; history keeps tombstones.",
             "log_retention_days": "Expire logs and uploaded artifacts for acknowledged terminal runs. Keep private review reports and execution summaries.",
-            "enabled": "Execution stays release-gated until live integration verification succeeds.",
+            "enabled": "Enabling can start eligible work. Leave disabled until the worker, connection and model pass acceptance.",
             "paused": "Pause current work at the next safe checkpoint and prevent new claims.",
         }
         widgets = {

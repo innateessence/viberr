@@ -22,6 +22,7 @@ from vibearr_runner.analysis_contract import (
 from vibearr_runner.review_contract import blob_sha
 from vibearr_runner.test_review_contract import reviewer_profile
 from work_queue.github import GitHubAPIError, GitHubResponseTooLarge
+from work_queue.models import QueueItem
 from work_queue.services import (
     accept_repository_observation,
     reconcile_analysis,
@@ -134,14 +135,18 @@ class AnalysisSourceFixture(ReviewClaimFixture):
             "day": timezone.now().astimezone(UTC).date().isoformat(),
         }
         reconcile_analysis(self.project, self.identity)
-        response = self.configured_review_claim(
-            review_project_ids=[], analysis_project_ids=[self.project.pk]
+        item = QueueItem.objects.get(
+            project=self.project,
+            source=QueueItem.Source.ANALYSIS,
+            status=QueueItem.Status.QUEUED,
         )
+        response = self.configured_review_claim(item_id=item.pk)
         self.assertEqual(response.status_code, 200, response.content)
         self.run = Run.objects.select_related("item").get(
             pk=response.json()["run"]["id"]
         )
         self.assertEqual(self.run.state, Run.State.ACTIVE)
+        self.assertEqual(self.run.item_id, item.pk)
         self.token = str(self.run.item.claim_token)
         self.url = reverse("runner_analysis_source", args=[self.run.pk])
         self.profile = analysis_profile()

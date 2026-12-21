@@ -9,7 +9,7 @@ from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
 from work_queue.models import QueueItem
 
-from .configuration import configuration_document
+from .configuration import shared_configuration
 from .gate_models import RunnerGateEvidence
 from .models import Run, RunnerIdentity, RunnerSettings
 from .test_support import approve_test_project, provision_test_profile
@@ -46,13 +46,15 @@ class WaitReasonsUITests(TestCase):
     def report(self, reasons, *, runner=None, checked=None, **changes):
         runner = runner or self.runner
         checked = checked or timezone.now()
+        configuration = shared_configuration(runner)
+        profile = next(iter(configuration["profiles"]), configuration)
         report = {
             "schema_version": 1,
             "allowed": not reasons,
             "reasons": reasons,
             "run_id": None,
             "checkpoint": "claim",
-            "configuration_revision": configuration_document(runner)["revision"],
+            "configuration_revision": profile["revision"],
             "checked_at": checked.isoformat(),
             "next_check_at": (checked + timedelta(seconds=60)).isoformat(),
             **changes,
@@ -71,6 +73,7 @@ class WaitReasonsUITests(TestCase):
             state=Run.State.ACTIVE,
             active_slot=1,
             stage=Run.Stage.IMPLEMENTATION,
+            configuration_snapshot={"runner_configuration_id": self.settings.pk},
             **changes,
         )
 
@@ -87,7 +90,6 @@ class WaitReasonsUITests(TestCase):
             (["usage_missing"], USAGE_WAIT),
             (["usage_unavailable"], USAGE_WAIT),
             (["paused"], "Processing is paused."),
-            (["window_limit"], "Task limit reached for this processing window."),
             (
                 ["release_disabled", "usage_reserve"],
                 "Execution is disabled pending release qualification.",
@@ -104,6 +106,12 @@ class WaitReasonsUITests(TestCase):
                 self.assertContains(queue, f"Runner wait · {label}")
                 self.assertEqual(queue.context["items"][0].runner_wait_reason, label)
                 self.assertContains(self.activity(), f"Runner wait · {label}")
+
+    def test_historical_window_limit_does_not_hold_queued_work(self):
+        self.report(["window_limit"])
+        queue = self.queue()
+        self.assertContains(queue, "1 eligible · 1 queued total")
+        self.assertEqual(queue.context["items"][0].runner_wait_reason, "")
 
     def test_a_fresh_allowed_report_clears_the_wait(self):
         self.report(["usage_reserve"])

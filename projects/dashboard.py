@@ -12,12 +12,14 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
 from credentials.models import APISettings, Credential, SubscriptionLogin
-from runner_control.configuration import configuration_for_settings
+from runner_control.configuration import shared_configuration
 from runner_control.findings import active_findings
 from runner_control.models import Run, RunnerGateEvidence
 from runner_control.plan_presentation import (
     GATE_WAIT_REASONS,
     eligible_queue_items,
+    gate_account_key,
+    gate_account_revisions,
     gate_timestamp,
     present_configuration_payload,
     usage_observation_expired,
@@ -126,9 +128,7 @@ def _active_gate_wait(run, reports):
         ):
             continue
         reasons = set(data.get("reasons", ()))
-        if data["checkpoint"] != "periodic" or not permits_active_prompt(
-            reasons, data.get("token_budget"), data.get("readings", ())
-        ):
+        if data["checkpoint"] != "periodic" or not permits_active_prompt(reasons):
             return _gate_reason(reasons, "The runner blocked this checkpoint.")
     return ""
 
@@ -164,7 +164,11 @@ def _current_work(run, settings, reports, queued, now):
             ),
             "model": _run_model(run, effective),
         }
-    enabled = [profile for profile in settings.values() if profile.enabled]
+    enabled = [
+        profile
+        for profile in settings.values()
+        if profile.enabled and profile.identity_id and profile.identity.enabled
+    ]
     state = "Idle"
     if not enabled:
         title = "Processing is disabled"
@@ -194,7 +198,7 @@ def _current_work(run, settings, reports, queued, now):
                 for reason in report["data"].get("reasons", [])
             }
             title = _gate_reason(reasons, "Queued work is waiting for a claim")
-            if reasons and reasons <= {"outside_window", "window_limit"}:
+            if reasons == {"outside_window"}:
                 boundaries = (
                     gate_timestamp(report["data"].get("next_boundary"))
                     for report in waiting
@@ -205,55 +209,62 @@ def _current_work(run, settings, reports, queued, now):
     return {**work, "state": state, "tone": "neutral", "title": title}
 
 
-def _gate_reports(settings, now):
-    revisions = {}
+def _gate_reports(run, now):
     reports = []
-    by_runner = {
-        profile.identity_id: profile
-        for profile in settings.values()
-        if profile.identity_id
-    }
-    for evidence in RunnerGateEvidence.objects.filter(
-        runner__enabled=True, checked_at__lte=now
-    ).order_by("-checked_at", "-pk"):
+    for evidence in (
+        RunnerGateEvidence.objects.filter(runner__enabled=True, checked_at__lte=now)
+        .select_related("runner")
+        .order_by("-checked_at", "-pk")
+    ):
         data = evidence.report
         if not isinstance(data, dict) or data.get("schema_version") not in {1, 2}:
             continue
-        profile = by_runner.get(evidence.runner_id) or settings.get(1)
+        try:
+            configuration = shared_configuration(evidence.runner, read_only=True)
+        except (ValidationError, ValueError):
+            continue
+        revision = data.get("configuration_revision")
+        profiles = configuration["profiles"]
+        profile = next(
+            (entry for entry in profiles if entry["revision"] == revision), None
+        )
+        controls = profile["global"] if profile else configuration["global"]
+        current = profile is not None or revision == configuration["revision"]
+        if data.get("run_id"):
+            current = (
+                run is not None
+                and run.runner_id == evidence.runner_id
+                and data["run_id"] == str(run.pk)
+                and profile is not None
+                and profile["runner_configuration_id"]
+                == run.configuration_snapshot.get("runner_configuration_id")
+            )
         next_check = gate_timestamp(data.get("next_check_at"))
         fresh = (
-            profile is not None
+            current
             and gate_timestamp(data.get("checked_at")) == evidence.checked_at
             and next_check is not None
             and now
             < min(
                 next_check,
                 evidence.checked_at
-                + timedelta(seconds=profile.polling_interval_seconds),
+                + timedelta(seconds=controls["polling_interval_seconds"]),
             )
         )
-        if profile is not None and (fresh or data.get("account_readings")):
-            if profile.pk not in revisions:
-                try:
-                    revisions[profile.pk] = configuration_for_settings(
-                        profile, read_only=True
-                    )["revision"]
-                except (ValidationError, ValueError):
-                    revisions[profile.pk] = None
-            fresh = fresh and bool(
-                revisions[profile.pk]
-                and revisions[profile.pk] == data.get("configuration_revision")
-            )
+        enabled_profiles = [
+            entry
+            for entry in profiles
+            if entry["global"]["enabled"] and not entry["global"]["paused"]
+        ]
         reports.append(
             {
                 "data": data,
                 "fresh": fresh,
                 "checked": evidence.checked_at,
                 "runner_id": evidence.runner_id,
-                "revision": revisions.get(profile.pk) if profile else None,
-                "active_profile": bool(
-                    profile and profile.enabled and not profile.paused
-                ),
+                "account_revisions": gate_account_revisions(configuration),
+                "active_profile": len(enabled_profiles) == 1
+                and profile in enabled_profiles,
             }
         )
     return reports
@@ -303,9 +314,12 @@ def _account_capacity(credentials, reports, now):
                 checked = gate_timestamp(entry.get("checked_at"))
                 if checked is None or checked > now:
                     continue
-                fresh = entry.get("configuration_revision") == report[
-                    "revision"
-                ] and not usage_observation_expired(checked, now)
+                revisions = report["account_revisions"].get(
+                    gate_account_key(entry["reading"]), ()
+                )
+                fresh = entry.get(
+                    "configuration_revision"
+                ) in revisions and not usage_observation_expired(checked, now)
                 rows.append(
                     ({**report, "fresh": fresh, "checked": checked}, entry["reading"])
                 )
@@ -555,9 +569,12 @@ def _context(period):
         github_credential__deleted_at__isnull=True,
         github_credential__isnull=False,
     ).exists()
-    settings = {profile.pk: profile for profile in RunnerSettings.objects.all()}
+    settings = {
+        profile.pk: profile
+        for profile in RunnerSettings.objects.select_related("identity")
+    }
     run = _active_run()
-    reports = _gate_reports(settings, now)
+    reports = _gate_reports(run, now)
     work = _current_work(run, settings, reports, queued, now)
     credentials = list(Credential.objects.defer("encrypted_payload"))
     counts, records, unavailable = contributions(

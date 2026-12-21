@@ -406,12 +406,21 @@ class SharedScheduleViewsTests(TestCase):
 
 class SharedScheduleClaimTests(ConfiguredProjectTestCase):
     def test_schedule_edit_rejects_stale_claim_preflight(self):
-        from .test_support import provision_controller
+        from .test_support import (
+            approve_test_project,
+            claim_hints,
+            provision_controller,
+        )
 
         self.runner = RunnerIdentity.objects.create(name="claim", token_digest="d" * 64)
         provision_controller(self)
         item = enqueue_item(project=self.project, title="Wait for current schedule")
-        original = configuration_document(self.runner)
+        profile = RunnerSettings.objects.get(pk=1)
+        profile.identity = self.runner
+        profile.enabled = True
+        profile.save(update_fields=["identity", "enabled"])
+        approve_test_project(self.project, profile, publish_prs=True)
+        original = claim_hints(self.runner)
         selected = RunnerSchedule.objects.get(pk=1)
         selected.timezone = "Europe/London"
         selected.save()
@@ -419,7 +428,7 @@ class SharedScheduleClaimTests(ConfiguredProjectTestCase):
             claim_run(
                 runner=self.runner,
                 run_id=uuid4(),
-                configuration_revision=original["revision"],
+                **original,
             )
         item.refresh_from_db()
         self.assertEqual(item.status, "queued")

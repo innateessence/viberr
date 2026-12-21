@@ -114,6 +114,37 @@ class CodingRunnerTaskModelsViewTests(TestCase):
         )
         self.url = reverse("coding_runner_edit", args=[self.saved.pk])
 
+    def test_turns_can_be_set_and_cleared_on_a_disabled_runner(self):
+        for value, expected in (("3", 3), ("", None)):
+            with self.subTest(value=value):
+                data = form_data(self.saved, tasks_per_turn=value)
+                self.assertRedirects(self.client.post(self.url, data), self.url)
+                self.saved.refresh_from_db()
+                self.assertEqual(self.saved.tasks_per_turn, expected)
+                self.assertFalse(self.saved.enabled)
+
+    def test_turns_reject_non_positive_and_non_integer_input(self):
+        for value in ("0", "-1", "1.5", "2.0", "1e2", "abc"):
+            with self.subTest(value=value):
+                response = self.client.post(
+                    self.url, form_data(self.saved, tasks_per_turn=value)
+                )
+                self.assertContains(response, "Enter a positive whole number.")
+                self.assertContains(response, 'aria-invalid="true"')
+                self.assertContains(response, 'id="id_runner-tasks_per_turn_errors"')
+                self.assertIn("tasks_per_turn", response.context["runner_form"].errors)
+        self.saved.refresh_from_db()
+        self.assertIsNone(self.saved.tasks_per_turn)
+
+    def test_turns_reject_integer_wider_than_storage(self):
+        response = self.client.post(
+            self.url, form_data(self.saved, tasks_per_turn=str(2**31))
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("tasks_per_turn", response.context["runner_form"].errors)
+        self.saved.refresh_from_db()
+        self.assertIsNone(self.saved.tasks_per_turn)
+
     def test_three_model_inputs_offer_native_suggestions_and_help(self):
         response = self.client.get(self.url)
         self.assertContains(response, '<datalist id="runner-claude-models">')

@@ -8,6 +8,8 @@ class RunnerIdentity(models.Model):
     token_digest = models.CharField(max_length=64, editable=False)
     enabled = models.BooleanField(default=True)
     controller_digest = models.CharField(max_length=64, blank=True, editable=False)
+    ordinary_turn = models.JSONField(default=dict, blank=True)
+    drain_turn = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

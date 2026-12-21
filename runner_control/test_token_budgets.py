@@ -377,7 +377,7 @@ class TokenBudgetTests(TestCase):
         )
         self.assertNotIn(pin.account, selected_credential_values({connection.pk}))
 
-    def test_runner_edit_preserves_schedule_limit_and_subscription_policy(self):
+    def test_runner_edit_preserves_schedule_turn_and_subscription_policy(self):
         budget = self.budget()
         connection = self.connection("Shared account", token_budget=budget)
         schedule = RunnerSchedule.objects.create(
@@ -388,7 +388,7 @@ class TokenBudgetTests(TestCase):
         runner = RunnerSettings.objects.create(
             name="Assigned",
             schedule=schedule,
-            tasks_per_window=12,
+            tasks_per_turn=12,
             implementation_backend="codex",
             implementation_credential=connection,
         )
@@ -415,7 +415,7 @@ class TokenBudgetTests(TestCase):
         schedule.refresh_from_db()
         connection.refresh_from_db()
         self.assertEqual(runner.schedule_id, schedule.pk)
-        self.assertEqual(runner.tasks_per_window, 12)
+        self.assertEqual(runner.tasks_per_turn, 12)
         self.assertEqual(
             schedule.windows, [{"days": [0, 2], "start": "07:00", "end": "19:00"}]
         )

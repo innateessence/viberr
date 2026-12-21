@@ -313,8 +313,12 @@ def suspend_owned(journal, state, *, ownership_lost, executor=None):
     except Exception as exc:
         errors.append(exc)
     accounts = state.get("native_preflight", {}).get("accounts", {})
-    pending = [entry for entry in accounts.values() if entry.get("pending")]
-    run_ids = {entry["request"]["run_id"] for entry in pending}
+    pending = {
+        entry["request"]["run_id"]: entry
+        for entry in accounts.values()
+        if entry.get("pending")
+    }
+    run_ids = set(pending)
     if native:
         run_ids.add(native["run_id"])
     if run_ids:
@@ -338,10 +342,14 @@ def suspend_owned(journal, state, *, ownership_lost, executor=None):
                         "Private fix resource inventory is missing during suspension."
                     )
                 if ownership_lost:
-                    resources.reconcile(run_id, executor, stop=True)
-                    for entry in pending:
-                        if entry["request"]["run_id"] == run_id:
-                            entry["pending"] = False
+                    if run_id in pending:
+                        from .native_preflight import NativePreflight
+
+                        NativePreflight(None, executor, journal).retire_pending_probe(
+                            pending[run_id], state
+                        )
+                    else:
+                        resources.reconcile(run_id, executor, stop=True)
                 else:
                     resources.controls(run_id, executor, pause=True)
             except Exception as exc:

@@ -13,13 +13,15 @@ from uuid import uuid4
 from vibearr_runner.journal import Journal
 from vibearr_runner.backend_registry import BackendRegistry
 from vibearr_runner.controller import Controller
-from vibearr_runner.client import ConflictError
+from vibearr_runner.client import ConflictError, UnavailableError
 from vibearr_runner.gates import GateEvaluator, UsageReading, UsageWindow
 from vibearr_runner.native_preflight import NativePreflight
 from vibearr_runner.native_sessions import NativeSession
 from vibearr_runner.policy import default_execution_policy
 from vibearr_runner.recovery import ReconciliationRequired
 from .test_gates import CONFIG
+from .test_shared_dispatch import SharedQueue, candidate, profile
+from .test_subscription_gates import BoundUsage
 
 
 class Executor:
@@ -281,6 +283,295 @@ class NativePreflightTests(unittest.TestCase):
             dispatch_checkpoint=dispatch_checkpoint,
         )
 
+    def shared_controller(self):
+        from .lifecycle import Lifecycle
+        from .native_lifecycle import NativeLifecycle
+
+        selected = profile(7, "codex", 1, 1, 2)
+        selected.update(self.configuration)
+        selected["revision"] = "selected-profile"
+        queue = SharedQueue([selected], [candidate(31, 1, [7]), candidate(32, 2, [7])])
+        self.preflight.client = queue
+        host = SimpleNamespace(client=queue, journal=self.journal)
+        engine = NativeLifecycle(
+            host, executor=self.executor, validation_profile=self.preflight.profile
+        )
+        engine.preflight = self.preflight
+        self.enterContext(patch.object(Lifecycle, "native_engine", return_value=engine))
+        usage = BoundUsage("f" * 64, ())
+        factory = BackendRegistry({"codex": lambda: usage})
+        return queue, Controller(queue, self.journal, backends=factory)
+
+    def test_shared_paid_probe_rechecks_exact_work_after_preparation(self):
+        queue, controller = self.shared_controller()
+        prepare = self.adapter.prepare_auth_probe
+
+        def remove_work(**request):
+            session = prepare(**request)
+            queue.pages[None] = ([], None)
+            queue.selection_revision = "withdrawn-work"
+            return session
+
+        with patch.object(self.adapter, "prepare_auth_probe", side_effect=remove_work):
+            self.assertEqual(
+                controller.cycle(self.state, queue.configuration()), "wait"
+            )
+        self.assertEqual(len(self.adapter.prepared), 1)
+        self.assertEqual(self.adapter.starts, [])
+        self.assertEqual(self.executor.purged, self.adapter.prepared)
+        grants = [
+            payload for _, path, payload in queue.calls if path.endswith("/secrets/")
+        ]
+        self.assertTrue(grants)
+        self.assertTrue(
+            all(grant["profile_id"] == 7 and grant["item_id"] == 31 for grant in grants)
+        )
+        self.assertTrue(
+            all(grant["selection_revision"] == "candidate-set" for grant in grants)
+        )
+        self.assertEqual(queue.claims, [])
+
+    def test_shared_restart_keeps_probe_deadline_and_requires_terminal_presence(self):
+        queue, controller = self.shared_controller()
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        [operation] = self.adapter.starts
+        state = self.journal.load()
+        [entry] = state["native_preflight"]["accounts"].values()
+        deadline = entry["request"]["deadline"]
+
+        self.adapter.state = "exited"
+        controller = Controller(queue, self.journal, backends=controller.backends)
+        self.assertEqual(
+            controller.cycle(state, queue.configuration()), "preflight_pending"
+        )
+        [retained] = self.journal.load()["native_preflight"]["accounts"].values()
+        self.assertTrue(retained["pending"])
+        self.assertEqual(retained["request"]["deadline"], deadline)
+        self.assertEqual(retained["selection"]["profile_id"], 7)
+        self.assertEqual(queue.claims, [])
+        self.assertEqual(self.adapter.starts, [operation])
+
+        receipt = self.executor.termination_receipt(operation)
+        receipt.update(state="exited", resources_terminated=True)
+        with patch.object(self.executor, "termination_receipt", return_value=receipt):
+            self.assertEqual(
+                controller.cycle(state, queue.configuration()), "preflight_pending"
+            )
+        self.assertEqual(controller.cycle(state, queue.configuration()), "claimed")
+        self.assertEqual(self.adapter.starts, [operation])
+        self.assertEqual(queue.claims[0]["item_id"], 31)
+
+    def test_shared_pending_probe_retires_original_operation_after_revision_change(
+        self,
+    ):
+        queue, controller = self.shared_controller()
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        [operation] = self.adapter.starts
+        queue.configuration_document["revision"] = "reordered"
+        queue.selection_revision = "reordered-candidates"
+        self.assertEqual(
+            controller.cycle(self.journal.load(), queue.configuration()),
+            "preflight_pending",
+        )
+        self.assertEqual(self.executor.stopped, [operation])
+        self.assertEqual(self.executor.purged, [operation])
+        self.assertEqual(queue.claims, [])
+
+    def test_shared_running_probe_pauses_when_candidate_authority_is_unavailable(self):
+        from .lifecycle import Lifecycle
+        from .native_resources import suspend_owned
+
+        queue, controller = self.shared_controller()
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        [operation] = self.adapter.starts
+
+        def suspend(lifecycle, state, *, ownership_lost=False):
+            suspend_owned(
+                self.journal,
+                state,
+                ownership_lost=ownership_lost,
+                executor=self.executor,
+            )
+
+        with (
+            patch.object(controller, "probe", return_value=queue.configuration()),
+            patch.object(controller, "shared_checkpoint", side_effect=UnavailableError),
+            patch.object(
+                controller.stop, "wait", side_effect=lambda _: controller.stop.set()
+            ),
+            patch.object(self.executor, "status", return_value={"state": "running"}),
+            patch.object(
+                Lifecycle, "suspend_owned", autospec=True, side_effect=suspend
+            ),
+        ):
+            controller.run()
+        self.assertEqual(self.executor.paused, {operation})
+        self.assertTrue(controller.pending_preflight(self.journal.load()))
+        self.assertEqual(queue.claims, [])
+
+    def test_shared_probe_low_disk_pause_needs_no_retention_round_trip(self):
+        from .maintenance import Maintenance
+
+        queue, controller = self.shared_controller()
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        [operation] = self.adapter.starts
+        disk_usage = Mock(return_value=SimpleNamespace(free=0))
+        controller.maintenance = Maintenance(
+            queue, self.journal, self.journal.directory, disk_usage=disk_usage
+        )
+
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        disk_usage.assert_called_once_with(self.journal.directory)
+        self.assertEqual(self.executor.paused, {operation})
+        self.assertTrue(controller.pending_preflight(self.journal.load()))
+        self.assertFalse(any("/retention/" in path for _, path, _ in queue.calls))
+
+    def test_uncertain_unprepared_probe_retirement_survives_restart(self):
+        from .native_resources import suspend_owned
+        from .shared_dispatch import TaskSelection
+
+        queue, controller = self.shared_controller()
+        self.preflight.select_candidate_mode(self.executor.capabilities())
+        selection = TaskSelection(
+            31,
+            1,
+            "native",
+            7,
+            "selected-profile",
+            "machine",
+            "candidate-set",
+            self.preflight.manual_only,
+            None,
+        )
+        operation = str(uuid4())
+        self.state["native_preflight"] = {
+            "accounts": {
+                "fixture": {
+                    "pending": True,
+                    "selection": selection.data(),
+                    "request": {
+                        "run_id": str(uuid4()),
+                        "operation_id": operation,
+                        "model": "model",
+                        "deadline": (
+                            datetime.now(timezone.utc) + timedelta(minutes=2)
+                        ).isoformat(),
+                        "policy": self.configuration["projects"][0]["execution_policy"],
+                    },
+                },
+            },
+        }
+        self.journal.save(self.state)
+
+        def stop_unknown(_):
+            [saved] = controller.pending_preflight(self.journal.load())
+            self.assertTrue(saved["retiring"])
+            return {"state": "unknown"}
+
+        with patch.object(self.executor, "stop", side_effect=stop_unknown) as stop:
+            with self.assertRaises(ReconciliationRequired):
+                suspend_owned(
+                    self.journal,
+                    self.state,
+                    ownership_lost=True,
+                    executor=self.executor,
+                )
+            restarted = Controller(queue, self.journal, backends=controller.backends)
+            self.assertEqual(
+                restarted.cycle(self.journal.load(), queue.configuration()),
+                "preflight_pending",
+            )
+        self.assertEqual(
+            [call.args for call in stop.call_args_list], [(operation,), (operation,)]
+        )
+        self.assertEqual(self.adapter.prepared, [])
+        self.assertEqual(queue.claims, [])
+
+    def test_lost_controller_proof_cannot_clear_uncertain_probe_termination(self):
+        from .native_resources import suspend_owned
+
+        queue, controller = self.shared_controller()
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        [operation] = self.adapter.starts
+        state = self.journal.load()
+        with patch.object(
+            self.executor, "stop", return_value={"state": "unknown"}
+        ) as stop:
+            with self.assertRaisesRegex(
+                ReconciliationRequired, "termination remains uncertain"
+            ):
+                suspend_owned(
+                    self.journal, state, ownership_lost=True, executor=self.executor
+                )
+        stop.assert_called_once_with(operation)
+        [entry] = controller.pending_preflight(self.journal.load())
+        self.assertTrue(entry["retiring"])
+        self.assertEqual(self.executor.purged, [])
+
+        suspend_owned(self.journal, state, ownership_lost=True, executor=self.executor)
+        self.assertFalse(controller.pending_preflight(self.journal.load()))
+        self.assertEqual(self.executor.purged, [operation])
+
+    def test_last_claim_read_blocks_worker_boot_capacity_or_qualification_change(self):
+        queue, controller = self.shared_controller()
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        [operation] = self.adapter.starts
+        self.adapter.state = "exited"
+        receipt = self.executor.termination_receipt(operation)
+        receipt.update(state="exited", resources_terminated=True)
+        with patch.object(self.executor, "termination_receipt", return_value=receipt):
+            self.assertEqual(
+                controller.cycle(self.state, queue.configuration()), "preflight_pending"
+            )
+
+        original_capabilities = self.executor.capabilities
+        original_prepare = self.journal.prepare
+        for changed in (
+            {"worker_boot": str(uuid4())},
+            {"accepting_work": False},
+            {"qualified": False},
+        ):
+            with self.subTest(changed=changed):
+                saved_intent = False
+
+                def prepare(*args):
+                    nonlocal saved_intent
+                    original_prepare(*args)
+                    saved_intent = True
+
+                def capabilities():
+                    current = original_capabilities()
+                    return {**current, **changed} if saved_intent else current
+
+                with (
+                    patch.object(self.journal, "prepare", side_effect=prepare),
+                    patch.object(
+                        self.executor, "capabilities", side_effect=capabilities
+                    ),
+                ):
+                    self.assertEqual(
+                        controller.cycle(self.state, queue.configuration()), "wait"
+                    )
+                self.assertTrue(saved_intent)
+                self.assertIsNone(self.journal.load()["operation"])
+                self.assertIsNone(self.journal.load()["gates"]["pending_claim"])
+        self.assertEqual(queue.claims, [])
+        self.assertEqual(self.adapter.starts, [operation])
+
     def usage_checkpoint(self, read_usage):
         self.configuration = {**deepcopy(CONFIG), **self.configuration}
         self.configuration["accounts"] = [{"backend": "codex", "credential_id": 1}]
@@ -293,24 +584,15 @@ class NativePreflightTests(unittest.TestCase):
         self.queue.configuration = lambda: deepcopy(self.configuration)
         self.queue.gate_report = Mock()
         usage = SimpleNamespace(read_usage=read_usage)
-        controller = Controller(
-            self.queue,
-            self.journal,
-            gates=GateEvaluator(self.journal),
-            backends=BackendRegistry({"codex": lambda: usage}),
-        )
+        gates = GateEvaluator(self.journal, adapters={("codex", 1): usage})
 
         def check(*, active_prompt=False, verify_authority=None):
             if active_prompt:
                 return True
-            return (
-                controller.fresh_claim_gate(
-                    self.state,
-                    self.configuration["revision"],
-                    verify_authority=verify_authority,
-                )
-                is not None
-            )
+            decision = gates.evaluate(self.configuration, self.state)
+            if decision.allowed and verify_authority is not None:
+                verify_authority()
+            return decision.allowed and gates.current(decision)
 
         return check
 

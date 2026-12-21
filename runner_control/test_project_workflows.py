@@ -78,13 +78,13 @@ class MixedWorkflowWorker(AnalysisWorker):
 class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
     def setUp(self):
         super().setUp()
-        self.settings.tasks_per_window = 10
+        self.settings.tasks_per_turn = 10
         self.settings.implementation_model = "gpt-6.1-sol"
         self.settings.review_model = "gpt-6.3-astra"
         self.settings.analysis_model = "analysis-model"
         self.settings.save(
             update_fields=[
-                "tasks_per_window",
+                "tasks_per_turn",
                 "implementation_model",
                 "review_model",
                 "analysis_model",

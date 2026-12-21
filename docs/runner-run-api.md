@@ -6,12 +6,11 @@ its dedicated token; it cannot authenticate generic queue calls, and the generic
 token cannot claim owned runner work or retrieve execution credentials.
 
 `POST /api/v1/items/` still enqueues manual submissions.
-`POST /api/v1/items/claim/` returns HTTP 410. Configure a managed runner, assign
-its identity to a profile and confirm project access in Projects, then use
-`POST /api/v1/runner/runs/claim/` with the runner token, controller proof and
-current configuration revision. Use `manual_only: true` and the selected
-project IDs for manual-only claims. Existing legacy tokens can finish their
-original items through `/api/v1/items/<id>/finish/`.
+`POST /api/v1/items/claim/` returns HTTP 410. Enroll the Docker supervisor,
+enable a Code Runner profile and confirm project access in Projects. Use
+the machine routes to request candidates and claim a specific item with the
+runner token and controller proof. Existing legacy claim tokens can finish
+their original items through `/api/v1/items/<id>/finish/`.
 
 All machine paths begin `/api/v1/runner/`. GET identity/configuration/readback
 calls are observations; they cannot claim or start work. Claims, controller
@@ -21,6 +20,7 @@ have their own authenticated POST contracts and idempotency identities.
 | Path family | Responsibility |
 | --- | --- |
 | `identity/`, `configuration/` | Scoped identity, capabilities, frozen configuration inputs |
+| `candidates/` | Exact queued items and profile turn orders |
 | `runs/claim/`, `runs/active/`, `runs/<UUID>/` | Claim intent, current ownership and reconciliation |
 | `runs/<UUID>/claim/` | Recover an existing owned claim token |
 | `runs/<UUID>/progress/`, `artifacts/`, `evidence/` | Versioned progress and immutable evidence |
@@ -28,25 +28,80 @@ have their own authenticated POST contracts and idempotency identities.
 | `runs/<UUID>/analysis/filing/` | Authorize or reconcile issue filing after a verified private scan |
 | `runs/<UUID>/finish/` | Complete the owned attempt with its verified result |
 
-Machine configuration includes projects with a current approval for the caller's
-profile. Candidates require an enabled workflow and mode. Multiple approved
-profiles can run private workflows with distinct model accounts. GitHub writes
-require a single approved publication connection across the project.
+## Selection and claim
 
-Persist a run UUID before claiming. Repeating that UUID returns its original
-attempt or empty observation; it never selects new work. Use a new UUID for a new
-poll. Only claim/recovery responses expose the active claim token. Ordinary
-readbacks omit tokens, digests and secret payloads. The server enforces one active
-owned task and rejects foreign, stale or conflicting writes.
-Project mode and approved profile/account/source pins are checked on claim and
-again at protected dispatch. The claim also pins whether that attempt can
-publish. A later grant does not authorize previously private work.
+`GET configuration/` returns schema version 3, a shared `revision` and an ordered
+`profiles` list. Each entry contains its stable `runner_configuration_id`, its
+own `revision` and controls, approved project configurations and selected
+credential metadata. Profile revisions include applicable preflight grants, so
+revoking one invalidates earlier selections. Shared account and credential
+inventories are deduplicated. An identity with no assigned profiles receives an
+empty list.
+
+Configurations that fit in the response limit arrive in one JSON object. Larger
+configurations arrive as `{revision, offset, size, chunk}` envelopes, starting at
+offset zero. Each Base64 chunk contains bytes of the compact, key-sorted JSON
+document with the top-level revision omitted. For each continuation, send
+`revision=<revision>&offset=<bytes received>`. The app checks the current scoped
+revision on every request and returns HTTP 409 if it changed. The supervisor
+verifies offsets, total size and the assembled revision before using configuration.
+Each response is bounded to 1 MiB. Clients can request a smaller bound with
+`limit` (at least 256 bytes) and must carry it across continuations. The supervisor
+bounds reconstruction to 16 MiB of decoded JSON and uses one request deadline
+across all pages.
+
+`GET candidates/` returns schema version 2 and the `configuration_revision` and
+`selection_revision` for the current ordered queue. Each entry in `items`
+contains `item_id`, `project_id`, `workflow` (`native`, `review` or `analysis`),
+`profile_ids` in ordinary turn order, and `drain_profile_ids` in drain turn
+order. The latter contains only profiles with a relevant subscription that
+supports weekly drain. The trusted supervisor applies the current schedule,
+qualification, account and usage checks before selecting a profile. For the same
+item, an eligible draining account takes precedence. Set `manual_only=true`
+to limit issue fixes to manual submissions. Approved reviews and analysis retain
+their own eligibility checks.
+
+Pages use `after=<next_after>` when `next_after` is non-null. The selection
+revision covers all pages and must stay the same while traversing them. When it
+changes, fetch the first page again. A candidate page contains IDs and workflow
+metadata. Claiming is what retrieves the selected item's pinned source.
+
+Persist a run UUID before sending `POST runs/claim/` with `run_id`,
+`configuration_revision`, `selection_revision`, `item_id`, `profile_id`,
+`drain`, and `manual_only` when using that selector. The app rechecks the
+specific selection, project permissions, pause and revisions inside the claim
+transaction. The claim pins the profile, account, model, credential versions,
+source and publication authority. It updates the matching turn cursor once.
+The app keeps one active slot across all profiles, including frozen or unknown
+operations. A rejected claim leaves the turn unchanged.
+
+Repeating a committed UUID returns its original attempt, even after later
+configuration edits. If an uncertain claim has no committed attempt and should
+be closed, send `run_id` with `settle_empty: true`. It returns the committed
+attempt if one exists or seals the UUID empty without choosing new work. Use a
+new UUID for the next claim. Only claim and recovery responses return the active
+claim token. Ordinary readbacks omit claim tokens and credentials.
+
+Exact task preflight uses `item_id`, `profile_id`, `selection_revision` and
+`manual_only` when applicable, in addition to the existing credential grant
+fields. The grant must already permit the account. GitHub preflight also checks
+the approved coding project's exact source or publication selection. The
+existing account-only grant supports authorized connection status and allowance
+reads. The supervisor rechecks task eligibility before any paid preflight.
 
 Ownership is bound to a private controller secret and durable local journal.
 Immutable contexts, plans, native operations and factory artifacts retain their
 original run/configuration/candidate identities. A plan is task data, not authority
 to change tools or permissions. New source needs new trusted validation/review
 evidence before native delivery can be marked ready.
+
+If a saved profile becomes invalid during a run, its existing registered
+operations can still submit their exact delivery and termination evidence. Once
+termination is verified, the supervisor can report a failed or canceled result
+and release the slot. Starting work and issuing run credentials still require
+current profile authority. A malformed schedule does not prevent read-only
+GitHub reconciliation of existing work when its repository, owner, credential
+and policy checks still pass.
 
 Native success requires protected actual execution/termination receipts, current
 source/export checks, registered worker profiles and qualified roles. PR
@@ -55,6 +110,22 @@ public/redacted display documents or agent-created URLs cannot grant success.
 Read complete paginated artifacts and
 original authenticated worker statuses for recovery, rather than treating a
 truncated inline history as complete evidence.
+
+## Retention
+
+`GET /api/v1/runner/retention/` returns schema version 1 with `workspaces` and
+`logs` lists of eligible run IDs. Each list contains at most 100 IDs.
+`POST` also purges eligible server-side documents and logs in bounded batches.
+Only acknowledged terminal runs are eligible. Each run uses its pinned profile's
+current retention periods, or valid periods saved with the run if its profile
+has been deleted. Legacy runs with unresolved profiles remain protected.
+`policy` contains the single resolved legacy profile's periods in days when
+available and is otherwise empty. Use the run ID lists to decide what to remove.
+
+Report local cleanup to `runs/<UUID>/retention/workspace/` with `resource`
+set to `workspace` or `logs` and `status` set to `removed` or `missing`.
+The server rechecks the run's ownership, reporting acknowledgement and the
+applicable retention period before recording the result.
 
 ## Private fixes
 
@@ -86,12 +157,9 @@ termination, including when a checkout is still in progress.
 
 ## Private pull request reviews
 
-Request native candidates with `include_reviews=true`. A native claim can
-provide both explicit `project_ids` and `review_project_ids` arrays. Pass an
-empty coding array when only reviews are ready. Replaying a review claim UUID
-requires that its project appear in `review_project_ids`. If the original
-selection is unavailable, use the claim recovery path with the same controller
-proof.
+The candidates route includes eligible reviews with workflow `review`. Claim
+their exact item and profile through the shared selection contract. Recover a
+committed review claim through its original UUID and controller proof.
 
 The review source endpoint takes the active `claim_token` and `mode` of
 `bundle` or `check`. Bundle requests also supply the qualified

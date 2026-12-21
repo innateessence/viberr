@@ -6,7 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from .client import AmbiguousRequest
+from .client import AmbiguousRequest, ConflictError
 from .controller import Controller
 from .delivery import (
     DeliveryReadUnavailable,
@@ -79,6 +79,7 @@ class FeedbackApp:
                 "native_outcome": "reviewed",
                 "finish_digest": self.digest,
                 "configuration_snapshot": {
+                    "runner_configuration_id": 1,
                     "feedback": {"credential_id": 4},
                     "repository_url": f"https://github.com/{REPOSITORY}.git",
                     "review": deepcopy(PULL),
@@ -104,7 +105,11 @@ class FeedbackApp:
         self.confirmation = {"status": "confirmed"}
         self.calls = []
         self.config = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "runner_configuration_id": 1,
+            "accounts": [],
+            "credentials": [],
+            "projects": [],
             "revision": "runner-configuration",
             "native_dispatch_available": True,
             "global": {
@@ -116,8 +121,10 @@ class FeedbackApp:
             },
         }
 
-    def configuration(self):
-        return deepcopy(self.config)
+    def configuration(self, *, timeout=None):
+        from .test_runtime import shared_configuration
+
+        return shared_configuration(deepcopy(self.config))
 
     def request(self, method, path, payload=None, *, timeout):
         if not 0 < timeout <= 3:
@@ -520,15 +527,24 @@ class ReviewFeedbackTests(TestCase):
     def test_reads_final_pull_after_configuration_refresh_and_before_confirmation(self):
         steps = []
         original = self.app.request
+        current_configuration = self.app.configuration
         self.after_read = lambda: steps.append("pull")
 
         def request(method, path, payload=None, **kwargs):
-            steps.append(payload["action"] if payload is not None else "configuration")
+            steps.append(payload["action"])
             return original(method, path, payload, **kwargs)
+
+        def configuration(*, timeout=None):
+            if timeout is not None:
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 3)
+                steps.append("configuration")
+            return current_configuration(timeout=timeout)
 
         with (
             TemporaryDirectory() as directory,
             patch.object(self.app, "request", side_effect=request),
+            patch.object(self.app, "configuration", side_effect=configuration),
         ):
             controller = Controller(self.app, Journal(Path(directory)))
             controller.publish_review_feedback(self.app.local, self.app.configuration())
@@ -546,6 +562,20 @@ class ReviewFeedbackTests(TestCase):
             ],
         )
         self.assertEqual(self.app.result, {"outcome": "posted", "review_id": 70})
+
+    def test_paging_conflict_retries_configuration_before_posting_one_review(self):
+        configuration = self.app.configuration()
+        with TemporaryDirectory() as directory:
+            controller = Controller(self.app, Journal(Path(directory)))
+            with patch.object(
+                self.app,
+                "configuration",
+                side_effect=[ConflictError(), configuration, configuration],
+            ) as refresh:
+                controller.publish_review_feedback(self.app.local, configuration)
+            self.assertEqual(refresh.call_count, 3)
+        self.assertEqual(self.app.result, {"outcome": "posted", "review_id": 70})
+        self.assertEqual(len(self.writes()), 1)
 
     def test_rechecks_local_drain_after_confirmation(self):
         with TemporaryDirectory() as directory:

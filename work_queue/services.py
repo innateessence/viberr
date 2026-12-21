@@ -512,7 +512,14 @@ def issue_source_wait_reason(item):
     return ""
 
 
-def source_wait_reason(item, *, check_issue_work=None, run=None, lock_followup=False):
+def source_wait_reason(
+    item,
+    *,
+    check_issue_work=None,
+    run=None,
+    lock_followup=False,
+    followup_configuration=None,
+):
     if item.deleted_at or item.project.deleted_at:
         return "This work item or project was deleted."
     if item.source == QueueItem.Source.PULL:
@@ -525,7 +532,9 @@ def source_wait_reason(item, *, check_issue_work=None, run=None, lock_followup=F
         if item.followup:
             from runner_control.followup_services import followup_wait_reason
 
-            reason = followup_wait_reason(item, lock=lock_followup)
+            reason = followup_wait_reason(
+                item, followup_configuration, lock=lock_followup
+            )
             if reason:
                 return reason
             followup = item.followup
@@ -1074,7 +1083,7 @@ def reconcile_analysis(project, revision):
     return 0
 
 
-def item_capacity_wait_reason(item, outstanding=None):
+def item_capacity_wait_reason(item, outstanding=None, *, followup_configuration=None):
     if item.source in READ_ONLY_SOURCES or not (
         item.followup or item.project.publish_prs
     ):
@@ -1092,7 +1101,7 @@ def item_capacity_wait_reason(item, outstanding=None):
 
     from runner_control.followup_services import owned_followup_pull
 
-    pull = owned_followup_pull(item)
+    pull = owned_followup_pull(item, followup_configuration)
     return (
         capacity_wait_reason(item.project, outstanding, exempt_pull=pull)
         if pull
@@ -1108,6 +1117,7 @@ def claimable_items(
     manual_only=False,
     review_project_ids=None,
     analysis_project_ids=None,
+    followup_configurations=None,
 ):
     coding = ~Q(source__in=READ_ONLY_SOURCES)
     if not native or manual_only:
@@ -1137,16 +1147,31 @@ def claimable_items(
     reviews = [item for item in items if item.source == QueueItem.Source.PULL]
     scans = [item for item in items if item.source == QueueItem.Source.ANALYSIS]
     items = [item for item in items if item.source not in READ_ONLY_SOURCES]
+    outstanding = None
     if native:
         from runner_control.publication_services import outstanding_project_counts
 
         outstanding = outstanding_project_counts(
             item.project for item in items if item.followup or item.project.publish_prs
         )
-        items = [
-            item for item in items if not item_capacity_wait_reason(item, outstanding)
-        ]
-    eligible_ids = [item.pk for item in items if not source_wait_reason(item)]
+    eligible_ids = []
+    for item in items:
+        configurations = (
+            followup_configurations.get(item.project_id, ())
+            if item.followup and followup_configurations is not None
+            else (None,)
+        )
+        if any(
+            (
+                not native
+                or not item_capacity_wait_reason(
+                    item, outstanding, followup_configuration=configuration
+                )
+            )
+            and not source_wait_reason(item, followup_configuration=configuration)
+            for configuration in configurations
+        ):
+            eligible_ids.append(item.pk)
     eligible_ids.extend(item.pk for item in scans if not analysis_wait_reason(item))
     reviews_by_repository = {}
     for item in reviews:
@@ -1209,6 +1234,7 @@ def claim_item(
     manual_only=False,
     review=False,
     analysis=False,
+    followup_configuration=None,
 ):
     project_id = item.project_id
     project = Project.all_objects.select_for_update().get(pk=item.project_id)
@@ -1239,7 +1265,11 @@ def claim_item(
     reason = (
         analysis_wait_reason(item, now=now)
         if analysis
-        else source_wait_reason(item, lock_followup=native and bool(item.followup))
+        else source_wait_reason(
+            item,
+            lock_followup=native and bool(item.followup),
+            followup_configuration=followup_configuration,
+        )
     )
     if reason:
         return None
@@ -1272,7 +1302,9 @@ def claim_item(
         or (item.followup and not native)
     ):
         return None
-    if native and item_capacity_wait_reason(item):
+    if native and item_capacity_wait_reason(
+        item, followup_configuration=followup_configuration
+    ):
         return None
     repository_url = item.repository_url or normalize_repository_url(
         item.project.repository_url
@@ -1999,7 +2031,7 @@ def _apply_source_refresh(
     from runner_control.auth import token_digest
     from runner_control.configuration import (
         authorize_project_access,
-        configuration_document,
+        configuration_for_run,
     )
     from runner_control.models import Run
     from runner_control.native_services import (
@@ -2029,7 +2061,7 @@ def _apply_source_refresh(
             verify_active(run, claim_token)
             if run.item_id != item_id:
                 raise ValidationError("Run does not own this source item.")
-            authorize_project_access(run, configuration_document(runner), "native")
+            authorize_project_access(run, configuration_for_run(run), "native")
             followup = run.configuration_snapshot.get("followup")
             if run.item.source == QueueItem.Source.GITHUB or mode is not None:
                 secret = issue_source_credential(runner, run_id, claim_token)

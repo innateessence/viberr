@@ -18,7 +18,7 @@
   {% endif %}
   {% for runner in access_review.runners %}
     <div class="project-access-runner">
-      <h4>{{ runner.name }}{% if runner.identity_name %} · {{ runner.identity_name }}{% endif %}</h4>
+      <h4>{{ runner.name }}</h4>
       {% if not runner.enabled or runner.paused %}<p class="field-hint">{% if not runner.enabled %}Runner disabled{% else %}Runner paused{% endif %}</p>{% endif %}
       {% if runner.connection_changed %}
         <p class="notice notice-warning">Ollama connection details changed. Review the connection before allowing source access again.</p>

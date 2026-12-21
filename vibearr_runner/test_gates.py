@@ -25,7 +25,6 @@ CONFIG = {
         "schedule_mode": "continuous",
         "timezone": "UTC",
         "windows": [],
-        "tasks_per_window": 1,
         "reserve_enabled": False,
         "minimum_remaining_usage_percent": 40,
         "polling_interval_seconds": 60,
@@ -149,7 +148,7 @@ class GateTests(TestCase):
         self.usage(*self.allowance(reset, weekly=0))
         self.assertEqual(self.evaluate().reasons, ("usage_reserve",))
 
-    def test_weekly_refill_restores_normal_reserve_and_claim_cap(self):
+    def test_weekly_refill_restores_normal_reserve(self):
         self.weekly_drain(target=0)
         reset = self.now + timedelta(hours=12)
         self.usage(*self.allowance(reset, weekly=100))
@@ -166,12 +165,11 @@ class GateTests(TestCase):
             refilled.readings[0]["weekly_drain"]["suppressed_until"], reset.isoformat()
         )
         self.gates.complete_run(self.state, "run")
-        capped = self.evaluate()
-        self.assertEqual(capped.reasons, ("window_limit",))
-        self.assertEqual(capped.tasks_started, 1)
+        reevaluated = self.evaluate()
+        self.assertTrue(reevaluated.allowed)
+        self.assertEqual(reevaluated.tasks_started, 1)
 
         self.config["revision"] = "updated"
-        self.config["global"]["tasks_per_window"] = 2
         self.config["global"]["token_budget"]["drain_at_hours"] = 0
         self.evaluate()
         self.config["global"]["token_budget"]["drain_at_hours"] = 24
@@ -254,7 +252,7 @@ class GateTests(TestCase):
             decision.readings[0]["weekly_drain"]["suppressed_until"], reset.isoformat()
         )
 
-    def test_drain_waives_claim_cap_only_when_all_participating_accounts_drain(self):
+    def test_drain_does_not_relax_another_accounts_reserve(self):
         self.weekly_drain()
         reset = self.now + timedelta(minutes=10)
         self.usage(*self.allowance(reset))
@@ -264,7 +262,7 @@ class GateTests(TestCase):
         adapter = FakeUsage(self.allowance(reset + timedelta(days=1)))
         self.gates.adapters[("other", 2)] = adapter
         mixed = self.evaluate()
-        self.assertEqual(mixed.reasons, ("window_limit", "usage_reserve"))
+        self.assertEqual(mixed.reasons, ("usage_reserve",))
         self.assertTrue(mixed.readings[0]["weekly_drain"]["active"])
         self.assertFalse(mixed.readings[1]["weekly_drain"]["active"])
         adapter.reading = UsageReading(True, self.allowance(reset + timedelta(hours=6)))
@@ -277,7 +275,7 @@ class GateTests(TestCase):
         adapter.reading = UsageReading(True, self.allowance(reset + timedelta(hours=6)))
         self.usage(*self.allowance(reset + timedelta(days=7), weekly=41))
         after_reset = self.evaluate()
-        self.assertEqual(after_reset.reasons, ("window_limit",))
+        self.assertTrue(after_reset.allowed)
         self.assertTrue(after_reset.permits_active_prompt)
 
     def test_invalid_or_incomplete_readings_never_relax_weekly_reserve(self):
@@ -508,7 +506,8 @@ class GateTests(TestCase):
         self.gates.record_claim(self.state, "run")
         self.assertEqual(self.state["gates"]["counts"], {decision.interval["id"]: 1})
         self.gates.complete_run(self.state, "run")
-        self.assertEqual(self.evaluate().reasons, ("window_limit",))
+        self.assertEqual(self.evaluate().tasks_started, 1)
+        self.assertTrue(self.evaluate().allowed)
 
     def test_confirmed_claim_consumes_checkpoint_before_another_claim(self):
         decision = self.claim()
@@ -516,7 +515,7 @@ class GateTests(TestCase):
             self.gates.prepare_claim(self.state, "other", decision)
         self.assertEqual(self.state["gates"]["owned_run_id"], "run")
 
-    def test_completed_claim_cannot_reuse_checkpoint_to_bypass_window_limit(self):
+    def test_completed_claim_cannot_reuse_checkpoint(self):
         decision = self.claim()
         self.gates.complete_run(self.state, "run")
         self.state = self.journal.load()
@@ -583,12 +582,12 @@ class GateTests(TestCase):
         self.assertEqual(decision.configuration_revision, "changed")
         self.assertIn("paused", decision.reasons)
 
-    def test_continuous_limit_resets_at_local_midnight(self):
+    def test_continuous_count_resets_at_local_midnight(self):
         self.config["global"]["timezone"] = "America/Los_Angeles"
         self.now = datetime(2026, 11, 17, 7, 59, tzinfo=UTC)
         previous = self.claim()
         self.gates.complete_run(self.state, "run")
-        self.assertFalse(self.evaluate().allowed)
+        self.assertEqual(self.evaluate().tasks_started, 1)
         self.now += timedelta(minutes=1)
         current = self.evaluate()
         self.assertTrue(current.allowed)
@@ -803,9 +802,9 @@ class GateTests(TestCase):
         self.claim()
         self.gates.complete_run(self.state, "run")
         self.now += timedelta(hours=2)
-        self.assertEqual(self.evaluate().reasons, ("window_limit",))
+        self.assertEqual(self.evaluate().tasks_started, 1)
 
-    def test_dst_erased_weekly_gap_does_not_reset_limit_after_restart(self):
+    def test_dst_erased_weekly_gap_preserves_window_history_after_restart(self):
         self.config["global"].update(
             schedule_mode="windows",
             timezone="America/Los_Angeles",
@@ -821,7 +820,8 @@ class GateTests(TestCase):
         for day in (3, 7, 9, 14):
             with self.subTest(day=day):
                 self.now = datetime(2026, 3, day, 18, tzinfo=UTC)
-                self.assertEqual(self.evaluate().reasons, ("window_limit",))
+                self.assertEqual(self.evaluate().tasks_started, 1)
+                self.assertTrue(self.evaluate().allowed)
 
 
 class ScheduleTests(TestCase):
@@ -947,9 +947,19 @@ class ControllerGateTests(ServerCase):
         self.assertFalse(any(method == "POST" for method, path in self.server.calls))
 
     def test_poll_persists_and_publishes_gates_without_claiming(self):
-        config = copy.deepcopy(CONFIG)
-        config["schema_version"] = 2
-        config["execution_ready"] = False
+        profile = copy.deepcopy(CONFIG)
+        profile.update(
+            schema_version=2,
+            execution_ready=False,
+            runner_configuration_id=1,
+            credentials=[],
+        )
+        config = {
+            "schema_version": 3,
+            "revision": "shared",
+            "global": profile["global"],
+            "profiles": [profile],
+        }
         self.server.responses["/api/v1/runner/configuration/"] = (200, config)
         self.server.responses["/api/v1/runner/gates/report/"] = (
             200,
@@ -968,44 +978,52 @@ class ControllerGateTests(ServerCase):
         )
 
     def test_idle_runner_rechecks_at_drain_start_before_its_poll_interval(self):
-        config = copy.deepcopy(CONFIG)
-        config["global"].update(
-            polling_interval_seconds=86400,
-            token_budget={
-                "id": 1,
-                "name": "Weekly reserve",
-                "weekly_remaining_percent": 40,
-                "five_hour_remaining_percent": 0,
-                "drain_at_hours": 24,
-                "drain_remaining_percent": 5,
-            },
+        from .backend_registry import BackendRegistry
+        from .test_shared_dispatch import (
+            ReadyLifecycle,
+            SharedQueue,
+            candidate,
+            profile,
         )
-        self.server.responses["/api/v1/runner/configuration/"] = (200, config)
-        self.server.responses["/api/v1/runner/gates/report/"] = (
-            200,
-            {"schema_version": 1},
-        )
+        from .test_subscription_gates import BoundUsage
+
+        config = profile(1, "codex", 1, 1)
+        config["global"]["polling_interval_seconds"] = 86400
+        config["accounts"][0]["token_budget"] = {
+            "id": 1,
+            "name": "Weekly reserve",
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 0,
+            "drain_at_hours": 24,
+            "drain_remaining_percent": 5,
+        }
+        queue = SharedQueue([config], [candidate(71, 1, [1], drain=[1])])
+        queue.configuration_document["global"]["polling_interval_seconds"] = 86400
         stop = threading.Event()
         with Journal(self.path) as journal:
-            gates = GateEvaluator(
+            usage = BoundUsage(
+                "f" * 64,
+                [
+                    UsageWindow(
+                        "weekly", 20, NOW, NOW + timedelta(hours=24, seconds=3)
+                    ),
+                    UsageWindow("five_hour", 70, NOW, NOW + timedelta(hours=4)),
+                ],
+            )
+            controller = Controller(
+                queue,
                 journal,
-                clock=lambda: NOW,
-                adapters={
-                    ("fake", 1): FakeUsage(
-                        [
-                            UsageWindow(
-                                "weekly", 20, NOW, NOW + timedelta(hours=24, seconds=3)
-                            ),
-                            UsageWindow("five_hour", 70, NOW, NOW + timedelta(hours=4)),
-                        ]
-                    )
-                },
+                stop,
+                gates=GateEvaluator(journal, clock=lambda: NOW),
+                backends=BackendRegistry({"codex": lambda: usage}),
+                lifecycle_factory=lambda *_, **__: ReadyLifecycle(),
             )
             with patch.object(
                 stop, "wait", side_effect=lambda delay: stop.set()
             ) as wait:
-                controller = Controller(self.client, journal, stop, gates=gates)
-                with patch.object(controller, "probe", return_value=config):
+                with patch.object(
+                    controller, "probe", side_effect=lambda _: queue.configuration()
+                ):
                     controller.run()
             wait.assert_called_once_with(3)
             self.assertEqual(

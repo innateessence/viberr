@@ -324,8 +324,8 @@ class AnalysisIntegrationTests(AnalysisIntegrationFixture, TestCase):
         run = Run.objects.get(item=item, state=Run.State.COMPLETED)
         self.assert_report(run, CRASH, verified=True)
         [claim] = self.requests_to("/runs/claim/")
-        self.assertEqual(claim["project_ids"], [])
-        self.assertEqual(claim["analysis_project_ids"], [self.project.pk])
+        self.assertEqual(claim["item_id"], item.pk)
+        self.assertEqual(claim["profile_id"], self.settings.pk)
         self.assertIs(claim["manual_only"], True)
         candidate_queries = [
             query
@@ -334,7 +334,7 @@ class AnalysisIntegrationTests(AnalysisIntegrationFixture, TestCase):
         ]
         self.assertTrue(candidate_queries)
         self.assertTrue(
-            all(query.get("include_analysis") == "true" for query in candidate_queries)
+            all(query.get("manual_only") == "true" for query in candidate_queries)
         )
         old_task.refresh_from_db()
         self.assertEqual(old_task.status, QueueItem.Status.QUEUED)

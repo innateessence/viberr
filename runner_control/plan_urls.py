@@ -35,6 +35,11 @@ urlpatterns = [
         name="runner_schedule_delete",
     ),
     path("coding-runners/", configuration_views.index, name="coding_runner_list"),
+    path(
+        "coding-runners/reorder/",
+        configuration_views.reorder,
+        name="coding_runner_reorder",
+    ),
     path("coding-runners/add/", configuration_views.edit, name="coding_runner_add"),
     path(
         "coding-runners/<int:settings_id>/",

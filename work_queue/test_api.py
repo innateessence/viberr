@@ -8,9 +8,9 @@ from django.urls import reverse
 from credentials.test_models import TEST_KEY
 from projects.models import Project
 from runner_control.auth import token_digest
-from runner_control.configuration import configuration_document
 from runner_control.models import RunnerIdentity
 from runner_control.test_support import (
+    claim_hints,
     CONTROLLER_SECRET,
     approve_test_project,
     provision_test_profile,
@@ -47,6 +47,7 @@ class APITests(TestCase):
             token_digest=token_digest(token),
             controller_digest=token_digest(CONTROLLER_SECRET),
         )
+        runner.controller_proven = True
         approve_test_project(
             self.project, provision_test_profile(runner), publish_prs=True
         )
@@ -54,9 +55,7 @@ class APITests(TestCase):
             reverse("runner_claim"),
             {
                 "run_id": str(uuid.uuid4()),
-                "configuration_revision": configuration_document(runner)["revision"],
-                "project_ids": [self.project.pk],
-                "manual_only": True,
+                **claim_hints(runner, manual_only=True),
             },
             content_type="application/json",
             HTTP_AUTHORIZATION=f"Bearer {token}",

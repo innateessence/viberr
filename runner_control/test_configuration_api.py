@@ -1,9 +1,9 @@
 from .test_support import (
+    claim_hints,
     approve_test_project,
     provision_controller,
     verify_fixture_subscription,
 )
-import json
 from unittest.mock import patch
 import uuid
 
@@ -19,7 +19,7 @@ from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
 
 from .auth import token_digest
-from .configuration import configuration_document
+from .configuration import configuration_document, shared_configuration
 from .deletion import delete_credential
 from .models import Run, RunnerIdentity
 from .settings_models import ProjectRunnerSettings, RunnerSettings
@@ -59,12 +59,13 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.project.runner_approvals = {}
         approve_test_project(self.project, self.profile, publish_prs=True)
 
-    def claim(self, revision):
+    def claim(self, hints=None):
         return self.client.post(
             reverse("runner_claim"),
-            json.dumps(
-                {"run_id": str(uuid.uuid4()), "configuration_revision": revision}
-            ),
+            {
+                "run_id": str(uuid.uuid4()),
+                **(claim_hints(self.runner) if hints is None else hints),
+            },
             content_type="application/json",
         )
 
@@ -94,9 +95,9 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
     def test_configuration_authenticates_runner(self):
         response = self.client.get(reverse("runner_configuration"))
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["schema_version"], 2)
+        self.assertEqual(response.json()["schema_version"], 3)
         self.assertEqual(
-            response.json()["revision"], configuration_document()["revision"]
+            response.json()["revision"], shared_configuration(self.runner)["revision"]
         )
         self.assertEqual(response["Cache-Control"], "no-store")
         self.assertNotIn("encrypted-reference", response.content.decode())
@@ -111,11 +112,11 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         )
         before = configuration_document()
         self.assertEqual(before["accounts"], [])
-        response = self.claim(before["revision"])
+        response = self.claim()
         self.assertEqual(response.status_code, 200, response.content)
         self.assertIsNone(response.json()["item"])
         SubscriptionLogin.objects.filter(pk=self.backend.pk).update(account_owner=True)
-        response = self.claim(configuration_document()["revision"])
+        response = self.claim()
         self.assertEqual(response.json()["item"]["id"], item.pk)
 
     def test_conflicting_subscription_holds_only_its_own_projects(self):
@@ -145,7 +146,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         }
         self.assertTrue(annotated[self.backend.pk]["budget_conflict"])
         self.assertFalse(annotated[other.pk]["budget_conflict"])
-        response = self.claim(document["revision"])
+        response = self.claim()
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["item"]["id"], ready.pk)
         waiting.refresh_from_db()
@@ -178,7 +179,9 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.assertNotIn(slug, response.content.decode())
         document = response.json()
         configuration = next(
-            row for row in document["projects"] if row["project_id"] == self.project.pk
+            row
+            for row in document["profiles"][0]["projects"]
+            if row["project_id"] == self.project.pk
         )
         self.assertIsNone(configuration["fork"])
         self.assertFalse(configuration["native_dispatch_available"])
@@ -203,7 +206,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.assertNotIn(
             credential.pk, {row["id"] for row in configured["credentials"]}
         )
-        response = self.claim(configured["revision"])
+        response = self.claim()
         self.assertEqual(response.status_code, 200, response.content)
         self.assertNotIn(slug, response.content.decode())
         self.assertEqual(response.json()["item"]["id"], ready.pk)
@@ -315,8 +318,8 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.project.monitored = self.project.fix_issues = True
         self.project.save()
         item = enqueue_item(project=self.project, title="Configured task")
-        revision = configuration_document()["revision"]
-        response = self.claim(revision)
+        revision = shared_configuration(self.runner)["profiles"][0]["revision"]
+        response = self.claim()
         self.assertEqual(response.status_code, 200, response.content)
         run = Run.objects.get(item=item)
         self.assertEqual(run.configuration_revision, revision)
@@ -344,12 +347,13 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         saved = RunnerSettings.objects.get(pk=1)
         saved.execution_policy["cpu_limit"] = 4
         saved.save()
-        original = configuration_document()
+        original = shared_configuration(self.runner)
         item = enqueue_item(project=self.project, title="Run the project tests")
+        original_hints = claim_hints(self.runner)
         self.edit_checks(ValidationChecks.STDLIB)
 
         document = self.client.get(reverse("runner_configuration")).json()
-        effective = document["projects"][0]
+        effective = document["profiles"][0]["projects"][0]
         policy = ExecutionPolicy.from_data(effective["execution_policy"])
         self.assertEqual(effective["validation_profile"], ValidationChecks.STDLIB)
         self.assertEqual(effective["effective"]["execution_policy"], policy.to_data())
@@ -358,10 +362,17 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.assertEqual(effective["policy_digest"], policy.digest)
         self.assertNotEqual(original["revision"], document["revision"])
 
-        self.assertEqual(self.claim(original["revision"]).status_code, 400)
+        self.assertEqual(self.claim(original_hints).status_code, 400)
         selection = self.client.get(reverse("runner_candidates")).json()
-        self.assertEqual(selection["project_ids"], [self.project.pk])
-        response = self.claim(selection["configuration_revision"])
+        self.assertEqual([row["item_id"] for row in selection["items"]], [item.pk])
+        response = self.claim(
+            {
+                "item_id": item.pk,
+                "profile_id": selection["items"][0]["profile_ids"][0],
+                "configuration_revision": selection["configuration_revision"],
+                "selection_revision": selection["selection_revision"],
+            }
+        )
         self.assertEqual(response.status_code, 200, response.content)
         run = Run.objects.get(item=item)
         self.assertEqual(
@@ -373,7 +384,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.edit_checks(ValidationChecks.UNSUPPORTED)
         item = enqueue_item(project=self.project, title="Work to run manually")
         configuration = self.client.get(reverse("runner_configuration")).json()
-        effective = configuration["projects"][0]
+        effective = configuration["profiles"][0]["projects"][0]
         self.assertTrue(effective["monitored"])
         self.assertTrue(effective["fix_issues"])
         self.assertFalse(effective["autonomous"])
@@ -382,9 +393,13 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.assertEqual(effective["required_capabilities"], [])
         self.assertEqual(effective["errors"][0]["code"], "unsupported_checks")
         self.assertEqual(
-            self.client.get(reverse("runner_candidates")).json()["project_ids"], []
+            [
+                row["project_id"]
+                for row in self.client.get(reverse("runner_candidates")).json()["items"]
+            ],
+            [],
         )
-        response = self.claim(configuration["revision"])
+        response = self.claim()
         self.assertEqual(response.status_code, 200, response.content)
         self.assertIsNone(response.json()["item"])
         queue = self.client.get(reverse("index"))
@@ -459,7 +474,10 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.assertEqual(queue.context["queue_count"], 1)
         self.assertNotContains(queue, "No supported checks selected for this project.")
         self.assertEqual(
-            self.client.get(reverse("runner_candidates")).json()["project_ids"],
+            [
+                row["project_id"]
+                for row in self.client.get(reverse("runner_candidates")).json()["items"]
+            ],
             [self.project.pk],
         )
 
@@ -479,29 +497,31 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.project.fix_issues = False
         self.project.save(update_fields=["fix_issues"])
         original = configuration_document()
+        original_hints = claim_hints(self.runner)
         self.project.monitored = True
         self.project.save(update_fields=["monitored"])
         monitored = configuration_document()
+        monitored_hints = claim_hints(self.runner)
         self.assertNotEqual(original["revision"], monitored["revision"])
         self.assertFalse(monitored["projects"][0]["autonomous"])
-        self.assertEqual(self.claim(original["revision"]).status_code, 400)
+        self.assertEqual(self.claim(original_hints).status_code, 400)
 
         self.project.fix_issues = True
         self.project.save(update_fields=["fix_issues"])
         fixing = configuration_document()
         self.assertNotEqual(monitored["revision"], fixing["revision"])
         self.assertTrue(fixing["projects"][0]["autonomous"])
-        self.assertEqual(self.claim(monitored["revision"]).status_code, 400)
+        self.assertEqual(self.claim(monitored_hints).status_code, 400)
         item.refresh_from_db()
         self.assertEqual(item.status, QueueItem.Status.QUEUED)
 
     def test_stale_preflight_never_claims_item_or_creates_run(self):
         item = enqueue_item(project=self.project, title="Wait for preflight")
-        revision = configuration_document()["revision"]
+        hints = claim_hints(self.runner)
         saved = RunnerSettings.objects.get(pk=1)
         saved.paused = True
         saved.save()
-        response = self.claim(revision)
+        response = self.claim(hints)
         self.assertEqual(response.status_code, 400)
         item.refresh_from_db()
         self.assertEqual(item.status, QueueItem.Status.QUEUED)
@@ -512,7 +532,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         saved = RunnerSettings.objects.get(pk=1)
         saved.implementation_model = ""
         saved.save()
-        response = self.claim(configuration_document()["revision"])
+        response = self.claim()
         self.assertEqual(response.status_code, 200)
         item.refresh_from_db()
         self.assertEqual(item.status, QueueItem.Status.QUEUED)
@@ -531,7 +551,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         approve_test_project(invalid, self.profile, publish_prs=True)
         waiting = enqueue_item(project=invalid, title="Invalid first")
         valid = enqueue_item(project=self.project, title="Valid second")
-        response = self.claim(configuration_document()["revision"])
+        response = self.claim()
         self.assertEqual(response.json()["item"]["id"], valid.pk)
         waiting.refresh_from_db()
         self.assertEqual(waiting.status, "queued")
@@ -539,6 +559,4 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
     def test_disabled_native_execution_does_not_claim_manual_work(self):
         enqueue_item(project=self.project, title="Wait")
         RunnerSettings.objects.filter(pk=1).update(enabled=False)
-        self.assertIsNone(
-            self.claim(configuration_document()["revision"]).json()["item"]
-        )
+        self.assertIsNone(self.claim().json()["item"])

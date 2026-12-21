@@ -1,4 +1,5 @@
 from .test_support import (
+    claim_hints,
     CONTROLLER_SECRET,
     approve_test_project,
     provision_controller,
@@ -107,7 +108,7 @@ class SelectedSecretTests(TestCase):
         self.run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            **claim_hints(self.runner),
         )
         return self.run
 
@@ -152,7 +153,7 @@ class SelectedSecretTests(TestCase):
         self.run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document(self.runner)["revision"],
+            **claim_hints(self.runner),
         )
         response = self.run_secret()
         self.assertEqual(response.status_code, 200)

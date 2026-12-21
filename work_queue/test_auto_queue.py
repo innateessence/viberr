@@ -10,9 +10,9 @@ from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ProjectMode, ValidationChecks
 from runner_control.auth import token_digest
-from runner_control.configuration import configuration_document
 from runner_control.models import RunnerIdentity
 from runner_control.test_support import (
+    claim_hints,
     approve_test_project,
     provision_controller,
     provision_test_profile,
@@ -152,14 +152,11 @@ class UnifiedQueueTests(TestCase):
     def test_manual_only_runner_claim_leaves_imported_work_for_native_intake(self):
         self.runner = self.approve_coding()
         provision_controller(self)
-        revision = configuration_document(self.runner)["revision"]
         response = self.client.post(
             reverse("runner_claim"),
             {
                 "run_id": str(uuid4()),
-                "configuration_revision": revision,
-                "project_ids": [self.project.pk],
-                "manual_only": True,
+                **claim_hints(self.runner, manual_only=True),
             },
             content_type="application/json",
             HTTP_AUTHORIZATION="Bearer runner-token",

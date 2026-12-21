@@ -1,11 +1,43 @@
 # Code runner configuration
 
-Open **Configuration → Code Runners** to add, edit, or delete named runner
-configurations. Each selects one reusable schedule and has its own task-window
-limit, polling interval, pause controls, backend, credentials, and retention.
-There is no configured limit on the number of runners or schedules. Issue import
-credentials and intervals remain on **Settings** and are independent of execution
-schedules.
+Open **Configuration → Code Runners** to add or manage named profiles. Each
+profile selects a reusable schedule, processing controls, a provider connection,
+models and retention. The Docker runner uses these profiles to work through one
+shared queue, one task at a time. Issue discovery uses its own connection and
+interval in **Settings** and follows its own schedule.
+The shared runner checks the queue at the shortest polling interval among
+enabled, unpaused profiles.
+
+## Priority and tasks per turn
+
+Code Runners lists profiles in priority order. Drag the handle or use the
+up and down arrow buttons to move a profile. Each move saves immediately.
+Reordering starts the next selection at the new top and leaves active work on
+its selected profile. See the list on [desktop](screenshots/shared-10/priority-desktop.png)
+and [mobile](screenshots/shared-10/priority-mobile.png).
+
+**Tasks per turn** is blank and displays **Disabled** by default. Leave it
+blank for unlimited work while eligible, or enter a positive whole number
+to give other eligible profiles a turn after that many new claims. The
+**Enabled** switch controls whether the profile can work. With every turn
+blank, the first eligible profile wins each task and the others act as backups.
+An unlimited profile can keep its turn while eligible. Give every participating
+profile a number if you want it to yield regularly. With two eligible profiles
+set to 2 and 1, the cycle is A, A, B, then starts again.
+
+Each task still needs an approved profile, an open schedule, required connections
+and enough allowance. Selection skips unavailable profiles. A profile can keep
+working if it is the only eligible choice. Turns survive restarts and count
+new claims, including failed tasks. Prompts, retries of the same claim and
+recovery of active work consume no extra turns.
+
+On upgrade, processing is disabled and the old **Task cap per window** is
+retired. Every profile starts with turns disabled. A profile formerly limited
+to one task per window can now work throughout an open schedule. Review the
+schedule, priority and turns before enabling each profile. See the turn field
+on [desktop](screenshots/shared-10/editor-desktop.png) and [mobile](screenshots/shared-10/editor-mobile.png).
+
+## Models and schedules
 
 Choose **Implementation model**, **Review model** and **Analysis model** in the
 code runner editor. For example, select `gpt-6.2-sol` for implementation and
@@ -31,7 +63,7 @@ Open **Configuration → Schedules**, directly below Code Runners, to create,
 edit, and delete named schedules. A schedule owns its processing mode, timezone,
 and time ranges. Choose it in the code runner's Schedule field. Multiple
 runners may use the same schedule. Editing it updates every assigned runner at
-its next processing gate. Task-window limits are counted separately per runner.
+its next processing gate.
 An assigned schedule cannot be deleted until its runners use another schedule.
 The default **Always on** schedule remains available for new runners.
 
@@ -70,10 +102,10 @@ drain, the runner restores the usual weekly reserve for that account until the
 reset time first observed during that drain passes. An active prompt can finish, and
 new tasks and prompts follow the usual limits during that time.
 
-The runner can take an eligible task past its task-window limit while the
-subscriptions required by that task are in their weekly drain periods. Every
-claim counts toward the window limit when normal processing resumes. Pauses,
-processing schedules, project limits, and publication rules still apply.
+When a profile can use expiring allowance for the task at hand, it takes
+priority over profiles using regular allowance. Eligible draining profiles
+follow their own turn order. The ordinary turn resumes when drain no longer
+applies. Pauses, schedules, project limits and publication rules still apply.
 **Activity** and **Dashboard** show remaining allowances and drain state from saved
 per-connection reports. During an open processing window with no eligible work or
 pending authentication, the runner refreshes one authorized subscription per
@@ -95,24 +127,17 @@ enable processing or bypass runtime/account qualification.
 The upgrade carries a runner’s saved policy to its subscription when the assignment
 is unambiguous. When old runners assigned different policies to the same subscription,
 open its connection and save a budget selection to resume processing.
-The app and supervisor use version 2 of the machine configuration and gate
-report schema for account budgets. Keep their images on matching releases.
-Claim snapshots retain their existing version 1 schema and saved gate reports
-from version 1 remain readable.
+Keep the app and runner images on matching releases. Shared runner configuration
+uses schema version 3. Claim snapshots retain version 1.
 See the [budget list](screenshots/shared-07/token-budgets-desktop.png) and
 [mobile editor](screenshots/shared-07/token-budget-edit-mobile.png).
 
-## Runner identity and execution settings
+## Execution settings
 
-The built-in **Default runner** is the fallback configuration. Provision a
-dedicated identity using the app image entrypoint and a private runner token:
-`docker compose run --rm app python manage.py provision_runner <name>`.
-An identity can be assigned to one configuration. Identities without an assignment
-use Default runner.
-New configurations start disabled and may be saved before an identity is
-provisioned. Saving a configuration does not start a supervisor or qualify its
-runtime; native execution still requires the registered isolated runtime and
-verified adapter described in [Docker operations](docker-operations.md).
+New profiles start disabled and can be saved before the Docker runner is
+enrolled. Enabling work requires the existing shared runner and the verified
+isolated runtime described in [Docker operations](docker-operations.md).
+Open **Health** to inspect the machine enrollment and processing diagnostics.
 
 New runners use the default isolated execution policy, empty runner-level setup
 and validation command lists, and time limits of two hours per task, one hour
@@ -120,15 +145,9 @@ for implementation, and 30 minutes for validation. The worker still runs its
 required validation checks. Editing a runner preserves its stored policy, command
 lists, and time limits. Projects can still override policy and command lists.
 
-Run one independent supervisor deployment per identity, each with its own token
-and persistent state directory. The authenticated identity automatically selects
-its configuration on polling; no supervisor configuration changes are needed to
-select a saved schedule. The queue still permits one active task across all
-runners. Overlapping schedules compete for that slot. Assignments cannot change
-while an affected identity owns active work. To delete an additional configuration,
-first unassign its identity after finishing or canceling work. Unassignment returns
-that identity to the default configuration; disable the machine identity first if
-it should stop polling. The default configuration cannot be deleted.
+To delete a profile, finish or reconcile its active work, then open its editor
+and choose **Delete code runner**. Run history stays available. The built-in
+default profile can be edited, disabled or moved in the priority order.
 
 Choose **Scheduled time ranges**, then select the start days and enter a **Start time**
 and **End time**. Use **Every day**, **Weekdays**, or **Weekends** to select days
@@ -167,7 +186,7 @@ and the issue-read GitHub connection. The app fetches the pinned pull request
 revision and gives the qualified read-only reviewer a bounded file containing the
 diff and relevant source. The worker disables the reviewer's tools. Reviews
 require no repository publication credential.
-They share the runner's schedule, reserves, task limit and claim slot with coding
+They share the runner's schedule, reserves, turns and claim slot with coding
 work. The runner verifies the current revision before the prompt and before it
 saves a private report in History.
 
@@ -337,25 +356,17 @@ If Vibearr cannot read its stored GitHub credentials, it withholds fork URLs.
 Restore the original `VIBEARR_CREDENTIAL_KEY` if it is missing before setting or
 editing a fork URL.
 
-`GET /api/v1/runner/configuration/` requires a runner identity bearer token, not
-the ordinary queue token. It returns `runner_configuration_id`, schema_version,
-revision, global, projects, accounts, selected credential metadata, and readiness.
-The `global` object contains the authenticated runner's settings. Project entries
-contain effective values, sources, structural errors and required capabilities.
-No secret ciphertext/plaintext is serialized. The account inventory includes
-stage defaults and overrides for projects configured for supported coding or
-private reviews. The app uses the selected issue-read credential for review source.
+`GET /api/v1/runner/configuration/` requires a runner identity bearer token.
+The response includes a shared configuration revision and the enrolled machine’s
+profiles in priority order. Each profile carries its own revision, settings,
+approved project definitions and selected credential metadata. The shared
+account inventory covers the subscriptions used by those profiles. The response
+withholds credential secrets.
 
-A canonical SHA-256 revision changes with the selected runner configuration, schedule and token budget,
-project definitions, overrides and selected credential metadata/rotation timestamps.
-Edits to an unassigned schedule, another runner, or the import interval do not alter it. Claim preflight
-supplies that revision. Inside the claim transaction,
-`locked_configuration_snapshot(project, expected_revision, runner)` locks settings
-and credentials, rejects stale/structurally incomplete configuration, and returns
-`(revision, snapshot)`. The run retains the selected configuration ID and settings
-snapshot. Later gates read that identity's current pause, schedule and reserve controls.
-Backend, model, instruction and command edits apply to new attempts. Authority checks
-can also stop an active run if its effective provider or model changes. Native
-execution rejects a changed configuration assignment. Configuration/project saves
-share the default settings row lock. Direct SQL/bulk updates must coordinate this
-lock. Credential delivery validates the selected runner's references and grants.
+Claim preflight supplies the shared revision and the selected profile ID. Inside
+the claim transaction the app checks the configuration again and pins the selected
+profile, effective settings and credential references. Active runs keep their
+selected profile, with later gates checking its current pause, schedule and reserve
+controls. Backend, model, instruction and command edits apply to new attempts.
+Authority checks can stop active work if the effective provider or model changes.
+Credential delivery validates the selected profile’s references and grants.

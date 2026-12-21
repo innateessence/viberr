@@ -18,10 +18,10 @@ from credentials.test_models import TEST_KEY
 from projects.models import Project, ProjectMode
 
 from .auth import token_digest
-from .configuration import configuration_document
+from .configuration import configuration_document, shared_configuration
 from .gate_models import RunnerGateEvidence
 from .models import RunnerIdentity
-from .settings_models import TokenBudget
+from .settings_models import RunnerSettings, TokenBudget
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -33,6 +33,7 @@ class GateEvidenceTests(TestCase):
             token_digest=token_digest("gate-test-token"),
         )
         provision_controller(self)
+        RunnerSettings.objects.filter(pk=1).update(identity=self.runner)
         self.auth = {
             "HTTP_AUTHORIZATION": "Bearer gate-test-token",
             "HTTP_X_VIBEARR_CONTROLLER_SECRET": CONTROLLER_SECRET,
@@ -45,7 +46,7 @@ class GateEvidenceTests(TestCase):
             "checked_at": now.isoformat(),
             "checkpoint": "claim",
             "run_id": None,
-            "configuration_revision": configuration_document()["revision"],
+            "configuration_revision": configuration_document(self.runner)["revision"],
             "interval": {
                 "id": "day:UTC:2026-11-16",
                 "start": now.isoformat(),
@@ -110,6 +111,7 @@ class GateEvidenceTests(TestCase):
         connection.set_secret("managed-subscription-login")
         connection.save()
         verify_fixture_subscription(connection)
+        RunnerSettings.objects.filter(pk=1).update(identity=None)
         self.profile = provision_test_profile(
             self.runner, account=connection, writer=repository_credential or True
         )
@@ -121,7 +123,7 @@ class GateEvidenceTests(TestCase):
             self.profile,
             publish_prs=True,
         )
-        config = configuration_document(self.runner)
+        config = shared_configuration(self.runner)["profiles"][0]
         self.report["configuration_revision"] = config["revision"]
         self.report["token_budget"] = config["accounts"][0]["token_budget"]
         checked = datetime.fromisoformat(self.report["checked_at"])
@@ -342,9 +344,9 @@ class GateEvidenceTests(TestCase):
         approve_test_project(self.project, self.profile, publish_prs=True)
         evidence = self.client.get(reverse("runner_gates"), **self.auth)
         self.assertNotContains(evidence, secret)
-        self.report["configuration_revision"] = configuration_document(self.runner)[
-            "revision"
-        ]
+        self.report["configuration_revision"] = shared_configuration(self.runner)[
+            "profiles"
+        ][0]["revision"]
         checked = datetime.fromisoformat(self.report["checked_at"])
         self.report["checked_at"] = (checked + timedelta(microseconds=1)).isoformat()
         self.assertEqual(self.post().status_code, 200)
@@ -509,9 +511,9 @@ class GateEvidenceTests(TestCase):
             evidence.report["readings"][0]["windows"][0]["window_id"], identity
         )
 
-    def test_settings_show_reason_remaining_freshness_reset_and_boundary(self):
+    def test_health_shows_reason_remaining_freshness_reset_and_boundary(self):
         self.post()
-        response = self.client.get(reverse("coding_runner_edit", args=[1]))
+        response = self.client.get(reverse("runner_system"))
         for text in (
             "test-runner",
             "usage_reserve",
@@ -523,20 +525,18 @@ class GateEvidenceTests(TestCase):
             with self.subTest(text=text):
                 self.assertContains(response, text)
 
-    def test_settings_mark_expired_reports(self):
+    def test_health_marks_expired_reports(self):
         self.report["checked_at"] = (timezone.now() - timedelta(minutes=5)).isoformat()
         self.report["next_check_at"] = (
             timezone.now() - timedelta(minutes=4)
         ).isoformat()
         self.post()
-        self.assertContains(
-            self.client.get(reverse("coding_runner_edit", args=[1])), "Report expired"
-        )
+        self.assertContains(self.client.get(reverse("runner_system")), "Report expired")
 
-    def test_settings_mark_changed_configuration(self):
+    def test_health_marks_changed_configuration(self):
         self.report["configuration_revision"] = "previous-revision"
         self.post()
         self.assertContains(
-            self.client.get(reverse("coding_runner_edit", args=[1])),
+            self.client.get(reverse("runner_system")),
             "Configuration changed since this report",
         )

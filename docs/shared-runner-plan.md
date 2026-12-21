@@ -481,6 +481,10 @@ general workflow engine, client framework or parallel configuration store.
 | One runner has a 3–10 AM schedule. It finishes a task at 3:05 AM. | It can start the next eligible task immediately with turns disabled or set to 1. No new claim at 10 AM. |
 | A and B use the default. A is unavailable for one task. | A wins while eligible, B handles that task, then A gets first choice again. |
 | A takes two tasks per turn and B takes one. The supervisor restarts after A's first claim. | The next choices are A, B, A, A, B. Replaying the first claim consumes no additional turn. If B is unavailable, A keeps working. |
+| Two requests race using different approved profiles from the same candidate page. The winner's response is lost. | One database slot and one turn advance commit. Replay recovers the same UUID and profile. An uncommitted UUID can be sealed empty without assigning work. |
+| A profile is paused, its credential is rotated, or the queued source changes after preflight. | The old selection cannot claim. A revoked or replaced grant cannot authorize more provider work. An owned attempt retains its pinned recipient and slot while it reconciles. |
+| The caller provides another identity's profile ID or a draining connection unrelated to the selected item. | Configuration and candidate responses stay within the caller's approvals. The claim rejects an unavailable pairing. The supervisor never launches a provider without eligible task authority. |
+| Every profile for the first candidate page is unavailable, while a later page has eligible work. | Selection advances through the same queue revision and can claim the later item without advancing a skipped turn. |
 | A takes two tasks per turn. B has unlimited turns. Both are eligible. | A takes two, then B keeps working until it becomes ineligible or drain takes precedence. Set B to a number for regular rotation. |
 | Two profiles share a login. An unrelated login expires. | One allowance history, independent runner turns and no blockage from the expired account unless its stage is required. |
 | A private repository permits one runner. An operator points its review row at a different server. | No source goes to that server until access is confirmed. A queued or active attempt cannot silently change its recipient. |
@@ -530,7 +534,7 @@ only after final approval and merge. Track final deployment separately.
 
 For this development effort, check available five-hour, weekly and explicit
 goal allowances before each MR or additional agent, after substantial reviews
-and periodically during work. If any shows **30% remaining or less**, stop
+and periodically during work. If any shows **40% remaining or less**, stop
 new work, safely pause agents, save progress and report the blocker. Wait for
 the owner to resume. Disclose unavailable readings. Context space and
 Vibearr's runtime budgets are separate from this reserve.

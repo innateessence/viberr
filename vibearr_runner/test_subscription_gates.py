@@ -5,7 +5,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
 
 from .controller import Controller
 from .gates import (
@@ -16,9 +15,7 @@ from .gates import (
     UsageWindow,
 )
 from .journal import Journal
-from .lifecycle import Lifecycle
 from .test_gates import CONFIG, NOW, FakeUsage
-from .test_recovery import Queue
 
 
 class BoundUsage(FakeUsage):
@@ -172,6 +169,8 @@ class SubscriptionGateTests(TestCase):
         self.assertTrue(self.evaluate(selected_accounts=[ollama]).allowed)
 
     def test_claim_excludes_blocked_route_but_keeps_other_workflows(self):
+        from .test_shared_dispatch import ReadyLifecycle, SharedQueue, candidate
+
         account, usage = self.subscription(credential_id=3, hours=0)
         ollama = {"backend": "opencode", "credential_id": 4, "token_budget": None}
         self.config["accounts"].append(ollama)
@@ -189,26 +188,25 @@ class SubscriptionGateTests(TestCase):
             },
             {"project_id": 2, "effective": effective},
         ]
-        queue = Queue()
-        queue.configuration_document = self.config
+        self.config.update(runner_configuration_id=1, credentials=[])
+        queue = SharedQueue(
+            [self.config],
+            [candidate(71, 1, [1]), candidate(72, 2, [1], workflow="review")],
+        )
+        lifecycle = ReadyLifecycle()
         controller = Controller(
             queue,
             self.journal,
             gates=self.gates,
             backends=SimpleNamespace(usage_adapters=lambda _: {}),
+            lifecycle_factory=lambda *_, **__: lifecycle,
         )
 
-        def ready(lifecycle, config, state, **kwargs):
-            lifecycle.claim_project_ids = [1, 2]
-            lifecycle.claim_review_project_ids = [1, 2]
-            return True
-
-        with patch.object(Lifecycle, "ready", ready):
-            self.assertEqual(controller.cycle(self.state, self.config), "claimed")
+        self.assertEqual(controller.cycle(self.state, queue.configuration()), "claimed")
         self.assertEqual(len(usage.calls), 1)
-        payload = queue.calls[-1][2]
-        self.assertEqual(payload["project_ids"], [2])
-        self.assertEqual(payload["review_project_ids"], [2])
+        [payload] = queue.claims
+        self.assertEqual(payload["item_id"], 72)
+        self.assertEqual(lifecycle.selected.workflow, "review")
         run_id = payload["run_id"]
         self.assertEqual(
             self.state["gates"]["attempt_accounts"][run_id],
@@ -232,43 +230,40 @@ class SubscriptionGateTests(TestCase):
         self.assertEqual(len(self.state["gates"]["pending_claim"]["accounts"]), 159)
 
     def test_idle_refresh_is_scoped_and_captures_refill_without_claiming(self):
+        from .test_shared_dispatch import ReadyLifecycle, SharedQueue
+
         account, usage = self.subscription()
         _, unrelated = self.subscription(2, key="e" * 64)
         reset = self.now + timedelta(hours=8)
-        queue = Queue()
-        queue.configuration_document = self.config
+        self.config.update(runner_configuration_id=1, credentials=[])
+        queue = SharedQueue([self.config], [])
+        queue.usage_credential_ids = [account["credential_id"]]
         controller = Controller(
             queue,
             self.journal,
             gates=self.gates,
             backends=SimpleNamespace(usage_adapters=lambda _: {}),
+            lifecycle_factory=lambda *_, **__: ReadyLifecycle(),
         )
 
-        def idle(lifecycle, config, state, **kwargs):
-            lifecycle.idle_usage_credential_ids = [account["credential_id"]]
-            return False
-
-        with patch.object(Lifecycle, "ready", idle):
-            self.assertEqual(controller.cycle(self.state, self.config), "wait")
-            self.assertTrue(
-                self.state["gates"]["checkpoint"]["readings"][0]["weekly_drain"][
-                    "active"
-                ]
-            )
-            self.assertEqual(self.state["gates"]["checkpoint"]["checkpoint"], "idle")
-            self.sample(usage, 100, reset)
-            self.assertEqual(controller.cycle(self.state, self.config), "wait")
-            self.assertEqual(len(usage.calls), 1)
-            self.now += timedelta(seconds=150)
-            self.sample(usage, 100, reset)
-            self.assertEqual(controller.cycle(self.state, self.config), "wait")
-            self.assertEqual(len(usage.calls), 2)
-            self.assertEqual(
-                self.state["gates"]["checkpoint"]["readings"][0]["weekly_drain"][
-                    "suppressed_until"
-                ],
-                reset.isoformat(),
-            )
+        self.assertEqual(controller.cycle(self.state, queue.configuration()), "wait")
+        self.assertTrue(
+            self.state["gates"]["checkpoint"]["readings"][0]["weekly_drain"]["active"]
+        )
+        self.assertEqual(self.state["gates"]["checkpoint"]["checkpoint"], "idle")
+        self.sample(usage, 100, reset)
+        self.assertEqual(controller.cycle(self.state, queue.configuration()), "wait")
+        self.assertEqual(len(usage.calls), 1)
+        self.now += timedelta(seconds=150)
+        self.sample(usage, 100, reset)
+        self.assertEqual(controller.cycle(self.state, queue.configuration()), "wait")
+        self.assertEqual(len(usage.calls), 2)
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["readings"][0]["weekly_drain"][
+                "suppressed_until"
+            ],
+            reset.isoformat(),
+        )
         self.assertFalse(unrelated.calls)
         self.assertFalse(
             any(path.endswith("/runs/claim/") for _, path, _ in queue.calls)

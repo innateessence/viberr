@@ -32,13 +32,14 @@ from work_queue.services import (
     verify_observed_repository_owner,
 )
 
-from .configuration import configuration_document
+from .configuration import configuration_for_run, shared_configuration
 from .followup_services import (
     authorize_followup,
     candidate_followup,
-    current_configuration,
+    compatible_repair_limit,
+    matches_fork,
     reconciled_followup_delivery,
-    repair_allowance,
+    selected_credentials,
     verified_publication,
 )
 from .models import Run, RunnerIdentity
@@ -113,6 +114,69 @@ def reconciled_issue_closure(run, observation):
     ).exists()
 
 
+def observation_authorization(project, credential):
+    return {
+        **repository_authority_state(project),
+        "project_id": project.pk,
+        "access_version": project.access_version,
+        "credential_id": credential.pk,
+        "credential_version": credential.secret_version,
+    }
+
+
+def published_writer(run):
+    writer = run.configuration_snapshot.get("effective", {}).get(
+        "repository_credential_id"
+    )
+    return next(
+        (
+            (writer, credential.get("secret_version"))
+            for credential in run.configuration_snapshot.get(
+                "credential_references", []
+            )
+            if credential.get("id") == writer
+        ),
+        None,
+    )
+
+
+def fallback_reader(run, original, workspace, frozen_owner, credentials):
+    if (
+        original.deleted_at
+        or not frozen_owner
+        or run.configuration_snapshot.get("fork_authority_version", 0)
+        != original.github_fork_authority_version
+    ):
+        return None
+    try:
+        if not matches_fork(original, workspace.get("fork")):
+            return None
+        pinned = selected_credentials(run.configuration_snapshot)
+        reference, version = pinned["repository_credential_id"]
+    except (KeyError, ValidationError):
+        return None
+    for profile in shared_configuration(run.runner)["profiles"]:
+        controls = profile["global"]
+        if not controls["enabled"] or controls["paused"]:
+            continue
+        for project in profile["projects"]:
+            if (
+                project["project_id"] != original.pk
+                or not project["publish_prs"]
+                or project["errors"]
+            ):
+                continue
+            try:
+                current = selected_credentials(
+                    {**project, "credential_references": profile["credentials"]}
+                )
+            except KeyError:
+                continue
+            if current == pinned:
+                return credentials.filter(pk=reference, secret_version=version).first()
+    return None
+
+
 def selected_credential(run, *, lock=False):
     if lock:
         lock_controller()
@@ -139,11 +203,19 @@ def selected_credential(run, *, lock=False):
     owner = frozen_owner or original.github_owner_id
     if not owner or owner != original.github_owner_id:
         raise RunConflict("Publication repository owner changed.")
-    configurations = {
-        entry["project_id"]: entry
-        for entry in configuration_document(run.runner)["projects"]
-    }
+    try:
+        document = configuration_for_run(run)
+    except RunConflict:
+        document = {}
+    configurations = (
+        {entry["project_id"]: entry for entry in document["projects"]}
+        if document.get("runner_configuration_id") is not None
+        else {}
+    )
     credentials = Credential.objects.select_for_update() if lock else Credential.objects
+    credentials = credentials.filter(
+        provider="github", kind="token", revoked_at__isnull=True
+    )
     for project in projects if original.deleted_at else [original]:
         configuration = configurations.get(project.pk)
         if (
@@ -160,19 +232,19 @@ def selected_credential(run, *, lock=False):
         ):
             continue
         selected = credentials.filter(
-            pk=configuration["effective"]["repository_credential_id"],
-            provider="github",
-            kind="token",
-            revoked_at__isnull=True,
+            pk=configuration["effective"]["repository_credential_id"]
         ).first()
         if selected is not None:
-            return selected, {
-                **repository_authority_state(project),
-                "project_id": project.pk,
-                "access_version": project.access_version,
-                "credential_id": selected.pk,
-                "credential_version": selected.secret_version,
-            }
+            if (selected.pk, selected.secret_version) != published_writer(run):
+                # Preserve the pinned feedback reader when another approved profile retains it.
+                selected = (
+                    fallback_reader(run, original, workspace, frozen_owner, credentials)
+                    or selected
+                )
+            return selected, observation_authorization(project, selected)
+    selected = fallback_reader(run, original, workspace, frozen_owner, credentials)
+    if selected is not None:
+        return selected, observation_authorization(original, selected)
     raise RunConflict("Current project read authorization is unavailable.")
 
 
@@ -334,10 +406,13 @@ def observe_followup_events(run, client, observation, authorization):
         return []
     try:
         workspace, pull = verified_publication(run)
-        current = current_configuration(run.item, run.runner)
         owner = authorization["github_owner_id"]
-        if authorization["project_id"] != run.item.project_id or not repair_allowance(
-            run.item, run, workspace, owner, current
+        writer = published_writer(run)
+        if (
+            authorization["project_id"] != run.item.project_id
+            or writer
+            != (authorization["credential_id"], authorization["credential_version"])
+            or not compatible_repair_limit(run, workspace, owner)
         ):
             return []
         lease = datetime.fromisoformat(

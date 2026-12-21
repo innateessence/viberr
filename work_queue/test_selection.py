@@ -13,11 +13,11 @@ from django.utils import timezone
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
 from runner_control.auth import token_digest
-from runner_control.configuration import configuration_document
 from runner_control.models import Run, RunnerIdentity, RunEvidence
 from runner_control.secrets import issue_source_credential
 from runner_control.services import RunConflict, claim_run
 from runner_control.test_support import (
+    claim_hints,
     approve_test_project,
     provision_controller,
     provision_test_profile,
@@ -451,13 +451,11 @@ class WorkSelectionTests(TestCase):
         approve_test_project(
             self.project, provision_test_profile(self.runner), publish_prs=True
         )
-        revision = configuration_document(self.runner)["revision"]
         response = self.client.post(
             reverse("runner_claim"),
             {
                 "run_id": str(uuid4()),
-                "configuration_revision": revision,
-                "project_ids": [self.project.pk],
+                **claim_hints(self.runner),
             },
             content_type="application/json",
             HTTP_AUTHORIZATION="Bearer runner-token",
@@ -646,7 +644,7 @@ class WorkSelectionTests(TestCase):
         run = claim_run(
             runner=runner,
             run_id=uuid4(),
-            configuration_revision=configuration_document(runner)["revision"],
+            **claim_hints(runner),
         )
         self.assertEqual(run.item_id, claimed.pk)
         self.assertNotEqual(run.item.claim_token, claimed.claim_token)

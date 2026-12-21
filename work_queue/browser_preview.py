@@ -45,7 +45,7 @@ def subscription_fixtures():
     RunnerSettings.objects.create(
         name="Subscription example",
         schedule=schedule,
-        tasks_per_window=6,
+        tasks_per_turn=6,
         implementation_credential=connections[0],
         implementation_backend="codex",
     )
