@@ -3,11 +3,12 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 from django.db import connection
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from credentials.models import Credential
+from credentials.test_models import TEST_KEY
 from projects.models import Project
 from runner_control.models import Run, RunnerIdentity
 from runner_control.test_findings import completed_review, finding
@@ -16,6 +17,7 @@ from .models import IssueDecision, QueueItem
 from .test_review_queue import pull, review_project
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class WorkspaceUITests(TestCase):
     @classmethod
     def setUpTestData(cls):
