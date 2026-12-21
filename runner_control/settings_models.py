@@ -158,17 +158,6 @@ class RunnerSettings(models.Model):
     validation_timeout_seconds = models.PositiveIntegerField(
         default=1800, validators=[MinValueValidator(1)]
     )
-    reserve_enabled = models.BooleanField(default=False)
-    token_budget = models.ForeignKey(
-        TokenBudget,
-        on_delete=models.PROTECT,
-        null=True,
-        blank=True,
-        related_name="runners",
-    )
-    minimum_remaining_usage_percent = models.PositiveSmallIntegerField(
-        default=40, validators=[MaxValueValidator(100)]
-    )
     implementation_backend = models.CharField(
         max_length=30,
         choices=[(backend, backend.title()) for backend in BACKENDS],

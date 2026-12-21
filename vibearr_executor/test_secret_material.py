@@ -1,3 +1,4 @@
+import base64
 import json
 import unittest
 
@@ -31,6 +32,51 @@ class StructuredSecretTests(unittest.TestCase):
 
     def test_individual_token_in_export_is_detected(self):
         self.assertTrue(contains_secret(b"file content " + self.access, self.secret))
+
+    def test_selected_subscription_account_identifiers_are_protected(self):
+        selected = json.dumps(
+            {
+                ".codex/auth.json": {"tokens": {"account_id": "id-17"}},
+                ".claude.json": {
+                    "oauthAccount": {
+                        "accountUuid": "private-account-uuid",
+                        "organizationUuid": "private-organization-uuid",
+                    }
+                },
+            }
+        ).encode()
+        output = b"id-17 private-account-uuid private-organization-uuid"
+        self.assertEqual(redact(output, selected), b"[REDACTED] [REDACTED] [REDACTED]")
+        for identifier in output.split():
+            self.assertTrue(contains_secret(identifier, selected))
+        self.assertEqual(
+            redact(b"identity:private-organ", selected, incomplete=True), b"identity:"
+        )
+
+    def test_codex_user_identity_is_redacted_when_emitted_separately_from_token(self):
+        user = "private-codex-user-id"
+        for claims in (
+            {"sub": user},
+            {
+                "sub": "alternate-subject",
+                "https://api.openai.com/auth": {"chatgpt_user_id": user},
+            },
+        ):
+            payload = (
+                base64.urlsafe_b64encode(json.dumps(claims).encode())
+                .decode()
+                .rstrip("=")
+            )
+            selected = json.dumps(
+                {"tokens": {"id_token": f"fixture.{payload}.signature"}}
+            ).encode()
+            self.assertEqual(
+                redact(f"User {user}".encode(), selected), b"User [REDACTED]"
+            )
+            self.assertTrue(contains_secret(user.encode(), selected))
+        opaque = b'{"tokens":{"id_token":"opaque-fixture-token"}}'
+        self.assertEqual(redact(b"opaque-fixture-token", opaque), b"[REDACTED]")
+        self.assertEqual(redact(user.encode(), opaque), user.encode())
 
     def test_invalid_json_still_redacts_full_selected_secret(self):
         self.assertEqual(

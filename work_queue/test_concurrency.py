@@ -147,6 +147,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         from runner_control.auth import token_digest
         from runner_control.models import RunnerIdentity
         from runner_control.settings_models import RunnerSettings
+        from runner_control.test_support import verify_fixture_subscription
         from .test_selection import selected_project, source_repository
         from unittest.mock import patch
 
@@ -159,6 +160,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         backend = Credential(name="Backend", provider="codex", kind="login")
         backend.set_secret("managed-subscription-login")
         backend.save()
+        verify_fixture_subscription(backend)
         github = Credential(name="GitHub", provider="github", kind="token")
         github.set_secret("controlled-github-token")
         github.save()

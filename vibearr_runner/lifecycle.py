@@ -17,6 +17,7 @@ class Lifecycle:
         self.claim_project_ids: list[int] = []
         self.claim_review_project_ids: list[int] = []
         self.claim_analysis_project_ids: list[int] = []
+        self.idle_usage_credential_ids: list[int] = []
         self.claim_manual_only = False
 
     def native_engine(self):
@@ -39,6 +40,7 @@ class Lifecycle:
             self.claim_project_ids = engine.ready_projects
             self.claim_review_project_ids = engine.preflight.review_projects
             self.claim_analysis_project_ids = engine.preflight.analysis_projects
+            self.idle_usage_credential_ids = engine.preflight.idle_usage_credential_ids
             self.claim_manual_only = engine.preflight.manual_only
             return allowed
         except (ImportError, OSError, ValueError) as exc:

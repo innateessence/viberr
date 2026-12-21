@@ -1,4 +1,4 @@
-from .test_support import provision_controller
+from .test_support import provision_controller, verify_fixture_subscription
 import json
 from unittest.mock import patch
 import uuid
@@ -6,7 +6,7 @@ import uuid
 from django.test import override_settings
 from django.urls import reverse
 
-from credentials.models import APISettings, Credential
+from credentials.models import APISettings, Credential, SubscriptionLogin
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
 from vibearr_runner.policy import ExecutionPolicy
@@ -61,12 +61,61 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
     def test_configuration_authenticates_runner(self):
         response = self.client.get(reverse("runner_configuration"))
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["schema_version"], 1)
+        self.assertEqual(response.json()["schema_version"], 2)
         self.assertEqual(
             response.json()["revision"], configuration_document()["revision"]
         )
         self.assertEqual(response["Cache-Control"], "no-store")
         self.assertNotIn("encrypted-reference", response.content.decode())
+        pin = SubscriptionLogin.objects.get(pk=self.backend.pk)
+        self.assertNotIn(pin.account, response.content.decode())
+        self.assertTrue(response.json()["accounts"][0]["subscription_verified"])
+
+    def test_only_verified_subscription_can_be_claimed(self):
+        SubscriptionLogin.objects.filter(pk=self.backend.pk).update(account_owner=False)
+        item = enqueue_item(
+            project=self.project, title="Wait for subscription verification"
+        )
+        before = configuration_document()
+        self.assertFalse(before["accounts"][0]["subscription_verified"])
+        response = self.claim(before["revision"])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIsNone(response.json()["item"])
+        SubscriptionLogin.objects.filter(pk=self.backend.pk).update(account_owner=True)
+        response = self.claim(configuration_document()["revision"])
+        self.assertEqual(response.json()["item"]["id"], item.pk)
+
+    def test_conflicting_subscription_holds_only_its_own_projects(self):
+        Credential.objects.filter(pk=self.backend.pk).update(budget_conflict=True)
+        waiting = enqueue_item(project=self.project, title="Resolve this budget first")
+        other = Credential.objects.create(
+            name="Independent subscription",
+            provider="codex",
+            kind="login",
+            encrypted_payload="fixture-reference",
+        )
+        verify_fixture_subscription(other)
+        unrelated = Project.objects.create(
+            name="Independent", repository_url="https://github.com/example/independent"
+        )
+        ProjectRunnerSettings.objects.create(
+            project=unrelated,
+            overrides={
+                "implementation_credential_id": {"mode": "replace", "value": other.pk}
+            },
+        )
+        ready = enqueue_item(project=unrelated, title="Ready with independent account")
+        document = configuration_document()
+        annotated = {
+            account["credential_id"]: account for account in document["accounts"]
+        }
+        self.assertTrue(annotated[self.backend.pk]["budget_conflict"])
+        self.assertFalse(annotated[other.pk]["budget_conflict"])
+        response = self.claim(document["revision"])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["item"]["id"], ready.pk)
+        waiting.refresh_from_db()
+        self.assertEqual(waiting.status, QueueItem.Status.QUEUED)
 
     def configure_fork_redaction(self, slug):
         self.github.set_secret("selected-github-token-for-fork-redaction")

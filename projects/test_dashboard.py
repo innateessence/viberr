@@ -375,7 +375,8 @@ class DashboardTests(TestCase):
         settings.implementation_backend = "codex"
         settings.implementation_model = "gpt-6.2-sol"
         settings.implementation_credential = account
-        settings.token_budget = TokenBudget.objects.create(name="Sample budget")
+        account.token_budget = TokenBudget.objects.create(name="Sample budget")
+        account.save(update_fields=["token_budget"])
         settings.save()
         run = self.run_for(
             project,
@@ -469,6 +470,71 @@ class DashboardTests(TestCase):
         self.assertNotContains(response, "64%")
         self.assertContains(response, "82%")
         self.assertContains(response, "35% reserve")
+
+    def test_capacity_keeps_each_subscription_policy_across_unrelated_checkpoints(self):
+        first = self.credential("First subscription", Credential.Provider.CODEX)
+        second = self.credential("Second subscription", Credential.Provider.CLAUDE)
+        revision = configuration_document(self.runner)["revision"]
+
+        def saved(connection, reserve, remaining, checked):
+            return {
+                "configuration_revision": revision,
+                "checked_at": checked.isoformat(),
+                "reading": {
+                    "backend": connection.provider,
+                    "credential_id": connection.pk,
+                    "status": "ready",
+                    "token_budget": {
+                        "weekly_remaining_percent": reserve,
+                        "five_hour_remaining_percent": 0,
+                    },
+                    "windows": [
+                        {
+                            "window_id": "weekly",
+                            "status": "ready",
+                            "unit": "percent",
+                            "remaining_percent": remaining,
+                            "observed_at": checked.isoformat(),
+                            "reset_at": (NOW + DAY).isoformat(),
+                        }
+                    ],
+                },
+            }
+
+        RunnerGateEvidence.objects.create(
+            runner=self.runner,
+            checked_at=NOW,
+            report={
+                "schema_version": 2,
+                "checked_at": NOW.isoformat(),
+                "next_check_at": (NOW + timedelta(seconds=30)).isoformat(),
+                "configuration_revision": revision,
+                "checkpoint": "claim",
+                "readings": [],
+                "account_readings": [
+                    saved(first, 31, 60, NOW - timedelta(seconds=30)),
+                    saved(second, 24, 84, NOW),
+                ],
+            },
+        )
+        response = self.client.get("/")
+        capacities = {
+            row["name"]: row["windows"][0] for row in response.context["accounts"]
+        }
+        self.assertEqual(
+            (
+                capacities["First subscription"]["reserve"],
+                capacities["First subscription"]["remaining"],
+            ),
+            (31, 60),
+        )
+        self.assertEqual(
+            (
+                capacities["Second subscription"]["reserve"],
+                capacities["Second subscription"]["remaining"],
+            ),
+            (24, 84),
+        )
 
     def test_owned_gate_only_stops_the_matching_run_when_the_checkpoint_is_blocked(
         self,

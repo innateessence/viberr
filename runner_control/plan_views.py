@@ -62,11 +62,10 @@ def activity(request):
     if queue_wait and not eligible_queue_items().exists():
         queue_wait = ""
     drain_reports = present_gates(
-        RunnerGateEvidence.objects.filter(
-            runner__enabled=True, report__token_budget__drain_at_hours__gt=0
-        )
+        RunnerGateEvidence.objects.filter(runner__enabled=True)
         .select_related("runner")
-        .order_by("runner_id")
+        .order_by("runner_id"),
+        for_activity=True,
     )
     response = render(
         request,

@@ -5,20 +5,26 @@
 <section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">{% if budget_id %}Edit token budget{% else %}Add token budget{% endif %}</h1><p class="subtitle">Choose how much subscription usage to keep available.</p></div><a class="button-filter" href="{% url 'token_budget_list' %}">All token budgets</a></section>
 {% endblock %}
 {% block content %}
-<div class="settings-layout"><nav class="section-nav" aria-label="Token budget sections"><a href="#budget">Token budget</a><a href="#assigned">Code runners</a></nav><div class="settings-content">
-  <section class="panel composer" id="budget"><h2>Usage remaining</h2>
-    <p class="field-hint">A runner waits at or below either reserve. Changes apply to all assigned runners before their next task or prompt.</p>
+<div class="settings-layout"><nav class="section-nav" aria-label="Token budget sections"><a href="#budget">Token budget</a><a href="#weekly-drain">Weekly drain</a><a href="#assigned">Connections</a></nav><div class="settings-content">
+  <section class="panel composer" id="budget"><h2>Usage reserves</h2>
+    <p class="field-hint">New tasks and prompts wait at or below either reserve.</p>
     {% if form_unavailable %}<p role="status">{{ form_unavailable }}</p>{% else %}
     <form method="post" class="settings-fields">{% csrf_token %}{{ form.non_field_errors }}
-      {% include "runner_control/_fields.html" with fields=form %}
-      <p class="field-hint">When all accounts are draining, the runner can take tasks one at a time past its task limit. Its schedule and 5-hour reserve still apply.</p>
+      {% include "runner_control/_field.html" with field=form.name %}
+      {% include "runner_control/_field.html" with field=form.weekly_remaining_percent %}
+      {% include "runner_control/_field.html" with field=form.five_hour_remaining_percent %}
+      <fieldset class="settings-group" id="weekly-drain"><legend>Weekly drain</legend>
+        {% include "runner_control/_field.html" with field=form.drain_at_hours %}
+        {% include "runner_control/_field.html" with field=form.drain_remaining_percent %}
+      </fieldset>
       <div class="form-actions"><button class="button-primary" type="submit">Save token budget</button></div>
     </form>{% endif %}
   </section>
-  <section class="panel plan-section" id="assigned"><h2>Assigned code runners</h2>
-    {% if assigned_error %}<p role="status">{{ assigned_error }}</p>{% endif %}
-    {% for runner in assigned_runners %}<p><a href="{% url 'coding_runner_edit' runner.pk %}">{{ runner.name }}</a></p>{% empty %}<p class="field-hint">No code runners use this budget yet. Choose it on a runner's configuration page.</p>{% endfor %}
-    <a href="{% url 'coding_runner_list' %}">Manage code runners</a>
+  <section class="panel plan-section" id="assigned"><h2>Assigned connections</h2>
+    {% if assigned_error %}<p role="status">{{ assigned_error }}</p>{% else %}
+    {% for subscription in assigned_subscriptions %}<p><a href="{% url 'credential_edit' subscription.pk %}{% if not subscription.revoked %}#subscription-budget{% endif %}">{{ subscription.name }}</a>{% if subscription.revoked %} · Revoked{% endif %}</p>{% empty %}<p class="field-hint">No subscriptions use this budget yet.</p>{% endfor %}
+    {% endif %}
+    <a href="{% url 'credential_list' %}">Manage connections</a>
   </section>
 </div></div>
 {% endblock %}

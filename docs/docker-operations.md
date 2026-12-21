@@ -92,8 +92,20 @@ If the login volume was lost and Docker recovery selected a different
 account, create a new connection. Signing out locally preserves the account
 association.
 
+On upgrade or restore, use the stored-login check in **Manage** to verify a
+legacy login that Vibearr has yet to associate with a subscription. The runner
+reads its existing login files without a provider request. Keep the connection
+already associated with the subscription when sign-in reports a duplicate.
+If several restored connections may share a subscription, use **Test connection**
+or **Verify Docker login** on a connection with a stored login first. Once
+Vibearr confirms the duplicates, revoke the extra connections and verify the one
+to keep.
+
 The same command accepts `status` or `logout` instead of `login`. Stop or drain
 active coding work before changing accounts; an execution lock prevents overlap.
+If Docker identifies an existing connection for the subscription, use that
+connection's ID. Local logout keeps this association. Permanent revocation in
+Connections releases it.
 The CLI's proxy grant expires when its owning login process exits. If a prior
 CLI leaves a login process behind, recover or restart the isolated runner after
 active work ends before retrying the CLI.
@@ -131,13 +143,13 @@ docker compose run --rm app python manage.py docker_bootstrap_runner docker-runn
 
 GitHub issue/read and repository/delivery grants remain separate. Saving login
 metadata is not live authentication proof. Login expiry and subscription limits
-must block work rather than fall back to model APIs. Assigned token budgets read
-Codex and Claude subscription usage through the trusted runner before further work.
-Both weekly and 5-hour readings must be available and fresh. Unsupported telemetry
-(including OpenCode), failed reads and expired logins block budgeted work.
-Weekly draining uses the provider’s reset times and still requires both fresh
-windows. Existing budgets retain their usual reserves after upgrading. Configure
-draining in [Token Budgets](runner-settings.md) to use it on an existing budget.
+block further prompts. Select each optional policy under **Connections → Manage →
+Subscription budget**. The trusted runner reads Codex and Claude subscription usage
+before budgeted work. Both weekly and 5-hour readings must be available and fresh.
+Weekly draining uses each subscription’s provider-reported reset time. An Ollama-only
+task uses no subscription budget. Existing budgets retain their reserves after
+upgrading. If a connection has conflicting old assignments, save an explicit
+selection on that connection. Set reserve and drain values in [Token Budgets](runner-settings.md#token-budgets).
 
 ## External Ollama for OpenCode
 
@@ -341,7 +353,8 @@ preferences. The report records the requested `color_preference` and the
 observed dark `theme`. With source binding, the four PNGs and `browser.json`
 share one `capture-*` directory. Form screenshots from the configuration
 checks use the corresponding `operations-*` directory.
-Only disposable CI runs submit the schedule, token budget and runner forms.
+Only disposable CI runs submit the schedule, token budget, subscription budget
+selection and runner forms.
 The ordinary browser smoke previews forms without saving them.
 Export selected captures with explicit operator Docker copy and retain them with
 release evidence. The worker's model-free `qualify-roles` step separately runs the

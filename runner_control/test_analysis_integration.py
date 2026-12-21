@@ -14,7 +14,6 @@ from projects.models import ValidationChecks
 from vibearr_executor.artifacts import digest, unpack
 from vibearr_executor.contracts import canonical
 from vibearr_runner.analysis_contract import ANALYSIS_PROMPT
-from vibearr_runner.backend_registry import BackendRegistry
 from vibearr_runner.client import AmbiguousRequest
 from vibearr_runner.controller import Controller
 from vibearr_runner.journal import Journal
@@ -223,7 +222,7 @@ class AnalysisIntegrationFixture(ReviewClaimFixture):
         controller = Controller(
             client,
             journal,
-            backends=BackendRegistry(factories={}),
+            backends=self.worker.usage_registry(client),
             completed=maintenance.acknowledge,
         )
         return controller, state

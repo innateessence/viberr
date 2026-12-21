@@ -1,6 +1,7 @@
 """Authorize browser login changes against the saved connection and runner."""
 
 from datetime import timedelta
+import math
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -51,6 +52,9 @@ MESSAGES = {
     "cancelled": "Sign-in cancelled.",
     "wrong_account": "Sign in to the same account. Save a new connection to use another account.",
     "unverified_account": "The saved login has no verified account identity. Use a new connection to replace it.",
+    "duplicate_account": "This subscription belongs to an existing connection. Manage that connection to sign in again.",
+    "ambiguous_account": "More than one saved connection has this subscription. Revoke the extra connections, then verify the one to keep.",
+    "verify_ambiguity": "Several saved connections may use this subscription. Use Test connection or Verify Docker login on a connection with a stored login before revoking any connection.",
     "active": "Wait for active work to finish before changing a subscription login.",
     "in_use": "Another sign-in owns this runner. Finish it or wait for it to expire.",
     "offline": "The configured runner is unavailable. Check Health and try again.",
@@ -147,7 +151,11 @@ def login_context(request, credential):
     context = {
         "subscription": True,
         "login_saved": bool(
-            runner and login and login.available and not login.disconnected_at
+            runner
+            and login
+            and login.account_owner
+            and login.available
+            and not login.disconnected_at
         ),
         "login_disconnected": bool(login and login.disconnected_at),
         "login_pending": bool(login and login.cleanup_pending),
@@ -199,6 +207,104 @@ def connection_changed(credential):
 
 
 @sensitive_variables()
+def remember_local_aliases(live, matches, provider, account, *, owner):
+    connections = list(
+        live.filter(pk__in=matches)
+        .select_for_update()
+        .values_list("pk", "token_budget_id", "budget_conflict")
+    )
+    references = {reference for reference, _, _ in connections}
+    pins = SubscriptionLogin.objects.filter(credential_id__in=references)
+    recorded = {login.credential_id: login for login in pins.select_for_update()}
+    eligible = {
+        reference
+        for reference in references
+        if reference not in recorded
+        or (
+            recorded[reference].provider == provider
+            and recorded[reference].account in {"", account}
+        )
+    }
+    if owner is None and eligible != matches:
+        return False
+    pins.filter(credential_id__in=eligible, account="").update(
+        account=account, available=False
+    )
+    SubscriptionLogin.objects.bulk_create(
+        [
+            SubscriptionLogin(
+                credential_id=reference, provider=provider, account=account
+            )
+            for reference in eligible - recorded.keys()
+        ]
+    )
+    known_policies = {
+        budget for reference, budget, _ in connections if reference in eligible
+    }
+    conflicts = any(held for reference, _, held in connections if reference in eligible)
+    if owner is None and len(eligible) > 1 and (len(known_policies) > 1 or conflicts):
+        live.filter(pk__in=eligible).update(
+            budget_conflict=True, updated_at=timezone.now()
+        )
+    return True
+
+
+@sensitive_variables()
+def account_resolution(credential, login, result, *, confirm_local=False):
+    account = result.get("account", "")
+    if not isinstance(account, str) or not FINGERPRINT.fullmatch(account):
+        return {"state": "unverified_account"}
+    if login.account and login.account != account:
+        return {"state": "wrong_account"}
+    matches = result.get("matches")
+    if not isinstance(matches, list) or any(
+        type(pk) is not int or not 0 < pk < 2**63 for pk in matches
+    ):
+        raise ValueError("Invalid local subscription matches.")
+    live = Credential.objects.filter(
+        provider=credential.provider,
+        kind=Credential.Kind.LOGIN,
+        revoked_at__isnull=True,
+    )
+    existing = SubscriptionLogin.objects.filter(
+        credential_id__in=live.values("pk"),
+        provider=credential.provider,
+        account=account,
+    )
+    owner = (
+        existing.filter(account_owner=True)
+        .values_list("credential_id", flat=True)
+        .first()
+    )
+    local = set(live.filter(pk__in=matches).values_list("pk", flat=True))
+    same = set(existing.values_list("credential_id", flat=True)) | local
+    if confirm_local:
+        if credential.pk not in local:
+            return {"state": "unverified_account"}
+        if len(same) > 1:
+            if SubscriptionLogin.objects.filter(
+                credential_id__in=same, expires_at__gt=timezone.now()
+            ).exists():
+                return {"state": "in_use"}
+            if not remember_local_aliases(
+                live, same, credential.provider, account, owner=owner
+            ):
+                return {"state": "verify_ambiguity"}
+    if owner is not None:
+        if owner == credential.pk:
+            return {}
+        return {"state": "duplicate_account", "existing_credential_id": owner}
+    if len(same) > 1:
+        return {"state": "ambiguous_account"}
+    if same and credential.pk not in same:
+        return {
+            "state": "duplicate_account",
+            "existing_credential_id": next(iter(same)),
+        }
+    return {}
+
+
+@sensitive_variables()
 def inspect(channel, credential, login, *, recover):
     try:
         result = channel.request(PREFIX + "inspect", identity(credential))
@@ -206,33 +312,86 @@ def inspect(channel, credential, login, *, recover):
         SubscriptionLogin.objects.filter(credential_id=credential.pk).update(
             available=False
         )
-        return "offline"
-    account = result.get("account", "")
+        return {"state": "offline"}
     if result.get("state") != "connected":
         SubscriptionLogin.objects.filter(credential_id=credential.pk).update(
             available=False
         )
-        return "missing"
-    if not isinstance(account, str) or not FINGERPRINT.fullmatch(account):
+        return {"state": "missing"}
+    try:
+        denied = account_resolution(credential, login, result, confirm_local=True)
+    except ValueError:
+        denied = {"state": "offline"}
+    if denied:
+        if denied["state"] == "in_use":
+            return denied
         SubscriptionLogin.objects.filter(credential_id=credential.pk).update(
             available=False
         )
-        return "unverified_account"
-    if login.account and login.account != account:
-        SubscriptionLogin.objects.filter(credential_id=credential.pk).update(
-            available=False
-        )
-        return "wrong_account"
+        return denied
     if login.disconnected_at:
-        if not recover or result.get("cli_at", 0) <= login.disconnected_at.timestamp():
-            return "needs_recovery"
+        cli_at = result.get("cli_at")
+        if (
+            not recover
+            or type(cli_at) not in {float, int}
+            or not math.isfinite(cli_at)
+            or cli_at <= login.disconnected_at.timestamp()
+        ):
+            return {"state": "needs_recovery"}
         login.disconnected_at = None
         login.cleanup_pending = False
         connection_changed(credential)
-    login.account = account
+    login.account = result["account"]
+    login.account_owner = True
     login.available = True
     login.save()
-    return "verified"
+    return {"state": "verified"}
+
+
+@sensitive_variables()
+def authorize_candidate(channel, credential, login, data, result):
+    state = result.get("state")
+    if state not in {"candidate", "connected"}:
+        return result
+    denied = account_resolution(credential, login, result)
+    if state == "connected":
+        if denied.get("state") == "ambiguous_account":
+            return {"state": "verify_ambiguity"}
+        return denied or result
+    if denied:
+        stopped = channel.request(PREFIX + "cancel", data)
+        if stopped.get("state") == "cleanup_pending":
+            return stopped
+        if denied["state"] == "ambiguous_account":
+            return {
+                "state": "verify_ambiguity",
+                "confirmation": result if stopped.get("state") == "cancelled" else None,
+            }
+        return denied
+    account = result["account"]
+    committed = channel.request(
+        PREFIX + "commit", {**data, "approved_account": account}
+    )
+    if committed.get("state") == "connected" and committed.get("account") != account:
+        raise ValueError("Approved subscription identity changed.")
+    return committed
+
+
+@sensitive_variables()
+def confirm_cancelled_ambiguity(channel, credential, login, candidate):
+    try:
+        stored = channel.request(PREFIX + "inspect", identity(credential))
+        local = stored.get("matches")
+        if (
+            stored.get("state") == "connected"
+            and stored.get("account") == candidate["account"]
+            and isinstance(local, list)
+            and all(reference in local for reference in candidate["matches"])
+        ):
+            return account_resolution(credential, login, stored, confirm_local=True)
+    except ValueError:
+        pass
+    return {}
 
 
 @transaction.atomic
@@ -267,7 +426,8 @@ def change_login(request, credential_id, action):
     ):
         return credential, {"state": "expired"}, {}
     if (
-        action not in {"cancel", "disconnect", "inspect"}
+        action not in {"cancel", "disconnect"}
+        and not (action == "inspect" and login and login.account_owner)
         and Run.objects.filter(state=Run.State.ACTIVE).exists()
     ):
         return credential, {"state": "active"}, {}
@@ -281,7 +441,7 @@ def change_login(request, credential_id, action):
             return credential, {"state": "in_use"}, {}
         return (
             credential,
-            {"state": inspect(channel, credential, login, recover=action == "recover")},
+            inspect(channel, credential, login, recover=action == "recover"),
             {},
         )
     if action == "cleanup":
@@ -329,7 +489,9 @@ def change_login(request, credential_id, action):
             )
         data["code"] = code
     try:
-        raw = channel.request(PREFIX + action, data)
+        raw = authorize_candidate(
+            channel, credential, login, data, channel.request(PREFIX + action, data)
+        )
     except ValueError:
         if login.expires_at <= timezone.now():
             clear_attempt(login)
@@ -342,6 +504,8 @@ def change_login(request, credential_id, action):
             flow_grants(request, credential, runner, login),
         )
     result = {"state": raw.get("state")}
+    if result["state"] == "duplicate_account":
+        result["existing_credential_id"] = raw["existing_credential_id"]
     if result["state"] == "challenge":
         try:
             result.update(
@@ -359,15 +523,21 @@ def change_login(request, credential_id, action):
                 {"state": "retry"},
                 flow_grants(request, credential, runner, login),
             )
-        if login.account and account != login.account:
-            return credential, {"state": "wrong_account"}, {}
         login.account = account
+        login.account_owner = True
         login.available = True
         login.disconnected_at = None
         login.cleanup_pending = False
         connection_changed(credential)
     clear_attempt(login)
     login.save()
+    if result["state"] == "verify_ambiguity" and raw.get("confirmation"):
+        # A stored pin would change the active attempt's signed scope.
+        confirmed = confirm_cancelled_ambiguity(
+            channel, credential, login, raw["confirmation"]
+        )
+        if confirmed.get("state") == "ambiguous_account":
+            result = confirmed
     return credential, result, {}
 
 
@@ -380,6 +550,7 @@ def queue_cleanup(credential, before):
             "cleanup_pending": True,
             "cleanup_checked_at": None,
             "available": False,
+            "account_owner": False,
             "attempt": None,
             "cancel_requested": False,
             "expires_at": None,
@@ -422,9 +593,12 @@ def cleanup_login(credential_id, before):
         return False
     if result.get("state") != "disconnected":
         return False
-    if Credential.all_objects.filter(
-        pk=credential_id, deleted_at__isnull=True
-    ).exists():
+    if (
+        login.account
+        or Credential.all_objects.filter(
+            pk=credential_id, deleted_at__isnull=True
+        ).exists()
+    ):
         login.cleanup_pending = False
         login.save(update_fields=["cleanup_pending"])
     else:

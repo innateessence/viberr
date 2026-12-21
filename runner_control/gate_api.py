@@ -8,7 +8,9 @@ from django.http import JsonResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from credentials.models import Credential
 from vibearr_app.api import read_body
+from vibearr_runner.gates import MAX_GATE_REPORT_BYTES, MAX_GATE_REPORT_READINGS
 
 from .auth import runner_api_view
 from .gate_models import RunnerGateEvidence
@@ -57,6 +59,10 @@ REASONS = {
     "usage_invalid",
     "usage_stale",
     "usage_reserve",
+    "usage_unverified",
+    "usage_conflict",
+    "usage_disconnected",
+    "usage_selection_changed",
 }
 STATUSES = {
     "ready",
@@ -66,12 +72,15 @@ STATUSES = {
     "invalid",
     "stale",
     "reserve",
+    "unverified",
+    "conflict",
+    "disconnected",
 }
 
 
 def invalid():
     raise ValidationError(
-        {"report": "Send a bounded gate report using schema version 1."}
+        {"report": "Send a bounded gate report using a supported schema version."}
     )
 
 
@@ -110,19 +119,9 @@ def percent(value, nullable=False):
         invalid()
 
 
-def validate_report(report):
-    keys(
-        report,
-        REPORT_FIELDS
-        | (
-            {"token_budget"}
-            if isinstance(report, dict) and "token_budget" in report
-            else set()
-        ),
-    )
+def validate_budget(budget):
     drain_hours = 0
-    if "token_budget" in report:
-        budget = report["token_budget"]
+    if budget is not None:
         has_drain = isinstance(budget, dict) and bool(
             GATE_DRAIN_FIELDS.intersection(budget)
         )
@@ -130,7 +129,7 @@ def validate_report(report):
             budget,
             GATE_BUDGET_FIELDS | (GATE_DRAIN_FIELDS if has_drain else set()),
         )
-        if type(budget["id"]) is not int or budget["id"] < 1:
+        if type(budget["id"]) is not int or not 1 <= budget["id"] < 2**63:
             invalid()
         text(budget["name"], 100)
         percent(budget["weekly_remaining_percent"])
@@ -147,7 +146,22 @@ def validate_report(report):
                 and target > budget["weekly_remaining_percent"]
             ):
                 invalid()
-    if report["schema_version"] != 1 or type(report["allowed"]) is not bool:
+    return drain_hours
+
+
+def validate_report(report):
+    version = report.get("schema_version") if isinstance(report, dict) else None
+    if type(version) is not int or version not in {1, 2}:
+        invalid()
+    keys(
+        report,
+        REPORT_FIELDS
+        | ({"token_budget"} if version == 1 and "token_budget" in report else set()),
+    )
+    drain_hours = validate_budget(report.get("token_budget"))
+    if version == 1 and "token_budget" in report and report["token_budget"] is None:
+        invalid()
+    if type(report["allowed"]) is not bool:
         invalid()
     if type(report["reserve_enabled"]) is not bool:
         invalid()
@@ -160,7 +174,10 @@ def validate_report(report):
         invalid()
     if report["allowed"] != (not report["reasons"]):
         invalid()
-    if report["checkpoint"] not in {"claim", "stage", "model", "periodic"}:
+    checkpoints = {"claim", "stage", "model", "periodic"}
+    if version == 2:
+        checkpoints.add("idle")
+    if report["checkpoint"] not in checkpoints:
         invalid()
     text(report["configuration_revision"], 64)
     if report["run_id"] is not None:
@@ -168,7 +185,12 @@ def validate_report(report):
             UUID(report["run_id"])
         except (ValueError, TypeError, AttributeError):
             invalid()
-    if report["checkpoint"] != "claim" and report["run_id"] is None:
+    if (
+        report["checkpoint"] in {"stage", "model", "periodic"}
+        and report["run_id"] is None
+    ):
+        invalid()
+    if report["checkpoint"] == "idle" and report["run_id"] is not None:
         invalid()
     checked = timestamp(report["checked_at"])
     if checked > timezone.now() + timedelta(seconds=5):
@@ -190,28 +212,40 @@ def validate_report(report):
         if timestamp(interval["start"]) >= timestamp(interval["end"]):
             invalid()
     readings = report["readings"]
-    if not isinstance(readings, list) or len(readings) > 128:
+    if not isinstance(readings, list) or len(readings) > MAX_GATE_REPORT_READINGS:
         invalid()
+    seen = set()
     for reading in readings:
-        validate_reading(reading, checked, next_check, drain_hours)
+        validate_reading(reading, checked, next_check, drain_hours, version=version)
+        key = reading["backend"], reading["credential_id"]
+        if version == 2 and key in seen:
+            invalid()
+        seen.add(key)
     return checked
 
 
-def validate_reading(reading, checked, next_check, drain_hours):
+def validate_reading(reading, checked, next_check, drain_hours, *, version):
     has_drain = isinstance(reading, dict) and "weekly_drain" in reading
     keys(
         reading,
         {"backend", "credential_id", "status", "windows"}
-        | ({"weekly_drain"} if has_drain else set()),
+        | ({"weekly_drain"} if has_drain else set())
+        | ({"token_budget"} if version == 2 else set()),
     )
     text(reading["backend"], 30)
     reference = reading["credential_id"]
-    if reference is not None and (type(reference) is not int or reference < 1):
+    if reference is not None and (
+        type(reference) is not int or not 1 <= reference < 2**63
+    ):
         invalid()
+    if version == 2:
+        if reading["backend"] not in {"codex", "claude", "opencode"}:
+            invalid()
+        drain_hours = validate_budget(reading["token_budget"])
     if reading["status"] not in STATUSES:
         invalid()
     windows = reading["windows"]
-    if not isinstance(windows, list) or len(windows) > 32:
+    if not isinstance(windows, list) or len(windows) > (2 if version == 2 else 32):
         invalid()
     for window in windows:
         keys(
@@ -232,6 +266,11 @@ def validate_reading(reading, checked, next_check, drain_hours):
         text(window["unit"], 30)
         if window["status"] not in STATUSES:
             invalid()
+        if version == 2 and (
+            window["window_id"] not in {"weekly", "five_hour"}
+            or window["unit"] != "percent"
+        ):
+            invalid()
     if has_drain:
         drain = reading["weekly_drain"]
         has_suppression = isinstance(drain, dict) and "suppressed_until" in drain
@@ -246,7 +285,8 @@ def validate_reading(reading, checked, next_check, drain_hours):
             if (
                 until <= checked
                 or until - checked > timedelta(hours=167)
-                or next_check > until
+                or version == 1
+                and next_check > until
             ):
                 invalid()
         by_id = {window["window_id"]: window for window in windows}
@@ -265,14 +305,16 @@ def validate_reading(reading, checked, next_check, drain_hours):
                 or window["unit"] != "percent"
                 or window["remaining_percent"] is None
                 or reset <= checked
-                or reset < next_check
+                or version == 1
+                and reset < next_check
             ):
                 invalid()
         reset = timestamp(by_id["weekly"]["reset_at"])
         if (
             reset - start != timedelta(hours=drain_hours)
             or drain["active"] != (not has_suppression and start <= checked < reset)
-            or checked < start < next_check
+            or version == 1
+            and checked < start < next_check
         ):
             invalid()
 
@@ -280,14 +322,51 @@ def validate_reading(reading, checked, next_check, drain_hours):
 def evidence_data(evidence):
     if evidence is None:
         return None
+    report = evidence.report
+    if "account_readings" in report:
+        report = {
+            **report,
+            "account_readings": sorted(
+                report["account_readings"],
+                key=lambda row: row["checked_at"],
+                reverse=True,
+            )[:MAX_GATE_REPORT_READINGS],
+        }
     safe, error = present_gate_payload(
         configuration_document(evidence.runner),
-        evidence.report,
+        report,
         run=report_run(evidence),
     )
     if error:
         raise ValidationError(error)
     return {"report": safe[1], "received_at": evidence.received_at.isoformat()}
+
+
+def account_readings(previous, report):
+    readings = {
+        (row["reading"]["backend"], row["reading"]["credential_id"]): row
+        for row in previous.get("account_readings", [])
+    }
+    for reading in report["readings"]:
+        readings[reading["backend"], reading["credential_id"]] = {
+            "reading": reading,
+            "checked_at": report["checked_at"],
+            "configuration_revision": report["configuration_revision"],
+        }
+    credentials = set(
+        Credential.objects.filter(
+            id__in={reference for _, reference in readings}, deleted_at__isnull=True
+        ).values_list("provider", "id")
+    )
+    return [row for key, row in readings.items() if key in credentials]
+
+
+def scoped_report(report):
+    for reading in report["readings"]:
+        budget = reading["token_budget"]
+        if budget is not None:
+            budget["name"] = f"Budget #{budget['id']}"
+    return report
 
 
 @runner_api_view("GET")
@@ -298,7 +377,7 @@ def gates(request):
 
 @runner_api_view("POST")
 def report(request):
-    if len(request.body) > 65536:
+    if len(request.body) > MAX_GATE_REPORT_BYTES:
         invalid()
     try:
         data = read_body(request, ["report"])
@@ -320,17 +399,32 @@ def report(request):
         evidence = RunnerGateEvidence.objects.filter(
             runner=request.runner_identity
         ).first()
+        previous = evidence.report if evidence else {}
+        incoming = data["report"]
+        if incoming["schema_version"] == 2:
+            incoming = scoped_report(incoming)
         if (
             evidence is not None
             and checked == evidence.checked_at
-            and evidence.report != data["report"]
+            and {
+                key: value
+                for key, value in previous.items()
+                if key != "account_readings"
+            }
+            != incoming
         ):
             return JsonResponse(
                 {"error": "Gate timestamp already has different evidence."}, status=409
             )
         if evidence is None or checked > evidence.checked_at:
+            stored = incoming
+            if incoming["schema_version"] == 2:
+                stored = {
+                    **incoming,
+                    "account_readings": account_readings(previous, incoming),
+                }
             evidence, _ = RunnerGateEvidence.objects.update_or_create(
                 runner=request.runner_identity,
-                defaults={"report": data["report"], "checked_at": checked},
+                defaults={"report": stored, "checked_at": checked},
             )
     return JsonResponse({"schema_version": 1, "evidence": evidence_data(evidence)})

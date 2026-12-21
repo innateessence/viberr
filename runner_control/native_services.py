@@ -7,6 +7,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from credentials.models import RunnerPreflightGrant, SubscriptionLogin
 from credentials.redaction import redact_run_payload
 from projects.models import Project
 from vibearr_runner import native_contract as contract
@@ -422,6 +423,23 @@ def candidates(
         response["review_project_ids"] = list(review_project_ids)
     if include_analysis:
         response["analysis_project_ids"] = list(analysis_project_ids)
+    if (
+        not any((project_ids, review_project_ids, analysis_project_ids))
+        and not SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists()
+    ):
+        selected = {
+            account["credential_id"]
+            for account in document["accounts"]
+            if account["subscription_verified"] and not account["budget_conflict"]
+        }
+        if selected:
+            response["usage_credential_ids"] = list(
+                RunnerPreflightGrant.objects.filter(
+                    runner=runner, credential_id__in=selected
+                )
+                .order_by("credential_id")
+                .values_list("credential_id", flat=True)
+            )
     return response
 
 

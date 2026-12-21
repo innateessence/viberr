@@ -24,8 +24,8 @@ preflight access to a provisioned runner.
 
 Sign in, reconnect and log out through the
 [Docker operations procedure](docker-operations.md#subscription-login). Managed
-login files stay in the runner's private volume. The app stores a reference, not
-the subscription tokens. A selected agent receives only its own login in a
+login files stay in the runner's private volume. The app stores the connection
+and a verified account fingerprint. A selected agent receives only its own login in a
 temporary home; supported refresh is collected after descendant termination.
 Trusted control and Git credentials remain inaccessible to candidate code.
 Saving a selection never proves live authentication, model access or readiness.
@@ -57,6 +57,13 @@ registered while coding was authorized and the original credential version.
 Selection changes, revocation, stale claims and foreign ownership fail closed.
 There is no fallback to an import credential or another project's account.
 Responses and errors are non-cacheable.
+
+A subscription grant requires a verified same-account login. The trusted runner
+uses the private account fingerprint to bind login use and allowance reads. The
+grant includes IDs of past connections for the same subscription so the runner
+can carry their drain safeguard into the account's journal entry. Configuration
+and gate reports show local connection references and budget status. Removing
+preflight permission blocks later allowance reads through the runner API.
 
 A private PR review uses the model account preflight grant and an
 `implementation` secret scoped to the active review claim. The app uses the

@@ -37,6 +37,33 @@ class ManagedLoginFormTests(TestCase):
         )
         self.assertTrue(edit.is_valid(), edit.errors)
         self.assertEqual(edit.save().secret_version, 1)
+        response = self.client.post(
+            reverse("credential_edit", args=[credential.pk]),
+            {"name": "Renamed again"},
+            follow=True,
+        )
+        self.assertContains(response, "Connection updated.")
+        self.assertNotContains(response, "Active runs use the current secret")
+
+    def test_subscription_secret_help_and_validation_point_to_connect(self):
+        self.assertContains(
+            self.client.get(reverse("credential_list")),
+            "choose Connect in Connections after saving",
+        )
+        response = self.client.post(
+            reverse("credential_list"),
+            {
+                "name": "Subscription",
+                "provider": "codex",
+                "kind": "login",
+                "secret": "fixture-provided-secret",
+            },
+        )
+        self.assertContains(
+            response,
+            "Leave the secret blank and choose Connect in Connections after saving.",
+        )
+        self.assertNotContains(response, "fixture-provided-secret")
 
     def test_login_help_uses_selected_provider_and_id(self):
         form = CredentialForm(

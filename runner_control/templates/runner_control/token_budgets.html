@@ -2,21 +2,25 @@
 {% block title %}Token Budgets · Vibearr{% endblock %}
 {% block budgets_current %} aria-current="page"{% endblock %}
 {% block heading %}
-<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">Token Budgets</h1><p class="subtitle">Keep a subscription allowance in reserve for each code runner.</p></div><a class="button-primary" href="{% url 'token_budget_add' %}">Add token budget</a></section>
+<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">Token Budgets</h1><p class="subtitle">Reusable usage policies for subscription connections.</p></div><a class="button-primary" href="{% url 'token_budget_add' %}">Add token budget</a></section>
 {% endblock %}
 {% block content %}
-<section class="panel plan-section"><h2>Usage remaining thresholds</h2>
-  <p class="field-hint">New tasks and prompts wait at either reserve. Weekly draining lowers the weekly reserve before each account’s reset. The 5-hour reserve always applies.</p>
-  <div class="table-scroll"><table class="data-table">
-    <thead><tr><th scope="col">Token budget</th><th scope="col">Weekly reserve</th><th scope="col">5-hour reserve</th><th scope="col">Code runners</th><th scope="col">Actions</th></tr></thead>
-    <tbody>{% for budget in budgets %}<tr>
-      {% if budget.error %}<td colspan="4">{{ budget.error }}</td>{% else %}
-      <td><a href="{% url 'token_budget_edit' budget.pk %}">{{ budget.metadata.name }}</a></td>
-      <td>{{ budget.metadata.weekly }}%<span class="cell-note">{% if budget.metadata.drain_at_hours %}Drain {{ budget.metadata.drain_at_hours }}h before reset · {{ budget.metadata.drain_remaining_percent }}% target{% else %}Drain off{% endif %}</span></td>
-      <td>{{ budget.metadata.five_hour }}%</td>
-      <td>{% for runner in budget.metadata.runners %}<p><a href="{% url 'coding_runner_edit' runner.pk %}">{{ runner.name }}</a></p>{% empty %}<span class="field-hint">Unassigned</span>{% endfor %}</td>
-      {% endif %}<td><a href="{% url 'token_budget_edit' budget.pk %}">Edit</a></td>
-    </tr>{% empty %}<tr><td colspan="5">No token budgets yet. Add a budget, then select it on a code runner.</td></tr>{% endfor %}</tbody>
+{% if budgets %}
+<section class="panel list-panel workspace-list" aria-label="Saved token budgets">
+  <div class="table-scroll"><table class="data-table workspace-table" role="table">
+    <thead><tr><th scope="col">Token budget</th><th scope="col">Weekly reserve</th><th scope="col">5-hour reserve</th><th scope="col">Weekly drain</th><th scope="col">Connections</th></tr></thead>
+    <tbody>{% for budget in budgets %}<tr role="row">
+      {% if budget.error %}<td class="workspace-row-wide" colspan="5"><a href="{% url 'token_budget_edit' budget.pk %}">Budget #{{ budget.pk }}</a><span class="cell-note">{{ budget.error }}</span></td>{% else %}
+      <td class="workspace-row-title"><a href="{% url 'token_budget_edit' budget.pk %}">{{ budget.metadata.name }}</a></td>
+      <td><span class="workspace-cell-label" aria-hidden="true">Weekly reserve</span>{{ budget.metadata.weekly }}%</td>
+      <td><span class="workspace-cell-label" aria-hidden="true">5-hour reserve</span>{{ budget.metadata.five_hour }}%</td>
+      <td><span class="workspace-cell-label" aria-hidden="true">Weekly drain</span>{% if budget.metadata.drain_at_hours %}{{ budget.metadata.drain_at_hours }}h before reset · {{ budget.metadata.drain_remaining_percent }}% target{% else %}Off{% endif %}</td>
+      <td><span class="workspace-cell-label" aria-hidden="true">Connections</span>{% for subscription in budget.metadata.subscriptions %}<a href="{% url 'credential_edit' subscription.pk %}{% if not subscription.revoked %}#subscription-budget{% endif %}">{{ subscription.name }}</a>{% if subscription.revoked %} · Revoked{% endif %}{% if not forloop.last %}<br>{% endif %}{% empty %}<span class="field-hint">Unassigned</span>{% endfor %}</td>
+      {% endif %}
+    </tr>{% endfor %}</tbody>
   </table></div>
 </section>
+{% else %}
+<section class="panel empty-state" aria-label="Saved token budgets">{% include "_icon.html" with name="gauge" %}<h2>No token budgets yet</h2><p>Add a budget, then choose it on a subscription in Connections.</p></section>
+{% endif %}
 {% endblock %}

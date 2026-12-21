@@ -157,10 +157,21 @@ class RecoveryCoordinator:
 
                 self.check_shutdown()
                 configuration = self.client.configuration()
+                scoped = configuration.get("schema_version") == 2
+                if scoped and configuration["revision"] != operation["payload"].get(
+                    "configuration_revision"
+                ):
+                    self.seal_pending_claim(state, run_id, configuration["revision"])
+                    return state.get("run")
                 accounts = (
                     [*configuration["accounts"], *pending_claim.get("accounts", [])]
                     if pending_claim
                     else configuration["accounts"]
+                )
+                selected = (
+                    pending_claim.get("accounts", [])
+                    if scoped and pending_claim
+                    else None
                 )
                 adapters = BackendRegistry(queue_client=self.client).usage_adapters(
                     accounts
@@ -174,10 +185,16 @@ class RecoveryCoordinator:
                     state,
                     checkpoint="claim",
                     retry_claim_id=run_id,
+                    selected_accounts=selected,
                 )
                 self.check_shutdown()
-                self.client.gate_report(decision.data())
+                self.client.gate_report(decision.report_data())
                 if not decision.allowed or not self.gates.current(decision):
+                    if scoped:
+                        self.seal_pending_claim(
+                            state, run_id, configuration["revision"]
+                        )
+                        return state.get("run")
                     raise ReconciliationRequired(
                         "Pending claim retry is blocked by current processing gates."
                     ) from None
@@ -231,7 +248,29 @@ class RecoveryCoordinator:
         self.journal.save(state)
         return remote
 
+    def seal_pending_claim(self, state, run_id, revision):
+        # Lock and settle the original ID without letting this recovery request select work.
+        payload = {
+            "run_id": run_id,
+            "configuration_revision": revision,
+            "project_ids": [],
+            "review_project_ids": [],
+            "analysis_project_ids": [],
+        }
+        try:
+            result = self.request("POST", "/api/v1/runner/runs/claim/", payload)
+        except ConflictError:
+            try:
+                result = self.remote_run(run_id)
+            except NotFoundError:
+                raise ReconciliationRequired(
+                    "Pending claim could not be sealed; retain its original accounting."
+                ) from None
+        self.accept_claim(state, result)
+
     def accept_claim(self, state, result):
+        from .gates import effective_account
+
         run = result["run"]
         run_id = run["id"]
         if run["state"] == "active":
@@ -241,7 +280,10 @@ class RecoveryCoordinator:
                 )
             state["run"] = result
             state["remote_active_run_id"] = run_id
-            self.gates.record_claim(state, run_id)
+            account = effective_account(
+                run.get("configuration_snapshot", {}).get("effective", {})
+            )
+            self.gates.record_claim(state, run_id, account)
         elif run["state"] == "empty":
             pending = state["gates"].get("pending_claim")
             if pending and pending["run_id"] == run_id:

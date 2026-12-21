@@ -43,6 +43,74 @@ class OperationsBrowserTests(unittest.TestCase):
     def screenshot(self, name, *, full_page=True):
         self.page.screenshot(path=str(self.artifacts / name), full_page=full_page)
 
+    def test_subscription_budget_configuration_on_desktop_and_mobile(self):
+        for device, width, height in (("desktop", 1440, 950), ("mobile", 390, 844)):
+            with self.subTest(device=device):
+                self.page.set_viewport_size({"width": width, "height": height})
+                self.visit("/credentials/")
+                expect(
+                    self.page.get_by_text("Duplicate sign-in", exact=True)
+                ).to_be_visible()
+                expect(self.page.get_by_text("Unverified", exact=True)).to_be_visible()
+                expect(self.page.get_by_text("Connected", exact=True)).to_be_visible()
+                self.assertNotIn("4382167a" * 8, self.page.content())
+                self.screenshot(f"connections-{device}.png")
+                self.page.get_by_role(
+                    "link", name="Manage Migrated Claude subscription"
+                ).click()
+                expect(self.page.get_by_role("alert")).to_contain_text(
+                    "Processing is on hold"
+                )
+                expect(
+                    self.page.get_by_label("Token budget", exact=True)
+                ).to_have_value("choose-budget")
+                self.assertTrue(
+                    self.page.locator("body").evaluate(
+                        "body => body.scrollWidth <= innerWidth"
+                    )
+                )
+                self.screenshot(f"connection-budget-{device}.png")
+                self.visit("/token-budgets/")
+                active = self.page.get_by_role("row").filter(
+                    has_text="Use full weekly allowance"
+                )
+                off = self.page.get_by_role("row").filter(has_text="Preserve allowance")
+                expect(active).to_contain_text("24h before reset · 0% target")
+                expect(off.get_by_role("cell", name="Off", exact=True)).to_be_visible()
+                expect(
+                    self.page.get_by_role("link", name="Team Codex", exact=True)
+                ).to_be_visible()
+                self.assertTrue(
+                    self.page.locator(".table-scroll").evaluate(
+                        "node => node.scrollWidth <= node.clientWidth"
+                    )
+                )
+                self.screenshot(f"token-budgets-{device}.png")
+                active.get_by_role("link", name="Use full weekly allowance").click()
+                expect(self.page.get_by_label("Drain tokens at")).to_have_value("24")
+                expect(self.page.get_by_label("Drain target (%)")).to_have_value("0")
+                expect(
+                    self.page.get_by_role("group", name="Weekly drain")
+                ).to_be_visible()
+                self.screenshot(f"token-budget-edit-{device}.png")
+                self.page.get_by_label("Drain target (%)").fill("41")
+                self.page.get_by_role("button", name="Save token budget").click()
+                expect(
+                    self.page.get_by_text(
+                        "Enter a target at or below the weekly reserve."
+                    )
+                ).to_be_visible()
+                self.screenshot(f"token-budget-error-{device}.png")
+                self.visit("/coding-runners/")
+                self.page.get_by_role("link", name="Subscription example").click()
+                expect(self.page.locator("#id_runner-tasks_per_window")).to_have_value(
+                    "6"
+                )
+                expect(self.page.locator("#id_runner-token_budget")).to_have_count(0)
+                expect(
+                    self.page.locator("#id_runner-schedule option:checked")
+                ).to_have_text("Weekday mornings")
+
     def test_queue_status_navigation_preserves_filters_and_clear_keeps_status(self):
         self.visit("/queue/?q=queue&priority=high&status=queued")
         self.page.get_by_role("navigation", name="Filter by status").get_by_role(

@@ -1,4 +1,8 @@
-from .test_support import CONTROLLER_SECRET, provision_controller
+from .test_support import (
+    CONTROLLER_SECRET,
+    provision_controller,
+    verify_fixture_subscription,
+)
 import json
 import uuid
 
@@ -8,7 +12,12 @@ from django.db import transaction
 from django.db.models.deletion import ProtectedError
 from django.urls import reverse
 
-from credentials.models import APISettings, Credential, RunnerPreflightGrant
+from credentials.models import (
+    APISettings,
+    Credential,
+    RunnerPreflightGrant,
+    SubscriptionLogin,
+)
 from credentials.test_models import TEST_KEY
 from projects.models import Project
 from work_queue.services import enqueue_item, requeue_items
@@ -38,6 +47,7 @@ class SelectedSecretTests(TestCase):
         self.login = self.credential(
             "Codex", "codex", "managed-subscription-login", "login"
         )
+        self.login_pin = verify_fixture_subscription(self.login)
         self.issue = self.credential("Issue", "github", "issue-private-secret")
         self.repository = self.credential(
             "Repository", "github", "repository-private-secret"
@@ -168,6 +178,34 @@ class SelectedSecretTests(TestCase):
             response.json()["material"], {"secret": "managed-subscription-login"}
         )
         self.assertNotIn("repository-private-secret", response.content.decode())
+
+    def test_subscription_usage_preflight_requires_verified_pin_and_live_grant(self):
+        grant = RunnerPreflightGrant.objects.create(
+            runner=self.runner, credential=self.login
+        )
+        SubscriptionLogin.objects.filter(pk=self.login.pk).update(account_owner=False)
+        response = self.preflight(self.login, backend="codex")
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn(self.login_pin.account, response.content.decode())
+        SubscriptionLogin.objects.filter(pk=self.login.pk).update(account_owner=True)
+        historical = SubscriptionLogin.objects.create(
+            credential_id=self.login.pk + 10_000,
+            provider="codex",
+            account=self.login_pin.account,
+        )
+        response = self.preflight(self.login, backend="codex")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["subscription_account"], self.login_pin.account
+        )
+        self.assertEqual(
+            response.json()["subscription_credential_ids"],
+            [self.login.pk, historical.pk],
+        )
+        grant.delete()
+        response = self.preflight(self.login, backend="codex")
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn(self.login_pin.account, response.content.decode())
 
     def test_unselected_credential_rejected_even_with_grant(self):
         RunnerPreflightGrant.objects.create(

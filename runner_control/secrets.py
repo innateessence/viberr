@@ -6,6 +6,7 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential, RunnerPreflightGrant, SubscriptionLogin
 from vibearr_app.api import read_body, string_field
+from vibearr_runner.login_protocol import FINGERPRINT
 from work_queue.models import QueueItem
 
 from .api import run_response
@@ -165,17 +166,28 @@ def validate_credential(credential, backend):
         unavailable("The selected credential is missing or revoked.")
     if credential.provider != backend:
         unavailable("The selected credential provider does not match its purpose.")
-    if (
-        credential.kind == Credential.Kind.LOGIN
-        and SubscriptionLogin.objects.filter(
-            credential_id=credential.pk, disconnected_at__isnull=False
-        ).exists()
-    ):
-        unavailable("The selected subscription is disconnected.")
     try:
         credential.validate_provider_kind()
     except ValidationError:
         unavailable("The selected credential type is unsupported for its purpose.")
+    if credential.kind != Credential.Kind.LOGIN:
+        return None
+    if credential.budget_conflict:
+        unavailable(
+            "Choose the subscription's token budget in Connections to resolve conflicting policies."
+        )
+    login = SubscriptionLogin.objects.filter(
+        credential_id=credential.pk, provider=backend
+    ).first()
+    if login is not None and login.disconnected_at:
+        unavailable("The selected subscription is disconnected.")
+    if (
+        login is None
+        or not login.account_owner
+        or not FINGERPRINT.fullmatch(login.account)
+    ):
+        unavailable("Verify the selected subscription in Connections.")
+    return login
 
 
 def verify_run_credential_version(run, credential):
@@ -237,7 +249,7 @@ def secret_document(data, runner):
             data, runner, document
         )
         credential = Credential.objects.select_for_update().filter(pk=reference).first()
-        validate_credential(credential, backend)
+        login = validate_credential(credential, backend)
         if pin_reconciliation_version:
             verify_run_credential_version(run, credential)
         if data["scope"] == "run" and is_analysis_run(run):
@@ -270,14 +282,15 @@ def secret_document(data, runner):
             if data["purpose"] == "repository":
                 authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
         result = credential_document(credential)
-        if credential.kind == Credential.Kind.LOGIN:
-            account = (
-                SubscriptionLogin.objects.filter(credential_id=credential.pk)
-                .values_list("account", flat=True)
-                .first()
+        if login is not None:
+            result["subscription_account"] = login.account
+            result["subscription_credential_ids"] = list(
+                SubscriptionLogin.objects.filter(
+                    provider=login.provider, account=login.account
+                )
+                .order_by("credential_id")
+                .values_list("credential_id", flat=True)
             )
-            if account:
-                result["subscription_account"] = account
         if data["scope"] == "reconciliation":
             result["access_mode"] = "reconciliation-read-only"
         elif data["scope"] == "preflight" and data["backend"] == "github":

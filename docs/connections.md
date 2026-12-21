@@ -42,6 +42,17 @@ another account. If the runner cannot identify a legacy subscription login, it
 preserves the previous login and requires a separate connection for a verified
 replacement.
 
+Vibearr keeps one active connection per verified provider subscription. A
+duplicate sign-in points to the existing connection. Renewing that connection
+preserves its token budget and weekly reset history. An account awaiting
+verification may hold processing until you check its stored login or reconnect.
+
+Under **Subscription budget**, select a reusable policy or **No token budget**,
+then choose **Save budget selection**. Use **Edit selected budget** to change its
+reserves and weekly drain. If an upgrade found conflicting assignments, the
+connection holds processing until you explicitly save a selection here. See
+[Token Budgets](runner-settings.md#token-budgets).
+
 **Disconnect** blocks the subscription in Vibearr immediately and requests
 cancellation and egress revocation for active work using it. Requests already
 sent to the provider and data already sent through a TLS connection cannot
@@ -98,3 +109,6 @@ budget checks on a run already in progress.
 ![Connections on mobile](screenshots/shared-05/connections-mobile.png)
 ![Installed Ollama models on desktop](screenshots/shared-05/ollama-models-desktop.png)
 ![Installed Ollama models on mobile](screenshots/shared-05/ollama-models-mobile.png)
+
+[Subscription budget on desktop](screenshots/shared-07/connection-budget-desktop.png) ·
+[Subscription budget on mobile](screenshots/shared-07/connection-budget-mobile.png)

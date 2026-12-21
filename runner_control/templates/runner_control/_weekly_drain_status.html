@@ -1,4 +1,4 @@
-{% with budget=evidence.report.token_budget %}
+{% with budget=reading.token_budget %}
 {% if budget.drain_at_hours and not evidence.stale and not evidence.configuration_changed %}
   {% if reading.weekly_drain.suppressed_until %}
     <p class="field-hint">Weekly allowance increased{% for window in reading.windows %}{% if window.window_id == "weekly" %} · {{ window.remaining_percent }}% weekly remaining{% if window.status == "reserve" %} · Weekly reserve reached{% else %} · Usual {{ budget.weekly_remaining_percent }}% weekly reserve applies{% endif %}{% endif %}{% endfor %}

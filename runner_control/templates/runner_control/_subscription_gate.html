@@ -1,0 +1,7 @@
+<p>{{ reading.backend }}{% if reading.credential_id %} · <a href="{% url 'credential_edit' reading.credential_id %}">{{ reading.connection_name }}</a>{% endif %} · {% if reading.status == 'conflict' %}Budget selection required{% else %}{{ reading.status|capfirst }}{% endif %}</p>
+{% with budget=reading.token_budget %}
+  {% if budget %}
+    <p>{% if budget.id %}<a href="{% url 'token_budget_edit' budget.id %}">{{ budget.name }}</a>{% else %}{{ budget.name }}{% endif %} · Usual weekly reserve {{ budget.weekly_remaining_percent }}% · 5-hour reserve {{ budget.five_hour_remaining_percent }}%</p>
+    {% if budget.drain_at_hours %}<p>Weekly drain · {{ budget.drain_at_hours }}h before reset · {{ budget.drain_remaining_percent }}% target</p>{% endif %}
+  {% endif %}
+{% endwith %}

@@ -315,6 +315,7 @@ class NativePreflightTests(unittest.TestCase):
         return check
 
     def test_budget_checked_after_repository_reads_before_authentication_starts(self):
+        self.queue.candidates = [1]
         remaining = 90
 
         def read_usage(account, observed):
@@ -339,6 +340,10 @@ class NativePreflightTests(unittest.TestCase):
             self.assertEqual(self.select(dispatch_checkpoint=check), [])
         [operation] = self.adapter.prepared
         self.assertEqual(self.adapter.starts, [])
+        self.assertEqual(self.executor.purged, [operation])
+        self.assertFalse(
+            self.preflight.pending_accounts(self.state["native_preflight"])
+        )
 
         self.state = self.journal.load()
         self.assertEqual(
@@ -346,7 +351,8 @@ class NativePreflightTests(unittest.TestCase):
         )
         remaining = 41
         self.assertEqual(self.select(dispatch_checkpoint=check), [])
-        self.assertEqual(self.adapter.starts, [operation])
+        [started] = self.adapter.starts
+        self.assertNotEqual(started, operation)
         self.adapter.state = "exited"
         remaining = 40
         self.preflight.settle_pending(
@@ -358,12 +364,14 @@ class NativePreflightTests(unittest.TestCase):
         self.assertFalse(
             self.preflight.pending_accounts(self.state["native_preflight"])
         )
-        self.assertEqual(self.adapter.starts, [operation])
+        self.assertEqual(self.adapter.starts, [started])
         self.assertEqual(self.state["gates"]["counts"], {})
 
     def test_candidate_removed_during_fresh_usage_read_cannot_start_authentication(
         self,
     ):
+        self.queue.candidates = [1]
+
         def read_usage(account, observed):
             self.queue.candidates = []
             return UsageReading(
@@ -380,6 +388,60 @@ class NativePreflightTests(unittest.TestCase):
         self.assertEqual(self.adapter.starts, [])
         self.assertEqual(self.select(dispatch_checkpoint=check), [])
         self.assertEqual(self.executor.purged, self.adapter.prepared)
+
+    def test_denied_prepared_codex_probe_does_not_hold_ready_ollama(self):
+        self.verify_blocked_codex_probe_does_not_hold_ready_ollama()
+
+    def test_authority_error_on_prepared_codex_probe_does_not_hold_ready_ollama(self):
+        self.verify_blocked_codex_probe_does_not_hold_ready_ollama(
+            authority_error=ConflictError("Selected preflight grant was revoked")
+        )
+
+    def verify_blocked_codex_probe_does_not_hold_ready_ollama(
+        self, *, authority_error=None
+    ):
+        self.configuration["schema_version"] = 2
+        self.queue.candidates = [1, 2]
+        self.configuration["projects"][1]["effective"][
+            "implementation_backend"
+        ] = "opencode"
+        ollama = SimpleNamespace(
+            diagnostics=lambda *args, **kwargs: {
+                "native_agent_ready": True,
+                "reason": "Fixture Ollama authentication passed.",
+            }
+        )
+        self.preflight.registry = SimpleNamespace(
+            create=lambda provider, _: self.adapter if provider == "codex" else ollama
+        )
+        observed = []
+
+        def checkpoint(*, selected_accounts, verify_authority=None):
+            observed.append((selected_accounts, verify_authority is not None))
+            if verify_authority is None:
+                return True
+            if authority_error is not None:
+                with patch.object(
+                    self.preflight, "selected_grant", side_effect=authority_error
+                ):
+                    verify_authority()
+            return False
+
+        self.assertEqual(self.select(dispatch_checkpoint=checkpoint), [2])
+        [operation] = self.adapter.prepared
+        self.assertEqual(self.executor.stopped, [operation])
+        self.assertEqual(self.executor.purged, [operation])
+        self.assertEqual(self.adapter.starts, [])
+        self.assertFalse(
+            self.preflight.pending_accounts(self.state["native_preflight"])
+        )
+        self.assertEqual(
+            observed,
+            [
+                ([{"backend": "codex", "credential_id": 1}], False),
+                ([{"backend": "codex", "credential_id": 1}], True),
+            ],
+        )
 
     def test_preflight_grant_revoked_during_usage_blocks_authentication(self):
         revoked = False
@@ -412,11 +474,15 @@ class NativePreflightTests(unittest.TestCase):
         self.assertTrue(revoked)
         self.assertEqual(len(self.adapter.prepared), 1)
         self.assertEqual(self.adapter.starts, [])
+        self.assertEqual(self.executor.purged, self.adapter.prepared)
+        self.assertFalse(
+            self.preflight.pending_accounts(self.state["native_preflight"])
+        )
         self.assertTrue(self.state["gates"]["checkpoint"]["allowed"])
         self.assertEqual(self.configuration["revision"], "revision")
 
     def test_expired_held_probe_is_retired_without_failed_authentication(self):
-        self.select(dispatch_checkpoint=lambda **_: False)
+        self.interrupt_before_auth_start()
         [operation] = self.adapter.prepared
         self.assertEqual(self.adapter.starts, [])
         self.state = self.journal.load()
@@ -773,7 +839,7 @@ class NativePreflightTests(unittest.TestCase):
     def test_expired_unprepared_journal_retires_the_worker_record_before_replacement(
         self,
     ):
-        self.select(dispatch_checkpoint=lambda **_: False)
+        self.interrupt_before_auth_start()
         self.state = self.journal.load()
         [entry] = self.state["native_preflight"]["accounts"].values()
         original = entry["request"]["operation_id"]
@@ -788,6 +854,18 @@ class NativePreflightTests(unittest.TestCase):
         self.assertEqual(self.executor.purged, [original])
         [started] = self.adapter.starts
         self.assertNotEqual(started, original)
+
+    def interrupt_before_auth_start(self):
+        from vibearr_executor.client import ExecutorUnavailable
+
+        with patch.object(
+            self.adapter,
+            "start",
+            side_effect=ExecutorUnavailable(
+                "Fixture worker disconnected before start."
+            ),
+        ):
+            self.select()
 
     def test_exited_probe_without_descendant_proof_keeps_the_original_fence(self):
         self.select()

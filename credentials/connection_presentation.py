@@ -5,9 +5,10 @@ from django.db import transaction
 from django.views.decorators.debug import sensitive_variables
 
 from runner_control.services import redact_payload
+from vibearr_runner.login_protocol import FINGERPRINT
 
-from .models import Credential
-from .redaction import selected_credential_values
+from .models import Credential, SubscriptionLogin
+from .redaction import retired_subscription_fingerprints, selected_credential_values
 
 
 @sensitive_variables()
@@ -33,7 +34,15 @@ def present_connection_labels(labels, fallback, extra=()):
     references = set(Credential.all_objects.values_list("pk", flat=True).order_by())
     try:
         secrets = selected_credential_values(references)
-        return redact_payload(labels, [*secrets, *external_origins(secrets), *extra])
+        return redact_payload(
+            labels,
+            [
+                *secrets,
+                *retired_subscription_fingerprints(),
+                *external_origins(secrets),
+                *extra,
+            ],
+        )
     except ValidationError:
         return fallback
 
@@ -44,6 +53,36 @@ def visible_model_ids(models):
         for model, safe in zip(models, present_connection_labels(models, []))
         if model == safe
     ]
+
+
+def subscription_statuses(credentials):
+    subscriptions = [
+        credential
+        for credential in credentials
+        if credential.kind == Credential.Kind.LOGIN
+    ]
+    logins = SubscriptionLogin.objects.filter(
+        credential_id__in=[credential.pk for credential in subscriptions]
+    ).in_bulk()
+    statuses = {}
+    for credential in subscriptions:
+        login = logins.get(credential.pk)
+        if credential.revoked_at:
+            status = "Revoked"
+        elif login and login.disconnected_at:
+            status = "Disconnected"
+        elif (
+            not login
+            or login.provider != credential.provider
+            or not FINGERPRINT.fullmatch(login.account)
+        ):
+            status = "Unverified"
+        elif not login.account_owner:
+            status = "Duplicate sign-in"
+        else:
+            status = "Connected" if login.available else "Check login"
+        statuses[credential.pk] = status
+    return statuses
 
 
 @sensitive_variables()

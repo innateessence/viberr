@@ -13,6 +13,7 @@ from credentials.redaction import redact_selected_payload
 from projects.models import Project, ValidationChecks
 from projects.validators import normalize_fork_url
 from vibearr_runner.native_contract import NativeContractError, validate_fork
+from vibearr_runner.login_protocol import FINGERPRINT
 from vibearr_runner.policy import ExecutionPolicy
 from vibearr_runner.native_evidence import native_evidence_contract
 from vibearr_executor import (
@@ -20,12 +21,18 @@ from vibearr_executor import (
     SLOT_PROTOCOL_VERSION as PROTOCOL_VERSION,
 )
 
-from .settings_models import ProjectRunnerSettings, RunnerSettings, RunnerSchedule
+from .settings_models import (
+    ProjectRunnerSettings,
+    RunnerSettings,
+    RunnerSchedule,
+    TokenBudget,
+)
 from .validators import OVERRIDE_FIELDS, validate_backend_model
 from .factory_configuration import effective_factory_configuration, factory_defaults
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SNAPSHOT_SCHEMA_VERSION = 1
 REVIEW_EFFECTIVE_FIELDS = (
     "implementation_backend",
     "implementation_model",
@@ -39,8 +46,6 @@ REVIEW_CONTROL_FIELDS = (
     "tasks_per_window",
     "task_timeout_seconds",
     "implementation_timeout_seconds",
-    "reserve_enabled",
-    "minimum_remaining_usage_percent",
     "workspace_retention_days",
     "plan_retention_days",
     "log_retention_days",
@@ -48,8 +53,6 @@ REVIEW_CONTROL_FIELDS = (
     "schedule_mode",
     "timezone",
     "windows",
-    "token_budget_id",
-    "token_budget",
 )
 UNSUPPORTED_CHECKS_MESSAGE = "No supported checks selected for this project."
 INVALID_FORK = {
@@ -66,19 +69,6 @@ def settings_values(saved):
     values.pop("name", None)
     values.pop("identity", None)
     values["schedule_id"] = values.pop("schedule")
-    values["token_budget_id"] = values.pop("token_budget")
-    values["token_budget"] = None
-    if saved.token_budget_id:
-        budget = saved.token_budget
-        values["token_budget"] = {
-            "id": budget.pk,
-            "name": budget.name,
-            "weekly_remaining_percent": budget.weekly_remaining_percent,
-            "five_hour_remaining_percent": budget.five_hour_remaining_percent,
-            "drain_at_hours": budget.drain_at_hours,
-            "drain_remaining_percent": budget.drain_remaining_percent,
-        }
-        values["reserve_enabled"] = True
     schedule = (
         RunnerSchedule.objects.filter(pk=saved.schedule_id).first() or RunnerSchedule()
     )
@@ -236,7 +226,16 @@ def project_configuration(project, defaults, overrides, credentials):
                         "message": "Credential provider must match the backend.",
                     }
                 )
-        if defaults["reserve_enabled"] and backend:
+        credential = credentials.get(reference)
+        if credential and credential["budget_conflict"]:
+            errors.append(
+                {
+                    "field": f"{stage}_credential_id",
+                    "code": "budget_conflict",
+                    "message": "Choose the subscription's token budget in Connections to resolve conflicting policies.",
+                }
+            )
+        if credential and credential["token_budget_id"]:
             capabilities.append(f"usage:{backend}")
     for field in ("issue_credential_id", "repository_credential_id"):
         reference = effective[field]
@@ -443,11 +442,32 @@ def configuration_for_settings(saved, *, read_only=False):
         return _configuration_document(saved)
 
 
+def account_configuration(backend, reference, credentials, budgets, verified):
+    credential = credentials.get(reference, {})
+    return {
+        "backend": backend,
+        "credential_id": reference,
+        "project_ids": [],
+        "token_budget": budgets.get(credential.get("token_budget_id")),
+        "budget_conflict": credential.get("budget_conflict", False),
+        "subscription_verified": reference in verified
+        and credential.get("provider") == backend,
+    }
+
+
 @sensitive_variables("projects")
 def _configuration_document(saved, *, lock_credentials=True):
     defaults = settings_values(saved)
     credential_rows = Credential.objects.values(
-        "id", "name", "provider", "kind", "updated_at", "revoked_at", "secret_version"
+        "id",
+        "name",
+        "provider",
+        "kind",
+        "updated_at",
+        "revoked_at",
+        "secret_version",
+        "token_budget_id",
+        "budget_conflict",
     )
     credentials = {
         row["id"]: {
@@ -457,13 +477,43 @@ def _configuration_document(saved, *, lock_credentials=True):
         }
         for row in credential_rows
     }
-    for reference, disconnected_at in SubscriptionLogin.objects.filter(
-        disconnected_at__isnull=False
-    ).values_list("credential_id", "disconnected_at"):
+    verified = set()
+    for (
+        reference,
+        provider,
+        owner,
+        account,
+        disconnected_at,
+    ) in SubscriptionLogin.objects.values_list(
+        "credential_id", "provider", "account_owner", "account", "disconnected_at"
+    ):
         credential = credentials.get(reference)
-        if credential is not None and not credential["revoked_at"]:
+        if credential is None or credential["revoked_at"]:
+            continue
+        if disconnected_at:
             # The live runner must fence a reversible disconnect like a revocation.
             credential["revoked_at"] = disconnected_at.isoformat()
+        elif (
+            owner
+            and FINGERPRINT.fullmatch(account)
+            and credential["provider"] == provider
+            and credential["kind"] == Credential.Kind.LOGIN
+        ):
+            verified.add(reference)
+    budget_ids = {
+        row["token_budget_id"] for row in credentials.values() if row["token_budget_id"]
+    }
+    budgets = {
+        row["id"]: row
+        for row in TokenBudget.objects.filter(pk__in=budget_ids).values(
+            "id",
+            "name",
+            "weekly_remaining_percent",
+            "five_hour_remaining_percent",
+            "drain_at_hours",
+            "drain_remaining_percent",
+        )
+    }
     overrides = dict(
         ProjectRunnerSettings.objects.values_list("project_id", "overrides")
     )
@@ -496,7 +546,7 @@ def _configuration_document(saved, *, lock_credentials=True):
                 key = (backend, reference)
                 account = accounts.setdefault(
                     key,
-                    {"backend": backend, "credential_id": reference, "project_ids": []},
+                    account_configuration(*key, credentials, budgets, verified),
                 )
                 if project["project_id"] not in account["project_ids"]:
                     account["project_ids"].append(project["project_id"])
@@ -507,7 +557,9 @@ def _configuration_document(saved, *, lock_credentials=True):
         if backend:
             accounts.setdefault(
                 (backend, reference),
-                {"backend": backend, "credential_id": reference, "project_ids": []},
+                account_configuration(
+                    backend, reference, credentials, budgets, verified
+                ),
             )
         if reference:
             selected.add(reference)
@@ -521,7 +573,11 @@ def _configuration_document(saved, *, lock_credentials=True):
         "projects": projects,
         "accounts": list(accounts.values()),
         "credentials": [
-            credentials[reference]
+            {
+                key: value
+                for key, value in credentials[reference].items()
+                if key not in {"token_budget_id", "budget_conflict"}
+            }
             for reference in sorted(selected)
             if reference in credentials
         ],
@@ -585,6 +641,17 @@ def locked_configuration_snapshot(
                 or ["Project workflow is unavailable."]
             }
         )
+    selected_backend = effective["effective"]["implementation_backend"]
+    selected_credential = effective["effective"]["implementation_credential_id"]
+    if selected_backend in {"codex", "claude"} and not any(
+        account["backend"] == selected_backend
+        and account["credential_id"] == selected_credential
+        and account["subscription_verified"]
+        for account in document["accounts"]
+    ):
+        raise ValidationError(
+            {"configuration": "Verify the selected subscription in Connections."}
+        )
     if analysis:
         snapshot = analysis_configuration_snapshot(document, effective)
         if effective["file_issues"]:
@@ -609,7 +676,7 @@ def locked_configuration_snapshot(
         "credential_references": [
             entry for entry in document["credentials"] if entry["id"] in selected
         ],
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "revision": document["revision"],
         "runner_configuration_id": document["runner_configuration_id"],
         "global": document["global"],
@@ -628,7 +695,7 @@ def review_configuration_snapshot(document, project, *, model_field="review_mode
         effective["issue_credential_id"],
     }
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "revision": document["revision"],
         "runner_configuration_id": document["runner_configuration_id"],
         "credential_references": [

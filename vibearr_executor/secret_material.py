@@ -1,5 +1,6 @@
 """Selected structured credentials contain independently sensitive values."""
 
+import base64
 import json
 from urllib.parse import urlsplit
 
@@ -17,6 +18,22 @@ SECRET_FIELDS = {
     "clientsecret",
     "databaseurl",
 }
+ACCOUNT_FIELDS = {"accountid", "accountuuid", "organizationuuid"}
+
+
+def codex_user_identity(id_token):
+    if not isinstance(id_token, str):
+        return ""
+    try:
+        encoded = id_token.split(".")[1]
+        claims = json.loads(
+            base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        )
+        auth = claims.get("https://api.openai.com/auth", {})
+        user = auth.get("chatgpt_user_id") or claims.get("sub", "")
+    except (AttributeError, IndexError, ValueError, RecursionError):
+        return ""
+    return user if isinstance(user, str) else ""
 
 
 def protection_material(secret: bytes, database_url: str = "") -> bytes:
@@ -52,10 +69,12 @@ def secret_values(secret: bytes) -> tuple[bytes, ...]:
             )
         elif isinstance(value, list):
             pending.extend((key, item) for item in value)
-        elif key in SECRET_FIELDS and isinstance(value, str):
+        elif key in SECRET_FIELDS | ACCOUNT_FIELDS and isinstance(value, str) and value:
             encoded = json.dumps(value)[1:-1].encode()
-            if len(encoded) < 8:
+            if key not in ACCOUNT_FIELDS and len(encoded) < 8:
                 continue
+            if key == "idtoken" and (user := codex_user_identity(value)):
+                pending.append(("accountid", user))
             values.add(encoded)
             try:
                 values.add(value.encode())
