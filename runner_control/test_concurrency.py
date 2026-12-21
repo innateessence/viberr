@@ -1,4 +1,8 @@
-from .test_support import CONTROLLER_SECRET
+from .test_support import (
+    CONTROLLER_SECRET,
+    approve_test_project,
+    provision_test_profile,
+)
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -6,17 +10,20 @@ from threading import Barrier
 from unittest.mock import patch
 
 from django.db import connection, connections
-from django.test import Client, TransactionTestCase
+from django.test import Client, TransactionTestCase, override_settings
 from django.urls import reverse
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, requeue_items
 
 from .auth import token_digest
+from .configuration import configuration_document
 from .models import Run, RunEvidence, RunnerController, RunnerIdentity
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class RunConcurrencyTests(TransactionTestCase):
     def setUp(self):
         snapshot = patch(
@@ -34,11 +41,17 @@ class RunConcurrencyTests(TransactionTestCase):
         self.project = Project.objects.create(
             name="Example", repository_url="https://github.com/example/repo"
         )
+        approve_test_project(
+            self.project, provision_test_profile(self.runner), publish_prs=True
+        )
+        self.revision = configuration_document(self.runner)["revision"]
         self.first = enqueue_item(project=self.project, title="First")
         self.second = enqueue_item(project=self.project, title="Second")
         RunnerController.objects.get_or_create(pk=1)
 
     def post(self, name, data, barrier=None, run_id=None):
+        if name == "runner_claim":
+            data = {"configuration_revision": self.revision, **data}
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SET statement_timeout = '5s'")

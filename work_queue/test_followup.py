@@ -5,10 +5,16 @@ from django.db import transaction
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project
 from runner_control.auth import token_digest
+from runner_control.configuration import (
+    configuration_document,
+    locked_configuration_snapshot,
+)
 from runner_control.models import Run, RunnerIdentity
 from runner_control.services import lock_controller
+from runner_control.test_support import approve_test_project, provision_test_profile
 
 from .api import item_data
 from .models import QueueItem
@@ -26,10 +32,14 @@ from .services import (
 from .test_selection import selected_project, source_issue, source_repository
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class FollowupQueueTests(TestCase):
     def setUp(self):
         self.project = selected_project()
         self.runner = RunnerIdentity.objects.create(name="followup")
+        approve_test_project(
+            self.project, provision_test_profile(self.runner), publish_prs=True
+        )
         self.url = "https://github.com/example/repo/pull/7"
 
     def delivered(self, issue=None):
@@ -90,13 +100,17 @@ class FollowupQueueTests(TestCase):
         return claimed
 
     def active(self, item, candidate):
+        revision, snapshot = locked_configuration_snapshot(
+            self.project, configuration_document(self.runner)["revision"], self.runner
+        )
         return Run.objects.create(
             item=item,
             runner=self.runner,
             state=Run.State.ACTIVE,
             active_slot=1,
             claim_digest=token_digest(str(item.claim_token)),
-            configuration_snapshot={"followup": candidate},
+            configuration_revision=revision,
+            configuration_snapshot={**snapshot, "followup": candidate},
             source_snapshot=item.source_snapshot,
         )
 
@@ -114,7 +128,7 @@ class FollowupQueueTests(TestCase):
             content_type="application/json",
             HTTP_AUTHORIZATION="Bearer test",
         )
-        self.assertEqual(response.json(), {"item": None})
+        self.assertEqual(response.status_code, 410)
         with patch(
             "runner_control.followup_services.followup_wait_reason", return_value=""
         ):

@@ -6,11 +6,11 @@ from django.urls import reverse
 from django.utils import timezone
 
 from credentials.test_models import TEST_KEY
-from projects.models import Project, ValidationChecks
+from projects.models import Project, ProjectMode, ValidationChecks
 from runner_control.configuration import configuration_document
 from runner_control.gate_models import RunnerGateEvidence
-from runner_control.models import RunnerIdentity, RunnerSettings
-from runner_control.test_review_claims import ReviewClaimFixture
+from runner_control.models import RunnerIdentity
+from runner_control.test_support import approve_test_project, provision_test_profile
 
 from .models import QueueItem
 from .test_review_queue import pull, review_project
@@ -91,9 +91,7 @@ class ReviewDisplayTests(TestCase):
         self.assertContains(response, "Review PR #42")
         self.assertNotContains(response, "/pull/42")
 
-    def report_schedule_wait(self):
-        RunnerSettings.objects.filter(pk=1).update(enabled=True)
-        runner = RunnerIdentity.objects.create(name="schedule-reporter")
+    def report_schedule_wait(self, runner):
         checked = timezone.now()
         RunnerGateEvidence.objects.create(
             runner=runner,
@@ -110,17 +108,28 @@ class ReviewDisplayTests(TestCase):
             },
         )
 
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_review_wait_coexists_with_schedule_wait_and_queued_counts(self):
+        self.project.mode = ProjectMode.PRIVATE
+        self.project.save(update_fields=["mode"])
         coding_project = Project.objects.create(
             name="Supported",
             repository_url="https://github.com/example/supported",
             validation_profile=ValidationChecks.STDLIB,
         )
         task = QueueItem.objects.create(project=coding_project, title="Coding task")
-        self.report_schedule_wait()
+        runner = RunnerIdentity.objects.create(name="schedule-reporter")
+        approve_test_project(
+            coding_project, provision_test_profile(runner), publish_prs=True
+        )
+        self.report_schedule_wait(runner)
         response = self.client.get(reverse("index"), {"status": "queued"})
         self.assertContains(response, "1 eligible · 2 queued total")
-        self.assertContains(response, "Waiting for private review.", count=1)
+        self.assertContains(
+            response,
+            "Confirm the runner, account and source access in Projects.",
+            count=1,
+        )
         self.assertContains(
             response, "Runner wait · Outside the processing schedule.", count=1
         )
@@ -132,24 +141,17 @@ class ReviewDisplayTests(TestCase):
 
     @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_configured_review_is_eligible_and_shows_the_runner_wait(self):
-        login = ReviewClaimFixture.review_credential(
-            "Model", "codex", "login", "managed-subscription-login"
-        )
-        read = ReviewClaimFixture.review_credential(
-            "GitHub read", "github", "token", "review-read-secret"
-        )
-        RunnerSettings.objects.filter(pk=1).update(
-            implementation_backend="codex",
-            implementation_model="test-model",
-            implementation_credential=login,
-            issue_credential=read,
-        )
-        self.report_schedule_wait()
+        runner = RunnerIdentity.objects.create(name="schedule-reporter")
+        profile = provision_test_profile(runner, writer=False)
+        approve_test_project(self.project, profile)
+        self.report_schedule_wait(runner)
         response = self.client.get(reverse("index"), {"status": "queued"})
         self.assertContains(response, "1 eligible · 1 queued total")
         self.assertContains(response, "Runner wait · Outside the processing schedule.")
         self.assertNotContains(response, "No supported checks")
-        self.assertNotContains(response, "review-read-secret")
+        self.assertNotContains(
+            response, profile.issue_credential.get_secret()["secret"]
+        )
         self.assertContains(
             self.client.get(reverse("runner_activity")),
             "Outside the processing schedule.",
@@ -176,7 +178,7 @@ class ReviewDisplayTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(QueueItem.objects.count(), 1)
-        self.assertEqual(self.api_post("api_claim", {}).json(), {"item": None})
+        self.assertEqual(self.api_post("api_claim", {}).status_code, 410)
 
         token = uuid4()
         QueueItem.objects.filter(pk=self.review.pk).update(

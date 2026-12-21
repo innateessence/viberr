@@ -45,16 +45,19 @@ model. Starting Vibearr never calls a paid model, starts Ollama, or downloads a 
 ## Configure work
 
 1. In **Projects**, add an HTTPS GitHub repository and choose its base branch.
-   New projects start with monitoring, all three workflows and optional GitHub
-   posting turned off. They default to **No supported checks**.
+   New projects start in **Observe** with monitoring, all three workflows and
+   optional GitHub posting turned off. They default to **No supported checks**.
 2. Save a GitHub connection in **Connections** and select it for issue imports
    in **Settings**. In **Code Runners**,
-   select the provider, account, model, GitHub read credential and schedule.
+   bind the profile to the provisioned runner identity and select its provider,
+   account, model, GitHub read credential and schedule.
    Use a separate publication credential for any authorized GitHub writes.
    See [runner settings](docs/runner-settings.md) and [credential grants](docs/runner-credentials.md).
-3. Turn on **Monitored** and the workflows you want. **Fix issues** needs supported
-   checks and publication access to deliver a PR. **Review PRs** can run privately
-   with read access. **Analyze project** needs **Python 3.12 unittest** checks.
+3. Turn on **Monitored** and the workflows you want to discover. Choose **Private**
+   and confirm an allowed runner to run reviews and analysis with read access.
+   **Analyze project** needs **Python 3.12 unittest** checks. To run fixes, choose
+   **Contribute**, enable **Open and maintain Vibearr PRs**, and select supported
+   checks and a separate publication connection.
    Use **Pause** or **Resume** to control monitoring while keeping those choices.
 4. Keep runner processing disabled until the actual worker boot and selected
    provider, account and model pass acceptance. See the [release requirements](docs/vibearr-mvp.md).

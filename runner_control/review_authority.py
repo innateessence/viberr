@@ -3,7 +3,7 @@
 from work_queue.models import QueueItem
 from work_queue.services import review_wait_reason
 
-from .configuration import review_configuration_snapshot
+from .configuration import authorize_project_access, review_configuration_snapshot
 from .models import Run
 from .services import RunConflict
 
@@ -49,16 +49,7 @@ def authorize_review_configuration(run, document):
         for field in ("task_timeout_seconds", "implementation_timeout_seconds")
     ):
         raise RunConflict("Review execution limits changed.")
-    project = next(
-        (
-            entry
-            for entry in document["projects"]
-            if entry["project_id"] == item.project_id
-        ),
-        None,
-    )
-    if project is None or not project["review_dispatch_available"]:
-        raise RunConflict("Private review configuration is unavailable.")
+    project = authorize_project_access(run, document, "review")
     current = review_configuration_snapshot(document, project)
     if (
         any(

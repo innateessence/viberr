@@ -1,16 +1,18 @@
 from datetime import timedelta
 from uuid import uuid4
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
 from work_queue.models import QueueItem
 
 from .configuration import configuration_document
 from .gate_models import RunnerGateEvidence
 from .models import Run, RunnerIdentity, RunnerSettings
+from .test_support import approve_test_project, provision_test_profile
 
 
 SCHEDULE_WAIT = "Outside the processing schedule."
@@ -18,17 +20,17 @@ RESERVE_WAIT = "Token reserve reached. New prompts are on hold."
 USAGE_WAIT = "New prompts are on hold until usage readings are available."
 MIXED_WAIT = "Enabled runners report different waits."
 NO_RUNNER_WAIT = "Native work is waiting for an enabled runner."
+PROJECT_ACCESS_WAIT = "Confirm the runner, account and source access in Projects."
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class WaitReasonsUITests(TestCase):
     @classmethod
     def setUpTestData(cls):
-        cls.settings = RunnerSettings.objects.get(pk=1)
-        cls.settings.enabled = True
-        cls.settings.save()
         cls.runner = RunnerIdentity.objects.create(
             name="wait-reasons-runner", token_digest="x" * 64
         )
+        cls.settings = provision_test_profile(cls.runner)
         cls.project = Project.objects.create(
             name="Queue project",
             repository_url="https://github.com/example/wait-reasons",
@@ -38,6 +40,7 @@ class WaitReasonsUITests(TestCase):
             github_owner_id=72,
             validation_profile=ValidationChecks.STDLIB,
         )
+        approve_test_project(cls.project, cls.settings, publish_prs=True)
         cls.item = QueueItem.objects.create(project=cls.project, title="Queued work")
 
     def report(self, reasons, *, runner=None, checked=None, **changes):
@@ -143,13 +146,13 @@ class WaitReasonsUITests(TestCase):
         self.assertNotContains(self.queue(), "Processing is paused.")
         self.assertNotContains(self.activity(), "Processing is paused.")
 
-    def test_invalid_saved_policy_hides_claim_report_and_preserves_eligibility(self):
+    def test_invalid_saved_policy_hides_claim_report_and_blocks_eligibility(self):
         self.report(["outside_window"])
         self.assertContains(self.queue(), f"Runner wait · {SCHEDULE_WAIT}")
-        RunnerSettings.objects.filter(pk=1).update(execution_policy={})
+        RunnerSettings.objects.filter(pk=self.settings.pk).update(execution_policy={})
 
         queue = self.queue()
-        self.assertContains(queue, "1 eligible · 1 queued total")
+        self.assertContains(queue, "0 eligible · 1 queued total")
         self.assertContains(queue, self.item.title)
         self.assertNotContains(queue, SCHEDULE_WAIT)
         activity = self.activity()
@@ -160,7 +163,7 @@ class WaitReasonsUITests(TestCase):
         run = self.active_run(wait_reason="Saved work-specific detail")
         self.report(["usage_reserve"], checkpoint="stage", run_id=str(run.pk))
         self.assertContains(self.activity(), f"Runner wait · {RESERVE_WAIT}")
-        RunnerSettings.objects.filter(pk=1).update(execution_policy={})
+        RunnerSettings.objects.filter(pk=self.settings.pk).update(execution_policy={})
 
         activity = self.activity()
         self.assertContains(activity, run.item.title)
@@ -168,45 +171,53 @@ class WaitReasonsUITests(TestCase):
         self.assertNotContains(activity, RESERVE_WAIT)
 
     def test_alternative_enabled_runner_must_also_report_a_wait(self):
-        self.report(["outside_window"])
         other = RunnerIdentity.objects.create(
             name="other-runner", token_digest="y" * 64
         )
+        alternate = provision_test_profile(other, writer=False)
+        alternate.repository_credential = self.settings.repository_credential
+        alternate.save(update_fields=["repository_credential"])
+        approve_test_project(self.project, alternate, publish_prs=True)
+        self.report(["outside_window"])
         self.assertEqual(self.queue().context["items"][0].runner_wait_reason, "")
         self.report([], runner=other)
         self.assertEqual(self.queue().context["items"][0].runner_wait_reason, "")
         self.assertNotContains(self.activity(), SCHEDULE_WAIT)
 
         self.report(["usage_reserve"], runner=other)
-        self.assertContains(self.queue(), MIXED_WAIT)
-        self.assertContains(self.queue(), "See runner waits in Health")
+        queue = self.queue()
+        self.assertEqual(queue.context["items"][0].waiting_reason, "")
+        self.assertEqual(queue.context["items"][0].runner_wait_reason, MIXED_WAIT)
+        self.assertContains(queue, "See runner waits in Health")
         self.assertContains(self.activity(), MIXED_WAIT)
         self.assertNotContains(self.activity(), SCHEDULE_WAIT)
 
-        RunnerSettings.objects.create(name="Disabled alternate", identity=other)
+        alternate.enabled = False
+        alternate.save(update_fields=["enabled"])
         self.assertContains(self.queue(), SCHEDULE_WAIT)
         self.assertContains(self.activity(), SCHEDULE_WAIT)
 
-    def test_disabled_identity_stale_evidence_yields_only_no_runner_wait(self):
+    def test_disabled_identity_stale_evidence_yields_a_project_access_wait(self):
         self.report(["outside_window"])
         self.runner.enabled = False
         self.runner.save(update_fields=["enabled"])
         queue = self.queue()
-        self.assertEqual(queue.context["items"][0].runner_wait_reason, NO_RUNNER_WAIT)
+        self.assertEqual(queue.context["items"][0].waiting_reason, PROJECT_ACCESS_WAIT)
+        self.assertEqual(queue.context["items"][0].runner_wait_reason, "")
         self.assertNotContains(queue, SCHEDULE_WAIT)
         self.assertNotContains(self.activity(), SCHEDULE_WAIT)
 
-    def test_all_workspace_waits_point_to_runner_configuration(self):
+    def test_disabled_profile_explains_workspace_waits(self):
         self.settings.enabled = False
         self.settings.save(update_fields=["enabled"])
-        for name in ("project_list", "index", "runner_activity"):
-            with self.subTest(page=name):
-                response = self.client.get(reverse(name))
-                self.assertContains(response, NO_RUNNER_WAIT)
-                self.assertContains(
-                    response,
-                    f'<a href="{reverse("coding_runner_list")}">Configure code runners</a>',
-                )
+        projects = self.client.get(reverse("project_list"))
+        self.assertContains(projects, NO_RUNNER_WAIT)
+        self.assertContains(
+            projects,
+            f'<a href="{reverse("coding_runner_list")}">Configure code runners</a>',
+        )
+        self.assertContains(self.queue(), PROJECT_ACCESS_WAIT)
+        self.assertNotContains(self.activity(), NO_RUNNER_WAIT)
         self.item.status = QueueItem.Status.FAILED
         self.item.save(update_fields=["status"])
         self.assertNotContains(self.activity(), NO_RUNNER_WAIT)
@@ -277,6 +288,7 @@ class WaitReasonsUITests(TestCase):
             github_repository_id=73,
             github_owner_id=72,
         )
+        approve_test_project(limited, self.settings, publish_prs=True)
         item = QueueItem.objects.create(project=limited, title="At capacity")
         published = QueueItem.objects.create(
             project=limited, title="Published task", status=QueueItem.Status.SUCCEEDED

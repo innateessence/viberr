@@ -22,7 +22,11 @@ from .models import (
 )
 from .retention import acknowledge, plan, purge_run, workspace_removed
 from .services import RunConflict
-from .test_support import provision_controller
+from .test_support import (
+    approve_test_project,
+    provision_controller,
+    verify_fixture_subscription,
+)
 
 
 class RetentionTests(TestCase):
@@ -365,6 +369,27 @@ class OperatorPresentationTests(TestCase):
             },
         )
 
+    def approve_machine_project(self):
+        from credentials.models import Credential
+
+        account = Credential(
+            name="Operator model account", provider="codex", kind="login"
+        )
+        account.set_secret("managed-subscription-login")
+        account.save()
+        verify_fixture_subscription(account)
+        reader = Credential(
+            name="Operator source reader", provider="github", kind="token"
+        )
+        reader.set_secret("operator-fixture-source-reader")
+        reader.save()
+        self.settings.identity = self.runner
+        self.settings.enabled = True
+        self.settings.implementation_credential = account
+        self.settings.issue_credential = reader
+        self.settings.save()
+        approve_test_project(self.project, self.settings)
+
     def assert_safe(self, response, *, global_values=False):
         self.assertEqual(response.status_code, 200, response.content[:1000])
         self.assertNotContains(response, "previous-run-selection")
@@ -486,7 +511,8 @@ class OperatorPresentationTests(TestCase):
     def test_machine_configuration_keeps_executable_contract(self):
         from .configuration import configuration_document
 
-        expected = configuration_document()
+        self.approve_machine_project()
+        expected = configuration_document(self.runner)
         response = self.client.get(reverse("runner_configuration"))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), expected)
@@ -496,6 +522,12 @@ class OperatorPresentationTests(TestCase):
             if row["id"] == self.current.pk
         )
         self.assertEqual(reference["secret_version"], 2)
+        self.settings.issue_credential.revoke()
+        revoked = self.client.get(reverse("runner_configuration"))
+        self.assertEqual(revoked.status_code, 200)
+        self.assertEqual(revoked.json()["projects"], [])
+        self.assertEqual(revoked.json()["credentials"], [])
+        self.assertNotContains(revoked, self.project.repository_url)
 
     def test_settings_form_withholds_secret_values_without_changing_configuration(self):
         self.settings.implementation_instructions = "previous-global-selection"
@@ -734,6 +766,7 @@ class OperatorPresentationTests(TestCase):
     def test_project_editor_withholds_escaped_historical_json_overrides(self):
         from .settings_models import ProjectRunnerSettings
 
+        self.approve_machine_project()
         token = self.escaped_selected_token()
         self.current.set_secret("next-current-project-value")
         self.current.save()

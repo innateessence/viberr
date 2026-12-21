@@ -42,6 +42,7 @@ from .services import RunConflict, claim_run, finish_run
 from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .configuration import configuration_document
 from .test_native_protocol import NativeProtocolMixin
+from .test_support import approve_test_project
 
 
 class Provider(MergeGitHub):
@@ -224,6 +225,34 @@ class ForkObservationTests(PublicationObservationMixin, TestCase):
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class PublicationObservationTests(PublicationObservationMixin, TestCase):
+    def test_provider_owner_change_revokes_consent_without_replacing_delivery_evidence(
+        self,
+    ):
+        initial_receipts = list(
+            self.run.evidence.values("kind", "operation_id", "payload")
+        )
+        original_repository = self.provider.repository
+
+        def transfer_during_confirmation(**kwargs):
+            if self.provider.calls:
+                self.provider.owner_id = 789
+            return original_repository(**kwargs)
+
+        self.provider.repository = transfer_during_confirmation
+        self.assertEqual(self.observe()["status"], "blocked")
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_repository_id, 123)
+        self.assertIsNone(self.project.github_owner_id)
+        self.assertEqual(self.project.runner_approvals, {})
+        self.assertEqual(
+            list(self.run.evidence.values("kind", "operation_id", "payload")),
+            initial_receipts,
+        )
+        self.provider.repository = original_repository
+        self.provider.owner_id = 456
+        self.make_due()
+        self.assertEqual(self.observe()["status"], "blocked")
+
     def test_delivery_releases_claim_and_independent_task_can_be_claimed(self):
         self.assertEqual(self.item.status, QueueItem.Status.SUCCEEDED)
         self.assertIsNone(self.run.active_slot)
@@ -252,6 +281,9 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
         other = Project.objects.create(
             name="Independent", repository_url="https://github.com/example/independent"
         )
+        approve_test_project(
+            other, RunnerSettings.objects.get(identity=self.runner), publish_prs=True
+        )
         independent = enqueue_item(project=other, title="Independent")
         self.assertContains(
             self.client.get(reverse("index")), "open pull request limit (1)"
@@ -277,6 +309,11 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
             name="Replacement",
             repository_url=self.project.repository_url,
         )
+        approve_test_project(
+            replacement,
+            RunnerSettings.objects.get(identity=self.runner),
+            publish_prs=True,
+        )
         self.assertEqual(outstanding_pull_numbers({123}), {123: {9}})
         self.assertIn("open pull request limit", capacity_wait_reason(replacement))
         enqueue_item(project=replacement, title="Replacement work")
@@ -299,8 +336,12 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
                 "repository_credential_id": {"mode": "replace", "value": credential.pk}
             },
         )
+        profile = RunnerSettings.objects.get(identity=self.runner)
+        approve_test_project(replacement, profile)
         self.github.revoke()
         self.assertEqual(self.observe()["status"], "blocked")
+        replacement.runner_approvals = {}
+        replacement.save(update_fields=["runner_approvals"])
         accept_repository_observation(
             project=replacement,
             expected=repository_authority_state(replacement),
@@ -319,6 +360,9 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
         for side in ("base", "head"):
             self.provider.raw[side]["repo"]["full_name"] = namespace
         self.provider.raw["state"] = "closed"
+        self.assertEqual(self.observe()["status"], "blocked")
+        self.make_due()
+        approve_test_project(replacement, profile)
         selected, auth = selected_credential(self.run)
         self.assertEqual(selected.pk, credential.pk)
         self.assertEqual(auth["project_id"], replacement.pk)

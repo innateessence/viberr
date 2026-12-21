@@ -37,7 +37,7 @@ from work_queue.services import (
     issue_source_wait_reason,
 )
 
-from .models import Project, ValidationChecks
+from .models import Project, ProjectMode, ValidationChecks
 from .validators import normalize_repository_url
 
 
@@ -330,15 +330,19 @@ def _wait_reason(row, issue_wait, read_only_wait, outstanding, active_wait, queu
         return ""
     if not row.monitored and not row.pending_manual:
         return "Automatic work is paused for this project."
+    if row.mode == ProjectMode.OBSERVE:
+        return "Observe discovers work. Change project access to allow agent work."
     if row.issue_monitoring_enabled and row.issue_on_hold:
         return "A queued issue is held on GitHub."
     if issue_wait:
         return issue_wait
-    if read_only_wait:
-        return read_only_wait
     read_only_work = (row.pending_review and row.review_monitoring_enabled) or (
         row.pending_analysis_id and row.analysis_monitoring_enabled
     )
+    if read_only_work and not row.runner_approvals:
+        return "Allow a Code Runner in project settings to start agent work."
+    if read_only_wait:
+        return read_only_wait
     native_coding_disabled = (
         row.review_prs or row.analyze_project
     ) and not row.fix_issues
@@ -355,12 +359,22 @@ def _wait_reason(row, issue_wait, read_only_wait, outstanding, active_wait, queu
         row.issue_monitoring_enabled and row.pending_issue_coding
     )
     if ordinary_coding:
+        if row.mode != ProjectMode.CONTRIBUTE or not row.publish_prs:
+            return "Private fixes are held until private fix delivery is available."
         if row.validation_profile == ValidationChecks.UNSUPPORTED:
             return "Queued coding work needs supported checks."
         if not native_coding_disabled:
             capacity_wait = capacity_wait_reason(row, outstanding)
             if capacity_wait:
                 return capacity_wait
+    if queue_wait == NO_ENABLED_RUNNER:
+        return queue_wait
+    if not row.runner_approvals:
+        return "Allow a Code Runner in project settings to start agent work."
+    if not row.source_access_approved:
+        return "Review the current Code Runner access in project settings."
+    if ordinary_coding and row.missing_write_approval:
+        return "Review GitHub publication access in project settings."
     return queue_wait
 
 

@@ -22,7 +22,7 @@ from work_queue.services import (
 from work_queue.test_review_queue import pull, review_project
 from work_queue.test_selection import source_issue
 
-from .models import MAX_OPEN_PRS, Project, ValidationChecks
+from .models import MAX_OPEN_PRS, Project, ProjectMode, ValidationChecks
 
 
 class ProjectViewTests(TestCase):
@@ -36,6 +36,20 @@ class ProjectViewTests(TestCase):
 
     def create_project(self):
         return Project.objects.create(**self.data)
+
+    def create_with_reviewed_access(self, **settings):
+        data = {**self.data, **settings}
+        review = self.client.post(self.url, data)
+        self.assertContains(review, "Review project access")
+        self.assertFalse(Project.objects.exists())
+        return self.client.post(
+            self.url,
+            {
+                **data,
+                "access_confirmation": review.context["access_review"]["confirmation"],
+            },
+            follow=True,
+        )
 
     def submit_edit(self, project, **kwargs):
         url = reverse("edit_project", args=[project.pk])
@@ -440,6 +454,7 @@ class ProjectViewTests(TestCase):
         for field in (
             "monitored",
             "fix_issues",
+            "publish_prs",
             "review_prs",
             "publish_reviews",
             "analyze_project",
@@ -454,7 +469,7 @@ class ProjectViewTests(TestCase):
         )
         self.assertContains(
             response,
-            "A pull request requires passing checks, runner publication access and room under the open PR limit.",
+            "runner publication access, subject to the open PR limit.",
         )
 
     def test_create_without_monitoring_controls_saves_unmonitored_project(self):
@@ -462,6 +477,7 @@ class ProjectViewTests(TestCase):
         project = Project.objects.get()
         self.assertIs(project.monitored, False)
         self.assertIs(project.fix_issues, False)
+        self.assertIs(project.publish_prs, False)
         self.assertIs(project.review_prs, False)
         self.assertIs(project.publish_reviews, False)
         self.assertIs(project.analyze_project, False)
@@ -482,8 +498,8 @@ class ProjectViewTests(TestCase):
         self.assertFalse(Project.objects.exists())
 
     def test_review_only_project_shows_private_reviews_without_coding_errors(self):
-        response = self.client.post(
-            self.url, {**self.data, "monitored": "on", "review_prs": "on"}, follow=True
+        response = self.create_with_reviewed_access(
+            mode=ProjectMode.PRIVATE, monitored="on", review_prs="on"
         )
         project = Project.objects.get()
         self.assertTrue(project.review_monitoring_enabled)
@@ -503,8 +519,13 @@ class ProjectViewTests(TestCase):
         )
 
     def test_opted_in_review_feedback_is_visible_and_pause_preserves_opt_in(self):
-        self.data.update(monitored="on", review_prs="on", publish_reviews="on")
-        response = self.client.post(self.url, self.data, follow=True)
+        self.data.update(
+            mode=ProjectMode.CONTRIBUTE,
+            monitored="on",
+            review_prs="on",
+            publish_reviews="on",
+        )
+        response = self.create_with_reviewed_access()
         project = Project.objects.get()
         self.assertTrue(project.publish_reviews)
         self.assertContains(response, "GitHub reviews if eligible")
@@ -530,11 +551,12 @@ class ProjectViewTests(TestCase):
 
     def test_analysis_workflow_defaults_to_private_and_leaves_issue_fixes_off(self):
         self.data.update(
+            mode=ProjectMode.PRIVATE,
             monitored="on",
             analyze_project="on",
             validation_profile=ValidationChecks.STDLIB,
         )
-        response = self.client.post(self.url, self.data, follow=True)
+        response = self.create_with_reviewed_access()
         project = Project.objects.get()
         self.assertTrue(project.analysis_monitoring_enabled)
         self.assertFalse(project.file_issues)
@@ -554,7 +576,8 @@ class ProjectViewTests(TestCase):
     def test_workflow_switches_reject_malformed_and_duplicate_values_on_create(self):
         workflows = {
             "monitored": {},
-            "fix_issues": {},
+            "fix_issues": {"publish_prs": "on"},
+            "publish_prs": {"fix_issues": "on"},
             "review_prs": {"publish_reviews": "on"},
             "analyze_project": {"file_issues": "on"},
             "publish_reviews": {"review_prs": "on"},
@@ -569,7 +592,11 @@ class ProjectViewTests(TestCase):
                     form = response.context["form"]
                     self.assertIn(field, form.errors)
                     self.assertIs(form[field].value(), False)
-                    for publication in ("publish_reviews", "file_issues"):
+                    for publication in (
+                        "publish_prs",
+                        "publish_reviews",
+                        "file_issues",
+                    ):
                         self.assertIs(form[publication].value(), False)
                     self.assertFalse(Project.objects.exists())
 
@@ -597,6 +624,7 @@ class ProjectViewTests(TestCase):
 
     def test_publication_switch_error_is_visible_in_the_form_summary_once(self):
         controls = (
+            ("publish_prs", "fix_issues", "Open and maintain Vibearr pull requests"),
             ("publish_reviews", "review_prs", "Post reviews on GitHub"),
             ("file_issues", "analyze_project", "File verified issues on GitHub"),
         )
@@ -621,12 +649,13 @@ class ProjectViewTests(TestCase):
 
     def test_issue_filing_opt_in_and_pause_state_are_visible(self):
         self.data.update(
+            mode=ProjectMode.CONTRIBUTE,
             monitored="on",
             analyze_project="on",
             file_issues="on",
             validation_profile=ValidationChecks.STDLIB,
         )
-        response = self.client.post(self.url, self.data, follow=True)
+        response = self.create_with_reviewed_access()
         project = Project.objects.get()
         self.assertTrue(project.file_issues)
         self.assertContains(response, "GitHub issues if eligible")
@@ -655,8 +684,12 @@ class ProjectViewTests(TestCase):
         self.assertFalse(project.file_issues)
 
     def test_analysis_with_unsupported_checks_explains_why_it_is_waiting(self):
-        self.data.update(monitored="on", analyze_project="on", file_issues="on")
-        response = self.client.post(self.url, self.data, follow=True)
+        response = self.create_with_reviewed_access(
+            mode=ProjectMode.CONTRIBUTE,
+            monitored="on",
+            analyze_project="on",
+            file_issues="on",
+        )
         project = Project.objects.get()
         self.assertContains(response, "GitHub issue filing waiting")
         self.assertContains(
@@ -669,8 +702,10 @@ class ProjectViewTests(TestCase):
 
     def test_list_shows_active_issue_monitoring(self):
         project = self.create_project()
+        project.mode = ProjectMode.CONTRIBUTE
         project.monitored = True
         project.fix_issues = True
+        project.publish_prs = True
         project.save()
         response = self.client.get(self.url)
         self.assertContains(
@@ -1166,7 +1201,11 @@ class ProjectViewTests(TestCase):
 
     def test_stale_form_cannot_restore_revoked_review_publication(self):
         project = Project.objects.create(
-            **self.data, monitored=True, review_prs=True, publish_reviews=True
+            **self.data,
+            mode=ProjectMode.CONTRIBUTE,
+            monitored=True,
+            review_prs=True,
+            publish_reviews=True,
         )
         editor = reverse("edit_project", args=[project.pk])
         edit_version = self.client.get(editor).context["edit_version"]
@@ -1189,7 +1228,11 @@ class ProjectViewTests(TestCase):
 
     def test_stale_form_cannot_restore_revoked_issue_filing(self):
         project = Project.objects.create(
-            **self.data, monitored=True, analyze_project=True, file_issues=True
+            **self.data,
+            mode=ProjectMode.CONTRIBUTE,
+            monitored=True,
+            analyze_project=True,
+            file_issues=True,
         )
         editor = reverse("edit_project", args=[project.pk])
         edit_version = self.client.get(editor).context["edit_version"]
@@ -1214,6 +1257,7 @@ class ProjectViewTests(TestCase):
     def test_invalid_publication_switches_leave_saved_project_unchanged(self):
         project = Project.objects.create(
             **self.data,
+            mode=ProjectMode.CONTRIBUTE,
             monitored=True,
             review_prs=True,
             publish_reviews=True,

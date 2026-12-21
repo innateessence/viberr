@@ -38,7 +38,9 @@ class ProjectAdmin(admin.ModelAdmin):
         "created_at",
         "updated_at",
         "monitored",
+        "mode",
         "fix_issues",
+        "publish_prs",
         "validation_profile",
         "max_open_prs",
     )

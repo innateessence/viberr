@@ -12,6 +12,11 @@ Supported credential selections are:
 | Codex and Claude Code | Runner-managed subscription login reference |
 | OpenCode | External Ollama connection and installed model |
 
+GitHub discovery uses the import connection in **Settings**. Source reads use
+the selected Code Runner's GitHub read connection or its project override. An
+existing saved project credential is a retained reference. It selects neither
+discovery nor runner source and remains unavailable for publication.
+
 GitLab, SSH keys, model API keys and uploaded subscription-session JSON are not
 supported credential types. Keep credential records and private state from before
 the canonical Vibearr schema separate. For an existing canonical installation,
@@ -30,11 +35,27 @@ temporary home; supported refresh is collected after descendant termination.
 Trusted control and Git credentials remain inaccessible to candidate code.
 Saving a selection never proves live authentication, model access or readiness.
 
+When upgrading, a single existing profile with an explicit runner assignment,
+a valid source connection, and a verified subscription owner or an explicitly
+configured Ollama connection can retain the project's authorization. A paused
+project keeps its workflow choices. Projects without a clear assignment require
+confirmation in Projects before they can execute. Saved review and issue posting
+choices remain visible while access waits for confirmation. An attempt claimed
+before the upgrade can report or reconcile its registered effects. Start a new
+authorized claim for any further execution or publication.
+
+Verify the selected Codex or Claude subscription in **Connections** before
+confirming project access. First sign-in makes that connection eligible for a
+new confirmation. Reconnecting the same verified account retains its saved
+project approval. A disconnected, revoked or unverified subscription receives
+no project work or idle usage queries.
+
 ## Selected secret API
 
 `POST /api/v1/runner/secrets/` requires runner Bearer authentication. Preflight
-selects an account already present in the authenticated configuration and requires
-a `RunnerPreflightGrant` for that runner and credential:
+selects an account for a permitted project workflow and requires a
+`RunnerPreflightGrant` for that runner and credential. Observe projects confer
+no model preflight access:
 
 ```json
 {"scope":"preflight","backend":"codex","credential_id":1}
@@ -50,10 +71,15 @@ run supplies its claim and a current selected purpose:
 
 Run purposes are `implementation`, `issue` and `repository`. Reconciliation uses
 `scope: "reconciliation"` and permits only registered owned native work with an
-issue or repository read purpose. Projects that permit native coding can
-reconcile with the current version of the same selected credential. A project
-that switches to private reviews only requires both a publication intent
-registered while coding was authorized and the original credential version.
+issue or repository read purpose. Reconciliation retains the original selected
+credential reference. The trusted runner can read back an original registered
+delivery with a rotated version of that reference when its project, source,
+fork, runner assignment and publication authorization remain pinned. The
+rotated material must stay separate from discovery and source credentials. Actual
+withdrawal of an approval or write permission fences the rotated material even
+if permission is restored. New dispatch always needs the current approval.
+Reconciliation requires the original verified upstream owner and holds while
+GitHub discovery verifies a repository transfer.
 Selection changes, revocation, stale claims and foreign ownership fail closed.
 There is no fallback to an import credential or another project's account.
 Responses and errors are non-cacheable.

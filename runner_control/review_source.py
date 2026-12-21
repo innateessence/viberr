@@ -32,6 +32,12 @@ from vibearr_runner.review_contract import (
     validate_review_profile,
 )
 from work_queue.github import GitHubAPIError, GitHubResponseTooLarge, github_read
+from work_queue.services import (
+    RepositoryOwnerChanged,
+    repository_authority_state,
+    revoke_observed_repository_owner,
+    verify_observed_repository_owner,
+)
 
 from .api import run_response
 from .auth import runner_api_view
@@ -123,13 +129,26 @@ def _pinned_identity(run):
 def _read_pull(read, path, identity, refs):
     pull, _ = read(path, 256 * 1024)
     try:
+        base = pull["base"]
+        if (
+            type(pull["number"]) is int
+            and pull["number"] == identity["number"]
+            and type(pull["id"]) is int
+            and pull["id"] == identity["pull_id"]
+        ):
+            verify_observed_repository_owner(
+                base["repo"]["id"],
+                base["repo"]["owner"]["id"],
+                identity["repository_id"],
+                identity["repository_owner_id"],
+            )
         if (
             pull["state"] != "open"
             or pull["draft"] is not False
             or pull["head"]["repo"] is None
         ):
             raise ReviewSourceInvalid(SOURCE_CHANGED)
-        base, head = pull["base"], pull["head"]
+        head = pull["head"]
         if (base["ref"], head["ref"]) != refs:
             raise ReviewSourceInvalid(SOURCE_CHANGED)
         observed = validate_review_identity(
@@ -358,6 +377,7 @@ def _review_observation(
         run, document = _locked_scope(runner, run_id, claim_token)
         selected = review_source_credential(run, document)
         identity, refs = _pinned_identity(run)
+        expected_repository = repository_authority_state(run.item.project)
     failure, bundle, evidence = None, None, None
     try:
         bundle, anchors = _observe_github(
@@ -372,6 +392,8 @@ def _review_observation(
             }
     except GitHubResponseTooLarge:
         failure = ReviewSourceInvalid(SOURCE_TOO_BIG)
+    except RepositoryOwnerChanged as exc:
+        failure = exc
     except (ReviewSourceInvalid, ReviewContractError) as exc:
         failure = ReviewSourceInvalid(str(exc))
     except GitHubAPIError as exc:
@@ -383,6 +405,9 @@ def _review_observation(
             raise RunConflict(
                 "The pinned review revision changed during the GitHub read."
             )
+        if isinstance(failure, RepositoryOwnerChanged):
+            revoke_observed_repository_owner(current.item.project, expected_repository)
+            return {"eligible": False, "reason": SOURCE_CHANGED}
         if failure is not None:
             raise failure
         if bundle is None or evidence is None:
@@ -408,9 +433,11 @@ def _review_observation(
 @sensitive_variables()
 def verify_review_source(runner, run_id, claim_token):
     try:
-        _review_observation(runner, run_id, claim_token)
+        result = _review_observation(runner, run_id, claim_token)
     except ReviewSourceInvalid as exc:
         raise RunConflict(str(exc)) from None
+    if not result["eligible"]:
+        raise RunConflict(result["reason"])
 
 
 @runner_api_view("POST")

@@ -5,7 +5,7 @@ import re
 from unicodedata import normalize
 from uuid import uuid5
 
-from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.http import JsonResponse
@@ -13,7 +13,7 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.views.decorators.debug import sensitive_variables
 
-from credentials.models import APISettings, Credential
+from credentials.models import Credential
 from credentials.redaction import selected_credential_values
 from projects.models import Project
 from projects.validators import normalize_repository_url
@@ -44,6 +44,7 @@ from .publication_requests import (
     valid_digest,
 )
 from .review_authority import authorize_review_configuration
+from .secrets import publication_token
 from .services import (
     REVIEW_FEEDBACK_DISPATCH,
     REVIEW_FEEDBACK_RESULT,
@@ -144,6 +145,8 @@ def _authority(run, document, claim):
         configuration = authorize_review_configuration(run, document)
     except RunConflict:
         return "stale", None
+    if not configuration["publish_reviews"]:
+        return "unavailable", None
     pinned = run.configuration_snapshot["feedback"]
     current = review_feedback_snapshot(document, configuration, project)
     if pinned["project_updated_at"] != current["project_updated_at"]:
@@ -154,34 +157,8 @@ def _authority(run, document, claim):
         or not positive_id(pinned["secret_version"])
     ):
         return "unavailable", None
-    imported = (
-        APISettings.objects.filter(pk=1)
-        .values_list("github_credential_id", flat=True)
-        .first()
-    )
-    token = (
-        Credential.objects.select_for_update()
-        .filter(
-            pk=pinned["credential_id"],
-            provider="github",
-            kind="token",
-            revoked_at__isnull=True,
-        )
-        .exclude(
-            pk__in={
-                value
-                for value in (project.credential_id, imported)
-                if value is not None
-            }
-        )
-        .first()
-    )
-    if token is None or token.secret_version != pinned["secret_version"]:
-        return "unavailable", None
-    try:
-        return "", token.get_secret()["secret"]
-    except (ImproperlyConfigured, ValidationError):
-        return "unavailable", None
+    token = publication_token(pinned["credential_id"], pinned["secret_version"])
+    return ("", token) if token else ("unavailable", None)
 
 
 @sensitive_variables()

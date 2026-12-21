@@ -24,7 +24,7 @@ from .retention import purge_run
 from .services import REVIEW_FEEDBACK_DISPATCH, REVIEW_FEEDBACK_RESULT, complete_run
 from .test_findings import finding as private_finding
 from .test_review_claims import ReviewClaimFixture
-from .test_support import CONTROLLER_SECRET
+from .test_support import CONTROLLER_SECRET, approve_test_project
 
 
 def finding(**changes):
@@ -42,8 +42,7 @@ class FeedbackFixture(ReviewClaimFixture):
         )
         self.settings.repository_credential = self.publication
         self.settings.save()
-        self.project.publish_reviews = True
-        self.project.save(update_fields=["publish_reviews", "updated_at"])
+        approve_test_project(self.project, self.settings, publish_reviews=True)
 
     def review(self, *findings, revision=None, lines=None, preimage_links=None):
         if revision is not None:
@@ -303,11 +302,19 @@ class ReviewFeedbackTests(FeedbackFixture, TestCase):
         self.assertEqual(self.request(run, client=client).status_code, 404)
 
     def test_import_credential_cannot_publish(self):
+        run = self.review(finding(), revision=pull())
         self.settings.repository_credential = self.import_token
         self.settings.save()
-        run = self.review(finding(), revision=pull())
         self.assertEqual(self.request(run).json(), {"status": "done"})
         self.assertEqual(self.outcome(run), {"outcome": "unavailable"})
+        self.assertFalse(run.evidence.filter(kind=REVIEW_FEEDBACK_DISPATCH).exists())
+
+        private = self.review(finding(), revision=pull(2))
+        self.assertNotIn("feedback", private.configuration_snapshot)
+        self.assertEqual(self.request(private).json(), {"status": "done"})
+        self.assertFalse(
+            private.evidence.filter(kind=REVIEW_FEEDBACK_DISPATCH).exists()
+        )
 
     def test_public_status_requires_dispatch_and_cannot_be_rewritten(self):
         run = self.review(finding(), revision=pull())
@@ -363,7 +370,10 @@ class ReviewFeedbackTests(FeedbackFixture, TestCase):
         self.assertEqual(self.dispatch(run, prepared).json(), {"status": "done"})
         self.assertEqual(self.outcome(run), {"outcome": "unavailable"})
 
-        current = self.review(finding(), revision=pull(2))
+        private = self.review(finding(), revision=pull(2))
+        self.assertNotIn("feedback", private.configuration_snapshot)
+        approve_test_project(self.project, self.settings, publish_reviews=True)
+        current = self.review(finding(), revision=pull(3))
         self.publication_token = "different-publish-token"
         prepared = self.ready(current)
         self.assertEqual(self.dispatch(current, prepared).json()["status"], "send")
@@ -538,9 +548,8 @@ class ReviewFeedbackTests(FeedbackFixture, TestCase):
     def test_same_pr_duplicate_survives_new_project_head_and_evidence_wording(self):
         original = self.review(finding(), revision=pull())
         self.assertEqual(self.dispatch(original).json()["status"], "send")
-        self.project = review_project(
-            name="Second copy", publish_reviews=True, credential=self.import_token
-        )
+        self.project = review_project(name="Second copy", credential=self.import_token)
+        approve_test_project(self.project, self.settings, publish_reviews=True)
         same_head = self.review(
             finding(impact="A different behavior regressed."), revision=pull()
         )

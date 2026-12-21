@@ -4,15 +4,17 @@ from dataclasses import replace
 from itertools import chain
 
 from django.contrib import messages
+from django.core import signing
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.forms.models import model_to_dict
 from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from django.views.decorators.http import require_http_methods, require_POST
 
-from credentials.models import APISettings
+from credentials.models import APISettings, Credential
 from runner_control.configuration import (
     configuration_document,
     configuration_for_settings,
@@ -31,9 +33,17 @@ from runner_control.settings_models import ProjectRunnerSettings, RunnerSettings
 from vibearr_app.workspace_navigation import return_link, return_query
 from work_queue.models import QueueItem
 
+from .access import (
+    approved_recipients,
+    consistent_publication,
+    publication_approved,
+    recipient_approved,
+    repository_owner_unverified,
+    runner_choices,
+)
 from .api import project_fork_url
 from .forms import ProjectForm
-from .models import Project, ValidationChecks
+from .models import Project, ProjectMode, ValidationChecks
 from .overview import (
     VIEW_OPTIONS,
     WORKFLOW_OPTIONS,
@@ -90,9 +100,11 @@ def project_display(project, data, error):
     return safe
 
 
-def present_project(project, configuration, configured):
+def present_project(project, configuration, configured, *, lock_credentials):
     values = project_display_values(project, configured)
-    data, error = present_configuration_payload(configuration, values)
+    data, error = present_configuration_payload(
+        configuration, values, lock_credentials=lock_credentials
+    )
     return project_display(project, data, error)
 
 
@@ -115,6 +127,31 @@ def overview_display(projects, configuration, publications, search):
     if data is not None:
         return data[0], data[1:], error
     return "", [None] * len(projects), error
+
+
+def overview_access(projects, default_configuration):
+    selected_profiles = {
+        int(key)
+        for project in projects
+        for key in project.runner_approvals
+        if key.isdecimal()
+    } - {default_configuration["runner_configuration_id"]}
+    documents = [default_configuration]
+    documents.extend(
+        configuration_for_settings(profile, read_only=True)
+        for profile in RunnerSettings.objects.filter(pk__in=selected_profiles)
+    )
+    approved = set()
+    writes = {}
+    for document in documents:
+        for entry in document["projects"]:
+            project_id = entry["project_id"]
+            if entry["access_approved"]:
+                approved.add(project_id)
+            for field in ProjectForm.publication_workflows:
+                if entry[field]:
+                    writes.setdefault(project_id, set()).add(field)
+    return approved, writes
 
 
 def project_forms_valid(form, runner_form):
@@ -161,6 +198,207 @@ def import_credential_version():
     return credential_id, bool(revoked_at)
 
 
+ACCESS_REVIEW_SALT = "projects.access-review"
+
+
+def import_access():
+    return (
+        Credential.objects.filter(
+            github_api_settings__pk=1,
+            provider=Credential.Provider.GITHUB,
+            kind=Credential.Kind.TOKEN,
+            revoked_at__isnull=True,
+        )
+        .values("id", "name", "secret_version")
+        .first()
+    )
+
+
+def display_runner(choice):
+    backend = choice.get("backend") or (choice["recipient"] or {}).get("backend", "")
+    role_models = [
+        {"label": role.replace("_", " ").capitalize(), "model": model}
+        for role, model in choice["models"].items()
+        if role not in {"fix", "review", "analysis"}
+    ]
+    return {
+        key: choice[key]
+        for key in (
+            "id",
+            "name",
+            "identity_name",
+            "account_name",
+            "models",
+            "source_name",
+            "publication_name",
+            "enabled",
+            "paused",
+        )
+    } | {
+        "provider": dict(Credential.Provider.choices).get(backend, ""),
+        "role_models": role_models,
+    }
+
+
+def review_runner(choice, previous):
+    display = display_runner(choice)
+    recipient = choice["recipient"]
+    if recipient["backend"] == Credential.Provider.OPENCODE:
+        approved = previous.runner_approvals.get(str(choice["id"]), {})
+        revision = recipient["connection_version"]
+        display["connection_revision"] = revision
+        display["connection_changed"] = (
+            approved.get("backend") == Credential.Provider.OPENCODE
+            and approved.get("credential_id") == recipient["credential_id"]
+            and approved.get("connection_version") != revision
+        )
+    return display
+
+
+def access_options(form, project):
+    choices = runner_choices(project)
+    display = [
+        {
+            **display_runner(choice),
+            "approved": recipient_approved(project, choice),
+            "publication_approved": publication_approved(project, choice),
+            "previously_allowed": str(choice["id"]) in project.runner_approvals,
+            "repository_unverified": choice["repository_unverified"],
+            "subscription_unverified": choice["subscription_unverified"],
+            "available": bool(choice["recipient"]),
+        }
+        for choice in choices
+    ]
+    safe, error = present_workspace_payload(display)
+    options = (
+        safe
+        if safe is not None
+        else [{"id": row["id"], "name": f"Code Runner #{row['id']}"} for row in display]
+    )
+    form.set_runner_choices(
+        options, [str(row["id"]) for row in display if row["approved"]]
+    )
+    return choices, list(zip(form["allowed_runners"], options, strict=True)), error
+
+
+def preview_needed(previous, proposal, approvals, current, proposed):
+    modes = list(ProjectMode.values)
+    if modes.index(proposal.mode) > modes.index(previous.mode):
+        return True
+    writes = ProjectForm.publication_workflows
+    if any(
+        getattr(proposal, field) and not getattr(previous, field) for field in writes
+    ):
+        return True
+    if any(
+        previous.runner_approvals.get(key) != value for key, value in approvals.items()
+    ):
+        return True
+    if not approvals and not any(getattr(proposal, field) for field in writes):
+        return False
+    selected = {str(row["id"]): row for row in current}
+    return (
+        proposal.repository_url != previous.repository_url
+        or proposal.fork_url != previous.fork_url
+        or proposal.base_branch != previous.base_branch
+        or any(selected.get(str(row["id"])) != row for row in proposed)
+    )
+
+
+@sensitive_variables()
+def save_project_access(form, runner_form, previous, choices, edit_version=""):
+    proposal = form.instance
+    selected = form.cleaned_data["allowed_runners"]
+    resolved = runner_choices(proposal, overrides=runner_form.overrides)
+    if any(
+        str(row["id"]) in selected
+        and not row["repository_unverified"]
+        and row["subscription_unverified"]
+        for row in resolved
+    ):
+        form.add_error(
+            "allowed_runners",
+            "Verify the subscription login in Connections before allowing source access.",
+        )
+        return None, None
+    try:
+        approvals = approved_recipients(resolved, selected)
+    except ValidationError as exc:
+        form.add_error("allowed_runners", exc)
+        return None, None
+    if any(
+        getattr(proposal, field) for field in ProjectForm.publication_workflows
+    ) and not consistent_publication(approvals):
+        form.add_error(
+            "allowed_runners",
+            "Choose Code Runners that share one GitHub publication connection, or turn off GitHub writes.",
+        )
+        return None, None
+    recipients = [row for row in resolved if str(row["id"]) in approvals]
+    confirmations = form.data.getlist("access_confirmation")
+    if confirmations or preview_needed(
+        previous, proposal, approvals, choices, recipients
+    ):
+        github_import = import_access()
+        summary = {
+            "mode": proposal.get_mode_display(),
+            "project_name": proposal.name,
+            "upstream": proposal.repository_url,
+            "branch": proposal.base_branch or proposal.github_default_branch,
+            "push_target": proposal.fork_url or proposal.repository_url,
+            "push_requested": proposal.publish_prs,
+            "import_name": github_import["name"] if github_import else "",
+            "runners": [review_runner(row, previous) for row in recipients],
+            "writes": [
+                form.fields[field].label
+                for field in ProjectForm.publication_workflows
+                if getattr(proposal, field)
+            ],
+        }
+        safe, _ = present_workspace_payload(summary)
+        if safe != summary:
+            form.add_error(
+                None,
+                "Access details are unavailable. Check saved connections before confirming access.",
+            )
+            return None, None
+        digest = json_digest(
+            [
+                proposal.pk,
+                edit_version,
+                model_to_dict(proposal, fields=ProjectForm.Meta.fields),
+                runner_form.overrides,
+                approvals,
+                github_import,
+                summary,
+            ]
+        )
+        signer = signing.TimestampSigner(salt=ACCESS_REVIEW_SALT)
+        if confirmations:
+            try:
+                confirmed = (
+                    len(confirmations) == 1
+                    and signer.unsign(confirmations[0], max_age=900) == digest
+                )
+            except signing.BadSignature:
+                confirmed = False
+            if not confirmed:
+                form.add_error(
+                    None,
+                    "Project access changed or the review expired. Review the current details before confirming.",
+                )
+        else:
+            confirmed = False
+        if not confirmed:
+            summary["confirmation"] = signer.sign(digest)
+            return None, summary
+    project = form.save(commit=False)
+    project.runner_approvals = approvals
+    project.save()
+    runner_form.save(project)
+    return project, None
+
+
 def project_edit_version(project, import_credential, effective_checks=None):
     # Credential deletion and revocation can invalidate forms without changing the project timestamp.
     return json_digest(
@@ -173,6 +411,11 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.analyze_project,
             project.publish_reviews,
             project.file_issues,
+            project.mode,
+            project.publish_prs,
+            project.runner_approvals,
+            project.access_version,
+            project.pr_access_version,
             project.validation_profile,
             effective_checks,
             project.max_open_prs,
@@ -186,26 +429,30 @@ def project_edit_version(project, import_credential, effective_checks=None):
 
 
 @require_http_methods(["GET", "POST"])
-@sensitive_post_parameters("fork_url")
+@sensitive_post_parameters("fork_url", "access_confirmation")
 def project_list(request):
     route = request.resolver_match.url_name
     form = ProjectForm(request.POST if request.method == "POST" else None)
     runner_form = ProjectRunnerSettingsForm(
         request.POST if request.method == "POST" else None, prefix="runner"
     )
+    access_review = None
     with transaction.atomic():
         if request.method == "POST":
             configuration = configuration_document()
+            previous = copy(form.instance)
+            choices, access_widgets, access_error = access_options(form, previous)
             if project_forms_valid(form, runner_form):
-                project = form.save()
-                runner_form.save(project)
-                messages.success(
-                    request, "Project created. You can now add work to it."
+                project, access_review = save_project_access(
+                    form, runner_form, previous, choices
                 )
-                return redirect(route)
+                if project is not None:
+                    messages.success(request, "Project created.")
+                    return redirect(route)
         else:
             saved = RunnerSettings.objects.filter(pk=1).first() or RunnerSettings(pk=1)
             configuration = configuration_for_settings(saved, read_only=True)
+            _, access_widgets, access_error = access_options(form, form.instance)
     lock_credentials = request.method == "POST"
     form_error = form_presentation_error(
         form, configuration, lock_credentials=lock_credentials
@@ -215,6 +462,7 @@ def project_list(request):
     import_credential = import_credential_version()
     projects = list(overview_projects())
     publications = project_publications(projects)
+    approved_projects, authorized_writes = overview_access(projects, configuration)
     filters = ProjectFilters.from_query(request.GET)
     search, display_values, error = overview_display(
         projects, configuration, publications, filters.search
@@ -245,6 +493,12 @@ def project_list(request):
             row.base_branch = "Branch unavailable"
         row.edit_version = project_edit_version(project, import_credential)
         row.finding_count = finding_counts[project.pk]
+        row.source_access_approved = project.pk in approved_projects
+        row.missing_write_approval = any(
+            getattr(project, field)
+            and field not in authorized_writes.get(project.pk, ())
+            for field in ProjectForm.publication_workflows
+        )
         checks = project.validation_profile
         row.checks_label = (
             ValidationChecks.from_policy(checks).label
@@ -253,6 +507,8 @@ def project_list(request):
         )
         row.native_issue_work_available = (
             project.issue_monitoring_enabled
+            and project.mode == ProjectMode.CONTRIBUTE
+            and project.publish_prs
             and checks != ValidationChecks.UNSUPPORTED
             and not row.fork_unavailable
         )
@@ -263,6 +519,9 @@ def project_list(request):
     context = {
         "form": form,
         "runner_form": runner_form,
+        "access_widgets": access_widgets,
+        "access_error": access_error,
+        "access_review": access_review,
         "projects": [row for row in rows if filters.includes(row)],
         "project_total": len(rows),
         "monitoring_total": sum(row.monitored for row in rows),
@@ -320,14 +579,20 @@ def set_monitoring(request, pk):
 
 
 @require_http_methods(["GET", "POST"])
-@sensitive_post_parameters("fork_url")
+@sensitive_post_parameters("fork_url", "access_confirmation")
 def edit_project(request, pk):
     data = request.POST if request.method == "POST" else None
+    lock_credentials = data is not None
     back_url, _, back_query = return_link(request, "project_list")
+    access_review = None
     with transaction.atomic():
         projects = locked_projects() if data is not None else Project.objects.all()
         project = get_object_or_404(projects, pk=pk)
-        configuration = configuration_document()
+        if data is None:
+            saved = RunnerSettings.objects.filter(pk=1).first() or RunnerSettings(pk=1)
+            configuration = configuration_for_settings(saved, read_only=True)
+        else:
+            configuration = configuration_document()
         effective = next(
             entry
             for entry in configuration["projects"]
@@ -337,14 +602,16 @@ def edit_project(request, pk):
         edit_version = project_edit_version(
             project, import_credential_version(), current_checks
         )
-        if data is not None and data.get("edit_version") != edit_version:
+        if data is not None and data.getlist("edit_version") != [edit_version]:
             messages.error(
                 request,
                 "This project edit is out of date. Review the current settings and submit your changes again.",
             )
             editor = reverse("edit_project", args=[pk])
             return redirect(f"{editor}?{back_query}" if back_query else editor)
+        previous = copy(project)
         form = ProjectForm(data, instance=project, current_checks=current_checks)
+        choices, access_widgets, access_error = access_options(form, previous)
         saved = ProjectRunnerSettings.objects.filter(project=project).first()
         runner_form = ProjectRunnerSettingsForm(data, instance=saved, prefix="runner")
         if (
@@ -354,18 +621,27 @@ def edit_project(request, pk):
         ):
             form.withhold_fork_url()
         if data is not None and project_forms_valid(form, runner_form):
-            form.save()
-            runner_form.save(project)
-            messages.success(request, "Project updated.")
-            return redirect(back_url)
-        displayed_project = present_project(project, configuration, effective)
+            saved_project, access_review = save_project_access(
+                form, runner_form, previous, choices, edit_version
+            )
+            if saved_project is not None:
+                messages.success(request, "Project updated.")
+                return redirect(back_url)
+        displayed_project = present_project(
+            previous, configuration, effective, lock_credentials=lock_credentials
+        )
     safe, error = present_configuration_payload(
-        configuration, effective, preserve_secret_versions=True
+        configuration,
+        effective,
+        preserve_secret_versions=True,
+        lock_credentials=lock_credentials,
     )
     effective = safe if safe is not None else {"effective": {}, "errors": []}
     form_error = form_presentation_error(
-        form, configuration
-    ) or form_presentation_error(runner_form, configuration)
+        form, configuration, lock_credentials=lock_credentials
+    ) or form_presentation_error(
+        runner_form, configuration, lock_credentials=lock_credentials
+    )
     display = [
         {"label": field.replace("_id", "").replace("_", " ").title(), "value": value}
         for field, value in effective.get("effective", {}).items()
@@ -373,13 +649,21 @@ def edit_project(request, pk):
     context = {
         "form": form,
         "runner_form": runner_form,
+        "access_widgets": access_widgets,
+        "access_error": access_error,
+        "access_review": access_review,
         "edit_version": edit_version,
         "project": displayed_project,
+        "repository_unverified": repository_owner_unverified(previous),
         "back_url": back_url,
         "back_query": back_query,
         "form_unavailable": form_error,
         "form_presentation_errors": (
-            present_form_errors(form, runner_form, configuration) if form_error else []
+            present_form_errors(
+                form, runner_form, configuration, lock_credentials=lock_credentials
+            )
+            if form_error
+            else []
         ),
         "effective_unavailable": error,
         "effective_configuration": effective,

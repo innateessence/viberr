@@ -13,18 +13,17 @@ from django.views.generic import ListView
 from django.utils.decorators import method_decorator
 from django.db import DatabaseError
 
-from projects.models import Project, ValidationChecks
+from projects.models import Project, ProjectMode, ValidationChecks
 from projects.validators import normalize_repository_url
 from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.models import Run
 from runner_control.plan_presentation import (
     MIXED_RUNNER_WAITS,
     NO_ENABLED_RUNNER,
-    analysis_queue_project_ids,
     eligible_queue_items,
     present_workspace_payload,
+    queue_project_access,
     queued_gate_wait_reason,
-    review_queue_project_ids,
 )
 from runner_control.publication_services import outstanding_project_counts
 from vibearr_app.workspace_navigation import return_link, return_query
@@ -56,6 +55,24 @@ def review_pull_url(item):
     except ValidationError:
         return ""
     return f"{repository.removesuffix('.git')}/pull/{item.pull_number}"
+
+
+def queue_access_wait(
+    item: QueueItem, workflow: str, project_access: dict[str, set[int]]
+) -> str:
+    if item.project_id in project_access[workflow]:
+        return ""
+    if item.project.mode == ProjectMode.OBSERVE:
+        return "Project is in Observe mode."
+    if item.project_id not in project_access["approved"]:
+        return "Confirm the runner, account and source access in Projects."
+    if workflow == "review":
+        return f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Code Runners."
+    if workflow == "analysis":
+        return "Check the model and GitHub read access in Code Runners."
+    if not item.project.publish_prs:
+        return "Private fixes are waiting for private implementation support."
+    return "Check Code Runners and GitHub publication access in Projects."
 
 
 @sensitive_variables()
@@ -148,11 +165,8 @@ class Index(ListView):
     def render_queue(self, request, form):
         items = QueueItem.objects.select_related("project")
         projects = Project.objects.all()
-        review_project_ids = review_queue_project_ids()
-        analysis_project_ids = analysis_queue_project_ids()
-        queue_count = eligible_queue_items(
-            review_project_ids, analysis_project_ids
-        ).count()
+        project_access = queue_project_access()
+        queue_count = eligible_queue_items(project_access).count()
         gate_reason = ""
         active_slot = False
         if queue_count:
@@ -204,24 +218,16 @@ class Index(ListView):
             item.project
             for item in items
             if item.status == QueueItem.Status.QUEUED
+            and item.project_id in project_access["native"]
             and item.source not in (QueueItem.Source.PULL, QueueItem.Source.ANALYSIS)
-            and (
-                item.project.fix_issues
-                or not (item.project.review_prs or item.project.analyze_project)
-            )
         )
         for item in items:
             if item.source == QueueItem.Source.ANALYSIS:
                 item.is_analysis = True
                 if item.status == QueueItem.Status.QUEUED:
-                    item.waiting_reason = source_wait_reason(item)
-                    if (
-                        not item.waiting_reason
-                        and item.project_id not in analysis_project_ids
-                    ):
-                        item.waiting_reason = (
-                            "Check the model and GitHub read access in Code Runners."
-                        )
+                    item.waiting_reason = source_wait_reason(item) or queue_access_wait(
+                        item, "analysis", project_access
+                    )
                     if not item.waiting_reason:
                         item.runner_wait_reason = gate_reason
                 continue
@@ -234,12 +240,9 @@ class Index(ListView):
                 item.review_url = review_pull_url(item)
                 item.runner_wait_reason = ""
                 if item.status == QueueItem.Status.QUEUED:
-                    item.waiting_reason = source_wait_reason(item)
-                    if (
-                        not item.waiting_reason
-                        and item.project_id not in review_project_ids
-                    ):
-                        item.waiting_reason = f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Code Runners."
+                    item.waiting_reason = source_wait_reason(item) or queue_access_wait(
+                        item, "review", project_access
+                    )
                     if not item.waiting_reason:
                         item.runner_wait_reason = gate_reason
                 continue
@@ -274,6 +277,7 @@ class Index(ListView):
                     if item.project.validation_profile == ValidationChecks.UNSUPPORTED
                     else ""
                 )
+                or queue_access_wait(item, "native", project_access)
                 or item_capacity_wait_reason(item, outstanding)
                 if item.status == QueueItem.Status.QUEUED
                 else ""

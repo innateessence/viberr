@@ -22,7 +22,11 @@ from vibearr_runner.analysis_contract import (
 from vibearr_runner.review_contract import blob_sha
 from vibearr_runner.test_review_contract import reviewer_profile
 from work_queue.github import GitHubAPIError, GitHubResponseTooLarge
-from work_queue.services import reconcile_analysis
+from work_queue.services import (
+    accept_repository_observation,
+    reconcile_analysis,
+    repository_authority_state,
+)
 
 from .analysis_authority import AnalysisPaused
 from .analysis_source import (
@@ -39,6 +43,7 @@ from .analysis_source import (
 from .models import Run
 from .services import RunConflict
 from .test_review_claims import ReviewClaimFixture
+from .test_support import approve_test_project
 
 
 REPOSITORY = "/repositories/99"
@@ -113,10 +118,13 @@ class AnalysisSourceFixture(ReviewClaimFixture):
             self.settings.save(update_fields=["repository_credential"])
         Project.objects.filter(pk=self.project.pk).update(
             analyze_project=True,
-            file_issues=bool(self.filing_token),
             review_prs=False,
             validation_profile=ValidationChecks.STDLIB,
             github_default_branch=SCANNED_BRANCH,
+        )
+        self.project.refresh_from_db()
+        approve_test_project(
+            self.project, self.settings, file_issues=bool(self.filing_token)
         )
         self.identity = {
             "repository_id": 99,
@@ -276,7 +284,7 @@ class AnalysisSourceTests(AnalysisSourceFixture, TestCase):
 
     def test_rejects_inconsistent_repository_branch_tree_and_blob(self):
         for field, updates, expected in (
-            ("repository", {"owner": {"id": 43}}, SOURCE_CHANGED),
+            ("repository", {"id": 100, "owner": {"id": 43}}, SOURCE_CHANGED),
             ("repository", {"default_branch": "next"}, SOURCE_CHANGED),
             ("branch", {"name": "next"}, SOURCE_CHANGED),
             (
@@ -299,6 +307,57 @@ class AnalysisSourceTests(AnalysisSourceFixture, TestCase):
                     self.assert_ineligible(self.source(), expected)
         self.set_blob(b"\xff\n")
         self.assert_ineligible(self.source(), SOURCE_INCOMPLETE)
+        self.assertFalse(self.run.evidence.exists())
+
+    def test_verified_owner_change_revokes_access_after_source_read(self):
+        original_access_version = self.project.access_version
+
+        def transfer_during_source_read(path, token, **kwargs):
+            if path == self.blob_path:
+                self.repository["owner"]["id"] = 43
+            return self.provider_read(path, token, **kwargs)
+
+        self.read.side_effect = transfer_during_source_read
+        self.assert_ineligible(self.source(), SOURCE_CHANGED)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_repository_id, 99)
+        self.assertIsNone(self.project.github_owner_id)
+        self.assertEqual(self.project.runner_approvals, {})
+        self.assertEqual(self.project.access_version, original_access_version + 1)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.state, Run.State.ACTIVE)
+        self.assertFalse(self.run.evidence.exists())
+
+        self.repository["owner"]["id"] = 42
+        self.read.reset_mock(side_effect=True)
+        self.read.side_effect = self.provider_read
+        response = self.source()
+        self.assertEqual(response.status_code, 409, response.content)
+        self.read.assert_not_called()
+
+    def test_superseded_analysis_observation_cannot_revoke_current_access(self):
+        original_approvals = deepcopy(self.project.runner_approvals)
+
+        def transfer_after_fresh_import(path, token, **kwargs):
+            current = Project.objects.get(pk=self.project.pk)
+            accept_repository_observation(
+                project=current,
+                expected=repository_authority_state(current),
+                repository={
+                    "repository_id": current.github_repository_id,
+                    "owner_id": current.github_owner_id,
+                    "repository_url": current.repository_url,
+                    "default_branch": current.github_default_branch,
+                },
+            )
+            return {**self.repository, "owner": {"id": 43}}, {}
+
+        self.read.side_effect = transfer_after_fresh_import
+        response = self.source()
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("Repository authority changed", response.json()["error"])
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.runner_approvals, original_approvals)
         self.assertFalse(self.run.evidence.exists())
 
     def test_authority_and_latest_tip_are_rechecked_after_unlocked_reads(self):

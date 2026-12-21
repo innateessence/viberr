@@ -431,11 +431,9 @@ class NativeDelivery:
                         raise BackendInterrupted(
                             "Pull request repair publication paused before dispatch."
                         )
-                    self.repository_grant()
-                    if not self.host.local_checkpoint():
-                        raise BackendInterrupted(
-                            "Pull request repair publication paused before dispatch."
-                        )
+                self.repository_grant()
+                if not self.host.local_checkpoint():
+                    raise BackendInterrupted("Git publication paused before dispatch.")
                 self.data["push_dispatched"] = True
                 self.host.save()
 

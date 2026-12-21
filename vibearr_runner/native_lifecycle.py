@@ -452,7 +452,9 @@ class NativeLifecycle:
         self.resources.bind(self.run_id, self.executor)
         self.resources.verify_dispatched(self.run_id, self.executor)
         allowed = (
-            self.host.checkpoint(checkpoint="periodic")
+            self.host.checkpoint(
+                checkpoint="periodic", verify_authority=self.verify_model_authority
+            )
             if active_prompt
             else self.host.checkpoint()
         )
@@ -899,20 +901,26 @@ class NativeLifecycle:
         repository = source_response["repository"]
         from .native_github import NativeGitHub, fork_url
 
-        token = self.secret("repository")["material"]["secret"]
-        github = NativeGitHub(token, read_only=True, read=self.read)
+        publication_token = self.secret("repository")["material"]["secret"]
+        source_token = self.secret("issue")["material"]["secret"]
+        github = NativeGitHub(publication_token, read_only=True, read=self.read)
         item = {**self.run["item"], "repository_url": repository["repository_url"]}
         identity, fork = self.checkout_identity(github, repository, item["branch_name"])
         if fork is not None and "repository_at_checkout" not in self.native:
             self.native["repository_at_checkout"] = {**repository, "fork": fork}
             self.save()
         manager = self.host.workspaces
-        remote = SupervisorGit(token=token, read_only=True, read=self.read)
+        remote = SupervisorGit(token=source_token, read_only=True, read=self.read)
+        fork_remote = (
+            SupervisorGit(token=publication_token, read_only=True, read=self.read)
+            if fork is not None
+            else remote
+        )
         followup = self.followup
         feedback = self.verify_followup(github) if followup is not None else None
         if followup is None and fork is not None:
             self.require_new_fork_branch(
-                remote, fork, item["branch_name"], manager.directory
+                fork_remote, fork, item["branch_name"], manager.directory
             )
         if isinstance(manager, WorkspaceManager):
             from .native_clone import NativeClone
@@ -942,7 +950,7 @@ class NativeLifecycle:
                 item["base_branch"] = prior["base_branch"]
 
                 def fetch_head(checkout):
-                    remote.command(
+                    fork_remote.command(
                         [
                             "fetch",
                             "--no-tags",

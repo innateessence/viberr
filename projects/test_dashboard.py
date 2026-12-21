@@ -26,6 +26,7 @@ from runner_control.services import (
 )
 from runner_control.settings_models import RunnerSettings, TokenBudget
 from runner_control.test_findings import completed_review, finding
+from runner_control.test_support import approve_test_project, provision_test_profile
 from vibearr_runner.gates import WAIT_FOR_PROCESSING_CONTROLS
 from work_queue.models import ImportJob, QueueItem
 from work_queue.test_review_queue import pull
@@ -589,9 +590,8 @@ class DashboardTests(TestCase):
     def test_idle_uses_schedule_only_while_its_report_is_current(self):
         project = self.project()
         QueueItem.objects.create(project=project, title="Queued work")
-        settings = RunnerSettings.objects.get(pk=1)
-        settings.enabled = True
-        settings.save()
+        settings = provision_test_profile(self.runner)
+        approve_test_project(project, settings, publish_prs=True)
         recheck = NOW + timedelta(seconds=30)
         RunnerGateEvidence.objects.create(
             runner=self.runner,

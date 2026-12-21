@@ -13,6 +13,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from credentials.models import APISettings, RunnerPreflightGrant
+from projects.models import Project
 from vibearr_runner.client import AmbiguousRequest
 from vibearr_runner.journal import Journal
 from vibearr_runner.native_contract import digest
@@ -30,6 +31,7 @@ from .test_analysis_integration import (
     REPOSITORY,
     AnalysisIntegrationFixture,
 )
+from .test_support import approve_test_project
 
 
 ACTOR_ID = 28
@@ -51,8 +53,7 @@ class IntakeSourceConfirmed(BaseException):
 class IssueFilingIntegrationFixture(AnalysisIntegrationFixture):
     def setUp(self):
         super().setUp()
-        self.project.file_issues = True
-        self.project.save(update_fields=["file_issues"])
+        approve_test_project(self.project, self.settings, file_issues=True)
         self.settings.tasks_per_window = 3
         self.settings.save(update_fields=["tasks_per_window"])
         self.publication = self.settings.repository_credential
@@ -326,14 +327,19 @@ class IssueFilingIntegrationTests(IssueFilingIntegrationFixture, TestCase):
         self.assert_posted(Run.objects.get(pk=run.pk))
 
     def test_filed_issue_obeys_ordinary_fix_issue_eligibility_and_intake(self):
-        self.project.fix_issues = True
-        self.project.save(update_fields=["fix_issues"])
+        approve_test_project(
+            self.project, self.settings, publish_prs=True, file_issues=True
+        )
         run = self.completed_scan(self.discover())
         self.assert_posted(run)
         self.assertFalse(
             QueueItem.objects.filter(source=QueueItem.Source.GITHUB).exists()
         )
 
+        # Keep scheduled issue discovery running across UTC midnight without a second scan.
+        Project.objects.filter(pk=self.project.pk).update(
+            sync_analysis_not_before=timezone.now() + timedelta(days=1)
+        )
         self.next_sync()
         issue = QueueItem.objects.get(
             project=self.project, source=QueueItem.Source.GITHUB

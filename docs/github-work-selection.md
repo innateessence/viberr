@@ -1,11 +1,14 @@
 # GitHub work selection
 
-Turn on both **Monitored** and **Fix issues** to discover GitHub issues and make
-eligible ones available for execution. Both switches start off for new projects.
+Turn on both **Monitored** and **Fix issues** to discover GitHub issues. Both
+switches start off for new projects. Issue execution requires Contribute,
+an approved runner, and **Open and maintain Vibearr PRs**.
 Turning monitoring off pauses discovery and blocks new claims and launches for
 imported issues. Launch checks enforce the pause even for an issue already
 claimed. The runner stops active issue work at its next source check.
-Manual tasks submitted through the Queue or the queue API follow their own claim rules.
+Manual tasks submitted through the Queue or the queue API can be claimed by an
+approved managed runner while monitoring is off. Manual fixes also require
+current publication permission.
 A fix can open a PR after required checks pass and the runner has publication
 access. Humans merge PRs.
 
@@ -35,18 +38,17 @@ an explicit retry. Candidate polling, empty claims and replaying an existing
 claim leave that order intact across runner restarts and identities.
 
 The UI shows queued totals separately from work eligible under source and
-project rules. Native claims require enabled, unpaused execution and structurally
-valid project configuration. An invalid project leaves other valid projects
-available. Generic queue API claims use priority, local creation time
-and queue ID, and work without a configured native backend.
+project rules. Native claims require enabled, unpaused execution, an approved
+runner and valid project configuration. The queue API still accepts new manual
+items and results for existing legacy claims. New claims use the authored
+[runner API](runner-run-api.md).
 
 **Open pull request limit** defaults to one per project. It applies to automatic
 issue work and manual tasks claimed by the native runner. Queue shows when a
 task is waiting for room under that limit, and the runner can claim work from
 another project. Vibearr counts distinct PRs it opened for the repository,
 including publications from another configuration of the same repository and
-PRs whose current status is unknown. Generic manual HTTP clients use their own
-claim rules. An unbound project at a previously verified canonical URL counts
+PRs whose current status is unknown. An unbound project at a previously verified canonical URL counts
 the known publications for that URL while it waits for a verified repository ID.
 
 Once those source rules pass, a GitHub issue waits if it already has active work
@@ -125,6 +127,12 @@ Repository and author identities are numeric GitHub IDs. Known repositories are
 resolved by ID, so renames refresh canonical URLs without duplicating work. Projects are bound to that ID on their first authoritative sync. Once synchronized,
 select a different repository by creating a different project. Imported work requires a complete metadata refresh before execution. Backfill is disabled by default.
 
+After a repository transfer, **Allowed Code Runners** in the project editor may
+ask you to verify the owner. With monitoring and issue or PR discovery enabled,
+use **Sync GitHub now** in **Queue**. For analysis-only projects, wait for
+scheduled discovery. After discovery updates the owner and repository URL,
+return to **Projects** and confirm which runners may receive source at that URL.
+
 ## Incoming pull requests
 
 Enable **Monitored** and **Review PRs** in **Projects** to discover PR review
@@ -168,7 +176,7 @@ the project's selected provider account. See [Code runner settings](runner-setti
 A private review can run on a project with unsupported checks and read-only
 GitHub access. Reviews share the runner's schedule, usage reserves and single
 execution slot with coding tasks. A review-only project accepts review work
-through native claims. Generic queue API claims retain their existing rules.
+through approved managed runner claims.
 
 Vibearr checks that the PR is still eligible and at the expected revision before
 launch and before accepting the report. **History** shows each attempt, including
@@ -360,9 +368,11 @@ remaining queue. Oversized dependency numerals become visible selection errors,
 and malformed foreign issue data cannot abort later project imports.
 
 
-Fresh repository metadata participates in launch authorization. Owner transfers
-update the saved owner ID before checking the default author policy; explicitly
-configured author IDs keep their intended meaning. Both the configured base and
+Fresh repository metadata participates in launch authorization. A partial read
+that detects an owner transfer clears runner approvals and leaves the owner
+unverified until complete repository metadata arrives. The default author
+policy then uses the verified owner ID. Explicitly configured author IDs keep
+their intended meaning. Both the configured base and
 the current remote default are protected task branch names, including when those
 branches differ. Frozen checkout settings are retained; a new default that equals
 the task branch blocks launch.

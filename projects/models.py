@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
@@ -10,6 +12,12 @@ from .validators import normalize_fork_url, normalize_repository_url, validate_b
 
 
 MAX_OPEN_PRS = 32767
+
+
+class ProjectMode(models.TextChoices):
+    OBSERVE = "observe", "Observe"
+    PRIVATE = "private", "Private"
+    CONTRIBUTE = "contribute", "Contribute"
 
 
 class ValidationChecks(models.TextChoices):
@@ -35,11 +43,18 @@ class Project(models.Model):
         max_length=200, blank=True, validators=[validate_branch]
     )
     monitored = models.BooleanField(default=False)
+    mode = models.CharField(
+        max_length=10, choices=ProjectMode.choices, default=ProjectMode.OBSERVE
+    )
     fix_issues = models.BooleanField(default=False)
+    publish_prs = models.BooleanField(default=False)
     review_prs = models.BooleanField(default=False)
     publish_reviews = models.BooleanField(default=False)
     analyze_project = models.BooleanField(default=False)
     file_issues = models.BooleanField(default=False)
+    runner_approvals = models.JSONField(default=dict, blank=True, editable=False)
+    access_version = models.PositiveBigIntegerField(default=0, editable=False)
+    pr_access_version = models.PositiveBigIntegerField(default=0, editable=False)
     # An empty value preserves the original runner-specific execution policy.
     validation_profile = models.CharField(
         max_length=100, choices=ValidationChecks.choices, blank=True, default=""
@@ -95,6 +110,10 @@ class Project(models.Model):
                 name="projects_project_max_open_prs_valid",
             ),
             models.CheckConstraint(
+                check=models.Q(publish_prs=False) | models.Q(fix_issues=True),
+                name="projects_publication_requires_fixes",
+            ),
+            models.CheckConstraint(
                 check=models.Q(publish_reviews=False) | models.Q(review_prs=True),
                 name="projects_publication_requires_reviews",
             ),
@@ -105,10 +124,11 @@ class Project(models.Model):
         ]
 
     _workflow_fields = ("monitored", "fix_issues", "review_prs", "analyze_project")
-    _publication_fields = ("publish_reviews", "file_issues")
+    _publication_fields = ("publish_prs", "publish_reviews", "file_issues")
+    _access_fields = ("mode", "runner_approvals", *_publication_fields)
     _settings_fields = (
         *_workflow_fields,
-        *_publication_fields,
+        *_access_fields,
         "validation_profile",
         "max_open_prs",
     )
@@ -137,7 +157,10 @@ class Project(models.Model):
         loaded = getattr(self, "_loaded_settings", {})
         for field in self._settings_fields:
             if fields is None or field in fields:
-                loaded[field] = getattr(self, field)
+                value = getattr(self, field)
+                loaded[field] = (
+                    deepcopy(value) if field == "runner_approvals" else value
+                )
         self._loaded_settings = loaded
 
     @classmethod
@@ -161,6 +184,9 @@ class Project(models.Model):
     def clean(self):
         super().clean()
         from credentials.models import Credential
+        from .access import validate_approvals
+
+        validate_approvals(self.runner_approvals)
 
         if (
             self.credential_id
@@ -230,6 +256,7 @@ class Project(models.Model):
 
     def save(self, *args, **kwargs):
         from runner_control.settings_models import RunnerSettings
+        from .access import approval_recipients
 
         fields = kwargs.get("update_fields")
         if fields is not None:
@@ -255,7 +282,7 @@ class Project(models.Model):
                         if getattr(self, field) == loaded:
                             setattr(self, field, getattr(previous, field))
                 else:
-                    for field in (*self._workflow_fields, *self._publication_fields):
+                    for field in (*self._workflow_fields, *self._access_fields):
                         if field not in fields:
                             setattr(self, field, getattr(previous, field))
                 for field in self._meta.concrete_fields:
@@ -275,18 +302,39 @@ class Project(models.Model):
                         }
                     )
             fields = self._save_fork_settings(previous, fields)
-            self.publish_reviews = self.review_prs and self.publish_reviews
-            self.file_issues = self.analyze_project and self.file_issues
-            if previous and fields is not None:
-                changed_publication = {
+            contribute = self.mode == ProjectMode.CONTRIBUTE
+            self.publish_prs = contribute and self.fix_issues and self.publish_prs
+            self.publish_reviews = (
+                contribute and self.review_prs and self.publish_reviews
+            )
+            self.file_issues = contribute and self.analyze_project and self.file_issues
+            self.access_version = previous.access_version if previous else 0
+            self.pr_access_version = previous.pr_access_version if previous else 0
+            self.full_clean()
+            if previous:
+                changed_access = {
                     field
-                    for field in self._publication_fields
+                    for field in (*self._access_fields, *self._workflow_fields)
                     if getattr(self, field) != getattr(previous, field)
                 }
-                if changed_publication:
-                    # Earlier claims must lose publication authority even after a new opt-in.
-                    fields |= changed_publication | {"updated_at"}
-            self.full_clean()
+                if (
+                    (self.mode == ProjectMode.OBSERVE)
+                    != (previous.mode == ProjectMode.OBSERVE)
+                    or self.repository_url != previous.repository_url
+                    or approval_recipients(self.runner_approvals)
+                    != approval_recipients(previous.runner_approvals)
+                ):
+                    self.access_version += 1
+                    changed_access.add("access_version")
+                if (
+                    "publish_prs" in changed_access
+                    or "runner_approvals" in changed_access
+                    or self.fork_url != previous.fork_url
+                ):
+                    self.pr_access_version += 1
+                    changed_access.add("pr_access_version")
+                if fields is not None and changed_access:
+                    fields |= changed_access | {"updated_at"}
             if self.issue_monitoring_enabled and not self.enabled_at:
                 self.enabled_at = timezone.now()
                 if fields is not None:

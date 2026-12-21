@@ -59,9 +59,13 @@ def main():
     from django.core.management import call_command
     from django.db import connection
     from django.utils import timezone
-    from projects.models import Project
+    from credentials.models import APISettings, Credential
+    from projects.access import approved_recipients, runner_choices
+    from projects.models import Project, ProjectMode
     from work_queue.models import QueueItem
     from runner_control.models import Run, RunEvidence, RunnerIdentity
+    from runner_control.settings_models import RunnerSettings
+    from runner_control.test_support import verify_fixture_subscription
     from vibearr_runner.native_contract import delivery_record
 
     database = connection.settings_dict
@@ -72,7 +76,11 @@ def main():
     call_command("migrate", verbosity=0, interactive=False)
     subscription_fixtures()
     project = Project.objects.create(
-        name="Vibearr UI preview", repository_url="https://github.com/example/ui"
+        name="Vibearr UI preview",
+        repository_url="https://github.com/example/ui",
+        mode=ProjectMode.CONTRIBUTE,
+        fix_issues=True,
+        publish_prs=True,
     )
     QueueItem.objects.create(
         project=project, title="Add keyboard shortcuts to the queue", priority="high"
@@ -97,6 +105,55 @@ def main():
     runner = RunnerIdentity.objects.create(
         name="docker-worker-preview", token_digest="x" * 64
     )
+    account = Credential(
+        name="Studio subscription",
+        provider=Credential.Provider.CODEX,
+        kind=Credential.Kind.LOGIN,
+    )
+    account.set_secret("managed-subscription-login")
+    account.save()
+    verify_fixture_subscription(account)
+    source = Credential(name="Studio source reader", kind=Credential.Kind.TOKEN)
+    source.set_secret("fixture-reader-secret-8")
+    source.save()
+    writer = Credential(name="Studio release publisher", kind=Credential.Kind.TOKEN)
+    writer.set_secret("fixture-writer-secret-8")
+    writer.save()
+    importer = Credential(name="Studio issue discovery", kind=Credential.Kind.TOKEN)
+    importer.set_secret("fixture-discovery-secret-8")
+    importer.save()
+    APISettings.objects.update_or_create(
+        pk=1,
+        defaults={"github_credential": importer, "last_auto_sync_at": timezone.now()},
+    )
+    reserved = Credential(name="Studio reserved token", kind=Credential.Kind.TOKEN)
+    reserved.set_secret("fixture-reserved-secret-8")
+    reserved.save()
+    RunnerSettings.objects.filter(pk=1).update(
+        name="Studio review profile",
+        identity=runner,
+        enabled=True,
+        implementation_backend="codex",
+        implementation_credential=account,
+        implementation_model="gpt-5.4",
+        review_model="gpt-5.4-mini",
+        issue_credential=source,
+        repository_credential=writer,
+    )
+    pending_identity = RunnerIdentity.objects.create(name="studio-secondary-worker")
+    RunnerSettings.objects.create(
+        name="Studio secondary profile",
+        identity=pending_identity,
+        enabled=True,
+        implementation_backend=Credential.Provider.CLAUDE,
+        implementation_model="claude-sonnet-4-6",
+        implementation_credential=Credential.objects.get(
+            name="Migrated Claude subscription"
+        ),
+        issue_credential=source,
+    )
+    project.runner_approvals = approved_recipients(runner_choices(project), ["1"])
+    project.save(update_fields=["runner_approvals"])
     Run.objects.create(
         runner=runner,
         item=active,
@@ -156,8 +213,10 @@ def main():
     review_project = Project.objects.create(
         name="Community player",
         repository_url="https://github.com/example/player",
+        mode=ProjectMode.PRIVATE,
         monitored=True,
         review_prs=True,
+        credential=reserved,
         github_repository_id=40,
         github_owner_id=41,
     )

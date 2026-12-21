@@ -1,4 +1,9 @@
-from .test_support import CONTROLLER_SECRET, provision_controller
+from .test_support import (
+    CONTROLLER_SECRET,
+    approve_test_project,
+    provision_controller,
+    provision_test_profile,
+)
 import io
 import json
 import os
@@ -11,15 +16,19 @@ from django.db import IntegrityError, transaction
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project
 from work_queue.models import QueueItem
-from work_queue.services import enqueue_item, requeue_items
+from work_queue.services import claim_next, enqueue_item, requeue_items
 
 from .auth import token_digest
+from .configuration import configuration_document
 from .models import Run, RunEvidence, RunnerIdentity
 
 
-@override_settings(VIBEARR_API_TOKEN="generic-api-token")
+@override_settings(
+    VIBEARR_API_TOKEN="generic-api-token", VIBEARR_CREDENTIAL_KEY=TEST_KEY
+)
 class RunnerAPITests(TestCase):
     def setUp(self):
         snapshot = patch(
@@ -39,10 +48,20 @@ class RunnerAPITests(TestCase):
         self.project = Project.objects.create(
             name="Example", repository_url="https://github.com/example/repo"
         )
+        approve_test_project(
+            self.project, provision_test_profile(self.runner), publish_prs=True
+        )
         self.item = enqueue_item(project=self.project, title="First")
         self.run_id = uuid.uuid4()
 
     def post(self, name, data, run_id=None):
+        if name == "runner_claim":
+            data = {
+                "configuration_revision": configuration_document(self.runner)[
+                    "revision"
+                ],
+                **data,
+            }
         kwargs = (
             {"run_id": run_id or self.run_id} if name not in ["runner_claim"] else {}
         )
@@ -288,6 +307,7 @@ class RunnerAPITests(TestCase):
 
     def test_generic_execution_ref_prefix_does_not_establish_ownership(self):
         self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer generic-api-token"
+        legacy_claim = claim_next(execution_ref="runner:fake")
         response = self.client.post(
             reverse("api_claim"),
             json.dumps(
@@ -297,7 +317,8 @@ class RunnerAPITests(TestCase):
             ),
             content_type="application/json",
         )
-        token = response.json()["item"]["claim_token"]
+        self.assertEqual(response.status_code, 410)
+        token = str(legacy_claim.claim_token)
         response = self.client.post(
             reverse("api_finish", args=[self.item.pk]),
             json.dumps(

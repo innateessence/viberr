@@ -170,6 +170,7 @@ def current_configuration(item, runner, *, read_only=False):
     if (
         project is None
         or project["errors"]
+        or not project["publish_prs"]
         or not document["global"]["enabled"]
         or document["global"]["paused"]
     ):
@@ -234,6 +235,7 @@ def repair_allowance(item, previous, workspace, owner_id, configuration):
     if (
         item.deleted_at
         or project.deleted_at
+        or not configuration["publish_prs"]
         or not project.issue_monitoring_enabled
         or not source
         or source.get("purged")

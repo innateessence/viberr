@@ -27,7 +27,7 @@ from work_queue.services import enqueue_item, requeue_items, refresh_issue_for_l
 
 from .auth import token_digest
 from .configuration import configuration_document
-from .models import RunnerIdentity
+from .models import Run, RunnerIdentity
 from .native_services import candidates, selected_account, update_status
 from .plan_services import save_context, save_plan
 from .recovery_services import request_cancellation
@@ -36,7 +36,7 @@ from .secrets import secret_document
 from .services import RunConflict, claim_run, finish_run, record_evidence, recover_claim
 from .settings_models import RunnerSettings
 from .test_settings import ConfiguredProjectMixin
-from .test_support import CONTROLLER_SECRET, provision_controller
+from .test_support import CONTROLLER_SECRET, approve_test_project, provision_controller
 
 
 class NativeProtocolMixin(ConfiguredProjectMixin):
@@ -48,6 +48,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         super().setUp()
         for selected, value in (
             (self.github, "github-native-secret"),
+            (self.source_read, "github-native-source-secret"),
             (self.backend, "managed-subscription-login"),
         ):
             selected.set_secret(value)
@@ -68,6 +69,11 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             validation_profile=self.project_checks,
         )
         self.project.refresh_from_db()
+        self.import_read = type(self.github)(
+            name="GitHub discovery", provider="github", kind="token"
+        )
+        self.import_read.set_secret("github-native-import-secret")
+        self.import_read.save()
         if self.fork_url:
             self.project.fork_url = self.fork_url
             self.project.save(update_fields=["fork_url"])
@@ -77,6 +83,9 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         )
         self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer " + self.runner_token
         provision_controller(self)
+        saved.identity = self.runner
+        saved.save(update_fields=["identity"])
+        approve_test_project(self.project, saved, publish_prs=True)
         self.item = enqueue_item(
             project=self.project,
             title="Bounded native task",
@@ -152,7 +161,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             refresh_issue_for_launch(
                 item_id=self.item.pk,
                 claim_token=self.claim,
-                token=self.github.get_secret()["secret"],
+                token=self.source_read.get_secret()["secret"],
                 runner=self.runner,
                 run_id=self.run.pk,
                 mode="initial",
@@ -773,7 +782,7 @@ class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
         self.github.refresh_from_db()
         self.github.set_secret("rotated-fork-credential")
         self.github.save()
-        with self.assertRaisesMessage(ValidationError, "run credential changed"):
+        with self.assertRaisesMessage(RunConflict, "Project access changed"):
             self.grant()
 
         request_cancellation(self.run.pk)
@@ -784,6 +793,13 @@ class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
             response["credential"]["version"], original["credential"]["version"]
         )
         self.assertEqual(response["material"]["secret"], "rotated-fork-credential")
+
+        self.github.set_secret(self.source_read.get_secret()["secret"])
+        self.github.save()
+        with self.assertRaisesMessage(
+            ValidationError, "separate GitHub publication connection"
+        ):
+            self.grant(scope="reconciliation")
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -1017,6 +1033,37 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         ):
             secret_document(fields, self.runner)
 
+    def test_reconciliation_uses_the_verified_source_binding_when_claim_ids_are_missing(
+        self,
+    ):
+        self.prepare_agent()
+        self.run.refresh_from_db()
+        original = self.run.configuration_snapshot
+        self.assertEqual(self.run.source_snapshot["repository_owner_id"], 456)
+        Run.objects.filter(pk=self.run.pk).update(
+            configuration_snapshot={
+                **original,
+                "source_policy": {
+                    **original["source_policy"],
+                    "repository_id": None,
+                    "owner_id": None,
+                },
+            }
+        )
+        fields = {
+            "scope": "reconciliation",
+            "run_id": str(self.run.pk),
+            "claim_token": str(self.claim),
+            "purpose": "repository",
+        }
+        self.assertEqual(
+            secret_document(fields, self.runner)["access_mode"],
+            "reconciliation-read-only",
+        )
+        Project.objects.filter(pk=self.project.pk).update(github_owner_id=None)
+        with self.assertRaisesMessage(RunConflict, "Repository authority changed"):
+            secret_document(fields, self.runner)
+
     def test_review_only_switch_can_reconcile_publication_with_its_original_token(self):
         self.complete_validation()
         self.write(
@@ -1069,6 +1116,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         other = Project.objects.create(
             name="Empty", repository_url="https://github.com/example/empty"
         )
+        approve_test_project(other, RunnerSettings.objects.get(pk=1), publish_prs=True)
         self.assertEqual(candidates(self.runner)["project_ids"], [])
         enqueue_item(project=other, title="Available work")
         self.assertEqual(candidates(self.runner)["project_ids"], [other.pk])
@@ -1201,7 +1249,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
             "default_branch": "main",
         }
         APISettings.objects.update_or_create(
-            pk=1, defaults={"github_credential": self.github}
+            pk=1, defaults={"github_credential": self.import_read}
         )
         with (
             patch("work_queue.tasks.repository_metadata", return_value=observation),
@@ -1215,6 +1263,73 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         self.project.refresh_from_db()
         self.assertTrue(self.project.sync_error)
         return fresh, observation
+
+    def test_issue_refresh_records_owner_transfer_without_loading_new_issue_source(
+        self,
+    ):
+        self.github_source()
+        before = copy.deepcopy(self.run.source_snapshot)
+        repository = {
+            "repository_id": 123,
+            "owner_id": 789,
+            "repository_url": self.project.repository_url,
+            "default_branch": "main",
+        }
+        with (
+            patch("work_queue.github.repository_metadata", return_value=repository),
+            patch("work_queue.github.read_issue") as read_issue,
+            patch("work_queue.github.issue_comments") as read_comments,
+        ):
+            response = self.post(
+                "runner_refresh_source",
+                {"claim_token": str(self.claim), "mode": "initial"},
+            )
+        self.assertEqual(response.status_code, 409, response.content)
+        read_issue.assert_not_called()
+        read_comments.assert_not_called()
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_owner_id, 789)
+        self.assertEqual(self.project.runner_approvals, {})
+        self.run.refresh_from_db()
+        self.item.refresh_from_db()
+        self.assertEqual(self.run.source_snapshot, before)
+        self.assertEqual(self.item.source_snapshot, before)
+
+    def test_issue_refresh_records_owner_transfer_first_seen_after_source_collection(
+        self,
+    ):
+        original_issue = self.github_source()
+        before = copy.deepcopy(self.run.source_snapshot)
+        repository = {
+            "repository_id": 123,
+            "owner_id": 456,
+            "repository_url": self.project.repository_url,
+            "default_branch": "main",
+        }
+        with (
+            patch(
+                "work_queue.github.repository_metadata",
+                side_effect=[repository, {**repository, "owner_id": 789}],
+            ),
+            patch("work_queue.github.read_issue", return_value=original_issue),
+            patch(
+                "work_queue.github.issue_comments",
+                return_value=[{"body": "Unapplied comments"}],
+            ),
+        ):
+            response = self.post(
+                "runner_refresh_source",
+                {"claim_token": str(self.claim), "mode": "initial"},
+            )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertNotIn("source_snapshot", response.json())
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_owner_id, 789)
+        self.assertEqual(self.project.runner_approvals, {})
+        self.run.refresh_from_db()
+        self.item.refresh_from_db()
+        self.assertEqual(self.run.source_snapshot, before)
+        self.assertEqual(self.item.source_snapshot, before)
 
     def test_active_fresh_source_survives_advisory_import_failure(self):
         fresh, observation = self.failed_import_during_native_attempt()
@@ -1790,6 +1905,91 @@ class UnittestRecipeProtocolTests(NativeProtocolMixin, TestCase):
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class NativeHTTPTests(NativeProtocolMixin, TestCase):
+    def assert_source_response_rechecks_owner(self, mode=None):
+        from work_queue.services import (
+            accept_repository_observation,
+            refresh_issue_for_launch,
+            repository_authority_state,
+        )
+
+        original = {
+            "repository_id": 123,
+            "owner_id": 456,
+            "repository_url": self.project.repository_url,
+            "default_branch": "main",
+        }
+
+        def transfer_after_refresh(**kwargs):
+            snapshot = refresh_issue_for_launch(**kwargs)
+            current = Project.objects.get(pk=self.project.pk)
+            accept_repository_observation(
+                project=current,
+                repository={**original, "owner_id": 789},
+                expected=repository_authority_state(current),
+            )
+            return snapshot
+
+        data = {"claim_token": str(self.claim)}
+        if mode is not None:
+            data["mode"] = mode
+        with (
+            patch("work_queue.github.repository_metadata", return_value=original),
+            patch(
+                "runner_control.source_api.refresh_issue_for_launch",
+                side_effect=transfer_after_refresh,
+            ),
+        ):
+            response = self.post("runner_refresh_source", data)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertEqual(
+            response.json(),
+            {"error": "Repository authority changed after source refresh."},
+        )
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_owner_id, 789)
+        self.assertEqual(self.project.runner_approvals, {})
+
+    def test_native_source_response_rechecks_owner_after_refresh(self):
+        self.assert_source_response_rechecks_owner(mode="initial")
+
+    def test_legacy_source_response_rechecks_owner_after_refresh(self):
+        self.assert_source_response_rechecks_owner()
+
+    def test_manual_refresh_records_owner_transfer_before_returning_conflict(self):
+        self.assertFalse(self.project.monitored)
+        before = copy.deepcopy(self.run.source_snapshot)
+        repository = {
+            "repository_id": 123,
+            "owner_id": 789,
+            "repository_url": self.project.repository_url,
+            "default_branch": "main",
+        }
+        with patch("work_queue.github.repository_metadata", return_value=repository):
+            response = self.post(
+                "runner_refresh_source",
+                {"claim_token": str(self.claim), "mode": "initial"},
+            )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertNotIn("source_snapshot", response.json())
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_owner_id, 789)
+        self.assertEqual(self.project.runner_approvals, {})
+        self.run.refresh_from_db()
+        self.item.refresh_from_db()
+        self.assertEqual(self.run.source_snapshot, before)
+        self.assertEqual(self.item.source_snapshot, before)
+        denied = self.client.post(
+            reverse("runner_selected_secret"),
+            {
+                "scope": "run",
+                "run_id": str(self.run.pk),
+                "claim_token": str(self.claim),
+                "purpose": "implementation",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(denied.status_code, 409, denied.content)
+
     def test_changed_owner_is_not_a_retryable_source_observation(self):
         from work_queue.services import (
             accept_repository_observation,
@@ -1817,7 +2017,8 @@ class NativeHTTPTests(NativeProtocolMixin, TestCase):
                 "runner_refresh_source",
                 {"claim_token": str(self.claim), "mode": "initial"},
             )
-        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("Project access changed", response.json()["error"])
         self.assertNotIn("code", response.json())
         self.project.refresh_from_db()
         self.assertEqual(self.project.github_owner_id, 789)

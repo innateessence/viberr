@@ -8,13 +8,19 @@ from django.urls import reverse
 from credentials.models import Credential, SubscriptionLogin
 from credentials.redaction import selected_credential_values
 from credentials.test_models import TEST_KEY
+from projects.models import Project
 
 from .configuration import configuration_for_settings
 from .deletion import delete_credential
+from .models import RunnerIdentity
 from .plan_presentation import present_project_names, present_workspace_payload
 from .settings_models import RunnerSchedule, RunnerSettings, TokenBudget
 from .test_multiple_runners import form_data
-from .test_support import verify_fixture_subscription
+from .test_support import (
+    approve_test_project,
+    provision_test_profile,
+    verify_fixture_subscription,
+)
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -206,13 +212,17 @@ class TokenBudgetTests(TestCase):
                 f"{name} subscription", provider, token_budget=budget
             )
             verify_fixture_subscription(credential)
-            runners.append(
-                RunnerSettings.objects.create(
-                    name=f"{name} runner",
-                    implementation_backend=provider,
-                    implementation_credential=credential,
-                )
+            identity = RunnerIdentity.objects.create(name=f"{name.lower()}-budget")
+            profile = provision_test_profile(identity, account=credential)
+            approve_test_project(
+                Project.objects.create(
+                    name=name,
+                    repository_url=f"https://github.com/example/{name.lower()}",
+                ),
+                profile,
+                publish_prs=True,
             )
+            runners.append(profile)
 
         before = [configuration_for_settings(runner) for runner in runners]
         self.assertEqual(

@@ -12,10 +12,16 @@ from django.urls import reverse
 
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
-from projects.models import Project, ValidationChecks
+from projects.models import Project, ProjectMode, ValidationChecks
 from runner_control.auth import token_digest
+from runner_control.configuration import configuration_document
 from runner_control.models import Run, RunnerIdentity
-from runner_control.services import RunConflict
+from runner_control.services import RunConflict, claim_run
+from runner_control.test_support import (
+    approve_test_project,
+    provision_controller,
+    provision_test_profile,
+)
 
 from .github import GitHubAPIError, fetch_analysis_revision
 from .models import QueueItem
@@ -197,6 +203,7 @@ class AnalysisDiscoveryTests(TestCase):
         self.assertEqual(self.project.base_branch, "stable")
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class AnalysisQueueTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -205,6 +212,9 @@ class AnalysisQueueTests(TestCase):
         )
         cls.runner = RunnerIdentity.objects.create(
             name="analysis-runner", token_digest=token_digest("runner-token")
+        )
+        approve_test_project(
+            cls.project, provision_test_profile(cls.runner, writer=False)
         )
 
     def setUp(self):
@@ -217,19 +227,20 @@ class AnalysisQueueTests(TestCase):
         )
 
     def start(self):
-        self.item = claim_item(self.item, native=True, analysis=True)
-        return Run.objects.create(
+        run = claim_run(
             runner=self.runner,
-            item=self.item,
-            state=Run.State.ACTIVE,
-            active_slot=1,
-            configuration_snapshot={"analysis": self.item.source_snapshot},
-            source_snapshot=self.item.source_snapshot,
-            claim_digest=token_digest(str(self.item.claim_token)),
+            run_id=uuid4(),
+            configuration_revision=configuration_document(self.runner)["revision"],
+            project_ids=[],
+            analysis_project_ids=[self.project.pk],
         )
+        self.assertEqual(run.state, Run.State.ACTIVE)
+        self.assertEqual(run.item_id, self.item.pk)
+        self.item = run.item
+        return run
 
     @override_settings(VIBEARR_API_TOKEN="manual-token")
-    def test_explicit_native_selector_and_legacy_manual_api(self):
+    def test_explicit_analysis_selector_and_claim_api(self):
         manual = enqueue_item(project=self.project, title="Explicit manual task")
         self.assertEqual(list(claimable_items(native=True)), [])
         self.assertEqual(
@@ -259,14 +270,25 @@ class AnalysisQueueTests(TestCase):
             content_type="application/json",
             HTTP_AUTHORIZATION="Bearer manual-token",
         )
-        self.assertEqual(response.json()["item"]["id"], manual.pk)
+        self.assertEqual(response.status_code, 410)
+        provision_controller(self)
+        revision = configuration_document(self.runner)["revision"]
         response = self.client.post(
-            reverse("api_claim"),
-            {},
+            reverse("runner_claim"),
+            {
+                "run_id": str(uuid4()),
+                "configuration_revision": revision,
+                "project_ids": [self.project.pk],
+                "manual_only": True,
+            },
             content_type="application/json",
-            HTTP_AUTHORIZATION="Bearer manual-token",
+            HTTP_AUTHORIZATION="Bearer runner-token",
         )
+        self.assertEqual(response.status_code, 200, response.content)
         self.assertIsNone(response.json()["item"])
+        self.start()
+        manual.refresh_from_db()
+        self.assertEqual(manual.status, QueueItem.Status.QUEUED)
 
     def test_generic_finish_retry_and_source_refresh_cannot_mutate_scan(self):
         run = self.start()
@@ -410,7 +432,14 @@ class AnalysisQueueTests(TestCase):
         enqueue_item(project=self.project, title="Explicit manual task")
         response = self.client.get(reverse("index"), {"q": "project analysis"})
         self.assertContains(response, "Project analysis")
+        self.assertContains(response, "1 eligible · 2 queued total")
         self.assertEqual(response.context["items"], [self.item])
+
+        self.project.mode = ProjectMode.OBSERVE
+        self.project.save(update_fields=["mode"])
+        response = self.client.get(reverse("index"), {"q": "project analysis"})
+        self.assertContains(response, "0 eligible · 2 queued total")
+        self.assertContains(response, "Project is in Observe mode.")
 
     def test_queued_scan_waits_for_current_utc_day_and_verified_project_identity(self):
         self.clock.return_value = TOMORROW

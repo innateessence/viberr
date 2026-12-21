@@ -90,6 +90,20 @@ class FactoryQueue(native_fixture.Queue):
                 },
                 "material": {"secret": "selected-login-reference"},
             }
+        if path.endswith("/secrets/") and payload.get("purpose") in {
+            "issue",
+            "repository",
+        }:
+            purpose = payload["purpose"]
+            return {
+                "credential": {
+                    "id": 2 if purpose == "issue" else 3,
+                    "provider": "github",
+                    "kind": "token",
+                    "version": 1,
+                },
+                "material": {"secret": f"selected-github-{purpose}-fixture"},
+            }
         if path.endswith("/plans/"):
             self.plans.append(deepcopy(payload))
         if path.endswith("/source/refresh/") and payload.get("mode") == "publication":
@@ -247,6 +261,14 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.host.client = self.queue
         configuration = self.state["run"]["run"]["configuration_snapshot"]
         configuration["global"]["research_timeout_seconds"] = 1200
+        configuration["effective"].update(
+            issue_credential_id=2, repository_credential_id=3
+        )
+        configuration["credential_references"] = [
+            {"id": 1, "secret_version": 2},
+            {"id": 2, "secret_version": 1},
+            {"id": 3, "secret_version": 1},
+        ]
         configuration["effective"]["factory"] = {
             "schema_version": 1,
             "enabled": True,

@@ -13,6 +13,8 @@ from django.utils import timezone
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project
+from runner_control.models import RunnerIdentity
+from runner_control.test_support import approve_test_project, provision_test_profile
 
 from .github import (
     GitHubAPIError,
@@ -330,6 +332,10 @@ class AutoImportTests(TestCase):
 
     @patch("work_queue.tasks.repository_issues")
     def test_closed_issue_leaves_queued_filter_and_counts(self, fetch):
+        profile = provision_test_profile(
+            RunnerIdentity.objects.create(name="closed-issue-count")
+        )
+        approve_test_project(self.project, profile, publish_prs=True)
         fetch.return_value = [issue(), issue(2)]
         import_auto_issues()
         fetch.return_value = [issue(state="closed"), issue(2)]

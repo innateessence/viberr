@@ -20,6 +20,7 @@ from .native_services import candidates
 from .services import claim_run, finish_run
 from .settings_models import RunnerSettings
 from .test_factory_delivery import PublicationObservationMixin
+from .test_support import approve_test_project
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -41,6 +42,9 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
             )
         self.other = Project.objects.create(
             name="Independent", repository_url="https://github.com/example/independent"
+        )
+        approve_test_project(
+            self.other, RunnerSettings.objects.get(pk=1), publish_prs=True
         )
 
     def complete_delivery(self):
@@ -165,7 +169,7 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
             implementation_backend="codex",
             implementation_model="implementation-model",
             implementation_credential=self.backend,
-            issue_credential=self.github,
+            issue_credential=self.source_read,
             repository_credential=repository,
         )
 

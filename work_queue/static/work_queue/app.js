@@ -47,17 +47,22 @@
   window.addEventListener('hashchange', openHash);
   openHash();
 
-  document.querySelectorAll('[data-publication-workflow]').forEach(function (control) {
+  document.querySelectorAll('[data-project-editor] [data-publication-workflow]').forEach(function (control) {
     var publish = control.querySelector('input');
     var workflow = publish.form.elements[control.dataset.publicationWorkflow];
+    var mode = publish.form.elements.mode;
     if (!workflow) { return; }
     function updatePublicationSwitch() {
-      publish.disabled = !workflow.checked;
+      publish.disabled = !workflow.checked || (mode && mode.value !== 'contribute');
       if (publish.disabled) { publish.checked = false; }
     }
     workflow.addEventListener('change', updatePublicationSwitch);
+    if (mode) { mode.addEventListener('change', updatePublicationSwitch); }
     updatePublicationSwitch();
   });
+
+  var accessReview = document.querySelector('[data-access-review]');
+  if (accessReview) { accessReview.focus(); }
 
   document.querySelectorAll('[data-copy-finding]').forEach(function (button) {
     var finding = button.closest('[data-finding]');

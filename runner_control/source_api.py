@@ -5,15 +5,20 @@ from django.views.decorators.debug import sensitive_variables
 
 from vibearr_app.api import read_body
 from work_queue.github import GitHubAPIError
+from work_queue.models import QueueItem
 from work_queue.services import (
-    refresh_issue_for_launch,
+    ISSUE_MONITORING_DISABLED,
     RepositoryObservationSuperseded,
+    refresh_issue_for_launch,
 )
 
 from .api import run_response
 from .auth import runner_api_view
+from .configuration import authorize_project_access, configuration_document
+from .native_services import authorize, authorize_fork, lock_scope, pending_publication
 from .secrets import issue_source_credential
 from .services import (
+    RunConflict,
     is_analysis_run,
     is_review_run,
     lock_controller,
@@ -21,8 +26,6 @@ from .services import (
     uuid_field,
     verify_active,
 )
-from .services import RunConflict
-from projects.models import Project
 
 
 @runner_api_view("POST")
@@ -54,6 +57,10 @@ def refresh_source(request, run_id):
                 raise RunConflict("Use the private review source endpoint.")
             if is_analysis_run(run):
                 raise RunConflict("Use the private analysis source endpoint.")
+            authorize_project_access(
+                run, configuration_document(request.runner_identity), "native"
+            )
+            previous_repository = run.item.project
             if (
                 mode is None
                 and run.configuration_snapshot.get("issue_intake_required") is True
@@ -95,24 +102,51 @@ def refresh_source(request, run_id):
                 },
                 status=503,
             )
-        if mode is None:
-            return JsonResponse({"source_snapshot": snapshot})
-        project = Project.objects.get(pk=run.item.project_id)
-        if snapshot.get("repository_id") != project.github_repository_id:
-            raise RunConflict("Repository authority changed after source refresh.")
-        return JsonResponse(
-            {
-                "source_snapshot": snapshot,
-                "repository": {
-                    "repository_id": project.github_repository_id,
-                    "owner_id": project.github_owner_id,
-                    "repository_url": project.repository_url,
-                    "default_branch": project.github_default_branch,
-                    "authority_version": project.github_authority_version,
-                },
-                "eligible": True,
-                "reason": "",
-            }
-        )
+        with transaction.atomic():
+            lock_controller(request.runner_identity)
+            run, document = lock_scope(
+                owned_run(request.runner_identity, run_id), claim_token
+            )
+            project = run.item.project
+            repository_id = snapshot.get("repository_id")
+            source_policy = run.configuration_snapshot.get("source_policy", {})
+            owner_id = (
+                snapshot.get("repository_owner_id")
+                or source_policy.get("owner_id")
+                or previous_repository.github_owner_id
+            )
+            if (
+                (mode is not None or repository_id is not None)
+                and repository_id != project.github_repository_id
+                or owner_id is not None
+                and owner_id != project.github_owner_id
+            ):
+                raise RunConflict("Repository authority changed after source refresh.")
+            if mode is None:
+                authorize_project_access(run, document, "native")
+                authorize_fork(run, document)
+                if (
+                    run.item.source == QueueItem.Source.GITHUB
+                    and not project.issue_monitoring_enabled
+                ):
+                    raise RunConflict(ISSUE_MONITORING_DISABLED)
+                return JsonResponse({"source_snapshot": snapshot})
+            authorize(run, document)
+            if mode == "publication":
+                pending_publication(run, operation_id)
+            return JsonResponse(
+                {
+                    "source_snapshot": snapshot,
+                    "repository": {
+                        "repository_id": project.github_repository_id,
+                        "owner_id": project.github_owner_id,
+                        "repository_url": project.repository_url,
+                        "default_branch": project.github_default_branch,
+                        "authority_version": project.github_authority_version,
+                    },
+                    "eligible": True,
+                    "reason": "",
+                }
+            )
 
     return run_response(operation)

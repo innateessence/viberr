@@ -1,18 +1,22 @@
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import transaction
 from django.http import JsonResponse
+from django.utils.crypto import constant_time_compare
 from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential, RunnerPreflightGrant, SubscriptionLogin
+from credentials.redaction import selected_credential_values
+from credentials.subscription_authority import verified_subscription_owner
+from projects.access import github_read_references
 from vibearr_app.api import read_body, string_field
-from vibearr_runner.login_protocol import FINGERPRINT
 from work_queue.models import QueueItem
 
 from .api import run_response
 from .auth import runner_api_view
-from .configuration import configuration_document
+from .configuration import authorize_project_access, configuration_document
 from .services import (
+    RunConflict,
     is_analysis_run,
     lock_controller,
     owned_run,
@@ -124,26 +128,66 @@ def selected_reference(data, runner, document):
         unavailable(
             "The run credential selection changed; stop and reconcile configuration."
         )
-    private_only = (
-        not (review or analysis)
-        and (project.get("review_prs") or project.get("analyze_project"))
-        and not project.get("fix_issues")
-    )
-    if private_only:
-        if not reconciliation:
-            unavailable(
-                "This project is configured for private analysis only."
-                if project.get("analyze_project")
-                else "This project is configured for private reviews only."
-            )
-        if not run.evidence.filter(
+    workflow = "review" if review else "analysis" if analysis else "native"
+    pin_version = True
+    if not reconciliation:
+        if workflow == "native":
+            from .native_services import authorize_fork
+
+            authorize_fork(run, document)
+        authorize_project_access(run, document, workflow)
+    else:
+        snapshot = run.configuration_snapshot
+        source_policy = snapshot.get("source_policy", {})
+        repository_id = run.source_snapshot.get("repository_id") or source_policy.get(
+            "repository_id"
+        )
+        owner_id = (
+            run.source_snapshot.get("repository_owner_id")
+            or source_policy.get("owner_id")
+            or (snapshot.get("followup") or {}).get("owner_id")
+        )
+        if (repository_id is None or owner_id is None) and run.context_reference:
+            from .native_services import latest_context
+
+            context = latest_context(run).document
+            repository_id = repository_id or context["repository"]["repository_id"]
+            owner_id = owner_id or context["source"].get("repository_owner_id")
+        if (
+            repository_id is None
+            or owner_id is None
+            or owner_id != run.item.project.github_owner_id
+            or repository_id != run.item.project.github_repository_id
+        ):
+            raise RunConflict("Repository authority changed before reconciliation.")
+        same_access = (
+            snapshot.get("publish_prs") is True
+            and document["runner_configuration_id"]
+            == snapshot.get("runner_configuration_id")
+            and project["access_version"] == snapshot.get("access_version")
+            and project["pr_access_version"] == snapshot.get("pr_access_version")
+        )
+        delivery = run.evidence.filter(
             kind="native_intent", payload__kind="delivery"
-        ).exists():
+        ).exists()
+        if not delivery and not (project["publish_prs"] and same_access):
             unavailable(
-                "An analysis-only project can reconcile only its original registered publication."
-                if project.get("analyze_project")
-                else "A review-only project can reconcile only its original registered publication."
+                "Revoked access permits read-only reconciliation of an original registered publication."
             )
+        if (
+            delivery
+            and same_access
+            and project["reconcile_prs"]
+            and purpose == "repository"
+        ):
+            from .native_services import authorize_fork
+
+            try:
+                authorize_fork(run, document)
+            except RunConflict:
+                pass
+            else:
+                pin_version = False
     backend = (
         effective.get(f"{purpose}_backend") if purpose == "implementation" else "github"
     )
@@ -158,7 +202,7 @@ def selected_reference(data, runner, document):
         from .native_services import authorize_factory_models
 
         authorize_factory_models(run.configuration_snapshot, project)
-    return reference, backend, run, private_only and reconciliation
+    return reference, backend, run, pin_version
 
 
 def validate_credential(credential, backend):
@@ -181,22 +225,54 @@ def validate_credential(credential, backend):
     ).first()
     if login is not None and login.disconnected_at:
         unavailable("The selected subscription is disconnected.")
-    if (
-        login is None
-        or not login.account_owner
-        or not FINGERPRINT.fullmatch(login.account)
+    if not verified_subscription_owner(
+        login, credential_id=credential.pk, provider=backend
     ):
         unavailable("Verify the selected subscription in Connections.")
     return login
 
 
-def verify_run_credential_version(run, credential):
-    if not any(
+def run_credential_version_matches(run, credential):
+    return any(
         entry["id"] == credential.pk
         and entry["secret_version"] == credential.secret_version
         for entry in run.configuration_snapshot.get("credential_references", ())
-    ):
+    )
+
+
+def verify_run_credential_version(run, credential):
+    if not run_credential_version_matches(run, credential):
         unavailable("The run credential changed; retry with current configuration.")
+
+
+@sensitive_variables()
+def publication_token(reference, version):
+    read_references = github_read_references()
+    if not reference or reference in read_references:
+        return None
+    credential = (
+        Credential.objects.select_for_update()
+        .filter(
+            pk=reference,
+            provider="github",
+            kind="token",
+            revoked_at__isnull=True,
+            secret_version=version,
+        )
+        .first()
+    )
+    if credential is None:
+        return None
+    try:
+        token = credential.get_secret()["secret"]
+        if any(
+            constant_time_compare(token, value)
+            for value in selected_credential_values(read_references)
+        ):
+            return None
+        return token
+    except (ImproperlyConfigured, ValidationError, KeyError):
+        return None
 
 
 @sensitive_variables()
@@ -245,13 +321,19 @@ def secret_document(data, runner):
                 "Finish or cancel the subscription sign-in before runner preflight."
             )
         document = configuration_document(runner)
-        reference, backend, run, pin_reconciliation_version = selected_reference(
+        reference, backend, run, pin_version = selected_reference(
             data, runner, document
         )
         credential = Credential.objects.select_for_update().filter(pk=reference).first()
         login = validate_credential(credential, backend)
-        if pin_reconciliation_version:
-            verify_run_credential_version(run, credential)
+        if run is not None:
+            if pin_version:
+                verify_run_credential_version(run, credential)
+            elif (
+                not run_credential_version_matches(run, credential)
+                and publication_token(reference, credential.secret_version) is None
+            ):
+                unavailable("Select a separate GitHub publication connection.")
         if data["scope"] == "run" and is_analysis_run(run):
             from .analysis_authority import authorize_analysis
             from .native_services import lock_scope
@@ -269,17 +351,11 @@ def secret_document(data, runner):
             run, document = lock_scope(run, uuid_field(data, "claim_token"))
             authorize_review(run, document)
         elif data["scope"] == "run":
-            from .native_services import (
-                authorize_fork,
-                authorize_pending_repository_grant,
-            )
+            from .native_services import authorize_pending_repository_grant
 
-            authorize_fork(run, document)
-            if run.configuration_snapshot.get("fork") or run.configuration_snapshot.get(
-                "followup"
-            ):
-                verify_run_credential_version(run, credential)
             if data["purpose"] == "repository":
+                if publication_token(reference, credential.secret_version) is None:
+                    unavailable("Select a separate GitHub publication connection.")
                 authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
         result = credential_document(credential)
         if login is not None:
@@ -294,6 +370,16 @@ def secret_document(data, runner):
         if data["scope"] == "reconciliation":
             result["access_mode"] = "reconciliation-read-only"
         elif data["scope"] == "preflight" and data["backend"] == "github":
+            project = next(
+                entry
+                for entry in document["projects"]
+                if entry["project_id"] == data["project_id"]
+            )
+            if (
+                reference == project["effective"]["repository_credential_id"]
+                and publication_token(reference, credential.secret_version) is None
+            ):
+                unavailable("Select a separate GitHub publication connection.")
             result["access_mode"] = "preflight-read-only"
         return result
 

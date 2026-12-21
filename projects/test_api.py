@@ -6,9 +6,11 @@ from django.urls import reverse
 
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
+from runner_control.models import RunnerIdentity
 from runner_control.settings_models import RunnerSettings
+from runner_control.test_support import approve_test_project, provision_test_profile
 
-from .models import Project, ValidationChecks
+from .models import Project, ProjectMode, ValidationChecks
 
 
 @override_settings(VIBEARR_API_TOKEN="test-token")
@@ -71,7 +73,9 @@ class ProjectAPITests(TestCase):
             "base_branch": "develop",
             "autonomous": False,
             "monitored": False,
+            "mode": ProjectMode.OBSERVE,
             "fix_issues": False,
+            "publish_prs": False,
             "review_prs": False,
             "publish_reviews": False,
             "analyze_project": False,
@@ -87,12 +91,16 @@ class ProjectAPITests(TestCase):
         response = self.client.get(reverse("api_projects"))
         self.assertEqual(response.json()["projects"], [expected])
 
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_listing_distinguishes_analysis_filing_from_issue_monitoring(self):
+        profile = provision_test_profile(
+            RunnerIdentity.objects.create(name="analysis-api-profile")
+        )
         self.project.monitored = True
         self.project.analyze_project = True
-        self.project.file_issues = True
-        self.project.save(update_fields=["monitored", "analyze_project", "file_issues"])
+        approve_test_project(self.project, profile, file_issues=True)
         project = self.client.get(reverse("api_projects")).json()["projects"][0]
+        self.assertEqual(project["mode"], ProjectMode.CONTRIBUTE)
         self.assertIs(project["analyze_project"], True)
         self.assertIs(project["file_issues"], True)
         self.assertIs(project["fix_issues"], False)
@@ -173,21 +181,28 @@ class ProjectAPITests(TestCase):
             },
         )
 
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_listing_includes_monitoring_switches_and_legacy_value(self):
+        profile = provision_test_profile(
+            RunnerIdentity.objects.create(name="review-api-profile")
+        )
         self.project.monitored = True
         self.project.review_prs = True
-        self.project.publish_reviews = True
-        self.project.save()
+        approve_test_project(self.project, profile, publish_reviews=True)
         project = self.client.get(reverse("api_projects")).json()["projects"][0]
         self.assertIs(project["monitored"], True)
         self.assertIs(project["fix_issues"], False)
         self.assertIs(project["review_prs"], True)
         self.assertIs(project["publish_reviews"], True)
+        self.assertIs(project["publish_prs"], False)
         self.assertIs(project["autonomous"], False)
-        self.project.fix_issues = True
-        self.project.save()
+        self.assertNotIn("runner_approvals", project)
+        approve_test_project(
+            self.project, profile, publish_prs=True, publish_reviews=True
+        )
         response = self.client.get(reverse("api_projects"))
         self.assertIs(response.json()["projects"][0]["autonomous"], True)
+        self.assertIs(response.json()["projects"][0]["publish_prs"], True)
 
     def test_project_listing_requires_get(self):
         response = self.post("api_projects", {})

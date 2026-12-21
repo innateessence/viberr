@@ -1,9 +1,12 @@
 from django.db import IntegrityError, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project
+from runner_control.models import RunnerIdentity
+from runner_control.test_support import approve_test_project, provision_test_profile
 
 from .models import QueueItem
 from .services import claim_next, enqueue_item
@@ -69,9 +72,15 @@ class ProjectViewTests(TestCase):
         self.assertContains(response, self.project.repository_url)
         self.assertContains(response, self.project.name)
 
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_filter_combines_with_search_and_priority(self):
         url = "https://github.com/example/other"
         other = Project.objects.create(name="Other", repository_url=url)
+        profile = provision_test_profile(
+            RunnerIdentity.objects.create(name="queue-filter")
+        )
+        approve_test_project(self.project, profile, publish_prs=True)
+        approve_test_project(other, profile, publish_prs=True)
         match = enqueue_item(project=self.project, title="Export CSV", priority="high")
         enqueue_item(project=other, title="Export CSV", priority="high")
         enqueue_item(project=self.project, title="Export JSON", priority="low")
@@ -104,8 +113,14 @@ class ProjectViewTests(TestCase):
         self.client.post(url)
         self.assertTrue(QueueItem.objects.filter(pk=item.pk).exists())
 
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_queue_count_excludes_running_items(self):
+        profile = provision_test_profile(
+            RunnerIdentity.objects.create(name="running-count")
+        )
+        approve_test_project(self.project, profile, publish_prs=True)
         enqueue_item(project=self.project, title="Work")
+        self.assertEqual(self.client.get(reverse("index")).context["queue_count"], 1)
         claim_next()
         response = self.client.get(reverse("index"))
         self.assertEqual(response.context["queue_count"], 0)

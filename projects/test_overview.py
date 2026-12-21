@@ -14,18 +14,45 @@ from runner_control.models import Run, RunEvidence, RunnerGateEvidence, RunnerId
 from runner_control.plan_presentation import queued_gate_wait_reason
 from runner_control.services import ISSUE_FILING_DISPATCH, ISSUE_FILING_RESULT
 from runner_control.settings_models import RunnerSettings
+from runner_control.test_support import verify_fixture_subscription
 from work_queue.models import IssueDecision, QueueItem
 from work_queue.services import import_issue, record_verified_merge
 from work_queue.test_review_queue import pull, review_project
 from work_queue.test_selection import source_issue
 
-from .models import Project, ValidationChecks
+from .access import approved_recipients, runner_choices
+from .models import Project, ProjectMode, ValidationChecks
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class ProjectOverviewTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         cls.runner = RunnerIdentity.objects.create(name="overview-runner")
+        login = Credential(
+            name="Overview model login",
+            provider=Credential.Provider.CODEX,
+            kind=Credential.Kind.LOGIN,
+        )
+        login.set_secret("managed-subscription-login")
+        login.save()
+        verify_fixture_subscription(login)
+        cls.reader = Credential(
+            name="Overview GitHub reader", kind=Credential.Kind.TOKEN
+        )
+        cls.reader.set_secret("overview-reader")
+        cls.reader.save()
+        writer = Credential(name="Overview GitHub writer", kind=Credential.Kind.TOKEN)
+        writer.set_secret("overview-writer")
+        writer.save()
+        RunnerSettings.objects.filter(pk=1).update(
+            identity=cls.runner,
+            implementation_backend="codex",
+            implementation_model="test-model",
+            implementation_credential=login,
+            issue_credential=cls.reader,
+            repository_credential=writer,
+        )
 
     def project(self, name, **kwargs):
         url = f"https://github.com/example/{name.lower().replace(' ', '-')}"
@@ -61,38 +88,32 @@ class ProjectOverviewTests(TestCase):
         return response, {row.pk: row for row in response.context["projects"]}
 
     def issue_project(self, name):
-        return self.project(
+        project = self.project(
             name,
+            mode=ProjectMode.CONTRIBUTE,
             monitored=True,
             fix_issues=True,
+            publish_prs=True,
             github_repository_id=99,
             github_owner_id=42,
             base_branch="main",
         )
+        self.approve_runner(project)
+        return project
+
+    def approve_runner(self, project):
+        project.runner_approvals = approved_recipients(runner_choices(project), ["1"])
+        project.save(update_fields=["runner_approvals"])
 
     def issue(self, project, number=1, **changes):
         import_issue(project=project, **source_issue(number, **changes))
         return QueueItem.objects.get(project=project, issue_number=number)
 
     def enable_read_only_runner(self):
-        login = Credential(
-            name="Model login",
-            provider=Credential.Provider.CODEX,
-            kind=Credential.Kind.LOGIN,
-        )
-        login.set_secret("managed-subscription-login")
-        login.save()
-        reader = Credential(name="GitHub reader", kind=Credential.Kind.TOKEN)
-        reader.set_secret("overview-reader")
-        reader.save()
         RunnerSettings.objects.filter(pk=1).update(
-            enabled=True,
-            implementation_backend="codex",
-            implementation_model="test-model",
-            implementation_credential=login,
-            issue_credential=reader,
+            enabled=True, repository_credential=None
         )
-        return reader
+        return self.reader
 
     def test_filter_options_search_order_and_paused_workflows(self):
         zulu = self.project("Zulu", monitored=True, fix_issues=True)
@@ -433,7 +454,7 @@ class ProjectOverviewTests(TestCase):
         self.assertFalse(rows)
 
     def test_current_runner_waits_are_scoped_and_stale_reports_are_ignored(self):
-        waiting = self.project("Waiting", monitored=True, fix_issues=True)
+        waiting = self.issue_project("Waiting")
         empty = self.project("Empty", monitored=True, fix_issues=True)
         item = QueueItem.objects.create(project=waiting, title="Manual work")
         settings = RunnerSettings.objects.get(pk=1)
@@ -483,7 +504,7 @@ class ProjectOverviewTests(TestCase):
         self.assertNotContains(response, "untrusted runner detail")
 
     def test_queued_native_work_waits_when_no_runner_is_enabled(self):
-        project = self.project("Music", monitored=True, fix_issues=True)
+        project = self.issue_project("Music")
         QueueItem.objects.create(project=project, title="Queued work")
         self.assertEqual(queued_gate_wait_reason(), "")
         _, rows = self.rows(view="waiting")
@@ -503,7 +524,7 @@ class ProjectOverviewTests(TestCase):
         )
 
     def test_held_issue_and_analysis_sync_appear_in_waiting_and_attention(self):
-        held = self.project("Held", monitored=True, fix_issues=True)
+        held = self.issue_project("Held")
         scan = self.project(
             "Scan",
             monitored=True,
@@ -610,6 +631,7 @@ class ProjectOverviewTests(TestCase):
         reader = self.enable_read_only_runner()
         project = self.project(
             "Scan",
+            mode=ProjectMode.PRIVATE,
             monitored=True,
             analyze_project=True,
             validation_profile=ValidationChecks.STDLIB,
@@ -617,6 +639,7 @@ class ProjectOverviewTests(TestCase):
             github_owner_id=81,
             base_branch="main",
         )
+        self.approve_runner(project)
         today = timezone.now().astimezone(UTC).date()
         item = QueueItem.objects.create(
             project=project,
@@ -648,7 +671,8 @@ class ProjectOverviewTests(TestCase):
     @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_queued_review_waits_on_revoked_reader_or_disabled_review_workflow(self):
         reader = self.enable_read_only_runner()
-        project = review_project(fix_issues=True)
+        project = review_project(fix_issues=True, mode=ProjectMode.PRIVATE)
+        self.approve_runner(project)
         QueueItem.objects.create(
             project=project,
             source=QueueItem.Source.PULL,
@@ -675,11 +699,14 @@ class ProjectOverviewTests(TestCase):
         RunnerSettings.objects.filter(pk=1).update(enabled=True)
         project = self.project(
             "Music",
+            mode=ProjectMode.CONTRIBUTE,
             monitored=True,
             fix_issues=True,
+            publish_prs=True,
             github_repository_id=50,
             github_owner_id=51,
         )
+        self.approve_runner(project)
         run = self.publication(project, 22)
         QueueItem.objects.filter(pk=run.item_id).update(
             status=QueueItem.Status.SUCCEEDED
@@ -694,9 +721,11 @@ class ProjectOverviewTests(TestCase):
         self.assertIn("open pull request limit (1)", rows[project.pk].wait_reason)
 
     def test_disabled_fix_workflow_explains_queued_coding_waits(self):
-        paused = self.project("Paused", review_prs=True)
+        paused = self.project("Paused", mode=ProjectMode.PRIVATE, review_prs=True)
         QueueItem.objects.create(project=paused, title="Manual work")
-        review = self.project("Review", monitored=True, review_prs=True)
+        review = self.project(
+            "Review", mode=ProjectMode.PRIVATE, monitored=True, review_prs=True
+        )
         QueueItem.objects.create(
             project=review,
             source=QueueItem.Source.GITHUB,

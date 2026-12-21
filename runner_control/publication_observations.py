@@ -24,9 +24,12 @@ from vibearr_runner.native_contract import digest, validate_workspace
 from work_queue.models import QueueItem
 from work_queue.services import (
     ISSUE_CLOSED_CANCELLATION,
+    RepositoryOwnerChanged,
     record_verified_merge,
     repository_authority_state,
+    revoke_observed_repository_owner,
     sync_followup,
+    verify_observed_repository_owner,
 )
 
 from .configuration import configuration_document
@@ -146,6 +149,8 @@ def selected_credential(run, *, lock=False):
         if (
             configuration is None
             or project.deleted_at
+            or original.deleted_at
+            and not configuration["access_approved"]
             or project.github_owner_id != owner
             or (
                 frozen_owner is None
@@ -164,6 +169,7 @@ def selected_credential(run, *, lock=False):
             return selected, {
                 **repository_authority_state(project),
                 "project_id": project.pk,
+                "access_version": project.access_version,
                 "credential_id": selected.pk,
                 "credential_version": selected.secret_version,
             }
@@ -212,6 +218,12 @@ def publication(run):
 
 def verified_repository(client, authorization):
     identity, _ = client.repository(repository_id=authorization["github_repository_id"])
+    verify_observed_repository_owner(
+        identity["repository_id"],
+        identity["owner_id"],
+        authorization["github_repository_id"],
+        authorization["github_owner_id"],
+    )
     if (
         identity["repository_id"] != authorization["github_repository_id"]
         or identity["repository_url"] != authorization["repository_url"]
@@ -345,6 +357,12 @@ def observe_followup_events(run, client, observation, authorization):
             require_available=True,
             require_push="fork" not in workspace,
         )
+        verify_observed_repository_owner(
+            identity["repository_id"],
+            identity["owner_id"],
+            workspace["repository_id"],
+            owner,
+        )
         if (
             identity["repository"] != workspace["repository"]
             or identity["repository_id"] != workspace["repository_id"]
@@ -450,10 +468,18 @@ def claim_observation(run_id, now):
 
 @transaction.atomic
 def finish_observation(
-    run_id, token, observation=None, authorization=None, *, retry_at=None, events=None
+    run_id,
+    token,
+    observation=None,
+    authorization=None,
+    *,
+    retry_at=None,
+    events=None,
+    owner_changed=False,
 ):
     current_authorization = None
-    if observation is not None:
+    verified_read = observation is not None or owner_changed
+    if verified_read:
         current = Run.objects.select_related("runner", "item").get(pk=run_id)
         _, current_authorization = selected_credential(current, lock=True)
     else:
@@ -471,15 +497,25 @@ def finish_observation(
             "A newer verified delivery owns observation of this pull request."
         )
     now = timezone.now()
-    if observation is not None and (
+    if verified_read and (
         not cursor.get("lease_until") or cursor["lease_until"] <= now.isoformat()
     ):
         raise RunConflict("Publication observation read lease expired.")
-    if observation is not None:
+    if verified_read:
         if current_authorization != authorization:
             raise RunConflict(
                 "Current project read authorization changed during observation."
             )
+    if owner_changed:
+        current_project = Project.objects.get(pk=current_authorization["project_id"])
+        revoke_observed_repository_owner(
+            current_project,
+            {
+                field: current_authorization[field]
+                for field in repository_authority_state(current_project)
+            },
+        )
+    if observation is not None:
         workspace, pull = publication(run)
         expected = {
             "repository_id": workspace["repository_id"],
@@ -578,6 +614,13 @@ def observe_run(run_id):
         observed = observe_provider(run, client, authorization)
         events = observe_followup_events(run, client, observed, authorization)
         return finish_observation(run.pk, token, observed, authorization, events=events)
+    except RepositoryOwnerChanged:
+        try:
+            return finish_observation(
+                run.pk, token, authorization=authorization, owner_changed=True
+            )
+        except RunConflict:
+            return None
     except (
         DeliveryError,
         RunConflict,

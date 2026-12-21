@@ -45,6 +45,7 @@ from .configuration import configuration_document
 from .findings import active_findings, dismiss_finding
 from .models import Run
 from .test_review_claims import ReviewClaimFixture
+from .test_support import approve_test_project
 
 
 PATH = "scripts/check.sh"
@@ -381,8 +382,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         )
         self.settings.repository_credential = credential
         self.settings.save(update_fields=["repository_credential"])
-        self.project.publish_reviews = True
-        self.project.save(update_fields=["publish_reviews", "updated_at"])
+        approve_test_project(self.project, self.settings, publish_reviews=True)
 
         repository_url = self.project.repository_url.removesuffix(".git")
         repository = urlsplit(repository_url).path.strip("/")

@@ -1,17 +1,25 @@
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project
+from runner_control.models import RunnerIdentity
+from runner_control.test_support import approve_test_project, provision_test_profile
 
 from .models import QueueItem
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class QueueViewTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         cls.project = Project.objects.create(
             name="Vibearr", repository_url="https://github.com/example/vibearr"
         )
+        profile = provision_test_profile(
+            RunnerIdentity.objects.create(name="queue-view")
+        )
+        approve_test_project(cls.project, profile, publish_prs=True)
 
     def create_item(self, **kwargs):
         return QueueItem.objects.create(project=self.project, **kwargs)

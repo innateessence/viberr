@@ -4,17 +4,23 @@ import hashlib
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
+from projects.access import approved_recipients, runner_choices
 from vibearr_runner.review_contract import blob_sha, review_source
 from vibearr_runner.test_review_contract import review_bundle, reviewer_profile
 from work_queue.github import GitHubAPIError, GitHubResponseTooLarge, github_read
+from work_queue.services import (
+    accept_repository_observation,
+    repository_authority_state,
+)
 from work_queue.test_review_queue import pull
 from work_queue.test_review_sync import raw_pull
 
-from .review_source import verify_review_source
+from .review_source import SOURCE_CHANGED, verify_review_source
 from .services import RunConflict
 from .test_review_claims import ReviewClaimFixture
 
@@ -219,6 +225,84 @@ class ReviewSourceTests(ReviewClaimFixture, TestCase):
                 self.assertEqual(response.status_code, 200, response.content)
                 self.assertFalse(response.json()["eligible"])
                 self.assertFalse(self.run.evidence.exists())
+
+    def test_verified_base_owner_change_revokes_access_without_recording_bundle(self):
+        changed = deepcopy(self.pull)
+        changed["base"]["repo"]["owner"]["id"] += 1
+        original_access_version = self.project.access_version
+        self.stage_provider_reads(last_pull=changed)
+        response = self.request_source()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json(), {"eligible": False, "reason": SOURCE_CHANGED})
+        self.assertFalse(self.run.evidence.exists())
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.runner_approvals, {})
+        self.assertEqual(self.project.access_version, original_access_version + 1)
+        self.assertEqual(self.project.github_repository_id, 99)
+        self.assertIsNone(self.project.github_owner_id)
+        with self.assertRaisesMessage(ValidationError, "Sync this repository"):
+            approved_recipients(runner_choices(self.project), [self.settings.pk])
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.state, "active")
+        self.stage_provider_reads()
+        response = self.request_source()
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertFalse(self.run.evidence.exists())
+        verified = accept_repository_observation(
+            project=self.project,
+            expected=repository_authority_state(self.project),
+            repository={
+                "repository_id": self.project.github_repository_id,
+                "owner_id": changed["base"]["repo"]["owner"]["id"],
+                "repository_url": "https://github.com/verified/transferred.git",
+                "default_branch": "main",
+            },
+        )
+        self.assertEqual(verified.runner_approvals, {})
+        pin = approved_recipients(runner_choices(verified), [self.settings.pk])[
+            str(self.settings.pk)
+        ]
+        self.assertEqual(pin["repository_owner_id"], verified.github_owner_id)
+        self.assertEqual(pin["repository_url"], verified.repository_url)
+
+    def test_fork_owner_change_does_not_revoke_base_repository_access(self):
+        changed = deepcopy(self.pull)
+        changed["head"]["repo"]["owner"]["id"] += 1
+        original_approvals = deepcopy(self.project.runner_approvals)
+        self.stage_provider_reads(last_pull=changed)
+        response = self.request_source()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json(), {"eligible": False, "reason": SOURCE_CHANGED})
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.runner_approvals, original_approvals)
+        self.assertFalse(self.run.evidence.exists())
+
+    def test_superseded_review_observation_cannot_revoke_current_access(self):
+        changed = deepcopy(self.pull)
+        changed["base"]["repo"]["owner"]["id"] += 1
+        original_approvals = deepcopy(self.project.runner_approvals)
+
+        def transfer_after_fresh_import(*args, **kwargs):
+            current = type(self.project).objects.get(pk=self.project.pk)
+            accept_repository_observation(
+                project=current,
+                expected=repository_authority_state(current),
+                repository={
+                    "repository_id": current.github_repository_id,
+                    "owner_id": current.github_owner_id,
+                    "repository_url": current.repository_url,
+                    "default_branch": current.github_default_branch,
+                },
+            )
+            return changed, {}
+
+        self.read.side_effect = transfer_after_fresh_import
+        response = self.request_source()
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("Repository authority changed", response.json()["error"])
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.runner_approvals, original_approvals)
+        self.assertFalse(self.run.evidence.exists())
 
     def test_invalid_diff_and_blob_are_ineligible_without_recording_partial_input(self):
         file = self.bundle["files"][0]

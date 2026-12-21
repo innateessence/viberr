@@ -45,6 +45,40 @@ def processing_configuration(configuration):
     return configuration
 
 
+def verify_project_access(configuration, snapshot):
+    if "access_version" not in snapshot:
+        return
+    from .native_lifecycle import NativeFailure
+
+    project = next(
+        (
+            entry
+            for entry in configuration["projects"]
+            if entry["project_id"] == snapshot["project_id"]
+        ),
+        None,
+    )
+    workflow = (
+        "review"
+        if "review" in snapshot
+        else "analysis" if "analysis" in snapshot else "native"
+    )
+    if (
+        project is None
+        or not project[f"{workflow}_dispatch_available"]
+        or project["access_version"] != snapshot["access_version"]
+        or configuration["runner_configuration_id"]
+        != snapshot["runner_configuration_id"]
+        or (
+            workflow == "native"
+            and project["pr_access_version"] != snapshot["pr_access_version"]
+        )
+    ):
+        raise NativeFailure(
+            "Project access changed or is unavailable; confirm access and retry explicitly."
+        )
+
+
 def budget_edit_only(previous, current):
     if previous.get("schema_version") == current.get("schema_version") == 2:
 
@@ -159,6 +193,9 @@ class Controller:
             return False
         self.check_shutdown()
         configuration = self.client.configuration()
+        verify_project_access(
+            configuration, state["run"]["run"].get("configuration_snapshot", {})
+        )
         if resume:
             self.check_shutdown()
             evidence = state.get("gates", {}).get("checkpoint") or {}

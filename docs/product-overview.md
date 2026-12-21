@@ -10,10 +10,25 @@ Vibearr can work independently within each project's configured permissions.
 ## Three workflows per project
 
 Choose any combination on the project editor, then turn on **Monitored** to
-enable discovery. New projects start with all these switches off. **Pause**
+enable discovery. New projects start in **Observe** with all switches off. **Pause**
 stops discovery and new automatic claims, and the runner checks the pause
 during active work. **Resume** keeps your workflow and publication choices.
-Manual submissions follow their own claim rules.
+Manual submissions can be queued while monitoring is off. An approved managed
+runner claims manual work under the same project access and publication rules.
+
+| Mode | What Vibearr can do |
+| --- | --- |
+| **Observe** | Discover candidates for enabled workflows without model calls or GitHub writes |
+| **Private** | Let approved runners review PRs and analyze the project, and save reports in Vibearr |
+| **Contribute** | Run approved workflows and allow each explicitly enabled GitHub write through its approved publication connection |
+
+Select and confirm the allowed runners in **Projects**. The editor shows which
+accounts can receive source and where approved GitHub writes can go. A changed
+runner identity, model account, Ollama connection or GitHub source credential
+requires fresh confirmation. Enable **Open and maintain Vibearr PRs** to run
+fixes in Contribute. Fixes without current publication permission wait for
+private implementation support. Review and analysis can run with read access.
+Enabling publication only applies to future authorized claims.
 
 | Workflow | Watches | Produces |
 | --- | --- | --- |

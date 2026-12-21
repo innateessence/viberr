@@ -12,7 +12,7 @@ from projects.models import Project
 from .auth import token_digest
 from .models import RunnerIdentity
 from .secrets import secret_document
-from .settings_models import RunnerSettings
+from .test_support import approve_test_project, provision_test_profile
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -24,21 +24,21 @@ class SelectedSecretConcurrencyTests(TransactionTestCase):
         self.credential = Credential(name="Backend", provider="github", kind="token")
         self.credential.set_secret("original-private-secret")
         self.credential.save()
-        saved = RunnerSettings.objects.get(pk=1)
-        saved.implementation_backend = "codex"
-        saved.repository_credential = self.credential
-        saved.save()
+        self.profile = provision_test_profile(self.runner, writer=False)
+        self.profile.repository_credential = self.credential
+        self.profile.save()
         RunnerPreflightGrant.objects.create(
             runner=self.runner, credential=self.credential
         )
-        project = Project.objects.create(
+        self.project = Project.objects.create(
             name="Concurrency", repository_url="https://github.com/example/concurrency"
         )
+        approve_test_project(self.project, self.profile, publish_prs=True)
         self.data = {
             "scope": "preflight",
             "backend": "github",
             "credential_id": self.credential.pk,
-            "project_id": project.pk,
+            "project_id": self.project.pk,
         }
 
     def action(self, function, barrier):
@@ -71,10 +71,11 @@ class SelectedSecretConcurrencyTests(TransactionTestCase):
             rotation = pool.submit(self.action, self.rotate, barrier)
             response = delivery.result(timeout=10)
             rotation.result(timeout=10)
-        pair = response["credential"]["version"], response["material"]["secret"]
-        self.assertIn(
-            pair, [(1, "original-private-secret"), (2, "rotated-private-secret")]
-        )
+        if response is not None:
+            pair = response["credential"]["version"], response["material"]["secret"]
+            self.assertEqual(pair, (1, "original-private-secret"))
+        self.assertIsNone(self.retrieve())
+        approve_test_project(self.project, self.profile, publish_prs=True)
         current = self.retrieve()
         self.assertEqual(current["credential"]["version"], 2)
         self.assertEqual(current["material"]["secret"], "rotated-private-secret")
