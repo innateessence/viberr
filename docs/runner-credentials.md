@@ -98,7 +98,7 @@ can carry their drain safeguard into the account's journal entry. Configuration
 and gate reports show local connection references and budget status. Removing
 preflight permission blocks later allowance reads through the runner API.
 
-A private PR review uses the model account preflight grant and an
+A private PR review uses its resolved model account preflight grant and an
 `implementation` secret scoped to the active review claim. The app uses the
 selected runner issue-read credential to fetch the pinned pull request from
 GitHub. Review code and the runner receive the verified source bundle through

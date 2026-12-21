@@ -236,6 +236,10 @@ def authorize_factory_models(snapshot, project):
         raise RunConflict("Factory enablement changed; retry explicitly.")
     if not frozen_enabled:
         return
+    if not project["route_approved"]["review"]:
+        raise RunConflict(
+            "Required fix review account is unavailable; confirm project access."
+        )
     if (
         private_fix_errors(project)
         if snapshot.get("fix_intent") == "private"

@@ -50,7 +50,7 @@
           {% endif %}
         </td>
         <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Validation</span>{% if run.review.private or run.analysis.private %}—{% else %}{{ run.native_status.validation_status|default:"Not reported" }}<span class="cell-note">Repairs: {{ run.native_status.repair_count|default:0 }}</span>{% endif %}</td>
-        <td class="date-cell" role="cell"><span class="workspace-cell-label" aria-hidden="true">Started</span><time datetime="{{ run.created_at|date:'c' }}">{{ run.created_at|date:"M j, Y" }} {{ run.created_at|date:"H:i T" }}</time><span class="cell-note">{{ run.runner.name }}</span></td>
+        <td class="date-cell" role="cell"><span class="workspace-cell-label" aria-hidden="true">Started</span><time datetime="{{ run.created_at|date:'c' }}">{{ run.created_at|date:"M j, Y" }} {{ run.created_at|date:"H:i T" }}</time><span class="cell-note">{{ run.runner.name }}</span>{% if run.claimed_model.model %}<span class="cell-note">{% include "runner_control/_claimed_model.html" %}</span>{% endif %}</td>
       </tr>{% endfor %}</tbody>
     </table>
   </div>

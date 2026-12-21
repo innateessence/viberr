@@ -27,6 +27,7 @@ from .native_workspace import (
 from .policy import ExecutionPolicy
 from .processes import ProcessTracker, current_execution, current_tracker
 from .recovery import DurableClient, ReconciliationRequired
+from .shared_dispatch import grant_matches, pinned_account, task_route
 from .workspaces import Workspace, WorkspaceError, WorkspaceManager, git
 
 
@@ -223,6 +224,15 @@ class NativeLifecycle:
             if reconciliation or completion:
                 raise ReconciliationRequired(reason) from None
             raise NativeFailure(reason) from None
+        if purpose == "implementation" and "access_version" in self.snapshot:
+            account = pinned_account(
+                task_route(self.snapshot["effective"], "native"),
+                self.snapshot.get("credential_references", []),
+            )
+            if account is None or not grant_matches(grant, account):
+                raise NativeFailure(
+                    "The current grant differs from the frozen task connection."
+                )
         if self.private_fix:
             if purpose == "issue":
                 from .native_github import verified_source_grant

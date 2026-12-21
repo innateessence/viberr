@@ -1,6 +1,19 @@
-from django.test import TestCase
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 
+from django.core.exceptions import ValidationError
+from django.test import TestCase
+from django.urls import reverse
+
+from credentials.models import RunnerPreflightGrant, SubscriptionLogin
+from vibearr_runner.controller import Controller
 from vibearr_runner.factory_routing import AGENT_ROLES, REVIEWERS
+from vibearr_runner.gates import SubscriptionBinding, UsageReading, UsageWindow
+from vibearr_runner.journal import Journal
+from vibearr_runner.recovery import RecoveryCoordinator
+from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
 from work_queue.test_review_queue import pull, reconcile
 
@@ -9,12 +22,13 @@ from .configuration import (
     effective_project_configuration,
     shared_configuration,
 )
+from .deletion import delete_credential
 from .models import Run
 from .native_services import authorize, selected_account
 from .services import RunConflict
-from .settings_models import ProjectRunnerSettings
+from .settings_models import ProjectRunnerSettings, TokenBudget
 from .test_analysis_control import AnalysisFixture
-from .test_support import approve_test_project
+from .test_support import approve_test_project, claim_hints
 
 
 class TaskModelRoutingTests(AnalysisFixture, TestCase):
@@ -134,13 +148,12 @@ class TaskModelRoutingTests(AnalysisFixture, TestCase):
             authorize(run)
         self.assertEqual(self.grant(run, "implementation").status_code, 409)
 
-    def test_disabled_factory_ignores_model_edits_for_legacy_claim(self):
+    def test_disabled_factory_ignores_unrelated_model_edits(self):
         run = self.claim_coding()
         frozen = run.configuration_snapshot["effective"]
         self.assertFalse(frozen["factory"]["enabled"])
-        frozen.pop("review_model")
-        frozen.pop("analysis_model")
-        run.save(update_fields=["configuration_snapshot"])
+        self.assertNotIn("review_model", frozen)
+        self.assertNotIn("analysis_model", frozen)
         self.set_models(review_model="review-model", analysis_model="analysis-model")
         authorize(run)
         self.assert_model_grant(run, "test-model")
@@ -171,3 +184,277 @@ class TaskModelRoutingTests(AnalysisFixture, TestCase):
         self.assertEqual(self.grant(run, "repository").status_code, 400)
         self.set_models(analysis_model="analysis-next")
         self.assertEqual(self.grant(run, "implementation").status_code, 409)
+
+
+class MixedTaskModelRoutingTests(AnalysisFixture, TestCase):
+    def configure_mixed(self, *, review_mode="explicit"):
+        ollama = self.review_credential(
+            "Ollama fixture",
+            "opencode",
+            "connection",
+            '{"provider":"ollama","base_url":"http://ollama.fixture:11434"}',
+        )
+        self.settings.implementation_backend = "opencode"
+        self.settings.implementation_model = "bonsai:2.5"
+        self.settings.implementation_credential = ollama
+        self.settings.review_mode = review_mode
+        self.settings.review_credential = self.login
+        self.settings.review_model = "gpt-6.3-astra"
+        self.settings.save()
+        self.project.fix_issues = self.project.review_prs = True
+        approve_test_project(self.project, self.settings)
+        reconcile(self.project.pk, pull())
+        self.reconcile_scan()
+        RunnerPreflightGrant.objects.create(runner=self.runner, credential=ollama)
+        return ollama
+
+    def exact_preflight(self, item, credential):
+        selection = claim_hints(self.runner, item_id=item.pk)
+        selection.pop("configuration_revision")
+        return self.client.post(
+            reverse("runner_selected_secret"),
+            {
+                **selection,
+                "scope": "preflight",
+                "backend": credential.provider,
+                "credential_id": credential.pk,
+            },
+            content_type="application/json",
+        )
+
+    def test_claim_freezes_only_review_account_and_rejects_wrong_preflight(self):
+        ollama = self.configure_mixed()
+        item = QueueItem.objects.get(project=self.project, source=QueueItem.Source.PULL)
+        self.assertEqual(self.exact_preflight(item, ollama).status_code, 400)
+        allowed = self.exact_preflight(item, self.login)
+        self.assertEqual(allowed.status_code, 200, allowed.content)
+        run = self.claim_review()
+        self.assertEqual(
+            {
+                entry["id"]
+                for entry in run.configuration_snapshot["credential_references"]
+            },
+            {self.login.pk, self.issue.pk},
+        )
+        self.assertEqual(selected_account(run)["model"], "gpt-6.3-astra")
+        ollama.revoke()
+        self.assertEqual(
+            self.grant(run, "implementation").json()["credential"]["id"], self.login.pk
+        )
+        self.settings.review_model = "gpt-6.3-astra-next"
+        self.settings.save(update_fields=["review_model"])
+        self.assertEqual(self.grant(run, "implementation").status_code, 409)
+
+    def test_pending_or_unverified_review_does_not_block_inherited_analysis(self):
+        ollama = self.configure_mixed(review_mode="disabled")
+        self.settings.review_mode = "explicit"
+        self.settings.save(update_fields=["review_mode"])
+        configuration = shared_configuration(self.runner)
+        [project] = configuration["profiles"][0]["projects"]
+        self.assertFalse(project["review_dispatch_available"])
+        self.assertEqual(project["effective"]["review_backend"], "")
+        self.assertNotIn(
+            self.login.pk, {row["id"] for row in configuration["credentials"]}
+        )
+        approve_test_project(self.project, self.settings)
+        SubscriptionLogin.objects.filter(credential_id=self.login.pk).update(
+            account_owner=False
+        )
+        page = self.candidates()
+        self.assertNotIn("review", {row["workflow"] for row in page["items"]})
+        run = self.claim_analysis()
+        self.assertEqual(selected_account(run)["model"], "bonsai:2.5")
+        self.assertEqual(
+            self.grant(run, "implementation").json()["credential"]["id"], ollama.pk
+        )
+
+    def test_review_only_profile_rejects_inheritance_from_disabled_fixes(self):
+        ollama = self.configure_mixed()
+        self.settings.implementation_enabled = False
+        with self.assertRaises(ValidationError) as invalid:
+            self.settings.save()
+        self.assertIn("analysis_mode", invalid.exception.message_dict)
+        self.settings.analysis_mode = "disabled"
+        self.settings.save()
+        approve_test_project(self.project, self.settings)
+        configuration = shared_configuration(self.runner)
+        [project] = configuration["profiles"][0]["projects"]
+        self.assertFalse(project["native_dispatch_available"])
+        self.assertFalse(project["analysis_dispatch_available"])
+        self.assertTrue(project["review_dispatch_available"])
+        self.assertNotIn(ollama.pk, {row["id"] for row in configuration["credentials"]})
+        self.assertEqual(
+            selected_account(self.claim_review())["credential_id"], self.login.pk
+        )
+
+    def test_deleting_builder_keeps_an_owned_explicit_review_authorized(self):
+        ollama = self.configure_mixed()
+        run = self.claim_review()
+        delete_credential(ollama.pk)
+        self.settings.refresh_from_db()
+        self.assertTrue(self.settings.enabled)
+        self.assertFalse(self.settings.paused)
+        self.assertFalse(self.settings.implementation_enabled)
+        self.assertEqual(self.settings.analysis_mode, "disabled")
+        self.assertEqual(self.settings.review_mode, "explicit")
+        self.assertEqual(
+            self.grant(run, "implementation").json()["credential"]["id"], self.login.pk
+        )
+        with self.assertRaises(ValidationError):
+            delete_credential(self.login.pk)
+
+    def test_deleting_builder_preserves_an_approved_project_fix_override(self):
+        ollama = self.configure_mixed()
+        override = self.review_credential(
+            "Project Ollama",
+            "opencode",
+            "connection",
+            '{"provider":"ollama","base_url":"http://project.fixture:11434"}',
+        )
+        ProjectRunnerSettings.objects.create(
+            project=self.project,
+            overrides={
+                "implementation_credential_id": {
+                    "mode": "replace",
+                    "value": override.pk,
+                }
+            },
+        )
+        approve_test_project(self.project, self.settings)
+        delete_credential(ollama.pk)
+        self.settings.refresh_from_db()
+        self.assertTrue(self.settings.enabled)
+        self.assertFalse(self.settings.paused)
+        self.assertTrue(self.settings.implementation_enabled)
+        self.assertIsNone(self.settings.implementation_credential_id)
+        self.assertEqual(self.settings.analysis_mode, "inherit")
+        run = self.claim_analysis()
+        self.assertEqual(selected_account(run)["credential_id"], override.pk)
+
+    def test_deleting_builder_keeps_an_approved_inherited_review_on_override(self):
+        ollama = self.configure_mixed()
+        ProjectRunnerSettings.objects.create(
+            project=self.project,
+            overrides={
+                field: {"mode": "replace", "value": value}
+                for field, value in {
+                    "implementation_backend": "codex",
+                    "implementation_model": "gpt-6.2-sol",
+                    "implementation_credential_id": self.login.pk,
+                }.items()
+            },
+        )
+        self.settings.review_mode = "inherit"
+        self.settings.save(update_fields=["review_mode"])
+        delete_credential(ollama.pk)
+        [project] = shared_configuration(self.runner)["profiles"][0]["projects"]
+        self.assertFalse(project["native_dispatch_available"])
+        self.assertTrue(project["review_dispatch_available"])
+        run = self.claim_review()
+        self.assertEqual(selected_account(run)["credential_id"], self.login.pk)
+
+    def test_required_factory_review_holds_fix_with_different_or_disabled_route(self):
+        self.configure_mixed()
+        ProjectRunnerSettings.objects.create(
+            project=self.project,
+            overrides={"factory": {"mode": "replace", "value": {"enabled": True}}},
+        )
+        fix = enqueue_item(project=self.project, title="Requires builder and review")
+        for mode in ("explicit", "disabled", "inherit"):
+            self.settings.review_mode = mode
+            self.settings.review_model = "" if mode == "inherit" else "gpt-6.3-astra"
+            self.settings.save(update_fields=["review_mode", "review_model"])
+            approve_test_project(self.project, self.settings)
+            self.assertEqual(
+                fix.pk in {row["item_id"] for row in self.candidates()["items"]},
+                mode == "inherit",
+            )
+
+    def test_controller_skips_reserved_review_and_claims_with_ollama_only(self):
+        ollama = self.configure_mixed()
+        self.login.token_budget = TokenBudget.objects.create(
+            name="Review fixture reserve"
+        )
+        self.login.save(update_fields=["token_budget"])
+        review = QueueItem.objects.get(
+            project=self.project, source=QueueItem.Source.PULL
+        )
+        QueueItem.objects.filter(pk=review.pk).update(priority=QueueItem.Priority.HIGH)
+        fix = enqueue_item(project=self.project, title="Can run on Ollama")
+
+        class MachineClient:
+            def request(inner, method, path, payload=None, query=None):
+                response = (
+                    self.client.get(path, query or {})
+                    if method == "GET"
+                    else self.client.post(
+                        path, payload, content_type="application/json"
+                    )
+                )
+                self.assertEqual(response.status_code, 200, response.content)
+                return response.json()
+
+            def configuration(inner):
+                return inner.request("GET", reverse("runner_configuration"))
+
+            def gate_report(inner, report):
+                return inner.request(
+                    "POST", "/api/v1/runner/gates/report/", {"report": report}
+                )
+
+        adapter = Mock()
+        adapter.bind.return_value = SubscriptionBinding(
+            "fixture-subscription", (self.login.pk,)
+        )
+        adapter.read_usage.side_effect = lambda account, now, **_: UsageReading(
+            True,
+            (
+                UsageWindow("weekly", 10, now, now + timedelta(hours=30)),
+                UsageWindow("five_hour", 80, now, now + timedelta(hours=3)),
+            ),
+        )
+        backends = Mock()
+        backends.usage_adapters.side_effect = lambda accounts: {
+            (account["backend"], account["credential_id"]): adapter
+            for account in accounts
+            if account["credential_id"] == self.login.pk
+        }
+        client = MachineClient()
+        lifecycle = Mock()
+        lifecycle.candidate_mode.return_value = False
+        lifecycle.claim_ready.return_value = True
+
+        def check_selected_route(profile, state, *, dispatch_checkpoint, selection):
+            self.assertEqual(selection.account["credential_id"], ollama.pk)
+            self.assertEqual(selection.account["model"], "bonsai:2.5")
+            grant = client.request(
+                "POST",
+                reverse("runner_selected_secret"),
+                {
+                    "scope": "preflight",
+                    "backend": "opencode",
+                    "credential_id": ollama.pk,
+                    **selection.grant_data(),
+                },
+            )
+            self.assertEqual(grant["credential"]["id"], ollama.pk)
+            return dispatch_checkpoint(selected_accounts=[selection.account])
+
+        lifecycle.ready.side_effect = check_selected_route
+        with TemporaryDirectory() as directory, Journal(Path(directory)) as journal:
+            controller = Controller(client, journal, backends=backends)
+            recovery = RecoveryCoordinator(client, journal, controller.gates)
+            self.assertEqual(
+                controller.select_shared_task(
+                    journal.load(), client.configuration(), lifecycle, recovery
+                ),
+                "claimed",
+            )
+        run = Run.objects.get(state=Run.State.ACTIVE)
+        self.assertEqual(run.item_id, fix.pk)
+        self.assertEqual(
+            {row["id"] for row in run.configuration_snapshot["credential_references"]},
+            {ollama.pk, self.issue.pk},
+        )
+        review.refresh_from_db()
+        self.assertEqual(review.status, QueueItem.Status.QUEUED)

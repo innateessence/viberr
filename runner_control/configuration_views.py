@@ -10,6 +10,7 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 
 from vibearr_runner.policy import PolicyError
 from credentials.connection_scopes import ollama_model_choices
+from projects.models import ProjectMode
 
 from .configuration import configuration_for_settings, runner_settings
 from .configuration_order import assign_runner_profile, update_runner_order
@@ -38,6 +39,63 @@ def window_labels(saved):
         days = ", ".join(weekdays[day] for day in window["days"])
         labels.append(f'{days} · {window["start"]}–{window["end"]}')
     return labels
+
+
+def project_workflows(configuration):
+    defaults = configuration["global"]
+    workflows = (
+        (
+            "Fix issues",
+            "native",
+            "implementation",
+            "errors",
+            not defaults.get("implementation_enabled"),
+        ),
+        (
+            "Review PRs",
+            "review",
+            "review",
+            "review_errors",
+            defaults.get("review_mode") == "disabled",
+        ),
+        (
+            "Analyze project",
+            "analysis",
+            "analysis",
+            "analysis_errors",
+            defaults.get("analysis_mode") == "disabled",
+        ),
+    )
+    for project in configuration["projects"]:
+        rows = []
+        for label, workflow, stage, error_key, disabled in workflows:
+            errors = project[error_key]
+            detail = []
+            if disabled:
+                status = "Disabled on this runner"
+            elif errors:
+                status = "Missing configuration"
+                detail = list(dict.fromkeys(error["message"] for error in errors))
+            elif project[f"{workflow}_dispatch_available"]:
+                status = "Configured"
+            else:
+                status = "Unavailable"
+                show_shared_reason = (
+                    stage == "implementation"
+                    or not project["access_approved"]
+                    or project["mode"] == ProjectMode.OBSERVE
+                )
+                reason = project["access_wait_reason"] if show_shared_reason else ""
+                if not reason and not project["route_approved"][stage]:
+                    reason = "Confirm source access in Projects."
+                if reason:
+                    detail = [reason]
+            rows.append({"label": label, "status": status, "detail": detail})
+        yield {
+            "id": project["project_id"],
+            "name": project["project_name"],
+            "workflows": rows,
+        }
 
 
 @never_cache
@@ -186,7 +244,10 @@ def edit(request, settings_id=None):
     )
     data = request.POST if request.method == "POST" else None
     show_upgrade_notice = saved.pk is not None and not saved.enabled
-    form = RunnerSettingsForm(data, instance=saved, prefix="runner")
+    ollama_models, ollama_catalog_hidden = ollama_model_choices(request.session)
+    form = RunnerSettingsForm(
+        data, instance=saved, prefix="runner", ollama_models=ollama_models
+    )
     if request.method == "POST" and form.is_valid():
         try:
             saved = form.save(commit=False)
@@ -211,14 +272,15 @@ def edit(request, settings_id=None):
                 "runner_form_unavailable": INVALID_EXECUTION_POLICY,
             },
         )
-    ollama_models, ollama_catalog_hidden = ollama_model_choices(request.session)
     context = {
         "settings_id": saved.pk,
         "ollama_models": ollama_models,
         "ollama_catalog_hidden": ollama_catalog_hidden,
         "runner_form": form,
         "runner_form_unavailable": form_presentation_error(form, configuration),
-        "runner_configuration": present_configuration(configuration),
+        "project_workflows": list(
+            project_workflows(present_configuration(configuration))
+        ),
         "show_upgrade_notice": show_upgrade_notice,
     }
     response = render(request, "runner_control/configuration_edit.html", context)

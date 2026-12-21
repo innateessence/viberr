@@ -29,7 +29,19 @@ from .issue_filing import publish_issue
 from .recovery import RecoveryCoordinator, ReconciliationRequired, verify_claim_identity
 from .lifecycle import Lifecycle
 from .review_feedback import REQUEST_TIMEOUT as FEEDBACK_TIMEOUT, publish_review
-from .shared_dispatch import TaskSelection, candidate_page, id_order, profile_documents
+from .shared_dispatch import (
+    TaskSelection,
+    candidate_page,
+    factory_enabled,
+    factory_review_available,
+    id_order,
+    pinned_account,
+    profile_documents,
+    task_available,
+    task_project,
+    task_route,
+    workflow_of_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,26 +69,26 @@ def verify_project_access(configuration, snapshot):
         return
     from .native_lifecycle import NativeFailure
 
-    project = next(
-        (
-            entry
-            for entry in configuration["projects"]
-            if entry["project_id"] == snapshot["project_id"]
-        ),
-        None,
-    )
-    workflow = (
-        "review"
-        if "review" in snapshot
-        else "analysis" if "analysis" in snapshot else "native"
+    project = task_project(configuration, snapshot["project_id"])
+    workflow = workflow_of_snapshot(snapshot)
+    account = pinned_account(
+        task_route(snapshot["effective"], "native"), snapshot["credential_references"]
     )
     private = workflow == "native" and snapshot.get("fix_intent") == "private"
     if (
         project is None
-        or not (private or project[f"{workflow}_dispatch_available"])
+        or account is None
+        or pinned_account(
+            task_route(project["effective"], workflow), configuration["credentials"]
+        )
+        != account
+        or not (private or task_available(project, workflow))
+        or workflow == "native"
+        and factory_enabled(snapshot["effective"])
+        and not factory_review_available(project)
         or private
         and (
-            not project["access_approved"]
+            project.get("route_approved", {}).get("implementation") is not True
             or project["mode"] == "observe"
             or (project["review_prs"] or project["analyze_project"])
             and not project["fix_issues"]
@@ -223,6 +235,7 @@ class Controller:
                 and not (active_prompt and budget_edit_only(configuration, current))
             ):
                 return False
+            verify_project_access(current, snapshot)
             configuration = current
         self.check_shutdown()
         if active_prompt:
@@ -384,19 +397,29 @@ class Controller:
         self, state, selection, accounts, *, active_prompt=False, verify_authority=None
     ):
         self.check_shutdown()
-        if selection is None or drain_requested(self.journal.directory) is not None:
+        if (
+            not accounts
+            or any(
+                account_key(account) != account_key(selection.account)
+                or account.get(
+                    "credential_version", selection.account["credential_version"]
+                )
+                != selection.account["credential_version"]
+                for account in accounts
+            )
+            or drain_requested(self.journal.directory) is not None
+        ):
             return None
         configuration = self.client.configuration()
         profiles = profile_documents(configuration)
         profile = profiles.get(selection.profile_id)
         if (
             configuration["revision"] != selection.configuration_revision
-            or profile is None
-            or profile["revision"] != selection.profile_revision
+            or not selection.matches_profile(profile)
             or not self.profile_open(profile)
         ):
             return None
-        decision = self.gate(profile, state, selected_accounts=accounts)
+        decision = self.gate(profile, state, selected_accounts=[selection.account])
         if not (decision.permits_active_prompt if active_prompt else decision.allowed):
             return None
         if verify_authority is not None:
@@ -433,9 +456,9 @@ class Controller:
         profiles = profile_documents(configuration)
         profile = profiles.get(selection.profile_id) if selection is not None else None
         if (
-            profile is None
+            selection is None
             or configuration["revision"] != selection.configuration_revision
-            or profile["revision"] != selection.profile_revision
+            or not selection.matches_profile(profile)
             or state.get("run")
             or drain_requested(self.journal.directory) is not None
         ):
@@ -522,20 +545,17 @@ class Controller:
                         if identity not in open_profiles:
                             continue
                         profile = profiles[identity]
-                        project = next(
-                            (
-                                entry
-                                for entry in profile["projects"]
-                                if entry["project_id"] == item["project_id"]
-                            ),
-                            None,
-                        )
+                        project = task_project(profile, item["project_id"])
                         if project is None:
                             raise InvalidResponse(
                                 "Candidate project is missing from its approved profile."
                             )
-                        account = effective_account(project["effective"])
-                        if account is None:
+                        workflow = item["workflow"]
+                        account = pinned_account(
+                            task_route(project["effective"], workflow),
+                            profile["credentials"],
+                        )
+                        if account is None or not task_available(project, workflow):
                             continue
                         key = identity, account_key(account)
                         decision = decisions.get(key)
@@ -550,13 +570,14 @@ class Controller:
                         selection = TaskSelection(
                             item["item_id"],
                             item["project_id"],
-                            item["workflow"],
+                            workflow,
                             identity,
                             profile["revision"],
                             configuration["revision"],
                             selection_revision,
                             manual_only,
                             after,
+                            account,
                         )
                         result = self.try_shared_task(
                             state,
@@ -564,7 +585,6 @@ class Controller:
                             recovery,
                             profile,
                             selection,
-                            account,
                             drain,
                         )
                         if result is not None:
@@ -592,22 +612,15 @@ class Controller:
             for reading in decision.readings
         )
 
-    def try_shared_task(
-        self, state, lifecycle, recovery, profile, selection, account, drain
-    ):
+    def try_shared_task(self, state, lifecycle, recovery, profile, selection, drain):
         def checkpoint(
             *, active_prompt=False, verify_authority=None, selected_accounts=None
         ):
-            if not selected_accounts or any(
-                account_key(value) != account_key(account)
-                for value in selected_accounts
-            ):
-                return False
             return (
                 self.shared_checkpoint(
                     state,
                     selection,
-                    [account],
+                    selected_accounts,
                     active_prompt=active_prompt,
                     verify_authority=verify_authority,
                 )
@@ -620,12 +633,12 @@ class Controller:
             return "preflight_pending" if self.pending_preflight(state) else None
         if self.pending_preflight(state):
             raise JournalError("Authentication still owns the execution slot.")
-        decision = self.shared_checkpoint(state, selection, [account])
+        decision = self.shared_checkpoint(state, selection, [selection.account])
         if decision is None or self.draining(decision) != drain:
             return "wait"
         run_id = str(uuid4())
         try:
-            self.gates.prepare_claim(state, run_id, decision)
+            self.gates.prepare_claim(state, run_id, decision, selection=selection)
         except CheckpointExpired:
             return "wait"
         payload = {"run_id": run_id, **selection.claim_data(), "drain": drain}

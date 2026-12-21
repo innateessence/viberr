@@ -12,7 +12,7 @@ class ConfigurationPageClientTests(ServerCase):
 
     def setUp(self):
         super().setUp()
-        content = json.dumps({"profiles": [], "schema_version": 3}).encode()
+        content = json.dumps({"profiles": [], "schema_version": 4}).encode()
         revision = sha256(content).hexdigest()
         self.first_page = {
             "revision": revision,

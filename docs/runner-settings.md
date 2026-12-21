@@ -1,8 +1,8 @@
 # Code runner configuration
 
 Open **Configuration → Code Runners** to add or manage named profiles. Each
-profile selects a reusable schedule, processing controls, a provider connection,
-models and retention. The Docker runner uses these profiles to work through one
+profile selects a reusable schedule, processing controls, a connection and model
+for each workflow, and retention. The Docker runner uses these profiles to work through one
 shared queue, one task at a time. Issue discovery uses its own connection and
 interval in **Settings** and follows its own schedule.
 The shared runner checks the queue at the shortest polling interval among
@@ -39,21 +39,35 @@ on [desktop](screenshots/shared-10/editor-desktop.png) and [mobile](screenshots/
 
 ## Models and schedules
 
-Choose **Implementation model**, **Review model** and **Analysis model** in the
-code runner editor. For example, select `gpt-6.2-sol` for implementation and
-`gpt-6.3-astra` for both review and analysis. The dropdowns list examples for
-the selected provider. Select **Enter a custom model ID** to use another model.
-All three use the same provider, account and schedule. The subscription’s connection
-supplies its token budget. See the
-editor on [desktop](screenshots/runner-settings/task-models-desktop.png) or
-[mobile](screenshots/runner-settings/task-models-mobile.png).
+In **Task models**, choose a connection and model for **Fix issues**, **Review PRs**
+and **Analyze project**. Select **Disabled** to skip a workflow on that runner.
+Review and analysis can choose **Same as fixes** to use the project’s effective fix
+connection and model. To use a different model on the inherited connection, choose
+it in that row. The model override follows the fixes provider and applies when the
+project uses a compatible provider. A row that inherits from fixes requires fixes to
+be enabled on the profile.
 
-Choose **Use implementation model** to let review or analysis inherit the
-project's effective implementation model independently. A project that selects
-a different provider uses its effective implementation model for both tasks.
-**Review model** applies to incoming pull requests and sets the default for
-reviewers and the decision role when a project has [factory execution](factory-routing.md)
-enabled. Explicit factory role models take precedence.
+For example, choose an Ollama connection for fixes, a Codex subscription for PR
+reviews and **Same as fixes** for analysis. For all-Codex work, select one
+connection, `gpt-6.2-sol` for fixes and `gpt-6.3-astra` for review and analysis.
+The suggested models depend on the selected connection. Select **Enter a custom
+model ID** to use another installed or accessible model. Explore the editor on
+[desktop](screenshots/shared-11/task-models-desktop.png) and
+[mobile](screenshots/shared-11/task-models-mobile.png).
+
+Each workflow uses the profile’s schedule. A subscription’s connection supplies
+its token budget. In **Projects**, review the provider, connection and model for
+each workflow before confirming source access. Changing the recipient can require
+new approval. An unverified login appears with a warning and cannot receive source.
+Open **History** to see the connection and model pinned to an attempt. See project access review on
+[desktop](screenshots/shared-11/project-access-desktop.png) and
+[mobile](screenshots/shared-11/project-access-mobile.png).
+
+The runner’s **Review PRs** row supplies the default review and decision model for
+fixes that require [factory roles](factory-routing.md). Compatible factory role
+model overrides take precedence. Required reviewer and decision roles hold a fix
+when the review row is disabled or uses a different connection. The project’s
+**Review PRs** switch controls incoming pull requests.
 
 The runner checks model access only for eligible work, and the check can use tokens.
 A valid result is shared across task types that use the same model and account on
@@ -128,7 +142,7 @@ The upgrade carries a runner’s saved policy to its subscription when the assig
 is unambiguous. When old runners assigned different policies to the same subscription,
 open its connection and save a budget selection to resume processing.
 Keep the app and runner images on matching releases. Shared runner configuration
-uses schema version 3. Claim snapshots retain version 1.
+uses schema version 4. Claim snapshots retain version 1.
 See the [budget list](screenshots/shared-07/token-budgets-desktop.png) and
 [mobile editor](screenshots/shared-07/token-budget-edit-mobile.png).
 
@@ -181,7 +195,7 @@ Changing the recipe invalidates preflight for future claims and prevents further
 execution or publication under an incompatible active policy.
 
 **Review PRs** can run on monitored repositories with **No supported checks**.
-Private reviews use the resolved review model, the effective provider account,
+Private reviews use the connection and model resolved for PR reviews,
 and the issue-read GitHub connection. The app fetches the pinned pull request
 revision and gives the qualified read-only reviewer a bounded file containing the
 diff and relevant source. The worker disables the reviewer's tools. Reviews

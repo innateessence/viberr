@@ -1,14 +1,20 @@
+import json
+
 from cryptography.fernet import Fernet
 from django.core.exceptions import ValidationError
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from credentials.models import Credential
+from projects.models import Project
 
-from .settings_models import RunnerSettings
+from .models import RunnerIdentity
+from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .test_multiple_runners import form_data
+from .test_support import approve_test_project, verify_fixture_subscription
 
 
 class TaskModelMigrationTests(TransactionTestCase):
@@ -155,24 +161,189 @@ class CodingRunnerTaskModelsViewTests(TestCase):
         ):
             self.assertContains(response, f'value="{example}" data-backend="{backend}"')
         self.assertNotContains(response, 'data-backend="opencode"')
-        for field in ("implementation_model", "review_model", "analysis_model"):
+        for route in ("implementation", "review", "analysis"):
+            field = f"{route}_model"
             with self.subTest(field=field):
                 self.assertContains(response, f'name="runner-{field}"', count=1)
                 self.assertContains(
-                    response, f'aria-describedby="id_runner-{field}_helptext"'
+                    response, f'name="runner-{route}_credential"', count=1
                 )
-                self.assertContains(response, f'id="id_runner-{field}_helptext"')
-        self.assertContains(response, 'list="runner-claude-models"', count=3)
-        self.assertContains(
-            response, 'data-model-blank="Use implementation model"', count=2
-        )
+        self.assertNotContains(response, 'name="runner-implementation_backend"')
+        self.assertContains(response, ">Same as fixes</option>", count=2)
+        self.assertContains(response, ">Disabled</option>", count=3)
         self.assertContains(
             response,
             "Execution requires a qualified worker and a verified account connection.",
         )
-        self.assertContains(
-            response, "Leave blank to use the implementation model.", count=2
+
+    def browser_data(self, **changes):
+        data = form_data(self.saved, **changes)
+        for field in (
+            "implementation_enabled",
+            "implementation_backend",
+            "review_mode",
+            "analysis_mode",
+        ):
+            data.pop(f"runner-{field}")
+        return data
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    def test_mixed_routes_infer_provider_from_connection_and_save_with_no_script(self):
+        local = Credential(name="Home", provider="opencode", kind="connection")
+        local.set_secret(
+            json.dumps({"provider": "ollama", "base_url": "http://192.0.2.4:11434"})
         )
+        local.save()
+        codex = Credential(name="Personal", provider="codex", kind="login")
+        codex.set_secret("managed-subscription-login")
+        codex.save()
+        data = self.browser_data(
+            implementation_credential=local.pk,
+            implementation_model="qwen3-coder:30b",
+            review_credential=codex.pk,
+            review_model="gpt-6.3-astra",
+            analysis_credential="inherit",
+            analysis_model="",
+        )
+        self.assertRedirects(self.client.post(self.url, data), self.url)
+        self.saved.refresh_from_db()
+        self.assertEqual(self.saved.implementation_backend, "opencode")
+        self.assertEqual(self.saved.review_mode, "explicit")
+        self.assertEqual(self.saved.review_credential, codex)
+        self.assertEqual(self.saved.review_model, "gpt-6.3-astra")
+        self.assertEqual(self.saved.analysis_mode, "inherit")
+        self.assertIsNone(self.saved.analysis_credential)
+
+        data["runner-implementation_credential"] = "disabled"
+        response = self.client.post(self.url, data)
+        self.assertContains(response, "Enable fixes or choose a connection.")
+        self.saved.refresh_from_db()
+        self.assertTrue(self.saved.implementation_enabled)
+
+        data["runner-analysis_credential"] = "disabled"
+        self.assertRedirects(self.client.post(self.url, data), self.url)
+        self.saved.refresh_from_db()
+        self.assertFalse(self.saved.implementation_enabled)
+        self.assertEqual(self.saved.analysis_mode, "disabled")
+        self.assertEqual(self.saved.review_credential, codex)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    def test_explicit_routes_require_compatible_model_and_provider_connection(self):
+        github = Credential(name="GitHub", provider="github", kind="token")
+        github.set_secret("synthetic-github-token")
+        github.save()
+        codex = Credential(name="Personal", provider="codex", kind="login")
+        codex.set_secret("managed-subscription-login")
+        codex.save()
+        for account, model, field in (
+            (github, "gpt-6.3-astra", "review_credential"),
+            (codex, "claude-sonnet-5-5", "review_model"),
+            (codex, "", "review_model"),
+        ):
+            with self.subTest(account=account, model=model):
+                response = self.client.post(
+                    self.url,
+                    self.browser_data(review_credential=account.pk, review_model=model),
+                )
+                self.assertIn(field, response.context["runner_form"].errors)
+        self.saved.refresh_from_db()
+        self.assertEqual(self.saved.review_mode, "inherit")
+        self.assertIsNone(self.saved.review_credential)
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    def test_blank_connection_cannot_replace_saved_or_revoked_account(self):
+        account = Credential(name="Personal", provider="codex", kind="login")
+        account.set_secret("managed-subscription-login")
+        account.save()
+        self.saved.implementation_credential = account
+        self.saved.review_credential = account
+        self.saved.review_mode = "explicit"
+        self.saved.review_model = "gpt-6.3-astra"
+        self.saved.save()
+        Credential.objects.filter(pk=account.pk).update(revoked_at=timezone.now())
+        response = self.client.post(
+            self.url,
+            self.browser_data(implementation_credential="", review_credential=""),
+        )
+        self.assertContains(response, "Choose a connection or select Disabled.")
+        self.assertContains(response, "Choose a connection, Same as fixes or Disabled.")
+        self.saved.refresh_from_db()
+        self.assertEqual(self.saved.implementation_credential, account)
+        self.assertEqual(self.saved.review_credential, account)
+
+    def access_fixture(self):
+        account = Credential(name="Personal", provider="codex", kind="login")
+        account.set_secret("managed-subscription-login")
+        account.save()
+        verify_fixture_subscription(account)
+        source = Credential(name="Repository reader", provider="github", kind="token")
+        source.set_secret("synthetic-repository-token")
+        source.save()
+        self.saved.identity = RunnerIdentity.objects.create(name="Editor fixture")
+        self.saved.issue_credential = source
+        project = Project.objects.create(
+            name="Archive Tools",
+            repository_url="https://github.com/example/archive-tools",
+            monitored=True,
+            review_prs=True,
+            github_repository_id=17,
+            github_owner_id=23,
+        )
+        return project, account
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    def test_inherited_routes_can_resolve_blank_defaults_through_project_overrides(
+        self,
+    ):
+        project, account = self.access_fixture()
+        self.saved.implementation_backend = ""
+        self.saved.implementation_model = ""
+        self.saved.save()
+        ProjectRunnerSettings.objects.create(
+            project=project,
+            overrides={
+                "implementation_backend": {"mode": "replace", "value": "codex"},
+                "implementation_credential_id": {
+                    "mode": "replace",
+                    "value": account.pk,
+                },
+                "implementation_model": {"mode": "replace", "value": "gpt-6.2-sol"},
+            },
+        )
+        approve_test_project(project, self.saved)
+        data = self.browser_data(
+            implementation_credential="", implementation_model="", enabled="on"
+        )
+        self.assertRedirects(self.client.post(self.url, data), self.url)
+        self.saved.refresh_from_db()
+        self.assertTrue(self.saved.enabled)
+        self.assertIsNone(self.saved.implementation_credential)
+        self.assertEqual(self.saved.review_mode, "inherit")
+        preview = self.client.get(self.url).context["project_workflows"][0]["workflows"]
+        self.assertEqual(preview[1]["status"], "Configured")
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    def test_review_only_profile_preview_shows_workflow_states_independently(self):
+        project, account = self.access_fixture()
+        self.saved.implementation_enabled = False
+        self.saved.review_mode = "explicit"
+        self.saved.review_credential = account
+        self.saved.review_model = "gpt-6.3-astra"
+        self.saved.analysis_mode = "disabled"
+        self.saved.save()
+        approve_test_project(project, self.saved)
+        response = self.client.get(self.url)
+        preview = response.context["project_workflows"][0]["workflows"]
+        self.assertEqual(
+            [(row["label"], row["status"]) for row in preview],
+            [
+                ("Fix issues", "Disabled on this runner"),
+                ("Review PRs", "Configured"),
+                ("Analyze project", "Disabled on this runner"),
+            ],
+        )
+        self.assertContains(response, "Disabled on this runner", count=2)
+        self.assertContains(response, "Configured")
 
     def test_disabled_runner_can_save_distinct_task_models(self):
         response = self.client.post(

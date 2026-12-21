@@ -1,0 +1,10 @@
+<fieldset class="task-model-row" data-route>
+  <legend>{{ title }}</legend>
+  <div class="task-model-fields">
+    {% include "runner_control/_field.html" with field=connection %}
+    <div class="task-model-value">
+      {% include "runner_control/_field.html" with field=model %}
+      <noscript><p class="field-hint">Enter a model ID.{% if connection.name != 'implementation_credential' %} With Same as fixes selected, leave blank to use the fixes model.{% endif %}</p></noscript>
+    </div>
+  </div>
+</fieldset>

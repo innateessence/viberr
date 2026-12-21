@@ -385,6 +385,8 @@ def project_presentation_configuration(configuration):
     )
     for selected in RunnerSettings.objects.values_list(
         "implementation_credential_id",
+        "review_credential_id",
+        "analysis_credential_id",
         "issue_credential_id",
         "repository_credential_id",
     ):
@@ -645,6 +647,43 @@ def present_analysis_finding(finding, verified, identity):
 
 
 @sensitive_variables()
+def claimed_model(run):
+    snapshot = run.configuration_snapshot
+    effective = snapshot.get("effective", {})
+    if not isinstance(effective, dict):
+        return {}
+    model = effective.get("implementation_model")
+    backend = effective.get("implementation_backend")
+    if not isinstance(model, str) or not model or not isinstance(backend, str):
+        return {}
+    provider = (
+        "Ollama"
+        if backend == Credential.Provider.OPENCODE
+        else dict(Credential.Provider.choices).get(backend, "")
+    )
+    references = snapshot.get("credential_references", [])
+    credential = effective.get("implementation_credential_id")
+    account = (
+        next(
+            (
+                entry.get("name", "")
+                for entry in references
+                if isinstance(entry, dict)
+                and entry.get("id") == credential
+                and entry.get("provider") == backend
+            ),
+            "",
+        )
+        if isinstance(references, list) and type(credential) is int
+        else ""
+    )
+    return {
+        "model": model,
+        "provider": provider,
+        "account": account if isinstance(account, str) else "",
+    }
+
+
 def present_analysis_run(run):
     safe = copy(run)
     safe.item = copy(run.item)
@@ -676,10 +715,12 @@ def present_analysis_run(run):
                 "error_summary": run.error_summary,
                 "finding": shown,
                 "filing": filing,
+                "claimed_model": claimed_model(run),
             },
         )
     safe.analysis = view if view is not None else {}
     safe.analysis["private"] = True
+    safe.claimed_model = safe.analysis.get("claimed_model", {})
     safe.analysis["filing"] = safe_analysis_filing(filing, safe.analysis.get("filing"))
     finding_view = safe.analysis.get("finding")
     safe.analysis["report_available"] = (
@@ -841,10 +882,12 @@ def present_review_run(run):
             "wait_reason": run.wait_reason,
             "error_summary": run.error_summary,
             "report": report,
+            "claimed_model": claimed_model(run),
         },
     )
     safe.review = view if view is not None else {}
     safe.review["private"] = True
+    safe.claimed_model = safe.review.get("claimed_model", {})
     if safe.review.get("url") != identity["url"]:
         safe.review["url"] = ""
     safe.runner.name = safe.review.get("runner_name", "Runner")
@@ -888,9 +931,11 @@ def present_run(run):
         getattr(run, "_factory_documents", []),
         getattr(run, "_publication_observation", None),
         getattr(run, "_factory_authority", {}),
+        claimed_model(run),
     ]
     data, error = present_payload(run, payload)
     safe.presentation_error = error
+    safe.claimed_model = data[-1] if data is not None else {}
     for index, field in enumerate(fields, 1):
         empty = {} if field == "native_status" else ""
         setattr(safe, field, data[index] if data is not None else empty)

@@ -500,14 +500,19 @@ class NativeFollowupTests(unittest.TestCase):
             access_version=4,
             pr_access_version=2,
         )
+        credentials = [{"id": 1, "provider": "codex", "secret_version": 2}]
+        snapshot["credential_references"] = credentials
         usage.configuration.update(
             runner_configuration_id=1,
+            credentials=credentials,
             projects=[
                 {
                     "project_id": 1,
                     "access_version": 4,
                     "pr_access_version": 2,
                     "native_dispatch_available": True,
+                    "route_approved": {"implementation": True},
+                    "effective": deepcopy(snapshot["effective"]),
                 }
             ],
         )

@@ -858,7 +858,12 @@ class GateEvaluator:
         return active
 
     def prepare_claim(
-        self, state: dict[str, Any], run_id: str, decision: GateDecision
+        self,
+        state: dict[str, Any],
+        run_id: str,
+        decision: GateDecision,
+        *,
+        selection=None,
     ) -> None:
         if (
             not decision.allowed
@@ -882,6 +887,8 @@ class GateEvaluator:
             "accounts": list(decision.accounts),
             "configuration_revision": decision.configuration_revision,
         }
+        if selection is not None:
+            gate["pending_claim"]["selection"] = selection.data()
         self.journal.save(state)
 
     def record_claim(

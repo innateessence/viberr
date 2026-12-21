@@ -215,7 +215,29 @@ def import_access():
 
 
 def display_runner(choice):
-    backend = choice.get("backend") or (choice["recipient"] or {}).get("backend", "")
+    providers = dict(Credential.Provider.choices) | {
+        Credential.Provider.OPENCODE: "Ollama"
+    }
+    routes = []
+    for key, label in (
+        ("fix", "Fix issues"),
+        ("review", "Review PRs"),
+        ("analysis", "Analyze project"),
+    ):
+        route = choice["routes"][key]
+        routes.append(
+            {
+                "key": key,
+                "label": label,
+                "provider": providers.get(route["backend"], ""),
+                "account_name": route["account_name"],
+                "model": route["model"],
+                "disabled": route["mode"] == "disabled",
+                "approved": route["approved"],
+                "available": bool(route["recipient"]),
+                "subscription_unverified": route["subscription_unverified"],
+            }
+        )
     role_models = [
         {"label": role.replace("_", " ").capitalize(), "model": model}
         for role, model in choice["models"].items()
@@ -226,32 +248,36 @@ def display_runner(choice):
         for key in (
             "id",
             "name",
-            "identity_name",
-            "account_name",
-            "models",
             "source_name",
             "publication_name",
             "enabled",
             "paused",
         )
     } | {
-        "provider": dict(Credential.Provider.choices).get(backend, ""),
+        "routes": routes,
         "role_models": role_models,
     }
 
 
 def review_runner(choice, previous):
     display = display_runner(choice)
-    recipient = choice["recipient"]
-    if recipient["backend"] == Credential.Provider.OPENCODE:
-        approved = previous.runner_approvals.get(str(choice["id"]), {})
-        revision = recipient["connection_version"]
-        display["connection_revision"] = revision
-        display["connection_changed"] = (
-            approved.get("backend") == Credential.Provider.OPENCODE
-            and approved.get("credential_id") == recipient["credential_id"]
-            and approved.get("connection_version") != revision
+    approved = previous.runner_approvals.get(str(choice["id"]), {})
+    for shown in display["routes"]:
+        recipient = choice["routes"][shown["key"]].get("recipient") or {}
+        if recipient.get("backend") != Credential.Provider.OPENCODE:
+            continue
+        stage = "implementation" if shown["key"] == "fix" else shown["key"]
+        previous_route = (
+            approved["routes"].get(stage, {}) if "routes" in approved else approved
         )
+        revision = recipient["connection_version"]
+        shown["connection_revision"] = revision
+        if (
+            previous_route.get("backend") == Credential.Provider.OPENCODE
+            and previous_route.get("credential_id") == recipient["credential_id"]
+            and previous_route.get("connection_version") != revision
+        ):
+            display["connection_changed"] = True
     return display
 
 
@@ -264,7 +290,8 @@ def access_options(form, project):
             "publication_approved": publication_approved(project, choice),
             "previously_allowed": str(choice["id"]) in project.runner_approvals,
             "repository_unverified": choice["repository_unverified"],
-            "subscription_unverified": choice["subscription_unverified"],
+            "subscription_unverified": choice["subscription_unverified"]
+            and not choice["recipient"],
             "available": bool(choice["recipient"]),
         }
         for choice in choices
@@ -314,6 +341,7 @@ def save_project_access(form, runner_form, previous, choices, edit_version=""):
         str(row["id"]) in selected
         and not row["repository_unverified"]
         and row["subscription_unverified"]
+        and not row["recipient"]
         for row in resolved
     ):
         form.add_error(

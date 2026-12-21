@@ -75,6 +75,32 @@ class ReviewHistoryTests(TestCase):
     def detail(self, run):
         return self.client.get(reverse("runner_plan_detail", args=[run.pk]))
 
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_history_shows_the_frozen_review_connection_and_model(self):
+        from credentials.models import Credential
+
+        account = Credential(name="Renamed reviewer", provider="codex", kind="login")
+        account.set_secret("managed-subscription-login")
+        account.save()
+        run = self.review_run()
+        run.configuration_snapshot.update(
+            effective={
+                "implementation_backend": "codex",
+                "implementation_credential_id": account.pk,
+                "implementation_model": "gpt-6.3-astra",
+            },
+            credential_references=[
+                {"id": account.pk, "provider": "codex", "name": "Personal review"}
+            ],
+        )
+        run.save(update_fields=["configuration_snapshot"])
+        for response in (
+            self.client.get(reverse("runner_plan_history")),
+            self.detail(run),
+        ):
+            self.assertContains(response, "Codex · Personal review · gpt-6.3-astra")
+            self.assertNotContains(response, "Renamed reviewer")
+
     @staticmethod
     def feedback_evidence(run, suffix, payload, *, protected=True):
         kind = f"review_feedback_{suffix}"

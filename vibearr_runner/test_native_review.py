@@ -185,6 +185,8 @@ class NativeReviewTests(TestCase):
                     "project_id": 7,
                     "effective": {
                         **self.snapshot["effective"],
+                        "review_backend": "codex",
+                        "review_credential_id": 1,
                         "review_model": review_model,
                     },
                     "execution_policy": self.snapshot["execution_policy"],

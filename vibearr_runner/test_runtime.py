@@ -26,7 +26,7 @@ from vibearr_runner.journal import ControllerLocked, Journal, JournalError
 
 IDENTITY = {"schema_version": 1, "runner": {"id": 7, "name": "test"}}
 CONFIG = {
-    "schema_version": 3,
+    "schema_version": 4,
     "revision": "test-revision",
     "global": {"polling_interval_seconds": 1},
     "profiles": [],

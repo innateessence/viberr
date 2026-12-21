@@ -6,13 +6,14 @@
 {% include "runner_control/_field.html" with field=runner_form.polling_interval_seconds %}
 {% include "runner_control/_field.html" with field=runner_form.tasks_per_turn %}
 </fieldset>
-<fieldset class="settings-group" id="backends"><legend>Coding backend</legend>
-{% include "runner_control/_field.html" with field=runner_form.implementation_backend %}
-{% include "runner_control/_field.html" with field=runner_form.implementation_credential %}
-<p class="field-hint">Set a subscription’s token budget in <a href="{% url 'credential_list' %}">Connections</a>.</p>
-{% include "runner_control/_field.html" with field=runner_form.implementation_model task_model=True %}
-{% include "runner_control/_field.html" with field=runner_form.review_model task_model=True %}
-{% include "runner_control/_field.html" with field=runner_form.analysis_model task_model=True %}
+<fieldset class="settings-group task-models" id="task-models"><legend>Task models</legend>
+{% include "runner_control/_task_model.html" with title="Fix issues" connection=runner_form.implementation_credential model=runner_form.implementation_model %}
+{% include "runner_control/_task_model.html" with title="Review PRs" connection=runner_form.review_credential model=runner_form.review_model %}
+{% include "runner_control/_task_model.html" with title="Analyze project" connection=runner_form.analysis_credential model=runner_form.analysis_model %}
+<p class="field-hint">Fixes with required reviewer or decision roles need the review row enabled and using the fix connection. The project’s Review PRs switch controls incoming pull requests.</p>
+{% include "runner_control/_claude_models.html" with task_models=True %}
+</fieldset>
+<fieldset class="settings-group" id="github-access"><legend>Instructions and GitHub access</legend>
 {% include "runner_control/_field.html" with field=runner_form.implementation_instructions %}
 {% include "runner_control/_field.html" with field=runner_form.issue_credential %}
 {% include "runner_control/_field.html" with field=runner_form.repository_credential %}

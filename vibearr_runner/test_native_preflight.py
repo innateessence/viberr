@@ -125,6 +125,7 @@ class Adapter:
         self.starts = []
         self.prepared = []
         self.prepared_models = []
+        self.prepared_accounts = []
         self.terminated = True
 
     def diagnostics(self, policy, grant, *, model, proof=None):
@@ -138,12 +139,14 @@ class Adapter:
         self.prepared.append(request["operation_id"])
         self.prepared_models.append(request["model"])
         self.state = "not-started"
+        reference = request["credential"]["credential"]
         account = {
-            "backend": "codex",
-            "credential_id": 1,
-            "credential_version": 2,
+            "backend": reference.get("provider", "codex"),
+            "credential_id": reference["id"],
+            "credential_version": reference["version"],
             "model": request["model"],
         }
+        self.prepared_accounts.append(account)
         manifest = {
             "run_id": request["run_id"],
             "operation_id": request["operation_id"],
@@ -152,10 +155,10 @@ class Adapter:
             "profile_digest": "d" * 64,
         }
         return NativeSession(
-            "codex",
+            account["backend"],
             "test",
             account,
-            "login",
+            "connection" if account["backend"] == "opencode" else "login",
             "sha256:" + "a" * 64,
             "b" * 64,
             manifest,
@@ -258,18 +261,30 @@ class NativePreflightTests(unittest.TestCase):
         )
         self.configuration = {
             "revision": "revision",
-            "credentials": [{"id": 1, "secret_version": 2}],
+            "credentials": [{"id": 1, "provider": "codex", "secret_version": 2}],
             "projects": [],
         }
         for identity in (1, 2):
             self.configuration["projects"].append(
                 {
                     "project_id": identity,
+                    "access_version": 1,
+                    "pr_access_version": 1,
+                    "native_dispatch_available": True,
+                    "route_approved": dict.fromkeys(
+                        ("implementation", "review", "analysis"), True
+                    ),
                     "execution_policy": default_execution_policy(),
                     "effective": {
                         "implementation_backend": "codex",
                         "implementation_model": "model",
                         "implementation_credential_id": 1,
+                        "review_backend": "codex",
+                        "review_model": "model",
+                        "review_credential_id": 1,
+                        "analysis_backend": "codex",
+                        "analysis_model": "model",
+                        "analysis_credential_id": 1,
                         "repository_credential_id": 3,
                         "issue_credential_id": 4,
                     },
@@ -331,6 +346,105 @@ class NativePreflightTests(unittest.TestCase):
         )
         self.assertEqual(queue.claims, [])
 
+    def assert_mixed_task_preflight(self, workflow, backend, credential_id, model):
+        self.qualify_read_only_workflows()
+        queue, controller = self.shared_controller()
+        selected = queue.configuration_document["profiles"][0]
+        selected["accounts"].append({"backend": "opencode", "credential_id": 8})
+        selected["credentials"].append(
+            {"id": 8, "provider": "opencode", "secret_version": 2}
+        )
+        project = selected["projects"][0]
+        project.update(review_dispatch_available=True, analysis_dispatch_available=True)
+        project["execution_policy"]["validation_profile"] = self.stdlib.profile_id
+        project["effective"].update(
+            implementation_backend="opencode",
+            implementation_credential_id=8,
+            implementation_model="fixture-ollama:latest",
+            review_model="fixture-astra",
+            analysis_backend="opencode",
+            analysis_credential_id=8,
+            analysis_model="fixture-ollama:latest",
+        )
+        queue.pages[None] = ([candidate(31, 1, [7], workflow=workflow)], None)
+
+        def cycle(state):
+            return controller.cycle(state, queue.configuration())
+
+        self.assertEqual(cycle(self.state), "preflight_pending")
+        [operation] = self.adapter.starts
+        [actual] = self.adapter.prepared_accounts
+        self.assertEqual(
+            actual,
+            {
+                "backend": backend,
+                "credential_id": credential_id,
+                "credential_version": 2,
+                "model": model,
+            },
+        )
+        self.adapter.state = "exited"
+        receipt = self.executor.termination_receipt(operation)
+        receipt.update(state="exited", resources_terminated=True)
+        state = self.journal.load()
+        with patch.object(self.executor, "termination_receipt", return_value=receipt):
+            self.assertEqual(cycle(state), "preflight_pending")
+        self.assertEqual(cycle(state), "claimed")
+        self.assertEqual(self.adapter.starts, [operation])
+        grants = [
+            payload
+            for _, path, payload in queue.calls
+            if path.endswith("/secrets/") and payload.get("backend") != "github"
+        ]
+        self.assertGreaterEqual(len(grants), 2)
+        self.assertEqual(
+            {
+                (grant["backend"], grant["credential_id"], grant["item_id"])
+                for grant in grants
+            },
+            {(backend, credential_id, 31)},
+        )
+        snapshot = state["run"]["run"]["configuration_snapshot"]
+        self.assertEqual(snapshot["effective"]["implementation_model"], model)
+        self.assertEqual(
+            [reference["id"] for reference in snapshot["credential_references"]],
+            [credential_id],
+        )
+
+    def test_mixed_profile_preflights_ollama_fix(self):
+        self.assert_mixed_task_preflight(
+            "native", "opencode", 8, "fixture-ollama:latest"
+        )
+
+    def test_mixed_profile_preflights_codex_review(self):
+        self.assert_mixed_task_preflight("review", "codex", 1, "fixture-astra")
+
+    def test_mixed_profile_preflights_inherited_ollama_analysis(self):
+        self.assert_mixed_task_preflight(
+            "analysis", "opencode", 8, "fixture-ollama:latest"
+        )
+
+    def test_shared_probe_rejects_a_forged_grant_version_before_preparation(self):
+        queue, controller = self.shared_controller()
+        request = queue.request
+
+        def wrong_version(method, path, payload=None, **kwargs):
+            response = request(method, path, payload, **kwargs)
+            if path.endswith("/secrets/") and payload.get("backend") != "github":
+                response["credential"]["version"] = 3
+            return response
+
+        with patch.object(queue, "request", side_effect=wrong_version):
+            self.assertEqual(
+                controller.cycle(self.state, queue.configuration()), "wait"
+            )
+        self.assertEqual(self.adapter.prepared, [])
+        self.assertEqual(self.adapter.starts, [])
+        self.assertEqual(queue.claims, [])
+        self.assertIn(
+            "grant differs", self.state["native_preflight"]["projects"]["2"]["reason"]
+        )
+
     def test_shared_restart_keeps_probe_deadline_and_requires_terminal_presence(self):
         queue, controller = self.shared_controller()
         self.assertEqual(
@@ -381,7 +495,33 @@ class NativePreflightTests(unittest.TestCase):
         self.assertEqual(self.executor.purged, [operation])
         self.assertEqual(queue.claims, [])
 
+    def test_shared_restart_retires_pre_upgrade_probe_without_reissuing_it(self):
+        queue, controller = self.shared_controller()
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        [operation] = self.adapter.starts
+        [entry] = self.state["native_preflight"]["accounts"].values()
+        del entry["selection"]["account"]
+        self.journal.save(self.state)
+        restarted = Controller(queue, self.journal, backends=controller.backends)
+        self.assertEqual(
+            restarted.cycle(self.journal.load(), queue.configuration()),
+            "preflight_pending",
+        )
+        self.assertEqual(self.adapter.starts, [operation])
+        self.assertEqual(self.executor.stopped, [operation])
+        self.assertEqual(self.executor.purged, [operation])
+        self.assertEqual(queue.claims, [])
+        self.assertFalse(restarted.pending_preflight(self.journal.load()))
+
     def test_shared_running_probe_pauses_when_candidate_authority_is_unavailable(self):
+        self.assert_shared_running_probe_pauses(malformed_route=False)
+
+    def test_shared_running_probe_pauses_when_machine_route_is_malformed(self):
+        self.assert_shared_running_probe_pauses(malformed_route=True)
+
+    def assert_shared_running_probe_pauses(self, *, malformed_route):
         from .lifecycle import Lifecycle
         from .native_resources import suspend_owned
 
@@ -390,6 +530,7 @@ class NativePreflightTests(unittest.TestCase):
             controller.cycle(self.state, queue.configuration()), "preflight_pending"
         )
         [operation] = self.adapter.starts
+        original = queue.configuration()
 
         def suspend(lifecycle, state, *, ownership_lost=False):
             suspend_owned(
@@ -399,9 +540,18 @@ class NativePreflightTests(unittest.TestCase):
                 executor=self.executor,
             )
 
+        if malformed_route:
+            queue.configuration_document["profiles"][0]["projects"][0][
+                "effective"
+            ] = None
+        else:
+            self.enterContext(
+                patch.object(
+                    controller, "shared_checkpoint", side_effect=UnavailableError
+                )
+            )
         with (
-            patch.object(controller, "probe", return_value=queue.configuration()),
-            patch.object(controller, "shared_checkpoint", side_effect=UnavailableError),
+            patch.object(controller, "probe", return_value=original),
             patch.object(
                 controller.stop, "wait", side_effect=lambda _: controller.stop.set()
             ),
@@ -413,6 +563,7 @@ class NativePreflightTests(unittest.TestCase):
             controller.run()
         self.assertEqual(self.executor.paused, {operation})
         self.assertTrue(controller.pending_preflight(self.journal.load()))
+        self.assertEqual(self.adapter.starts, [operation])
         self.assertEqual(queue.claims, [])
 
     def test_shared_probe_low_disk_pause_needs_no_retention_round_trip(self):
@@ -452,6 +603,12 @@ class NativePreflightTests(unittest.TestCase):
             "candidate-set",
             self.preflight.manual_only,
             None,
+            {
+                "backend": "codex",
+                "credential_id": 1,
+                "credential_version": 2,
+                "model": "model",
+            },
         )
         operation = str(uuid4())
         self.state["native_preflight"] = {

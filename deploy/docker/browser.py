@@ -23,63 +23,23 @@ BASE = os.environ.get("VIBEARR_BROWSER_BASE_URL", "http://vibearr:8000")
 
 
 async def check_task_models(page):
-    await page.wait_for_load_state("domcontentloaded")
-    provider = page.get_by_role("combobox", name="Provider", exact=True)
-    implementation = page.get_by_role(
-        "combobox", name="Implementation model", exact=True
-    )
-    review = page.get_by_role("combobox", name="Review model", exact=True)
-    analysis = page.get_by_role("combobox", name="Analysis model", exact=True)
-    submitted_models = """provider => {
-        const data = new FormData(provider.form);
-        return ["implementation_model", "review_model", "analysis_model"]
-            .map(field => data.getAll(`runner-${field}`));
-    }"""
-
-    await provider.select_option("codex")
-    await implementation.select_option("gpt-6.2-sol")
-    await review.select_option("gpt-6.3-astra")
-    await analysis.select_option(label="Enter a custom model ID")
-    await page.get_by_label("Custom analysis model ID", exact=True).fill(
-        "custom-analysis.v2"
-    )
-    if await provider.evaluate(submitted_models) != [
-        ["gpt-6.2-sol"],
-        ["gpt-6.3-astra"],
-        ["custom-analysis.v2"],
-    ]:
-        raise RuntimeError(
-            "Code Runner dropdowns did not submit the three selected model IDs."
-        )
-
-    await review.select_option(label="Use implementation model")
-    await provider.select_option("claude")
-    options = await implementation.locator("option").evaluate_all(
-        "options => options.map(option => option.value)"
-    )
-    if "claude-sonnet-5-5" not in options or "gpt-6.2-sol" in options:
-        raise RuntimeError(
-            "Code Runner model choices did not follow the selected provider."
-        )
-    if await provider.evaluate(submitted_models) != [
-        ["gpt-6.2-sol"],
-        [""],
-        ["custom-analysis.v2"],
-    ]:
-        raise RuntimeError(
-            "Code Runner did not preserve model values or submit a blank inherited model."
-        )
-
-
-async def check_ollama_model_switch(page):
     async def catalog_fixture(route):
         response = await route.fetch()
         catalog = """
+for (const connection of document.querySelectorAll("[data-route-connection]")) {
+  for (const [id, provider, account] of [
+    ["90001", "opencode", "Home Ollama"], ["90002", "opencode", "Second Ollama"],
+    ["90003", "codex", "Personal Codex"], ["90004", "claude", "Studio Claude"],
+  ]) {
+    const option = new Option(account, id);
+    option.dataset.provider = provider;
+    connection.append(option);
+  }
+}
 for (const [id, model] of [["90001", "first:latest"], ["90002", "second:latest"]]) {
-  document.querySelector("[data-model-connection]").append(new Option(model, id));
-  const choice = new Option(model, model);
-  Object.assign(choice.dataset, {backend: "opencode", connection: id});
-  document.getElementById("runner-claude-models").append(choice);
+  const option = new Option(model, model);
+  Object.assign(option.dataset, {backend: "opencode", connection: id});
+  document.getElementById("runner-claude-models").append(option);
 }
 """
         await route.fulfill(
@@ -92,18 +52,59 @@ for (const [id, model] of [["90001", "first:latest"], ["90002", "second:latest"]
         "**/static/runner_control/model_choices.js", catalog_fixture, times=1
     )
     await page.reload(wait_until="networkidle")
-    await page.get_by_role("combobox", name="Provider", exact=True).select_option(
-        "opencode"
+    fixes = page.get_by_role("group", name="Fix issues", exact=True)
+    review = page.get_by_role("group", name="Review PRs", exact=True)
+    analysis = page.get_by_role("group", name="Analyze project", exact=True)
+    fix_connection = fixes.get_by_label("Connection", exact=True)
+    fix_model = fixes.get_by_label("Model", exact=True)
+    review_model = review.get_by_label("Model", exact=True)
+    analysis_model = analysis.get_by_label("Model", exact=True)
+
+    await fix_connection.select_option("90001")
+    await fix_model.select_option("first:latest")
+    await review.get_by_label("Connection", exact=True).select_option("90003")
+    await review_model.select_option("gpt-6.3-astra")
+    await analysis.get_by_label("Connection", exact=True).select_option("inherit")
+    await analysis_model.select_option(label="Enter a custom model ID")
+    await analysis.get_by_label("Custom model ID", exact=True).fill(
+        "custom-analysis:v2"
     )
-    account = page.get_by_role("combobox", name="Provider credential", exact=True)
-    implementation = page.locator("#id_runner-implementation_model_choice")
-    await account.select_option("90001")
-    await implementation.select_option("first:latest")
-    await account.select_option("90002")
-    await expect(implementation).to_have_value("")
-    await expect(implementation.locator('option[value="second:latest"]')).to_have_count(
+    submitted = await fix_connection.evaluate(
+        """connection => {
+        const data = new FormData(connection.form);
+        return ["implementation_model", "review_model", "analysis_model"]
+            .map(field => data.getAll(`runner-${field}`));
+    }"""
+    )
+    if submitted != [["first:latest"], ["gpt-6.3-astra"], ["custom-analysis:v2"]]:
+        raise RuntimeError("Task model controls did not submit the selected IDs.")
+
+    await fix_connection.select_option("90002")
+    await expect(fix_model).to_have_value("")
+    await expect(fix_model.locator('option[value="second:latest"]')).to_have_count(1)
+    await expect(analysis_model.locator('option[value="second:latest"]')).to_have_count(
         1
     )
+    await expect(review_model).to_have_value("gpt-6.3-astra")
+    await fix_connection.select_option("90003")
+    await expect(analysis_model).to_have_value("")
+    await expect(analysis_model.locator('option[value="gpt-6.2-sol"]')).to_have_count(1)
+    await fix_model.select_option("gpt-6.2-sol")
+    await review.get_by_label("Connection", exact=True).select_option("inherit")
+    await review_model.select_option(label="Same as fixes")
+    inherited = await fix_connection.evaluate(
+        'connection => new FormData(connection.form).getAll("runner-review_model")'
+    )
+    if inherited != [""]:
+        raise RuntimeError("A model inherited from fixes must submit one blank value.")
+    await fix_connection.select_option("90004")
+    await expect(fix_model).to_have_value("")
+    await expect(fix_model.locator('option[value="claude-sonnet-5-5"]')).to_have_count(
+        1
+    )
+    await expect(fix_model.locator('option[value="gpt-6.2-sol"]')).to_have_count(0)
+    await fix_connection.select_option("disabled")
+    await expect(fix_model).to_be_hidden()
 
 
 async def check_schedule_ranges(page, name):
@@ -326,7 +327,6 @@ async def check_configuration(page, name, folder, *, disposable):
         has_text="Code runner settings saved."
     ).wait_for()
     await check_task_models(page)
-    await check_ollama_model_switch(page)
 
     await page.goto(BASE + "/token-budgets/", wait_until="networkidle")
     row = page.get_by_role("row").filter(has_text=budget_name)

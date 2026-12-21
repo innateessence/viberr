@@ -12,7 +12,7 @@ from credentials.models import Credential, RunnerPreflightGrant
 from credentials.redaction import redact_selected_payload
 from credentials.subscription_authority import subscription_authority
 from projects.access import (
-    current_recipient,
+    current_recipients,
     repository_owner_unverified,
     github_read_references,
     publication_approved,
@@ -34,11 +34,21 @@ from .settings_models import (
     RunnerSchedule,
     TokenBudget,
 )
-from .validators import OVERRIDE_FIELDS, validate_backend_model
+from .validators import OVERRIDE_FIELDS
 from .factory_configuration import effective_factory_configuration, factory_defaults
+from .task_routes import (
+    EMPTY_ROUTE,
+    ROUTE_FIELDS,
+    WORKFLOW_STAGES,
+    resolve_routes,
+    route,
+    route_errors,
+    set_route,
+)
 
 
 SCHEMA_VERSION = 2
+SHARED_SCHEMA_VERSION = 4
 SNAPSHOT_SCHEMA_VERSION = 1
 REVIEW_EFFECTIVE_FIELDS = (
     "implementation_backend",
@@ -81,7 +91,7 @@ def settings_values(saved):
         schedule = RunnerSchedule()
     for field in ("schedule_mode", "timezone", "windows"):
         values[field] = getattr(schedule, field)
-    for field in ("implementation", "issue", "repository"):
+    for field in ("implementation", "review", "analysis", "issue", "repository"):
         values[f"{field}_credential_id"] = values.pop(f"{field}_credential")
     return values
 
@@ -169,21 +179,32 @@ def project_configuration(project, defaults, overrides, credentials):
             value = None
         effective[field] = entry["value"] if mode == "replace" else value
         sources[field] = mode
-    backend = effective["implementation_backend"]
-    inherits_models = backend == defaults["implementation_backend"]
-    task_models = {
-        field: defaults.get(field, "") if inherits_models else ""
-        for field in ("review_model", "analysis_model")
-    }
-    for field, model in task_models.items():
-        effective[field] = model or effective["implementation_model"]
-    errors = []
+    resolve_routes(effective, defaults, credentials)
+    errors = route_errors(effective, "implementation", defaults, credentials)
+    review_errors = route_errors(effective, "review", defaults, credentials)
+    analysis_errors = route_errors(effective, "analysis", defaults, credentials)
+    review_on_fixes = not review_errors and (
+        effective["review_backend"],
+        effective["review_credential_id"],
+    ) == (
+        effective["implementation_backend"],
+        effective["implementation_credential_id"],
+    )
     factory_enabled = False
     try:
         effective["factory"] = effective_factory_configuration(
-            effective["factory"], effective
+            effective["factory"],
+            effective if review_on_fixes else {**effective, "review_model": ""},
         )
         factory_enabled = effective["factory"].get("enabled") is True
+        if factory_enabled and not review_on_fixes:
+            errors.append(
+                {
+                    "field": "factory",
+                    "code": "factory_review_route_unavailable",
+                    "message": "Required fix reviewers need an available review route on the fixes connection.",
+                }
+            )
     except ValidationError as exc:
         errors.append(
             {
@@ -202,52 +223,11 @@ def project_configuration(project, defaults, overrides, credentials):
     ]
     if factory_enabled:
         capabilities.append("factory_roles")
-    for stage in ("implementation",):
-        for field in ("backend", "model", "credential_id"):
-            key = f"{stage}_{field}"
-            if not effective[key]:
-                errors.append(
-                    {
-                        "field": key,
-                        "code": "required",
-                        "message": "Select a value for this stage.",
-                    }
-                )
-        backend = effective[f"{stage}_backend"]
-        if backend:
-            capabilities.append(f"backend:{backend}")
-        try:
-            validate_backend_model(backend, effective[f"{stage}_model"])
-        except ValidationError as exc:
-            errors.append(
-                {
-                    "field": f"{stage}_model",
-                    "code": "invalid_model",
-                    "message": "; ".join(exc.messages),
-                }
-            )
-        reference = effective[f"{stage}_credential_id"]
-        if reference and reference in credentials:
-            credential = credentials[reference]
-            if credential["provider"] != backend:
-                errors.append(
-                    {
-                        "field": f"{stage}_credential_id",
-                        "code": "wrong_provider",
-                        "message": "Credential provider must match the backend.",
-                    }
-                )
-        credential = credentials.get(reference)
-        if credential and credential["budget_conflict"]:
-            errors.append(
-                {
-                    "field": f"{stage}_credential_id",
-                    "code": "budget_conflict",
-                    "message": "Choose the subscription's token budget in Connections to resolve conflicting policies.",
-                }
-            )
-        if credential and credential["token_budget_id"]:
-            capabilities.append(f"usage:{backend}")
+    backend, _, reference = route(effective, "implementation")
+    if backend:
+        capabilities.append(f"backend:{backend}")
+    if credentials.get(reference, {}).get("token_budget_id"):
+        capabilities.append(f"usage:{backend}")
     for field in ("issue_credential_id", "repository_credential_id"):
         reference = effective[field]
         credential = credentials.get(reference)
@@ -269,12 +249,7 @@ def project_configuration(project, defaults, overrides, credentials):
                     "message": "Select a GitHub token credential.",
                 }
             )
-    for field in OVERRIDE_FIELDS:
-        if (
-            field.endswith("credential_id")
-            and effective[field]
-            and effective[field] not in credentials
-        ):
+        elif not credential:
             errors.append(
                 {
                     "field": field,
@@ -282,11 +257,7 @@ def project_configuration(project, defaults, overrides, credentials):
                     "message": "The selected credential no longer exists.",
                 }
             )
-    for field in OVERRIDE_FIELDS:
-        if not field.endswith("credential_id"):
-            continue
-        credential = credentials.get(effective[field])
-        if credential and credential.get("revoked_at"):
+        elif credential["revoked_at"]:
             errors.append(
                 {
                     "field": field,
@@ -294,42 +265,11 @@ def project_configuration(project, defaults, overrides, credentials):
                     "message": "The selected credential is revoked.",
                 }
             )
-        if not credential or not field.startswith(("implementation",)):
-            continue
-        allowed = {
-            "codex": ("login",),
-            "claude": ("login",),
-            "opencode": ("connection",),
-        }
-        if credential["kind"] not in allowed.get(credential["provider"], ()):
-            errors.append(
-                {
-                    "field": field,
-                    "code": "wrong_kind",
-                    "message": "Credential type is unsupported for this backend.",
-                }
-            )
-    private_errors = {}
-    for field, model in task_models.items():
-        workflow_errors = [
-            error
-            for error in errors
-            if error["field"] in REVIEW_EFFECTIVE_FIELDS
-            and (not model or error["field"] != "implementation_model")
-        ]
-        try:
-            validate_backend_model(backend, model)
-        except ValidationError as exc:
-            workflow_errors.append(
-                {
-                    "field": field,
-                    "code": "invalid_model",
-                    "message": "; ".join(exc.messages),
-                }
-            )
-        private_errors[field] = workflow_errors
-    review_errors = private_errors["review_model"]
-    analysis_errors = private_errors["analysis_model"]
+    source_errors = [
+        error for error in errors if error["field"] == "issue_credential_id"
+    ]
+    review_errors.extend(source_errors)
+    analysis_errors.extend(source_errors)
     if not project.github_repository_id or not project.github_owner_id:
         repository_error = {
             "field": "repository_url",
@@ -415,7 +355,9 @@ def project_configuration(project, defaults, overrides, credentials):
         "structurally_valid": not errors,
         "required_capabilities": sorted(set(capabilities)) if checks_supported else [],
         "execution_ready": False,
-        "native_dispatch_available": checks_supported
+        "native_dispatch_available": defaults["implementation_enabled"]
+        and checks_supported
+        and not any(error["field"] == "factory" for error in errors)
         and not (
             (project.review_prs or project.analyze_project) and not project.fix_issues
         ),
@@ -528,7 +470,7 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
             )
         credentials.update((entry["id"], entry) for entry in document["credentials"])
     result = {
-        "schema_version": 3,
+        "schema_version": SHARED_SCHEMA_VERSION,
         "profiles": documents,
         "accounts": list(accounts.values()),
         "credentials": list(credentials.values()),
@@ -545,6 +487,8 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
             for profile in profiles
             for reference in (
                 profile.implementation_credential_id,
+                profile.review_credential_id,
+                profile.analysis_credential_id,
                 profile.issue_credential_id,
                 profile.repository_credential_id,
             )
@@ -681,19 +625,18 @@ def _configuration_document(
     for project in projects:
         effective = project["effective"]
         selected.update(
-            effective[field]
-            for field in OVERRIDE_FIELDS
-            if field.endswith("credential_id") and effective[field]
+            (effective["issue_credential_id"], effective["repository_credential_id"])
         )
-        if not (
-            project["native_dispatch_available"]
-            or project["review_dispatch_available"]
-            or project["analysis_dispatch_available"]
-        ):
-            continue
-        for stage in ("implementation",):
-            backend = effective[f"{stage}_backend"]
-            reference = effective[f"{stage}_credential_id"]
+        for workflow, stage in WORKFLOW_STAGES.items():
+            backend, _, reference = route(effective, stage)
+            if scoped and not project["route_approved"][stage]:
+                set_route(effective, stage, EMPTY_ROUTE)
+                if stage == "implementation":
+                    effective["implementation_instructions"] = ""
+                continue
+            selected.add(reference)
+            if not project[f"{workflow}_dispatch_available"]:
+                continue
             if backend:
                 key = (backend, reference)
                 account = accounts.setdefault(
@@ -702,13 +645,33 @@ def _configuration_document(
                 )
                 if project["project_id"] not in account["project_ids"]:
                     account["project_ids"].append(project["project_id"])
+        if scoped and not all(
+            project["route_approved"][stage] for stage in ("implementation", "review")
+        ):
+            effective["factory"] = {
+                **factory_defaults(),
+                "enabled": "factory_roles" in project["required_capabilities"],
+            }
     for field in (
         "implementation_credential_id",
+        "review_credential_id",
+        "analysis_credential_id",
         "issue_credential_id",
         "repository_credential_id",
     ):
         if not scoped and defaults[field]:
             selected.add(defaults[field])
+    if scoped:
+        hidden = {
+            f"{stage}_{field}"
+            for stage in WORKFLOW_STAGES.values()
+            for field in ROUTE_FIELDS
+        }
+        defaults = {
+            key: value
+            for key, value in defaults.items()
+            if key not in hidden and not key.endswith("_credential_id")
+        }
     document = {
         "schema_version": SCHEMA_VERSION,
         "runner_configuration_id": saved.pk,
@@ -721,7 +684,7 @@ def _configuration_document(
                 for key, value in credentials[reference].items()
                 if key not in {"token_budget_id", "budget_conflict"}
             }
-            for reference in sorted(selected)
+            for reference in sorted(selected - {None})
             if reference in credentials
         ],
         "execution_ready": False,
@@ -751,6 +714,15 @@ def _configuration_document(
     return document
 
 
+def runtime_controls(defaults):
+    return {
+        key: value
+        for key, value in defaults.items()
+        if key
+        in (*REVIEW_CONTROL_FIELDS, "validation_timeout_seconds", "tasks_per_turn")
+    }
+
+
 def apply_project_access(
     project,
     configuration,
@@ -762,7 +734,7 @@ def apply_project_access(
 ):
     choice = {
         "id": profile_id,
-        "recipient": current_recipient(
+        "recipients": current_recipients(
             project,
             identity_id,
             configuration["effective"],
@@ -771,11 +743,17 @@ def apply_project_access(
             verified,
         ),
     }
-    approved = recipient_approved(project, choice)
-    processing = project.mode != ProjectMode.OBSERVE and approved
-    writing = project.mode == ProjectMode.CONTRIBUTE and publication_approved(
-        project, choice
-    )
+    route_approved = {
+        stage: recipient_approved(project, choice, stage)
+        for stage in WORKFLOW_STAGES.values()
+    }
+    approved = any(route_approved.values())
+    processing = project.mode != ProjectMode.OBSERVE
+    writing = {
+        workflow: project.mode == ProjectMode.CONTRIBUTE
+        and publication_approved(project, choice, stage=stage)
+        for workflow, stage in WORKFLOW_STAGES.items()
+    }
     publish = project.mode == ProjectMode.CONTRIBUTE and project.publish_prs
     reason = ""
     if project.mode == ProjectMode.OBSERVE:
@@ -786,9 +764,9 @@ def apply_project_access(
         reason = (
             "Confirm the current runner, account and source access for this project."
         )
-    elif publish and not writing:
+    elif publish and not writing["native"]:
         reason = "Confirm the separate GitHub publication connection and destination."
-    if processing and not publish:
+    if processing and route_approved["implementation"] and not publish:
         configuration["errors"] = private_fix_errors(configuration)
         configuration["required_capabilities"] = [
             entry
@@ -800,26 +778,36 @@ def apply_project_access(
         mode=project.mode,
         fix_intent="publish" if publish else "private",
         access_approved=approved,
+        route_approved=route_approved,
         access_version=project.access_version,
         pr_access_version=project.pr_access_version,
-        publish_prs=writing and publish,
+        publish_prs=writing["native"] and publish,
         reconcile_prs=(
             project.mode == ProjectMode.CONTRIBUTE
             and project.publish_prs
-            and publication_approved(project, choice, match_version=False)
+            and publication_approved(
+                project, choice, stage="implementation", match_version=False
+            )
         ),
-        publish_reviews=writing and project.publish_reviews,
-        file_issues=writing and project.file_issues,
+        publish_reviews=writing["review"] and project.publish_reviews,
+        file_issues=writing["analysis"] and project.file_issues,
         native_dispatch_available=configuration["native_dispatch_available"]
         and processing
-        and (not publish or writing)
+        and route_approved["implementation"]
+        and (not publish or writing["native"])
+        and (
+            "factory_roles" not in configuration["required_capabilities"]
+            or route_approved["review"]
+        )
         and not any(
             error["code"] == "invalid_fork" for error in configuration["errors"]
         ),
         review_dispatch_available=configuration["review_dispatch_available"]
-        and processing,
+        and processing
+        and route_approved["review"],
         analysis_dispatch_available=configuration["analysis_dispatch_available"]
-        and processing,
+        and processing
+        and route_approved["analysis"],
         access_wait_reason=reason,
     )
 
@@ -845,16 +833,17 @@ def authorize_project_access(run, document, workflow):
     )
     snapshot = run.configuration_snapshot
     private = workflow == "native" and snapshot.get("fix_intent") == "private"
+    stage = WORKFLOW_STAGES[workflow]
     if (
         project is None
         or project["access_version"] != snapshot.get("access_version")
         or document["runner_configuration_id"]
         != snapshot.get("runner_configuration_id")
+        or not project["route_approved"][stage]
         or not (private or project[f"{workflow}_dispatch_available"])
         or private
         and (
-            not project["access_approved"]
-            or project["mode"] == ProjectMode.OBSERVE
+            project["mode"] == ProjectMode.OBSERVE
             or (project["review_prs"] or project["analyze_project"])
             and not project["fix_issues"]
         )
@@ -869,6 +858,19 @@ def authorize_project_access(run, document, workflow):
         raise RunConflict(
             "Project access changed or is unavailable; confirm access and retry explicitly."
         )
+    if route(project["effective"], stage) != route(
+        snapshot["effective"], "implementation"
+    ):
+        raise RunConflict(
+            "The selected task account or model changed; retry explicitly."
+        )
+    if workflow == "native" and snapshot["effective"].get("factory", {}).get("enabled"):
+        if not project["route_approved"]["review"] or any(
+            error["field"] == "factory" for error in project["errors"]
+        ):
+            raise RunConflict(
+                "Required fix review account is unavailable; confirm project access."
+            )
     return project
 
 
@@ -916,8 +918,9 @@ def locked_configuration_snapshot(
                 ]
             }
         )
-    selected_backend = effective["effective"]["implementation_backend"]
-    selected_credential = effective["effective"]["implementation_credential_id"]
+    selected_backend, _, selected_credential = route(
+        effective["effective"], WORKFLOW_STAGES[mode]
+    )
     if selected_backend in {"codex", "claude"} and not any(
         account["backend"] == selected_backend
         and account["credential_id"] == selected_credential
@@ -948,6 +951,17 @@ def locked_configuration_snapshot(
             "effective": {**effective["effective"], "repository_credential_id": None},
             "fork": None,
         }
+    effective = {
+        **effective,
+        "effective": {
+            key: value
+            for key, value in effective["effective"].items()
+            if not key.startswith(("review_", "analysis_"))
+        },
+        "route_approved": {
+            "implementation": effective["route_approved"]["implementation"]
+        },
+    }
     selected = {
         value
         for key, value in effective["effective"].items()
@@ -960,17 +974,15 @@ def locked_configuration_snapshot(
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "revision": document["revision"],
         "runner_configuration_id": document["runner_configuration_id"],
-        "global": document["global"],
+        "global": runtime_controls(document["global"]),
         **effective,
     }
     return document["revision"], snapshot
 
 
-def review_configuration_snapshot(document, project, *, model_field="review_model"):
+def review_configuration_snapshot(document, project, *, stage="review"):
     effective = {key: project["effective"][key] for key in REVIEW_EFFECTIVE_FIELDS}
-    effective["implementation_model"] = (
-        project["effective"].get(model_field) or effective["implementation_model"]
-    )
+    set_route(effective, "implementation", route(project["effective"], stage))
     selected = {
         effective["implementation_credential_id"],
         effective["issue_credential_id"],
@@ -1003,9 +1015,7 @@ def review_configuration_snapshot(document, project, *, model_field="review_mode
 
 
 def analysis_configuration_snapshot(document, project):
-    snapshot = review_configuration_snapshot(
-        document, project, model_field="analysis_model"
-    )
+    snapshot = review_configuration_snapshot(document, project, stage="analysis")
     snapshot["global"]["validation_timeout_seconds"] = document["global"][
         "validation_timeout_seconds"
     ]

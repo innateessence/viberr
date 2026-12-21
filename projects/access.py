@@ -10,6 +10,10 @@ from .models import Project
 
 
 ACCOUNT_KINDS = {"codex": "login", "claude": "login", "opencode": "connection"}
+ACCESS_STAGES = {"fix": "implementation", "review": "review", "analysis": "analysis"}
+ACCOUNT_PIN_FIELDS = frozenset(
+    {"backend", "credential_id", "subscription_verified", "connection_version"}
+)
 
 
 def approval_recipients(approvals):
@@ -53,10 +57,10 @@ def repository_owner_unverified(project):
 
 
 def current_recipient(
-    project, identity_id, effective, credentials, read_references, verified
+    project, identity_id, effective, credentials, read_references, verified, stage
 ):
-    backend = effective["implementation_backend"]
-    account = credentials.get(effective["implementation_credential_id"])
+    backend = effective[f"{stage}_backend"]
+    account = credentials.get(effective[f"{stage}_credential_id"])
     source = credentials.get(effective["issue_credential_id"])
     writer = credentials.get(effective["repository_credential_id"])
     if (
@@ -98,9 +102,24 @@ def current_recipient(
     }
 
 
-def recipient_approved(project, choice):
-    pinned = project.runner_approvals.get(str(choice["id"]))
-    current = choice["recipient"]
+def current_recipients(
+    project, identity_id, effective, credentials, read_references, verified
+):
+    return {
+        stage: current_recipient(
+            project,
+            identity_id,
+            effective,
+            credentials,
+            read_references,
+            verified,
+            stage,
+        )
+        for stage in ACCESS_STAGES.values()
+    }
+
+
+def same_recipient(pinned, current):
     if not pinned or not current:
         return False
     if pinned["repository_id"] is None:
@@ -120,6 +139,22 @@ def recipient_approved(project, choice):
     )
 
 
+def recipient_approved(project, choice, stage=None):
+    pinned = project.runner_approvals.get(str(choice["id"]))
+    if not pinned:
+        return False
+    recipients = choice["recipients"]
+    if stage is None:
+        return any(recipient_approved(project, choice, key) for key in recipients)
+    if "routes" in pinned:
+        account_pin = pinned["routes"].get(stage)
+        return bool(
+            account_pin and same_recipient({**pinned, **account_pin}, recipients[stage])
+        )
+    # Legacy project approvals authorized their one account for all task models.
+    return same_recipient(pinned, recipients[stage])
+
+
 def consistent_publication(approvals):
     writers = {
         (writer["credential_id"], writer["secret_version"], writer["fork_url"])
@@ -129,12 +164,16 @@ def consistent_publication(approvals):
     return len(writers) <= 1
 
 
-def publication_approved(project, choice, *, match_version=True):
-    if not recipient_approved(project, choice) or not consistent_publication(
+def publication_approved(project, choice, *, stage=None, match_version=True):
+    if not recipient_approved(project, choice, stage) or not consistent_publication(
         project.runner_approvals
     ):
         return False
-    current = choice["recipient"]["publication"]
+    current = next(
+        recipient["publication"]
+        for recipient in choice["recipients"].values()
+        if recipient
+    )
     pinned = project.runner_approvals[str(choice["id"])].get("publication")
     return bool(
         current
@@ -183,14 +222,12 @@ def runner_choices(project, overrides=None):
         identity = saved.identity
         if identity and not identity.enabled:
             identity = None
-        configuration = project_configuration(
-            project, settings_values(saved), overrides, credentials
-        )
+        defaults = settings_values(saved)
+        configuration = project_configuration(project, defaults, overrides, credentials)
         effective = configuration["effective"]
-        account = credentials.get(effective["implementation_credential_id"])
         source = credentials.get(effective["issue_credential_id"])
         publication = credentials.get(effective["repository_credential_id"])
-        recipient = current_recipient(
+        recipients = current_recipients(
             project,
             identity.pk if identity else None,
             effective,
@@ -198,6 +235,38 @@ def runner_choices(project, overrides=None):
             read_references,
             verified,
         )
+        recipient = next((entry for entry in recipients.values() if entry), None)
+        account = credentials.get(
+            recipient["credential_id"]
+            if recipient
+            else effective["implementation_credential_id"]
+        )
+        choice = {"id": saved.pk, "recipients": recipients}
+        routes = {}
+        for workflow, stage in ACCESS_STAGES.items():
+            reference = effective[f"{stage}_credential_id"]
+            backend = effective[f"{stage}_backend"]
+            connection = credentials.get(reference)
+            routes[workflow] = {
+                "backend": backend,
+                "credential_id": reference,
+                "account_name": connection["name"] if connection else "",
+                "model": effective[f"{stage}_model"],
+                "mode": (
+                    ("explicit" if defaults["implementation_enabled"] else "disabled")
+                    if stage == "implementation"
+                    else defaults[f"{stage}_mode"]
+                ),
+                "recipient": recipients[stage],
+                "approved": recipient_approved(project, choice, stage),
+                "subscription_unverified": bool(
+                    connection
+                    and backend in SUBSCRIPTION_PROVIDERS
+                    and connection["kind"] == Credential.Kind.LOGIN
+                    and connection["provider"] == backend
+                    and reference not in verified
+                ),
+            }
         models = {
             "fix": effective["implementation_model"],
             "review": effective["review_model"],
@@ -213,21 +282,22 @@ def runner_choices(project, overrides=None):
             )
         choices.append(
             {
-                "id": saved.pk,
+                **choice,
                 "name": saved.name,
                 "identity_name": identity.name if identity else "",
                 "account_name": account["name"] if account else "",
-                "backend": effective["implementation_backend"],
+                "backend": (
+                    recipient["backend"]
+                    if recipient
+                    else effective["implementation_backend"]
+                ),
                 "repository_unverified": repository_owner_unverified(project),
-                "subscription_unverified": bool(
-                    account
-                    and effective["implementation_backend"] in SUBSCRIPTION_PROVIDERS
-                    and account["kind"] == Credential.Kind.LOGIN
-                    and account["provider"] == effective["implementation_backend"]
-                    and account["id"] not in verified
+                "subscription_unverified": any(
+                    row["subscription_unverified"] for row in routes.values()
                 ),
                 "recipient": recipient,
                 "models": models,
+                "routes": routes,
                 "source": source,
                 "source_name": source["name"] if source else "",
                 "publication": publication,
@@ -245,7 +315,14 @@ def runner_choices(project, overrides=None):
 
 def approved_recipients(choices, selected_ids):
     selected = {
-        str(choice["id"]): choice["recipient"]
+        str(choice["id"]): {
+            **choice["recipient"],
+            "routes": {
+                stage: {field: pin[field] for field in ACCOUNT_PIN_FIELDS}
+                for stage, pin in choice["recipients"].items()
+                if pin
+            },
+        }
         for choice in choices
         if choice["recipient"]
     }
@@ -282,6 +359,23 @@ def validate_approvals(approvals):
         "publication",
     }
     error = "Confirm project access using the available runner profiles."
+
+    def valid_account(pin):
+        if not isinstance(pin, dict):
+            return False
+        backend = pin.get("backend")
+        return (
+            isinstance(backend, str)
+            and backend in ACCOUNT_KINDS
+            and positive(pin.get("credential_id"))
+            and pin.get("subscription_verified") is (backend in SUBSCRIPTION_PROVIDERS)
+            and (
+                positive(pin.get("connection_version"))
+                if backend == "opencode"
+                else pin.get("connection_version") is None
+            )
+        )
+
     if not isinstance(approvals, dict):
         raise ValidationError(error)
     for key, pin in approvals.items():
@@ -291,32 +385,37 @@ def validate_approvals(approvals):
             or not key.isdecimal()
             or key.startswith("0")
             or not isinstance(pin, dict)
-            or set(pin) != required
+            or set(pin) - {"routes"} != required
             or not all(
                 positive(pin[field])
                 for field in (
                     "identity_id",
-                    "credential_id",
                     "source_credential_id",
                     "source_credential_version",
                 )
             )
-            or not isinstance(pin["backend"], str)
-            or pin["backend"] not in ACCOUNT_KINDS
-            or pin["subscription_verified"]
-            is not (pin["backend"] in SUBSCRIPTION_PROVIDERS)
+            or not valid_account(pin)
             or not isinstance(pin["repository_url"], str)
             or any(
                 pin[field] is not None and not positive(pin[field])
                 for field in ("repository_id", "repository_owner_id")
             )
-            or not (
-                positive(pin["connection_version"])
-                if pin["backend"] == "opencode"
-                else pin["connection_version"] is None
-            )
         ):
             raise ValidationError(error)
+        if "routes" in pin:
+            routes = pin["routes"]
+            if (
+                not isinstance(routes, dict)
+                or not routes
+                or set(routes) - set(ACCESS_STAGES.values())
+                or any(
+                    not valid_account(account) or set(account) != ACCOUNT_PIN_FIELDS
+                    for account in routes.values()
+                )
+                or {field: pin[field] for field in ACCOUNT_PIN_FIELDS}
+                not in routes.values()
+            ):
+                raise ValidationError(error)
         writer = pin["publication"]
         if writer is not None and (
             not isinstance(writer, dict)

@@ -232,7 +232,13 @@ class RecoveryCoordinator:
         self.accept_claim(state, result)
 
     def accept_claim(self, state, result):
-        from .gates import effective_account
+        from .gates import account_key, effective_account
+        from .shared_dispatch import (
+            TaskSelection,
+            pinned_account,
+            task_route,
+            workflow_of_snapshot,
+        )
 
         run = result["run"]
         run_id = run["id"]
@@ -246,9 +252,10 @@ class RecoveryCoordinator:
             expected = operation.get("payload", {})
             snapshot = run.get("configuration_snapshot", {})
             account = effective_account(snapshot.get("effective", {}))
+            saved = state.get("run")
+            if saved:
+                verify_claim_identity(saved["run"], run)
             if "profile_id" in expected:
-                from .gates import account_key
-
                 if (
                     type(run.get("item_id")) is not int
                     or run["item_id"] != expected["item_id"]
@@ -270,6 +277,30 @@ class RecoveryCoordinator:
                     raise ReconciliationRequired(
                         "Claim response differs from the selected item, profile or account."
                     )
+            selection = TaskSelection.restore(pending.get("selection"))
+            if selection is not None:
+                actual = pinned_account(
+                    task_route(snapshot.get("effective", {}), "native"),
+                    snapshot.get("credential_references", []),
+                )
+                if (
+                    type(run.get("item_id")) is not int
+                    or run["item_id"] != selection.item_id
+                    or type(snapshot.get("runner_configuration_id")) is not int
+                    or snapshot["runner_configuration_id"] != selection.profile_id
+                    or type(snapshot.get("project_id")) is not int
+                    or snapshot["project_id"] != selection.project_id
+                    or snapshot.get("revision") != selection.profile_revision
+                    or workflow_of_snapshot(snapshot) != selection.workflow
+                    or actual != selection.account
+                ):
+                    raise ReconciliationRequired(
+                        "Claim response differs from the selected project, workflow, account or model."
+                    )
+            elif ("selection" in pending or "profile_id" in expected) and not saved:
+                raise ReconciliationRequired(
+                    "The pending claim has no exact task route; retain the original claim for reconciliation."
+                )
             if not result.get("item", {}).get("claim_token"):
                 result = self.request(
                     "POST", f"/api/v1/runner/runs/{run_id}/claim/", {}

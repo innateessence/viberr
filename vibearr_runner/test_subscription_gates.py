@@ -169,26 +169,23 @@ class SubscriptionGateTests(TestCase):
         self.assertTrue(self.evaluate(selected_accounts=[ollama]).allowed)
 
     def test_claim_excludes_blocked_route_but_keeps_other_workflows(self):
-        from .test_shared_dispatch import ReadyLifecycle, SharedQueue, candidate
+        from .test_shared_dispatch import (
+            ReadyLifecycle,
+            SharedQueue,
+            candidate,
+            profile,
+        )
 
         account, usage = self.subscription(credential_id=3, hours=0)
         ollama = {"backend": "opencode", "credential_id": 4, "token_budget": None}
         self.config["accounts"].append(ollama)
-        effective = {
-            "implementation_backend": "opencode",
-            "implementation_credential_id": 4,
-        }
-        self.config["projects"] = [
-            {
-                "project_id": 1,
-                "effective": {
-                    "implementation_backend": "codex",
-                    "implementation_credential_id": account["credential_id"],
-                },
-            },
-            {"project_id": 2, "effective": effective},
-        ]
-        self.config.update(runner_configuration_id=1, credentials=[])
+        codex_profile = profile(1, "codex", account["credential_id"], 1)
+        ollama_profile = profile(1, "opencode", ollama["credential_id"], 2)
+        self.config.update(
+            runner_configuration_id=1,
+            credentials=codex_profile["credentials"] + ollama_profile["credentials"],
+            projects=codex_profile["projects"] + ollama_profile["projects"],
+        )
         queue = SharedQueue(
             [self.config],
             [candidate(71, 1, [1]), candidate(72, 2, [1], workflow="review")],

@@ -75,11 +75,18 @@ def connection_uses(credential):
     )
     runners = RunnerSettings.objects.filter(
         models.Q(implementation_credential_id=reference)
+        | models.Q(review_credential_id=reference)
+        | models.Q(analysis_credential_id=reference)
         | models.Q(issue_credential_id=reference)
         | models.Q(repository_credential_id=reference)
     ).only("name")
+    section = (
+        "#github-access"
+        if credential.provider == Credential.Provider.GITHUB
+        else "#task-models"
+    )
     uses.extend(
-        (runner.name, reverse("coding_runner_edit", args=[runner.pk]) + "#backends")
+        (runner.name, reverse("coding_runner_edit", args=[runner.pk]) + section)
         for runner in runners
     )
     return uses

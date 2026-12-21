@@ -95,7 +95,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
     def test_configuration_authenticates_runner(self):
         response = self.client.get(reverse("runner_configuration"))
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["schema_version"], 3)
+        self.assertEqual(response.json()["schema_version"], 4)
         self.assertEqual(
             response.json()["revision"], shared_configuration(self.runner)["revision"]
         )
