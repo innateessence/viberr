@@ -6,6 +6,7 @@ from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
+from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ProjectMode, ValidationChecks
 from runner_control.auth import token_digest
@@ -77,7 +78,7 @@ class UnifiedQueueTests(TestCase):
 
     def test_project_access_controls_queue_triage_and_dashboard_eligibility(self):
         runner = RunnerIdentity.objects.create(name="access-modes")
-        profile = provision_test_profile(runner)
+        profile = provision_test_profile(runner, writer=False)
         self.project.validation_profile = ValidationChecks.STDLIB
         self.project.save()
 
@@ -96,8 +97,18 @@ class UnifiedQueueTests(TestCase):
         assert_wait("Confirm the runner, account and source access in Projects.")
 
         approve_test_project(self.project, profile)
-        assert_wait("Private fixes are waiting for private implementation support.")
+        self.assertContains(
+            self.client.get(reverse("index")), "2 eligible · 2 queued total"
+        )
 
+        profile.repository_credential = Credential(
+            name="Fixture writer",
+            provider=Credential.Provider.GITHUB,
+            kind=Credential.Kind.TOKEN,
+        )
+        profile.repository_credential.set_secret("fixture-publication-token")
+        profile.repository_credential.save()
+        profile.save(update_fields=["repository_credential"])
         approve_test_project(self.project, profile, publish_prs=True)
         with CaptureQueriesContext(connection) as captured:
             self.assertContains(

@@ -7,7 +7,7 @@
   {% if run.factory.unavailable %}
   <p role="status">Factory evidence is unavailable or hidden. No review pass can be established.</p>
   {% else %}
-  <p>{% if run.factory.ready %}<span class="status-pill status-succeeded">{% if run.publication.status == 'merged' or run.publication.status == 'closed_unmerged' %}Factory evidence complete{% else %}Ready for human review{% endif %}</span>{% else %}<span class="status-pill status-queued">Current evidence incomplete</span>{% endif %}{% if run.publication.status != 'merged' and run.publication.status != 'closed_unmerged' %} Human review and merge are required.{% endif %}</p>
+  <p>{% if run.factory.ready %}<span class="status-pill status-succeeded">{% if run.private_fix_attempt or run.publication.status == 'merged' or run.publication.status == 'closed_unmerged' %}Factory evidence complete{% else %}Ready for human review{% endif %}</span>{% else %}<span class="status-pill status-queued">Current evidence incomplete</span>{% endif %}{% if not run.private_fix_attempt and run.publication.status != 'merged' and run.publication.status != 'closed_unmerged' %} Human review and merge are required.{% endif %}</p>
   <dl class="run-facts">
     <div><dt>Risk</dt><dd>{{ run.factory.risk }}</dd></div>
     <div><dt>Surfaces</dt><dd>{{ run.factory.surfaces|join:", "|default:"Not reported" }}</dd></div>

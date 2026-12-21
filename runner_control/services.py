@@ -13,6 +13,11 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import redact_run_payload
 from credentials.models import SubscriptionLogin
+from vibearr_runner.private_fix import (
+    KIND as PRIVATE_FIX,
+    OUTCOME as PRIVATE_FIX_OUTCOME,
+)
+from vibearr_runner.private_fix import operation_id as private_fix_operation
 
 from work_queue.models import QueueItem
 from work_queue.services import claim_item, claimable_items, finish_item
@@ -388,6 +393,8 @@ def record_evidence(
         raise RunConflict("This operation ID is reserved for optional publication.")
     if any(operation_id == uuid.uuid5(run.pk, kind) for kind in ANALYSIS_EVIDENCE):
         raise RunConflict("This operation ID is reserved for private analysis.")
+    if operation_id == private_fix_operation(run.pk) and kind != PRIVATE_FIX:
+        raise RunConflict("This operation ID is reserved for private fix evidence.")
     from vibearr_runner.native_contract import ARTIFACT_KINDS, FACT_KINDS
 
     if is_review_run(run) and kind not in {
@@ -405,10 +412,28 @@ def record_evidence(
         raise RunConflict(
             "Private analysis accepts only reviewer and probe operation evidence."
         )
+    if run.configuration_snapshot.get("fix_intent") == "private" and kind in {
+        "delivery",
+        "native_delivery",
+        "verified_delivery",
+    }:
+        raise RunConflict("Private fixes cannot record publication evidence.")
     reporting = run.configuration_snapshot.get(
         "execution_kind"
     ) == "native" and kind in FACT_KINDS | {"verified_delivery"}
-    verify_active(run, claim_token, allow_cancellation=reporting)
+    verify_active(
+        run, claim_token, allow_cancellation=reporting and kind != PRIVATE_FIX
+    )
+    if kind == PRIVATE_FIX:
+        if run.configuration_snapshot.get(
+            "fix_intent"
+        ) != "private" or operation_id != private_fix_operation(run.pk):
+            raise RunConflict(
+                "Private fix evidence requires an explicitly private claim and its reserved operation."
+            )
+        from .private_fix_evidence import sanitize_preview
+
+        payload = sanitize_preview(payload, run=run)
     progress_fields = [field for field in (progress or {}) if field != "stage"]
     values = [progress[field] for field in progress_fields]
     safe_kind, payload, values = redact_run_payload(run, [kind, payload, values])
@@ -500,8 +525,13 @@ def _finish_run(
     from .native_services import registered, known_delivery_url
 
     followup = run.configuration_snapshot.get("followup")
-    native = bool(followup) or registered(run)
-    if native and status == QueueItem.Status.FAILED:
+    private = run.configuration_snapshot.get("fix_intent") == "private"
+    native = private or bool(followup) or registered(run)
+    if private and result_url:
+        raise RunConflict("Private fixes cannot report a publication URL.")
+    if outcome == PRIVATE_FIX_OUTCOME and not private:
+        raise RunConflict("Private completion requires an explicitly private claim.")
+    if native and not private and status == QueueItem.Status.FAILED:
         if followup:
             result_url = f"https://github.com/{followup['workspace']['repository']}/pull/{followup['pull_number']}"
         else:
@@ -525,6 +555,7 @@ def _finish_run(
             "no_change",
             "needs_info",
             "rejected",
+            PRIVATE_FIX_OUTCOME,
         }:
             raise ValidationError({"outcome": "Choose a native terminal outcome."})
         result["outcome"] = outcome
@@ -558,7 +589,7 @@ def _finish_run(
     if native:
         from .native_services import lock_scope, require_termination
 
-        run, _ = lock_scope(run, claim_token, reporting=True)
+        run, document = lock_scope(run, claim_token, reporting=True)
         require_termination(run)
         if run.cancellation_requested_at and (
             status != QueueItem.Status.FAILED or not run.cancellation_confirmed_at
@@ -566,12 +597,13 @@ def _finish_run(
             raise RunConflict(
                 "Cancellation requires confirmed termination and a failed result."
             )
-        if (
-            outcome == "delivered"
-            and status != QueueItem.Status.SUCCEEDED
-            or outcome != "delivered"
-            and status != QueueItem.Status.FAILED
-        ):
+        success = PRIVATE_FIX_OUTCOME if private else "delivered"
+        expected_status = (
+            QueueItem.Status.SUCCEEDED
+            if outcome == success
+            else QueueItem.Status.FAILED
+        )
+        if status != expected_status or (private and outcome == "delivered"):
             raise RunConflict("Native outcome differs from its queue result.")
         if run.cancellation_requested_at and outcome != "canceled":
             raise RunConflict(
@@ -583,7 +615,12 @@ def _finish_run(
         ):
             raise RunConflict("Published native work cannot be reported as no change.")
     if status == QueueItem.Status.SUCCEEDED:
-        validate_success(run, result_url)
+        if private:
+            from .private_fix_evidence import require_private_success
+
+            require_private_success(run, document)
+        else:
+            validate_success(run, result_url)
     updated = finish_item(
         item_id=run.item_id,
         claim_token=claim_token,

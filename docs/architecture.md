@@ -77,6 +77,13 @@ Visual review requires actual source-bound browser captures. Delivery checks
 source/export digests, protected receipts, checks, reviews and repository identity
 before publishing a PR. A human reviews and merges it.
 
+Private fixes use the same committed-candidate, validation and required-review
+checks with a frozen private intent. The supervisor uses the source-read
+credential for checkout and keeps the exact candidate local. It saves a
+bounded, credential-redacted text preview under the existing document retention
+policy. The app records private completion only after matching the current
+claim, context, candidate, checks and termination receipts.
+
 All tests, migration, qualification, packaging, browser and recovery processes
 also run in Docker. Maintenance jobs are temporary and do not add persistent
 services. See [operations](docker-operations.md), [execution policy](runner-execution-policy.md),

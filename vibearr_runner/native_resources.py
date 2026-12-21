@@ -253,6 +253,9 @@ class NativeResources:
                     )
 
     def controls(self, run_id, executor, *, pause, before_resume=None):
+        path = self.path(run_id)
+        if not path.exists() and not path.is_symlink():
+            return []
         self.bind(run_id, executor)
         value = self.load(run_id)
         observations = []
@@ -320,8 +323,20 @@ def suspend_owned(journal, state, *, ownership_lost, executor=None):
 
             executor = Client.from_environment()
         resources = NativeResources(journal.directory)
+        snapshot = (
+            (state.get("run") or {}).get("run", {}).get("configuration_snapshot", {})
+        )
         for run_id in run_ids:
             try:
+                if (
+                    native
+                    and run_id == native["run_id"]
+                    and snapshot.get("fix_intent") == "private"
+                    and not resources.path(run_id).exists()
+                ):
+                    raise ReconciliationRequired(
+                        "Private fix resource inventory is missing during suspension."
+                    )
                 if ownership_lost:
                     resources.reconcile(run_id, executor, stop=True)
                     for entry in pending:

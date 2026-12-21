@@ -15,6 +15,7 @@ from work_queue.models import QueueItem
 from .api import run_response
 from .auth import runner_api_view
 from .configuration import authorize_project_access, configuration_document
+from .models import Run
 from .services import (
     RunConflict,
     is_analysis_run,
@@ -51,11 +52,12 @@ def selected_reference(data, runner, document):
                 project["project_id"] == project_id
                 and project["execution_kind"] == "native"
                 and project["native_dispatch_available"]
-                and reference
-                in {
-                    project["effective"].get("issue_credential_id"),
-                    project["effective"].get("repository_credential_id"),
-                }
+                and (
+                    reference == project["effective"].get("issue_credential_id")
+                    or project["publish_prs"]
+                    and reference
+                    == project["effective"].get("repository_credential_id")
+                )
                 for project in document["projects"]
             )
         else:
@@ -97,6 +99,10 @@ def selected_reference(data, runner, document):
     analysis = is_analysis_run(run)
     if analysis and (reconciliation or purpose != "implementation"):
         unavailable("Private analysis grants permit the implementation purpose only.")
+    if run.configuration_snapshot.get("fix_intent") == "private" and (
+        reconciliation or purpose == "repository"
+    ):
+        unavailable("Private fixes permit only source reads and implementation.")
     if reconciliation:
         from .native_services import registered
 
@@ -309,6 +315,14 @@ def credential_document(credential):
 def secret_document(data, runner):
     with transaction.atomic():
         lock_controller(runner)
+        if (
+            data.get("scope") == "preflight"
+            and data.get("backend") == "github"
+            and Run.objects.filter(
+                state=Run.State.ACTIVE, configuration_snapshot__fix_intent="private"
+            ).exists()
+        ):
+            unavailable("GitHub preflight waits while an owned private fix is active.")
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
         from django.utils import timezone
@@ -369,6 +383,12 @@ def secret_document(data, runner):
             )
         if data["scope"] == "reconciliation":
             result["access_mode"] = "reconciliation-read-only"
+        elif (
+            run is not None
+            and run.configuration_snapshot.get("fix_intent") == "private"
+            and data["purpose"] == "issue"
+        ):
+            result["access_mode"] = "source-read-only"
         elif data["scope"] == "preflight" and data["backend"] == "github":
             project = next(
                 entry
@@ -376,7 +396,8 @@ def secret_document(data, runner):
                 if entry["project_id"] == data["project_id"]
             )
             if (
-                reference == project["effective"]["repository_credential_id"]
+                project["publish_prs"]
+                and reference == project["effective"]["repository_credential_id"]
                 and publication_token(reference, credential.secret_version) is None
             ):
                 unavailable("Select a separate GitHub publication connection.")

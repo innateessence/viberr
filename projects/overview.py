@@ -254,6 +254,7 @@ def _activity(project, run):
                     "needs_info": "needs information",
                     "rejected": "declined",
                     "no_change": "made no changes",
+                    "fixed_privately": "fixed privately",
                 }.get(run.native_outcome)
                 if not status:
                     status = (
@@ -358,12 +359,11 @@ def _wait_reason(row, issue_wait, read_only_wait, outstanding, active_wait, queu
     ordinary_coding = row.pending_manual_coding or (
         row.issue_monitoring_enabled and row.pending_issue_coding
     )
+    publishes_prs = row.mode == ProjectMode.CONTRIBUTE and row.publish_prs
     if ordinary_coding:
-        if row.mode != ProjectMode.CONTRIBUTE or not row.publish_prs:
-            return "Private fixes are held until private fix delivery is available."
         if row.validation_profile == ValidationChecks.UNSUPPORTED:
             return "Queued coding work needs supported checks."
-        if not native_coding_disabled:
+        if publishes_prs and not native_coding_disabled:
             capacity_wait = capacity_wait_reason(row, outstanding)
             if capacity_wait:
                 return capacity_wait
@@ -373,7 +373,7 @@ def _wait_reason(row, issue_wait, read_only_wait, outstanding, active_wait, queu
         return "Allow a Code Runner in project settings to start agent work."
     if not row.source_access_approved:
         return "Review the current Code Runner access in project settings."
-    if ordinary_coding and row.missing_write_approval:
+    if ordinary_coding and publishes_prs and row.missing_write_approval:
         return "Review GitHub publication access in project settings."
     return queue_wait
 

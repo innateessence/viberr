@@ -146,9 +146,14 @@ def exclude_unsafe_forks(projects, *, lock=True):
         safe = [None] * len(original)
     for entry, before, after in zip(configured, original, safe):
         if before != after:
-            entry.update(
-                fork=None, structurally_valid=False, native_dispatch_available=False
-            )
+            entry["fork"] = None
+            if (
+                entry["fix_intent"] == "private"
+                and entry["mode"] != ProjectMode.OBSERVE
+                and entry["access_approved"]
+            ):
+                continue
+            entry.update(structurally_valid=False, native_dispatch_available=False)
             entry["errors"].append(dict(INVALID_FORK))
 
 
@@ -366,10 +371,8 @@ def project_configuration(project, defaults, overrides, credentials):
         ]
     try:
         fork = project_fork(project)
-        fork_valid = True
     except ValidationError:
         fork = None
-        fork_valid = False
         errors.append(dict(INVALID_FORK))
     return {
         "execution_kind": "native",
@@ -413,7 +416,6 @@ def project_configuration(project, defaults, overrides, credentials):
         "required_capabilities": sorted(set(capabilities)) if checks_supported else [],
         "execution_ready": False,
         "native_dispatch_available": checks_supported
-        and fork_valid
         and not (
             (project.review_prs or project.analyze_project) and not project.fix_issues
         ),
@@ -626,6 +628,7 @@ def apply_project_access(
     writing = project.mode == ProjectMode.CONTRIBUTE and publication_approved(
         project, choice
     )
+    publish = project.mode == ProjectMode.CONTRIBUTE and project.publish_prs
     reason = ""
     if project.mode == ProjectMode.OBSERVE:
         reason = "This project is in Observe mode."
@@ -635,16 +638,23 @@ def apply_project_access(
         reason = (
             "Confirm the current runner, account and source access for this project."
         )
-    elif not project.publish_prs:
-        reason = "Private fixes are waiting for private implementation support."
-    elif not writing:
+    elif publish and not writing:
         reason = "Confirm the separate GitHub publication connection and destination."
+    if processing and not publish:
+        configuration["errors"] = private_fix_errors(configuration)
+        configuration["required_capabilities"] = [
+            entry
+            for entry in configuration["required_capabilities"]
+            if entry != "git_delivery"
+        ]
+    configuration["structurally_valid"] = not configuration["errors"]
     configuration.update(
         mode=project.mode,
+        fix_intent="publish" if publish else "private",
         access_approved=approved,
         access_version=project.access_version,
         pr_access_version=project.pr_access_version,
-        publish_prs=writing and project.publish_prs,
+        publish_prs=writing and publish,
         reconcile_prs=(
             project.mode == ProjectMode.CONTRIBUTE
             and project.publish_prs
@@ -653,14 +663,25 @@ def apply_project_access(
         publish_reviews=writing and project.publish_reviews,
         file_issues=writing and project.file_issues,
         native_dispatch_available=configuration["native_dispatch_available"]
-        and writing
-        and project.publish_prs,
+        and processing
+        and (not publish or writing)
+        and not any(
+            error["code"] == "invalid_fork" for error in configuration["errors"]
+        ),
         review_dispatch_available=configuration["review_dispatch_available"]
         and processing,
         analysis_dispatch_available=configuration["analysis_dispatch_available"]
         and processing,
         access_wait_reason=reason,
     )
+
+
+def private_fix_errors(project):
+    return [
+        error
+        for error in project["errors"]
+        if error["field"] not in {"repository_credential_id", "fork_url"}
+    ]
 
 
 def authorize_project_access(run, document, workflow):
@@ -675,15 +696,25 @@ def authorize_project_access(run, document, workflow):
         None,
     )
     snapshot = run.configuration_snapshot
+    private = workflow == "native" and snapshot.get("fix_intent") == "private"
     if (
         project is None
         or project["access_version"] != snapshot.get("access_version")
         or document["runner_configuration_id"]
         != snapshot.get("runner_configuration_id")
-        or not project[f"{workflow}_dispatch_available"]
+        or not (private or project[f"{workflow}_dispatch_available"])
+        or private
+        and (
+            not project["access_approved"]
+            or project["mode"] == ProjectMode.OBSERVE
+            or (project["review_prs"] or project["analyze_project"])
+            and not project["fix_issues"]
+        )
         or workflow == "native"
+        and not private
         and (
             not snapshot.get("publish_prs")
+            or not project["publish_prs"]
             or project["pr_access_version"] != snapshot.get("pr_access_version")
         )
     ):
@@ -756,6 +787,12 @@ def locked_configuration_snapshot(
                 document, effective, current
             )
         return document["revision"], snapshot
+    if effective["fix_intent"] == "private":
+        effective = {
+            **effective,
+            "effective": {**effective["effective"], "repository_credential_id": None},
+            "fork": None,
+        }
     selected = {
         value
         for key, value in effective["effective"].items()

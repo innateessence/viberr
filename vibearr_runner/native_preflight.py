@@ -9,7 +9,7 @@ from .client import APIError
 from .delivery import DeliveryError
 from .factory_roles import BASE_ROLES
 from .factory_routing import AGENT_ROLES, SURFACE_REVIEWERS, require_route_capabilities
-from .native_github import preflight_repository
+from .native_github import preflight_repository, verified_source_grant
 from .native_resources import NativeResources
 from .native_sessions import NativeBackendRegistry, NativeSession, NativeSessionError
 from .opencode_connection import valid_model
@@ -356,9 +356,19 @@ class NativePreflight:
         if validation.get("ready") is not True:
             raise NativeSessionError(validation["reason"])
         require_factory(project["effective"].get("factory"), capabilities)
-        repository = self.selected_grant(project, "repository")
+        private = project.get("fix_intent") == "private"
+        repository = self.selected_grant(project, "issue" if private else "repository")
+        if private and not verified_source_grant(
+            repository,
+            project["effective"].get("issue_credential_id"),
+            "preflight-read-only",
+        ):
+            raise NativeSessionError(
+                "Preflight grant differs from the selected GitHub source reader."
+            )
         report["repository"] = self.github_check(repository, project)
-        self.selected_grant(project, "issue")
+        if not private:
+            self.selected_grant(project, "issue")
 
     def account_readiness(
         self,

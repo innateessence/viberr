@@ -558,7 +558,7 @@ class ProjectAccessFormTests(TestCase):
         self.assertIsNone(response.context["access_review"])
         self.assertFalse(Project.objects.exists())
 
-    def test_changed_account_unchecks_access_and_keeps_private_fixes_on_hold(self):
+    def test_changed_account_unchecks_source_access_for_private_fixes(self):
         url = reverse("project_list")
         data = self.project_data(
             mode=ProjectMode.PRIVATE, allowed_runners=["1"], fix_issues="on"
@@ -574,9 +574,7 @@ class ProjectAccessFormTests(TestCase):
         RunnerSettings.objects.filter(pk=1).update(implementation_credential=account)
         response = self.client.get(url)
         self.assertContains(response, "Review Code Runner access")
-        self.assertContains(
-            response, "Private fixes are held until private fix delivery is available."
-        )
+        self.assertContains(response, "Private fixes in History")
         response = self.client.get(reverse("edit_project", args=[project.pk]))
         self.assertEqual(response.context["form"]["allowed_runners"].value(), [])
         self.assertContains(response, "Source access changed. Review required.")
@@ -608,7 +606,7 @@ class ProjectAccessFormTests(TestCase):
         self.assertFalse(
             project.publish_prs or project.publish_reviews or project.file_issues
         )
-        self.assertContains(self.client.get(url), "Private fixes held")
+        self.assertContains(self.client.get(url), "Private fixes in History")
 
         editor, edit = self.edit_data(
             project,

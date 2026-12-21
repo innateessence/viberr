@@ -43,6 +43,14 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
     project_checks = ""
     fork_url = ""
     fork_identity: dict[str, int | str] | None = None
+    publish_prs = True
+
+    def enqueue_native_task(self):
+        return enqueue_item(
+            project=self.project,
+            title="Bounded native task",
+            instructions="Implement useful work",
+        )
 
     def setUp(self):
         super().setUp()
@@ -85,12 +93,11 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         provision_controller(self)
         saved.identity = self.runner
         saved.save(update_fields=["identity"])
-        approve_test_project(self.project, saved, publish_prs=True)
-        self.item = enqueue_item(
-            project=self.project,
-            title="Bounded native task",
-            instructions="Implement useful work",
-        )
+        if not self.publish_prs:
+            saved.repository_credential = None
+            saved.save(update_fields=["repository_credential"])
+        approve_test_project(self.project, saved, publish_prs=self.publish_prs)
+        self.item = self.enqueue_native_task()
         self.run = claim_run(
             runner=self.runner,
             run_id=uuid4(),

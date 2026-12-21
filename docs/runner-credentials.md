@@ -84,6 +84,13 @@ Selection changes, revocation, stale claims and foreign ownership fail closed.
 There is no fallback to an import credential or another project's account.
 Responses and errors are non-cacheable.
 
+A private fix requires the selected GitHub source-read credential for preflight,
+issue refresh and upstream checkout, plus the approved implementation account.
+The `repository` purpose and publication reconciliation are unavailable to a
+private fix even if the project later enables PR publication. While a private
+fix owns the active slot, GitHub preflight is paused. The existing account
+allowance checks and claim-scoped source reads remain available.
+
 A subscription grant requires a verified same-account login. The trusted runner
 uses the private account fingerprint to bind login use and allowance reads. The
 grant includes IDs of past connections for the same subscription so the runner

@@ -51,6 +51,7 @@ ARTIFACT_KINDS = {
     "native_validation",
     "native_workspace",
     "native_delivery",
+    "native_private_fix",
     "native_termination",
 }
 FACT_KINDS = ARTIFACT_KINDS - {"native_intent"}
@@ -1189,7 +1190,11 @@ def validate_native_artifact(kind, value):
         or value["schema_version"] != 1
     ):
         raise NativeContractError("Supply version1 native metadata.")
-    if kind == "native_agent":
+    if kind == "native_private_fix":
+        from .private_fix import validate_receipt as validate_private_fix_receipt
+
+        validate_private_fix_receipt(value)
+    elif kind == "native_agent":
         fields(
             value,
             {

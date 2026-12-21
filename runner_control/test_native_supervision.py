@@ -57,12 +57,7 @@ class APIBridge:
         return self.request("GET", f"/api/v1/runner/runs/{identity}/")
 
 
-@skipUnless(
-    shutil.which("git"),
-    "Native supervisor integration requires the runner Git boundary",
-)
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
-class NativeSupervisionTests(NativeProtocolMixin, TestCase):
+class NativeSupervisionFixture(NativeProtocolMixin):
     def setUp(self):
         super().setUp()
         self.supervision_run_id = str(self.run.pk)
@@ -122,6 +117,13 @@ class NativeSupervisionTests(NativeProtocolMixin, TestCase):
             self.engine().step(self.state)
         self.fail("Native supervisor did not reach " + phase)
 
+
+@skipUnless(
+    shutil.which("git"),
+    "Native supervisor integration requires the runner Git boundary",
+)
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+class NativeSupervisionTests(NativeSupervisionFixture, TestCase):
     def publication_clients(self):
         github, transport = GitHub(), Transport()
         github.base_revision = self.state["native"]["candidate"]["workspace"][

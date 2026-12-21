@@ -215,8 +215,8 @@ class ProjectForm(forms.ModelForm):
                 "The runner stops active automatic work at its next source check. You can still submit manual tasks."
             ),
             "fix_issues": (
-                "With Monitored on, Vibearr imports GitHub issues. A pull request requires passing checks and "
-                "runner publication access, subject to the open PR limit. Private fixes are held until private fix delivery is available."
+                "With Monitored on, Vibearr imports GitHub issues. Private fixes and their checks appear in History. "
+                "Opening a pull request requires passing checks, approved publication access and room under the open PR limit."
             ),
             "review_prs": (
                 "With Monitored on, review open pull requests, including forks. Vibearr saves a private report "

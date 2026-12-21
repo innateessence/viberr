@@ -54,10 +54,11 @@ model. Starting Vibearr never calls a paid model, starts Ollama, or downloads a 
    Use a separate publication credential for any authorized GitHub writes.
    See [runner settings](docs/runner-settings.md) and [credential grants](docs/runner-credentials.md).
 3. Turn on **Monitored** and the workflows you want to discover. Choose **Private**
-   and confirm an allowed runner to run reviews and analysis with read access.
-   **Analyze project** needs **Python 3.12 unittest** checks. To run fixes, choose
-   **Contribute**, enable **Open and maintain Vibearr PRs**, and select supported
-   checks and a separate publication connection.
+   and confirm an allowed runner with GitHub read access. **Fix issues** needs
+   supported checks and saves private fixes in **History**. **Analyze project**
+   needs **Python 3.12 unittest** checks. To let future fixes open pull requests,
+   choose **Contribute**, enable **Open and maintain Vibearr PRs**, and approve
+   a separate publication connection.
    Use **Pause** or **Resume** to control monitoring while keeping those choices.
 4. Keep runner processing disabled until the actual worker boot and selected
    provider, account and model pass acceptance. See the [release requirements](docs/vibearr-mvp.md).

@@ -3,10 +3,11 @@ import re
 from urllib.parse import urlencode
 
 from django.core.paginator import Paginator
-from django.db.models import Case, When, prefetch_related_objects
+from django.db.models import Case, Exists, OuterRef, When, prefetch_related_objects
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
 from vibearr_app.workspace_navigation import return_link, return_query
+from vibearr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
 
 from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available
@@ -35,6 +36,7 @@ from .plan_presentation import (
     review_feedback,
     review_report_evidence,
 )
+from .private_fix_evidence import private_fix_summary
 from .factory_presentation import (
     ARTIFACT_PAGE_SIZE,
     artifact_data,
@@ -99,6 +101,13 @@ def _decision_id(values):
 def history(request):
     runs = (
         Run.objects.select_related("item", "runner")
+        .annotate(
+            private_fix_diff_expired=Exists(
+                RunRetention.objects.filter(
+                    run_id=OuterRef("pk"), documents_removed_at__isnull=False
+                )
+            )
+        )
         .prefetch_related(review_report_evidence(), analysis_report_evidence())
         .order_by("-created_at", "-pk")
     )
@@ -244,6 +253,8 @@ def detail(request, run_id):
         response["Cache-Control"] = "no-store"
         return response
     safe_run = present_run(prepare_factory_runs([run])[0])
+    if safe_run.private_fix_attempt:
+        safe_run.private_fix = private_fix_summary(run)
     factory = Paginator(
         run.factory_artifacts.order_by("-sequence"), ARTIFACT_PAGE_SIZE
     ).get_page(request.GET.get("factory_page"))
@@ -272,7 +283,12 @@ def detail(request, run_id):
     )
     contexts.object_list = [document_data(entry) for entry in contexts]
     plans.object_list = [document_data(entry) for entry in plans]
-    evidence = Paginator(run.evidence.order_by("pk"), 25).get_page(
+    evidence_entries = run.evidence.exclude(kind=PRIVATE_FIX_EVIDENCE)
+    if safe_run.private_fix_attempt:
+        evidence_entries = evidence_entries.exclude(
+            kind__in=("delivery", "verified_delivery", "native_delivery")
+        )
+    evidence = Paginator(evidence_entries.order_by("pk"), 25).get_page(
         request.GET.get("page")
     )
     evidence.object_list = [present_evidence(entry) for entry in evidence]
@@ -280,7 +296,7 @@ def detail(request, run_id):
         run, run.configuration_snapshot, preserve_secret_versions=True
     )
     delivery = (
-        run.evidence.filter(
+        evidence_entries.filter(
             kind__in=["delivery", "verified_delivery", "native_delivery"]
         )
         .order_by(

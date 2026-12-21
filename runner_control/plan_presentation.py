@@ -37,6 +37,7 @@ from vibearr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS
 from vibearr_runner.native_contract import NativeContractError, validate_native_artifact
 from vibearr_runner.native_evidence import EvidenceError, validate_native_evidence
 from vibearr_runner.policy import PolicyError
+from vibearr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
 from vibearr_runner.review_contract import git_sha
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
@@ -868,6 +869,19 @@ def present_run(run):
     for index, field in enumerate(fields, 1):
         empty = {} if field == "native_status" else ""
         setattr(safe, field, data[index] if data is not None else empty)
+    safe.private_fix_attempt = (
+        run.configuration_snapshot.get("fix_intent") == "private"
+        or run.native_outcome == PRIVATE_FIX_OUTCOME
+    )
+    safe.private_fix_completed = (
+        run.configuration_snapshot.get("fix_intent") == "private"
+        and run.native_outcome == PRIVATE_FIX_OUTCOME
+        and run.state == Run.State.COMPLETED
+        and run.result_status == QueueItem.Status.SUCCEEDED
+        and not run.result_url
+    )
+    if safe.private_fix_attempt:
+        safe.result_url = ""
     if error:
         safe.wait_reason = error
     if run.item_id:

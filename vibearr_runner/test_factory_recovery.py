@@ -130,12 +130,13 @@ class Native:
         }
         self.native = self.state["native"]
         self.snapshot = {
+            "fix_intent": "publish",
             "global": {
                 "task_timeout_seconds": 120,
                 "research_timeout_seconds": 15,
                 "implementation_timeout_seconds": 30,
                 "validation_timeout_seconds": 60,
-            }
+            },
         }
         self.policy = SimpleNamespace(repair_limit=2)
         self.executor = Executor(self.run_id, clock)

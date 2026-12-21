@@ -67,6 +67,16 @@ Dashboard, open the contribution title to see its attempt and retained
 publication evidence. Projects, Queue and History reflow into labeled rows
 on narrow screens. See the synthetic [workspace previews](screenshots/shared-03/).
 
+In **Projects**, choose **Private**, confirm an approved Code Runner and enable
+**Fix issues** with supported checks. In **Contribute**, leave **Open and
+maintain Vibearr PRs** off for private fixes. In **History**, open a **Fixed
+privately** attempt to see the saved candidate and trusted check results.
+Text diffs appear redacted in the attempt and follow context and plan
+retention. The attempt reports when a diff is expired, withheld, oversized,
+binary or unavailable. Use the code area's scrollbars to inspect long lines.
+See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
+and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
+
 ## Subscription login
 
 In **Connections**, save a Codex or Claude Code subscription reference, open

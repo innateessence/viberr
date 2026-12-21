@@ -1,16 +1,16 @@
 # GitHub work selection
 
 Turn on both **Monitored** and **Fix issues** to discover GitHub issues. Both
-switches start off for new projects. Issue execution requires Contribute,
-an approved runner, and **Open and maintain Vibearr PRs**.
+switches start off for new projects. Issue execution requires Private or
+Contribute, an approved runner, GitHub source access and supported checks.
 Turning monitoring off pauses discovery and blocks new claims and launches for
 imported issues. Launch checks enforce the pause even for an issue already
 claimed. The runner stops active issue work at its next source check.
 Manual tasks submitted through the Queue or the queue API can be claimed by an
-approved managed runner while monitoring is off. Manual fixes also require
-current publication permission.
-A fix can open a PR after required checks pass and the runner has publication
-access. Humans merge PRs.
+approved managed runner while monitoring is off. Fixes use private execution
+when **Open and maintain Vibearr PRs** is off. A fix can open a PR in
+Contribute when that switch is on, required checks pass and the runner has
+approved publication access. Humans merge PRs.
 
 On **Projects**, use **Pause** or **Resume** to change monitoring. The **Fix issues**
 and **Review PRs** settings stay as configured in the project editor. The row shows the last

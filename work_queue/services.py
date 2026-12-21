@@ -1075,7 +1075,9 @@ def reconcile_analysis(project, revision):
 
 
 def item_capacity_wait_reason(item, outstanding=None):
-    if item.source in READ_ONLY_SOURCES:
+    if item.source in READ_ONLY_SOURCES or not (
+        item.followup or item.project.publish_prs
+    ):
         return ""
     from runner_control.publication_services import capacity_wait_reason
 
@@ -1138,7 +1140,9 @@ def claimable_items(
     if native:
         from runner_control.publication_services import outstanding_project_counts
 
-        outstanding = outstanding_project_counts(item.project for item in items)
+        outstanding = outstanding_project_counts(
+            item.project for item in items if item.followup or item.project.publish_prs
+        )
         items = [
             item for item in items if not item_capacity_wait_reason(item, outstanding)
         ]
@@ -1681,7 +1685,10 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
         if active and active.configuration_snapshot.get("followup"):
             summary["held"] += 1
             continue
-        if active and active.evidence.filter(kind="native_intent").exists():
+        if active and (
+            active.configuration_snapshot.get("fix_intent") == "private"
+            or active.evidence.filter(kind="native_intent").exists()
+        ):
             from runner_control.recovery_services import record_cancellation_request
 
             if active.cancellation_requested_at is None:

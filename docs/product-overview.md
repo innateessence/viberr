@@ -19,20 +19,19 @@ runner claims manual work under the same project access and publication rules.
 | Mode | What Vibearr can do |
 | --- | --- |
 | **Observe** | Discover candidates for enabled workflows without model calls or GitHub writes |
-| **Private** | Let approved runners review PRs and analyze the project, and save reports in Vibearr |
+| **Private** | Let approved runners fix issues, review PRs and analyze the project, and save results in Vibearr |
 | **Contribute** | Run approved workflows and allow each explicitly enabled GitHub write through its approved publication connection |
 
 Select and confirm the allowed runners in **Projects**. The editor shows which
 accounts can receive source and where approved GitHub writes can go. A changed
 runner identity, model account, Ollama connection or GitHub source credential
-requires fresh confirmation. Enable **Open and maintain Vibearr PRs** to run
-fixes in Contribute. Fixes without current publication permission wait for
-private implementation support. Review and analysis can run with read access.
-Enabling publication only applies to future authorized claims.
+requires fresh confirmation. Private fixes need approved source access and
+supported checks. Enable **Open and maintain Vibearr PRs** in Contribute to
+allow future fixes to open PRs through an approved publication connection.
 
 | Workflow | Watches | Produces |
 | --- | --- | --- |
-| **Fix issues** | Open GitHub issues | A tested PR if the issue is eligible and delivery is authorized |
+| **Fix issues** | Open GitHub issues | A validated private change or, when explicitly enabled and authorized, a tested PR |
 | **Review PRs** | Open, non-draft pull requests | Private reports and optional GitHub review comments |
 | **Analyze project** | The base branch on a schedule | Private reports and optional GitHub issues for reproduced crashes |
 
@@ -45,7 +44,10 @@ Assignments, competing PRs, duplicates and unresolved design questions can hold
 work. See the reason in **History**.
 
 For a suitable issue, Vibearr implements the change, runs supported checks,
-reviews the result and repairs failures within configured limits. Delivery
+and repairs failures within configured limits. Open **History** and choose a
+**Fixed privately** attempt to see its candidate commit, trusted checks and
+retained redacted diff. Private fixes stay in Vibearr and do not add to
+Dashboard's GitHub contribution counts. GitHub delivery
 requires passing checks, publication access and room under the open PR limit,
 which defaults to one. Vibearr can push to an authorized fork and open the PR
 upstream. Independent work can continue while a human reviews the PR.

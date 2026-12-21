@@ -63,14 +63,23 @@ def verify_project_access(configuration, snapshot):
         if "review" in snapshot
         else "analysis" if "analysis" in snapshot else "native"
     )
+    private = workflow == "native" and snapshot.get("fix_intent") == "private"
     if (
         project is None
-        or not project[f"{workflow}_dispatch_available"]
+        or not (private or project[f"{workflow}_dispatch_available"])
+        or private
+        and (
+            not project["access_approved"]
+            or project["mode"] == "observe"
+            or (project["review_prs"] or project["analyze_project"])
+            and not project["fix_issues"]
+        )
         or project["access_version"] != snapshot["access_version"]
         or configuration["runner_configuration_id"]
         != snapshot["runner_configuration_id"]
         or (
             workflow == "native"
+            and not private
             and project["pr_access_version"] != snapshot["pr_access_version"]
         )
     ):

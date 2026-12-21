@@ -19,6 +19,7 @@ from .services import (
 )
 from .configuration import runner_settings
 from vibearr_runner.native_contract import ARTIFACT_KINDS, digest
+from vibearr_runner.private_fix import KIND as PRIVATE_FIX
 from work_queue.services import normalized_issue_revision
 
 PRESERVED_EVIDENCE = {
@@ -185,8 +186,14 @@ def purge_run(run_id, now=None):
             plans = PlanVersion.objects.filter(run=run)
             contexts = ContextSnapshot.objects.filter(run=run)
             artifacts = run.factory_artifacts.all()
+            private_fixes = run.evidence.filter(kind=PRIVATE_FIX)
             summaries = list(artifacts.values("sequence", "role", "round", "digest"))
-            count = plans.count() + contexts.count() + len(summaries)
+            count = (
+                plans.count()
+                + contexts.count()
+                + len(summaries)
+                + private_fixes.count()
+            )
             if summaries:
                 run.evidence.create(
                     operation_id=uuid4(),
@@ -199,6 +206,7 @@ def purge_run(run_id, now=None):
                 )
             # Reverse version references are removed together; external references still PROTECT.
             models.QuerySet.delete(artifacts)
+            private_fixes.delete()
             models.QuerySet.update(plans, supersedes=None)
             models.QuerySet.delete(plans)
             models.QuerySet.delete(contexts)

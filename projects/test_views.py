@@ -469,7 +469,7 @@ class ProjectViewTests(TestCase):
         )
         self.assertContains(
             response,
-            "runner publication access, subject to the open PR limit.",
+            "Private fixes and their checks appear in History.",
         )
 
     def test_create_without_monitoring_controls_saves_unmonitored_project(self):
