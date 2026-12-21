@@ -14,11 +14,13 @@ from .configuration import (
     effective_project_configuration,
     locked_configuration_snapshot,
 )
+from .models import RunnerIdentity
 from .settings_forms import (
     ProjectRunnerSettingsForm,
     RunnerScheduleForm,
 )
 from .settings_models import ProjectRunnerSettings, RunnerSettings, RunnerSchedule
+from .test_support import approve_test_project
 
 
 class RunnerSettingsTests(TestCase):
@@ -285,6 +287,12 @@ class ConfiguredProjectMixin:
             kind="token",
             encrypted_payload="encrypted-reference",
         )
+        self.source_read = Credential.objects.create(
+            name="Source read",
+            provider="github",
+            kind="token",
+            encrypted_payload="source-encrypted-reference",
+        )
         self.backend = Credential(
             name="Backend",
             provider="codex",
@@ -299,10 +307,20 @@ class ConfiguredProjectMixin:
         saved.implementation_backend = "codex"
         saved.implementation_model = "implementation-model"
         saved.implementation_credential = self.backend
-        saved.issue_credential = self.github
+        saved.issue_credential = self.source_read
         saved.repository_credential = self.github
         saved.validation_commands = ["python -m unittest"]
         saved.save()
+
+    def approve_configured_project(self):
+        saved = RunnerSettings.objects.get(pk=1)
+        if saved.identity_id is None:
+            saved.identity = RunnerIdentity.objects.create(
+                name="fixture-owner", token_digest="f" * 64
+            )
+            saved.save(update_fields=["identity"])
+        approve_test_project(self.project, saved, publish_prs=True)
+        return saved
 
 
 class ConfiguredProjectTestCase(ConfiguredProjectMixin, TestCase):
@@ -310,6 +328,10 @@ class ConfiguredProjectTestCase(ConfiguredProjectMixin, TestCase):
 
 
 class ConfigurationWriteConcurrencyTests(ConfiguredProjectMixin, TransactionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.approve_configured_project()
+
     def test_schedule_write_waits_for_claim_snapshot(self):
         def writer():
             saved = RunnerSchedule.objects.get(pk=1)
@@ -397,7 +419,9 @@ class ConfigurationWriteConcurrencyTests(ConfiguredProjectMixin, TransactionTest
             credential.save()
 
         snapshot = self.assert_write_waits_for_snapshot(writer)
-        self.assertEqual(snapshot["effective"]["issue_credential_id"], self.github.pk)
+        self.assertEqual(
+            snapshot["effective"]["repository_credential_id"], self.github.pk
+        )
         self.assertEqual(
             Credential.objects.get(pk=self.github.pk).encrypted_payload,
             "future-encrypted-reference",
@@ -406,6 +430,7 @@ class ConfigurationWriteConcurrencyTests(ConfiguredProjectMixin, TransactionTest
 
 class EffectiveConfigurationTests(ConfiguredProjectTestCase):
     def test_snapshot_preserves_task_settings_after_edits(self):
+        self.approve_configured_project()
         with transaction.atomic():
             revision, snapshot = locked_configuration_snapshot(
                 self.project, configuration_document()["revision"]
@@ -425,10 +450,13 @@ class EffectiveConfigurationTests(ConfiguredProjectTestCase):
         other = Credential(
             name="Project backend",
             provider="claude",
-            kind="token",
+            kind="login",
             encrypted_payload="other-encrypted-reference",
         )
         Credential.objects.bulk_create([other])
+        from .test_support import verify_fixture_subscription
+
+        verify_fixture_subscription(other)
         ProjectRunnerSettings.objects.create(
             project=self.project,
             overrides={
@@ -440,6 +468,7 @@ class EffectiveConfigurationTests(ConfiguredProjectTestCase):
                 },
             },
         )
+        self.approve_configured_project()
         accounts = configuration_document()["accounts"]
         self.assertIn(
             {
@@ -448,20 +477,12 @@ class EffectiveConfigurationTests(ConfiguredProjectTestCase):
                 "project_ids": [self.project.pk],
                 "token_budget": None,
                 "budget_conflict": False,
-                "subscription_verified": False,
-            },
-            accounts,
-        )
-        self.assertIn(
-            {
-                "backend": "codex",
-                "credential_id": self.backend.pk,
-                "project_ids": [],
-                "token_budget": None,
-                "budget_conflict": False,
                 "subscription_verified": True,
             },
             accounts,
+        )
+        self.assertNotIn(
+            self.backend.pk, {entry["credential_id"] for entry in accounts}
         )
 
     def test_structural_validity_does_not_establish_execution_readiness(self):

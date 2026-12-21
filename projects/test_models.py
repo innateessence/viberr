@@ -222,8 +222,9 @@ class ProjectTests(TestCase):
 
     def test_review_publication_opt_in_is_current_and_clears_with_review_workflow(self):
         self.assertFalse(self.project.publish_reviews)
+        self.project.mode = "contribute"
         self.project.review_prs = True
-        self.project.save(update_fields=["review_prs"])
+        self.project.save(update_fields=["mode", "review_prs"])
         previous_updated_at = self.project.updated_at
         stale = Project.objects.get(pk=self.project.pk)
 
@@ -261,8 +262,9 @@ class ProjectTests(TestCase):
             Project.objects.filter(pk=self.project.pk).update(file_issues=True)
 
     def test_filing_changes_advance_authority_without_restarting_analysis(self):
+        self.project.mode = "contribute"
         self.project.monitored = self.project.analyze_project = True
-        self.project.save(update_fields=["monitored", "analyze_project"])
+        self.project.save(update_fields=["mode", "monitored", "analyze_project"])
         Project.objects.filter(pk=self.project.pk).update(sync_analysis_failed=False)
         for requested in (True, False):
             with self.subTest(file_issues=requested):
@@ -278,8 +280,9 @@ class ProjectTests(TestCase):
                 self.assertIsNone(self.project.enabled_at)
 
     def test_stale_and_partial_saves_preserve_filing_revocation(self):
+        self.project.mode = "contribute"
         self.project.analyze_project = self.project.file_issues = True
-        self.project.save(update_fields=["analyze_project", "file_issues"])
+        self.project.save(update_fields=["mode", "analyze_project", "file_issues"])
         stale = Project.objects.get(pk=self.project.pk)
         self.project.file_issues = False
         self.project.save(update_fields=["file_issues"])
@@ -294,8 +297,9 @@ class ProjectTests(TestCase):
         self.assertFalse(stale.file_issues)
 
     def test_disabling_analysis_clears_filing_opt_in_on_partial_save(self):
+        self.project.mode = "contribute"
         self.project.analyze_project = self.project.file_issues = True
-        self.project.save(update_fields=["analyze_project", "file_issues"])
+        self.project.save(update_fields=["mode", "analyze_project", "file_issues"])
         self.project.analyze_project = False
         self.project.save(update_fields=["analyze_project"])
         self.project.refresh_from_db()

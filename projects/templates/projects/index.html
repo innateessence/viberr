@@ -8,11 +8,11 @@
 </section>
 {% endblock %}
 {% block content %}
-<details class="panel add-panel" id="add-project"{% if form.errors or runner_form.errors or form_unavailable %} open{% endif %}>
+<details class="panel add-panel" id="add-project"{% if form.errors or runner_form.errors or form_unavailable or access_review %} open{% endif %}>
   <summary>Add a project</summary>
   <section class="composer" aria-labelledby="add-title">
     <div class="section-heading"><h2 id="add-title">Add a project</h2><button class="icon-button close-panel" type="button" data-close-panel aria-label="Close add project">{% include "_icon.html" with name="close" %}</button></div>
-    <form method="post">{% include "projects/_form.html" with submit_label="Create project" %}</form>
+    <form method="post" data-project-editor>{% include "projects/_form.html" with submit_label="Create project" %}</form>
   </section>
 </details>
 <section class="projects-panel" aria-label="Projects">
@@ -68,6 +68,7 @@
         <td role="cell">
           <span class="workspace-cell-label" aria-hidden="true">Monitoring</span>
           <div class="monitoring-controls">
+            <span class="status-pill">{{ project.get_mode_display }}</span>
             <span class="status-pill{% if project.monitored %} status-active{% endif %}">{{ project.monitored|yesno:"On,Paused" }}</span>
           </div>
           <div class="project-workflows" role="group" aria-label="Configured workflows">
@@ -82,15 +83,23 @@
         <td role="cell">
           <span class="workspace-cell-label" aria-hidden="true">GitHub writes</span>
           {% if project.native_issue_work_available %}Pull requests if authorized{% else %}No automatic PRs{% endif %}
+          {% if project.fix_issues and project.mode != 'observe' and not project.publish_prs %}
+          <span class="cell-note">Private fixes held</span>
+          {% endif %}
           {% if project.fix_issues or not project.review_prs and not project.analyze_project %}
           <span class="cell-note">{{ project.checks_label }}</span>
           <span class="cell-note">Limit of {{ project.max_open_prs }} open Vibearr PR{{ project.max_open_prs|pluralize }}</span>
           {% endif %}
           {% if project.review_prs %}
-          <span class="cell-note">{% if project.publish_reviews %}{% if project.monitored %}GitHub reviews if eligible{% else %}GitHub reviews paused{% endif %}{% else %}Private PR reviews{% endif %}</span>
+          <span class="cell-note">{% if project.mode == 'observe' %}PR discovery only{% elif project.publish_reviews %}{% if project.monitored %}GitHub reviews if eligible{% else %}GitHub reviews paused{% endif %}{% else %}Private PR reviews{% endif %}</span>
           {% endif %}
           {% if project.analyze_project %}
-          <span class="cell-note">{% if project.file_issues %}{% if not project.monitored %}GitHub issue filing paused{% elif project.analysis_sync_wait %}GitHub issue filing waiting{% else %}GitHub issues if eligible{% endif %}{% else %}Private analysis{% endif %}</span>
+          <span class="cell-note">{% if project.mode == 'observe' %}Analysis discovery only{% elif project.file_issues %}{% if not project.monitored %}GitHub issue filing paused{% elif project.analysis_sync_wait %}GitHub issue filing waiting{% else %}GitHub issues if eligible{% endif %}{% else %}Private analysis{% endif %}</span>
+          {% endif %}
+          {% if project.mode != 'observe' %}
+            {% if not project.runner_approvals %}<span class="cell-note">No Code Runners allowed</span>
+            {% elif not project.source_access_approved %}<span class="cell-note">Review Code Runner access</span>{% endif %}
+            {% if project.missing_write_approval and project.source_access_approved %}<span class="cell-note">Review GitHub publication access</span>{% endif %}
           {% endif %}
         </td>
         <td class="project-activity workspace-row-wide" role="cell">

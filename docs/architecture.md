@@ -15,6 +15,18 @@ trusted runner handles eligible GitHub posts when the project authorizes them,
 using publication credentials selected separately from discovery and source reads.
 [Runner credential boundary](runner-credentials.md).
 
+Project discovery follows monitoring and workflow switches. A claim additionally
+requires a processing mode and an approved profile bound to the current runner
+identity. The app checks the pinned source recipient before protected actions.
+GitHub publication requires a separate approved credential and explicit
+permission for the particular write. Read-only reconciliation retains the
+original registered effect and author.
+When trusted GitHub source reads or delivered PR observation verify a transfer
+of the same upstream repository, the app clears approvals and rejects source
+and grants tied to the previous owner. A partial read leaves the owner
+unverified until discovery checks both the canonical URL and owner. A later
+transfer back still requires fresh confirmation.
+
 Runtime services receive no Docker daemon, host namespaces or host checkout/home
 mounts. Images are immutable, root filesystems are read-only, and writable state
 uses private named volumes or bounded tmpfs. Production database and application

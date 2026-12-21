@@ -170,13 +170,30 @@ def claim_run(
             "Finish or cancel the subscription sign-in before claiming work."
         )
     from .followup_services import followup_wait_reason
+    from .configuration import configuration_document
+
+    document = configuration_document(runner)
+    if configuration_revision != document["revision"]:
+        raise ValidationError(
+            {
+                "configuration_revision": "Configuration changed; fetch configuration and repeat preflight."
+            }
+        )
+
+    def allowed(workflow, requested):
+        return {
+            entry["project_id"]
+            for entry in document["projects"]
+            if entry[f"{workflow}_dispatch_available"]
+            and (requested is None or entry["project_id"] in requested)
+        }
 
     eligible = claimable_items(
         native=True,
-        project_ids=project_ids,
+        project_ids=allowed("native", project_ids),
         manual_only=manual_only,
-        review_project_ids=review_project_ids,
-        analysis_project_ids=analysis_project_ids,
+        review_project_ids=allowed("review", review_project_ids or []),
+        analysis_project_ids=allowed("analysis", analysis_project_ids or []),
     )
     skipped_projects = set()
     for candidate in eligible.select_related("project").iterator():

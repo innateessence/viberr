@@ -10,9 +10,18 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from projects.models import Project
+from credentials.test_models import TEST_KEY
+from projects.models import Project, ValidationChecks
 from runner_control.auth import token_digest
+from runner_control.configuration import configuration_document
 from runner_control.models import Run, RunnerIdentity, RunEvidence
+from runner_control.secrets import issue_source_credential
+from runner_control.services import RunConflict, claim_run
+from runner_control.test_support import (
+    approve_test_project,
+    provision_controller,
+    provision_test_profile,
+)
 
 from .github import GitHubAPIError, issue_data, read_issue
 from .models import IssueDecision, QueueItem
@@ -430,16 +439,34 @@ class WorkSelectionTests(TestCase):
         with self.assertRaises(ValidationError):
             record_verified_merge(**{**values, "merge_sha": "b" * 40})
 
-    @override_settings(VIBEARR_API_TOKEN="test")
-    def test_generic_api_cannot_bypass_hold(self):
-        self.issue(labels=["vibearr:hold"])
-        response = self.client.post(
-            reverse("api_claim"),
-            "{}",
-            content_type="application/json",
-            HTTP_AUTHORIZATION="Bearer test",
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_approved_runner_api_cannot_bypass_hold(self):
+        held = self.issue(labels=["vibearr:hold"])
+        ready = self.issue(2)
+        self.runner = RunnerIdentity.objects.create(
+            name="hold-check", token_digest=token_digest("runner-token")
         )
-        self.assertIsNone(response.json()["item"])
+        provision_controller(self)
+        self.project.validation_profile = ValidationChecks.STDLIB
+        approve_test_project(
+            self.project, provision_test_profile(self.runner), publish_prs=True
+        )
+        revision = configuration_document(self.runner)["revision"]
+        response = self.client.post(
+            reverse("runner_claim"),
+            {
+                "run_id": str(uuid4()),
+                "configuration_revision": revision,
+                "project_ids": [self.project.pk],
+            },
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer runner-token",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["item"]["id"], ready.pk)
+        held.refresh_from_db()
+        self.assertEqual(held.status, QueueItem.Status.QUEUED)
+        self.assertIsNone(held.claim_token)
 
     def test_reopening_completed_issue_does_not_requeue(self):
         item = self.issue()
@@ -567,17 +594,25 @@ class WorkSelectionTests(TestCase):
                 "work_queue.github.repository_metadata",
                 return_value=source_repository(owner_id=777),
             ),
-            patch("work_queue.github.read_issue", return_value=original),
+            patch("work_queue.github.read_issue") as read,
         ):
-            with self.assertRaisesMessage(ValidationError, "author is not permitted"):
+            with self.assertRaisesMessage(
+                RunConflict, "transferred repository ownership"
+            ):
                 refresh_issue_for_launch(
                     item_id=claimed.pk, claim_token=claimed.claim_token, token="test"
                 )
+        read.assert_not_called()
         self.project.refresh_from_db()
         claimed.refresh_from_db()
         self.assertEqual(self.project.github_owner_id, 777)
         self.assertNotIn("comments", claimed.source_snapshot)
+        requeue_items(QueueItem.objects.filter(pk=claimed.pk))
+        claimed.refresh_from_db()
+        self.assertIn("author is not permitted", source_wait_reason(claimed))
+        self.assertIsNone(claim_next())
 
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
     def test_transfer_preserves_explicit_author_permission(self):
         self.project.permitted_author_ids = [42]
         self.project.save()
@@ -589,13 +624,50 @@ class WorkSelectionTests(TestCase):
                 "work_queue.github.repository_metadata",
                 return_value=source_repository(owner_id=777),
             ),
-            patch("work_queue.github.read_issue", return_value=original),
+            patch("work_queue.github.read_issue") as read,
         ):
-            snapshot = refresh_issue_for_launch(
-                item_id=claimed.pk, claim_token=claimed.claim_token, token="test"
-            )
+            with self.assertRaisesMessage(
+                RunConflict, "transferred repository ownership"
+            ):
+                refresh_issue_for_launch(
+                    item_id=claimed.pk, claim_token=claimed.claim_token, token="test"
+                )
+        read.assert_not_called()
         self.project.refresh_from_db()
         self.assertEqual(self.project.github_owner_id, 777)
+        self.assertEqual(self.project.permitted_author_ids, [42])
+        requeue_items(QueueItem.objects.filter(pk=claimed.pk))
+        runner = RunnerIdentity.objects.create(
+            name="transfer-retry", token_digest=token_digest("runner-token")
+        )
+        profile = provision_test_profile(runner)
+        self.project.validation_profile = ValidationChecks.STDLIB
+        approve_test_project(self.project, profile, publish_prs=True)
+        run = claim_run(
+            runner=runner,
+            run_id=uuid4(),
+            configuration_revision=configuration_document(runner)["revision"],
+        )
+        self.assertEqual(run.item_id, claimed.pk)
+        self.assertNotEqual(run.item.claim_token, claimed.claim_token)
+        selected = issue_source_credential(runner, run.pk, run.item.claim_token)
+        with (
+            patch(
+                "work_queue.github.repository_metadata",
+                return_value=source_repository(owner_id=777),
+            ),
+            patch("work_queue.github.read_issue", return_value=original),
+            patch("work_queue.github.open_pull_references", return_value={}),
+        ):
+            snapshot = refresh_issue_for_launch(
+                item_id=run.item_id,
+                claim_token=run.item.claim_token,
+                token=selected["material"]["secret"],
+                credential=selected["credential"],
+                runner=runner,
+                run_id=run.pk,
+                mode="initial",
+            )
         self.assertEqual(snapshot["metadata"]["author_id"], 42)
 
     def test_source_refresh_fences_project_reassignment_during_fetch(self):
@@ -749,14 +821,20 @@ class FreshRepositoryAuthorityTests(TestCase):
             self.assertEqual(path, "/repos/new-owner/repo/issues/1")
             return raw, {}
 
-        with patch("work_queue.github.github_read", side_effect=provider):
-            with self.assertRaisesMessage(ValidationError, "author is not permitted"):
+        with patch("work_queue.github.github_read", side_effect=provider) as read:
+            with self.assertRaisesMessage(
+                RunConflict, "transferred repository ownership"
+            ):
                 refresh_issue_for_launch(
                     item_id=claimed.pk, claim_token=claimed.claim_token, token="test"
                 )
+        read.assert_called_once_with("/repositories/99", "test")
         project.refresh_from_db()
         self.assertEqual(project.github_owner_id, 777)
         self.assertEqual(project.github_default_branch, "trunk")
         self.assertEqual(
             project.repository_url, "https://github.com/new-owner/repo.git"
         )
+        requeue_items(QueueItem.objects.filter(pk=claimed.pk))
+        claimed.refresh_from_db()
+        self.assertIn("author is not permitted", source_wait_reason(claimed))

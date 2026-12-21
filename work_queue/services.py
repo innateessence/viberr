@@ -123,8 +123,53 @@ def repository_authority_state(project):
     return {field: getattr(project, field) for field in fields}
 
 
+def observed_owner_transfer(repository, expected):
+    return bool(
+        repository
+        and repository["repository_id"] == expected["github_repository_id"]
+        and expected["github_owner_id"] is not None
+        and repository["owner_id"] != expected["github_owner_id"]
+    )
+
+
 class RepositoryObservationSuperseded(ValidationError):
     pass
+
+
+class RepositoryOwnerChanged(Exception):
+    pass
+
+
+def verify_observed_repository_owner(
+    repository_id, owner_id, expected_id, expected_owner
+):
+    if (
+        type(repository_id) is int
+        and repository_id == expected_id
+        and type(owner_id) is int
+        and 0 < owner_id < 2**63
+        and owner_id != expected_owner
+    ):
+        raise RepositoryOwnerChanged
+
+
+def revoke_observed_repository_owner(project, expected):
+    """Record an owner change under the caller's locked, reauthorized source scope."""
+    from runner_control.services import RunConflict
+
+    try:
+        verify_repository_authority(project, expected)
+    except ValidationError as exc:
+        raise RunConflict(
+            "Repository authority changed during the GitHub read."
+        ) from exc
+    # A partial read has no verified canonical URL for the new owner.
+    Project.objects.filter(pk=project.pk).update(
+        github_owner_id=None,
+        github_authority_version=project.github_authority_version + 1,
+        runner_approvals={},
+        access_version=project.access_version + 1,
+    )
 
 
 def verify_repository_authority(project, expected):
@@ -200,12 +245,41 @@ def accept_repository_observation(*, project, repository, expected):
         and current.github_repository_id != repository["repository_id"]
     ):
         raise ValidationError("Repository identity changed; observation is blocked.")
+    approvals = current.runner_approvals
+    access_version = current.access_version
+    if (
+        current.github_owner_id is not None
+        and current.github_owner_id != repository["owner_id"]
+    ):
+        approvals = {}
+        access_version += 1
+    elif (
+        current.github_repository_id is None
+        and current.repository_url.casefold() == repository["repository_url"].casefold()
+    ):
+        # Pin first verification without interrupting a manual claim against the approved URL.
+        approvals = {
+            profile: (
+                {
+                    **pin,
+                    "repository_id": repository["repository_id"],
+                    "repository_owner_id": repository["owner_id"],
+                }
+                if pin["repository_id"] is None
+                and pin["repository_url"].casefold()
+                == current.repository_url.casefold()
+                else pin
+            )
+            for profile, pin in approvals.items()
+        }
     Project.objects.filter(pk=current.pk).update(
         github_repository_id=repository["repository_id"],
         github_owner_id=repository["owner_id"],
         github_default_branch=repository["default_branch"],
         repository_url=repository["repository_url"],
         github_authority_version=current.github_authority_version + 1,
+        runner_approvals=approvals,
+        access_version=access_version,
     )
     current.refresh_from_db()
     return current
@@ -1700,7 +1774,7 @@ def refresh_issue_for_launch(
         registered,
     )
     from runner_control.secrets import issue_source_credential
-    from runner_control.services import owned_run, verify_active
+    from runner_control.services import RunConflict, owned_run, verify_active
 
     if mode is not None and (
         not isinstance(mode, str)
@@ -1747,6 +1821,31 @@ def refresh_issue_for_launch(
         verify_repository_authority(run.item.project, expected_authority)
         authorize(run)
 
+    def verify_observed_owner(repository):
+        if not observed_owner_transfer(repository, expected_authority):
+            return
+        _apply_source_refresh(
+            expected_authority=expected_authority,
+            project_id=item.project_id,
+            item_id=item_id,
+            claim_token=claim_token,
+            repository=repository,
+            fresh=None,
+            comments=None,
+            competing_pulls=None,
+            fresh_open_pulls=(),
+            runner=runner,
+            run_id=run_id,
+            mode=mode,
+            expected_revision=expected_revision,
+            token=token,
+            operation_id=operation_id,
+            credential=credential,
+        )
+        raise RunConflict(
+            "Project access changed after GitHub transferred repository ownership."
+        )
+
     repository = None
     comments = None
     fresh = None
@@ -1770,6 +1869,7 @@ def refresh_issue_for_launch(
                 else item.project.github_repository_id
             ),
         )
+        verify_observed_owner(repository)
     if publication or followup:
         frozen_owner = (
             followup["owner_id"]
@@ -1823,6 +1923,7 @@ def refresh_issue_for_launch(
         current_repository = repository_metadata(
             item.project.repository_url, token, repository["repository_id"]
         )
+        verify_observed_owner(current_repository)
         if (publication or followup) and current_repository != repository:
             raise GitHubAPIError(
                 "Repository identity changed during publication source collection."
@@ -1889,6 +1990,10 @@ def _apply_source_refresh(
     credential=None,
 ):
     from runner_control.auth import token_digest
+    from runner_control.configuration import (
+        authorize_project_access,
+        configuration_document,
+    )
     from runner_control.models import Run
     from runner_control.native_services import (
         authorize,
@@ -1906,6 +2011,7 @@ def _apply_source_refresh(
 
     publication = mode == "publication"
     continuation = mode in {"continuation", "publication"}
+    transfer = observed_owner_transfer(repository, expected_authority)
     reason = ""
     run = None
     followup = None
@@ -1916,10 +2022,15 @@ def _apply_source_refresh(
             verify_active(run, claim_token)
             if run.item_id != item_id:
                 raise ValidationError("Run does not own this source item.")
+            authorize_project_access(run, configuration_document(runner), "native")
             followup = run.configuration_snapshot.get("followup")
             if run.item.source == QueueItem.Source.GITHUB or mode is not None:
                 secret = issue_source_credential(runner, run_id, claim_token)
-                if competing_pulls is not None or followup:
+                if (
+                    competing_pulls is not None
+                    or followup
+                    or (transfer and credential is not None)
+                ):
                     verify_source_read_credential(secret, token, credential)
             if mode is not None:
                 run, _ = lock_scope(run, claim_token)
@@ -1944,6 +2055,12 @@ def _apply_source_refresh(
             run.item = item
             verify_active(run, claim_token)
             authorize_fork(run)
+        if transfer:
+            # Commit the new owner and revoke approvals without importing source for the old claim.
+            accept_repository_observation(
+                project=project, repository=repository, expected=expected_authority
+            )
+            return None
         if item.source == QueueItem.Source.MANUAL:
             if mode is None:
                 return item.source_snapshot

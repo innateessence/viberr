@@ -2,7 +2,6 @@
 
 from uuid import uuid5
 
-from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.http import JsonResponse
@@ -10,8 +9,6 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.views.decorators.debug import sensitive_variables
 
-from credentials.models import APISettings, Credential
-from credentials.redaction import selected_credential_values
 from projects.models import Project
 from projects.validators import normalize_repository_url
 from vibearr_runner.gates import schedule
@@ -25,7 +22,7 @@ from .auth import runner_api_view, token_digest
 from .configuration import configuration_document, issue_filing_snapshot
 from .findings import analysis_dismissal_fingerprints, analysis_fingerprint
 from .issue_filing_evidence import public_finding, public_issue
-from .models import FindingDismissal, Run, RunEvidence, RunnerSettings
+from .models import FindingDismissal, Run, RunEvidence
 from .publication_requests import (
     REPOSITORY_WINDOW,
     positive_id,
@@ -34,6 +31,7 @@ from .publication_requests import (
     publication_window,
     valid_digest,
 )
+from .secrets import publication_token
 from .services import (
     ISSUE_FILING_DISPATCH,
     ISSUE_FILING_RESULT,
@@ -112,6 +110,8 @@ def _current_configuration(run, document, claim):
         configuration = authorize_analysis_configuration(run, document)
     except RunConflict:
         return "stale", None
+    if not configuration["file_issues"]:
+        return "unavailable", None
     pinned = run.configuration_snapshot["filing"]
     current = issue_filing_snapshot(document, configuration, item.project)
     if not isinstance(pinned, dict) or set(pinned) != set(current):
@@ -129,52 +129,6 @@ def _current_configuration(run, document, claim):
     ):
         return "unavailable", None
     return "", current
-
-
-@sensitive_variables()
-def _publication_token(document, configuration):
-    reference = configuration["credential_id"]
-    imported = (
-        APISettings.objects.filter(pk=1)
-        .values_list("github_credential_id", flat=True)
-        .first()
-    )
-    read_references = {
-        document["global"]["issue_credential_id"],
-        imported,
-        *Project.objects.values_list("credential_id", flat=True),
-        *RunnerSettings.objects.values_list("issue_credential_id", flat=True),
-        *(
-            project["effective"]["issue_credential_id"]
-            for project in document["projects"]
-        ),
-    }
-    read_references.discard(None)
-    if reference in read_references:
-        return None
-    credential = (
-        Credential.objects.select_for_update()
-        .filter(
-            pk=reference,
-            provider=Credential.Provider.GITHUB,
-            kind=Credential.Kind.TOKEN,
-            revoked_at__isnull=True,
-            secret_version=configuration["secret_version"],
-        )
-        .first()
-    )
-    if credential is None:
-        return None
-    try:
-        token = credential.get_secret()["secret"]
-        if any(
-            constant_time_compare(token, value)
-            for value in selected_credential_values(read_references)
-        ):
-            return None
-        return token
-    except (ImproperlyConfigured, ValidationError, KeyError):
-        return None
 
 
 @sensitive_variables()
@@ -296,7 +250,9 @@ def _filing(runner, run_id, claim, data, request_secrets):
         or prior.payload["digest"] != issue_digest
     ):
         return _done(run, "unknown")
-    token = _publication_token(document, configuration)
+    token = publication_token(
+        configuration["credential_id"], configuration["secret_version"]
+    )
     if not token:
         return _done(run, "unknown" if prior else "unavailable")
     if not publication_window(run):

@@ -3,7 +3,6 @@ from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -151,7 +150,7 @@ class FollowupTests(PublicationObservationMixin, TestCase):
         type(self.github).objects.filter(pk=self.github.pk).update(
             revoked_at=timezone.now()
         )
-        with self.assertRaisesMessage(ValidationError, "missing or revoked"):
+        with self.assertRaisesMessage(RunConflict, "Project access changed"):
             secret_document(grant, self.runner)
 
     def test_late_competing_pull_blocks_followup_repository_grant_with_own_pull_exempt(

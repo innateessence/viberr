@@ -89,7 +89,12 @@ def delete_project(project_id):
     Project.objects.filter(pk=project.pk).update(
         deleted_at=now,
         monitored=False,
+        mode="observe",
         fix_issues=False,
+        publish_prs=False,
+        publish_reviews=False,
+        file_issues=False,
+        runner_approvals={},
         credential=None,
         sync_lock_token=None,
         sync_lock_until=None,

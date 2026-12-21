@@ -8,12 +8,17 @@ from django.utils import timezone
 
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
+from projects.models import Project
 
 from .configuration import configuration_for_settings
 from .gate_models import RunnerGateEvidence
 from .models import RunnerIdentity
-from .settings_models import RunnerSettings, TokenBudget
-from .test_support import verify_fixture_subscription
+from .settings_models import TokenBudget
+from .test_support import (
+    approve_test_project,
+    provision_test_profile,
+    verify_fixture_subscription,
+)
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -35,11 +40,14 @@ class ActivityBudgetTests(TestCase):
         identity = RunnerIdentity.objects.create(
             name="Fixture runner", token_digest="a" * 64
         )
-        settings = RunnerSettings.objects.create(
-            name="Activity profile",
-            identity=identity,
-            implementation_backend="codex",
-            implementation_credential=credential,
+        settings = provision_test_profile(identity, account=credential)
+        approve_test_project(
+            Project.objects.create(
+                name="Activity fixture",
+                repository_url="https://github.com/example/activity",
+            ),
+            settings,
+            publish_prs=True,
         )
         configuration = configuration_for_settings(settings)
         reading = {

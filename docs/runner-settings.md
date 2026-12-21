@@ -153,7 +153,8 @@ recipe. **Python 3.12 unittest** discovers tests in `tests/` for standard-librar
 projects, including projects with source in `src/`. The worker runs those checks
 without third-party packages. Missing or failing tests block pull request delivery.
 New projects start with **No supported checks**, which allows issue monitoring and
-sync while native work waits for a recipe. Manual queue API access stays available.
+sync while native work waits for a recipe. The queue API accepts manual submissions.
+New claims require an approved managed runner and current project access.
 Existing projects can keep **Use runner settings** to inherit their assigned
 runner's validation policy. The editor previews the default runner. Selecting one
 of the three explicit options applies it to every runner for that project.

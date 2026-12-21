@@ -23,7 +23,7 @@ from credentials.references import (
     configuration_credential_ids,
     snapshot_redaction_credential_ids,
 )
-from projects.models import Project, ValidationChecks
+from projects.models import Project
 from projects.validators import normalize_repository_url
 from vibearr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
@@ -110,46 +110,59 @@ GATE_WAIT_REASONS = (
 
 
 def review_queue_project_ids():
-    return _read_only_queue_project_ids(
-        QueueItem.Source.PULL, "review_dispatch_available"
-    )
+    if QueueItem.objects.filter(
+        source=QueueItem.Source.PULL, status=QueueItem.Status.QUEUED
+    ).exists():
+        return queue_project_access()["review"]
+    return set()
 
 
 def analysis_queue_project_ids():
-    return _read_only_queue_project_ids(
-        QueueItem.Source.ANALYSIS, "analysis_dispatch_available"
-    )
-
-
-def _read_only_queue_project_ids(source, dispatch_key):
-    if not QueueItem.objects.filter(
-        source=source, status=QueueItem.Status.QUEUED
+    if QueueItem.objects.filter(
+        source=QueueItem.Source.ANALYSIS, status=QueueItem.Status.QUEUED
     ).exists():
-        return set()
-    settings = RunnerSettings.objects.filter(
-        Q(pk=1) | Q(enabled=True, identity__enabled=True)
-    )
-    return {
-        project["project_id"]
-        for saved in settings
-        for project in configuration_for_settings(saved, read_only=True)["projects"]
-        if project[dispatch_key]
+        return queue_project_access()["analysis"]
+    return set()
+
+
+def queue_project_access() -> dict[str, set[int]]:
+    project_ids: dict[str, set[int]] = {
+        "approved": set(),
+        "native": set(),
+        "review": set(),
+        "analysis": set(),
     }
+    if not QueueItem.objects.filter(status=QueueItem.Status.QUEUED).exists():
+        return project_ids
+    profiles = RunnerSettings.objects.filter(
+        enabled=True, identity__enabled=True
+    ).select_related("identity")
+    for profile in profiles:
+        try:
+            document = configuration_for_settings(profile, read_only=True)
+        except PolicyError:
+            continue
+        for project in document["projects"]:
+            project_id = project["project_id"]
+            if project["access_approved"]:
+                project_ids["approved"].add(project_id)
+            if project["native_dispatch_available"] and not project["errors"]:
+                project_ids["native"].add(project_id)
+            if project["review_dispatch_available"]:
+                project_ids["review"].add(project_id)
+            if project["analysis_dispatch_available"]:
+                project_ids["analysis"].add(project_id)
+    return project_ids
 
 
-def eligible_queue_items(review_project_ids=None, analysis_project_ids=None):
-    project_ids = Project.objects.exclude(
-        validation_profile=ValidationChecks.UNSUPPORTED
-    ).values_list("pk", flat=True)
-    if review_project_ids is None:
-        review_project_ids = review_queue_project_ids()
-    if analysis_project_ids is None:
-        analysis_project_ids = analysis_queue_project_ids()
+def eligible_queue_items(project_access=None):
+    if project_access is None:
+        project_access = queue_project_access()
     return claimable_items(
         native=True,
-        project_ids=project_ids,
-        review_project_ids=review_project_ids,
-        analysis_project_ids=analysis_project_ids,
+        project_ids=project_access["native"],
+        review_project_ids=project_access["review"],
+        analysis_project_ids=project_access["analysis"],
     )
 
 

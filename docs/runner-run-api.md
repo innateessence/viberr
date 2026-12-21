@@ -5,6 +5,14 @@ The queue HTTP API and machine control API use separate bearer credentials.
 its dedicated token; it cannot authenticate generic queue calls, and the generic
 token cannot claim owned runner work or retrieve execution credentials.
 
+`POST /api/v1/items/` still enqueues manual submissions.
+`POST /api/v1/items/claim/` returns HTTP 410. Configure a managed runner, assign
+its identity to a profile and confirm project access in Projects, then use
+`POST /api/v1/runner/runs/claim/` with the runner token, controller proof and
+current configuration revision. Use `manual_only: true` and the selected
+project IDs for manual-only claims. Existing legacy tokens can finish their
+original items through `/api/v1/items/<id>/finish/`.
+
 All machine paths begin `/api/v1/runner/`. GET identity/configuration/readback
 calls are observations; they cannot claim or start work. Claims, controller
 binding, immutable artifacts, native dispatch/status, delivery and completion
@@ -20,11 +28,19 @@ have their own authenticated POST contracts and idempotency identities.
 | `runs/<UUID>/analysis/filing/` | Authorize or reconcile issue filing after a verified private scan |
 | `runs/<UUID>/finish/` | Complete the owned attempt with its verified result |
 
+Machine configuration includes projects with a current approval for the caller's
+profile. Candidates require an enabled workflow and mode. Multiple approved
+profiles can run private workflows with distinct model accounts. GitHub writes
+require a single approved publication connection across the project.
+
 Persist a run UUID before claiming. Repeating that UUID returns its original
 attempt or empty observation; it never selects new work. Use a new UUID for a new
 poll. Only claim/recovery responses expose the active claim token. Ordinary
 readbacks omit tokens, digests and secret payloads. The server enforces one active
 owned task and rejects foreign, stale or conflicting writes.
+Project mode and approved profile/account/source pins are checked on claim and
+again at protected dispatch. The claim also pins whether that attempt can
+publish. A later grant does not authorize previously private work.
 
 Ownership is bound to a private controller secret and durable local journal.
 Immutable contexts, plans, native operations and factory artifacts retain their

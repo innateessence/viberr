@@ -26,7 +26,11 @@ from work_queue.services import (
     source_wait_reason,
 )
 
-from .configuration import configuration_document, project_fork
+from .configuration import (
+    authorize_project_access,
+    configuration_document,
+    project_fork,
+)
 from .factory_native import intake_only
 from .models import Run
 from .services import (
@@ -253,20 +257,8 @@ def authorize(run, document=None):
     controls = document["global"]
     if not controls["enabled"] or controls["paused"]:
         raise RunConflict("Native execution is disabled or paused.")
-    project = next(
-        (
-            entry
-            for entry in document["projects"]
-            if entry["project_id"] == run.item.project_id
-        ),
-        None,
-    )
-    if (
-        project is None
-        or project["errors"]
-        or (project.get("review_prs") or project.get("analyze_project"))
-        and not project.get("fix_issues")
-    ):
+    project = authorize_project_access(run, document, "native")
+    if project["errors"]:
         raise RunConflict("Native project configuration is unavailable.")
     if (
         project["project_id"] != run.configuration_snapshot["project_id"]

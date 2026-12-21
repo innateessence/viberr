@@ -21,6 +21,7 @@ from runner_control.models import Run, RunnerIdentity
 from runner_control.secrets import secret_document, validate_credential
 from runner_control.services import RunConflict, claim_run
 from runner_control.settings_models import RunnerSettings, TokenBudget
+from runner_control.test_support import approve_test_project, provision_test_profile
 from vibearr_executor.contracts import Conflict
 from vibearr_executor.managed_login import remove_login, save_login
 from vibearr_executor.test_browser_login import CODEX_TEST_ID, LoginFixture, USER_CODE
@@ -338,14 +339,26 @@ class BrowserLoginTests(BrowserLoginFixture, TestCase):
             {"token_budget": original.token_budget_id},
         )
         self.assertEqual(response.status_code, 302)
-        RunnerSettings.objects.filter(pk=1).update(
-            implementation_backend="codex", implementation_credential_id=original.pk
-        )
         RunnerPreflightGrant.objects.create(runner=self.runner, credential=original)
-        grant = secret_document(
-            {"scope": "preflight", "backend": "codex", "credential_id": original.pk},
-            self.runner,
+        preflight = {
+            "scope": "preflight",
+            "backend": "codex",
+            "credential_id": original.pk,
+        }
+        profile = provision_test_profile(self.runner, account=original)
+        with self.assertRaisesMessage(
+            ValidationError, "not selected for runner preflight"
+        ):
+            secret_document(preflight, self.runner)
+        approve_test_project(
+            Project.objects.create(
+                name="Authorized fixture",
+                repository_url="https://github.com/example/approved",
+            ),
+            profile,
+            publish_prs=True,
         )
+        grant = secret_document(preflight, self.runner)
         self.assertEqual(grant["subscription_account"], account)
         self.assertEqual(
             grant["subscription_credential_ids"], [original.pk, redundant.pk]

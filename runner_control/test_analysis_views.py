@@ -15,6 +15,7 @@ from .deletion import delete_credential
 from .findings import active_findings, analysis_fingerprint, dismiss_finding
 from .models import Run, RunnerIdentity, RunnerSettings
 from .test_review_claims import ReviewClaimFixture
+from .test_support import approve_test_project, provision_test_profile
 
 
 PATH = "src/stats.py"
@@ -500,10 +501,19 @@ class AnalysisViewsTests(TestCase):
         self.assertNotContains(self.client.get(home), message)
 
     def test_analysis_configuration_wait_uses_compact_queue_note(self):
+        profile = provision_test_profile(self.runner, writer=False)
+        approve_test_project(self.project, profile)
         today = timezone.now().astimezone(UTC).date().isoformat()
         QueueItem.objects.filter(pk=self.item.pk).update(
             source_metadata={**self.revision, "day": today},
             status=QueueItem.Status.QUEUED,
+        )
+        self.assertNotContains(
+            self.client.get(reverse("index")),
+            "Check the model and GitHub read access in Code Runners.",
+        )
+        RunnerSettings.objects.filter(pk=profile.pk).update(
+            analysis_model="invalid model"
         )
         response = self.client.get(reverse("index"))
         self.assertContains(

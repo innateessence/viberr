@@ -10,6 +10,7 @@ from .native_services import authorize, selected_account
 from .services import RunConflict
 from .settings_models import ProjectRunnerSettings
 from .test_analysis_control import AnalysisFixture
+from .test_support import approve_test_project
 
 
 class TaskModelRoutingTests(AnalysisFixture, TestCase):
@@ -30,8 +31,7 @@ class TaskModelRoutingTests(AnalysisFixture, TestCase):
         )
 
     def claim_coding(self):
-        self.project.fix_issues = True
-        self.project.save(update_fields=["fix_issues"])
+        approve_test_project(self.project, self.settings, publish_prs=True)
         enqueue_item(project=self.project, title="Implementation task")
         response = self.configured_review_claim(
             project_ids=[self.project.pk], review_project_ids=[]
@@ -95,6 +95,7 @@ class TaskModelRoutingTests(AnalysisFixture, TestCase):
             {entry["model"] for entry in effective["factory"]["roles"].values()},
             {model},
         )
+        approve_test_project(self.project, self.settings)
         self.assertEqual(
             selected_account(self.claim_analysis())["credential_id"], claude.pk
         )

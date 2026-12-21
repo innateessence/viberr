@@ -37,6 +37,7 @@ from .recovery_services import request_cancellation
 from .retention import acknowledge, purge_run
 from .test_native_protocol import NativeProtocolMixin
 from .test_review_claims import ReviewClaimFixture
+from .test_support import approve_test_project
 
 
 PAUSED = {"error": "Native execution is paused.", "code": "analysis_paused"}
@@ -110,6 +111,16 @@ class AnalysisFixture(ReviewClaimFixture):
 
 
 class AnalysisClaimTests(AnalysisFixture, TestCase):
+    def test_private_scan_dispatches_with_no_publication_connection(self):
+        self.settings.repository_credential = None
+        self.settings.save(update_fields=["repository_credential"])
+
+        run = self.claim_analysis()
+
+        self.assertNotIn("filing", run.configuration_snapshot)
+        self.assertEqual(self.grant(run, "implementation").status_code, 200)
+        self.assertEqual(self.grant(run, "repository").status_code, 400)
+
     def test_scan_is_explicit_and_coding_keeps_its_own_authority(self):
         enqueue_item(project=self.project, title="Existing manual task")
         legacy = self.candidates(include_reviews="true")
@@ -134,8 +145,7 @@ class AnalysisClaimTests(AnalysisFixture, TestCase):
             ).json()["run"]["state"],
             Run.State.EMPTY,
         )
-        self.project.fix_issues = True
-        self.project.save(update_fields=["fix_issues"])
+        approve_test_project(self.project, self.settings, publish_prs=True)
         ready = self.candidates(include_analysis="true")
         self.assertEqual(ready["project_ids"], [self.project.pk])
         self.assertEqual(ready["analysis_project_ids"], [self.project.pk])

@@ -9,7 +9,7 @@ from projects.api import project_data
 
 from .forms import QueueItemForm
 from .models import QueueItem
-from .services import READ_ONLY_SOURCES, claim_next, finish_item, source_wait_reason
+from .services import READ_ONLY_SOURCES, finish_item, source_wait_reason
 
 
 def item_data(item, *, include_claim=False):
@@ -72,11 +72,13 @@ def enqueue(request):
 @api_view("POST")
 def claim(request):
     data = read_body(request, ["execution_ref"])
-    execution_ref = string_field(data, "execution_ref", max_length=200)
-    item = claim_next(execution_ref=execution_ref, source=QueueItem.Source.MANUAL)
-    if item is None:
-        return JsonResponse({"item": None})
-    return JsonResponse({"item": item_data(item, include_claim=True)})
+    string_field(data, "execution_ref", max_length=200)
+    return JsonResponse(
+        {
+            "error": "Queue claims moved to /api/v1/runner/runs/claim/ for approved runner profiles."
+        },
+        status=410,
+    )
 
 
 @api_view("POST")

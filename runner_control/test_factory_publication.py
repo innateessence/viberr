@@ -313,8 +313,8 @@ class PublicationSourceFenceTests(NativeProtocolMixin, TestCase):
         operation = self.write("native_intent", self.intent)
 
         def rotate(*args):
-            type(self.github).objects.filter(pk=self.github.pk).update(
-                secret_version=self.github.secret_version + 1
+            type(self.source_read).objects.filter(pk=self.source_read.pk).update(
+                secret_version=self.source_read.secret_version + 1
             )
             return [], {"link": 'rel="next"'}
 
@@ -325,8 +325,8 @@ class PublicationSourceFenceTests(NativeProtocolMixin, TestCase):
             patch("work_queue.github.github_read", side_effect=rotate) as read,
         ):
             response = self.refresh(operation.operation_id)
-        self.assertEqual(response.status_code, 400, response.content)
-        self.assertIn("Issue credential changed", str(response.json()))
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("Project access changed", response.json()["error"])
         read.assert_called_once()
 
     def test_changed_repository_owner_blocks_before_open_pull_scan(self):
@@ -339,8 +339,17 @@ class PublicationSourceFenceTests(NativeProtocolMixin, TestCase):
             patch("work_queue.github.github_read") as read,
         ):
             response = self.refresh(operation.operation_id)
-        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertNotIn("source_snapshot", response.json())
         read.assert_not_called()
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.github_owner_id, 7)
+        self.assertEqual(self.project.runner_approvals, {})
+        for scope in ("run", "reconciliation"):
+            with self.subTest(scope=scope), self.assertRaises(RunConflict):
+                secret_document(
+                    {**self.repository_selection(), "scope": scope}, self.runner
+                )
 
     def repository_selection(self):
         return {

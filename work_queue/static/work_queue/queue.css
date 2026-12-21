@@ -206,9 +206,7 @@ label input:not([type="checkbox"]), label textarea { margin-top: 7px; }
 .field-error, .errorlist { color: var(--danger); font-size: 12px; margin: 7px 0 0; overflow-wrap: anywhere; }
 .errorlist { padding-left: 18px; margin-bottom: 12px; }
 .checkbox-label { display: flex; gap: 11px; align-items: flex-start; cursor: pointer; }
-form:not(:has(#id_review_prs:checked)) [data-review-publication],
-form:not(:has(#id_analyze_project:checked)) [data-analysis-publication] { display: none; }
-[data-publication-workflow] { margin-inline-start: 29px; }
+.checkbox-label:has(input:disabled) { cursor: default; }
 .checkbox-copy { display: block; }
 .checkbox-copy .field-hint { margin-top: 4px; }
 .form-actions { margin-top: 20px; display: flex; align-items: center; gap: 10px; padding-top: 18px; border-top: 1px solid var(--border); }
@@ -217,6 +215,31 @@ form:not(:has(#id_analyze_project:checked)) [data-analysis-publication] { displa
 .form-errors p { margin: 3px 0; }
 .project-editor { max-width: 1050px; margin-bottom: 24px; }
 .project-editor form { max-width: 850px; }
+.project-access { margin: 24px 0; padding: 0; }
+.project-access-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 8px 16px;
+  margin: 10px 0 0;
+}
+.project-access-facts dt { color: var(--muted); font-size: 12px; }
+.project-access-facts dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.project-access-facts.mode-descriptions { margin-bottom: 22px; }
+.project-access-runner {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  margin: 10px 0;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.project-access-runner h4 { margin: 0; }
+.project-access-review { margin: 0 0 18px; overflow-wrap: anywhere; }
+.project-access-review h3 { margin: 0 0 10px; }
+.project-access-review > .project-access-facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr));
+  margin: 14px 0;
+}
+.project-access-review > .form-actions { margin-top: 12px; }
 .settings-layout { display: grid; grid-template-columns: 165px minmax(0, 1fr); gap: 24px; align-items: start; }
 .section-nav { position: sticky; top: 84px; display: grid; gap: 3px; }
 .section-nav a { padding: 9px 12px; border-left: 2px solid var(--border); color: var(--muted); font-size: 12px; }
@@ -382,7 +405,10 @@ main details[open]:not(.item-details):not(.add-panel) > summary { margin-bottom:
 }
 @media (max-width: 800px) {
   .workspace-list button, .project-toolbar button, .finding-filter button, .finding-history,
-  .attempt-sections a, .pagination.table-footer a { min-height: 44px; }
+  .attempt-sections a, .pagination.table-footer a,
+  [data-project-editor] .form-actions .button-primary,
+  .project-access-runner > .checkbox-label { min-height: 44px; }
+  .project-access-runner > .checkbox-label { align-items: center; }
   .workspace-list .status-tabs { flex-wrap: wrap; overflow: visible; }
   .workspace-list .status-tabs a { min-height: 36px; }
   .attempt-sections { gap: 0 16px; }

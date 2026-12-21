@@ -1,4 +1,8 @@
-from .test_support import provision_controller, verify_fixture_subscription
+from .test_support import (
+    approve_test_project,
+    provision_controller,
+    verify_fixture_subscription,
+)
 import json
 from unittest.mock import patch
 import uuid
@@ -8,6 +12,7 @@ from django.urls import reverse
 
 from credentials.models import APISettings, Credential, SubscriptionLogin
 from credentials.test_models import TEST_KEY
+from projects.access import runner_choices
 from projects.models import Project, ValidationChecks
 from vibearr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
@@ -25,13 +30,34 @@ from .test_settings import ConfiguredProjectTestCase
 class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
     def setUp(self):
         super().setUp()
-        RunnerSettings.objects.filter(pk=1).update(enabled=True)
         self.token = "runner-settings-token-" + "a" * 32
         self.runner = RunnerIdentity.objects.create(
             name="configuration-test", token_digest=token_digest(self.token)
         )
         self.client.defaults["HTTP_AUTHORIZATION"] = f"Bearer {self.token}"
         provision_controller(self)
+        self.profile = RunnerSettings.objects.get(pk=1)
+        self.profile.identity = self.runner
+        self.profile.enabled = True
+        self.profile.save()
+        approve_test_project(self.project, self.profile, publish_prs=True)
+
+    def assign_profile(self, **values):
+        self.profile.identity = None
+        self.profile.save(update_fields=["identity"])
+        self.profile = RunnerSettings.objects.create(
+            name="Assigned",
+            identity=self.runner,
+            enabled=True,
+            implementation_backend="codex",
+            implementation_model=self.profile.implementation_model,
+            implementation_credential=self.backend,
+            issue_credential=self.source_read,
+            repository_credential=self.github,
+            **values,
+        )
+        self.project.runner_approvals = {}
+        approve_test_project(self.project, self.profile, publish_prs=True)
 
     def claim(self, revision):
         return self.client.post(
@@ -51,8 +77,15 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
                 "name": self.project.name,
                 "repository_url": self.project.repository_url,
                 "edit_version": edit_version,
+                "mode": self.project.mode,
                 "monitored": "on",
                 "fix_issues": "on",
+                "publish_prs": "on",
+                "allowed_runners": [
+                    choice["id"]
+                    for choice in runner_choices(self.project)
+                    if choice["recipient"]
+                ],
                 "validation_profile": checks,
             },
         )
@@ -77,7 +110,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
             project=self.project, title="Wait for subscription verification"
         )
         before = configuration_document()
-        self.assertFalse(before["accounts"][0]["subscription_verified"])
+        self.assertEqual(before["accounts"], [])
         response = self.claim(before["revision"])
         self.assertEqual(response.status_code, 200, response.content)
         self.assertIsNone(response.json()["item"])
@@ -104,6 +137,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
                 "implementation_credential_id": {"mode": "replace", "value": other.pk}
             },
         )
+        approve_test_project(unrelated, self.profile, publish_prs=True)
         ready = enqueue_item(project=unrelated, title="Ready with independent account")
         document = configuration_document()
         annotated = {
@@ -121,6 +155,10 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         self.github.set_secret("selected-github-token-for-fork-redaction")
         Credential.objects.filter(pk=self.github.pk).update(
             encrypted_payload=self.github.encrypted_payload
+        )
+        self.source_read.set_secret("selected-github-source-for-fork-redaction")
+        Credential.objects.filter(pk=self.source_read.pk).update(
+            encrypted_payload=self.source_read.encrypted_payload
         )
         Project.objects.filter(pk=self.project.pk).update(
             fork_url=f"https://github.com/personal/{slug}.git"
@@ -159,6 +197,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         plain = Project.objects.create(
             name="Plain", repository_url="https://github.com/example/plain"
         )
+        approve_test_project(plain, self.profile, publish_prs=True)
         ready = enqueue_item(project=plain, title="Safe task on another project")
         configured = self.read_unsafe_fork(slug)
         self.assertNotIn(
@@ -330,7 +369,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         )
         self.assertEqual(run.configuration_snapshot["policy_digest"], policy.digest)
 
-    def test_unsupported_checks_leave_only_generic_manual_work_claimable(self):
+    def test_unsupported_checks_block_managed_and_retired_queue_claims(self):
         self.edit_checks(ValidationChecks.UNSUPPORTED)
         item = enqueue_item(project=self.project, title="Work to run manually")
         configuration = self.client.get(reverse("runner_configuration")).json()
@@ -358,11 +397,13 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
             content_type="application/json",
             HTTP_AUTHORIZATION="Bearer generic-token",
         )
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json()["item"]["id"], item.pk)
+        self.assertEqual(response.status_code, 410, response.content)
+        item.refresh_from_db()
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
 
     def test_unchanged_legacy_checks_keep_assigned_runner_policy(self):
-        assigned = RunnerSettings.objects.create(name="Assigned", identity=self.runner)
+        self.assign_profile()
+        assigned = self.profile
         assigned.execution_policy["validation_profile"] = ValidationChecks.STDLIB
         assigned.save()
         url = reverse("edit_project", args=[self.project.pk])
@@ -400,15 +441,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         default = RunnerSettings.objects.get(pk=1)
         default.execution_policy["validation_profile"] = "unavailable-legacy-recipe"
         default.save()
-        RunnerSettings.objects.create(
-            name="Assigned",
-            identity=self.runner,
-            enabled=True,
-            implementation_backend="codex",
-            implementation_model=default.implementation_model,
-            implementation_credential=self.backend,
-            issue_credential=self.github,
-            repository_credential=self.github,
+        self.assign_profile(
             execution_policy={
                 **default.execution_policy,
                 "validation_profile": ValidationChecks.STDLIB,
@@ -443,6 +476,8 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         item = enqueue_item(
             project=self.project, title="Wait for current configuration"
         )
+        self.project.fix_issues = False
+        self.project.save(update_fields=["fix_issues"])
         original = configuration_document()
         self.project.monitored = True
         self.project.save(update_fields=["monitored"])
@@ -493,6 +528,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         ProjectRunnerSettings.objects.create(
             project=invalid, overrides={"implementation_model": {"mode": "clear"}}
         )
+        approve_test_project(invalid, self.profile, publish_prs=True)
         waiting = enqueue_item(project=invalid, title="Invalid first")
         valid = enqueue_item(project=self.project, title="Valid second")
         response = self.claim(configuration_document()["revision"])

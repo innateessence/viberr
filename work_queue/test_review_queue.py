@@ -5,14 +5,17 @@ from uuid import uuid4
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, connections, transaction
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project
 from runner_control.auth import token_digest
+from runner_control.configuration import configuration_document
 from runner_control.models import Run, RunnerIdentity
 from runner_control.services import RunConflict, claim_run, recover_claim
+from runner_control.test_support import approve_test_project, provision_test_profile
 
 from .models import QueueItem
 from .services import (
@@ -346,7 +349,11 @@ class ReviewQueueTests(TestCase):
             self.assertEqual(self.item().status, QueueItem.Status.QUEUED)
         self.assertEqual(QueueItem.objects.count(), 1)
 
-    def test_generic_manual_native_and_explicit_claims_skip_reviews(self):
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_coding_claims_skip_reviews_even_with_approved_source_access(self):
+        approve_test_project(
+            self.project, provision_test_profile(self.runner, writer=False)
+        )
         self.scan(pull())
         item = self.item()
         item.source = QueueItem.Source.MANUAL
@@ -356,8 +363,12 @@ class ReviewQueueTests(TestCase):
         self.assertIsNone(claim_next())
         self.assertIsNone(claim_next(source=QueueItem.Source.PULL))
         self.assertIsNone(claim_next(source=QueueItem.Source.MANUAL))
+        revision = configuration_document(self.runner)["revision"]
         self.assertEqual(
-            claim_run(runner=self.runner, run_id=uuid4()).state, Run.State.EMPTY
+            claim_run(
+                runner=self.runner, run_id=uuid4(), configuration_revision=revision
+            ).state,
+            Run.State.EMPTY,
         )
         self.assertEqual(source_wait_reason(self.item()), "")
 
@@ -365,6 +376,14 @@ class ReviewQueueTests(TestCase):
         self.assertEqual(list(claimable_items(native=True)), [])
         self.assertEqual(claim_next(), manual)
         self.assertEqual(self.item().status, QueueItem.Status.QUEUED)
+        review = claim_run(
+            runner=self.runner,
+            run_id=uuid4(),
+            configuration_revision=revision,
+            project_ids=[],
+            review_project_ids=[self.project.pk],
+        )
+        self.assertEqual(review.item_id, item.pk)
 
     def test_issue_claims_wait_for_issue_reconciliation_after_sync_failure(self):
         self.project.fix_issues = True

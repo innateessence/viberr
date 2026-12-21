@@ -28,7 +28,7 @@ from .services import RunConflict, claim_run
 from .settings_forms import RunnerSettingsForm
 from .settings_models import RunnerSettings, RunnerSchedule
 from .test_settings import ConfiguredProjectTestCase
-from .test_support import provision_controller
+from .test_support import approve_test_project, provision_controller
 
 
 def form_data(saved, **changes):
@@ -345,6 +345,7 @@ class MultipleRunnerExecutionTests(ConfiguredProjectTestCase):
         self.settings = RunnerSettings.objects.create(
             name="Night", identity=self.runner, **values
         )
+        approve_test_project(self.project, self.settings, publish_prs=True)
 
     def test_machine_configuration_selects_authenticated_identity(self):
         response = self.client.get(reverse("runner_configuration"))

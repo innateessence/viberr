@@ -24,6 +24,7 @@ from .services import ISSUE_FILING_DISPATCH, ISSUE_FILING_RESULT
 from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .test_analysis_control import AnalysisEvidenceFixture
 from .test_native_protocol import NativeProtocolMixin
+from .test_support import approve_test_project
 
 
 class FilingFixture(AnalysisEvidenceFixture):
@@ -99,8 +100,7 @@ class FilingFixture(AnalysisEvidenceFixture):
 class PrivateFilingClaimTests(FilingFixture, TestCase):
     def test_opt_in_after_claim_does_not_authorize_filing(self):
         self.assertNotIn("filing", self.run.configuration_snapshot)
-        self.project.file_issues = True
-        self.project.save(update_fields=["file_issues"])
+        approve_test_project(self.project, self.settings, file_issues=True)
         self.complete()
         self.assert_done(self.filing())
         self.assertFalse(self.run.evidence.filter(kind=ISSUE_FILING_DISPATCH).exists())
@@ -108,8 +108,7 @@ class PrivateFilingClaimTests(FilingFixture, TestCase):
 
 class IssueFilingAPITests(FilingFixture, TestCase):
     def prepare_analysis_claim(self):
-        self.project.file_issues = True
-        self.project.save(update_fields=["file_issues"])
+        approve_test_project(self.project, self.settings, file_issues=True)
         Project.objects.filter(pk=self.project.pk).update(
             base_branch="", github_default_branch="main"
         )

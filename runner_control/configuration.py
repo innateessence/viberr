@@ -8,12 +8,19 @@ from django.forms.models import model_to_dict
 from django.db import transaction
 from django.views.decorators.debug import sensitive_variables
 
-from credentials.models import Credential, SubscriptionLogin
+from credentials.models import Credential
 from credentials.redaction import redact_selected_payload
-from projects.models import Project, ValidationChecks
+from credentials.subscription_authority import subscription_authority
+from projects.access import (
+    current_recipient,
+    repository_owner_unverified,
+    github_read_references,
+    publication_approved,
+    recipient_approved,
+)
+from projects.models import Project, ProjectMode, ValidationChecks
 from projects.validators import normalize_fork_url
 from vibearr_runner.native_contract import NativeContractError, validate_fork
-from vibearr_runner.login_protocol import FINGERPRINT
 from vibearr_runner.policy import ExecutionPolicy
 from vibearr_runner.native_evidence import native_evidence_contract
 from vibearr_executor import (
@@ -166,10 +173,12 @@ def project_configuration(project, defaults, overrides, credentials):
     for field, model in task_models.items():
         effective[field] = model or effective["implementation_model"]
     errors = []
+    factory_enabled = False
     try:
         effective["factory"] = effective_factory_configuration(
             effective["factory"], effective
         )
+        factory_enabled = effective["factory"].get("enabled") is True
     except ValidationError as exc:
         errors.append(
             {
@@ -186,10 +195,7 @@ def project_configuration(project, defaults, overrides, credentials):
         "issue_context",
         "git_delivery",
     ]
-    if (
-        isinstance(effective["factory"], dict)
-        and effective["factory"].get("enabled") is True
-    ):
+    if factory_enabled:
         capabilities.append("factory_roles")
     for stage in ("implementation",):
         for field in ("backend", "model", "credential_id"):
@@ -428,7 +434,7 @@ def configuration_document(runner=None):
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
         saved = runner_settings(runner)
-        return _configuration_document(saved)
+        return _configuration_document(saved, runner=runner)
 
 
 def configuration_for_settings(saved, *, read_only=False):
@@ -456,7 +462,7 @@ def account_configuration(backend, reference, credentials, budgets, verified):
 
 
 @sensitive_variables("projects")
-def _configuration_document(saved, *, lock_credentials=True):
+def _configuration_document(saved, *, lock_credentials=True, runner=None):
     defaults = settings_values(saved)
     credential_rows = Credential.objects.values(
         "id",
@@ -477,29 +483,10 @@ def _configuration_document(saved, *, lock_credentials=True):
         }
         for row in credential_rows
     }
-    verified = set()
-    for (
-        reference,
-        provider,
-        owner,
-        account,
-        disconnected_at,
-    ) in SubscriptionLogin.objects.values_list(
-        "credential_id", "provider", "account_owner", "account", "disconnected_at"
-    ):
-        credential = credentials.get(reference)
-        if credential is None or credential["revoked_at"]:
-            continue
-        if disconnected_at:
-            # The live runner must fence a reversible disconnect like a revocation.
-            credential["revoked_at"] = disconnected_at.isoformat()
-        elif (
-            owner
-            and FINGERPRINT.fullmatch(account)
-            and credential["provider"] == provider
-            and credential["kind"] == Credential.Kind.LOGIN
-        ):
-            verified.add(reference)
+    verified, disconnected = subscription_authority(credentials)
+    for reference, disconnected_at in disconnected.items():
+        # The live runner must fence a reversible disconnect like a revocation.
+        credentials[reference]["revoked_at"] = disconnected_at
     budget_ids = {
         row["token_budget_id"] for row in credentials.values() if row["token_budget_id"]
     }
@@ -517,12 +504,28 @@ def _configuration_document(saved, *, lock_credentials=True):
     overrides = dict(
         ProjectRunnerSettings.objects.values_list("project_id", "overrides")
     )
-    projects = [
-        project_configuration(
+    identity = saved.identity if runner is None else runner
+    identity_id = (
+        identity.pk
+        if identity and identity.enabled and saved.identity_id == identity.pk
+        else None
+    )
+    read_references = github_read_references()
+    projects = []
+    for project in Project.objects.all():
+        configuration = project_configuration(
             project, defaults, overrides.get(project.pk, {}), credentials
         )
-        for project in Project.objects.all()
-    ]
+        apply_project_access(
+            project,
+            configuration,
+            saved.pk,
+            identity_id,
+            credentials,
+            read_references,
+            verified,
+        )
+        projects.append(configuration)
     exclude_unsafe_forks(projects, lock=lock_credentials)
     selected = set()
     accounts = {}
@@ -550,20 +553,11 @@ def _configuration_document(saved, *, lock_credentials=True):
                 )
                 if project["project_id"] not in account["project_ids"]:
                     account["project_ids"].append(project["project_id"])
-    # Include default accounts even before a project exists.
-    for stage in ("implementation",):
-        backend = defaults[f"{stage}_backend"]
-        reference = defaults[f"{stage}_credential_id"]
-        if backend:
-            accounts.setdefault(
-                (backend, reference),
-                account_configuration(
-                    backend, reference, credentials, budgets, verified
-                ),
-            )
-        if reference:
-            selected.add(reference)
-    for field in ("issue_credential_id", "repository_credential_id"):
+    for field in (
+        "implementation_credential_id",
+        "issue_credential_id",
+        "repository_credential_id",
+    ):
         if defaults[field]:
             selected.add(defaults[field])
     document = {
@@ -607,6 +601,98 @@ def _configuration_document(saved, *, lock_credentials=True):
     return document
 
 
+def apply_project_access(
+    project,
+    configuration,
+    profile_id,
+    identity_id,
+    credentials,
+    read_references,
+    verified,
+):
+    choice = {
+        "id": profile_id,
+        "recipient": current_recipient(
+            project,
+            identity_id,
+            configuration["effective"],
+            credentials,
+            read_references,
+            verified,
+        ),
+    }
+    approved = recipient_approved(project, choice)
+    processing = project.mode != ProjectMode.OBSERVE and approved
+    writing = project.mode == ProjectMode.CONTRIBUTE and publication_approved(
+        project, choice
+    )
+    reason = ""
+    if project.mode == ProjectMode.OBSERVE:
+        reason = "This project is in Observe mode."
+    elif repository_owner_unverified(project):
+        reason = "Sync this repository with GitHub before confirming runner access."
+    elif not approved:
+        reason = (
+            "Confirm the current runner, account and source access for this project."
+        )
+    elif not project.publish_prs:
+        reason = "Private fixes are waiting for private implementation support."
+    elif not writing:
+        reason = "Confirm the separate GitHub publication connection and destination."
+    configuration.update(
+        mode=project.mode,
+        access_approved=approved,
+        access_version=project.access_version,
+        pr_access_version=project.pr_access_version,
+        publish_prs=writing and project.publish_prs,
+        reconcile_prs=(
+            project.mode == ProjectMode.CONTRIBUTE
+            and project.publish_prs
+            and publication_approved(project, choice, match_version=False)
+        ),
+        publish_reviews=writing and project.publish_reviews,
+        file_issues=writing and project.file_issues,
+        native_dispatch_available=configuration["native_dispatch_available"]
+        and writing
+        and project.publish_prs,
+        review_dispatch_available=configuration["review_dispatch_available"]
+        and processing,
+        analysis_dispatch_available=configuration["analysis_dispatch_available"]
+        and processing,
+        access_wait_reason=reason,
+    )
+
+
+def authorize_project_access(run, document, workflow):
+    from .services import RunConflict
+
+    project = next(
+        (
+            entry
+            for entry in document["projects"]
+            if entry["project_id"] == run.item.project_id
+        ),
+        None,
+    )
+    snapshot = run.configuration_snapshot
+    if (
+        project is None
+        or project["access_version"] != snapshot.get("access_version")
+        or document["runner_configuration_id"]
+        != snapshot.get("runner_configuration_id")
+        or not project[f"{workflow}_dispatch_available"]
+        or workflow == "native"
+        and (
+            not snapshot.get("publish_prs")
+            or project["pr_access_version"] != snapshot.get("pr_access_version")
+        )
+    ):
+        raise RunConflict(
+            "Project access changed or is unavailable; confirm access and retry explicitly."
+        )
+    return project
+
+
 def effective_project_configuration(project, runner=None):
     document = configuration_document(runner)
     return next(
@@ -638,7 +724,10 @@ def locked_configuration_snapshot(
         raise ValidationError(
             {
                 "configuration": [error["message"] for error in errors]
-                or ["Project workflow is unavailable."]
+                or [
+                    effective["access_wait_reason"]
+                    or "Project workflow is unavailable."
+                ]
             }
         )
     selected_backend = effective["effective"]["implementation_backend"]
@@ -711,6 +800,7 @@ def review_configuration_snapshot(document, project, *, model_field="review_mode
             for key in (
                 "execution_kind",
                 "execution_policy",
+                "access_version",
                 "policy_digest",
                 "project_id",
                 "project_name",

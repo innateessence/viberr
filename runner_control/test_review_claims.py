@@ -27,7 +27,7 @@ from .recovery_services import record_cancellation_request, request_cancellation
 from .secrets import review_source_credential
 from .services import RunConflict, lock_controller
 from .settings_models import RunnerSettings
-from .test_support import provision_controller
+from .test_support import approve_test_project, provision_controller
 
 
 class ReviewClaimFixture:
@@ -53,6 +53,7 @@ class ReviewClaimFixture:
         )
         RunnerPreflightGrant.objects.create(runner=self.runner, credential=self.login)
         self.settings = RunnerSettings.objects.get(pk=1)
+        self.settings.identity = self.runner
         self.settings.enabled = True
         self.settings.implementation_backend = "codex"
         self.settings.implementation_model = "test-model"
@@ -63,6 +64,7 @@ class ReviewClaimFixture:
             credential=self.import_token,
             validation_profile=ValidationChecks.UNSUPPORTED,
         )
+        approve_test_project(self.project, self.settings)
         if self.make_review_item:
             reconcile(self.project.pk, pull())
             self.item = QueueItem.objects.get(
@@ -237,6 +239,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         coding_project = Project.objects.create(
             name="Coding", repository_url="https://github.com/example/coding"
         )
+        approve_test_project(coding_project, self.settings, publish_prs=True)
         manual = enqueue_item(project=coding_project, title="Manual task")
         selectors = {
             "project_ids": [coding_project.pk],
@@ -363,8 +366,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
 
     def test_switch_from_mixed_project_closes_old_coding_launch_and_grants(self):
         self.enable_coding_requirements()
-        self.project.fix_issues = True
-        self.project.save(update_fields=["fix_issues"])
+        approve_test_project(self.project, self.settings, publish_prs=True)
         manual = enqueue_item(project=self.project, title="Existing manual task")
         response = self.configured_review_claim(
             project_ids=[self.project.pk], review_project_ids=[]
@@ -374,7 +376,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         self.assertEqual(self.grant(run, "implementation").status_code, 200)
         self.project.fix_issues = False
         self.project.save(update_fields=["fix_issues"])
-        self.assertEqual(self.grant(run, "repository").status_code, 400)
+        self.assertEqual(self.grant(run, "repository").status_code, 409)
         with transaction.atomic(), self.assertRaises(RunConflict):
             lock_controller(self.runner)
             locked, document = lock_scope(run, run.item.claim_token)

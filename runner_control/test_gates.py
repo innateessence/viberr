@@ -1,6 +1,8 @@
 from .test_support import (
     CONTROLLER_SECRET,
+    approve_test_project,
     provision_controller,
+    provision_test_profile,
     verify_fixture_subscription,
 )
 import copy
@@ -13,12 +15,13 @@ from django.utils import timezone
 
 from credentials.models import Credential, RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
+from projects.models import Project, ProjectMode
 
 from .auth import token_digest
 from .configuration import configuration_document
 from .gate_models import RunnerGateEvidence
 from .models import RunnerIdentity
-from .settings_models import RunnerSettings, TokenBudget
+from .settings_models import TokenBudget
 
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
@@ -107,16 +110,16 @@ class GateEvidenceTests(TestCase):
         connection.set_secret("managed-subscription-login")
         connection.save()
         verify_fixture_subscription(connection)
-        settings = RunnerSettings.objects.get(pk=1)
-        settings.implementation_backend = "codex"
-        settings.implementation_credential = connection
-        settings.repository_credential = repository_credential
-        settings.save(
-            update_fields=[
-                "implementation_backend",
-                "implementation_credential",
-                "repository_credential",
-            ]
+        self.profile = provision_test_profile(
+            self.runner, account=connection, writer=repository_credential or True
+        )
+        self.project = approve_test_project(
+            Project.objects.create(
+                name="Budget fixture",
+                repository_url="https://github.com/example/budget",
+            ),
+            self.profile,
+            publish_prs=True,
         )
         config = configuration_document(self.runner)
         self.report["configuration_revision"] = config["revision"]
@@ -185,9 +188,7 @@ class GateEvidenceTests(TestCase):
     def test_idle_candidates_list_only_selected_granted_subscriptions(self):
         self.weekly_drain_report()
         reference = self.report["readings"][0]["credential_id"]
-        settings = RunnerSettings.objects.get(pk=1)
-        settings.enabled = True
-        settings.save(update_fields=["enabled"])
+        settings = self.profile
         url = reverse("runner_candidates")
         self.assertEqual(
             self.client.get(url, **self.auth).json()["usage_credential_ids"], []
@@ -197,6 +198,12 @@ class GateEvidenceTests(TestCase):
             self.client.get(url, **self.auth).json()["usage_credential_ids"],
             [reference],
         )
+        self.project.mode = ProjectMode.OBSERVE
+        self.project.save(update_fields=["mode"])
+        self.assertNotIn(
+            "usage_credential_ids", self.client.get(url, **self.auth).json()
+        )
+        approve_test_project(self.project, settings, publish_prs=True)
         settings.paused = True
         settings.save(update_fields=["paused"])
         self.assertNotIn(
@@ -325,9 +332,14 @@ class GateEvidenceTests(TestCase):
                 page = self.client.get(reverse(route))
                 self.assertContains(page, label)
                 self.assertNotContains(page, secret)
-        settings = RunnerSettings.objects.get(pk=1)
-        settings.repository_credential = None
-        settings.save(update_fields=["repository_credential"])
+        replacement = Credential(
+            name="Replacement writer", provider="github", kind="token"
+        )
+        replacement.set_secret("replacement-budget-fixture-publication")
+        replacement.save()
+        self.profile.repository_credential = replacement
+        self.profile.save(update_fields=["repository_credential"])
+        approve_test_project(self.project, self.profile, publish_prs=True)
         evidence = self.client.get(reverse("runner_gates"), **self.auth)
         self.assertNotContains(evidence, secret)
         self.report["configuration_revision"] = configuration_document(self.runner)[

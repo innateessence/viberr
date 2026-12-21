@@ -17,8 +17,12 @@ from work_queue.services import enqueue_item
 from .auth import token_digest
 from .models import Run, RunnerIdentity
 from .gate_models import RunnerGateEvidence
-from .settings_models import RunnerSettings, TokenBudget
-from .test_support import verify_fixture_subscription
+from .settings_models import TokenBudget
+from .test_support import (
+    approve_test_project,
+    provision_test_profile,
+    verify_fixture_subscription,
+)
 
 
 class RunnerStartupIntegrationTests(LiveServerTestCase):
@@ -65,11 +69,8 @@ class RunnerStartupIntegrationTests(LiveServerTestCase):
         connection.set_secret("managed-subscription-login")
         connection.save()
         verify_fixture_subscription(connection)
-        settings, _ = RunnerSettings.objects.get_or_create(pk=1)
-        settings.enabled = True
-        settings.implementation_backend = "codex"
-        settings.implementation_credential = connection
-        settings.save()
+        settings = provision_test_profile(self.runner, account=connection)
+        approve_test_project(self.item.project, settings, publish_prs=True)
         client = Client(self.live_server_url, self.token)
         stop = Event()
 

@@ -1,0 +1,11 @@
+<dl class="project-access-facts">
+  <div><dt>Provider</dt><dd>{{ runner.provider|default:"Unconfigured" }}</dd></div>
+  <div><dt>Model account</dt><dd>{{ runner.account_name|default:"Unconfigured" }}</dd></div>
+  {% if runner.connection_revision %}<div><dt>Ollama connection revision</dt><dd>{{ runner.connection_revision }}</dd></div>{% endif %}
+  <div><dt>Fix model</dt><dd>{{ runner.models.fix|default:"Unconfigured" }}</dd></div>
+  <div><dt>PR review model</dt><dd>{{ runner.models.review|default:"Unconfigured" }}</dd></div>
+  <div><dt>Analysis model</dt><dd>{{ runner.models.analysis|default:"Unconfigured" }}</dd></div>
+  {% for role in runner.role_models %}<div><dt>{{ role.label }} model</dt><dd>{{ role.model }}</dd></div>{% endfor %}
+  <div><dt>GitHub source read</dt><dd>{{ runner.source_name|default:"Unavailable" }}</dd></div>
+  <div><dt>GitHub publication</dt><dd>{{ runner.publication_name|default:"Unavailable" }}</dd></div>
+</dl>

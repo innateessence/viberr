@@ -7,7 +7,7 @@ from vibearr_runner.analysis_contract import (
 from work_queue.models import QueueItem
 from work_queue.services import analysis_wait_reason
 
-from .configuration import analysis_configuration_snapshot
+from .configuration import analysis_configuration_snapshot, authorize_project_access
 from .models import Run
 from .services import RunConflict
 
@@ -67,16 +67,7 @@ def authorize_analysis_configuration(run, document):
         )
     ):
         raise RunConflict("Analysis execution limits changed.")
-    project = next(
-        (
-            entry
-            for entry in document["projects"]
-            if entry["project_id"] == item.project_id
-        ),
-        None,
-    )
-    if project is None or not project["analysis_dispatch_available"]:
-        raise RunConflict("Private analysis configuration is unavailable.")
+    project = authorize_project_access(run, document, "analysis")
     current = analysis_configuration_snapshot(document, project)
     if (
         any(

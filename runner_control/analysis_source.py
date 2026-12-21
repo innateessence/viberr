@@ -36,6 +36,12 @@ from vibearr_runner.review_contract import (
     validate_review_profile,
 )
 from work_queue.github import GitHubAPIError, GitHubResponseTooLarge, github_read
+from work_queue.services import (
+    RepositoryOwnerChanged,
+    repository_authority_state,
+    revoke_observed_repository_owner,
+    verify_observed_repository_owner,
+)
 
 from .analysis_authority import AnalysisPaused, authorize_analysis
 from .api import run_response
@@ -123,6 +129,9 @@ def _branch_tip(read, upstream, identity, configured_branch, *, tree=False):
     repository = read(upstream, MAX_METADATA_BYTES)
     try:
         repo_id, owner_id = repository["id"], repository["owner"]["id"]
+        verify_observed_repository_owner(
+            repo_id, owner_id, identity["repository_id"], identity["owner_id"]
+        )
         branch = configured_branch or repository["default_branch"]
     except (KeyError, TypeError):
         raise AnalysisSourceInvalid(SOURCE_INCOMPLETE) from None
@@ -358,6 +367,7 @@ def _analysis_observation(
         selected = analysis_source_credential(run, document)
         token = selected["material"]["secret"]
         identity, configured_branch = _pinned_source(run)
+        expected_repository = repository_authority_state(run.item.project)
         secrets = selected_credential_values(
             snapshot_redaction_credential_ids(run.configuration_snapshot)
         )
@@ -402,6 +412,8 @@ def _analysis_observation(
             }
     except GitHubResponseTooLarge:
         failure = AnalysisSourceInvalid(SOURCE_TOO_BIG)
+    except RepositoryOwnerChanged as exc:
+        failure = exc
     except AnalysisContractError:
         failure = AnalysisSourceInvalid(
             PROBE_INVALID if mode == "probe" else SOURCE_INCOMPLETE
@@ -420,6 +432,9 @@ def _analysis_observation(
             raise RunConflict(
                 "The pinned analysis source changed during the GitHub read."
             )
+        if isinstance(failure, RepositoryOwnerChanged):
+            revoke_observed_repository_owner(current.item.project, expected_repository)
+            return {"eligible": False, "reason": SOURCE_CHANGED}
         if failure is not None:
             raise failure
         if mode == "check":
@@ -446,9 +461,11 @@ def _analysis_observation(
 @sensitive_variables()
 def verify_analysis_source(runner, run_id, claim_token):
     try:
-        _analysis_observation(runner, run_id, claim_token, mode="check")
+        result = _analysis_observation(runner, run_id, claim_token, mode="check")
     except AnalysisSourceInvalid as exc:
         raise RunConflict(str(exc)) from None
+    if not result["eligible"]:
+        raise RunConflict(result["reason"])
 
 
 @runner_api_view("POST")

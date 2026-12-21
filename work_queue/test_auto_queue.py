@@ -1,16 +1,28 @@
 import json
+from uuid import uuid4
 
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from projects.models import Project
+from credentials.test_models import TEST_KEY
+from projects.models import Project, ProjectMode, ValidationChecks
+from runner_control.auth import token_digest
+from runner_control.configuration import configuration_document
+from runner_control.models import RunnerIdentity
+from runner_control.test_support import (
+    approve_test_project,
+    provision_controller,
+    provision_test_profile,
+)
 
 from .models import QueueItem
-from .test_selection import source_issue
 from .services import claim_item, claim_next, enqueue_item, import_issue
+from .test_selection import source_issue
 
 
-@override_settings(VIBEARR_API_TOKEN="test-token")
+@override_settings(VIBEARR_API_TOKEN="test-token", VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class UnifiedQueueTests(TestCase):
     def setUp(self):
         self.project = Project.objects.create(
@@ -44,13 +56,61 @@ class UnifiedQueueTests(TestCase):
             HTTP_AUTHORIZATION="Bearer test-token",
         )
 
+    def approve_coding(self):
+        runner = RunnerIdentity.objects.create(
+            name="manual-queue", token_digest=token_digest("runner-token")
+        )
+        self.project.validation_profile = ValidationChecks.STDLIB
+        approve_test_project(
+            self.project, provision_test_profile(runner), publish_prs=True
+        )
+        return runner
+
     def test_queue_displays_both_sources_in_creation_order(self):
+        self.approve_coding()
         response = self.client.get(reverse("index"))
         self.assertEqual(list(response.context["items"]), [self.imported, self.manual])
         self.assertEqual(response.context["queue_count"], 2)
         self.assertContains(response, "GitHub issue")
         self.assertContains(response, "Manual")
         self.assertNotContains(response, ">Auto queue</a>")
+
+    def test_project_access_controls_queue_triage_and_dashboard_eligibility(self):
+        runner = RunnerIdentity.objects.create(name="access-modes")
+        profile = provision_test_profile(runner)
+        self.project.validation_profile = ValidationChecks.STDLIB
+        self.project.save()
+
+        def assert_wait(reason):
+            queue = self.client.get(reverse("index"), {"status": "queued"})
+            self.assertContains(queue, "0 eligible · 2 queued total")
+            self.assertContains(queue, reason, count=2)
+            self.assertNotContains(queue, "Runner wait ·")
+            dashboard = self.client.get(reverse("home"))
+            self.assertEqual(dashboard.context["queued"], 2)
+            self.assertContains(dashboard, "No eligible queued work")
+
+        assert_wait("Project is in Observe mode.")
+        self.project.mode = ProjectMode.PRIVATE
+        self.project.save()
+        assert_wait("Confirm the runner, account and source access in Projects.")
+
+        approve_test_project(self.project, profile)
+        assert_wait("Private fixes are waiting for private implementation support.")
+
+        approve_test_project(self.project, profile, publish_prs=True)
+        with CaptureQueriesContext(connection) as captured:
+            self.assertContains(
+                self.client.get(reverse("index")), "2 eligible · 2 queued total"
+            )
+            self.assertContains(
+                self.client.get(reverse("home")), "Waiting for a current runner report"
+            )
+        self.assertFalse(
+            any("FOR UPDATE" in query["sql"].upper() for query in captured)
+        )
+        profile.repository_credential.revoke()
+        assert_wait("Check Code Runners and GitHub publication access in Projects.")
 
     def test_search_matches_both_sources(self):
         response = self.client.get(reverse("index"), {"q": "context"})
@@ -78,14 +138,35 @@ class UnifiedQueueTests(TestCase):
         self.assertEqual(second.source, "manual")
         self.assertIsNone(claim_next())
 
-    def test_generic_http_claim_leaves_imported_work_for_native_intake(self):
-        claimed = self.claim({}).json()["item"]
+    def test_manual_only_runner_claim_leaves_imported_work_for_native_intake(self):
+        self.runner = self.approve_coding()
+        provision_controller(self)
+        revision = configuration_document(self.runner)["revision"]
+        response = self.client.post(
+            reverse("runner_claim"),
+            {
+                "run_id": str(uuid4()),
+                "configuration_revision": revision,
+                "project_ids": [self.project.pk],
+                "manual_only": True,
+            },
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer runner-token",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        claimed = response.json()["item"]
         self.assertEqual(claimed["id"], self.manual.pk)
         self.assertEqual(claimed["source"], "manual")
-        self.assertIsNone(self.claim({}).json()["item"])
         self.imported.refresh_from_db()
         self.assertEqual(self.imported.status, QueueItem.Status.QUEUED)
         self.assertIsNone(self.imported.claim_token)
+
+    def test_generic_http_claim_requires_an_approved_runner_endpoint(self):
+        response = self.claim({})
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(
+            QueueItem.objects.filter(status=QueueItem.Status.QUEUED).count(), 2
+        )
 
     def test_earlier_manual_work_is_claimed_before_later_issue(self):
         QueueItem.objects.filter(pk=self.imported.pk).update(status="succeeded")
@@ -100,6 +181,7 @@ class UnifiedQueueTests(TestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_closed_issue_remains_visible_without_blocking_manual_work(self):
+        self.approve_coding()
         QueueItem.objects.filter(pk=self.imported.pk).update(issue_state="closed")
         response = self.client.get(reverse("index"))
         self.assertEqual(list(response.context["items"]), [self.imported, self.manual])

@@ -1,5 +1,6 @@
 from .test_support import (
     CONTROLLER_SECRET,
+    approve_test_project,
     provision_controller,
     verify_fixture_subscription,
 )
@@ -58,6 +59,7 @@ class SelectedSecretTests(TestCase):
         self.import_token = self.credential("Import", "github", "import-private-secret")
         APISettings.objects.create(github_credential=self.import_token)
         self.settings = RunnerSettings.objects.get(pk=1)
+        self.settings.identity = self.runner
         self.settings.enabled = True
         self.settings.implementation_backend = "codex"
         self.settings.implementation_model = "test-model"
@@ -71,6 +73,7 @@ class SelectedSecretTests(TestCase):
             repository_url="https://github.com/example/project",
             credential=self.import_token,
         )
+        approve_test_project(self.project, self.settings, publish_prs=True)
         self.item = enqueue_item(project=self.project, title="Task")
         RunnerPreflightGrant.objects.create(
             runner=self.runner, credential=self.repository
@@ -123,9 +126,14 @@ class SelectedSecretTests(TestCase):
         fields = {field.attname for field in RunnerSettings._meta.concrete_fields}
         values = {key: value for key, value in values.items() if key in fields}
         values["repository_credential_id"] = self.unselected.pk
-        return RunnerSettings.objects.create(
+        self.settings.identity = None
+        self.settings.save(update_fields=["identity"])
+        separate = RunnerSettings.objects.create(
             name="Separate", identity=self.runner, **values
         )
+        self.project.runner_approvals = {}
+        approve_test_project(self.project, separate, publish_prs=True)
+        return separate
 
     def test_assigned_runner_preflight_uses_its_own_account(self):
         self.configure_separate_runner()
@@ -282,17 +290,14 @@ class SelectedSecretTests(TestCase):
         self.settings.save()
         self.assertEqual(self.run_secret().status_code, 400)
 
-    def test_active_run_rotation_delivers_current_version(self):
+    def test_active_run_rotation_requires_new_publication_authority(self):
         self.claim()
         before = self.run.configuration_snapshot.copy()
         self.repository.set_secret("rotated-private-secret")
         self.repository.save()
         response = self.run_secret()
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["credential"]["version"], 2)
-        self.assertEqual(
-            response.json()["material"]["secret"], "rotated-private-secret"
-        )
+        self.assertEqual(response.status_code, 409)
+        self.assertNotIn("rotated-private-secret", response.content.decode())
         self.run.refresh_from_db()
         self.assertEqual(self.run.configuration_snapshot, before)
 
@@ -311,7 +316,13 @@ class SelectedSecretTests(TestCase):
         RunnerPreflightGrant.objects.create(runner=self.runner, credential=self.login)
         response = self.preflight(self.login)
         self.assertEqual(response.status_code, 400)
-        self.assertIn("provider", response.content.decode())
+        self.assertIn(
+            "wrong_provider",
+            [
+                entry["code"]
+                for entry in configuration_document()["projects"][0]["errors"]
+            ],
+        )
 
     @override_settings(VIBEARR_CREDENTIAL_KEY="")
     def test_missing_encryption_key_returns_redacted_error(self):
@@ -341,6 +352,8 @@ class SelectedSecretTests(TestCase):
         RunnerPreflightGrant.objects.create(
             runner=self.runner, credential=self.unselected
         )
+        self.assertEqual(self.preflight(self.unselected).status_code, 400)
+        approve_test_project(self.project, self.settings, publish_prs=True)
         self.assertEqual(self.preflight(self.unselected).status_code, 200)
 
     def test_configuration_and_run_snapshot_never_include_secret(self):
@@ -382,6 +395,7 @@ class SelectedSecretTests(TestCase):
     def test_issue_token_is_redacted_from_finish_error(self):
         self.issue.set_secret("nested-private-api-key")
         self.issue.save()
+        approve_test_project(self.project, self.settings, publish_prs=True)
         self.claim()
         response = self.client.post(
             reverse("runner_finish", args=[self.run.pk]),
@@ -656,13 +670,13 @@ class SelectedSecretTests(TestCase):
     def test_revocation_blocks_active_run_retrieval(self):
         self.claim()
         self.repository.revoke()
-        self.assertEqual(self.run_secret().status_code, 400)
+        self.assertEqual(self.run_secret().status_code, 409)
 
     def test_wrong_kind_is_rejected_and_configuration_is_invalid(self):
         Credential.objects.filter(pk=self.repository.pk).update(kind="login")
         response = self.preflight()
         self.assertEqual(response.status_code, 400)
-        self.assertIn("type", response.content.decode())
+        self.assertNotIn("repository-private-secret", response.content.decode())
         codes = [
             entry["code"] for entry in configuration_document()["projects"][0]["errors"]
         ]
@@ -678,7 +692,7 @@ class SelectedSecretTests(TestCase):
         self.settings.implementation_backend = "claude"
         self.settings.implementation_model = "claude-sonnet-5-5"
         self.settings.save()
-        self.assertEqual(self.run_secret("implementation").status_code, 400)
+        self.assertEqual(self.run_secret("implementation").status_code, 409)
 
     def test_source_refresh_returns_owned_manual_snapshot(self):
         self.claim()
@@ -721,7 +735,11 @@ class SelectedSecretTests(TestCase):
         from unittest.mock import patch
         from django.utils import timezone
         from work_queue.models import QueueItem
-        from work_queue.services import import_issue
+        from work_queue.services import (
+            accept_repository_observation,
+            import_issue,
+            repository_authority_state,
+        )
         from work_queue.test_selection import source_issue, source_repository
 
         QueueItem.objects.filter(pk=self.item.pk).update(status="succeeded")
@@ -729,11 +747,14 @@ class SelectedSecretTests(TestCase):
             monitored=True,
             fix_issues=True,
             enabled_at=timezone.now() - timedelta(minutes=1),
-            github_repository_id=99,
-            github_owner_id=42,
-            github_default_branch="main",
         )
         self.project.refresh_from_db()
+        repository = source_repository(repository_url=self.project.repository_url)
+        self.project = accept_repository_observation(
+            project=self.project,
+            repository=repository,
+            expected=repository_authority_state(self.project),
+        )
         original = source_issue()
         import_issue(project=self.project, **original)
         self.claim()
@@ -750,7 +771,6 @@ class SelectedSecretTests(TestCase):
                 "body": "Revoked request",
             }
 
-        repository = source_repository(repository_url=self.project.repository_url)
         with (
             patch("work_queue.github.repository_metadata", return_value=repository),
             patch(

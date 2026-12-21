@@ -131,7 +131,10 @@ class Host:
         )
         self.workspace_id = str(uuid4())
         self.policy = ExecutionPolicy()
-        self.snapshot = {}
+        self.snapshot = {
+            "effective": {"repository_credential_id": 1},
+            "credential_references": [{"id": 1, "secret_version": 1}],
+        }
         self.state = {"runner_id": 1}
         self.run = {
             "run": {"configuration_revision": "c" * 64},
@@ -245,6 +248,14 @@ class Host:
 
     def local_checkpoint(self):
         return True
+
+    def secret(self, purpose, *, reconciliation=False):
+        if purpose != "repository":
+            raise AssertionError(f"Unexpected credential purpose {purpose}")
+        return {
+            "credential": {"id": 1, "version": 1},
+            "material": {"secret": "fixture"},
+        }
 
     def publication_dispatch_checkpoint(self):
         return True
@@ -508,6 +519,17 @@ class NativePublicationTests(unittest.TestCase):
                     NativeDelivery(self.host).step()
                 self.assertFalse(self.host.native["delivery"].get("create_dispatched"))
         self.assertEqual(self.github.creates, 0)
+
+    def test_revoked_repository_grant_blocks_push_at_launch(self):
+        with patch.object(
+            self.host,
+            "secret",
+            side_effect=DeliveryError("Publication access revoked."),
+        ):
+            with self.assertRaisesRegex(DeliveryError, "Git push could not start"):
+                NativeDelivery(self.host).step()
+        self.assertFalse(self.host.native["delivery"].get("push_dispatched"))
+        self.assertEqual(self.git.pushes, 0)
 
     def test_repository_transfer_after_write_checkpoint_leaves_no_pr(self):
         NativeDelivery(self.host).step()

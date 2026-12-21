@@ -48,11 +48,18 @@ class OperationsBrowserTests(unittest.TestCase):
             with self.subTest(device=device):
                 self.page.set_viewport_size({"width": width, "height": height})
                 self.visit("/credentials/")
-                expect(
-                    self.page.get_by_text("Duplicate sign-in", exact=True)
-                ).to_be_visible()
-                expect(self.page.get_by_text("Unverified", exact=True)).to_be_visible()
-                expect(self.page.get_by_text("Connected", exact=True)).to_be_visible()
+                rows = self.page.get_by_role(
+                    "region", name="Saved connections"
+                ).get_by_role("listitem")
+                for name, status in (
+                    ("Another Codex sign-in", "Duplicate sign-in"),
+                    ("Migrated Claude subscription", "Unverified"),
+                    ("Team Codex", "Connected"),
+                ):
+                    row = rows.filter(
+                        has=self.page.get_by_role("link", name=name, exact=True)
+                    )
+                    expect(row.get_by_text(status, exact=True)).to_be_visible()
                 self.assertNotIn("4382167a" * 8, self.page.content())
                 self.screenshot(f"connections-{device}.png")
                 self.page.get_by_role(
@@ -331,6 +338,111 @@ class OperationsBrowserTests(unittest.TestCase):
         expect(
             self.page.get_by_role("heading", name="Improve queue navigation")
         ).to_be_visible()
+
+    def test_project_access_requires_a_verified_subscription(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.visit("/projects/?search=example%2Fplayer&workflow=review")
+        self.page.get_by_role("link", name="Community player", exact=True).click()
+        profile = self.page.locator(".project-access-runner").filter(
+            has_text="Studio secondary profile"
+        )
+        expect(profile).to_contain_text("Verify the subscription login in Connections")
+        expect(profile.get_by_role("link", name="Connections")).to_have_attribute(
+            "href", "/credentials/"
+        )
+        allowed = profile.get_by_role("checkbox")
+        expect(allowed).not_to_be_checked()
+        profile.screenshot(path=self.artifacts / "project-access-unverified-phone.png")
+        allowed.check()
+        self.page.get_by_role("button", name="Save changes").click()
+        expect(
+            self.page.get_by_text(
+                "Verify the subscription login in Connections before allowing source access.",
+                exact=True,
+            ).first
+        ).to_be_visible()
+        expect(
+            self.page.get_by_role("heading", name="Review project access")
+        ).to_have_count(0)
+
+    def test_project_access_reviews_before_allowing_recipients_and_github_writes(self):
+        path = "/projects/?search=example%2Fplayer&workflow=review"
+        for viewport, width in (("desktop", 1280), ("phone", 390)):
+            with self.subTest(viewport=viewport):
+                self.page.set_viewport_size({"width": width, "height": 844})
+                self.visit(path)
+                self.page.get_by_role(
+                    "link", name="Community player", exact=True
+                ).click()
+                mode = self.page.get_by_label("Project mode", exact=True)
+                review = self.page.get_by_label("Post reviews on GitHub", exact=True)
+                allowed = self.page.get_by_label(
+                    "Studio review profile · docker-worker-preview", exact=True
+                )
+                expect(mode).to_have_value("private")
+                expect(review).to_be_disabled()
+                expect(review).not_to_be_checked()
+                expect(allowed).not_to_be_checked()
+                if viewport == "desktop":
+                    self.page.evaluate(
+                        "() => { document.activeElement.blur(); window.scrollTo(0, 0); }"
+                    )
+                    self.screenshot("project-access-editor-desktop.png")
+                reserved = self.page.get_by_label("Reserved GitHub credential")
+                expect(reserved).to_be_hidden()
+                advanced = self.page.get_by_text("Advanced settings", exact=True)
+                advanced.click()
+                expect(reserved.locator("option:checked")).to_have_text(
+                    "Studio reserved token"
+                )
+                advanced.click()
+
+                mode.select_option("contribute")
+                expect(review).to_be_enabled()
+                expect(review).not_to_be_checked()
+                allowed.check()
+                review.check()
+                self.page.get_by_role("button", name="Save changes").click()
+                heading = self.page.get_by_role("heading", name="Review project access")
+                expect(heading).to_be_focused()
+                summary = self.page.get_by_role("region", name="Review project access")
+                for detail in (
+                    "Studio subscription",
+                    "gpt-5.4-mini",
+                    "Studio issue discovery",
+                    "Studio source reader",
+                    "Studio release publisher",
+                    "https://github.com/example/player.git",
+                    "Post reviews on GitHub",
+                ):
+                    expect(summary).to_contain_text(detail)
+                expect(summary.get_by_role("link", name="Settings")).to_have_attribute(
+                    "href", "/settings/"
+                )
+                expect(summary).not_to_contain_text("Studio reserved token")
+                expect(summary).not_to_contain_text("fixture-writer-secret-8")
+                self.assertLessEqual(
+                    self.page.evaluate("document.documentElement.scrollWidth"), width
+                )
+                self.screenshot(f"project-access-review-{viewport}.png", full_page=True)
+                self.page.get_by_role("button", name="Confirm project access").click()
+                expect(self.page.get_by_label("Search projects")).to_have_value(
+                    "example/player"
+                )
+                row = self.page.get_by_role("row").filter(has_text="Community player")
+                expect(row).to_contain_text("Contribute")
+                expect(row).to_contain_text("GitHub reviews if eligible")
+
+                row.get_by_role("link", name="Community player", exact=True).click()
+                expect(allowed).to_be_checked()
+                expect(review).to_be_checked()
+                mode.select_option("private")
+                expect(review).to_be_disabled()
+                expect(review).not_to_be_checked()
+                allowed.uncheck()
+                self.page.get_by_role("button", name="Save changes").click()
+                expect(row).to_contain_text("Private PR reviews")
+                expect(row).to_contain_text("No Code Runners allowed")
 
     def test_projects_overview_filters_and_opens_findings_and_history(self):
         self.page.set_viewport_size({"width": 390, "height": 844})

@@ -46,6 +46,7 @@ from .test_issue_filing_integration import (
     LostIssueResponse,
 )
 from .test_review_integration import FINDINGS, review_source_response
+from .test_support import approve_test_project
 
 
 PAUSED_REVIEW_ID = 102
@@ -90,9 +91,10 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             ]
         )
         self.project.name = "01 Mixed workflows"
-        self.project.fix_issues = True
         self.project.review_prs = True
-        self.project.save(update_fields=["name", "fix_issues", "review_prs"])
+        approve_test_project(
+            self.project, self.settings, publish_prs=True, file_issues=True
+        )
         RunnerPreflightGrant.objects.create(runner=self.runner, credential=self.issue)
         self.worker = MixedWorkflowWorker(self.login.pk)
         self.enterContext(
@@ -155,7 +157,16 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
         )
         self.register_repository(110, "Quiet project", fix_issues=True, review_prs=True)
 
-    def register_repository(self, identity, label, *, issues=(), **settings):
+    def register_repository(
+        self,
+        identity,
+        label,
+        *,
+        issues=(),
+        publish_reviews=False,
+        file_issues=False,
+        **settings,
+    ):
         slug = label.lower().replace(" ", "-")
         repository = f"/repositories/{identity}"
         path = f"/repos/example/{slug}"
@@ -167,6 +178,12 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
                 "validation_profile": ValidationChecks.UNSUPPORTED,
                 **settings,
             },
+        )
+        approve_test_project(
+            project,
+            self.settings,
+            publish_reviews=publish_reviews,
+            file_issues=file_issues,
         )
         meta = {
             "id": identity,

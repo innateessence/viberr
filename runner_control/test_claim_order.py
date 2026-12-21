@@ -27,6 +27,7 @@ from .native_services import candidates
 from .services import RunConflict, claim_run, finish_run, recover_claim
 from .settings_models import RunnerSettings
 from .test_settings import ConfiguredProjectMixin
+from .test_support import approve_test_project
 
 
 class ClaimOrderMixin(ConfiguredProjectMixin):
@@ -34,27 +35,54 @@ class ClaimOrderMixin(ConfiguredProjectMixin):
         super().setUp()
         for credential, material in (
             (self.github, "test-repository-credential"),
+            (self.source_read, "test-source-credential"),
             (self.backend, "managed-subscription-login"),
         ):
             credential.set_secret(material)
             type(credential).objects.filter(pk=credential.pk).update(
                 encrypted_payload=credential.encrypted_payload
             )
-        RunnerSettings.objects.filter(pk=1).update(enabled=True)
         self.runner = RunnerIdentity.objects.create(
             name="ordering", token_digest=token_digest("ordering-credential")
         )
+        self.profile = RunnerSettings.objects.get(pk=1)
+        self.profile.enabled = True
+        self.profile.identity = self.runner
+        self.profile.save()
+        self.other_profile = None
+        self.approve(self.project)
+
+    def approve(self, project):
+        approve_test_project(project, self.profile, publish_prs=True)
+        if self.other_profile is not None:
+            approve_test_project(project, self.other_profile, publish_prs=True)
+        return project
 
     def another_project(self, name):
-        return Project.objects.create(
-            name=name, repository_url=f"https://github.com/example/{name.lower()}"
+        return self.approve(
+            Project.objects.create(
+                name=name, repository_url=f"https://github.com/example/{name.lower()}"
+            )
         )
 
     def another_runner(self):
-        return RunnerIdentity.objects.create(
+        runner = RunnerIdentity.objects.create(
             name="another-ordering-runner",
             token_digest=token_digest("another-credential"),
         )
+        self.other_profile = RunnerSettings.objects.create(
+            name="Other profile",
+            identity=runner,
+            enabled=True,
+            implementation_backend="codex",
+            implementation_model=self.profile.implementation_model,
+            implementation_credential=self.backend,
+            issue_credential=self.source_read,
+            repository_credential=self.github,
+        )
+        for project in Project.objects.all():
+            self.approve(project)
+        return runner
 
     def claim(self, *, runner=None, **fields):
         runner = runner or self.runner
@@ -193,6 +221,7 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         unsupported.validation_profile = ValidationChecks.UNSUPPORTED
         unsupported.save(update_fields=["validation_profile"])
         monitored = selected_project()
+        self.approve(monitored)
         import_issue(
             project=monitored, **source_issue(labels=["vibearr:priority-high"])
         )
@@ -230,6 +259,8 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
             github_repository_id=100,
             monitored=False,
         )
+        self.approve(monitored)
+        self.approve(paused)
         high = ["vibearr:priority-high"]
         import_issue(
             project=monitored, **source_issue(1, labels=[*high, "vibearr:hold"])
@@ -270,15 +301,22 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
             self.claim_after_enqueue(self.project, "Early project attempt")
         )
         enqueue_item(project=self.project, title="Older backlog")
-        projects = Project.objects.bulk_create(
-            [
+        key = str(self.profile.pk)
+        pin = self.project.runner_approvals[key]
+        rows = []
+        for index in range(1000):
+            url = f"https://github.com/example/p{index}.git"
+            rows.append(
                 Project(
                     name=f"Project {index}",
-                    repository_url=f"https://github.com/example/p{index}.git",
+                    repository_url=url,
+                    mode="contribute",
+                    fix_issues=True,
+                    publish_prs=True,
+                    runner_approvals={key: {**pin, "repository_url": url}},
                 )
-                for index in range(1000)
-            ]
-        )
+            )
+        projects = Project.objects.bulk_create(rows)
         QueueItem.objects.bulk_create(
             [QueueItem(project=project, title="New work") for project in projects]
         )
@@ -301,7 +339,10 @@ class ConcurrentClaimOrderTests(ClaimOrderMixin, TransactionTestCase):
         item_a = enqueue_item(project=self.project, title="A")
         enqueue_item(project=self.project, title="More A")
         item_b = enqueue_item(project=project_b, title="B")
-        revision = configuration_document(self.runner)["revision"]
+        revisions = {
+            runner.pk: configuration_document(runner)["revision"]
+            for runner in (self.runner, other)
+        }
         barrier = Barrier(2)
 
         def compete(runner):
@@ -310,7 +351,9 @@ class ConcurrentClaimOrderTests(ClaimOrderMixin, TransactionTestCase):
                     cursor.execute("SET statement_timeout = '5s'")
                 barrier.wait(timeout=5)
                 return claim_run(
-                    runner=runner, run_id=uuid4(), configuration_revision=revision
+                    runner=runner,
+                    run_id=uuid4(),
+                    configuration_revision=revisions[runner.pk],
                 )
             except RunConflict as exc:
                 self.assertIn("An active run already owns the controller", str(exc))

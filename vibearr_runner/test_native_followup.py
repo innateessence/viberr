@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -488,6 +488,77 @@ class NativeFollowupTests(unittest.TestCase):
         self.assertTrue(revoked)
         self.assertEqual(self.executor.started, [])
         self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+
+    def test_paused_repair_uses_periodic_grants_and_fresh_control_check_to_resume(self):
+        self.prepare_followup()
+        self.advance("agent")
+        usage = fixture.SubscriptionGate(self)
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot.update(
+            project_id=1,
+            runner_configuration_id=1,
+            access_version=4,
+            pr_access_version=2,
+        )
+        usage.configuration.update(
+            runner_configuration_id=1,
+            projects=[
+                {
+                    "project_id": 1,
+                    "access_version": 4,
+                    "pr_access_version": 2,
+                    "native_dispatch_available": True,
+                }
+            ],
+        )
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        self.executor.states[operation] = {
+            "operation_id": operation,
+            "state": "running",
+        }
+        self.executor.pause = Mock()
+        self.executor.resume = Mock()
+        controls = usage.configuration["global"]
+        controls["paused"] = True
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+        controls["paused"] = False
+        original_request = self.queue.request
+        original_status = self.executor.status
+        grants = []
+
+        def request(method, path, payload=None):
+            if path.endswith("/secrets/"):
+                grants.append(payload["purpose"])
+                if controls["paused"] and payload["purpose"] == "repository":
+                    raise ConflictError("Fixture paused repository grants again")
+            return original_request(method, path, payload)
+
+        def status(operation_id):
+            if grants:
+                controls["paused"] = True
+            return original_status(operation_id)
+
+        with (
+            patch.object(self.queue, "request", side_effect=request),
+            patch.object(self.executor, "status", side_effect=status),
+        ):
+            self.assertEqual(self.engine().step(self.state), "wait")
+        self.assertTrue(controls["paused"])
+        self.assertEqual(grants, ["repository", "implementation"])
+        self.executor.resume.assert_not_called()
+        self.assertTrue(self.state["native"]["paused"])
+
+        controls["paused"] = False
+        grants.clear()
+        with patch.object(self.queue, "request", side_effect=request):
+            self.assertEqual(self.engine().step(self.state), "running")
+        self.assertEqual(grants, ["repository", "implementation"])
+        self.executor.resume.assert_called_once_with(operation)
+        self.assertFalse(self.state["native"]["paused"])
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(self.queue.finishes, [])
 
     def test_draft_before_launch_stops_work(self):
         self.prepare_followup()

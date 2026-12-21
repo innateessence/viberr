@@ -1,8 +1,11 @@
 from hashlib import sha256
 
-from credentials.models import SubscriptionLogin
+from credentials.models import Credential, SubscriptionLogin
+from projects.access import approved_recipients, runner_choices
+from projects.models import ProjectMode
 
 from .auth import token_digest
+from .settings_models import RunnerSettings
 
 CONTROLLER_SECRET = "a9d0366e84fb43c7b4f68ef31905a1b0d3b105e467b24979be0c10d5449e8aa3"
 
@@ -21,4 +24,55 @@ def verify_fixture_subscription(credential):
         account=sha256(f"fixture:{credential.pk}".encode()).hexdigest(),
         account_owner=True,
         available=True,
+    )
+
+
+def approve_test_project(
+    project, profile, *, publish_prs=False, publish_reviews=False, file_issues=False
+):
+    project.mode = (
+        ProjectMode.CONTRIBUTE
+        if publish_prs or publish_reviews or file_issues
+        else ProjectMode.PRIVATE
+    )
+    if publish_prs:
+        project.fix_issues = True
+    project.publish_prs = publish_prs
+    project.publish_reviews = publish_reviews
+    project.file_issues = file_issues
+    project.runner_approvals.update(
+        approved_recipients(runner_choices(project), [profile.pk])
+    )
+    project.save()
+    return project
+
+
+def provision_test_profile(runner, *, writer=True, verified=True, account=None):
+    def credential(label, provider, kind, value):
+        entry = Credential(name=f"{runner.name} {label}", provider=provider, kind=kind)
+        entry.set_secret(value)
+        entry.save()
+        return entry
+
+    if account is None:
+        account = credential("account", "codex", "login", "managed-subscription-login")
+        if verified:
+            verify_fixture_subscription(account)
+    if writer is True:
+        writer = credential(
+            "write", "github", "token", f"runner-{runner.pk}-fixture-github-write"
+        )
+    return RunnerSettings.objects.create(
+        name=f"{runner.name} profile",
+        identity=runner,
+        enabled=True,
+        implementation_backend=account.provider,
+        implementation_model=(
+            "claude-sonnet-4-6" if account.provider == "claude" else "fixture-model"
+        ),
+        implementation_credential=account,
+        issue_credential=credential(
+            "read", "github", "token", f"runner-{runner.pk}-fixture-github-read"
+        ),
+        repository_credential=writer or None,
     )

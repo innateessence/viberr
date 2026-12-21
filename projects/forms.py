@@ -1,6 +1,6 @@
 from django import forms
 
-from .models import MAX_OPEN_PRS, Project, ValidationChecks
+from .models import MAX_OPEN_PRS, Project, ProjectMode, ValidationChecks
 from .validators import display_fork_url
 
 
@@ -20,13 +20,27 @@ class ForkURLField(forms.CharField):
 
 
 class ProjectForm(forms.ModelForm):
+    publication_workflows = {
+        "publish_prs": "fix_issues",
+        "publish_reviews": "review_prs",
+        "file_issues": "analyze_project",
+    }
     _workflow_switches = (
         "monitored",
         "fix_issues",
         "review_prs",
-        "publish_reviews",
         "analyze_project",
-        "file_issues",
+        *publication_workflows,
+    )
+    allowed_runners = forms.MultipleChoiceField(
+        label="Allowed Code Runners",
+        required=False,
+        widget=forms.CheckboxSelectMultiple,
+    )
+    mode = forms.ChoiceField(
+        label="Project mode",
+        choices=ProjectMode.choices,
+        required=False,
     )
     fork_url = ForkURLField(
         label="Fork URL",
@@ -61,6 +75,7 @@ class ProjectForm(forms.ModelForm):
 
     def __init__(self, *args, current_checks=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.initial["mode"] = self.instance.mode
         self._invalid_workflow_switches = []
         if self.is_bound:
             self._normalize_workflow_switches()
@@ -94,19 +109,38 @@ class ProjectForm(forms.ModelForm):
             }:
                 self._invalid_workflow_switches.append(field)
             del data[name]
-        for workflow, publication in (
-            ("review_prs", "publish_reviews"),
-            ("analyze_project", "file_issues"),
-        ):
+        for publication, workflow in self.publication_workflows.items():
             if self.add_prefix(workflow) not in data:
                 data.pop(self.add_prefix(publication), None)
         self.data = data
+
+    def set_runner_choices(self, choices, approved):
+        self.fields["allowed_runners"].choices = [
+            (str(choice["id"]), choice["name"]) for choice in choices
+        ]
+        self.initial["allowed_runners"] = sorted(approved)
 
     def clean(self):
         cleaned = super().clean()
         for field in self._invalid_workflow_switches:
             self.add_error(field, "Submit a single on or off value.")
+        mode = self.add_prefix("mode")
+        if hasattr(self.data, "getlist") and len(self.data.getlist(mode)) > 1:
+            self.add_error("mode", "Submit a single project mode.")
+        selected = cleaned.get("allowed_runners", [])
+        if len(selected) != len(set(selected)):
+            self.add_error("allowed_runners", "Select each Code Runner once.")
+        for publication, workflow in self.publication_workflows.items():
+            if publication in cleaned:
+                cleaned[publication] = bool(
+                    cleaned.get("mode") == ProjectMode.CONTRIBUTE
+                    and cleaned.get(workflow)
+                    and cleaned[publication]
+                )
         return cleaned
+
+    def clean_mode(self):
+        return self.cleaned_data["mode"] or self.instance.mode
 
     def clean_validation_profile(self):
         selected = self.cleaned_data["validation_profile"]
@@ -135,12 +169,6 @@ class ProjectForm(forms.ModelForm):
         value = self.cleaned_data["permitted_author_ids"]
         return [] if value is None else value
 
-    def clean_publish_reviews(self):
-        return self.cleaned_data["review_prs"] and self.cleaned_data["publish_reviews"]
-
-    def clean_file_issues(self):
-        return self.cleaned_data["analyze_project"] and self.cleaned_data["file_issues"]
-
     class Meta:
         model = Project
         fields = [
@@ -148,13 +176,16 @@ class ProjectForm(forms.ModelForm):
             "repository_url",
             "fork_url",
             "base_branch",
-            "credential",
+            "mode",
             "monitored",
             "fix_issues",
             "review_prs",
-            "publish_reviews",
             "analyze_project",
+            "allowed_runners",
+            "publish_prs",
+            "publish_reviews",
             "file_issues",
+            "credential",
             "validation_profile",
             "max_open_prs",
             "permitted_author_ids",
@@ -162,9 +193,11 @@ class ProjectForm(forms.ModelForm):
         ]
         labels = {
             "repository_url": "Upstream GitHub repository URL",
+            "credential": "Reserved GitHub credential",
             "monitored": "Monitored",
             "fix_issues": "Fix issues",
             "review_prs": "Review PRs",
+            "publish_prs": "Open and maintain Vibearr pull requests",
             "publish_reviews": "Post reviews on GitHub",
             "analyze_project": "Analyze project",
             "file_issues": "File verified issues on GitHub",
@@ -173,14 +206,17 @@ class ProjectForm(forms.ModelForm):
         help_texts = {
             "repository_url": "Use the HTTPS URL of the repository you want pull requests to target.",
             "base_branch": "Leave blank to use the repository's default branch.",
-            "credential": "Choose a saved credential. Manage connections on the Connections page.",
+            "credential": (
+                "Reserve this credential from publication. Settings selects the issue import "
+                "credential, and Code Runners select the source read credential."
+            ),
             "monitored": (
                 "Turn off to pause discovery and new automatic work. "
                 "The runner stops active automatic work at its next source check. You can still submit manual tasks."
             ),
             "fix_issues": (
-                "With Monitored on, Vibearr imports GitHub issues. Supported checks enable work on eligible ones. "
-                "A pull request requires passing checks, runner publication access and room under the open PR limit."
+                "With Monitored on, Vibearr imports GitHub issues. A pull request requires passing checks and "
+                "runner publication access, subject to the open PR limit. Private fixes are held until private fix delivery is available."
             ),
             "review_prs": (
                 "With Monitored on, review open pull requests, including forks. Vibearr saves a private report "
@@ -190,6 +226,10 @@ class ProjectForm(forms.ModelForm):
                 "With monitoring on, future reviews can share fixed suggestions on the upstream GitHub pull request. "
                 "The full report stays private. Up to 3 suggestions per review and 3 reviews per repository "
                 "in any 24 hours."
+            ),
+            "publish_prs": (
+                "Push branches to the configured fork or upstream and open or update Vibearr pull requests. "
+                "A human decides when to merge."
             ),
             "analyze_project": (
                 "With Monitored on, scan the base branch on a schedule and save reports privately in History. "
@@ -231,6 +271,12 @@ class ProjectForm(forms.ModelForm):
                 attrs={
                     "aria-labelledby": "id_publish_reviews_label",
                     "aria-describedby": "id_publish_reviews_helptext",
+                }
+            ),
+            "publish_prs": forms.CheckboxInput(
+                attrs={
+                    "aria-labelledby": "id_publish_prs_label",
+                    "aria-describedby": "id_publish_prs_helptext",
                 }
             ),
             "analyze_project": forms.CheckboxInput(

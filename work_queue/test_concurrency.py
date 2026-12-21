@@ -8,7 +8,9 @@ from django.db import connection, connections, transaction
 from django.test import TransactionTestCase, override_settings
 
 from credentials.models import APISettings
+from credentials.test_models import TEST_KEY
 from projects.models import Project
+from runner_control.test_support import approve_test_project, provision_test_profile
 
 from .models import QueueItem
 from .test_selection import source_issue
@@ -138,16 +140,11 @@ class ImportConcurrencyTests(TransactionTestCase):
         self.assertEqual(QueueItem.objects.count(), 1)
 
 
-@override_settings(
-    VIBEARR_CREDENTIAL_KEY="MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
-)
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class SourceClaimConcurrencyTests(TransactionTestCase):
     def setUp(self):
-        from credentials.models import Credential
         from runner_control.auth import token_digest
         from runner_control.models import RunnerIdentity
-        from runner_control.settings_models import RunnerSettings
-        from runner_control.test_support import verify_fixture_subscription
         from .test_selection import selected_project, source_repository
         from unittest.mock import patch
 
@@ -157,25 +154,13 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         )
         metadata.start()
         self.addCleanup(metadata.stop)
-        backend = Credential(name="Backend", provider="codex", kind="login")
-        backend.set_secret("managed-subscription-login")
-        backend.save()
-        verify_fixture_subscription(backend)
-        github = Credential(name="GitHub", provider="github", kind="token")
-        github.set_secret("controlled-github-token")
-        github.save()
-        settings = RunnerSettings.objects.get(pk=1)
-        settings.enabled = True
-        settings.implementation_backend = "codex"
-        settings.implementation_model = "test-model"
-        settings.implementation_credential = backend
-        settings.issue_credential = github
-        settings.repository_credential = github
-        settings.validation_commands = ["python -m unittest"]
-        settings.save()
         self.runner = RunnerIdentity.objects.create(
             name="Concurrent", token_digest=token_digest("test")
         )
+        profile = provision_test_profile(self.runner)
+        approve_test_project(self.project, profile, publish_prs=True)
+        self.source_credential = profile.issue_credential
+        self.source_token = self.source_credential.get_secret()["secret"]
         import_issue(project=self.project, **source_issue())
         self.item = QueueItem.objects.get(project=self.project)
 
@@ -193,7 +178,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
 
         project_locked = Event()
         settings_locked = Event()
-        revision = configuration_document()["revision"]
+        revision = configuration_document(self.runner)["revision"]
 
         def importer():
             try:
@@ -289,7 +274,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            configuration_revision=configuration_document(self.runner)["revision"],
         )
         snapshot = run.item.source_snapshot
         import_issue(
@@ -309,7 +294,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            configuration_revision=configuration_document(self.runner)["revision"],
         )
         original = run.item
         import_issue(
@@ -334,7 +319,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            configuration_revision=configuration_document(self.runner)["revision"],
         )
         RunEvidence.objects.create(
             run=run,
@@ -353,7 +338,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         from runner_control.services import claim_run
         from .services import refresh_issue_for_launch, requeue_items
 
-        revision = configuration_document()["revision"]
+        revision = configuration_document(self.runner)["revision"]
         first = claim_run(
             runner=self.runner, run_id=uuid.uuid4(), configuration_revision=revision
         )
@@ -369,7 +354,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
             refresh_issue_for_launch(
                 item_id=first.item_id,
                 claim_token=first.item.claim_token,
-                token="test",
+                token=self.source_token,
                 runner=self.runner,
                 run_id=first.pk,
             )
@@ -386,7 +371,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
             refresh_issue_for_launch(
                 item_id=first.item_id,
                 claim_token=first.item.claim_token,
-                token="test",
+                token=self.source_token,
                 runner=self.runner,
                 run_id=first.pk,
             )
@@ -421,7 +406,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         first = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            configuration_revision=configuration_document(self.runner)["revision"],
         )
         saved = first.source_snapshot
         self.assertEqual(saved["body"], "Acceptance: tests pass")
@@ -501,7 +486,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         from runner_control.services import RunConflict, claim_run
         from .services import refresh_issue_for_launch, requeue_items
 
-        revision = configuration_document()["revision"]
+        revision = configuration_document(self.runner)["revision"]
         first = claim_run(
             runner=self.runner, run_id=uuid.uuid4(), configuration_revision=revision
         )
@@ -527,7 +512,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
                     refresh_issue_for_launch(
                         item_id=first.item_id,
                         claim_token=first.item.claim_token,
-                        token="test",
+                        token=self.source_token,
                         runner=self.runner,
                         run_id=first.pk,
                     )
@@ -580,22 +565,18 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         import uuid
         from threading import Event
         from unittest.mock import patch
-        from django.core.exceptions import ValidationError
-        from credentials.models import APISettings, Credential
         from runner_control.configuration import configuration_document
         from runner_control.models import Run
-        from runner_control.services import claim_run
+        from runner_control.services import RunConflict, claim_run
         from .services import refresh_issue_for_launch
         from .tasks import import_auto_issues
         from .test_selection import source_repository
 
-        APISettings.objects.create(
-            github_credential=Credential.objects.get(name="GitHub")
-        )
+        APISettings.objects.create(github_credential=self.source_credential)
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            configuration_revision=configuration_document(self.runner)["revision"],
         )
         original = source_issue(
             created_at=self.item.issue_created_at.isoformat(),
@@ -624,13 +605,11 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         def refresh():
             try:
                 self.bounded_connection()
-                with self.assertRaisesMessage(
-                    ValidationError, "Repository authority changed"
-                ):
+                with self.assertRaisesMessage(RunConflict, "Project access changed"):
                     refresh_issue_for_launch(
                         item_id=run.item_id,
                         claim_token=run.item.claim_token,
-                        token="test",
+                        token=self.source_token,
                         runner=self.runner,
                         run_id=run.pk,
                     )
@@ -671,27 +650,21 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         import uuid
         from threading import Event
         from unittest.mock import patch
-        from django.core.exceptions import ValidationError
-        from credentials.models import APISettings, Credential
         from runner_control.configuration import configuration_document
         from runner_control.models import Run
-        from runner_control.services import claim_run
+        from runner_control.services import RunConflict, claim_run
         from .services import refresh_issue_for_launch, repository_authority_state
         from .tasks import import_auto_issues
         from .test_selection import source_repository
 
-        APISettings.objects.create(
-            github_credential=Credential.objects.get(name="GitHub")
-        )
+        APISettings.objects.create(github_credential=self.source_credential)
         run = claim_run(
             runner=self.runner,
             run_id=uuid.uuid4(),
-            configuration_revision=configuration_document()["revision"],
+            configuration_revision=configuration_document(self.runner)["revision"],
         )
-        original = source_issue(
-            created_at=self.item.issue_created_at.isoformat(),
-            updated_at=self.item.issue_updated_at.isoformat(),
-        )
+        expected_item = QueueItem.objects.values().get(pk=self.item.pk)
+        expected_run = Run.objects.values().get(pk=run.pk)
         imported_read = Event()
         refreshed = Event()
         newer_repository = source_repository(
@@ -721,22 +694,20 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
                 self.bounded_connection()
                 self.assertTrue(imported_read.wait(5))
                 with self.assertRaisesMessage(
-                    ValidationError, "author is not permitted"
+                    RunConflict, "GitHub transferred repository ownership"
                 ):
                     refresh_issue_for_launch(
                         item_id=run.item_id,
                         claim_token=run.item.claim_token,
-                        token="test",
+                        token=self.source_token,
                         runner=self.runner,
                         run_id=run.pk,
                     )
                 expected["authority"] = repository_authority_state(
                     Project.objects.get(pk=self.project.pk)
                 )
-                expected["item"] = QueueItem.objects.values().get(pk=self.item.pk)
-                expected["run"] = Run.objects.values().get(pk=run.pk)
-                refreshed.set()
             finally:
+                refreshed.set()
                 connections.close_all()
 
         with (
@@ -747,25 +718,25 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
             patch(
                 "work_queue.github.repository_metadata", return_value=newer_repository
             ),
-            patch("work_queue.github.issue_comments", return_value=[]),
-            patch("work_queue.github.read_issue", return_value=original),
+            patch("work_queue.github.issue_comments") as comments,
+            patch("work_queue.github.read_issue") as read_issue,
         ):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 syncing = pool.submit(synchronize)
                 refreshing = pool.submit(refresh)
-                syncing.result(timeout=10)
                 refreshing.result(timeout=10)
+                syncing.result(timeout=10)
         self.assertEqual(
             repository_authority_state(Project.objects.get(pk=self.project.pk)),
             expected["authority"],
         )
         self.assertEqual(expected["authority"]["github_owner_id"], 777)
         self.assertEqual(expected["authority"]["github_authority_version"], 1)
-        self.assertEqual(
-            QueueItem.objects.values().get(pk=self.item.pk), expected["item"]
-        )
-        self.assertEqual(Run.objects.values().get(pk=run.pk), expected["run"])
+        self.assertEqual(QueueItem.objects.values().get(pk=self.item.pk), expected_item)
+        self.assertEqual(Run.objects.values().get(pk=run.pk), expected_run)
         issues.assert_not_called()
+        read_issue.assert_not_called()
+        comments.assert_not_called()
 
 
 class ProjectSyncEditConcurrencyTests(TransactionTestCase):

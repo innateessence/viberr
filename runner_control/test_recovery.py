@@ -10,13 +10,16 @@ from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, requeue_items
 
 from .auth import token_digest
+from .configuration import configuration_document
 from .models import ContextSnapshot, Run, RunnerIdentity
 from .recovery_services import request_cancellation
 from .test_native_protocol import NativeProtocolMixin
+from .test_support import approve_test_project, provision_test_profile
 from credentials.test_models import TEST_KEY
 from django.db import models
 
 
+@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class ControllerOwnershipTests(TestCase):
     def setUp(self):
         self.runner = RunnerIdentity.objects.create(
@@ -26,6 +29,9 @@ class ControllerOwnershipTests(TestCase):
         self.proof = "a" * 64
         self.project = Project.objects.create(
             name="Recovery", repository_url="https://github.com/example/repo"
+        )
+        approve_test_project(
+            self.project, provision_test_profile(self.runner), publish_prs=True
         )
         self.item = enqueue_item(project=self.project, title="Recovery test")
         self.run_id = uuid4()
@@ -37,6 +43,13 @@ class ControllerOwnershipTests(TestCase):
         self.addCleanup(snapshot.stop)
 
     def post(self, name, body=None, run=False):
+        if name == "runner_claim":
+            body = {
+                "configuration_revision": configuration_document(self.runner)[
+                    "revision"
+                ],
+                **(body or {}),
+            }
         path = reverse(name, args=[self.run_id] if run else [])
         return self.client.post(
             path, json.dumps(body or {}), content_type="application/json"

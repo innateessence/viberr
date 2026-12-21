@@ -5,7 +5,16 @@ from django.db import connection
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 
+from credentials.test_models import TEST_KEY
 from projects.models import Project
+from runner_control.auth import token_digest
+from runner_control.configuration import configuration_document
+from runner_control.models import RunnerIdentity
+from runner_control.test_support import (
+    CONTROLLER_SECRET,
+    approve_test_project,
+    provision_test_profile,
+)
 
 from .models import QueueItem
 from .services import claim_next, enqueue_item
@@ -29,6 +38,30 @@ class APITests(TestCase):
         url = reverse(name, args=args)
         body = json.dumps(data)
         return self.client.post(url, body, content_type="application/json")
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def managed_claim(self):
+        token = "managed-test-runner-token"
+        runner = RunnerIdentity.objects.create(
+            name="managed-test",
+            token_digest=token_digest(token),
+            controller_digest=token_digest(CONTROLLER_SECRET),
+        )
+        approve_test_project(
+            self.project, provision_test_profile(runner), publish_prs=True
+        )
+        return self.client.post(
+            reverse("runner_claim"),
+            {
+                "run_id": str(uuid.uuid4()),
+                "configuration_revision": configuration_document(runner)["revision"],
+                "project_ids": [self.project.pk],
+                "manual_only": True,
+            },
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+            HTTP_X_VIBEARR_CONTROLLER_SECRET=CONTROLLER_SECRET,
+        )
 
     def enqueue(self, **fields):
         data = {"project_id": self.project.pk, "title": "Export"}
@@ -168,28 +201,30 @@ class APITests(TestCase):
 
     def test_claim_returns_execution_settings(self):
         item = enqueue_item(project=self.project, title="Work")
-        response = self.post("api_claim", {"execution_ref": "runner:123"})
+        response = self.managed_claim()
         claimed = response.json()["item"]
         self.assertEqual(claimed["id"], item.pk)
         self.assertEqual(claimed["status"], "running")
         self.assertEqual(claimed["repository_url"], self.project.repository_url)
         self.assertEqual(claimed["base_branch"], "develop")
         self.assertEqual(claimed["branch_name"], f"vibearr/manual-{item.pk}")
-        self.assertEqual(claimed["execution_ref"], "runner:123")
+        self.assertEqual(
+            claimed["execution_ref"], f"runner:{response.json()['run']['id']}"
+        )
         self.assertIsNotNone(claimed["started_at"])
         self.assertTrue(uuid.UUID(claimed["claim_token"]))
 
     def test_claim_orders_priority_before_age(self):
         enqueue_item(project=self.project, title="First", priority="low")
         first = enqueue_item(project=self.project, title="Second", priority="high")
-        response = self.post("api_claim", {})
+        response = self.managed_claim()
         self.assertEqual(response.json()["item"]["id"], first.pk)
 
     def test_claim_includes_current_project_monitoring_and_legacy_value(self):
         enqueue_item(project=self.project, title="Work")
         self.project.monitored = self.project.fix_issues = True
         self.project.save()
-        response = self.post("api_claim", {})
+        response = self.managed_claim()
         project = response.json()["item"]["project"]
         self.assertIs(project["monitored"], True)
         self.assertIs(project["fix_issues"], True)
@@ -199,15 +234,21 @@ class APITests(TestCase):
         first = enqueue_item(project=self.project, title="First")
         second = enqueue_item(project=self.project, title="Second")
         claim_next()
-        response = self.post("api_claim", {})
+        response = self.managed_claim()
         self.assertEqual(response.json()["item"]["id"], second.pk)
         first.refresh_from_db()
         self.assertEqual(first.status, "running")
 
     def test_claim_returns_null_for_empty_queue(self):
-        response = self.post("api_claim", {})
+        response = self.managed_claim()
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.json()["item"])
+
+    def test_legacy_claim_is_retired_even_with_queued_work(self):
+        item = enqueue_item(project=self.project, title="Work")
+        self.assertEqual(self.post("api_claim", {}).status_code, 410)
+        item.refresh_from_db()
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
 
     def test_claim_rejects_long_execution_reference(self):
         response = self.post("api_claim", {"execution_ref": "x" * 201})

@@ -174,6 +174,7 @@ class FactoryConfigurationTests(ConfiguredProjectTestCase):
         self.assertNotEqual(configuration_document()["revision"], original)
 
     def test_claim_snapshot_keeps_original_factory_role_configuration(self):
+        self.approve_configured_project()
         self.save_factory({"enabled": True, "roles": {"build": {"model": "gpt-5.5"}}})
         revision = configuration_document()["revision"]
         with transaction.atomic():
@@ -187,6 +188,7 @@ class FactoryConfigurationTests(ConfiguredProjectTestCase):
 
     def test_factory_roles_reuse_the_selected_account_inventory(self):
         self.save_factory({"enabled": True})
+        self.approve_configured_project()
         document = configuration_document()
         selected = [
             account

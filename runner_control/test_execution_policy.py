@@ -15,7 +15,7 @@ from .services import RunConflict, claim_run, record_evidence
 from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .settings_forms import ProjectRunnerSettingsForm
 from .test_settings import ConfiguredProjectTestCase
-from .test_support import provision_controller
+from .test_support import approve_test_project, provision_controller
 
 
 class NativeConfigurationTests(ConfiguredProjectTestCase):
@@ -71,6 +71,10 @@ class NativePolicyOwnershipTests(ConfiguredProjectTestCase):
         type(self.github).objects.filter(pk=self.github.pk).update(
             encrypted_payload=self.github.encrypted_payload
         )
+        self.source_read.set_secret("native-test-source-token")
+        type(self.source_read).objects.filter(pk=self.source_read.pk).update(
+            encrypted_payload=self.source_read.encrypted_payload
+        )
         self.backend.set_secret("managed-subscription-login")
         type(self.backend).objects.filter(pk=self.backend.pk).update(
             encrypted_payload=self.backend.encrypted_payload
@@ -83,7 +87,9 @@ class NativePolicyOwnershipTests(ConfiguredProjectTestCase):
         provision_controller(self)
         saved = RunnerSettings.objects.get(pk=1)
         saved.enabled = True
+        saved.identity = self.runner
         saved.save()
+        approve_test_project(self.project, saved, publish_prs=True)
         self.item = enqueue_item(project=self.project, title="Native work")
         self.run = claim_run(
             runner=self.runner,
