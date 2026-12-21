@@ -3,21 +3,22 @@
 {% block queue_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading" aria-labelledby="page-title">
-  <div><h1 id="page-title">Queue</h1><p class="subtitle">Manage work across your projects.</p></div>
-  <div class="heading-actions"><span class="queue-total">{{ queue_count }} eligible · {{ queue_total }} queued total</span><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add work item</a></div>
+  <div><h1 id="page-title">Queue</h1><p class="subtitle">{{ queue_count }} eligible · {{ queue_total }} queued total</p></div>
+  <div class="heading-actions"><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add work item</a></div>
 </section>
 {% endblock %}
 {% block content %}
 {% if latest_import %}
-<p class="notice" role="status">GitHub sync · {{ latest_import.get_status_display }}.{% if latest_import.summary.error %} {{ latest_import.summary.error }}{% elif latest_import.summary.skipped %} Check the GitHub API credential in Settings.{% elif latest_import.status == 'succeeded' %} Projects synced: {{ latest_import.summary.projects }}. New items: {{ latest_import.summary.created }}.{% if latest_import.summary.failed %} Failed projects: {{ latest_import.summary.failed }}.{% endif %}{% endif %}</p>
+<p class="notice{% if latest_import.status == 'failed' or import_summary.failed %} notice-warning{% endif %}" role="status">GitHub sync · {{ latest_import.get_status_display }}.{% if import_summary.error %} {{ import_summary.error }}{% elif import_summary.skipped %} Check the GitHub API credential in Settings.{% elif latest_import.status == 'succeeded' and import_summary %} Projects synced: {{ import_summary.projects }}. New items: {{ import_summary.created }}.{% if import_summary.failed %} Failed projects: {{ import_summary.failed }}.{% endif %}{% endif %}</p>
 {% endif %}
+{% if presentation_error %}<p class="notice notice-warning" role="status">{{ presentation_error }}</p>{% endif %}
 <details class="add-panel panel" id="add-item"{% if form.errors %} open{% endif %}>
   <summary>Add a work item</summary>
   <section class="composer" aria-labelledby="add-title">
     <div class="section-heading"><h2 id="add-title">Add a work item</h2><button type="button" class="icon-button close-panel" data-close-panel aria-label="Close add work item">{% include "_icon.html" with name="close" %}</button></div>
     <form method="post" action="{% url 'index' %}">
       {% csrf_token %}
-      {% if form.errors %}<div class="form-errors" role="alert"><p>Please check your work item:</p>{% for field in form %}{% for error in field.errors %}<p>{{ field.label }}: {{ error }}</p>{% endfor %}{% endfor %}{{ form.non_field_errors }}</div>{% endif %}
+      {% if form.errors %}<div class="form-errors" role="alert"><p>Please check your work item:</p>{% for error in form_errors %}<p>{{ error }}</p>{% endfor %}</div>{% endif %}
       <div class="form-grid">
         <div class="field"><label for="{{ form.project.id_for_label }}">Project <span class="required">*</span></label>{{ form.project }}<p class="field-hint"><a href="{% url 'project_list' %}">Manage projects</a></p>{% if not has_projects %}<p class="field-hint">Create a project on the <a href="{% url 'project_list' %}">Projects page</a> before adding work.</p>{% endif %}</div>
         <div class="field"><label for="{{ form.priority.id_for_label }}">Priority</label>{{ form.priority }}</div>
@@ -28,10 +29,10 @@
     </form>
   </section>
 </details>
-<section class="panel list-panel" aria-label="Work items">
+<section class="panel list-panel workspace-list" aria-label="Work items">
   <div class="list-toolbar">
     <nav class="status-tabs" aria-label="Filter by status">{% for tab in status_links %}<a href="?{{ tab.query }}"{% if status == tab.value %} aria-current="page"{% endif %}>{{ tab.label }} <span class="count-badge">{{ tab.count }}</span></a>{% endfor %}</nav>
-    <form method="post" action="{% url 'sync_issues' %}">{% csrf_token %}<button class="button-filter" type="submit">{% include "_icon.html" with name="refresh" %}Sync GitHub now</button></form>
+    <form method="post" action="{% url 'sync_issues' %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<button class="button-filter" type="submit">{% include "_icon.html" with name="refresh" %}Sync GitHub now</button></form>
   </div>
   <form method="get" class="queue-filters" role="search" aria-label="Search work items">
     <label class="sr-only" for="queue-search">Search title and instructions</label><input type="search" id="queue-search" name="q" value="{{ query }}" placeholder="Search work items…">
@@ -40,48 +41,50 @@
     <label class="sr-only" for="status-filter">Filter by status</label><select id="status-filter" name="status"><option value="">All statuses</option>{% for value, label in statuses %}<option value="{{ value }}"{% if status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>
     <button type="submit" class="button-filter">{% include "_icon.html" with name="filter" %}Filter</button>
   </form>
-  {% if filtered %}<div class="filter-summary">{{ items|length }} item{{ items|length|pluralize }} found <a href="{% url 'index' %}?{{ clear_filters_query }}">Clear filters{% if status %} · keep {{ status }}{% endif %}</a></div>{% endif %}
+  {% if filtered %}<div class="filter-summary">{{ page.paginator.count }} item{{ page.paginator.count|pluralize }} found <a href="{% url 'index' %}?{{ clear_filters_query }}">Clear filters{% if status %} · keep {{ status }}{% endif %}</a></div>{% endif %}
   {% if items %}
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Work items table">
-    <table class="data-table queue-table">
-      <thead><tr><th scope="col">Status</th><th scope="col" class="title-column">Work item</th><th scope="col">Project</th><th scope="col">Priority</th><th scope="col">Added</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-      <tbody>{% for item in items %}
-        <tr>
-          <td><span class="status-pill status-{{ item.status }}">{{ item.get_status_display }}</span>{% if item.waiting_reason or item.runner_wait_reason %}<span class="cell-note warning-text">Waiting</span>{% endif %}</td>
-          <td>
+  <div role="region" aria-label="Work items table">
+    <table class="data-table queue-table workspace-table" role="table">
+      <thead role="rowgroup"><tr role="row"><th scope="col" class="title-column" role="columnheader">Work item</th><th scope="col" role="columnheader">Status</th><th scope="col" role="columnheader">Project</th><th scope="col" role="columnheader">Priority</th><th scope="col" role="columnheader">Added</th></tr></thead>
+      <tbody role="rowgroup">{% for item in items %}
+        <tr role="row">
+          <td class="workspace-row-title" role="cell">
             {% if item.is_analysis %}
             <span class="cell-title">Project analysis</span>
-            <span class="cell-note">{% if item.latest_run_id %}<a href="{% url 'runner_plan_detail' item.latest_run_id %}">Latest private analysis attempt</a>{% else %}Scheduled private analysis{% endif %}</span>
+            <span class="cell-note">{% if item.latest_run_id %}<a href="{% url 'runner_plan_detail' item.latest_run_id %}{% if back_query %}?{{ back_query }}{% endif %}">Latest private analysis attempt</a>{% else %}Scheduled private analysis{% endif %}</span>
             {% elif item.review_title %}
             {% if item.review_url %}<a class="cell-title" href="{{ item.review_url }}" target="_blank" rel="noopener noreferrer">{{ item.review_title }}</a>{% else %}<span class="cell-title">{{ item.review_title }}</span>{% endif %}
-            <span class="cell-note">{% if item.latest_run_id %}<a href="{% url 'runner_plan_detail' item.latest_run_id %}">Latest private review attempt</a>{% else %}Private review{% endif %}</span>
+            <span class="cell-note">{% if item.latest_run_id %}<a href="{% url 'runner_plan_detail' item.latest_run_id %}{% if back_query %}?{{ back_query }}{% endif %}">Latest private review attempt</a>{% else %}Private review{% endif %}</span>
+            <details class="item-details item-options"><summary>Work item options</summary><a class="button-remove" href="{% url 'delete_item' item.pk %}{% if back_query %}?{{ back_query }}{% endif %}" aria-label="Delete work item #{{ item.pk }}">Delete</a></details>
             {% else %}
             <details class="item-details"><summary>{{ item.title }}</summary><div class="task-context">
               {% if item.instructions %}<p class="item-instructions">{{ item.instructions }}</p>{% else %}<p class="field-hint">No instructions provided.</p>{% endif %}
               {% if item.error_summary %}<p class="field-error">{{ item.error_summary }}</p>{% endif %}
               {% if item.branch_name %}<p class="field-hint">Branch: <code>{{ item.branch_name }}</code></p>{% endif %}
-              {% if item.latest_run_id %}<p><a href="{% url 'runner_plan_detail' item.latest_run_id %}">View latest attempt and controls →</a></p>{% endif %}
+              {% if item.latest_run_id %}<p><a href="{% url 'runner_plan_detail' item.latest_run_id %}{% if back_query %}?{{ back_query }}{% endif %}">View latest attempt and controls →</a></p>{% endif %}
               {% if item.result_url %}<p><a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">View result {% include "_icon.html" with name="external" %}</a></p>{% endif %}
+              <p><a class="button-remove" href="{% url 'delete_item' item.pk %}{% if back_query %}?{{ back_query }}{% endif %}" aria-label="Delete work item #{{ item.pk }}">Delete</a></p>
             </div></details>
-            <span class="cell-note">{% if item.issue_number %}<a href="{{ item.issue_repository|slice:':-4' }}/issues/{{ item.issue_number }}" target="_blank" rel="noopener noreferrer">{{ item.get_source_display }} #{{ item.issue_number }}</a> · {{ item.get_issue_state_display }}{% else %}{{ item.get_source_display }} · #{{ item.pk }}{% endif %}</span>
+            <span class="cell-note">{% if item.issue_number %}{% if item.issue_repository %}<a href="{{ item.issue_repository|slice:':-4' }}/issues/{{ item.issue_number }}" target="_blank" rel="noopener noreferrer">{{ item.get_source_display }} #{{ item.issue_number }}</a>{% else %}{{ item.get_source_display }} #{{ item.issue_number }}{% endif %} · {{ item.get_issue_state_display }}{% else %}{{ item.get_source_display }} · #{{ item.pk }}{% endif %}</span>
             {% if item.followup_number %}<span class="cell-note">{% if item.result_url %}<a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">Repair PR #{{ item.followup_number }}</a>{% else %}Repair PR #{{ item.followup_number }}{% endif %} · {{ item.followup_label }}</span>{% endif %}
             {% endif %}
             {% if item.waiting_reason %}<span class="cell-note warning-text{% if item.is_analysis %} analysis-wait{% endif %}">{{ item.waiting_reason }}</span>{% endif %}
-            {% if item.runner_wait_reason %}<span class="cell-note warning-text{% if item.is_analysis %} analysis-wait{% endif %}">Runner wait · {{ item.runner_wait_reason }}</span>{% endif %}
+            {% if item.runner_wait_reason %}<span class="cell-note warning-text{% if item.is_analysis %} analysis-wait{% endif %}">Runner wait · {{ item.runner_wait_reason }} {% if no_enabled_runner %}<a href="{% url 'coding_runner_list' %}">Configure code runners</a>{% elif active_slot %}<a href="{% url 'runner_activity' %}">Activity</a>{% else %}<a href="{% url 'runner_system' %}">Health</a>{% endif %}</span>{% endif %}
           </td>
-          <td><a href="{{ item.project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ item.project.name }}</a></td>
-          <td><span class="priority priority-{{ item.priority }}" aria-label="{{ item.get_priority_display }} priority">{{ item.get_priority_display }}<span class="sr-only"> priority</span></span></td>
-          <td class="date-cell"><time datetime="{{ item.created_at|date:'c' }}">{{ item.created_at|date:"M j, Y" }}<span class="cell-note">{{ item.created_at|date:"H:i T" }}</span></time></td>
-          <td class="row-actions">{% if not item.is_analysis %}<a class="button-remove" href="{% url 'delete_item' item.pk %}" aria-label="Delete work item #{{ item.pk }}">Delete</a>{% endif %}</td>
+          <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Status</span><span class="status-pill status-{{ item.status }}">{{ item.get_status_display }}</span>{% if item.waiting_reason or item.runner_wait_reason %}<span class="cell-note warning-text">Waiting</span>{% endif %}</td>
+          <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Project</span>{% if item.project.repository_url %}<a href="{{ item.project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ item.project.name }}</a>{% else %}{{ item.project.name }}{% endif %}</td>
+          <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Priority</span><span class="priority priority-{{ item.priority }}" aria-label="{{ item.get_priority_display }} priority">{{ item.get_priority_display }}<span class="sr-only"> priority</span></span></td>
+          <td class="date-cell" role="cell"><span class="workspace-cell-label" aria-hidden="true">Added</span><time datetime="{{ item.created_at|date:'c' }}">{{ item.created_at|date:"M j, Y" }}<span class="cell-note">{{ item.created_at|date:"H:i T" }}</span></time></td>
         </tr>
       {% endfor %}</tbody>
     </table>
   </div>
-  <div class="table-footer">{{ items|length }} work item{{ items|length|pluralize }}{% if mixed_runner_waits %}<span><a href="{% url 'runner_system' %}">See runner waits in Health</a></span>{% elif has_task_details %}<span>Expand a task title for instructions and run details</span>{% endif %}</div>
+  {% if mixed_runner_waits %}<p class="list-toolbar"><a href="{% url 'runner_system' %}">See runner waits in Health</a></p>{% endif %}
+  {% if page.has_other_pages %}<nav class="pagination table-footer" aria-label="Queue pages">{% if page.has_previous %}<a href="?{% if filter_query %}{{ filter_query }}&amp;{% endif %}page={{ page.previous_page_number }}">Previous items</a>{% endif %}<span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a href="?{% if filter_query %}{{ filter_query }}&amp;{% endif %}page={{ page.next_page_number }}">More items</a>{% endif %}</nav>{% endif %}
   {% else %}
   <div class="empty-state">
     {% include "_icon.html" with name="queue" %}
-    {% if filtered %}<h2>No matching work items.</h2><p>Try another search, project, priority or status.</p><a href="{% url 'index' %}?{{ clear_filters_query }}" class="button-filter">Clear filters</a>
+    {% if filtered %}<h2>No matching work items.</h2><p>Try another search, project, priority or status.</p><a href="{% url 'index' %}" class="button-filter">Show all work</a>
     {% else %}<h2>No work items yet</h2><p>Add a task or sync monitored projects with Fix issues or Review PRs enabled.</p><a href="#add-item" class="button-primary" data-open-panel="add-item">{% include "_icon.html" with name="plus" %}Add your first item</a>{% endif %}
   </div>
   {% endif %}

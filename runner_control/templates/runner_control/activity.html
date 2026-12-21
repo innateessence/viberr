@@ -1,10 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Activity · Vibearr{% endblock %}
 {% block activity_current %} aria-current="page"{% endblock %}
-{% block heading %}<section class="page-heading"><div><p class="eyebrow">BACKGROUND WORK</p><h1>Activity</h1><p class="subtitle">Current stages, waits and the latest reported progress.</p></div><a class="button-filter" href="{% url 'runner_activity' %}">Refresh activity</a></section>{% endblock %}
+{% block heading %}<section class="page-heading"><div><h1>Activity</h1><p class="subtitle">{{ page.paginator.count }} active attempt{{ page.paginator.count|pluralize }}</p></div><a class="button-filter" href="{% url 'runner_activity' %}{% if page.number > 1 %}?page={{ page.number }}{% endif %}">{% include "_icon.html" with name="refresh" %}Refresh activity</a></section>{% endblock %}
 {% block content %}
-<p class="field-hint">A snapshot of saved runner reports. Refresh to see updates; private worker logs remain in the worker.</p>
-<div class="queue-items activity-items">{% for run in runs %}{% include "runner_control/_run_card.html" %}{% empty %}<section class="panel empty-state"><p class="eyebrow">NOTHING RUNNING</p><h2>No active work</h2>{% if queue_wait_reason %}<p role="status">Runner wait · {{ queue_wait_reason }}</p>{% else %}<p>Open Queue to see pending tasks and any task-specific waits.</p>{% endif %}<div class="inline-actions"><a href="{% url 'index' %}">Open queue</a><a href="{% url 'runner_system' %}">Check system</a></div></section>{% endfor %}
+<div class="queue-items activity-items">{% for run in runs %}{% include "runner_control/_run_card.html" %}{% empty %}<section class="panel empty-state">{% include "_icon.html" with name="activity" %}<h2>No active work</h2>{% if queue_wait_reason %}<p role="status">Runner wait · {{ queue_wait_reason }}</p>{% else %}<p>Open Queue to check pending work and task-specific waits.</p>{% endif %}<div class="inline-actions"><a href="{% url 'index' %}">Open queue</a>{% if no_enabled_runner %}<a href="{% url 'coding_runner_list' %}">Configure code runners</a>{% else %}<a href="{% url 'runner_system' %}">Check system</a>{% endif %}</div></section>{% endfor %}
 {% if drain_reports %}
 <section class="panel plan-section" aria-labelledby="activity-token-budgets">
   <h2 id="activity-token-budgets">Token budgets</h2>

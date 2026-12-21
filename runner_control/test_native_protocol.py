@@ -800,6 +800,8 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
     def test_complete_receipt_chain_authorizes_only_exact_pr(self):
         self.complete_delivery()
         self.write("verified_delivery", self.evidence)
+        detail = reverse("runner_plan_detail", args=[self.run.pk])
+        self.assertContains(self.client.get(detail), "Completion reporting pending.")
         self.terminate()
         result = finish_run(
             runner=self.runner,
@@ -811,6 +813,9 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         )
         self.assertEqual(result.native_outcome, "delivered")
         self.assertEqual(result.state, "completed")
+        response = self.client.get(detail)
+        self.assertContains(response, "<summary>Pull request receipt</summary>")
+        self.assertContains(response, "Delivered pull request")
 
     def test_compact_worker_receipts_authorize_the_complete_delivery_chain(self):
         self.worker_identity = {

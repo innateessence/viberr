@@ -3,7 +3,7 @@
 {% block projects_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading projects-heading" aria-labelledby="page-title">
-  <div><h1 id="page-title">Projects</h1></div>
+  <div><h1 id="page-title">Projects</h1><p class="subtitle">{{ project_total }} project{{ project_total|pluralize }} · {{ monitoring_total }} monitoring enabled</p></div>
   <div class="heading-actions"><a class="button-primary" href="#add-project" data-open-panel="add-project">{% include "_icon.html" with name="plus" %}Add project</a></div>
 </section>
 {% endblock %}
@@ -15,7 +15,7 @@
     <form method="post">{% include "projects/_form.html" with submit_label="Create project" %}</form>
   </section>
 </details>
-<section class="panel list-panel projects-panel" aria-label="Projects">
+<section class="projects-panel" aria-label="Projects">
   {% if project_total or filters_active %}
   <form class="project-toolbar" method="get" action="{% url 'project_list' %}" role="search" aria-label="Filter projects">
     <div class="project-search">
@@ -38,47 +38,37 @@
       <button class="button-filter" type="submit">{% include "_icon.html" with name="filter" %}Filter</button>
       {% if filters_active %}<a href="{% url 'project_list' %}">Clear filters</a>{% endif %}
     </div>
-    <p class="queue-total project-count" role="status">
+    <p class="queue-total project-count{% if not filters_active %} sr-only{% endif %}" role="status">
       {% if filters_active %}Showing {{ projects|length }} of {% endif %}{{ project_total }} project{{ project_total|pluralize }}
     </p>
   </form>
   {% endif %}
   {% if projects %}
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Projects table">
-    <table class="data-table projects-table" role="table">
+  <div class="panel list-panel" role="region" aria-label="Projects table">
+    <table class="data-table projects-table workspace-table" role="table">
       <thead role="rowgroup">
         <tr role="row">
           <th scope="col" class="name-column" role="columnheader">Project</th>
           <th scope="col" class="monitoring-column" role="columnheader">Monitoring</th>
-          <th scope="col" class="publication-column" role="columnheader">Automatic publication</th>
-          <th scope="col" class="work-column" role="columnheader">Work</th>
-          <th scope="col" class="activity-column" role="columnheader">Activity</th>
+          <th scope="col" class="publication-column" role="columnheader">GitHub writes</th>
+          <th scope="col" class="work-column" role="columnheader">Work and status</th>
           <th scope="col" class="actions-column" role="columnheader"><span class="sr-only">Actions</span></th>
         </tr>
       </thead>
       <tbody role="rowgroup">{% for project in projects %}<tr role="row">
-        <td class="project-name" role="cell">
-          <a class="cell-title" href="{% url 'edit_project' project.pk %}">{{ project.name }}</a>
+        <td class="project-name workspace-row-title" role="cell">
+          <a class="cell-title" href="{% url 'edit_project' project.pk %}{% if filters_active %}?{{ project_return_query }}{% endif %}">{{ project.name }}</a>
           {% if project.repository_url %}<span class="cell-note">{% if project.fork_url or project.fork_unavailable %}Upstream {% endif %}<a href="{{ project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ project.repository_url|cut:"https://github.com/" }}</a></span>{% endif %}
           {% if project.fork_url %}<span class="cell-note">Fork <a href="{{ project.fork_url }}" target="_blank" rel="noopener noreferrer">{{ project.fork_name }}</a></span>{% elif project.fork_unavailable %}<span class="cell-note">Fork URL unavailable</span>{% endif %}
           <span class="cell-note">Project #{{ project.pk }} · <span class="sr-only">Base branch </span><code>{{ project.base_branch|default:"Repository default" }}</code></span>
+          <span class="cell-note">Last sync{% if project.sync_success_at %} <time datetime="{{ project.sync_success_at|date:'c' }}">{{ project.sync_success_at|date:"M j, H:i T" }}</time>{% else %} · Never{% endif %}</span>
+          {% if project.sync_attempt_at %}{% if not project.sync_success_at or project.sync_attempt_at > project.sync_success_at %}<span class="cell-note">Attempted <time datetime="{{ project.sync_attempt_at|date:'c' }}">{{ project.sync_attempt_at|date:"M j, H:i T" }}</time></span>{% endif %}{% endif %}
           {% if project.presentation_error %}<p class="field-error" role="status">{{ project.presentation_error }}</p>{% endif %}
         </td>
         <td role="cell">
-          <span class="project-cell-label" aria-hidden="true">Monitoring</span>
+          <span class="workspace-cell-label" aria-hidden="true">Monitoring</span>
           <div class="monitoring-controls">
             <span class="status-pill{% if project.monitored %} status-active{% endif %}">{{ project.monitored|yesno:"On,Paused" }}</span>
-            <form class="monitoring-action" method="post" action="{% url 'set_monitoring' project.pk %}">
-              {% csrf_token %}
-              <input type="hidden" name="edit_version" value="{{ project.edit_version }}">
-              <input type="hidden" name="monitored" value="{{ project.monitored|yesno:'off,on' }}">
-              {% if filters_active %}
-              <input type="hidden" name="search" value="{{ search }}">
-              <input type="hidden" name="workflow" value="{{ workflow }}">
-              <input type="hidden" name="view" value="{{ view }}">
-              {% endif %}
-              <button type="submit" aria-label="{{ project.monitored|yesno:'Pause,Resume' }} monitoring for {{ project.name }}">{{ project.monitored|yesno:"Pause,Resume" }}</button>
-            </form>
           </div>
           <div class="project-workflows" role="group" aria-label="Configured workflows">
             {% if not project.monitored %}{% if project.fix_issues or project.review_prs or project.analyze_project %}
@@ -90,7 +80,7 @@
           </div>
         </td>
         <td role="cell">
-          <span class="project-cell-label" aria-hidden="true">Automatic publication</span>
+          <span class="workspace-cell-label" aria-hidden="true">GitHub writes</span>
           {% if project.native_issue_work_available %}Pull requests if authorized{% else %}No automatic PRs{% endif %}
           {% if project.fix_issues or not project.review_prs and not project.analyze_project %}
           <span class="cell-note">{{ project.checks_label }}</span>
@@ -103,8 +93,17 @@
           <span class="cell-note">{% if project.file_issues %}{% if not project.monitored %}GitHub issue filing paused{% elif project.analysis_sync_wait %}GitHub issue filing waiting{% else %}GitHub issues if eligible{% endif %}{% else %}Private analysis{% endif %}</span>
           {% endif %}
         </td>
-        <td role="cell">
-          <span class="project-cell-label" aria-hidden="true">Work</span>
+        <td class="project-activity workspace-row-wide" role="cell">
+          <span class="workspace-cell-label" aria-hidden="true">Work and status</span>
+          {% if project.last_activity %}
+          {% with activity=project.last_activity %}
+          <div class="project-last-activity">
+            {% url 'runner_plan_detail' project.latest_run_id as attempt_url %}
+            {% if activity.url %}<a class="cell-title" href="{{ activity.url }}{% if activity.url == attempt_url %}?{{ project_return_query }}{% endif %}">{{ activity.label }}</a>{% else %}<span class="cell-title">{{ activity.label }}</span>{% endif %}
+            {% if activity.at %}<time class="cell-note" datetime="{{ activity.at|date:'c' }}">{{ activity.at|date:"M j, H:i T" }}</time>{% endif %}
+          </div>
+          {% endwith %}
+          {% endif %}
           <div class="project-work-counts">
             <a class="cell-title pending-work{% if not project.pending_count %} project-work-empty{% endif %}" href="{% url 'index' %}?project={{ project.pk }}&amp;status={{ queued_status }}" aria-label="{{ project.pending_count }} pending work item{{ project.pending_count|pluralize }} for {{ project.name }}">{{ project.pending_count }} pending</a>
             <a class="cell-title project-findings{% if not project.finding_count %} project-work-empty{% endif %}" href="{% url 'findings' %}?project={{ project.pk }}" aria-label="{{ project.finding_count }} active finding{{ project.finding_count|pluralize }} for {{ project.name }}">{{ project.finding_count }} finding{{ project.finding_count|pluralize }}</a>
@@ -117,39 +116,29 @@
             {% endfor %}
           </ul>
           {% endif %}
+          {% if project.attention_reason %}<p class="project-attention">{{ project.attention_reason }}</p>{% endif %}
+          {% if project.wait_reason %}<p class="project-wait">{{ project.wait_reason }} {% if project.wait_reason == no_enabled_runner %}<a href="{% url 'coding_runner_list' %}">Configure code runners</a>{% elif project.active_run_id %}<a href="{% url 'runner_activity' %}">Activity</a>{% endif %}</p>{% endif %}
+          {% if project.analysis_sync_wait and project.analysis_sync_wait != project.wait_reason %}<p class="project-wait">{{ project.analysis_sync_wait }}</p>{% endif %}
+          {% if project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}
           <span class="cell-note"><a href="{% url 'index' %}?project={{ project.pk }}">View queue</a></span>
         </td>
-        <td class="project-activity" role="cell">
-          <span class="project-cell-label" aria-hidden="true">Activity</span>
-          {% if project.last_activity %}
-          {% with activity=project.last_activity %}
-          <div class="project-last-activity">
-            {% if activity.url %}<a class="cell-title" href="{{ activity.url }}">{{ activity.label }}</a>{% else %}<span class="cell-title">{{ activity.label }}</span>{% endif %}
-            {% if activity.at %}<time class="cell-note" datetime="{{ activity.at|date:'c' }}">{{ activity.at|date:"M j, H:i T" }}</time>{% endif %}
-          </div>
-          {% endwith %}
-          {% else %}
-          <span class="cell-note project-last-activity">No activity yet</span>
-          {% endif %}
-          {% if project.attention_reason %}<p class="project-attention">{{ project.attention_reason }}</p>{% endif %}
-          {% if project.wait_reason %}<p class="project-wait">{{ project.wait_reason }}</p>{% endif %}
-          {% if project.analysis_sync_wait and project.analysis_sync_wait != project.wait_reason %}<p class="project-wait">{{ project.analysis_sync_wait }}</p>{% endif %}
-          <span class="cell-note">Last sync {% if project.sync_success_at %}<time datetime="{{ project.sync_success_at|date:'c' }}">{{ project.sync_success_at|date:"M j, H:i T" }}</time>{% else %}Never{% endif %}</span>
-          {% if project.sync_attempt_at %}{% if not project.sync_success_at or project.sync_attempt_at > project.sync_success_at %}<span class="cell-note">Attempted <time datetime="{{ project.sync_attempt_at|date:'c' }}">{{ project.sync_attempt_at|date:"M j, H:i T" }}</time></span>{% endif %}{% endif %}
-          {% if project.sync_error %}<p class="field-error" role="status">{{ project.sync_error }}</p>{% endif %}
-        </td>
-        <td class="row-actions" role="cell">
-          <div class="project-row-actions">
-            <a class="button-filter" href="{% url 'edit_project' project.pk %}" aria-label="Edit {{ project.name }}">Edit</a>
-            <a class="button-remove" href="{% url 'delete_project' project.pk %}" aria-label="Delete {{ project.name }}">Delete</a>
-          </div>
+        <td class="row-actions workspace-row-wide" role="cell">
+          <form class="monitoring-action" method="post" action="{% url 'set_monitoring' project.pk %}">
+            {% csrf_token %}
+            <input type="hidden" name="edit_version" value="{{ project.edit_version }}">
+            <input type="hidden" name="monitored" value="{{ project.monitored|yesno:'off,on' }}">
+            <input type="hidden" name="search" value="{{ search }}">
+            <input type="hidden" name="workflow" value="{{ workflow }}">
+            <input type="hidden" name="view" value="{{ view }}">
+            <button type="submit" aria-label="{{ project.monitored|yesno:'Pause,Resume' }} monitoring for {{ project.name }}">{{ project.monitored|yesno:"Pause,Resume" }}</button>
+          </form>
         </td>
       </tr>{% endfor %}</tbody>
     </table>
   </div>
   {% elif filters_active %}
-  <div class="empty-state projects-no-matches"><h2>No projects match these filters.</h2><p>Try a different search, workflow, or state.</p></div>
-  {% else %}<div class="empty-state">{% include "_icon.html" with name="projects" %}<h2>No projects yet.</h2><p>Add your first GitHub repository to start queuing work.</p><a class="button-primary" href="#add-project" data-open-panel="add-project">{% include "_icon.html" with name="plus" %}Add your first project</a></div>{% endif %}
+  <div class="panel empty-state projects-no-matches"><h2>No projects match these filters.</h2><p>Try a different search, workflow, or state.</p></div>
+  {% else %}<div class="panel empty-state">{% include "_icon.html" with name="projects" %}<h2>No projects yet.</h2><p>Add a GitHub repository to queue work for it.</p></div>{% endif %}
 </section>
 {% if projects %}<p class="page-note">Pausing monitoring stops new automatic work and keeps your workflow selections. Publishing pull requests requires passing checks and runner publication access. Native runners can process manual tasks on projects that allow coding while monitoring is paused. Use the queue API to claim manual tasks on review-only projects.</p>{% endif %}
 {% endblock %}

@@ -6,21 +6,21 @@
 {% block heading %}
   <section class="page-heading" aria-labelledby="page-title">
     <div>
-      <p class="eyebrow">PROJECT #{{ project.pk }}</p>
-      <h1 id="page-title">Edit project</h1>
+      <h1 id="page-title">{{ project.name }}</h1>
+      <p class="subtitle">Project settings · #{{ project.pk }}</p>
     </div>
-    <a class="button-filter" href="{% url 'project_list' %}">Back to projects</a>
+    <a class="button-filter" href="{{ back_url }}">Back to projects</a>
   </section>
 {% endblock %}
 
 {% block content %}
   <section class="panel composer project-editor" aria-labelledby="edit-title">
     <div class="section-heading"><h2 id="edit-title">Project details</h2></div>
-    <form class="settings-fields" method="post" action="{% url 'edit_project' project.pk %}">
+    <form class="settings-fields" method="post">
       {% if not form_unavailable %}<input type="hidden" name="edit_version" value="{{ edit_version }}">{% endif %}
       {% include "projects/_form.html" with submit_label="Save changes" %}
-      <p class="form-footnote"><a href="{% url 'project_list' %}">Cancel</a></p>
+      <p class="form-footnote"><a href="{{ back_url }}">Cancel</a></p>
     </form>
-    <p class="form-footnote"><a class="button-remove" href="{% url 'delete_project' project.pk %}">Delete project</a></p>
+    <details class="project-delete"><summary>Delete project</summary><p><a class="button-remove" href="{% url 'delete_project' project.pk %}{% if back_query %}?{{ back_query }}{% endif %}">Review project deletion</a></p></details>
   </section>
 {% endblock %}

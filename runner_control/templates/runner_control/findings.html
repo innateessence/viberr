@@ -3,8 +3,7 @@
 {% block findings_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading" aria-labelledby="page-title">
-  <div><h1 id="page-title">Findings</h1><p class="subtitle">Private findings from PR reviews and project analysis</p></div>
-  <span class="queue-total">{{ total }} active finding{{ total|pluralize }}</span>
+  <div><h1 id="page-title">Findings</h1><p class="subtitle">{{ total }} active finding{{ total|pluralize }} from PR reviews and project analysis</p></div>
 </section>
 {% endblock %}
 {% block content %}
@@ -16,6 +15,7 @@
     {% for id, name in project_choices.items %}<option value="{{ id }}"{% if id == selected_project %} selected{% endif %}>{{ name }}</option>{% endfor %}
   </select>
   <button type="submit" class="button-filter">{% include "_icon.html" with name="filter" %}Filter</button>
+  {% if selected_project %}<a href="{% url 'findings' %}">Clear filter</a>{% endif %}
 </form>
 {% endif %}
 {% for reviews in projects %}
@@ -32,7 +32,7 @@
       <h3><a href="{{ review.url }}" target="_blank" rel="noopener noreferrer">PR #{{ review.number }} {% include "_icon.html" with name="external" %}</a></h3>
       <span class="finding-revision" title="{{ review.head_sha }}">Head <code>{{ review.head_sha|slice:':12' }}</code></span>
       {% endif %}
-      <a class="finding-history" href="{% url 'runner_plan_detail' review.run_id %}">{% include "_icon.html" with name="history" %}View in History</a>
+      <a class="finding-history button-filter" href="{% url 'runner_plan_detail' review.run_id %}?{{ back_query }}">{% include "_icon.html" with name="history" %}View in History</a>
     </header>
     {% for finding in review.findings %}
     <article class="finding" data-finding>

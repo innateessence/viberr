@@ -15,7 +15,14 @@ ARTIFACTS = Path("/artifacts")
 async def delete_link(page, path, name, kind):
     await page.goto(BASE + path, wait_until="networkidle")
     row = page.get_by_role("row").filter(has_text=name)
-    await row.get_by_role("link", name=re.compile("^Delete")).click()
+    if kind == "project":
+        await row.get_by_role("link", name=name, exact=True).click()
+        await page.get_by_text("Delete project", exact=True).click()
+        await page.get_by_role("link", name="Review project deletion").click()
+    else:
+        if kind == "work item":
+            await row.locator("summary").click()
+        await row.get_by_role("link", name=re.compile("^Delete")).click()
     await expect(
         page.get_by_role("heading", name="Delete " + kind, exact=True)
     ).to_be_visible()

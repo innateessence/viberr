@@ -47,7 +47,11 @@ See the [desktop Dashboard](screenshots/shared-02/dashboard-desktop.png) and
 
 Open **Projects** at `/projects/` to add repositories and
 use the project rows to pause or resume monitoring, review the last successful
-sync, and open pending work. Select a separate GitHub issue-import credential
+sync and see which GitHub writes the project permits. Open a project by name
+to edit settings, inspect effective runner settings or review its deletion.
+Follow a pending count into Queue for the task-specific reason. A runner wait
+links to **Activity** when the slot is occupied, **Code Runners** when no
+runner is enabled, and **Health** for other runner waits. Select a separate GitHub issue-import credential
 and configure runner repository and issue credentials and schedules. Manual
 issue sync queues a durable job and shows its latest result in **Queue** at
 `/queue/`. New settings use a 15-minute GitHub sync interval. Upgrades keep
@@ -55,6 +59,13 @@ the saved interval, including 60 seconds. The scheduler wakes every five seconds
 between cycles and queues automatic imports when the interval is due and a
 monitored project is ready. It uses leases, idempotent imports and retry delays
 independently of coding execution.
+
+Open an attempt from Queue, Activity, Findings or History to review its saved
+evidence. The return link keeps the source view's filters and page. Queue return links
+omit unusually long searches and restart at page 1. From
+Dashboard, open the contribution title to see its attempt and retained
+publication evidence. Projects, Queue and History reflow into labeled rows
+on narrow screens. See the synthetic [workspace previews](screenshots/shared-03/).
 
 ## Subscription login
 

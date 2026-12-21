@@ -17,6 +17,7 @@ SCHEDULE_WAIT = "Outside the processing schedule."
 RESERVE_WAIT = "Token reserve reached. New prompts are on hold."
 USAGE_WAIT = "New prompts are on hold until usage readings are available."
 MIXED_WAIT = "Enabled runners report different waits."
+NO_RUNNER_WAIT = "Native work is waiting for an enabled runner."
 
 
 class WaitReasonsUITests(TestCase):
@@ -186,12 +187,29 @@ class WaitReasonsUITests(TestCase):
         self.assertContains(self.queue(), SCHEDULE_WAIT)
         self.assertContains(self.activity(), SCHEDULE_WAIT)
 
-    def test_disabled_identity_evidence_gives_no_wait(self):
+    def test_disabled_identity_stale_evidence_yields_only_no_runner_wait(self):
         self.report(["outside_window"])
         self.runner.enabled = False
         self.runner.save(update_fields=["enabled"])
-        self.assertEqual(self.queue().context["items"][0].runner_wait_reason, "")
+        queue = self.queue()
+        self.assertEqual(queue.context["items"][0].runner_wait_reason, NO_RUNNER_WAIT)
+        self.assertNotContains(queue, SCHEDULE_WAIT)
         self.assertNotContains(self.activity(), SCHEDULE_WAIT)
+
+    def test_all_workspace_waits_point_to_runner_configuration(self):
+        self.settings.enabled = False
+        self.settings.save(update_fields=["enabled"])
+        for name in ("project_list", "index", "runner_activity"):
+            with self.subTest(page=name):
+                response = self.client.get(reverse(name))
+                self.assertContains(response, NO_RUNNER_WAIT)
+                self.assertContains(
+                    response,
+                    f'<a href="{reverse("coding_runner_list")}">Configure code runners</a>',
+                )
+        self.item.status = QueueItem.Status.FAILED
+        self.item.save(update_fields=["status"])
+        self.assertNotContains(self.activity(), NO_RUNNER_WAIT)
 
     def test_active_slot_and_current_owned_model_gate_have_distinct_messages(self):
         run = self.active_run(wait_reason="Saved work-specific detail")
