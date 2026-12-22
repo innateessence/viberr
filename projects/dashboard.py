@@ -4,7 +4,6 @@ from collections import Counter
 from datetime import timedelta
 from urllib.parse import urlencode
 
-from django.core.exceptions import ValidationError
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -12,19 +11,25 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
 from credentials.models import APISettings, Credential, SubscriptionLogin
-from runner_control.configuration import shared_configuration
+from runner_control.dispatch_presentation import (
+    current_configurations,
+    current_profiles,
+    dispatch_overview,
+    saved_profiles,
+)
 from runner_control.findings import active_findings
 from runner_control.models import Run, RunnerGateEvidence
 from runner_control.plan_presentation import (
     GATE_WAIT_REASONS,
-    eligible_queue_items,
+    activity_usage_entries,
     gate_account_key,
     gate_account_revisions,
     gate_timestamp,
     present_configuration_payload,
+    usage_entry_current,
     usage_observation_expired,
 )
-from runner_control.settings_models import RunnerSettings
+from runner_control.run_diagnostics import execution_diagnostics
 from vibearr_runner.gates import (
     WAIT_FOR_PROCESSING_CONTROLS,
     WAIT_FOR_SUBSCRIPTION_RESERVES,
@@ -89,6 +94,8 @@ def _active_run():
 
 def _run_title(run):
     item = run.item
+    if item is None:
+        return "Task details unavailable"
     if item.source == QueueItem.Source.PULL and item.pull_number:
         return f"Reviewing PR #{item.pull_number}"
     if item.source == QueueItem.Source.ANALYSIS:
@@ -96,17 +103,6 @@ def _run_title(run):
     if item.source == QueueItem.Source.GITHUB and item.issue_number:
         return f"Working on issue #{item.issue_number}"
     return run.source_snapshot.get("title") or item.title
-
-
-def _run_model(run, effective):
-    factory = effective.get("factory") or {}
-    role = (factory.get("roles") or {}).get(run.stage)
-    if role and (factory.get("enabled") is True or run.stage == Run.Stage.INTAKE):
-        return role.get("model", "")
-    if factory.get("enabled") is True and run.stage == Run.Stage.REVIEW:
-        # A factory review can invoke several roles with different models.
-        return ""
-    return effective.get("implementation_model") or ""
 
 
 def _gate_reason(reasons, default):
@@ -133,13 +129,9 @@ def _active_gate_wait(run, reports):
     return ""
 
 
-def _current_work(run, settings, reports, queued, now):
+def _current_work(run, settings, reports, dispatch, queued, now):
     work = {"url": reverse("runner_activity")}
     if run is not None:
-        profile = settings.get(
-            run.configuration_snapshot.get("runner_configuration_id")
-        )
-        effective = run.configuration_snapshot.get("effective") or {}
         reason = run.wait_reason
         if reason in {"", WAIT_FOR_PROCESSING_CONTROLS, WAIT_FOR_SUBSCRIPTION_RESERVES}:
             reason = _active_gate_wait(run, reports) or reason
@@ -152,17 +144,18 @@ def _current_work(run, settings, reports, queued, now):
             "run": run,
             "state": state,
             "tone": "warning" if state != "Running" else "success",
-            "stage": run.get_stage_display(),
+            "stage": (
+                "Analysis"
+                if run.item
+                and run.item.source == QueueItem.Source.ANALYSIS
+                and run.stage == Run.Stage.REVIEW
+                else run.get_stage_display()
+            ),
             "title": _run_title(run),
             "reason": reason,
             "started": _short_age(run.created_at, now),
             "url": reverse("runner_plan_detail", args=[run.pk]),
-            "runner": profile.name if profile else run.runner.name,
-            "account_id": effective.get("implementation_credential_id"),
-            "backend": dict(Credential.Provider.choices).get(
-                effective.get("implementation_backend")
-            ),
-            "model": _run_model(run, effective),
+            "diagnostics": execution_diagnostics(run),
         }
     enabled = [
         profile
@@ -176,52 +169,69 @@ def _current_work(run, settings, reports, queued, now):
         state, title = "Paused", "Processing is paused"
     elif not queued:
         title = "No queued work"
-    elif not eligible_queue_items().exists():
+    elif dispatch["item_eligibility"] is False:
         title = "No eligible queued work"
+    elif dispatch["item_eligibility"] is None:
+        state, title = "Waiting", "Check queued work in Activity"
     else:
         waiting = [
             report
             for report in reports
-            if report["active_profile"]
-            and report["fresh"]
+            if report["fresh"]
             and report["data"].get("checkpoint") == "claim"
+            and not report["data"].get("run_id")
         ]
         state = "Waiting"
-        if not waiting:
+        current = current_profiles(dispatch)
+        kinds = {row["kind"] for row in current}
+        task_waits = [wait for row in current for wait in row.get("waits", ())]
+        task_kinds = {wait["kind"] for wait in task_waits}
+        if kinds == {"schedule"}:
+            title = "Outside the processing schedule."
+            work["next_at"] = min(
+                (row["next_at"] for row in current if row.get("next_at")), default=None
+            )
+        elif (
+            kinds == {"checkpoint"}
+            and len({row["text"] for row in current}) == 1
+            and (
+                not dispatch["workflows_truncated"]
+                or all(row["global_wait"] for row in current)
+            )
+        ):
+            title = current[0]["text"]
+        elif (
+            not dispatch["workflows_truncated"]
+            and kinds == {"tasks"}
+            and task_kinds == {"reserve"}
+        ):
+            title = "Token reserve reached. New prompts are on hold."
+            work["next_at"] = min(
+                (wait["next_at"] for wait in task_waits if wait.get("next_at")),
+                default=None,
+            )
+            work["next_label"] = "Earliest reported reset"
+        elif (
+            not dispatch["workflows_truncated"]
+            and kinds == {"tasks"}
+            and task_kinds <= {"stale", "missing_usage"}
+        ):
+            title = "Waiting for usable subscription readings"
+        elif not waiting:
             title = "Waiting for a current runner report"
-        elif any(report["data"].get("allowed") is True for report in waiting):
-            title = "Queued work is waiting for a claim"
         else:
-            reasons = {
-                reason
-                for report in waiting
-                for reason in report["data"].get("reasons", [])
-            }
-            title = _gate_reason(reasons, "Queued work is waiting for a claim")
-            if reasons == {"outside_window"}:
-                boundaries = (
-                    gate_timestamp(report["data"].get("next_boundary"))
-                    for report in waiting
-                )
-                work["next_at"] = min(
-                    (when for when in boundaries if when and when > now), default=None
-                )
+            title = "Queued work is waiting for a claim"
     return {**work, "state": state, "tone": "neutral", "title": title}
 
 
-def _gate_reports(run, now):
+def _gate_reports(run, now, evidence_entries, configurations):
     reports = []
-    for evidence in (
-        RunnerGateEvidence.objects.filter(runner__enabled=True, checked_at__lte=now)
-        .select_related("runner")
-        .order_by("-checked_at", "-pk")
-    ):
+    for evidence in evidence_entries:
         data = evidence.report
         if not isinstance(data, dict) or data.get("schema_version") not in {1, 2}:
             continue
-        try:
-            configuration = shared_configuration(evidence.runner, read_only=True)
-        except (ValidationError, ValueError):
+        configuration = configurations.get(evidence.runner_id)
+        if configuration is None:
             continue
         revision = data.get("configuration_revision")
         profiles = configuration["profiles"]
@@ -251,11 +261,6 @@ def _gate_reports(run, now):
                 + timedelta(seconds=controls["polling_interval_seconds"]),
             )
         )
-        enabled_profiles = [
-            entry
-            for entry in profiles
-            if entry["global"]["enabled"] and not entry["global"]["paused"]
-        ]
         reports.append(
             {
                 "data": data,
@@ -263,8 +268,6 @@ def _gate_reports(run, now):
                 "checked": evidence.checked_at,
                 "runner_id": evidence.runner_id,
                 "account_revisions": gate_account_revisions(configuration),
-                "active_profile": len(enabled_profiles) == 1
-                and profile in enabled_profiles,
             }
         )
     return reports
@@ -308,33 +311,20 @@ def _account_capacity(credentials, reports, now):
     )
     for report in reports:
         data = report["data"]
-        if data.get("schema_version") == 2:
-            rows = []
-            for entry in data.get("account_readings", []):
-                checked = gate_timestamp(entry.get("checked_at"))
-                if checked is None or checked > now:
-                    continue
-                revisions = report["account_revisions"].get(
-                    gate_account_key(entry["reading"]), ()
-                )
-                fresh = entry.get(
-                    "configuration_revision"
-                ) in revisions and not usage_observation_expired(checked, now)
-                rows.append(
-                    ({**report, "fresh": fresh, "checked": checked}, entry["reading"])
-                )
-            present = {
-                (reading["backend"], reading["credential_id"]) for _, reading in rows
-            }
-            rows.extend(
-                (report, reading)
-                for reading in data.get("readings", [])
-                if (reading["backend"], reading["credential_id"]) not in present
+        if not data.get("checked_at"):
+            continue
+        for entry in activity_usage_entries(data):
+            reading = entry["reading"]
+            checked = gate_timestamp(entry.get("checked_at"))
+            if checked is None or checked > min(report["checked"], now):
+                continue
+            fresh = usage_entry_current(
+                entry, report["account_revisions"], report["checked"], now
             )
-        else:
-            rows = [(report, reading) for reading in data.get("readings", [])]
-        for saved, reading in rows:
-            key = (reading.get("backend"), reading.get("credential_id"))
+            if data["schema_version"] == 1:
+                fresh = fresh and report["fresh"]
+            saved = {**report, "fresh": fresh, "checked": checked}
+            key = gate_account_key(reading)
             previous = readings.get(key)
             if previous is None or (saved["fresh"], saved["checked"]) > (
                 previous[0]["fresh"],
@@ -409,7 +399,7 @@ def _account_capacity(credentials, reports, now):
     return accounts
 
 
-def _project_rows(projects, run, names, has_import_connection):
+def _project_rows(projects, run, names, has_import_connection, dispatch):
     findings: Counter[int] = Counter()
     if any(
         project.review_monitoring_enabled or project.analysis_monitoring_enabled
@@ -421,10 +411,19 @@ def _project_rows(projects, run, names, has_import_connection):
     attention = []
     rows = []
     uncertain_pull = unconfirmed_active_pull(run)
+    profiles = current_profiles(dispatch)
+    access_waits: Counter[tuple[int, str]] = Counter()
+    for profile in profiles:
+        for wait in profile.get("waits", ()):
+            if wait["kind"] == "access":
+                access_waits[(wait["project_id"], wait["workflow"])] += 1
+    missing_access = {
+        pk for (pk, _), count in access_waits.items() if count == len(profiles)
+    }
     for project in projects:
         queue_url = _url("index", project=project.pk, status="queued")
         project_url = reverse("edit_project", args=[project.pk])
-        active = run and run.item.project_id == project.pk
+        active = run and run.item_id and run.item.project_id == project.pk
         reason = link = label = ""
         if active and uncertain_pull:
             reason, link, label = (
@@ -468,6 +467,12 @@ def _project_rows(projects, run, names, has_import_connection):
                     "Scheduled base branch sync failed.",
                     project_url,
                     "View project",
+                )
+            elif project.pk in missing_access:
+                reason, link, label = (
+                    "Runner access or a required connection needs attention.",
+                    project_url,
+                    "Review access",
                 )
             elif project.pending_count and (
                 (
@@ -528,7 +533,7 @@ def _redact(projects, credentials, work, records):
         if run.item_id is not None:
             names.setdefault(run.item.project_id, run.item.project.name)
     account_names = {credential.pk: credential.name for credential in credentials}
-    details = [work.get(field, "") for field in ("title", "runner", "model", "reason")]
+    details = [work.get(field, "") for field in ("title", "diagnostics", "reason")]
     labels = [
         [
             record.evidence.run.source_snapshot.get("title")
@@ -548,7 +553,7 @@ def _redact(projects, credentials, work, records):
         return (
             {pk: f"Project #{pk}" for pk in names},
             {pk: f"Connection #{pk}" for pk in account_names},
-            ["Work details unavailable", "", "", ""] if active_run else details,
+            ["Work details unavailable", {}, ""] if active_run else details,
             [["", ""] for _ in records],
         )
     return (
@@ -569,13 +574,23 @@ def _context(period):
         github_credential__deleted_at__isnull=True,
         github_credential__isnull=False,
     ).exists()
-    settings = {
-        profile.pk: profile
-        for profile in RunnerSettings.objects.select_related("identity")
-    }
+    settings = {profile.pk: profile for profile in saved_profiles()}
     run = _active_run()
-    reports = _gate_reports(run, now)
-    work = _current_work(run, settings, reports, queued, now)
+    configurations = current_configurations(settings.values())
+    evidence = list(
+        RunnerGateEvidence.objects.filter(
+            runner_id__in=configurations, checked_at__lte=now
+        ).order_by("-checked_at", "-pk")
+    )
+    reports = _gate_reports(run, now, evidence, configurations)
+    dispatch = dispatch_overview(
+        now,
+        settings=settings.values(),
+        configurations=configurations,
+        evidence=evidence,
+        run=run,
+    )
+    work = _current_work(run, settings, reports, dispatch, queued, now)
     credentials = list(Credential.objects.defer("encrypted_payload"))
     counts, records, unavailable = contributions(
         now - timedelta(days=PERIODS[period]), now
@@ -584,9 +599,8 @@ def _context(period):
         projects, credentials, work, records
     )
     if run:
-        work.update(zip(("title", "runner", "model", "reason"), details))
-        work["project"] = names[run.item.project_id]
-        work["connection"] = account_names.get(work["account_id"], work["backend"])
+        work.update(zip(("title", "diagnostics", "reason"), details))
+        work["project"] = names[run.item.project_id] if run.item_id else ""
     recent = []
     for record, (title, url) in zip(records, labels, strict=True):
         evidence = record.evidence
@@ -607,7 +621,9 @@ def _context(period):
     accounts = _account_capacity(credentials, reports, now)
     for account in accounts:
         account["name"] = account_names[account["pk"]]
-    rows, attention = _project_rows(projects, run, names, has_import_connection)
+    rows, attention = _project_rows(
+        projects, run, names, has_import_connection, dispatch
+    )
     return {
         "work": work,
         "period": period,

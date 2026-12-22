@@ -1118,6 +1118,7 @@ def claimable_items(
     review_project_ids=None,
     analysis_project_ids=None,
     followup_configurations=None,
+    item_ids=None,
 ):
     coding = ~Q(source__in=READ_ONLY_SOURCES)
     if not native or manual_only:
@@ -1143,6 +1144,8 @@ def claimable_items(
     ).select_related("project")
     if source is not None:
         queued = queued.filter(source=source)
+    if item_ids is not None:
+        queued = queued.filter(pk__in=item_ids)
     items = list(queued)
     reviews = [item for item in items if item.source == QueueItem.Source.PULL]
     scans = [item for item in items if item.source == QueueItem.Source.ANALYSIS]

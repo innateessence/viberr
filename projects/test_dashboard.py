@@ -24,7 +24,7 @@ from runner_control.services import (
     REVIEW_FEEDBACK_DISPATCH,
     REVIEW_FEEDBACK_RESULT,
 )
-from runner_control.settings_models import RunnerSettings, TokenBudget
+from runner_control.settings_models import RunnerSchedule, RunnerSettings, TokenBudget
 from runner_control.test_findings import completed_review, finding
 from runner_control.test_support import (
     approve_test_project,
@@ -35,7 +35,7 @@ from vibearr_runner.gates import WAIT_FOR_PROCESSING_CONTROLS
 from work_queue.models import ImportJob, QueueItem
 from work_queue.test_review_queue import pull
 
-from .models import Project
+from .models import Project, ValidationChecks
 
 NOW = datetime(2026, 6, 5, 15, 0, tzinfo=UTC)
 HOUR = timedelta(hours=1)
@@ -388,6 +388,7 @@ class DashboardTests(TestCase):
         run = self.run_for(
             project,
             runner_configuration_id=settings.pk,
+            selection={"profile_name": settings.name},
             effective={
                 "implementation_backend": "codex",
                 "implementation_model": "gpt-6.2-sol",
@@ -650,3 +651,20 @@ class DashboardTests(TestCase):
         settings.paused = True
         settings.save()
         self.assertContains(self.client.get("/"), "Processing is paused")
+
+    def test_scheduled_profile_does_not_hide_a_nonclaimable_followup(self):
+        project = self.project(validation_profile=ValidationChecks.STDLIB)
+        profile = provision_test_profile(self.runner)
+        approve_test_project(project, profile)
+        profile.schedule = RunnerSchedule.objects.create(
+            name="Sunday only",
+            schedule_mode="windows",
+            windows=[{"days": [6], "start": "03:00", "end": "10:00"}],
+        )
+        profile.save()
+        QueueItem.objects.create(
+            project=project,
+            title="Unapproved publication follow-up",
+            followup={"run_id": str(uuid4())},
+        )
+        self.assertContains(self.client.get("/"), "No eligible queued work")

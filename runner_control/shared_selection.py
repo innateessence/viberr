@@ -204,7 +204,7 @@ def selected_item(
     key = "drain_profile_ids" if drain else "profile_ids"
     for item, row, binding in choices:
         if item.pk == item_id and profile_id in row[key]:
-            return item, binding, documents[profile_id]
+            return item, binding, documents[profile_id], row
     raise RunConflict("This profile is not eligible for the selected work.")
 
 

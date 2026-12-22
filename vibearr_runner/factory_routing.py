@@ -24,6 +24,10 @@ def factory_role_stage(role):
     return "review" if role in (*REVIEWERS, "decision") else "implementation"
 
 
+def factory_progress_stage(role):
+    return "review" if role in REVIEWERS else role
+
+
 SURFACE_REVIEWERS = {
     "security": ("reviewer-security",),
     "ui": ("reviewer-ux", "reviewer-ui"),

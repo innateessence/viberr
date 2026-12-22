@@ -35,6 +35,7 @@
       <tbody role="rowgroup">{% for run in runs %}<tr role="row">
         <td class="workspace-row-title" role="cell"><a class="cell-title" href="{% url 'runner_plan_detail' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{{ run.item.title|default:"Empty queue" }}</a>{% if run.analysis.private %}<span class="cell-note">{{ run.analysis.project_name }}{% if run.analysis.sha %} · <code>{{ run.analysis.sha|slice:":12" }}</code>{% endif %}</span>{% elif run.review.private %}<span class="cell-note">{{ run.review.project_name }}{% if run.review.head_sha %} · <code>{{ run.review.head_sha|slice:":12" }}</code>{% endif %}</span>{% endif %}{% if run.wait_reason %}<p class="field-hint">Waiting: {{ run.wait_reason }}</p>{% endif %}{% if run.error_summary %}<p class="field-error">{{ run.error_summary }}</p>{% endif %}{% if run.cancellation_requested_at %}<p class="field-hint">Cancellation requested. {% if run.cancellation_confirmed_at %}Termination confirmed.{% else %}Waiting for termination confirmation.{% endif %}</p>{% endif %}
           {% if run.retry_requested_at %}<p class="field-hint">{% if run.review.private and run.state == 'completed' %}Queued again.{% else %}Retry requested; recovery must complete before another attempt.{% endif %}</p>{% endif %}
+          {% if run.item %}<span class="cell-note">{{ run.execution_diagnostics.profile|default:"Pinned profile unknown" }}</span>{% include "runner_control/_execution_diagnostics.html" with diagnostics=run.execution_diagnostics %}{% endif %}
         </td>
         <td role="cell"><span class="workspace-cell-label" aria-hidden="true">State</span><span class="status-pill status-{{ run.state }}">{{ run.get_state_display }}</span><span class="cell-note">{% if run.analysis.private and run.stage == 'review' %}Analysis{% else %}{{ run.get_stage_display }}{% endif %}</span></td>
         <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Outcome</span>
@@ -50,7 +51,7 @@
           {% endif %}
         </td>
         <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Validation</span>{% if run.review.private or run.analysis.private %}—{% else %}{{ run.native_status.validation_status|default:"Not reported" }}<span class="cell-note">Repairs: {{ run.native_status.repair_count|default:0 }}</span>{% endif %}</td>
-        <td class="date-cell" role="cell"><span class="workspace-cell-label" aria-hidden="true">Started</span><time datetime="{{ run.created_at|date:'c' }}">{{ run.created_at|date:"M j, Y" }} {{ run.created_at|date:"H:i T" }}</time><span class="cell-note">{{ run.runner.name }}</span>{% if run.claimed_model.model %}<span class="cell-note">{% include "runner_control/_claimed_model.html" %}</span>{% endif %}</td>
+        <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Started</span><time datetime="{{ run.created_at|date:'c' }}">{{ run.created_at|date:"M j, Y" }} {{ run.created_at|date:"H:i T" }}</time></td>
       </tr>{% endfor %}</tbody>
     </table>
   </div>

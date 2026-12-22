@@ -190,7 +190,9 @@ class WaitReasonsUITests(TestCase):
         self.assertEqual(self.queue().context["items"][0].runner_wait_reason, "")
         self.report([], runner=other)
         self.assertEqual(self.queue().context["items"][0].runner_wait_reason, "")
-        self.assertNotContains(self.activity(), SCHEDULE_WAIT)
+        activity = self.activity()
+        self.assertNotContains(activity, f"Runner wait · {SCHEDULE_WAIT}")
+        self.assertContains(activity, SCHEDULE_WAIT)
 
         self.report(["usage_reserve"], runner=other)
         queue = self.queue()
@@ -198,7 +200,7 @@ class WaitReasonsUITests(TestCase):
         self.assertEqual(queue.context["items"][0].runner_wait_reason, MIXED_WAIT)
         self.assertContains(queue, "See runner waits in Health")
         self.assertContains(self.activity(), MIXED_WAIT)
-        self.assertNotContains(self.activity(), SCHEDULE_WAIT)
+        self.assertNotContains(self.activity(), f"Runner wait · {SCHEDULE_WAIT}")
 
         alternate.enabled = False
         alternate.save(update_fields=["enabled"])
@@ -330,4 +332,4 @@ class WaitReasonsUITests(TestCase):
             self.assertEqual(rows[pk].runner_wait_reason, "")
 
         self.item.delete()
-        self.assertNotContains(self.activity(), SCHEDULE_WAIT)
+        self.assertNotContains(self.activity(), f"Runner wait · {SCHEDULE_WAIT}")

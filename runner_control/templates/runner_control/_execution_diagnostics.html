@@ -1,0 +1,17 @@
+{% if diagnostics.reason %}
+  <p class="field-hint">{{ diagnostics.reason }}{% if diagnostics.priority %} · Priority {{ diagnostics.priority }} at claim{% endif %}{% if diagnostics.continued_turn %} · Continued after the turn limit{% elif diagnostics.turn_claim %} · Claim {{ diagnostics.turn_claim }} of {{ diagnostics.turn_limit }} in the turn{% endif %}{% if diagnostics.position > 1 %}. Earlier skip reasons are unavailable.{% endif %}</p>
+{% else %}
+  <p class="field-hint">Selection reason unavailable.</p>
+{% endif %}
+{% if diagnostics.routes %}
+  <details class="stage-routes"{% if expand_routes %} open{% endif %}>
+    <summary>Pinned stage connections</summary>
+    <ul class="diagnostics-waits">
+      {% for route in diagnostics.routes %}
+      <li><strong>{{ route.label }}</strong> · {{ route.account|default:"Connection unknown" }}{% if route.provider %} · {{ route.provider }}{% endif %} / {{ route.model }}{% if route.recorded %} <span class="field-hint">· Role result saved</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
+  </details>
+{% else %}
+  <p class="field-hint">Pinned stage connections unavailable.</p>
+{% endif %}

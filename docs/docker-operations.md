@@ -45,6 +45,27 @@ Dashboard flags the gap. Private results are available in History.
 See the [desktop Dashboard](screenshots/shared-02/dashboard-desktop.png) and
 [phone Dashboard](screenshots/shared-02/dashboard-mobile.png) with sample data.
 
+Open **Activity** to see the current attempt, its saved selection reason and
+its pinned stage connections. The eligibility panel lists profiles by priority
+and shows the ordinary turn order. For each queued workflow, it shows missing
+access, a subscription reserve, stale or missing readings, or an active weekly
+drain. A closed schedule shows its next opening. A reported reset shows when a
+reserve reading may change. Use **Queue** for item-specific holds and to see all
+workflows when the eligibility panel reaches its display limit.
+
+Open **History** to check the profile, selection reason and stage connections
+saved with an earlier attempt. Older attempts may lack selection or connection
+evidence. **Health** shows the latest saved decision, its configuration and
+freshness, and worker storage. **Dashboard** links to attempts with failed checks
+or uncertain GitHub publication. Use the original attempt to reconcile an
+uncertain publication. Refreshing these views reads stored data.
+
+The synthetic previews show [mixed profiles on desktop](screenshots/shared-13/mixed-health-desktop.png),
+[eligibility on a phone](screenshots/shared-13/mixed-activity-phone.png),
+[a failed check](screenshots/shared-13/failure-dashboard-phone.png),
+[an uncertain publication](screenshots/shared-13/uncertain-dashboard-desktop.png) and
+[the saved selection in History](screenshots/shared-13/mixed-history-desktop.png).
+
 Open **Projects** at `/projects/` to add repositories and
 use the project rows to pause or resume monitoring, review the last successful
 sync and see which GitHub writes the project permits. Open a project by name

@@ -98,7 +98,15 @@ class FactoryUITests(TestCase):
         self.run.refresh_from_db()
 
     def artifact(
-        self, role, payload, *, round=1, tree="b" * 40, run=None, schema_version=1
+        self,
+        role,
+        payload,
+        *,
+        round=1,
+        tree="b" * 40,
+        run=None,
+        schema_version=1,
+        model="fixture-model",
     ):
         run = run or self.run
         run.refresh_from_db()
@@ -126,7 +134,7 @@ class FactoryUITests(TestCase):
                 "intent_id": str(uuid4()),
                 "result_id": str(uuid4()),
                 "adapter": "codex",
-                "model": "fixture-model",
+                "model": model,
                 "agent_version": "fixture-cli",
                 "session_id": str(uuid4()),
                 "operation_id": str(uuid4()),
@@ -335,6 +343,37 @@ class FactoryUITests(TestCase):
         self.assertContains(history, "ready for human review")
         self.assertContains(history, "Merge not yet observed")
         self.assertContains(self.detail(), "worker capacity is released")
+
+    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    def test_saved_role_execution_and_payload_redact_unrelated_credential_material(
+        self,
+    ):
+        secret = "unrelated-factory-fixture-secret"
+        credential = Credential(
+            name="Unrelated fixture", provider="github", kind="token"
+        )
+        credential.set_secret(secret)
+        credential.save()
+        reviewer = self.review(
+            verdict="changes",
+            model=secret,
+            findings=[
+                {
+                    "id": "SEC-1",
+                    "summary": f"Review finding {secret}",
+                    "evidence": ["work_queue/views.py:42"],
+                    "criterion_ids": ["criterion-1"],
+                }
+            ],
+        )
+        response = self.detail()
+        self.assertContains(response, "codex · [redacted] · CLI fixture-cli")
+        self.assertContains(response, "Review finding [redacted]")
+        self.assertNotContains(response, secret)
+        self.assertNotContains(self.client.get(reverse("runner_activity")), secret)
+        self.assertNotContains(self.client.get(reverse("runner_plan_history")), secret)
+        reviewer.refresh_from_db()
+        self.assertEqual(reviewer.document["execution"]["model"], secret)
 
     def test_current_specification_and_intake_are_linked_input_evidence(self):
         self.complete_round()
@@ -547,7 +586,7 @@ class FactoryUITests(TestCase):
     def test_redaction_failure_hides_artifacts_and_current_readiness(self):
         self.complete_round()
         with patch(
-            "runner_control.plan_presentation.redact_run_payload",
+            "runner_control.plan_presentation.selected_credential_values",
             side_effect=ValidationError("Unavailable"),
         ):
             response = self.detail()

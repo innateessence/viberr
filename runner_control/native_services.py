@@ -395,6 +395,23 @@ def update_status(*, runner, run_id, claim_token, data):
     verify_active(run, claim_token, allow_cancellation=True)
     native_policy(run)
     value = contract.status_document(**data)
+    role = value.pop("factory_role", "")
+    if role:
+        snapshot = run.configuration_snapshot
+        factory = snapshot.get("effective", {}).get("factory", {})
+        if (
+            is_review_run(run)
+            or is_analysis_run(run)
+            or role not in factory.get("roles", {})
+            or (
+                factory.get("enabled") is not True
+                and (
+                    role != "intake"
+                    or snapshot.get("issue_intake_required") is not True
+                )
+            )
+        ):
+            raise RunConflict("Native status role is unavailable for this attempt.")
     if is_review_run(run) and (
         value["stage"] not in {"claimed", "review", "waiting"}
         or value["repair_count"] != 0
@@ -408,6 +425,8 @@ def update_status(*, runner, run_id, claim_token, data):
 
         validate_status(run, value)
     value = redact_run_payload(run, value)
+    if role:
+        value["factory_role"] = role
     contract.status_document(**value)
     previous = run.native_status
     if previous.get("sequence", 0) > value["sequence"]:

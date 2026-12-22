@@ -534,7 +534,7 @@ only after final approval and merge. Track final deployment separately.
 
 For this development effort, check available five-hour, weekly and explicit
 goal allowances before each MR or additional agent, after substantial reviews
-and periodically during work. If any shows **40% remaining or less**, stop
+and periodically during work. If any shows **35% remaining or less**, stop
 new work, safely pause agents, save progress and report the blocker. Wait for
 the owner to resume. Disclose unavailable readings. Context space and
 Vibearr's runtime budgets are separate from this reserve.

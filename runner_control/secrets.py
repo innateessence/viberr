@@ -62,7 +62,7 @@ def preflight_configuration(data, runner):
             )
         ):
             unavailable("Select an exact item and profile for task preflight.")
-        item, _, profile = selected_item(
+        item, _, profile, _ = selected_item(
             runner,
             configuration,
             selection_revision=revision,

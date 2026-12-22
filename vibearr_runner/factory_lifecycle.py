@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .factory_contract import FactoryContractError, artifact_document, validate_payload
 from .factory_roles import prompt, retain_criteria, validate_issue_intake
+from .factory_routing import factory_progress_stage
 from .native_contract import agent_intent, agent_result, digest, plan_document
 from .native_sessions import NativeSession, NativeSessionError
 from .native_validation import CandidateSource
@@ -394,15 +395,17 @@ class FactoryLifecycle:
 
             if adapter.start(session, before_start=before_start) is None:
                 return None
-            if role == "intake":
-                self.host.status("intake", force=True)
+            self.host.status(
+                factory_progress_stage(role), factory_role=role, force=True
+            )
             return None
         if observed["state"] == "running":
             events = (
                 adapter.events(session) if "followup" not in self.host.snapshot else []
             )
             self.host.status(
-                "intake" if role == "intake" else "implementation",
+                factory_progress_stage(role),
+                factory_role=role,
                 detail=str(events[-1])[:2000] if events else "Factory role is running.",
             )
             return None

@@ -4,7 +4,7 @@ See the [14-MR plan](shared-runner-plan.md). Each row names a branch under
 `feature/shared-`. Done requires independent Sol review, Astra's final pass,
 the required checks and a verified merge. Deployment is tracked separately.
 
-The owner raised the development reserve to **40% remaining**. At or below
+The owner set the development reserve to **35% remaining**. At or below
 that level in any reported allowance window or explicit goal budget, stop
 work, save the handoff and wait for the owner to resume. This supersedes
 the original threshold and leaves the application's runtime budgets unchanged.
@@ -22,8 +22,8 @@ the original threshold and leaves the application's runtime budgets unchanged.
 | 09-private-fixes | 08 | Done | [#215](https://github.com/innateessence/viberr/pull/215) `f662997` → `016b025`. Sol, security and Astra passed private results and recovery. 3,617 integrated (45 skipped), 1,258 portable, 21 Git, 2 packaging, 707 UI and 329 recovery checks passed. [Four checks](https://github.com/innateessence/viberr/actions/runs/50727851772) green. Verified squash tree. |
 | 10-shared-runner | 07, 09 | Done | [#216](https://github.com/innateessence/viberr/pull/216) `edd93d2` → `82d0457`. Sol and Astra passed shared routing, turns and recovery. 3,677 integrated (45 skipped), 1,274 portable, 21 Git, 2 packaging, Chromium and restore passed. [Four checks](https://github.com/innateessence/viberr/actions/runs/50731752760) green after unchanged worker retry. Verified squash tree. Migration leaves processing off. |
 | 11-task-models | 10 | Done | [#217](https://github.com/innateessence/viberr/pull/217) `c7760d4` → `713aaaa`. Sol and Astra passed task routing, disabled rows, history and recovery. 3,708 integrated (45 skipped), 1,288 worker portable, 21 Git, 2 packaging, Chromium and restored worker passed. [Four checks](https://github.com/innateessence/viberr/actions/runs/50741371184) green. Verified squash tree. |
-| 12-fix-review | 11 | Astra Final Review | `5955d97` on 11. Sol rechecks and Astra cleared consent, role grants, opt-out, credential rotation and restart. Mixed providers rejected, repaired, rechecked and approved a private fix. Worker passed 3,731 integrated (45 skipped), 1,295 portable, 21 Git, 2 packaging. 419 focused, 212 project, 170 runner, Chromium, lint, types, drift, restore and requalification passed. |
-| 13-diagnostics | 12 | Pending | Explain decisions and capacity. |
+| 12-fix-review | 11 | Done | [#218](https://github.com/innateessence/viberr/pull/218) `b61c552` → `409788f`. Sol rechecks and Astra passed consent, revocation, rotation and restart. Worker passed 3,731 integrated (45 skipped), 1,295 portable, 21 Git, 2 packaging, Chromium and recovery. [Four checks](https://github.com/innateessence/viberr/actions/runs/50746014073) green. Verified squash tree. Existing projects retain policy. |
+| 13-diagnostics | 12 | Astra Final Review | `feature/shared-13-diagnostics` on `409788f`. Saved selection, stage pins, current profile and account waits. Fixed scope, stale usage, and credential redaction findings. History shares redaction inputs for one response to keep query counts constant. [Health](screenshots/shared-13/mixed-health-desktop.png) · [History](screenshots/shared-13/mixed-history-phone.png). Docker qualification, final pass and merge pending. |
 | 14-qualification | 13 | Pending | README, guides, install, upgrade and recovery. Check recurring GitHub worker memory events (#213, #216) and installed verification timeouts (#214) without relaxing safeguards. |
 
 ## Release

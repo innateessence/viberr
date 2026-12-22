@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 from django.core.paginator import Paginator
 from django.db.models import Case, Exists, OuterRef, When, prefetch_related_objects
 from django.shortcuts import get_object_or_404, render
+from django.utils import timezone
 from django.views.decorators.http import require_GET
 from vibearr_app.workspace_navigation import return_link, return_query
 from vibearr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
@@ -13,26 +14,29 @@ from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available
 
 from .models import Run, RunRetention, RunnerHealth
-from .configuration import configuration_document, shared_configuration
+from .configuration import shared_configuration
+from .dispatch_presentation import (
+    current_configurations,
+    current_profiles,
+    dispatch_overview,
+    saved_profiles,
+)
 from .gate_models import RunnerGateEvidence
 from .plan_api import document_data
 from .plan_presentation import (
-    NO_ENABLED_RUNNER,
+    MIXED_RUNNER_WAITS,
+    WorkspaceRedaction,
     analysis_report_evidence,
-    eligible_queue_items,
     gate_wait_reason,
     is_analysis_run,
     is_review_run,
     present_run,
     report_run,
-    present_payload,
     present_delivery_evidence,
     present_evidence,
     present_global_record,
     present_gates,
-    present_configuration,
     present_project_names,
-    queued_gate_wait_reason,
     review_feedback,
     review_report_evidence,
 )
@@ -52,23 +56,50 @@ def activity(request):
     )
     page = Paginator(runs, 25).get_page(request.GET.get("page"))
     active_runs = []
+    redaction = WorkspaceRedaction()
     for run in prepare_factory_runs(page):
-        safe = present_run(run)
+        safe = present_run(run, redaction=redaction)
         if not run.cancellation_requested_at:
             safe.gate_wait_reason = gate_wait_reason(run.runner, run_id=str(run.pk))
         active_runs.append(safe)
     page.object_list = active_runs
-    queue_wait = (
-        queued_gate_wait_reason(no_runners=NO_ENABLED_RUNNER) if not active_runs else ""
-    )
-    if queue_wait and not eligible_queue_items().exists():
-        queue_wait = ""
-    drain_reports = present_gates(
+    settings = list(saved_profiles())
+    configurations = current_configurations(settings)
+    evidence = list(
         RunnerGateEvidence.objects.filter(runner__enabled=True)
         .select_related("runner")
-        .order_by("runner_id"),
+        .order_by("-checked_at", "-pk")
+    )
+    drain_reports = present_gates(
+        evidence,
+        configurations=configurations,
         for_activity=True,
     )
+    dispatch = dispatch_overview(
+        timezone.now(),
+        settings=settings,
+        configurations=configurations,
+        evidence=evidence,
+        run=active_runs[0] if active_runs else None,
+    )
+    current = current_profiles(dispatch)
+    no_enabled_runner = not any(
+        profile.enabled and profile.identity and profile.identity.enabled
+        for profile in settings
+    )
+    queue_wait = ""
+    if (
+        not active_runs
+        and current
+        and dispatch["item_eligibility"] is True
+        and all(
+            row["kind"] in {"schedule", "checkpoint"}
+            and (not dispatch["workflows_truncated"] or row.get("global_wait"))
+            for row in current
+        )
+    ):
+        waits = {row["text"] for row in current}
+        queue_wait = waits.pop() if len(waits) == 1 else MIXED_RUNNER_WAITS
     response = render(
         request,
         "runner_control/activity.html",
@@ -80,10 +111,11 @@ def activity(request):
                 urlencode({"page": page.number}) if page.number > 1 else "",
             ),
             "queue_wait_reason": queue_wait,
-            "no_enabled_runner": queue_wait == NO_ENABLED_RUNNER,
+            "no_enabled_runner": no_enabled_runner,
             "drain_reports": [
                 report for report in drain_reports if report.weekly_drain_configured
             ],
+            **dispatch,
         },
     )
     response["Cache-Control"] = "no-store"
@@ -117,7 +149,10 @@ def history(request):
     if status in Run.State.values:
         runs = runs.filter(state=status)
     page = Paginator(runs, 25).get_page(request.GET.get("page"))
-    page.object_list = [present_run(run) for run in prepare_factory_runs(page)]
+    redaction = WorkspaceRedaction()
+    page.object_list = [
+        present_run(run, redaction=redaction) for run in prepare_factory_runs(page)
+    ]
     selection = request.GET.getlist("decision")
     issue_page = request.GET.get("issue_page")
     decisions = IssueDecision.objects.none()
@@ -146,7 +181,8 @@ def history(request):
         {
             decision.item.project_id: decision.item.project.name
             for decision in decision_page
-        }
+        },
+        redaction=redaction,
     )
     for decision in decision_page:
         decision.project_name = names[decision.item.project_id]
@@ -186,12 +222,19 @@ def history(request):
 def system(request):
     from credentials.models import APISettings, Credential
 
-    configuration = configuration_document()
-    reports = present_gates(RunnerGateEvidence.objects.select_related("runner"))
+    settings = list(saved_profiles())
+    configurations = current_configurations(settings)
+    evidence = list(
+        RunnerGateEvidence.objects.select_related("runner").order_by(
+            "-checked_at", "-pk"
+        )
+    )
+    reports = present_gates(evidence, configurations=configurations)
     health = [
         present_global_record(
             entry,
-            shared_configuration(entry.runner, for_reports=True),
+            configurations.get(entry.runner_id)
+            or shared_configuration(entry.runner, for_reports=True, read_only=True),
             run=report_run(entry),
         )
         for entry in RunnerHealth.objects.select_related("runner")
@@ -200,13 +243,18 @@ def system(request):
         request,
         "runner_control/system.html",
         {
-            "configuration": present_configuration(configuration),
             "runner_gate_evidence": reports,
             "health_reports": health,
             "connection_count": Credential.objects.filter(
                 revoked_at__isnull=True
             ).count(),
             "sync": APISettings.objects.filter(pk=1).first() or APISettings(),
+            **dispatch_overview(
+                timezone.now(),
+                settings=settings,
+                configurations=configurations,
+                evidence=evidence,
+            ),
         },
     )
     response["Cache-Control"] = "no-store"
@@ -254,14 +302,15 @@ def detail(request, run_id):
         )
         response["Cache-Control"] = "no-store"
         return response
-    safe_run = present_run(prepare_factory_runs([run])[0])
+    redaction = WorkspaceRedaction()
+    safe_run = present_run(prepare_factory_runs([run])[0], redaction=redaction)
     if safe_run.private_fix_attempt:
         safe_run.private_fix = private_fix_summary(run)
     factory = Paginator(
         run.factory_artifacts.order_by("-sequence"), ARTIFACT_PAGE_SIZE
     ).get_page(request.GET.get("factory_page"))
-    documents, factory_error = present_payload(
-        run, [artifact_data(entry) for entry in factory]
+    documents, factory_error = redaction.present(
+        [artifact_data(entry) for entry in factory], run=run
     )
     factory.object_list = (
         [
@@ -283,8 +332,10 @@ def detail(request, run_id):
     plans = Paginator(run.plans.order_by("-version"), 1).get_page(
         request.GET.get("plan_page")
     )
-    contexts.object_list = [document_data(entry) for entry in contexts]
-    plans.object_list = [document_data(entry) for entry in plans]
+    contexts.object_list = [
+        document_data(entry, redaction=redaction) for entry in contexts
+    ]
+    plans.object_list = [document_data(entry, redaction=redaction) for entry in plans]
     evidence_entries = run.evidence.exclude(kind=PRIVATE_FIX_EVIDENCE)
     if safe_run.private_fix_attempt:
         evidence_entries = evidence_entries.exclude(
@@ -293,9 +344,13 @@ def detail(request, run_id):
     evidence = Paginator(evidence_entries.order_by("pk"), 25).get_page(
         request.GET.get("page")
     )
-    evidence.object_list = [present_evidence(entry) for entry in evidence]
-    configuration, error = present_payload(
-        run, run.configuration_snapshot, preserve_secret_versions=True
+    evidence.object_list = [
+        present_evidence(entry, redaction=redaction) for entry in evidence
+    ]
+    configuration, error = redaction.present(
+        run.configuration_snapshot,
+        run=run,
+        preserve_secret_versions=True,
     )
     delivery = (
         evidence_entries.filter(
@@ -329,7 +384,9 @@ def detail(request, run_id):
                 else error
             ),
             "delivery": (
-                present_delivery_evidence(delivery) if delivery is not None else None
+                present_delivery_evidence(delivery, redaction=redaction)
+                if delivery is not None
+                else None
             ),
             **return_context,
         },

@@ -12,7 +12,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from vibearr_runner.test_factory_spec_sessions import BASE_ROLES, RoleExecutor
-from credentials.models import APISettings
+from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
 from vibearr_executor.artifacts import digest, pack
 from vibearr_runner import native_contract as contract
@@ -35,6 +35,7 @@ from .native_services import selected_account, update_status
 from .plan_services import save_context, save_plan
 from .retention import acknowledge, purge_run
 from .services import RunConflict, claim_run, finish_run
+from .run_diagnostics import execution_diagnostics
 from .test_support import claim_hints
 from .settings_models import ProjectRunnerSettings
 
@@ -414,6 +415,58 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
 
 @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryNativeTests(FactoryNativeFixture, TestCase):
+    def test_reporting_followup_role_uses_its_frozen_review_connection(self):
+        credential = Credential(
+            name="Pinned review connection", provider="codex", kind="login"
+        )
+        credential.set_secret("managed-subscription-login")
+        credential.save()
+        snapshot = copy.deepcopy(self.run.configuration_snapshot)
+        snapshot["followup"] = {"run_id": str(uuid4())}
+        snapshot["fix_review_routing"] = True
+        snapshot["effective"].update(
+            review_backend="codex", review_credential_id=credential.pk
+        )
+        snapshot["credential_references"].append(
+            {
+                "id": credential.pk,
+                "provider": credential.provider,
+                "name": credential.name,
+            }
+        )
+        self.run.configuration_snapshot = snapshot
+        self.run.save(update_fields=["configuration_snapshot"])
+        fields = dict(runner=self.runner, run_id=self.run.pk, claim_token=self.claim)
+        role = {"sequence": 1, "stage": "review", "factory_role": "reviewer-code"}
+        saved = update_status(**fields, data=role)
+        self.assertEqual(
+            update_status(**fields, data=role).native_status, saved.native_status
+        )
+        self.assertEqual(
+            execution_diagnostics(saved)["current_models"],
+            [
+                {
+                    "account": credential.name,
+                    "provider": "Codex",
+                    "models": ["role-model"],
+                }
+            ],
+        )
+        with self.assertRaises(ValidationError):
+            update_status(**fields, data={**role, "sequence": 2, "stage": "build"})
+
+        snapshot["effective"]["factory"]["enabled"] = False
+        saved.configuration_snapshot = snapshot
+        saved.save(update_fields=["configuration_snapshot"])
+        with self.assertRaisesMessage(RunConflict, "role is unavailable"):
+            update_status(**fields, data={**role, "sequence": 2})
+        saved.stage = "implementation"
+        saved.native_status = {}
+        self.assertEqual(
+            execution_diagnostics(saved)["current_models"][0]["models"],
+            [snapshot["effective"]["implementation_model"]],
+        )
+
     def test_intake_can_be_saved_before_any_plan(self):
         self.save_context()
         intent = self.write("native_intent", self.role_intent())

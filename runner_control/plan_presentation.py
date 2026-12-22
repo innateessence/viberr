@@ -11,6 +11,7 @@ from django.db import transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from django.utils.functional import cached_property
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings, Credential
@@ -18,6 +19,7 @@ from credentials.redaction import (
     redact_run_payload,
     redact_selected_payload,
     retired_subscription_fingerprints,
+    selected_credential_values,
 )
 from credentials.references import (
     configuration_credential_ids,
@@ -57,6 +59,7 @@ from .services import (
 )
 from .factory_native import intake_only
 from .factory_presentation import factory_summary, publication_summary
+from .run_diagnostics import execution_diagnostics
 
 REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
@@ -129,23 +132,21 @@ def analysis_queue_project_ids():
     return set()
 
 
-def queue_project_access(*, followup_configurations=None) -> dict[str, set[int]]:
+def queue_project_access(
+    *, followup_configurations=None, documents=None
+) -> dict[str, set[int]]:
     project_ids: dict[str, set[int]] = {
         "approved": set(),
         "native": set(),
         "review": set(),
         "analysis": set(),
     }
-    if not QueueItem.objects.filter(status=QueueItem.Status.QUEUED).exists():
-        return project_ids
-    profiles = RunnerSettings.objects.filter(
-        enabled=True, identity__enabled=True
-    ).select_related("identity", "schedule")
-    for profile in profiles:
-        try:
-            validate_machine_profile(profile)
-            document = configuration_for_settings(profile, read_only=True)
-        except (PolicyError, ValidationError):
+    if documents is None:
+        if not QueueItem.objects.filter(status=QueueItem.Status.QUEUED).exists():
+            return project_ids
+        documents = queue_profile_documents()
+    for document in documents:
+        if not document["global"]["enabled"]:
             continue
         for project in document["projects"]:
             project_id = project["project_id"]
@@ -156,7 +157,7 @@ def queue_project_access(*, followup_configurations=None) -> dict[str, set[int]]
                 if (
                     followup_configurations is not None
                     and project["publish_prs"]
-                    and not profile.paused
+                    and not document["global"]["paused"]
                 ):
                     followup_configurations.setdefault(project_id, []).append(
                         {**project, "credential_references": document["credentials"]}
@@ -168,7 +169,21 @@ def queue_project_access(*, followup_configurations=None) -> dict[str, set[int]]
     return project_ids
 
 
-def eligible_queue_items(project_access=None, *, followup_configurations=None):
+def queue_profile_documents():
+    profiles = RunnerSettings.objects.filter(
+        enabled=True, identity__enabled=True
+    ).select_related("identity", "schedule")
+    for profile in profiles:
+        try:
+            validate_machine_profile(profile)
+            yield configuration_for_settings(profile, read_only=True)
+        except (PolicyError, ValidationError):
+            continue
+
+
+def eligible_queue_items(
+    project_access=None, *, followup_configurations=None, item_ids=None
+):
     if project_access is None:
         followup_configurations = {}
         project_access = queue_project_access(
@@ -180,6 +195,7 @@ def eligible_queue_items(project_access=None, *, followup_configurations=None):
         review_project_ids=project_access["review"],
         analysis_project_ids=project_access["analysis"],
         followup_configurations=followup_configurations,
+        item_ids=item_ids,
     )
 
 
@@ -290,7 +306,9 @@ def present_payload(run, payload, *, bearer="", preserve_secret_versions=False):
         secrets.extend([str(run.item.claim_token), run.item.claim_token.hex])
     try:
         safe = redact_run_payload(
-            run, payload, preserve_secret_versions=preserve_secret_versions
+            run,
+            payload,
+            preserve_secret_versions=preserve_secret_versions,
         )
         return (
             redact_payload(
@@ -341,13 +359,30 @@ def present_configuration_payload(
         return None, REDACTION_UNAVAILABLE
 
 
-@sensitive_variables()
-def present_workspace_payload(payload, *, secrets=()):
-    references = Credential.all_objects.values_list("pk", flat=True).order_by()
-    # Manual API claims may run alongside the single native attempt.
-    text = json.dumps(payload, ensure_ascii=False).lower()
-    matching = []
-    if CLAIM_TOKEN_TEXT.search(text):
+class WorkspaceRedaction:
+    """Load redaction inputs once for the operator response that owns this instance."""
+
+    @cached_property
+    def references(self):
+        return set(Credential.all_objects.values_list("pk", flat=True).order_by())
+
+    @cached_property
+    @sensitive_variables()
+    def credential_secrets(self):
+        try:
+            return selected_credential_values(self.references, lock=False)
+        except ValidationError:
+            return None
+
+    @cached_property
+    @sensitive_variables()
+    def retired_fingerprints(self):
+        return retired_subscription_fingerprints()
+
+    @cached_property
+    @sensitive_variables()
+    def active_claims(self):
+        # Manual API claims may run alongside the single native attempt.
         active_tokens = (
             QueueItem.objects.filter(
                 Q(status=QueueItem.Status.RUNNING)
@@ -358,17 +393,65 @@ def present_workspace_payload(payload, *, secrets=()):
             .values_list("claim_token", flat=True)
             .iterator(chunk_size=128)
         )
-        matching = [
-            value
-            for token in active_tokens
-            for value in (str(token), token.hex)
-            if value in text
-        ]
-    return present_configuration_payload(
-        {"credentials": [{"id": pk} for pk in references]},
+        return [value for token in active_tokens for value in (str(token), token.hex)]
+
+    @sensitive_variables()
+    def present(
+        self,
         payload,
-        secrets=[*secrets, *matching],
-        lock_credentials=False,
+        *,
+        secrets=(),
+        run=None,
+        configuration=None,
+        preserve_secret_versions=False,
+    ):
+        references = (
+            configuration_credential_ids(configuration)
+            if configuration is not None
+            else set()
+        )
+        if run is not None:
+            references.update(
+                snapshot_redaction_credential_ids(run.configuration_snapshot)
+            )
+        if not references.issubset(self.references) or self.credential_secrets is None:
+            return None, REDACTION_UNAVAILABLE
+
+        text = json.dumps(payload, ensure_ascii=False).lower()
+        active_claims = (
+            [value for value in self.active_claims if value in text]
+            if CLAIM_TOKEN_TEXT.search(text)
+            else []
+        )
+        secrets = [*secrets, *active_claims, *self.retired_fingerprints]
+        if run is not None and run.item_id and run.item.claim_token:
+            secrets.extend((str(run.item.claim_token), run.item.claim_token.hex))
+        try:
+            safe = redact_payload(
+                payload,
+                self.credential_secrets,
+                preserve_secret_versions=preserve_secret_versions,
+            )
+            return (
+                redact_payload(
+                    safe, secrets, preserve_secret_versions=preserve_secret_versions
+                ),
+                "",
+            )
+        except ValidationError:
+            return None, REDACTION_UNAVAILABLE
+
+
+@sensitive_variables()
+def present_workspace_payload(
+    payload, *, secrets=(), run=None, configuration=None, preserve_secret_versions=False
+):
+    return WorkspaceRedaction().present(
+        payload,
+        secrets=secrets,
+        run=run,
+        configuration=configuration,
+        preserve_secret_versions=preserve_secret_versions,
     )
 
 
@@ -401,14 +484,19 @@ def project_presentation_configuration(configuration):
 
 
 @transaction.atomic
-def present_project_names(names):
+def present_project_names(names, *, redaction=None):
     if not names:
         return {}
-    references = set(Credential.all_objects.values_list("pk", flat=True).order_by())
-    try:
-        safe = redact_selected_payload(references, list(names.values()))
-        safe = redact_payload(safe, retired_subscription_fingerprints())
-    except ValidationError:
+    if redaction is None:
+        references = set(Credential.all_objects.values_list("pk", flat=True).order_by())
+        try:
+            safe = redact_selected_payload(references, list(names.values()))
+            safe = redact_payload(safe, retired_subscription_fingerprints())
+        except ValidationError:
+            safe = None
+    else:
+        safe, _ = redaction.present(list(names.values()))
+    if safe is None:
         return {pk: f"Project #{pk}" for pk in names}
     return dict(zip(names, safe))
 
@@ -646,45 +734,7 @@ def present_analysis_finding(finding, verified, identity):
     }
 
 
-@sensitive_variables()
-def claimed_model(run):
-    snapshot = run.configuration_snapshot
-    effective = snapshot.get("effective", {})
-    if not isinstance(effective, dict):
-        return {}
-    model = effective.get("implementation_model")
-    backend = effective.get("implementation_backend")
-    if not isinstance(model, str) or not model or not isinstance(backend, str):
-        return {}
-    provider = (
-        "Ollama"
-        if backend == Credential.Provider.OPENCODE
-        else dict(Credential.Provider.choices).get(backend, "")
-    )
-    references = snapshot.get("credential_references", [])
-    credential = effective.get("implementation_credential_id")
-    account = (
-        next(
-            (
-                entry.get("name", "")
-                for entry in references
-                if isinstance(entry, dict)
-                and entry.get("id") == credential
-                and entry.get("provider") == backend
-            ),
-            "",
-        )
-        if isinstance(references, list) and type(credential) is int
-        else ""
-    )
-    return {
-        "model": model,
-        "provider": provider,
-        "account": account if isinstance(account, str) else "",
-    }
-
-
-def present_analysis_run(run):
+def present_analysis_run(run, redaction):
     safe = copy(run)
     safe.item = copy(run.item)
     safe.item.title = "Project analysis"
@@ -702,8 +752,7 @@ def present_analysis_run(run):
     snapshot = run.configuration_snapshot
     view, error = None, REDACTION_UNAVAILABLE
     if isinstance(snapshot, dict) and isinstance(snapshot.get("effective", {}), dict):
-        view, error = present_payload(
-            run,
+        view, error = redaction.present(
             {
                 "branch": identity.get("branch", ""),
                 "sha": identity.get("sha", ""),
@@ -715,12 +764,13 @@ def present_analysis_run(run):
                 "error_summary": run.error_summary,
                 "finding": shown,
                 "filing": filing,
-                "claimed_model": claimed_model(run),
+                "execution_diagnostics": execution_diagnostics(run),
             },
+            run=run,
         )
     safe.analysis = view if view is not None else {}
     safe.analysis["private"] = True
-    safe.claimed_model = safe.analysis.get("claimed_model", {})
+    safe.execution_diagnostics = safe.analysis.get("execution_diagnostics", {})
     safe.analysis["filing"] = safe_analysis_filing(filing, safe.analysis.get("filing"))
     finding_view = safe.analysis.get("finding")
     safe.analysis["report_available"] = (
@@ -859,7 +909,7 @@ def review_feedback(run):
     return {"label": "No GitHub posting outcome recorded."}
 
 
-def present_review_run(run):
+def present_review_run(run, redaction):
     safe = copy(run)
     safe.item = copy(run.item)
     safe.item.title = (
@@ -872,8 +922,7 @@ def present_review_run(run):
     report = reports[0].payload if len(reports) == 1 else None
     if not isinstance(report, dict) or not isinstance(report.get("findings"), list):
         report = None
-    view, error = present_payload(
-        run,
+    view, error = redaction.present(
         {
             **identity,
             "project_name": run.configuration_snapshot.get("project_name")
@@ -882,12 +931,13 @@ def present_review_run(run):
             "wait_reason": run.wait_reason,
             "error_summary": run.error_summary,
             "report": report,
-            "claimed_model": claimed_model(run),
+            "execution_diagnostics": execution_diagnostics(run),
         },
+        run=run,
     )
     safe.review = view if view is not None else {}
     safe.review["private"] = True
-    safe.claimed_model = safe.review.get("claimed_model", {})
+    safe.execution_diagnostics = safe.review.get("execution_diagnostics", {})
     if safe.review.get("url") != identity["url"]:
         safe.review["url"] = ""
     safe.runner.name = safe.review.get("runner_name", "Runner")
@@ -896,11 +946,13 @@ def present_review_run(run):
     return safe
 
 
-def present_run(run):
+def present_run(run, *, redaction=None):
+    if redaction is None:
+        redaction = WorkspaceRedaction()
     if is_review_run(run):
-        return present_review_run(run)
+        return present_review_run(run, redaction)
     if is_analysis_run(run):
-        return present_analysis_run(run)
+        return present_analysis_run(run, redaction)
     safe = copy(run)
     title = "Empty queue"
     if run.item_id:
@@ -931,11 +983,11 @@ def present_run(run):
         getattr(run, "_factory_documents", []),
         getattr(run, "_publication_observation", None),
         getattr(run, "_factory_authority", {}),
-        claimed_model(run),
+        execution_diagnostics(run),
     ]
-    data, error = present_payload(run, payload)
+    data, error = redaction.present(payload, run=run)
     safe.presentation_error = error
-    safe.claimed_model = data[-1] if data is not None else {}
+    safe.execution_diagnostics = data[-1] if data is not None else {}
     for index, field in enumerate(fields, 1):
         empty = {} if field == "native_status" else ""
         setattr(safe, field, data[index] if data is not None else empty)
@@ -985,17 +1037,17 @@ def present_run(run):
     return safe
 
 
-def present_evidence(entry):
+def present_evidence(entry, *, redaction):
     safe = copy(entry)
-    data, error = present_payload(entry.run, [entry.kind, entry.payload])
+    data, error = redaction.present([entry.kind, entry.payload], run=entry.run)
     safe.kind = data[0] if data is not None else "Content unavailable"
     safe.payload = data[1] if data is not None else error
     return safe
 
 
 @sensitive_variables()
-def present_delivery_evidence(entry):
-    safe = present_evidence(entry)
+def present_delivery_evidence(entry, *, redaction):
+    safe = present_evidence(entry, redaction=redaction)
     safe.label = "Saved delivery evidence"
     safe.pull_request_url = ""
     if safe.kind != entry.kind:
@@ -1025,8 +1077,10 @@ def present_delivery_evidence(entry):
 
 def present_global_record(entry, configuration, *, field="report", run=None):
     safe = copy(entry)
-    data, error = present_configuration_payload(
-        configuration, [entry.runner.name, getattr(entry, field)], run=run
+    data, error = present_workspace_payload(
+        [entry.runner.name, getattr(entry, field)],
+        run=run,
+        configuration=configuration,
     )
     safe.runner = copy(entry.runner)
     safe.runner.name = data[0] if data is not None else "Runner"
@@ -1057,7 +1111,9 @@ def gate_budget_containers(report):
     ]
 
 
-def present_gate_payload(configuration, report, *, run=None, runner_name=None):
+def present_gate_payload(
+    configuration, report, *, run=None, runner_name=None, lock_credentials=True
+):
     # Generic redaction hides token_budget fields. Reinsert only bounded policy metadata.
     containers = gate_budget_containers(report)
     budgets = [gate_budget_metadata(container) for container in containers]
@@ -1069,9 +1125,13 @@ def present_gate_payload(configuration, report, *, run=None, runner_name=None):
         if runner_name is not None
         else {}
     )
-    safe, error = present_configuration_payload(
-        configuration, [runner_name, report, names, budgets], run=run
-    )
+    payload = [runner_name, report, names, budgets]
+    if lock_credentials:
+        safe, error = present_configuration_payload(configuration, payload, run=run)
+    else:
+        safe, error = present_workspace_payload(
+            payload, configuration=configuration, run=run
+        )
     if safe is not None:
         for raw, visible, budget in zip(
             containers, gate_budget_containers(safe[1]), safe[3]
@@ -1116,6 +1176,26 @@ def activity_usage_entries(report):
     ]
 
 
+def usage_entry_current(entry, revisions, latest_checked, now):
+    checked = gate_timestamp(entry.get("checked_at"))
+    key = gate_account_key(entry["reading"])
+    if (
+        checked is None
+        or checked > min(latest_checked, now)
+        or entry.get("configuration_revision") not in revisions.get(key, ())
+        or usage_observation_expired(checked, now)
+    ):
+        return False
+    drain = entry["reading"].get("weekly_drain") or {}
+    return not any(
+        boundary is not None and checked < boundary <= now
+        for boundary in (
+            gate_timestamp(drain.get(field))
+            for field in ("starts_at", "suppressed_until")
+        )
+    )
+
+
 def activity_usage_fresh(reading, checked, now):
     windows = {window["window_id"]: window for window in reading["windows"]}
     if set(windows) != {"weekly", "five_hour"}:
@@ -1149,15 +1229,10 @@ def activity_gate_readings(report, current_accounts, revisions, latest_checked, 
             "drain_at_hours"
         ):
             continue
-        if entry["configuration_revision"] not in revisions.get(
-            gate_account_key(reading), ()
-        ):
-            continue
         checked = gate_timestamp(entry.get("checked_at"))
         if (
             checked is not None
-            and checked <= min(latest_checked, now)
-            and not usage_observation_expired(checked, now)
+            and usage_entry_current(entry, revisions, latest_checked, now)
             and activity_usage_fresh(reading, checked, now)
         ):
             readings.append({**reading, "activity_checked_at": checked})
@@ -1173,20 +1248,26 @@ def gate_account_revisions(configuration):
     return revisions
 
 
-def present_gates(entries, configuration=None, *, for_activity=False):
+def present_gates(
+    entries, configuration=None, *, for_activity=False, configurations=None
+):
     result = []
     now = timezone.now()
     for entry in entries:
         try:
             current = (
                 configuration
-                if configuration is not None
-                else shared_configuration(entry.runner, for_reports=True)
+                or (configurations or {}).get(entry.runner_id)
+                or shared_configuration(entry.runner, for_reports=True, read_only=True)
             )
         except PolicyError:
             continue
         data, error = present_gate_payload(
-            current, entry.report, run=report_run(entry), runner_name=entry.runner.name
+            current,
+            entry.report,
+            run=report_run(entry),
+            runner_name=entry.runner.name,
+            lock_credentials=False,
         )
         safe = copy(entry)
         safe.runner = copy(entry.runner)
@@ -1227,6 +1308,13 @@ def present_gates(entries, configuration=None, *, for_activity=False):
             )
             safe.stale = not safe.activity_readings
             safe.configuration_changed = not matching
+        if entry.report.get("schema_version") == 2:
+            safe.report["readings"] = [
+                reading
+                for reading in safe.report.get("readings", [])
+                if entry.report["configuration_revision"]
+                in revisions.get(gate_account_key(reading), ())
+            ]
         safe.weekly_drain_configured = any(
             current_accounts.get(gate_account_key(reading), {}).get("drain_at_hours")
             for reading in raw_readings
@@ -1244,6 +1332,25 @@ def present_gates(entries, configuration=None, *, for_activity=False):
             if drain:
                 reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))
         result.append(safe)
+    seen = set()
+    for entry in sorted(
+        result, key=lambda entry: entry.stale or entry.configuration_changed
+    ):
+        readings = (
+            entry.activity_readings
+            if for_activity
+            else entry.report.get("readings", [])
+        )
+        unique = []
+        for reading in readings:
+            key = gate_account_key(reading)
+            if key not in seen:
+                unique.append(reading)
+                seen.add(key)
+        if for_activity:
+            entry.activity_readings = unique
+        elif "readings" in entry.report:
+            entry.report["readings"] = unique
     return result
 
 

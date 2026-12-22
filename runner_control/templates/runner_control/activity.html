@@ -3,7 +3,7 @@
 {% block activity_current %} aria-current="page"{% endblock %}
 {% block heading %}<section class="page-heading"><div><h1>Activity</h1><p class="subtitle">{{ page.paginator.count }} active attempt{{ page.paginator.count|pluralize }}</p></div><a class="button-filter" href="{% url 'runner_activity' %}{% if page.number > 1 %}?page={{ page.number }}{% endif %}">{% include "_icon.html" with name="refresh" %}Refresh activity</a></section>{% endblock %}
 {% block content %}
-<div class="queue-items activity-items">{% for run in runs %}{% include "runner_control/_run_card.html" %}{% empty %}<section class="panel empty-state">{% include "_icon.html" with name="activity" %}<h2>No active work</h2>{% if queue_wait_reason %}<p role="status">Runner wait · {{ queue_wait_reason }}</p>{% else %}<p>Open Queue to check pending work and task-specific waits.</p>{% endif %}<div class="inline-actions"><a href="{% url 'index' %}">Open queue</a>{% if no_enabled_runner %}<a href="{% url 'coding_runner_list' %}">Configure code runners</a>{% else %}<a href="{% url 'runner_system' %}">Check system</a>{% endif %}</div></section>{% endfor %}
+<div class="queue-items activity-items">{% for run in runs %}{% include "runner_control/_run_card.html" %}{% empty %}<section class="panel empty-state">{% include "_icon.html" with name="activity" %}<h2>No active work</h2>{% if queue_wait_reason %}<p role="status">Runner wait · {{ queue_wait_reason }}</p>{% else %}<p>Open Queue to check pending work and task-specific waits.</p>{% endif %}<div class="inline-actions"><a href="{% url 'index' %}">Open queue</a><a href="{% url 'runner_system' %}">Check system</a>{% if no_enabled_runner %}<a href="{% url 'coding_runner_list' %}">Configure code runners</a>{% endif %}</div></section>{% endfor %}
 {% if drain_reports %}
 <section class="panel plan-section" aria-labelledby="activity-token-budgets">
   <h2 id="activity-token-budgets">Token budgets</h2>
@@ -24,6 +24,7 @@
   {% endfor %}
 </section>
 {% endif %}
+{% include "runner_control/_dispatch_overview.html" %}
 </div>
 {% if page.paginator.num_pages > 1 %}<nav class="pagination" aria-label="Activity pages">{% if page.has_previous %}<a href="?page={{ page.previous_page_number }}">Previous attempts</a>{% endif %}<span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a href="?page={{ page.next_page_number }}">More attempts</a>{% endif %}</nav>{% endif %}
 {% endblock %}
