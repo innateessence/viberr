@@ -1,7 +1,9 @@
 <article class="panel queue-item run-card">
   <div class="item-meta"><span class="status-pill status-{{ run.state }}">{{ run.get_state_display }}</span><span>{% if run.analysis.private and run.stage == 'review' %}Analysis{% else %}{{ run.get_stage_display }}{% endif %}</span></div>
   <h2><a href="{% url 'runner_plan_detail' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{{ run.item.title|default:"Empty queue" }}</a></h2>
-  <p class="item-project">{% if run.analysis.private %}Private analysis{% if run.analysis.project_name %} · {{ run.analysis.project_name }}{% endif %} · {% elif run.review.private %}Private review · {% elif run.private_fix_attempt %}Private fix · {% endif %}{{ run.runner.name }} · Started {{ run.created_at|date:"M j, H:i T" }}</p>
+  <p class="item-project">{% if run.analysis.private %}Private analysis{% if run.analysis.project_name %} · {{ run.analysis.project_name }}{% endif %} · {% elif run.review.private %}Private review · {% elif run.private_fix_attempt %}Private fix · {% endif %}{{ run.execution_diagnostics.profile|default:"Pinned profile unknown" }} · Started {{ run.created_at|date:"M j, H:i T" }}</p>
+  {% for route in run.execution_diagnostics.current_models %}<p class="field-hint">Pinned for this stage · {{ route.account|default:"Connection unknown" }}{% if route.provider %} · {{ route.provider }}{% endif %} / {{ route.models|join:", " }}</p>{% endfor %}
+  {% include "runner_control/_execution_diagnostics.html" with diagnostics=run.execution_diagnostics %}
   {% if run.wait_reason %}<p class="notice notice-warning" role="status">Waiting: {{ run.wait_reason }}</p>{% endif %}
   {% if run.gate_wait_reason %}<p class="notice" role="status">Runner wait · {{ run.gate_wait_reason }}</p>{% endif %}
   <dl class="run-facts">

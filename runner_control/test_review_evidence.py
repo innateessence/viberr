@@ -374,6 +374,15 @@ class ReviewEvidenceTests(ReviewClaimFixture, TestCase):
             self.post("runner_native_status", sequence=1, stage="review").status_code,
             200,
         )
+        self.assertEqual(
+            self.post(
+                "runner_native_status",
+                sequence=2,
+                stage="review",
+                factory_role="reviewer-code",
+            ).status_code,
+            409,
+        )
         self.assertEqual(self.run.evidence.count(), 1)
 
 

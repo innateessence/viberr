@@ -17,10 +17,12 @@
       <p class="dashboard-state dashboard-{{ work.tone }}">{{ work.state }}{% if work.run and work.stage != work.state %} · {{ work.stage }}{% endif %}</p>
       <h2 id="current-work">{{ work.title }}</h2>
       {% if work.run %}
-      <p class="dashboard-meta">{{ work.project }}{% if work.runner %} · {{ work.runner }}{% endif %}{% if work.connection %} · {{ work.connection }}{% endif %}{% if work.model %} / {{ work.model }}{% endif %}</p>
+      <p class="dashboard-meta">{% if work.project %}{{ work.project }} · {% endif %}{{ work.diagnostics.profile|default:"Pinned profile unknown" }}</p>
+      {% for route in work.diagnostics.current_models %}<p class="dashboard-meta">Pinned for this stage · {{ route.account|default:"Connection unknown" }}{% if route.provider %} · {{ route.provider }}{% endif %} / {{ route.models|join:", " }}</p>{% endfor %}
+      {% include "runner_control/_execution_diagnostics.html" with diagnostics=work.diagnostics %}
       {% endif %}
       {% if work.reason %}<p class="dashboard-meta">{{ work.reason|truncatechars:180 }}</p>{% endif %}
-      {% if work.next_at %}<p class="dashboard-meta">Next opportunity <time datetime="{{ work.next_at|date:'c' }}">{{ work.next_at|date:"M j, H:i T" }}</time></p>{% endif %}
+      {% if work.next_at %}<p class="dashboard-meta">{{ work.next_label|default:"Next opportunity" }} <time datetime="{{ work.next_at|date:'c' }}">{{ work.next_at|date:"M j, H:i T" }}</time></p>{% endif %}
     </div>
     <div class="dashboard-work-links">
       {% if work.run %}<time class="dashboard-meta" datetime="{{ work.run.created_at|date:'c' }}" title="{{ work.run.created_at|date:'M j, H:i T' }}">Started {{ work.started }}</time>{% endif %}

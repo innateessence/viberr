@@ -1454,6 +1454,7 @@ def status_document(
     repair_count=0,
     validation_status="not_started",
     session_id="",
+    factory_role="",
 ):
     value = {
         "sequence": sequence,
@@ -1483,6 +1484,17 @@ def status_document(
         "decision",
     }:
         raise NativeContractError("Native status stage is invalid.")
+    if factory_role != "":
+        from .factory_routing import AGENT_ROLES, factory_progress_stage
+
+        if (
+            factory_role not in AGENT_ROLES
+            or factory_progress_stage(factory_role) != stage
+        ):
+            raise NativeContractError(
+                "Native status factory role does not match its stage."
+            )
+        value["factory_role"] = factory_role
     if type(repair_count) is not int or not 0 <= repair_count <= 2:
         raise NativeContractError("Native status repair count exceeds its bound.")
     if validation_status not in {

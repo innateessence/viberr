@@ -215,7 +215,8 @@ def claim_run(
     from projects.models import Project
     from vibearr_runner.gates import schedule
     from .configuration import shared_configuration
-    from .configuration_order import advance_turn
+    from .configuration_order import advance_turn, claim_selection
+    from .plan_presentation import present_workspace_payload
     from .shared_selection import item_binding, selected_item
 
     document = shared_configuration(runner)
@@ -225,7 +226,7 @@ def claim_run(
                 "configuration_revision": "Configuration changed; fetch configuration and repeat preflight."
             }
         )
-    candidate, binding, profile = selected_item(
+    candidate, binding, profile, selection = selected_item(
         runner,
         document,
         selection_revision=selection_revision,
@@ -285,6 +286,14 @@ def claim_run(
             }
             snapshot["effective"] = effective
     snapshot["turn"] = "drain" if drain else "ordinary"
+    snapshot["selection"] = claim_selection(
+        runner, document["profiles"], profile, selection, drain=drain
+    )
+    name, _ = present_workspace_payload(
+        snapshot["selection"]["profile_name"],
+        secrets=(str(item.claim_token), item.claim_token.hex),
+    )
+    snapshot["selection"]["profile_name"] = name or f"Profile #{profile_id}"
     advance_turn(runner, profile_id, drain=drain)
     return Run.objects.create(
         id=run_id,

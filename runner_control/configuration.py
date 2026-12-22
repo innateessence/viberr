@@ -582,7 +582,7 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
                 profile.issue_credential_id,
                 profile.repository_credential_id,
             )
-            if reference in available
+            if reference is not None and (read_only or reference in available)
         }
         references.update(
             entry.get("value")
@@ -591,7 +591,7 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
             if field.endswith("credential_id")
             and entry.get("mode") == "replace"
             and isinstance(entry.get("value"), int)
-            and entry["value"] in available
+            and (read_only or entry["value"] in available)
         )
         result["redaction_credential_ids"] = references
     return result

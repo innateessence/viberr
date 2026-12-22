@@ -180,7 +180,10 @@ class RetentionTests(TestCase):
     def test_system_lists_global_blocking_reason(self):
         response = self.client.get(reverse("runner_system"))
         self.assertContains(response, "<h1>Health</h1>", html=True)
-        self.assertContains(response, "do not qualify native execution")
+        self.assertContains(
+            response,
+            "Live execution requires Docker worker qualification for the current boot",
+        )
 
     def test_machine_retention_endpoint_requires_machine_authorization(self):
         self.assertEqual(self.client.get(reverse("runner_retention")).status_code, 401)

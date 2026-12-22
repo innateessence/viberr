@@ -320,6 +320,7 @@ class NativeLifecycle:
         detail="",
         validation_status="not_started",
         session_id="",
+        factory_role="",
         force=False,
     ):
         from .native_contract import status_document
@@ -330,6 +331,7 @@ class NativeLifecycle:
             and previous
             and time.time() - previous["at"] < 15
             and previous["stage"] == stage
+            and previous.get("factory_role", "") == factory_role
             and not reason
         ):
             return
@@ -345,6 +347,7 @@ class NativeLifecycle:
                 validation_status=validation_status,
                 session_id=session_id
                 or self.native.get("agent", {}).get("session_id", ""),
+                factory_role=factory_role,
             )
             self.native["status_sequence"] = sequence
             self.native["status_request"] = pending
@@ -354,7 +357,11 @@ class NativeLifecycle:
             f"/api/v1/runner/runs/{self.run_id}/native/status/",
             {"claim_token": self.token, **pending},
         )
-        self.native["last_status"] = {"at": time.time(), "stage": pending["stage"]}
+        self.native["last_status"] = {
+            "at": time.time(),
+            "stage": pending["stage"],
+            "factory_role": pending.get("factory_role", ""),
+        }
         self.native.pop("status_request", None)
         self.save()
 

@@ -127,12 +127,9 @@ class ActivityBudgetTests(TestCase):
                 self.assertNotContains(health, "Shared account")
                 self.assertContains(
                     health,
-                    (
-                        "Unavailable"
-                        if latest
-                        else "No participating allowance readings reported."
-                    ),
+                    "No participating allowance readings reported.",
                 )
+                self.assertNotContains(health, other.name)
 
     def test_retained_allowance_requires_the_revision_of_a_profile_using_that_account(
         self,

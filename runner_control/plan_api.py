@@ -16,7 +16,7 @@ MAX_CONTEXT_BYTES = 4 * 1024 * 1024
 MAX_PLAN_BYTES = 256 * 1024
 
 
-def document_data(entry, *, include_document=True, bearer=""):
+def document_data(entry, *, include_document=True, bearer="", redaction=None):
     result = {
         "id": str(entry.pk),
         "operation_id": str(entry.operation_id),
@@ -40,7 +40,10 @@ def document_data(entry, *, include_document=True, bearer=""):
             context_id=str(entry.context_id),
             supersedes=str(entry.supersedes_id) if entry.supersedes_id else None,
         )
-    values, error = present_payload(entry.run, list(result.values()), bearer=bearer)
+    if redaction is not None:
+        values, error = redaction.present(list(result.values()), run=entry.run)
+    else:
+        values, error = present_payload(entry.run, list(result.values()), bearer=bearer)
     if error:
         return {
             "document": None,

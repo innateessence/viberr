@@ -475,6 +475,15 @@ class AnalysisEvidenceTests(AnalysisEvidenceFixture, TestCase):
             self.post(
                 "runner_native_status",
                 sequence=1,
+                stage="review",
+                factory_role="reviewer-code",
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.post(
+                "runner_native_status",
+                sequence=1,
                 stage="validation",
                 validation_status="passed",
             ).status_code,

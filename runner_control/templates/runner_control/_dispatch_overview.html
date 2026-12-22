@@ -1,0 +1,30 @@
+<section class="panel plan-section" aria-labelledby="profile-eligibility">
+  <h2 id="profile-eligibility">Current runner eligibility</h2>
+  {% if profiles %}
+  <p class="field-hint">Profiles are listed by configured priority. Turns and weekly drain can change the order for an eligible task.</p>
+  {% if workflows_truncated %}<p class="field-hint">Showing waits for up to {{ workflow_limit }} project workflows from a sample of queued work. <a href="{% url 'index' %}?status=queued">View all queued work</a>.</p>{% endif %}
+  <ul class="diagnostics-list">
+    {% for profile in profiles %}
+    <li>
+      <div class="diagnostics-row">
+        <h3><a href="{% url 'coding_runner_edit' profile.pk %}">{{ profile.name }}</a></h3>
+        <span class="field-hint">Priority {{ profile.priority }}{% if profile.turn_position %} · Ordinary turn order {{ profile.turn_position }}{% endif %}{% if profile.tasks_per_turn %} · {{ profile.tasks_per_turn }} task{{ profile.tasks_per_turn|pluralize }} per turn{% endif %}</span>
+      </div>
+      {% if profile.kind != "tasks" %}<p>{{ profile.text }}{% if profile.next_at %} {{ profile.time_label }} <time datetime="{{ profile.next_at|date:'c' }}">{{ profile.next_at|date:"M j, H:i T" }}</time>.{% endif %}</p>{% endif %}
+      {% if profile.waits %}
+      <ul class="diagnostics-waits">
+        {% for wait in profile.waits %}
+        <li><a href="{% url 'edit_project' wait.project_id %}">{{ wait.project }}</a> · {{ wait.workflow }}<br>
+          <span class="field-hint">{{ wait.text }}{% if wait.next_at %} {{ wait.time_label }} <time datetime="{{ wait.next_at|date:'c' }}">{{ wait.next_at|date:"M j, H:i T" }}</time>.{% endif %}{% if wait.kind == "item" %} <a href="{% url 'index' %}?status=queued&amp;project={{ wait.project_id }}">Check Queue</a>.{% endif %}</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>Disabled · No code runner profiles configured.</p>
+  <a href="{% url 'coding_runner_list' %}">Configure code runners</a>
+  {% endif %}
+</section>

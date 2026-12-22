@@ -266,7 +266,7 @@ label input:not([type="checkbox"]), label textarea { margin-top: 7px; }
 .queue-item h3 { margin: 12px 0 10px; }
 .item-project { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .item-footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding-top: 12px; border-top: 1px solid var(--border); margin-top: 16px; color: var(--muted); font-size: 11px; }
-.system-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.system-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
 .plan-section { padding: 24px; margin-bottom: 20px; overflow-wrap: anywhere; }
 .plan-section h2 { margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
 .plan-section h3 { margin-top: 24px; }
@@ -422,4 +422,33 @@ main details[open]:not(.item-details):not(.add-panel) > summary { margin-bottom:
   .attempt-sections { gap: 0 16px; }
   .pagination.table-footer a { display: inline-flex; align-items: center; }
   .finding-history { margin-left: 0; }
+}
+
+.diagnostics-list,
+.diagnostics-waits {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+.diagnostics-list > li {
+    border-top: 1px solid var(--border);
+    padding: 0.75rem 0;
+}
+.diagnostics-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.85rem;
+}
+.diagnostics-row h3 {
+    margin: 0;
+}
+.diagnostics-waits > li {
+    margin: 0.45rem 0;
+    overflow-wrap: anywhere;
+}
+.stage-routes {
+    margin: 0.4rem 0;
+    overflow-wrap: anywhere;
 }

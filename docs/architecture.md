@@ -77,6 +77,18 @@ Its private journal retains the subscription binding and refill history across
 restarts. Dashboard and Activity read saved reports with local connection
 references and allowance windows.
 
+The claim transaction freezes the selected profile name, candidate position and
+turn information before it advances the cursor. The saved configuration pins
+each model and connection, including the review connection for an independent
+factory role. The runner can report a bounded factory role with its current
+stage. Retained role artifacts can confirm which role returned a result.
+Dashboard, Activity, History and Health display this evidence after redaction.
+Activity and Health combine current schedules and project approvals with saved
+account readings, and identify which readings expired or became stale after a
+configuration change. Eligibility displays summarize a bounded set of queued
+workflows. The supervisor still makes each claim from the current queue and
+rechecks the selected accounts, authorization and worker qualification.
+
 Qualification binds actual source, immutable images, private execution instance,
 current worker boot, registered profiles and runtime limits. Real probes cover
 trusted-state and network denial, task UID/capabilities, descendant cleanup,

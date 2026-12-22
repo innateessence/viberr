@@ -98,7 +98,7 @@ class ReviewHistoryTests(TestCase):
             self.client.get(reverse("runner_plan_history")),
             self.detail(run),
         ):
-            self.assertContains(response, "Codex · Personal review · gpt-6.3-astra")
+            self.assertContains(response, "Personal review · Codex / gpt-6.3-astra")
             self.assertNotContains(response, "Renamed reviewer")
 
     @staticmethod

@@ -44,6 +44,7 @@ def native_status(request, run_id):
             "repair_count",
             "validation_status",
             "session_id",
+            "factory_role",
         ],
     )
     claim_token = uuid_field(data, "claim_token")
