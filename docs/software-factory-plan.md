@@ -1,9 +1,11 @@
 # Factory execution contract
 
-The current pipeline is:
+With factory review enabled, a suitable issue follows this sequence.
 
 ```text
-Issue → Intake → Specification → Build → Trusted checks → Reviews → Decision → PR → Human merge
+Issue → Intake → Specification → Build → Trusted checks → Reviews → Decision
+Decision → Private result
+Decision → Authorized PR → Human merge
 ```
 
 Intake and specification freeze scope, risk, acceptance criteria and affected

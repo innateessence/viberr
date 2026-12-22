@@ -8,7 +8,7 @@ imported issues. Launch checks enforce the pause even for an issue already
 claimed. The runner stops active issue work at its next source check.
 Manual tasks submitted through the Queue or the queue API can be claimed by an
 approved managed runner while monitoring is off. Fixes use private execution
-when **Open and maintain Vibearr PRs** is off. A fix can open a PR in
+when **Open and maintain Vibearr pull requests** is off. A fix can open a PR in
 Contribute when that switch is on, required checks pass and the runner has
 approved publication access. Humans merge PRs.
 
@@ -97,9 +97,9 @@ newer scheduled attempt. Manual jobs, expired import leases and publication
 reconciliation still receive attention while discovery is idle.
 
 See the interval on the [Settings page](screenshots/shared-04/settings-desktop.png)
-and [Health page](screenshots/shared-04/health-desktop.png), or on mobile in
+and [Health page](screenshots/shared-14/health-desktop.png), or on mobile in
 [Settings](screenshots/shared-04/settings-mobile.png) and
-[Health](screenshots/shared-04/health-mobile.png).
+[Health](screenshots/shared-14/health-mobile.png).
 
 Each project has an expiring UUID sync lease, attempt and success timestamps,
 conditional page ETags, a retry deadline and a redacted error. Conditional

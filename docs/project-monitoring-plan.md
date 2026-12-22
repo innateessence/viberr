@@ -1,5 +1,8 @@
 # Vibearr implementation plan by merge request
 
+This is the original workflow roadmap. See [current status](plan-status.md)
+for the shared runner rollout and release requirements.
+
 The [product overview](product-overview.md) describes three workflows. This
 roadmap defines their scope and acceptance criteria across **16 merge requests (MRs)**.
 The numbers indicate build order. Each MR gets its own branch, tests and human

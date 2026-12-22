@@ -4,10 +4,10 @@ See the [14-MR plan](shared-runner-plan.md). Each row names a branch under
 `feature/shared-`. Done requires independent Sol review, Astra's final pass,
 the required checks and a verified merge. Deployment is tracked separately.
 
-The owner set the development reserve to **35% remaining**. At or below
+The owner set the development reserve to **32% remaining**. At or below
 that level in any reported allowance window or explicit goal budget, stop
 work, save the handoff and wait for the owner to resume. This supersedes
-the original threshold and leaves the application's runtime budgets unchanged.
+all earlier thresholds and leaves the application's runtime budgets unchanged.
 
 | MR and branch | Needs | State | Handoff |
 | --- | --- | --- | --- |
@@ -23,8 +23,8 @@ the original threshold and leaves the application's runtime budgets unchanged.
 | 10-shared-runner | 07, 09 | Done | [#216](https://github.com/innateessence/viberr/pull/216) `edd93d2` → `82d0457`. Sol and Astra passed shared routing, turns and recovery. 3,677 integrated (45 skipped), 1,274 portable, 21 Git, 2 packaging, Chromium and restore passed. [Four checks](https://github.com/innateessence/viberr/actions/runs/50731752760) green after unchanged worker retry. Verified squash tree. Migration leaves processing off. |
 | 11-task-models | 10 | Done | [#217](https://github.com/innateessence/viberr/pull/217) `c7760d4` → `713aaaa`. Sol and Astra passed task routing, disabled rows, history and recovery. 3,708 integrated (45 skipped), 1,288 worker portable, 21 Git, 2 packaging, Chromium and restored worker passed. [Four checks](https://github.com/innateessence/viberr/actions/runs/50741371184) green. Verified squash tree. |
 | 12-fix-review | 11 | Done | [#218](https://github.com/innateessence/viberr/pull/218) `b61c552` → `409788f`. Sol rechecks and Astra passed consent, revocation, rotation and restart. Worker passed 3,731 integrated (45 skipped), 1,295 portable, 21 Git, 2 packaging, Chromium and recovery. [Four checks](https://github.com/innateessence/viberr/actions/runs/50746014073) green. Verified squash tree. Existing projects retain policy. |
-| 13-diagnostics | 12 | Astra Final Review | [#219](https://github.com/innateessence/viberr/pull/219) on `409788f`. Sol and Astra approved selection, capacity and redaction. At `a2479b1` local 8/8, 3,744 Django (45 skipped), 212 focused and 32 Chromium passed. Two CI timeouts prompted a two-process installed verification with the original deadline, full inventory and child cleanup. Requalify the update before merging. [Health](screenshots/shared-13/mixed-health-desktop.png) · [History](screenshots/shared-13/mixed-history-phone.png). |
-| 14-qualification | 13 | Pending | README, guides, install, upgrade and recovery. Check recurring GitHub worker memory events (#213, #216) and installed verification timeouts (#214) without relaxing safeguards. |
+| 13-diagnostics | 12 | Done | [#219](https://github.com/innateessence/viberr/pull/219) `0def3af` → `7393cdf`. Saved selection and stage routes, read-only waits and capacity. Sol and Astra passed after scope, redaction, History and installed-verification fixes. Docker 8/8, 3,749 Django (45 skipped), 212 focused, 10 verifier, 32 Chromium and restore passed. [Four checks](https://github.com/innateessence/viberr/actions/runs/50954602783) green. Verified squash tree. [Health](screenshots/shared-13/mixed-health-desktop.png) · [History](screenshots/shared-13/mixed-history-phone.png). |
+| 14-qualification | 13 | Astra Final Review | `feature/shared-14-qualification` on `7393cdf`. New README, guide audit, eight Chromium captures and lost PR response regression. Fresh four-service install and browser sync verified with processing off. Ten-project upgrade preserved settings, one shared allowance and one turn on replay and restart. No external writes or model calls. Sol reviewed recovery guards and test. Full validation, CI and merge remain. [Schedules](screenshots/shared-14/schedule-ranges-desktop.png) · [Task models](screenshots/shared-14/task-models-mobile.png). |
 
 ## Release
 

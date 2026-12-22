@@ -7,10 +7,35 @@ leaves runner execution settings and project permissions in place.
 
 ## GitHub
 
-Add a GitHub connection with a token intended for one purpose. Use **Settings**
-for issue discovery, **Projects** for a project's discovery override and
-**Code Runners** for repository reads or authorized publication. **Used by**
-links to saved settings that select the connection.
+Choose **GitHub** in **Add connection** and paste a token scoped to the intended
+repositories. Use **Settings** for the GitHub API credential and **Code Runners**
+for the **GitHub read credential** and the publication **Repository credential**.
+**Used by** links to settings that select the connection.
+
+For a fine-grained personal access token, include the listed repository
+permissions for the work you enable. GitHub includes **Metadata** read access.
+
+| Purpose | Repository permissions |
+| --- | --- |
+| Discover issues and PRs | **Issues** read for issues, **Pull requests** read for PRs |
+| Discover scheduled analysis | **Contents** read to resolve the base branch |
+| Read source for execution | **Contents**, **Issues** and **Pull requests** read as needed for the selected workflow, including upstream PR refs |
+| Follow up after a GitHub Actions failure on a private repository | **Actions** read on the repository whose workflow runs Vibearr reads |
+| Open and maintain Vibearr pull requests | **Pull requests** write upstream, **Contents** write where Vibearr pushes the task branch, and read access to upstream source and issue metadata |
+| Post review comments | **Pull requests** write on the upstream PR repository |
+| File verified analysis issues | **Issues** write and **Contents** read on the upstream repository for filing, duplicate checks and base-branch verification |
+
+The publication account must have upstream push access to file issues.
+For fork delivery, the selected publication connection must cover both the
+upstream PR and the fork push. Fine-grained tokens are scoped to a single
+resource owner and cannot contribute to public repositories outside that
+owner. A fork and upstream under different owners may require a classic PAT
+with a scope that covers both repositories, subject to their organization
+rules. GitHub may also require organization approval or SSO authorization.
+Start discovery with a read-only token and reserve separate credentials for
+publication. [GitHub token permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens),
+[GitHub token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens),
+[fork publication](github-work-selection.md#fork-publication).
 
 Use **Test connection** for an account read. To check repository access,
 choose a saved project repository or fork, then
@@ -105,10 +130,6 @@ Subscription usage reads require this preflight grant. Removing it makes the
 configured usage budget unavailable for that connection, including future
 budget checks on a run already in progress.
 
-![Connections on desktop](screenshots/shared-05/connections-desktop.png)
-![Connections on mobile](screenshots/shared-05/connections-mobile.png)
-![Installed Ollama models on desktop](screenshots/shared-05/ollama-models-desktop.png)
-![Installed Ollama models on mobile](screenshots/shared-05/ollama-models-mobile.png)
-
-[Subscription budget on desktop](screenshots/shared-07/connection-budget-desktop.png) ·
-[Subscription budget on mobile](screenshots/shared-07/connection-budget-mobile.png)
+See the synthetic [Connections list](screenshots/shared-07/connections-desktop.png),
+[Ollama model list](screenshots/shared-05/ollama-models-desktop.png) and
+[subscription budget on a phone](screenshots/shared-07/connection-budget-mobile.png).

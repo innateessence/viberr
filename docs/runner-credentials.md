@@ -8,14 +8,14 @@ Supported credential selections are:
 
 | Purpose | Provider and type |
 | --- | --- |
-| Issue imports, issue reads and repository publication | GitHub token, selected separately for each purpose |
+| GitHub discovery, source reads and repository publication | GitHub tokens selected for each purpose |
 | Codex and Claude Code | Runner-managed subscription login reference |
 | OpenCode | External Ollama connection and installed model |
 
-GitHub discovery uses the import connection in **Settings**. Source reads use
-the selected Code Runner's GitHub read connection or its project override. An
-existing saved project credential is a retained reference. It selects neither
-discovery nor runner source and remains unavailable for publication.
+GitHub discovery uses the import connection in **Settings**. Source reads use the
+selected Code Runner's **GitHub read credential** or its project runner override.
+The project's **Reserved GitHub credential** reserves a connection from publication.
+See [GitHub permissions](connections.md#github).
 
 GitLab, SSH keys, model API keys and uploaded subscription-session JSON are not
 supported credential types. Keep credential records and private state from before

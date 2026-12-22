@@ -13,9 +13,9 @@ does not establish a successful result.
 
 Pause/resume operates on the same task without extending its frozen deadline.
 Cancellation requires confirmed cleanup. Controller or worker restart preserves
-the original run and cumulative charges and invalidates boot-bound qualifications.
-Requalify the new worker boot before further dispatch. Do not silently convert an
-old or unknown task into a new invocation.
+the original run and cumulative charges. A worker restart invalidates its
+boot-bound qualifications. Requalify the new worker boot before further dispatch.
+Resolve the original attempt before requesting another invocation.
 
 Delivery intents retain exact repository, base, candidate commit, verified branch
 and PR identities. Reconcile an ambiguous GitHub response by those identities
@@ -23,9 +23,12 @@ before publishing again. A delivered PR does not mean it was merged or deployed.
 Human review releases the worker slot, while dependent work waits for trusted
 merge evidence and exact ancestry.
 
-Use operator Activity/History controls to inspect, pause, cancel or recover an
-owned run. Configuration/credential changes apply through the scoped server
-gates; direct journal edits, database requeue or deleting state are not recovery.
+Open an owned attempt from **Activity** or **History** to inspect its evidence
+or request cancellation. Wait for termination confirmation. Pause the selected
+profile from **Code Runners** to hold new claims and pause work at its next safe
+checkpoint. The controller reconciles interrupted work from its journal and
+the protected worker and GitHub records. Use the [maintenance drain](docker-operations.md#drain-backup-and-upgrade)
+when taking the stack down.
 Removed credentials remain revoked; retained private history is available only
 for ownership/recovery and redaction checks.
 
