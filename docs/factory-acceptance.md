@@ -15,7 +15,7 @@ docker compose exec --user 10001:10001 runner \
   python -m vibearr_runner.factory_acceptance --help
 ```
 
-The queue token is read from the configured private credential file. Worker reads
+The runner token is read from the configured private credential file. Worker reads
 use the configured worker URL and validated control-token file directly; observer
 construction needs no controller mediation environment or manifest directory.
 
@@ -29,8 +29,9 @@ unqualified.
 
 Choose two small unmet source changes with testable acceptance criteria. B must
 explicitly contain `Depends on: #<actual A issue number>`. Publish those issues and
-authorize any paid controller execution separately. Save a private owned `0600`
-scenario JSON in the runner's operator-input volume:
+authorize any paid controller execution separately. Save the scenario as JSON
+with owner `10001:10001` and mode `0600` in a private directory in the runner's
+`/var/lib/vibearr` volume.
 
 ```json
 {
@@ -70,9 +71,9 @@ specification, as a string or an identified criterion's `description`/`text`.
 Frozen UI/security surfaces must remain present in intake and trusted routing.
 
 ```sh
-python -m vibearr_runner.factory_acceptance prepare \
+docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.factory_acceptance prepare \
   --state /var/lib/vibearr/factory-acceptance \
-  --scenario /run/acceptance/scenario.json --evidence-kind live
+  --scenario /var/lib/vibearr/acceptance-input/scenario.json --evidence-kind live
 ```
 
 Preparation freezes the scenario digest, evidence kind and operation UUID.
@@ -84,15 +85,16 @@ does not authorize or launch paid work. State and reports are private and bounde
 
 Run A through the ordinary authorized controller independently. Supply its actual
 run UUID to the observer with a private GitHub read-token JSON containing `secret`.
-The runner entrypoint supplies the existing queue and worker credentials.
+Place the input reports and GitHub token in the same private directory. The
+runner reads its scoped queue and worker credentials from the configured files.
 
 ```sh
-python -m vibearr_runner.factory_acceptance observe \
+docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.factory_acceptance observe \
   --state /var/lib/vibearr/factory-acceptance --run-a ACTUAL_RUN_UUID \
-  --github-token-file /run/acceptance/github-read.json \
-  --stack-report /run/acceptance/compact-stack.json \
-  --failure-evidence /run/acceptance/failure-matrix.json \
-  --browser-evidence /run/acceptance/browser-evidence.json
+  --github-token-file /var/lib/vibearr/acceptance-input/github-read.json \
+  --stack-report /var/lib/vibearr/acceptance-input/compact-stack.json \
+  --failure-evidence /var/lib/vibearr/acceptance-input/failure-matrix.json \
+  --browser-evidence /var/lib/vibearr/acceptance-input/browser-evidence.json
 ```
 
 The run must match the frozen project, issue, repository and configuration. Run

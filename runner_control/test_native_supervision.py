@@ -26,6 +26,7 @@ from vibearr_runner import processes
 from vibearr_runner.native_lifecycle import NativeLifecycle
 from vibearr_runner.recovery import ReconciliationRequired
 from vibearr_runner.workspaces import git
+from work_queue.models import MergeEvidence
 
 from .api import response_data
 from .models import Run
@@ -154,6 +155,56 @@ class NativeSupervisionTests(NativeSupervisionFixture, TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Native session")
         self.assertNotContains(response, "Every command still requires")
+
+    def test_dashboard_counts_the_one_pull_confirmed_after_lost_provider_response(self):
+        self.run_to("delivery")
+        github, transport = self.publication_clients()
+        github.lose_create = True
+        starts = list(self.executor.started)
+        with (
+            patch.object(NativeDelivery, "clients", return_value=(github, transport)),
+            patch.object(github, "request", wraps=github.request) as requests,
+        ):
+            with self.assertRaises(ReconciliationRequired):
+                for _ in range(4):
+                    self.state = self.journal.load()
+                    self.engine().step(self.state)
+            self.assertEqual(github.creates, 1)
+            dashboard = self.client.get("/")
+            self.assertEqual(dashboard.context["counts"]["pr"], 0)
+            self.assertContains(dashboard, "Pull request publication is unconfirmed.")
+
+            for _ in range(4):
+                self.state = self.journal.load()
+                if self.engine().step(self.state) == "reporting_pending":
+                    break
+            else:
+                self.fail("Publication did not reconcile")
+            self.state = self.journal.load()
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+            self.assertEqual(
+                [
+                    call.args[:2]
+                    for call in requests.call_args_list
+                    if call.args[0] != "GET"
+                ],
+                [("POST", f"/repos/{github.repository_name}/pulls")],
+            )
+
+        self.assertEqual(self.executor.started, starts)
+        self.assertEqual(transport.pushes, 1)
+        self.assertFalse(MergeEvidence.objects.exists())
+        self.assertEqual(self.run.evidence.filter(kind="verified_delivery").count(), 1)
+        pull = github.raw_pull()
+        self.assertEqual(pull["state"], "open")
+        for period in ("24h", "7d", "30d"):
+            with self.subTest(period=period):
+                dashboard = self.client.get("/", {"period": period})
+                self.assertEqual(dict(dashboard.context["counts"]), {"pr": 1})
+                self.assertContains(dashboard, pull["html_url"])
+                self.assertNotContains(
+                    dashboard, "Pull request publication is unconfirmed."
+                )
 
     def test_supervisor_updates_the_previous_tested_pull_through_machine_api(self):
         self.run_to("delivery")

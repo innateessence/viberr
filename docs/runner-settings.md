@@ -6,7 +6,7 @@ for each workflow, and retention. The Docker runner uses these profiles to work 
 shared queue, one task at a time. Issue discovery uses its own connection and
 interval in **Settings** and follows its own schedule.
 The shared runner checks the queue at the shortest polling interval among
-enabled, unpaused profiles.
+enabled, unpaused profiles. The default profile polling interval is 60 seconds.
 
 ## Priority and tasks per turn
 
@@ -35,7 +35,8 @@ On upgrade, processing is disabled and the old **Task cap per window** is
 retired. Every profile starts with turns disabled. A profile formerly limited
 to one task per window can now work throughout an open schedule. Review the
 schedule, priority and turns before enabling each profile. See the turn field
-on [desktop](screenshots/shared-10/editor-desktop.png) and [mobile](screenshots/shared-10/editor-mobile.png).
+on [desktop](screenshots/shared-14/runner-processing-desktop.png) and
+[mobile](screenshots/shared-14/runner-processing-mobile.png).
 
 ## Models and schedules
 
@@ -48,12 +49,13 @@ project uses a compatible provider. A row that inherits from fixes requires fixe
 be enabled on the profile.
 
 For example, choose an Ollama connection for fixes, a Codex subscription for PR
-reviews and **Same as fixes** for analysis. For all-Codex work, select one
-connection, `gpt-6.2-sol` for fixes and `gpt-6.3-astra` for review and analysis.
+reviews and **Same as fixes** for analysis. For all-Codex work, select the same
+subscription for each row. If available on your account, use `gpt-6.2-sol` for
+fixes and `gpt-6.3-astra` for review and analysis.
 The suggested models depend on the selected connection. Select **Enter a custom
 model ID** to use another installed or accessible model. Explore the editor on
-[desktop](screenshots/shared-11/task-models-desktop.png) and
-[mobile](screenshots/shared-11/task-models-mobile.png).
+[desktop](screenshots/shared-14/task-models-desktop.png) and
+[mobile](screenshots/shared-14/task-models-mobile.png).
 
 Each workflow uses the profile’s schedule. A subscription’s connection supplies
 its token budget. In **Projects**, review the provider, connection and model for
@@ -100,9 +102,9 @@ The default **Always on** schedule remains available for new runners.
 
 Open **Configuration → Token Budgets**, below Schedules, to create reusable named
 budgets. Open a subscription under **Connections → Manage** to choose its policy.
-Each budget has separate weekly and 5-hour percentages of subscription usage to keep remaining.
-For example, 40% weekly and 0% 5-hour permits new work only while more than 40%
-weekly and more than 0% 5-hour remains. Equality blocks work. Profiles that use
+Each budget sets weekly and five-hour usage reserves, defaulting to 40% and 0%
+respectively. Under those reserves, new work requires more than 40% weekly
+and more than 0% five-hour remaining. Equality blocks work. Profiles that use
 the same subscription share its readings and reset history. Separate subscriptions
 using the same policy each keep their own allowance. Editing a budget applies to
 every assigned connection at its next gate. The
@@ -156,8 +158,9 @@ enable processing or bypass runtime/account qualification.
 The upgrade carries a runner’s saved policy to its subscription when the assignment
 is unambiguous. When old runners assigned different policies to the same subscription,
 open its connection and save a budget selection to resume processing.
-Keep the app and runner images on matching releases. Shared runner configuration
-uses schema version 4. Claim snapshots retain version 1.
+Keep the app and runner images on matching releases. The shared runner payload
+uses schema version 5, profile configuration uses version 2 and claim snapshots
+use version 1. [Configuration API](runner-run-api.md#selection-and-claim).
 See the [budget list](screenshots/shared-07/token-budgets-desktop.png) and
 [mobile editor](screenshots/shared-07/token-budget-edit-mobile.png).
 
@@ -185,8 +188,8 @@ end time is earlier than the start time, the range continues into the next day.
 For example, selecting Friday with 22:00 to 06:00 runs from Friday evening into
 Saturday morning. Times follow the selected IANA timezone, including daylight
 saving changes. Use **Continuous** to run at any time and keep saved time ranges
-for reuse. See the editor on [desktop](screenshots/runner-settings/schedule-ranges-desktop.png)
-or [mobile](screenshots/runner-settings/schedule-ranges-mobile.png).
+for reuse. See the editor on [desktop](screenshots/shared-14/schedule-ranges-desktop.png)
+or [mobile](screenshots/shared-14/schedule-ranges-mobile.png).
 
 Project fields can inherit runner settings, use a project value, or clear a value.
 A blank input with inheritance selected inherits from whichever runner claims the
@@ -211,7 +214,7 @@ execution or publication under an incompatible active policy.
 
 **Review PRs** can run on monitored repositories with **No supported checks**.
 Private reviews use the connection and model resolved for PR reviews,
-and the issue-read GitHub connection. The app fetches the pinned pull request
+and the GitHub read credential. The app fetches the pinned pull request
 revision and gives the qualified read-only reviewer a bounded file containing the
 diff and relevant source. The worker disables the reviewer's tools. Reviews
 require no repository publication credential.

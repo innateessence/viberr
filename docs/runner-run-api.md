@@ -23,8 +23,10 @@ have their own authenticated POST contracts and idempotency identities.
 | `candidates/` | Exact queued items and profile turn orders |
 | `runs/claim/`, `runs/active/`, `runs/<UUID>/` | Claim intent, current ownership and reconciliation |
 | `runs/<UUID>/claim/` | Recover an existing owned claim token |
-| `runs/<UUID>/progress/`, `artifacts/`, `evidence/` | Versioned progress and immutable evidence |
+| `runs/<UUID>/progress/`, `runs/<UUID>/artifacts/`, `runs/<UUID>/evidence/` | Versioned progress and immutable evidence |
 | `runs/<UUID>/review/source/` | Read the pinned PR source or recheck its current eligibility |
+| `runs/<UUID>/feedback/` | Authorize or reconcile an eligible review comment |
+| `runs/<UUID>/analysis/source/` | Read the pinned base-branch analysis sample |
 | `runs/<UUID>/analysis/filing/` | Authorize or reconcile issue filing after a verified private scan |
 | `runs/<UUID>/finish/` | Complete the owned attempt with its verified result |
 

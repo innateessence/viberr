@@ -11,39 +11,43 @@ host namespaces, or automatic production deployment are supported.
 
 ## Fresh installation
 
+Keep the browser UI on a trusted private network or behind an authenticated
+proxy. The web port defaults to `127.0.0.1:7777`. Use Docker Engine and
+Docker Compose from the root of a checkout with fresh private volumes.
+
 ```sh
 cp .env.example .env
 bash run.sh --build
-docker compose run --rm app python manage.py createsuperuser
 ```
 
 `run.sh` builds the application, trusted runner, worker toolchain and pinned browser
 layer, inspects both actual runtime image IDs, and starts the complete stack.
-Override image names through deployment configuration. Direct Compose startup
-requires `VIBEARR_RUNNER_IMAGE_ID` and `VIBEARR_WORKER_IMAGE_ID` to match their
-installed images; no runtime component can inspect or control Docker.
+Use the same command to build new images after a source or deployment configuration
+change. For an existing installation, follow the [upgrade procedure](#drain-backup-and-upgrade).
+Direct Compose startup requires a built worker base and matching actual
+`VIBEARR_RUNNER_IMAGE_ID` and `VIBEARR_WORKER_IMAGE_ID` values for the images
+being started. Use `docker compose down` to stop the stack and keep its volumes.
 
 App startup initializes private named credential volumes without replacing saved
 values, waits for PostgreSQL, migrates, and provisions the configured dedicated
 runner identity. It then supervises the web server and PostgreSQL import
-scheduler. The runner starts idle. Processing is disabled by default. Configuration alone never enables a live provider session.
+scheduler. Processing is disabled by default. Create an administrator only
+if you need Django admin at `/admin/`.
 
-Vibearr uses a dark palette on desktop and mobile. The sidebar links to every
-workspace, configuration and system page. Use **Menu** on small screens.
-Connections and Code Runners are still available at `/credentials/` and
-`/coding-runners/`. Bookmarks with an old appearance preference still open
-the same page.
-See the [desktop sidebar](screenshots/shared-01/projects-desktop.png) and
-[mobile navigation](screenshots/shared-01/navigation-mobile.png) with sample data.
+```sh
+docker compose run --rm app python manage.py createsuperuser
+```
 
-The UI opens to **Dashboard** at `http://127.0.0.1:7777`. It summarizes stored
+Open **Dashboard** at `http://127.0.0.1:7777/` and follow
+[Confirm GitHub discovery](../README.md#confirm-github-discovery). Use **Menu**
+for navigation on a phone. The Dashboard summarizes stored
 runner state, account readings and confirmed GitHub publications. The 24-hour,
 7-day and 30-day periods use the first saved confirmation for each upstream
 GitHub object. This is when Vibearr recorded the confirmation. GitHub may have
 accepted the write earlier. If the evidence needed to date a known PR opening is unavailable, the
 Dashboard flags the gap. Private results are available in History.
-See the [desktop Dashboard](screenshots/shared-02/dashboard-desktop.png) and
-[phone Dashboard](screenshots/shared-02/dashboard-mobile.png) with sample data.
+See the [desktop Dashboard](screenshots/shared-13/mixed-dashboard-desktop.png) and
+[phone Dashboard](screenshots/shared-13/mixed-dashboard-phone.png) with sample data.
 
 Open **Activity** to see the current attempt, its saved selection reason and
 its pinned stage connections. The eligibility panel lists profiles by priority
@@ -72,21 +76,17 @@ sync and see which GitHub writes the project permits. Open a project by name
 to edit settings, inspect effective runner settings or review its deletion.
 Follow a pending count into Queue for the task-specific reason. A runner wait
 links to **Activity** when the slot is occupied, **Code Runners** when no
-runner is enabled, and **Health** for other runner waits. Select a separate GitHub issue-import credential
-and configure runner repository and issue credentials and schedules. Manual
-issue sync queues a durable job and shows its latest result in **Queue** at
-`/queue/`. New settings use a 15-minute GitHub sync interval. Upgrades keep
-the saved interval, including 60 seconds. The scheduler wakes every five seconds
-between cycles and queues automatic imports when the interval is due and a
-monitored project is ready. It uses leases, idempotent imports and retry delays
-independently of coding execution.
+runner is enabled, and **Health** for other runner waits. Configure GitHub
+discovery independently of [Code Runners](runner-settings.md). **Sync GitHub
+now** queues a durable import and shows its result in **Queue** at `/queue/`.
+[Sync intervals and retry rules](github-work-selection.md#synchronization).
 
 Open an attempt from Queue, Activity, Findings or History to review its saved
 evidence. The return link keeps the source view's filters and page. Queue return links
 omit unusually long searches and restart at page 1. From
 Dashboard, open the contribution title to see its attempt and retained
 publication evidence. Projects, Queue and History reflow into labeled rows
-on narrow screens. See the synthetic [workspace previews](screenshots/shared-03/).
+on narrow screens.
 
 In **Projects**, choose **Private**, confirm an approved Code Runner and enable
 **Fix issues** with supported checks. In **Contribute**, leave **Open and
@@ -97,6 +97,20 @@ retention. The attempt reports when a diff is expired, withheld, oversized,
 binary or unavailable. Use the code area's scrollbars to inspect long lines.
 See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
 and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
+
+## Troubleshooting
+
+| Symptom | Where to check |
+| --- | --- |
+| Dashboard fails to load | Run `docker compose ps` and inspect `docker compose logs --tail=100 app postgres`. Check the bind address, port, PostgreSQL readiness and startup migrations. |
+| GitHub sync is skipped or fails | In **Queue**, read the last sync result. Verify **Monitored**, the workflow switches and the import connection in **Settings**. Use **Connections → Test connection** to check repository metadata. Check repository permissions and retry after any displayed provider backoff. [GitHub setup](connections.md#github) |
+| Work is queued and waiting | Follow the wait link from **Queue**. Check processing controls, schedule, project access and required model rows, then check **Activity** for allowance and **Health** for current worker evidence. [Runner settings](runner-settings.md) |
+| Provider cannot connect | Check the selected subscription's **Manage** page or test the installed model list on the saved Ollama connection. Check that the runner has preflight access and the worker has recent qualification. [Connections](connections.md) |
+| Interrupted attempt or uncertain GitHub publication | Open the saved attempt from **Activity** or **History** and reconcile the original operation before retrying. [Runner recovery](runner-recovery.md) |
+
+Use **System → Logs** for redacted application events such as discovery
+failures. Runner process output is available separately through Docker.
+[Log contents and retention](system-logs.md).
 
 ## Subscription login
 
@@ -201,19 +215,19 @@ reported without starting an Ollama service or downloading anything.
 ## Qualification and readiness
 
 Drain active work before qualification. Start a fixed non-model witness, interrupt
-the worker container, then qualify its new boot without making model calls:
+the worker container, then qualify its new boot without making model calls.
 
 ```sh
 export VIBEARR_RUNNER_IMAGE_ID=$(docker inspect "$(docker compose ps -q runner)" --format '{{.Image}}')
 export VIBEARR_WORKER_IMAGE_ID=$(docker inspect "$(docker compose ps -q worker)" --format '{{.Image}}')
+docker compose exec -T worker python -I -m vibearr_executor.compact_worker restart-witness
+docker compose kill -s SIGKILL worker
+docker compose up -d --wait worker runner
 qualification_project=$(docker inspect "$(docker compose ps -q runner)" --format '{{index .Config.Labels "com.docker.compose.project"}}')
 runner_probe_ip=$(docker inspect "$(docker compose ps -q runner)" --format "{{(index .NetworkSettings.Networks \"${qualification_project}_worker-control\").IPAddress}}")
 app_probe_ip=$(docker inspect "$(docker compose ps -q app)" --format "{{(index .NetworkSettings.Networks \"${qualification_project}_runner-api\").IPAddress}}")
 postgres_probe_ip=$(docker inspect "$(docker compose ps -q postgres)" --format "{{(index .NetworkSettings.Networks \"${qualification_project}_database\").IPAddress}}")
 qualification_targets="{\"runner\":\"$runner_probe_ip\",\"app\":\"$app_probe_ip\",\"postgres\":\"$postgres_probe_ip\"}"
-docker compose exec -T worker python -I -m vibearr_executor.compact_worker restart-witness
-docker compose kill -s SIGKILL worker
-docker compose up -d --wait worker runner
 docker compose exec -T -e "VIBEARR_QUALIFICATION_TARGETS=$qualification_targets" worker python -I -m vibearr_executor.compact_worker qualify
 docker compose exec -T worker python -I -m vibearr_executor.compact_worker qualify-roles
 ```
@@ -293,11 +307,13 @@ becomes **Monitored** and **Fix issues**, both carrying its previous value.
 On upgrade from the baseline, PR reviews, analysis and their optional GitHub
 posting switches start off.
 
-The shared-runner upgrade disables profile processing. It retains saved
-schedules, existing assignments, grants and approvals. **Tasks per turn**
-starts blank, which allows unlimited work while a profile is eligible. Review
-priority and choose turn sizes before resuming. A lone previously assigned
-profile starts first in the list. Unassigned and disabled profiles stay dormant.
+The shared-runner upgrade disables profile processing and keeps saved
+schedules, sync interval and existing assignments. It transfers unambiguous
+grants and project approvals. Resolve any ambiguous budget selection or project
+access in the UI. **Tasks per turn** starts blank. The former cap of one task
+per window can become continuous work throughout an open window. Review priority
+and set turn sizes before resuming. A lone assigned profile starts first.
+Unassigned and disabled profiles stay dormant.
 
 If legacy profiles are assigned to several identities, review each affected
 profile. Reconcile pending work with the original controller before retiring
@@ -305,7 +321,7 @@ its identity. When only the intended enrolled Docker identity is enabled, an
 operator can explicitly assign an existing disabled profile to it.
 
 ```sh
-docker compose run --rm app python manage.py provision_runner <enrolled-name> --assign-profile <profile-id>
+docker compose run --rm app python manage.py provision_runner ENROLLED_NAME --assign-profile PROFILE_ID
 ```
 
 This keeps the profile disabled and leaves historical evidence and its original
@@ -331,12 +347,15 @@ The backup job requires the explicit flag, no running app/runner/worker services
 and no active database runs. PostgreSQL remains running for its logical dump.
 The snapshot binds database fingerprints, the current private-volume recipe,
 encrypted connections, keys, journals, receipts and subscription login state with
-hashes, ownership and permissions. Treat backups as credentials. A backup never
-restarts processing.
+hashes, ownership and permissions. Treat backups as credentials. Record the
+reported backup UUID and volume. Verify the backup by [restoring into a
+separate project](#restore-into-a-separate-project) with processing disabled.
 
-Build reviewed images with `bash run.sh --build`. While still drained, disable
-or pause previously enabled configurations in **Configuration → Code Runners**,
-verify recovery, and qualify the actual worker boot. Clearing the drain can
+After verifying the separate restore, return to the original installation's
+checkout and deployment environment in a separate shell. Build reviewed images
+with `bash run.sh --build`. While still drained, disable or pause previously
+enabled configurations in **Configuration → Code Runners**, verify recovery,
+and qualify the actual worker boot. Clearing the drain can
 immediately reopen claims under saved runner settings. A changed runtime invalidates
 prior execution evidence. See [qualification and readiness](#qualification-and-readiness).
 
@@ -365,18 +384,36 @@ or affect unrelated installations or external Ollama servers.
 
 ## Restore into a separate project
 
-Use a new `COMPOSE_PROJECT_NAME` and the same new `VIBEARR_DATA_PROJECT`, retaining
-the database/user names from the snapshot. Set `VIBEARR_RESTORE_BACKUP_VOLUME` to
-the original source backup volume and `VIBEARR_RUNNER_NAME` to a new identity name.
-All target volumes must be empty; source backups are mounted read-only.
-
-With those values exported in the operator shell or deployment configuration:
+Use a separate operator shell and the checkout matching the snapshot. Choose a
+fresh Compose project name, data project name, runner identity and unused loopback
+port. All target volumes must be empty. Export distinct image names so builds with
+the snapshot's code use tags reserved for the restore. Export
+`VIBEARR_RESTORE_BACKUP_VOLUME` in this shell because `operations.sh` reads it
+directly. Use the original backup volume name and the database/user names from
+the snapshot in place of the placeholders below.
 
 ```sh
-bash deploy/docker/operations.sh restore-files BACKUP_UUID
-bash deploy/docker/operations.sh restore-database BACKUP_UUID
+export COMPOSE_DISABLE_ENV_FILE=1
+export COMPOSE_PROJECT_NAME=vibearr-restore-drill VIBEARR_DATA_PROJECT=vibearr-restore-drill
+export VIBEARR_RUNNER_NAME=vibearr-restore-drill-runner
+export VIBEARR_BIND=127.0.0.1 PORT=17777
+export VIBEARR_POSTGRES_DB=SNAPSHOT_DATABASE VIBEARR_POSTGRES_USER=SNAPSHOT_DATABASE_USER
+export VIBEARR_RESTORE_BACKUP_VOLUME=ORIGINAL_BACKUP_VOLUME
+export VIBEARR_APP_IMAGE="$COMPOSE_PROJECT_NAME-app:restore"
+export VIBEARR_RUNNER_IMAGE="$COMPOSE_PROJECT_NAME-runner:restore"
+export VIBEARR_WORKER_BASE_IMAGE="$COMPOSE_PROJECT_NAME-worker-base:restore"
+export VIBEARR_WORKER_IMAGE="$COMPOSE_PROJECT_NAME-worker:restore"
+export VIBEARR_BACKUP_IMAGE="$COMPOSE_PROJECT_NAME-backup:restore"
+```
+
+Build the matching app image and restore the files, database and fresh authorities
+before starting the application, runner or worker. The archive mounts read-only.
+
+```sh
+docker compose build app &&
+bash deploy/docker/operations.sh restore-files BACKUP_UUID &&
+bash deploy/docker/operations.sh restore-database BACKUP_UUID &&
 bash deploy/docker/operations.sh restore-bootstrap BACKUP_UUID
-bash run.sh --build
 ```
 
 File restoration validates the complete archive before extracting. Database
@@ -385,10 +422,24 @@ identities and processing. Explicit restored bootstrap archives old controller
 state, preserves history, and creates fresh runner authority. It also archives the
 restored worker's control state and rotates both control and mediation tokens
 before the worker can start. Retired tokens and old qualification reports stay in
-private restore history. The new worker needs a forced-restart witness, boundary
-and role/browser qualification; the runner needs account/delivery acceptance
-before it can process work. Keep
-source backups and rollback state until this separate restoration is verified.
+private restore history.
+
+Review the restore results and confirm the target before any startup. App startup
+can resume GitHub discovery using restored settings even when runner processing is
+disabled. For a rehearsal, set the restore project's `app-egress` and
+`runner-egress` networks to internal in a Compose override and use only isolated
+fixtures for external services. Start only when you intend to run the restored
+stack in that environment.
+
+```sh
+bash run.sh --build
+```
+
+The new worker needs a forced-restart witness and boundary and role/browser
+qualification. The runner needs account and delivery acceptance before processing
+work. Keep source backups and rollback state until the separate restoration is
+verified. To rehearse migrations, follow the [upgrade procedure](#drain-backup-and-upgrade)
+in the isolated restore project.
 
 ## Browser and artifacts
 

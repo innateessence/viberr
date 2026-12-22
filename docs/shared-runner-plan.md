@@ -1,9 +1,9 @@
 # Vibearr · One runner, multiple accounts
 
-**Proposed roadmap for the next release.** This is a design and implementation
-brief for Sol. All work below is pending. The [product overview](product-overview.md)
-and [release status](plan-status.md) describe today's application. The
-[first 16 MRs](project-monitoring-plan.md) remain a separate, completed engineering roadmap.
+This plan records the original shared runner design and acceptance scenarios.
+See the [product overview](product-overview.md) for implemented behavior and
+[current status](plan-status.md) for rollout and release evidence. The
+[first 16 MRs](project-monitoring-plan.md) are the earlier engineering roadmap.
 
 The goal is to add a GitHub project, see exactly what Vibearr can do with it,
 and leave it working within the accounts, hours and permissions you chose.
@@ -534,7 +534,7 @@ only after final approval and merge. Track final deployment separately.
 
 For this development effort, check available five-hour, weekly and explicit
 goal allowances before each MR or additional agent, after substantial reviews
-and periodically during work. If any shows **35% remaining or less**, stop
+and periodically during work. If any shows **32% remaining or less**, stop
 new work, safely pause agents, save progress and report the blocker. Wait for
 the owner to resume. Disclose unavailable readings. Context space and
 Vibearr's runtime budgets are separate from this reserve.

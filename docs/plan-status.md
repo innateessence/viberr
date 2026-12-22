@@ -7,12 +7,17 @@ scheduled Python analysis. Reviews and analysis save private reports and offer
 separate, default-off GitHub posting options. A human performs every PR merge.
 [Runtime architecture](architecture.md), [product overview](product-overview.md).
 
-Engineering qualification requires current Docker reports bound to the source,
-images and worker boot. Retain the generated evidence with the revision and
-installation that produced it. The tracker records MR checks and reviews as they
-finish. The MR 16 criteria cover the Projects overview and a ten-project exercise.
-[Docker checks](docker-operations.md#development-and-ci),
-[implementation progress](implementation-progress.md), [MR roadmap](project-monitoring-plan.md).
+The shared runner supports priority and turn order across profiles, workflow
+model and account selection, independent review, and connection-level allowances.
+Dashboard, Activity and Health show recorded contributions and dispatch
+diagnostics. See the [shared runner tracker](shared-runner-progress.md) for its
+engineering evidence and the [original implementation tracker](implementation-progress.md)
+for earlier evidence. The original roadmap's MR 16 criteria include the Projects
+overview and a ten-project exercise.
+
+Engineering qualification requires Docker reports bound to the exact source,
+images and worker boot. Keep the generated evidence with the revision and
+installation that produced it. [Docker checks](docker-operations.md#development-and-ci).
 
 Live acceptance remains pending. Processing defaults to disabled. Keep it disabled
 until the actual worker boot and selected provider, account and model pass acceptance.
@@ -21,8 +26,8 @@ with verified human merges, and designated-repository demonstrations of fork
 delivery, private and authorized GitHub reviews, and verified issue filing.
 [Release contract](vibearr-mvp.md), [read-only acceptance observer](factory-acceptance.md).
 
-## Next roadmap
+## Design and acceptance plans
 
-The [shared runner and interface plan](shared-runner-plan.md) covers the proposed
-Dashboard, browser-managed connections, per-task models and priority selection on
-one runner. Its mockups and acceptance scenarios describe future work.
+The [shared runner plan](shared-runner-plan.md) retains the design mockups and
+acceptance scenarios from that rollout. The [original roadmap](project-monitoring-plan.md)
+retains the earlier workflow milestones.

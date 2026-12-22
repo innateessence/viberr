@@ -9,10 +9,11 @@ setup, coding and reviewer roles, validation and disposable test database,
 application and browser processes.
 
 Issue fixes, incoming PR reviews and project analysis share the same queue and
-single active task slot. The app builds Projects from saved discovery, queue and
-run records. Private PR reviews and analysis use pinned, read-only source. The
-trusted runner handles eligible GitHub posts when the project authorizes them,
-using publication credentials selected separately from discovery and source reads.
+single active task slot. The app builds Dashboard and Projects from saved
+discovery, queue and run records. Private PR reviews and analysis use pinned,
+read-only source. The trusted runner handles eligible GitHub posts when the
+project authorizes them, using publication credentials selected separately from
+discovery and source reads.
 [Runner credential boundary](runner-credentials.md).
 
 Project discovery follows monitoring and workflow switches. A claim additionally
@@ -27,8 +28,8 @@ schedule, worker qualification and allowance for all accounts the item needs.
 An eligible subscription in weekly drain takes precedence for that item.
 PostgreSQL commits the claim and ordinary or drain turn together. A new claim
 pins the profile, connection versions, role models and GitHub read purpose
-across reordering and restart. Pending
-or uncertain authentication holds the active slot until the runner can verify
+across reordering and restart. Pending or uncertain authentication holds the
+active slot until the runner can verify
 its disposition. The runner rechecks the exact item, profile, grant and
 schedule before starting or resuming an authentication probe. The app checks
 the pinned source recipient before protected actions.

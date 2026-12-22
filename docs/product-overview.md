@@ -10,7 +10,8 @@ Vibearr can work independently within each project's configured permissions.
 ## Three workflows per project
 
 Choose any combination on the project editor, then turn on **Monitored** to
-enable discovery. New projects start in **Observe** with all switches off. **Pause**
+enable discovery. New projects start in **Observe** with monitoring and all
+three workflows off. **Pause**
 stops discovery and new automatic claims, and the runner checks the pause
 during active work. **Resume** keeps your workflow and publication choices.
 Manual submissions can be queued while monitoring is off. An approved managed
@@ -26,7 +27,7 @@ Select and confirm the allowed runners in **Projects**. The editor shows which
 accounts can receive source and where approved GitHub writes can go. A changed
 runner identity, model account, Ollama connection or GitHub source credential
 requires fresh confirmation. Private fixes need approved source access and
-supported checks. Enable **Open and maintain Vibearr PRs** in Contribute to
+supported checks. Enable **Open and maintain Vibearr pull requests** in Contribute to
 allow future fixes to open PRs through an approved publication connection.
 
 | Workflow | Watches | Produces |
@@ -130,12 +131,13 @@ issues and posting outcomes.
 
 The three workflows share one active task slot. High-priority work goes first.
 Within each priority, verified PR follow-ups go first, then projects take turns
-starting with the least recently claimed. Schedules and token budgets govern new
-prompts. New prompts wait at either applicable reserve or when usage readings are
-unavailable. Optional weekly draining lowers an account’s weekly reserve before
-its reset and keeps the 5-hour reserve in force. An active prompt can finish
-within its existing controls and deadline. [Runner settings](runner-settings.md).
+starting with the least recently claimed. For each task, the runner considers
+eligible profiles by priority and any configured turns. A profile can select a
+different account and model for each workflow. Schedules and subscription budgets
+govern new prompts. An eligible draining subscription takes priority for that
+task and keeps its five-hour reserve in force. [Runner settings](runner-settings.md).
 
 Start with one project and keep processing disabled until the worker boot and
-selected provider, account and model pass acceptance. See the [setup guide](../README.md#configure-work),
-[MR roadmap](project-monitoring-plan.md) and [release status](plan-status.md).
+selected provider, account and model pass acceptance. See the
+[discovery quickstart](../README.md#confirm-github-discovery) and
+[release status](plan-status.md).

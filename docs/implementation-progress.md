@@ -1,5 +1,9 @@
 # Vibearr implementation progress
 
+This is the record of the original 16-MR roadmap. Its UI previews and qualification
+reports are historical evidence. See [current status](plan-status.md) for the
+shared runner rollout and release requirements.
+
 See the [MR roadmap](project-monitoring-plan.md) for scope and acceptance
 criteria. Each branch builds on the previous reviewed branch. Done means
 the engineering checks and both reviews passed. Humans merge the branches.

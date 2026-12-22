@@ -9,7 +9,7 @@
 {% block content %}
 <div class="settings-layout"><nav class="section-nav" aria-label="Schedule sections"><a href="#processing">Schedule</a><a href="#assigned">Code runners</a></nav><div class="settings-content">
   <section class="panel composer" id="processing"><h2>Processing schedule</h2>
-    <p class="field-hint schedule-intro">Changes apply to every assigned code runner at its next schedule check. Task limits, pause controls and usage reserves remain on each runner.</p>
+    <p class="field-hint schedule-intro">Changes apply to every assigned code runner at its next schedule check.</p>
     {% if form_unavailable %}<p role="status">{{ form_unavailable }}</p>{% else %}
     <form method="post" class="settings-fields" data-schedule-form>{% csrf_token %}{{ form.non_field_errors }}
       {% include "runner_control/_field.html" with field=form.name %}
