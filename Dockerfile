@@ -32,6 +32,19 @@ COPY deploy/docker/install_agents.py /opt/install_agents.py
 RUN python /opt/install_agents.py
 RUN codex --version && claude --version && opencode --version
 
+FROM python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c AS geminicli-qualification
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1 AGY_CLI_DISABLE_AUTO_UPDATE=true
+WORKDIR /opt/geminicli
+COPY deploy/docker/install_agents.py deploy/docker/install_geminicli.py deploy/docker/
+RUN python -m deploy.docker.install_geminicli install
+COPY deploy/docker/geminicli_qualification.py /opt/geminicli_qualification.py
+COPY vibearr_executor/__init__.py vibearr_executor/artifacts.py vibearr_executor/contracts.py \
+    vibearr_executor/geminicli_task.py vibearr_executor/private_review_task.py vibearr_executor/
+USER 10001:10001
+RUN --network=none python -m deploy.docker.install_geminicli verify
+WORKDIR /tmp
+ENTRYPOINT ["python", "-I", "/opt/geminicli_qualification.py"]
+
 FROM tools-base AS worker-base
 LABEL io.vibearr.role="worker-base"
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-15 iptables procps \

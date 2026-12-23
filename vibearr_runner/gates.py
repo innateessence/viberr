@@ -13,7 +13,7 @@ from .journal import Journal, JournalError
 
 
 AccountKey = tuple[str, int | None]
-SUBSCRIPTION_BACKENDS = {"codex", "claude"}
+SUBSCRIPTION_BACKENDS = {"codex", "claude", "geminicli"}
 DEFAULT_USAGE_MAX_AGE_SECONDS = 300
 MAX_GATE_REPORT_BYTES = 65536
 MAX_GATE_REPORT_READINGS = 128
@@ -422,7 +422,10 @@ class GateEvaluator:
             stamp(next_check) or "",
             controls.get("reserve_enabled", False)
             or budget is not None
-            or any(row.get("token_budget") is not None for row in readings),
+            or any(
+                row.get("token_budget") is not None or row["backend"] == "geminicli"
+                for row in readings
+            ),
             controls.get("minimum_remaining_usage_percent", 0),
             tuple(readings),
             started,
@@ -532,6 +535,21 @@ class GateEvaluator:
             report["status"] = "unverified"
             return "usage_unverified"
         budget = report["token_budget"]
+        weekly_only = account["backend"] == "geminicli"
+        if weekly_only and budget is not None:
+            weekly_reserve = budget.get("weekly_remaining_percent")
+            five_hour_reserve = budget.get("five_hour_remaining_percent")
+            configured_drain = budget.get("drain_at_hours", 0)
+            if (
+                type(weekly_reserve) is not int
+                or not 0 <= weekly_reserve <= 100
+                or type(five_hour_reserve) is not int
+                or five_hour_reserve != 0
+                or type(configured_drain) is not int
+                or configured_drain != 0
+            ):
+                report["status"] = "conflict"
+                return "usage_conflict"
         candidate = self.adapters.get(account_key(account))
         if getattr(candidate, "bind", None) is None:
             return "usage_missing" if fixed is None else "usage_selection_changed"
@@ -549,19 +567,28 @@ class GateEvaluator:
         if fixed is not None and fixed.get("subscription_key") != history_key:
             report["status"] = "disconnected"
             return "usage_selection_changed"
-        previous = self._fold_drain_history(history, history_key, account, binding)
-        hours = drain_hours(budget)
+        previous = (
+            None
+            if weekly_only
+            else self._fold_drain_history(history, history_key, account, binding)
+        )
+        hours = 0 if weekly_only else drain_hours(budget)
         target = budget.get("drain_remaining_percent", 0) if budget else 0
+        required_windows = ("weekly",) if weekly_only else ("weekly", "five_hour")
         thresholds = {
             window: budget[f"{window}_remaining_percent"] if budget else 0
-            for window in ("weekly", "five_hour")
+            for window in required_windows
         }
         try:
             if history_key not in usage:
                 usage[history_key] = adapter.read_usage(account, now, binding=binding)
+            reading = usage[history_key]
+            if weekly_only and reading.supported and len(reading.windows) > 1:
+                report["status"] = "invalid"
+                return "usage_invalid"
             valid = self._reading(
                 report,
-                usage[history_key],
+                reading,
                 utc(self.clock()),
                 0,
                 thresholds,
@@ -580,7 +607,7 @@ class GateEvaluator:
                     history[history_key] = current
         return (
             f"usage_{report['status']}"
-            if budget is not None and report["status"] != "ready"
+            if (weekly_only or budget is not None) and report["status"] != "ready"
             else None
         )
 
@@ -649,6 +676,12 @@ class GateEvaluator:
                 "status": "missing",
                 "windows": [],
             }
+            if key[0] == "geminicli":
+                # Legacy configurations do not bind a verified subscription account.
+                report["status"] = "unsupported"
+                reports.append(report)
+                reasons.append("usage_unsupported")
+                continue
             adapter = self.adapters.get(key)
             if adapter is None:
                 reports.append(report)
