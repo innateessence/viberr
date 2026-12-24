@@ -468,15 +468,28 @@ class FactoryNativeAdapter:
         if not receipt_passed(receipt):
             raise NativeSessionError("Factory native receipt did not pass.")
         outcome = self.adapter.outcome(session, source)
-        parser, transcript = self.adapter.read_events(session)
-        del parser
-        structured = parse_role_result(session.adapter, transcript)
+        if session.adapter == "geminicli":
+            payload = outcome.get("role_result")
+            if self.role != "reviewer-code" or not isinstance(payload, dict):
+                raise NativeSessionError(
+                    "GeminiCLI requires a validated private PR review."
+                )
+        else:
+            _, transcript = self.adapter.read_events(session)
+            structured = parse_role_result(session.adapter, transcript)
+            if (
+                outcome.get("session_id") != structured["session_id"]
+                or structured["log_digest"] != receipt["log_digest"]
+            ):
+                raise NativeSessionError(
+                    "Factory role result differs from its protected transcript."
+                )
+            payload = structured["payload"]
         if (
             outcome.get("successful") is not True
-            or outcome.get("session_id") != structured["session_id"]
+            or outcome.get("log_digest") != receipt["log_digest"]
             or outcome.get("agent_version") != session.agent_version
             or canonical(outcome.get("result")) != canonical(observed["result"])
-            or structured["log_digest"] != receipt["log_digest"]
             or hashlib.sha256(source).hexdigest() != session.manifest["source_digest"]
         ):
             raise NativeSessionError(
@@ -491,7 +504,7 @@ class FactoryNativeAdapter:
             )
         if source_access(self.role) == "read_only" and outcome["source"] != source:
             raise NativeSessionError("Read-only factory role changed candidate source.")
-        return {**outcome, "role": self.role, "role_result": structured["payload"]}
+        return {**outcome, "role": self.role, "role_result": payload}
 
 
 def executable_probe(provider, *, directory=Path("/usr/local/bin"), timeout=15):

@@ -28,6 +28,9 @@ delivery, private and authorized GitHub reviews, and verified issue filing.
 
 ## Design and acceptance plans
 
+The [GeminiCLI plan](geminicli-plan.md) proposes Google AI Plus support,
+starting with private pull request reviews. This provider is not yet available.
+
 The [shared runner plan](shared-runner-plan.md) retains the design mockups and
 acceptance scenarios from that rollout. The [original roadmap](project-monitoring-plan.md)
 retains the earlier workflow milestones.

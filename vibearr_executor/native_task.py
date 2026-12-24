@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from .geminicli_task import UNAVAILABLE as GEMINICLI_UNAVAILABLE
 from .integrated_profiles import VERSIONS
 from .managed_login import install_login
 from .private_review_task import private_stdin, private_workflow
@@ -70,6 +71,8 @@ def codex_configuration(home, private_review):
 
 
 def command(provider, model, home, *, factory_role=None, private_review=False):
+    if provider == "geminicli":
+        raise ValueError(GEMINICLI_UNAVAILABLE)
     if provider == "codex":
         approval = ["--ask-for-approval", "never"] if private_review else []
         sandbox = (
@@ -126,8 +129,15 @@ def private_invocation(provider, model, home, context, source):
 def main():
     context_path = Path(os.environ["VIBEARR_CONTEXT"])
     context = json.loads(context_path.read_bytes())
+    provider = context["adapter"]
+    if provider == "geminicli":
+        print(
+            json.dumps({"type": "error", "error": GEMINICLI_UNAVAILABLE}),
+            file=sys.stderr,
+        )
+        return 1
     workflow = private_workflow(context, os.environ.get("VIBEARR_FACTORY_ROLE"))
-    provider, model = context["adapter"], context["model"]
+    model = context["model"]
     if (
         provider not in VERSIONS
         or not isinstance(model, str)

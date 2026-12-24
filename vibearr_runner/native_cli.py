@@ -9,6 +9,10 @@ from vibearr_executor.contracts import Manifest, Profile, canonical, digest
 from vibearr_executor import SLOT_QUALIFICATION_VERSION
 from vibearr_executor.compact_profiles import RUNTIME
 from vibearr_executor.integrated_profiles import VERSIONS
+from vibearr_executor.private_review_task import (
+    REVIEW_PROMPT,
+    ROLE as PRIVATE_REVIEW_ROLE,
+)
 
 from .native_codex import (
     AUTH_PROMPT,
@@ -20,11 +24,12 @@ from .native_sessions import NativeSession, NativeSessionError
 from .policy import ExecutionPolicy
 from .opencode_connection import valid_backend_model
 from .native_claude import consume_claude
+from .native_geminicli import GeminiEvents
 
 
 class NativeEvents(CodexEvents):
     def __init__(self, provider):
-        if provider not in VERSIONS:
+        if provider not in VERSIONS or provider == "geminicli":
             raise NativeSessionError("Unsupported native CLI.")
         super().__init__()
         self.provider = provider
@@ -120,7 +125,8 @@ class NativeCLIAdapter:
             )
         receipt = result.get("result")
         if receipt and (
-            receipt.get("run_id") != session.manifest["run_id"]
+            not isinstance(receipt, dict)
+            or receipt.get("run_id") != session.manifest["run_id"]
             or receipt.get("operation_id") != session.manifest["operation_id"]
         ):
             raise NativeSessionError("Native execution receipt belongs to another run.")
@@ -258,6 +264,20 @@ class NativeCLIAdapter:
         factory_role=None,
         browser_capture=None,
     ):
+        if self.provider == "geminicli" and not (
+            browser_capture is None
+            and (
+                (factory_role == PRIVATE_REVIEW_ROLE and prompt == REVIEW_PROMPT)
+                or (
+                    factory_role is None
+                    and prompt == AUTH_PROMPT
+                    and source == auth_source()
+                )
+            )
+        ):
+            raise NativeSessionError(
+                "GeminiCLI supports only the fixed login probe and private PR reviews."
+            )
         if not valid_backend_model(self.provider, model):
             raise NativeSessionError(
                 "Select a native CLI model identifier without URLs or arguments."
@@ -338,9 +358,12 @@ class NativeCLIAdapter:
         while len(content) <= MAX_OUTPUT:
             chunk = self.client.logs(operation, len(content), 65536)
             if not chunk:
+                logs = bytes(content)
+                if self.provider == "geminicli":
+                    return GeminiEvents(session.account["model"], logs), logs
                 parser = NativeEvents(self.provider)
-                parser.feed(bytes(content), final=True)
-                return parser, bytes(content)
+                parser.feed(logs, final=True)
+                return parser, logs
             content.extend(chunk)
         raise NativeSessionError("Native CLI output exceeds its bound.")
 
@@ -358,6 +381,8 @@ class NativeCLIAdapter:
                 "Native outcome is still active or uncertain; reconcile the same operation."
             )
         result = state.get("result", {})
+        if not isinstance(result, dict):
+            raise NativeSessionError("Native execution receipt has an invalid result.")
         parser, logs = self.read_events(session)
         success = (
             type(result.get("exit_code")) is int
@@ -373,9 +398,26 @@ class NativeCLIAdapter:
             raise NativeSessionError(
                 "Native event log does not match its protected receipt."
             )
+        private_report = None
+        if self.provider == "geminicli":
+            success = self._geminicli_receipt(session, state, logs) and success
+            if success:
+                private_report = self._geminicli_result(session, source, parser)
         inventory, exported = self.client.export(
             session.manifest["operation_id"], source
         )
+        if (
+            self.provider == "geminicli"
+            and success
+            and (
+                exported != source
+                or inventory != result.get("artifact")
+                or inventory.get("source_digest") != digest(source)
+            )
+        ):
+            raise NativeSessionError(
+                "GeminiCLI read-only source differs from its protected export."
+            )
         return {
             "successful": bool(success),
             "session_id": parser.session_id,
@@ -388,7 +430,54 @@ class NativeCLIAdapter:
             "source": exported,
             "events": parser.events,
             "log_digest": result["log_digest"],
+            **({"role_result": private_report} if private_report is not None else {}),
         }
+
+    def _geminicli_receipt(self, session, state, logs):
+        from .native_contract import (
+            NativeContractError,
+            receipt_passed,
+            receipt_summary,
+        )
+
+        try:
+            receipt = receipt_summary(state)
+        except NativeContractError:
+            raise NativeSessionError(
+                "GeminiCLI execution receipt is invalid."
+            ) from None
+        result = state["result"]
+        if (
+            receipt["execution_identity"] != session.execution_identity
+            or receipt["run_id"] != session.manifest["run_id"]
+            or type(result.get("log_bytes")) is not int
+            or result["log_bytes"] != len(logs)
+        ):
+            raise NativeSessionError(
+                "GeminiCLI execution receipt differs from its prepared session or event log."
+            )
+        return receipt_passed(receipt) and all(
+            result.get(flag) is False
+            for flag in ("timed_out", "canceled", "log_truncated")
+        )
+
+    def _geminicli_result(self, session, source, parser):
+        expected = session.manifest["context_digest"]
+        probe = self.context(session.account, AUTH_PROMPT, session.auth_kind)
+        if expected == digest(canonical(probe)) and source == auth_source():
+            parser.validate_greeting()
+            return None
+        review = self.context(
+            session.account,
+            REVIEW_PROMPT,
+            session.auth_kind,
+            factory_role=PRIVATE_REVIEW_ROLE,
+        )
+        if expected != digest(canonical(review)):
+            raise NativeSessionError(
+                "GeminiCLI outcome differs from its fixed probe or private review context."
+            )
+        return parser.review_report(source)
 
     def failure_reason(self, session):
         return (
