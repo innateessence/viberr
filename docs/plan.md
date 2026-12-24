@@ -1,8 +1,8 @@
 # Viberr project plan
 
-**Start with item 3, worker restart recovery.** Ten implementation MRs cover
-items 2–11. The numbers identify the original review findings. The table gives
-the suggested build order.
+**Start with item 3, worker restart recovery.** Eleven implementation MRs cover
+review items 2–11 and the worker memory setting (item 15). The table gives the
+suggested build order. Items 12–14 remain separate live checks.
 
 - [Hardening work](#hardening-work) covers the current engineering scope.
 - [GeminiCLI pilot](#geminicli-pilot) remains blocked on provider evidence.
@@ -12,7 +12,7 @@ the suggested build order.
 
 Operator sign-in (item 1) remains outside this batch. Use a trusted private
 network or authenticated proxy for the [operator UI](../README.md#start-with-docker).
-Keep ordinary processing disabled. The ten MRs do not authorize deployment,
+Keep ordinary processing disabled. These MRs do not authorize deployment,
 provider sign-in, paid model calls or live GitHub delivery tests.
 
 ## Hardening work
@@ -26,6 +26,7 @@ when opened and record any blocker or merge commit in the same row.
 | --- | --- | --- | --- | --- |
 | 3 | [Recover after a worker restart](#worker-restart-recovery) | `fix/03-worker-recovery` | — | Planned |
 | 2 | [Retire finished connection records](#connection-retention) | `fix/02-connection-retention` | 3 | Planned |
+| 15 | [Make worker memory configurable](#worker-memory-limit) | `feat/15-worker-memory` | — | Planned |
 | 4 | [Upgrade Django](#django-upgrade) | `upgrade/04-django-lts` | — | Planned |
 | 8 | [Keep the UI available during scheduler failures](#scheduler-resilience) | `fix/08-scheduler-resilience` | 4 | Planned |
 | 11 | [Explain blocked work in Health](#health-and-diagnostics) | `feat/11-health-diagnostics` | 2, 3, 8 | Planned |
@@ -105,6 +106,28 @@ does not recover capacity. One task can create several records.
   Eligible history frees capacity for both setup and agent operations after a
   restart. With no eligible records, admission stays blocked, existing work can
   finish and an unsuccessful admission leaves no stray login lock.
+
+### Worker memory limit
+
+**Item 15.** Raise the worker container's default memory ceiling from 4 GiB
+to **8 GiB**. Use a single operator setting, `VIBERR_WORKER_MEMORY_LIMIT`.
+Document `8g` in `.env.example`. At a separately approved rollout, set
+`VIBERR_WORKER_MEMORY_LIMIT=32g` in this installation's untracked `.env` only.
+
+- Use the same value for the worker's `mem_limit` and `memswap_limit` in
+  [Compose](../docker-compose.yml). Keep the other services, CPU, PID and
+  workspace limits unchanged. Preserve any stricter per-task policies.
+- Use the configured ceiling consistently in registered worker profiles,
+  [slot checks](../viberr_executor/slot_safety.py), [deployment audits](../deploy/docker/audit.py)
+  and [qualification evidence](../viberr_runner/compact_evidence.py). Reject
+  invalid, unlimited or mismatched values. Task input cannot change the ceiling.
+- **Pass when** disposable tests verify the unset default and the 32 GiB
+  override against rendered Compose settings, Docker inspection and the worker
+  cgroup. Test a mismatched limit and stale proof. Keep CI independent of the
+  local override and run memory pressure tests only with sufficient host capacity.
+- **Rollout and rollback.** Check available memory, drain, recreate the worker
+  and requalify the new boot. Verify the effective 32 GiB limit. To return to
+  8 GiB, remove the override and repeat the same procedure.
 
 ### Django upgrade
 
@@ -217,7 +240,7 @@ must occur at most once.
 **Blocked.** The first target is one private incoming PR review using a personal
 Google AI Plus account within its included weekly allowance. GeminiCLI is
 unavailable for saved connections and native execution. This pilot is separate
-from the ten hardening MRs. Existing profiles and grants must stay unchanged.
+from the hardening MRs. Existing profiles and grants must stay unchanged.
 
 [MR 221](https://github.com/innateessence/viberr/pull/221) added offline checks
 for the pinned Antigravity CLI 1.6.3, weekly quota parsing, reserve gates and
@@ -302,7 +325,7 @@ images and a verified pre-upgrade backup if schema rollback is necessary.
 ## Release acceptance
 
 **Live acceptance remains pending.** The following checks apply independently
-of the ten MRs. A working login or a passing CI run cannot qualify live work.
+of the hardening MRs. A working login or a passing CI run cannot qualify live work.
 
 ### Engineering evidence
 

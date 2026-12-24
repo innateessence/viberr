@@ -85,7 +85,7 @@ outcomes. [Troubleshooting](docs/docker-operations.md#troubleshooting),
 
 ## Operate and develop
 
-- The [project plan](docs/plan.md) tracks the ten hardening MRs, GeminiCLI
+- The [project plan](docs/plan.md) tracks the hardening MRs, GeminiCLI
   readiness and the remaining release checks.
 - [Docker operations](docs/docker-operations.md) covers provider sign-in,
   builds, maintenance drain, backups, upgrades and restoration.
