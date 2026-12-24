@@ -7,10 +7,13 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from .artifacts import pack
-from .contracts import Conflict, Limits, Profile, Rejected, digest
+from .contracts import Conflict, Profile, Rejected, canonical, digest
 from .local_services import browser_profile
+from .runtime import durable
+from .slot_qualification import check_restart
 from .slots import SlotRuntime
 from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
+from .worker_resources import worker_limits
 
 
 class SlotManifestTests(unittest.TestCase):
@@ -23,7 +26,7 @@ class SlotManifestTests(unittest.TestCase):
             "sha256:" + "a" * 64,
             "validation",
             ("/trusted/check",),
-            Limits(2, 4096, 128, 2048),
+            worker_limits(),
         )
         with (
             patch("viberr_executor.slots.terminate_children"),
@@ -216,6 +219,36 @@ class SlotManifestTests(unittest.TestCase):
         self.addCleanup(later.close)
         self.assertEqual(later.status(self.manifest["operation_id"]), receipt)
         self.assertNotEqual(receipt["result"]["reconciled_boot"], later.boot)
+
+    def test_restart_witness_cannot_qualify_a_different_memory_ceiling(self):
+        operation = self.manifest["operation_id"]
+        self.runtime.prepare(self.manifest)
+        record = self.runtime.record(operation)
+        record["state"] = "running"
+        self.runtime.save(record)
+        durable(
+            self.runtime.directory / "restart-witness.json",
+            canonical(
+                {
+                    "operation_id": operation,
+                    "worker_boot": self.runtime.boot,
+                    "instance_id": self.runtime.instance,
+                }
+            ),
+        )
+        self.runtime.close()
+        memory_mb = 8192 if self.profile.limits.memory_mb == 32768 else 32768
+        upgraded = replace(
+            self.profile, limits=replace(self.profile.limits, memory_mb=memory_mb)
+        )
+        with (
+            patch("viberr_executor.slots.terminate_children"),
+            patch.object(SlotRuntime, "reset"),
+        ):
+            restarted = SlotRuntime(self.runtime.directory, [upgraded])
+        self.addCleanup(restarted.close)
+        with self.assertRaisesRegex(Rejected, "different worker resource ceilings"):
+            check_restart(restarted)
 
     def test_task_cannot_select_a_command_in_its_manifest(self):
         self.manifest["argv"] = ["untrusted"]

@@ -35,6 +35,7 @@ export BUILDX_CONFIG=${BUILDX_CONFIG:-$scratch/buildx}
 unset VIBERR_API_TOKEN VIBERR_POSTGRES_PASSWORD
 unset VIBERR_CREDENTIAL_KEY DJANGO_SECRET_KEY VIBERR_RUNNER_API_TOKEN
 unset COMPOSE_PROFILES COMPOSE_ENV_FILES
+unset VIBERR_WORKER_MEMORY_LIMIT
 export COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_PROJECT_NAME=$project VIBERR_DATA_PROJECT=$project
 export COMPOSE_FILE="$recipe/docker-compose.yml"
 export PORT=0 VIBERR_BIND=127.0.0.1 DJANGO_ALLOWED_HOSTS='*'
@@ -46,6 +47,33 @@ export VIBERR_WORKER_BASE_IMAGE=$project-worker-base:checks VIBERR_WORKER_IMAGE=
 export VIBERR_BROWSER_IMAGE=$project-browser:checks VIBERR_BACKUP_VOLUME=${project}_backup-data
 export VIBERR_RESTORE_BACKUP_VOLUME=${project}_backup-data
 compose() { docker compose --file "$recipe/docker-compose.yml" --project-name "$project" "$@"; }
+audit_compose() {
+  compose config --format json | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -m deploy.docker.audit
+}
+check_worker_memory() {
+  local label=$1 expected=$2
+  local probe=$project-memory-$label status=0
+  audit_compose > "$output/worker-memory-$label-compose.log" || return
+  compose run --no-deps -T --name "$probe" --entrypoint python worker -I -c '
+import json, sys
+from viberr_executor.slot_safety import resource_ceilings
+from viberr_executor.worker_resources import worker_limits
+
+resources = resource_ceilings(worker_limits())
+if resources["memory_max"] != sys.argv[1]:
+    raise ValueError("Worker cgroup memory differs from the expected test ceiling.")
+print(json.dumps(resources, sort_keys=True))
+' "$expected" > "$output/worker-memory-$label-cgroup.json" 2> "$output/worker-memory-$label.log" || status=$?
+  if ((status == 0)); then
+    docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$probe" > "$output/worker-memory-$label-inspect.txt" || status=$?
+    if [[ $(<"$output/worker-memory-$label-inspect.txt") != "$expected $expected" ]]; then
+      echo 'Docker worker memory and swap limits differ from the expected ceiling.' >&2
+      status=1
+    fi
+  fi
+  if docker container inspect "$probe" >/dev/null 2>&1; then docker rm "$probe" >/dev/null || status=1; fi
+  return "$status"
+}
 start_runtime() {
   local attempt
   local orchestrate=${1:-compose}
@@ -200,7 +228,17 @@ VIBERR_WORKER_IMAGE_ID=$(docker image inspect "$VIBERR_WORKER_IMAGE" --format '{
 export VIBERR_RUNNER_IMAGE_ID VIBERR_WORKER_IMAGE_ID
 recipe=$scratch/source
 cd "$recipe"
-compose config --format json | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -m deploy.docker.audit > "$output/compose-audit.log"
+check_worker_memory default "$((8 * 1024**3))"
+VIBERR_WORKER_MEMORY_LIMIT=32g check_worker_memory override "$((32 * 1024**3))"
+if VIBERR_WORKER_MEMORY_LIMIT='' audit_compose > "$output/worker-memory-empty-compose.log" 2>&1; then
+  echo 'An empty worker memory setting passed the Compose audit.' >&2
+  exit 1
+fi
+if [[ $mode != unit ]]; then
+  # Exercise real memory pressure within the capacity of hosted CI runners.
+  export VIBERR_WORKER_MEMORY_LIMIT=4g
+fi
+audit_compose > "$output/compose-audit.log"
 compose config --format json | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,size=8m --entrypoint python "$VIBERR_TOOLS_IMAGE" -c 'import os,sys,unittest; from pathlib import Path; Path("/tmp/compose.json").write_bytes(sys.stdin.buffer.read()); os.environ["VIBERR_COMPOSE_CONFIG"]="/tmp/compose.json"; result=unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromName("deploy.docker.test_compose")); sys.exit(not result.wasSuccessful())' > "$output/compose-tests.log" 2>&1
 compose up -d --wait > "$output/start.log" 2>&1
 id_listing=$(compose ps -q) || exit $?
@@ -300,7 +338,7 @@ if [[ $mode == full && -n $commit ]]; then
   report_image=$project-reports:checks
   docker build --file "$recipe/deploy/docker/Reports.Dockerfile" --build-arg "TOOLS_IMAGE=$VIBERR_TOOLS_IMAGE" --tag "$report_image" "$output" > "$scratch/reports-build.log" 2>&1
   mv "$scratch/reports-build.log" "$output/reports-build.log"
-  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 512m --pids-limit 64 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,size=128m "$report_image" > "$output/engineering-report.json" 2> "$output/engineering-report-validation.log"
+  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 512m --pids-limit 64 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,size=128m -e VIBERR_WORKER_MEMORY_LIMIT "$report_image" > "$output/engineering-report.json" 2> "$output/engineering-report-validation.log"
 elif [[ $mode == full ]]; then
   echo 'Disposable worktree checks do not issue an engineering qualification report.' > "$output/engineering-report-not-issued.txt"
 fi

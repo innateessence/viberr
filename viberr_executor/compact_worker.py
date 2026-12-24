@@ -35,6 +35,7 @@ from .slot_http import SlotServer
 from .slot_network import configure
 from .slots import PreparationCancellation, SlotRuntime
 from .validation_profile import STDLIB_ARGV, STDLIB_PROFILE_ID, ValidationProfile
+from .worker_resources import ceilings_match, worker_limits
 
 
 MAX_BROWSER = 16 * 1024 * 1024
@@ -76,24 +77,31 @@ class CompactWorkerRuntime(SlotRuntime):
     def boundary(self):
         from .slot_safety import binding
 
+        limits = worker_limits()
+        if any(profile.limits != limits for profile in self.profiles.values()):
+            raise Rejected("Worker profiles differ from the configured slot ceilings.")
         value = binding(self)
         value["runtime"] = RUNTIME
         if self.database is not None and hasattr(self.database, "provenance"):
             value["local_database"] = self.database.provenance()
         return value
 
-    def execution_identity(self):
+    def execution_identity(self, *, boundary=None):
+        if boundary is None:
+            boundary = self.boundary()
         return {
             "runtime": RUNTIME,
             "protocol_version": 2,
             "instance_id": self.instance,
             "worker_boot": self.boot,
-            "binding_digest": digest(canonical(self.boundary())),
+            "binding_digest": digest(canonical(boundary)),
         }
 
     def capabilities(self):
         self.sweep_abandoned_uploads()
-        identity = self.execution_identity()
+        boundary = self.boundary()
+        identity = self.execution_identity(boundary=boundary)
+        profile = next(iter(self.profiles.values()))
         path = self.directory / "compact-qualification.json"
         report = json.loads(path.read_bytes()) if path.exists() else {}
         qualified = (
@@ -102,7 +110,10 @@ class CompactWorkerRuntime(SlotRuntime):
             and report.get("binding_digest") == identity["binding_digest"]
             and report.get("passed") is True
             and report.get("worker_boot") == self.boot
+            and report.get("instance_id") == self.instance
+            and report.get("image_digest") == profile.image
             and report.get("checks") == sorted(REQUIRED_BOUNDARY_CHECKS)
+            and ceilings_match(report.get("resources", {}), profile.limits)
             and bool(report.get("restart_receipt"))
             and bool(report.get("receipts"))
             and not self.qualifying
@@ -128,9 +139,9 @@ class CompactWorkerRuntime(SlotRuntime):
             "factory_roles": roles,
             "factory_browser": browser,
             "validation_profile": self.validation_profile,
-            "image_digest": next(iter(self.profiles.values())).image,
+            "image_digest": profile.image,
             "qualification_digest": digest(canonical(report)) if qualified else "",
-            "tool_provenance": self.boundary().get("local_database", {}),
+            "tool_provenance": boundary.get("local_database", {}),
             "reason": self.fenced
             or (
                 "Compact worker boot qualified."
@@ -559,7 +570,9 @@ def main():
         )
     if args.action != "serve":
         client = Client(
-            "http://127.0.0.1:8791", token, timeout=3 if args.action == "health" else 90
+            "http://127.0.0.1:8791",
+            token,
+            timeout={"health": 3, "qualify": 600}.get(args.action, 90),
         )
         if args.action == "health":
             observed = client.capabilities()
@@ -584,6 +597,9 @@ def main():
             data = {"targets": qualification_targets(decoded)}
         print(json.dumps(client.request("/v4/" + args.action, data)))
         return
+    from .slot_safety import resource_ceilings
+
+    resource_ceilings(worker_limits())
     requirements = Path("/opt/validation/project-requirements.txt").read_bytes()
     installed, validation = profiles(
         os.environ["VIBERR_WORKER_IMAGE_ID"], hashlib.sha256(requirements).hexdigest()

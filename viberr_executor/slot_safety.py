@@ -4,22 +4,34 @@ import hashlib
 import os
 from pathlib import Path
 
+from .worker_resources import MIB, ceilings_match
 
-def binding(runtime):
-    limits = next(iter(runtime.profiles.values())).limits
-    memory = int(Path("/sys/fs/cgroup/memory.max").read_text())
-    pids = int(Path("/sys/fs/cgroup/pids.max").read_text())
-    quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+
+CGROUP = Path("/sys/fs/cgroup")
+
+
+def resource_ceilings(limits):
+    resources = {
+        name.replace(".", "_"): (CGROUP / name).read_text().strip()
+        for name in ("memory.max", "memory.swap.max", "pids.max")
+    }
+    quota, period = (CGROUP / "cpu.max").read_text().split()
     if (
-        memory != limits.memory_mb * 1024 * 1024
-        or pids != limits.pids
+        not ceilings_match(resources, limits)
+        or quota == "max"
         or int(quota) != int(period) * limits.cpu
     ):
         raise RuntimeError(
             "Compose resource ceilings differ from the registered worker slot."
         )
+    return resources
+
+
+def binding(runtime):
+    limits = next(iter(runtime.profiles.values())).limits
+    resources = resource_ceilings(limits)
     filesystem = os.statvfs(runtime.work)
-    if filesystem.f_blocks * filesystem.f_frsize != limits.workspace_mb * 1024 * 1024:
+    if filesystem.f_blocks * filesystem.f_frsize != limits.workspace_mb * MIB:
         raise RuntimeError("Workspace tmpfs capacity differs from the registered slot.")
     if not os.statvfs("/").f_flag & os.ST_RDONLY:
         raise RuntimeError("Worker image root must be read-only.")
@@ -41,4 +53,5 @@ def binding(runtime):
             name: profile.digest for name, profile in runtime.profiles.items()
         },
         "limits": limits.__dict__,
+        "resources": resources,
     }

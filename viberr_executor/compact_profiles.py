@@ -22,6 +22,7 @@ REQUIRED_BOUNDARY_CHECKS = {
     "local-database-privilege",
     "local-database-reset",
     "pid-exhaustion-control-api",
+    "memory-exhaustion-control-api",
     "bounded-logs",
     "authenticated-control",
 }

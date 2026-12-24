@@ -7,6 +7,7 @@ from .compact_evidence import boundary_proof, digest
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.compact_profiles import REQUIRED_BOUNDARY_CHECKS
+    from viberr_executor.worker_resources import MIB, worker_limits
 
 
 @unittest.skipUnless(
@@ -33,6 +34,11 @@ class BoundaryProofTests(unittest.TestCase):
                     "receipt_digest": "d" * 64,
                 }
             ],
+            "resources": {
+                "memory_max": str(worker_limits().memory_mb * MIB),
+                "memory_swap_max": "0",
+                "pids_max": "128",
+            },
             **self.authority,
         }
         self.authority["qualification_digest"] = digest(self.boundary)
@@ -65,4 +71,10 @@ class BoundaryProofTests(unittest.TestCase):
         self.boundary["checks"] = []
         self.reseal()
         with self.assertRaises(ValueError):
+            boundary_proof(self.boundary, self.authority)
+
+    def test_resealed_memory_ceiling_must_match_current_configuration(self):
+        self.boundary["resources"]["memory_max"] = str(3072 * MIB)
+        self.reseal()
+        with self.assertRaisesRegex(ValueError, "configured ceilings"):
             boundary_proof(self.boundary, self.authority)

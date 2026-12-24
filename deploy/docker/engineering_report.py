@@ -108,6 +108,18 @@ def main():
         item["service"]: item["container_id"] for item in inspection["containers"]
     }
     images = {item["service"]: item["image"] for item in inspection["containers"]}
+    boundary = read(root / "engineering-proofs/worker-boundary.json")
+    inspected = next(
+        item["limits"]
+        for item in inspection["containers"]
+        if item["service"] == "worker"
+    )
+    memory_max = int(boundary["resources"]["memory_max"])
+    if (
+        inspected["memory_bytes"] != memory_max
+        or inspected["memory_swap_bytes"] != memory_max
+    ):
+        raise ValueError("Worker cgroup memory and Docker inspection ceilings differ.")
     capabilities = read(root / "engineering-proofs/capabilities.json")
     worker = {
         key: capabilities[key]
@@ -155,13 +167,11 @@ def main():
         "images": images,
         "containers": containers,
         "worker": worker,
-        "worker_boundary": read(root / "engineering-proofs/worker-boundary.json"),
+        "worker_boundary": boundary,
         "runtime_observations": {
             "idle": lines(root / "idle-resources.jsonl"),
             "phases": lines(root / "phase-counts.jsonl"),
-            "worker_peak": read(root / "engineering-proofs/worker-boundary.json")[
-                "resources"
-            ],
+            "worker_peak": boundary["resources"],
         },
         "evidence": evidence,
         "release_pending": [
