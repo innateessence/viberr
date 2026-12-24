@@ -1,7 +1,7 @@
 # Human-merge factory acceptance
 
 `python -m viberr_runner.factory_acceptance` is a finite, resumable read-only
-observer for the [factory plan](software-factory-plan.md). Run it in the qualified
+observer for [factory execution](factory-execution.md). Run it in the qualified
 four-container deployment's runner. It reads the control and GitHub APIs and
 authenticated worker status. It never starts a controller, provider session,
 browser or service, publishes an issue, merges a PR, enables auto-merge, closes an

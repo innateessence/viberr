@@ -140,4 +140,4 @@ task and keeps its five-hour reserve in force. [Runner settings](runner-settings
 Start with one project and keep processing disabled until the worker boot and
 selected provider, account and model pass acceptance. See the
 [discovery quickstart](../README.md#confirm-github-discovery) and
-[release status](plan-status.md).
+[release acceptance](plan.md#release-acceptance).

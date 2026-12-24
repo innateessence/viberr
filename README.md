@@ -81,10 +81,12 @@ provider, account and model pass acceptance.** Check **Activity** and **Health**
 for runner holds, **Queue** for discovery errors and **History** for attempt
 outcomes. [Troubleshooting](docs/docker-operations.md#troubleshooting),
 [worker qualification](docs/docker-operations.md#qualification-and-readiness),
-[release status](docs/plan-status.md).
+[release acceptance](docs/plan.md#release-acceptance).
 
 ## Operate and develop
 
+- The [project plan](docs/plan.md) tracks the ten hardening MRs, GeminiCLI
+  readiness and the remaining release checks.
 - [Docker operations](docs/docker-operations.md) covers provider sign-in,
   builds, maintenance drain, backups, upgrades and restoration.
 - [Runner recovery](docs/runner-recovery.md) explains how to reconcile interrupted

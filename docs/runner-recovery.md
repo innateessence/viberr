@@ -43,4 +43,4 @@ volumes in a separate Docker project, retaining the snapshot's own recipe and
 credentials. Restore disables processing and replaces controller/worker authority;
 old tokens and reports never establish the restored installation's readiness.
 See [Docker operations](docker-operations.md) for the supported commands and
-[release acceptance](viberr-mvp.md) for current proof requirements.
+[release acceptance](plan.md#release-acceptance) for current proof requirements.

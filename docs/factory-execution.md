@@ -99,4 +99,4 @@ release process.
 See [settings and routing](factory-routing.md), [native conformance](native-factory-conformance.md),
 [Claude Code](native-claude-factory.md), [OpenCode](factory-opencode.md), and the
 [read-only acceptance observer](factory-acceptance.md). The
-[release contract](viberr-mvp.md) defines the evidence still needed for live use.
+[release contract](plan.md#release-acceptance) defines the evidence still needed for live use.
