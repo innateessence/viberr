@@ -647,7 +647,10 @@ class ValidationProfileRenameMigrationTests(TransactionTestCase):
             ("projects", "0011_project_require_independent_review"),
             ("runner_control", "0008_task_routes"),
         ]
-        after = [("projects", "0012_rename_validation_profile")]
+        after = [
+            ("projects", "0012_rename_validation_profile"),
+            ("runner_control", "0009_rename_validation_policy_profile"),
+        ]
         executor = MigrationExecutor(connection)
         leaves = executor.loader.graph.leaf_nodes()
         self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
