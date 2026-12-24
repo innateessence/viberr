@@ -8,16 +8,16 @@ from django.utils.crypto import constant_time_compare
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import redact_run_payload
-from vibearr_executor.compact_profiles import profiles
-from vibearr_executor.contracts import Manifest
-from vibearr_runner import native_contract as contract
-from vibearr_runner.native_cli import NativeCLIAdapter
-from vibearr_runner.native_conformance import (
+from viberr_executor.compact_profiles import profiles
+from viberr_executor.contracts import Manifest
+from viberr_runner import native_contract as contract
+from viberr_runner.native_cli import NativeCLIAdapter
+from viberr_runner.native_conformance import (
     require_private_review,
     validate_role_binding,
 )
-from vibearr_runner.native_sessions import NativeSession
-from vibearr_runner.review_contract import REVIEW_PROMPT, validate_review_report
+from viberr_runner.native_sessions import NativeSession
+from viberr_runner.review_contract import REVIEW_PROMPT, validate_review_report
 from work_queue.github import GitHubAPIError
 from work_queue.models import QueueItem
 from work_queue.services import finish_review_item

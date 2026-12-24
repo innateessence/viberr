@@ -7,8 +7,8 @@ from uuid import UUID
 from django.db.models import OuterRef, Q, Subquery
 from django.utils.dateparse import parse_datetime
 
-from vibearr_runner.factory_contract import FactoryContractError, validate_artifact
-from vibearr_runner.native_contract import digest
+from viberr_runner.factory_contract import FactoryContractError, validate_artifact
+from viberr_runner.native_contract import digest
 
 from .factory_delivery import checked_factory_workspace
 from .factory_models import FactoryArtifact

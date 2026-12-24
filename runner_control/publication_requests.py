@@ -8,8 +8,8 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 
-from vibearr_app.api import read_body
-from vibearr_runner.native_contract import PUBLICATION_WINDOW
+from viberr_app.api import read_body
+from viberr_runner.native_contract import PUBLICATION_WINDOW
 
 from .models import RunRetention
 from .services import uuid_field
@@ -84,7 +84,7 @@ def publication_request(request, *, label, number_field, outcomes):
         str(claim),
         claim.hex,
         request.headers["Authorization"].split()[-1],
-        request.headers.get("X-Vibearr-Controller-Secret", ""),
+        request.headers.get("X-Viberr-Controller-Secret", ""),
     ]
     return claim, data, request_secrets
 

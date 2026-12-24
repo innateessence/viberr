@@ -11,16 +11,16 @@ from django.urls import reverse
 from django.utils import timezone
 
 from projects.models import Project, ValidationChecks
-from vibearr_executor.contracts import digest
-from vibearr_runner import native_contract
-from vibearr_runner.analysis_contract import (
+from viberr_executor.contracts import digest
+from viberr_runner import native_contract
+from viberr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
     analysis_files,
     analysis_source,
     probe_source,
 )
-from vibearr_runner.review_contract import blob_sha
-from vibearr_runner.test_review_contract import reviewer_profile
+from viberr_runner.review_contract import blob_sha
+from viberr_runner.test_review_contract import reviewer_profile
 from work_queue.github import GitHubAPIError, GitHubResponseTooLarge
 from work_queue.models import QueueItem
 from work_queue.services import (

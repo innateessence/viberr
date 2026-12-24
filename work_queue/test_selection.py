@@ -142,7 +142,7 @@ class WorkSelectionTests(TestCase):
 
     def test_held_issue_cannot_be_claimed_with_stale_candidate(self):
         item = self.issue()
-        self.issue(labels=["vibearr:hold"])
+        self.issue(labels=["viberr:hold"])
         self.assertIsNone(claim_item(item))
 
     def test_legacy_hold_label_blocks_work(self):
@@ -184,9 +184,9 @@ class WorkSelectionTests(TestCase):
         self.assertIn("Cyclic", source_wait_reason(first))
 
     def test_priority_labels_govern_claim_order(self):
-        low = self.issue(labels=["vibearr:priority-low"])
+        low = self.issue(labels=["viberr:priority-low"])
         normal = self.issue(2)
-        high = self.issue(3, labels=["vibearr:priority-high"])
+        high = self.issue(3, labels=["viberr:priority-high"])
         self.assertEqual(
             [claim_next().pk for _ in range(3)], [high.pk, normal.pk, low.pk]
         )
@@ -197,7 +197,7 @@ class WorkSelectionTests(TestCase):
             reconcile_issue_selection(project, competing or {})
 
     def test_base_selection_rules_take_precedence_over_work_in_progress(self):
-        self.issue(1, labels=["vibearr:hold", "duplicate"], assigned=True)
+        self.issue(1, labels=["viberr:hold", "duplicate"], assigned=True)
         self.issue(2, author_id=77, assigned=True)
         self.issue(3, body="Depends on: #4", assigned=True)
         self.reconcile_selection({1: {8}, 2: {8}, 3: {8}})
@@ -307,9 +307,9 @@ class WorkSelectionTests(TestCase):
         imported = self.issue()
         manual = enqueue_item(project=self.project, title="Manual")
         self.assertEqual(
-            claim_next().branch_name, f"vibearr/issue-{imported.issue_number}"
+            claim_next().branch_name, f"viberr/issue-{imported.issue_number}"
         )
-        self.assertEqual(claim_next().branch_name, f"vibearr/manual-{manual.pk}")
+        self.assertEqual(claim_next().branch_name, f"viberr/manual-{manual.pk}")
 
     def test_running_snapshot_does_not_change_on_sync(self):
         self.issue()
@@ -439,9 +439,9 @@ class WorkSelectionTests(TestCase):
         with self.assertRaises(ValidationError):
             record_verified_merge(**{**values, "merge_sha": "b" * 40})
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_approved_runner_api_cannot_bypass_hold(self):
-        held = self.issue(labels=["vibearr:hold"])
+        held = self.issue(labels=["viberr:hold"])
         ready = self.issue(2)
         self.runner = RunnerIdentity.objects.create(
             name="hold-check", token_digest=token_digest("runner-token")
@@ -509,7 +509,7 @@ class WorkSelectionTests(TestCase):
     def test_imported_branch_cannot_reserve_manual_fallback_or_block_queue(self):
         manual = enqueue_item(project=self.project, title="Manual first")
         self.issue(
-            body=f"Branch: vibearr/manual-{manual.pk}", labels=["vibearr:priority-high"]
+            body=f"Branch: viberr/manual-{manual.pk}", labels=["viberr:priority-high"]
         )
         later = enqueue_item(project=self.project, title="Manual second")
         self.assertEqual(claim_next().pk, manual.pk)
@@ -537,19 +537,19 @@ class WorkSelectionTests(TestCase):
         self.assertEqual(claimed.source_snapshot["revision"], original["revision"])
 
     def test_foreign_directive_cannot_reserve_owner_fallback(self):
-        self.issue(1, author_id=1337, body="Branch: vibearr/issue-100")
+        self.issue(1, author_id=1337, body="Branch: viberr/issue-100")
         owner = self.issue(100)
         self.assertEqual(claim_next().pk, owner.pk)
         self.assertIsNone(claim_next())
 
     def test_held_directive_cannot_reserve_another_issue_branch(self):
-        self.issue(1, labels=["vibearr:hold"], body="Branch: feat/owner")
+        self.issue(1, labels=["viberr:hold"], body="Branch: feat/owner")
         owner = self.issue(100, body="Branch: feat/owner")
         self.assertEqual(claim_next().pk, owner.pk)
 
     def test_unclaimed_directive_cannot_reserve_manual_branch(self):
         manual = enqueue_item(project=self.project, title="Manual")
-        self.issue(author_id=1337, body=f"Branch: vibearr/manual-{manual.pk}")
+        self.issue(author_id=1337, body=f"Branch: viberr/manual-{manual.pk}")
         self.assertEqual(claim_next().pk, manual.pk)
 
     def test_explicit_alternate_base_also_protects_remote_default(self):
@@ -610,7 +610,7 @@ class WorkSelectionTests(TestCase):
         self.assertIn("author is not permitted", source_wait_reason(claimed))
         self.assertIsNone(claim_next())
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_transfer_preserves_explicit_author_permission(self):
         self.project.permitted_author_ids = [42]
         self.project.save()
@@ -722,7 +722,7 @@ class WorkSelectionTests(TestCase):
 
     def test_stale_default_reply_cannot_unprotect_new_default(self):
         self.assert_stale_repository_reply_preserves_newer_authority(
-            {"github_default_branch": "vibearr/issue-1"}
+            {"github_default_branch": "viberr/issue-1"}
         )
 
     def test_stale_canonical_url_cannot_override_accepted_rename(self):

@@ -7,10 +7,10 @@ from django.test import LiveServerTestCase, override_settings
 
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
-from vibearr_runner.client import AuthenticationError, Client
-from vibearr_runner.controller import Controller
-from vibearr_runner.journal import Journal
-from vibearr_runner.lifecycle import Lifecycle
+from viberr_runner.client import AuthenticationError, Client
+from viberr_runner.controller import Controller
+from viberr_runner.journal import Journal
+from viberr_runner.lifecycle import Lifecycle
 from projects.models import Project
 from work_queue.services import enqueue_item
 
@@ -58,7 +58,7 @@ class RunnerStartupIntegrationTests(LiveServerTestCase):
         self.assertEqual(self.item.status, "queued")
         self.assertEqual(Run.objects.count(), 0)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_real_http_poll_publishes_fail_closed_gates_without_claiming(self):
         connection = Credential(
             name="Synthetic subscription",

@@ -1,6 +1,6 @@
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.views.decorators.debug import sensitive_variables
-from vibearr_runner.login_protocol import FINGERPRINT
+from viberr_runner.login_protocol import FINGERPRINT
 
 from .models import Credential, CredentialSecretVersion, SubscriptionLogin
 from .references import snapshot_redaction_credential_ids
@@ -69,7 +69,7 @@ def selected_credential_values(references, *, lock=True):
     except (ImproperlyConfigured, ValidationError, ValueError, TypeError, KeyError):
         raise ValidationError(
             {
-                "credential": "Unable to redact selected credentials; check VIBEARR_CREDENTIAL_KEY and credential material."
+                "credential": "Unable to redact selected credentials; check VIBERR_CREDENTIAL_KEY and credential material."
             }
         ) from None
     return sorted({value for value in values if value}, key=len, reverse=True)

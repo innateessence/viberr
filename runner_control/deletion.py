@@ -12,7 +12,7 @@ from credentials.models import (
 from credentials.references import snapshot_credential_ids
 from credentials.signals import selected_run_references
 from projects.models import Project
-from vibearr_runner.native_contract import PUBLICATION_WINDOW
+from viberr_runner.native_contract import PUBLICATION_WINDOW
 from work_queue.models import QueueItem
 
 from .configuration import configuration_for_settings, runner_settings

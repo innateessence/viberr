@@ -18,7 +18,7 @@ from .handlers import SystemLogHandler
 from .models import SystemLog
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class SystemLogHandlerTests(TestCase):
     def emit(
         self,
@@ -73,7 +73,7 @@ class SystemLogHandlerTests(TestCase):
         self.assertEqual(entry.message, "[redacted]")
 
     @override_settings(
-        VIBEARR_API_TOKEN="queue-private-key", SECRET_KEY="django-private-key"
+        VIBERR_API_TOKEN="queue-private-key", SECRET_KEY="django-private-key"
     )
     def test_application_configuration_secrets_are_redacted(self):
         entry = self.emit("queue-private-key django-private-key")
@@ -177,7 +177,7 @@ class SystemLogHandlerTests(TestCase):
         self.assertFalse(SystemLog.objects.exists())
 
     def test_runner_output_is_not_collected(self):
-        logging.getLogger("vibearr_runner.runtime").info("Runner-only event")
+        logging.getLogger("viberr_runner.runtime").info("Runner-only event")
         self.assertFalse(SystemLog.objects.exists())
 
     def test_capture_prunes_expired_entries(self):

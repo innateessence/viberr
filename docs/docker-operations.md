@@ -1,6 +1,6 @@
 # Docker operations
 
-Vibearr ships four long-running containers: `app`, `postgres`, `runner`, and `worker`.
+Viberr ships four long-running containers: `app`, `postgres`, `runner`, and `worker`.
 Codex and Claude Code use subscriptions; OpenCode uses external Ollama that the
 operator provides. The stack never starts Ollama or downloads models.
 
@@ -25,7 +25,7 @@ layer, inspects both actual runtime image IDs, and starts the complete stack.
 Use the same command to build new images after a source or deployment configuration
 change. For an existing installation, follow the [upgrade procedure](#drain-backup-and-upgrade).
 Direct Compose startup requires a built worker base and matching actual
-`VIBEARR_RUNNER_IMAGE_ID` and `VIBEARR_WORKER_IMAGE_ID` values for the images
+`VIBERR_RUNNER_IMAGE_ID` and `VIBERR_WORKER_IMAGE_ID` values for the images
 being started. Use `docker compose down` to stop the stack and keep its volumes.
 
 App startup initializes private named credential volumes without replacing saved
@@ -43,7 +43,7 @@ Open **Dashboard** at `http://127.0.0.1:7777/` and follow
 for navigation on a phone. The Dashboard summarizes stored
 runner state, account readings and confirmed GitHub publications. The 24-hour,
 7-day and 30-day periods use the first saved confirmation for each upstream
-GitHub object. This is when Vibearr recorded the confirmation. GitHub may have
+GitHub object. This is when Viberr recorded the confirmation. GitHub may have
 accepted the write earlier. If the evidence needed to date a known PR opening is unavailable, the
 Dashboard flags the gap. Private results are available in History.
 See the [desktop Dashboard](screenshots/shared-13/mixed-dashboard-desktop.png) and
@@ -90,7 +90,7 @@ on narrow screens.
 
 In **Projects**, choose **Private**, confirm an approved Code Runner and enable
 **Fix issues** with supported checks. In **Contribute**, leave **Open and
-maintain Vibearr PRs** off for private fixes. In **History**, open a **Fixed
+maintain Viberr PRs** off for private fixes. In **History**, open a **Fixed
 privately** attempt to see the saved candidate and trusted check results.
 Text diffs appear redacted in the attempt and follow context and plan
 retention. The attempt reports when a diff is expired, withheld, oversized,
@@ -117,20 +117,20 @@ failures. Runner process output is available separately through Docker.
 In **Connections**, save a Codex or Claude Code subscription reference, open
 **Manage**, and choose **Connect**. The authenticated runner serves the short-lived
 authorization request while execution remains disabled. Complete the provider
-authorization from the same Vibearr browser session. See the
+authorization from the same Viberr browser session. See the
 [Connections guide](connections.md#codex-and-claude-code).
 
 For CLI recovery, expand **Subscription recovery in Docker** to find the
 command for the connection's credential ID:
 
 ```sh
-docker compose exec runner python -I -m vibearr_executor.managed_login login codex --credential-id 12
-docker compose exec runner python -I -m vibearr_executor.managed_login login claude --credential-id 13
+docker compose exec runner python -I -m viberr_executor.managed_login login codex --credential-id 12
+docker compose exec runner python -I -m viberr_executor.managed_login login claude --credential-id 13
 ```
 
 Open the displayed provider link. Complete Codex's device code in ChatGPT, or
 enter Claude's full one-time authorization code at the Docker terminal prompt.
-Claude recovery needs an interactive terminal. After CLI recovery from a Vibearr
+Claude recovery needs an interactive terminal. After CLI recovery from a Viberr
 disconnect, use **Verify Docker login** in **Manage**. A fresh login for the
 same subscription is required. No model API key is required.
 If the login volume was lost and Docker recovery selected a different
@@ -138,12 +138,12 @@ account, create a new connection. Signing out locally preserves the account
 association.
 
 On upgrade or restore, use the stored-login check in **Manage** to verify a
-legacy login that Vibearr has yet to associate with a subscription. The runner
+legacy login that Viberr has yet to associate with a subscription. The runner
 reads its existing login files without a provider request. Keep the connection
 already associated with the subscription when sign-in reports a duplicate.
 If several restored connections may share a subscription, use **Test connection**
 or **Verify Docker login** on a connection with a stored login first. Once
-Vibearr confirms the duplicates, revoke the extra connections and verify the one
+Viberr confirms the duplicates, revoke the extra connections and verify the one
 to keep.
 
 The same command accepts `status` or `logout` instead of `login`. Stop or drain
@@ -218,9 +218,9 @@ Drain active work before qualification. Start a fixed non-model witness, interru
 the worker container, then qualify its new boot without making model calls.
 
 ```sh
-export VIBEARR_RUNNER_IMAGE_ID=$(docker inspect "$(docker compose ps -q runner)" --format '{{.Image}}')
-export VIBEARR_WORKER_IMAGE_ID=$(docker inspect "$(docker compose ps -q worker)" --format '{{.Image}}')
-docker compose exec -T worker python -I -m vibearr_executor.compact_worker restart-witness
+export VIBERR_RUNNER_IMAGE_ID=$(docker inspect "$(docker compose ps -q runner)" --format '{{.Image}}')
+export VIBERR_WORKER_IMAGE_ID=$(docker inspect "$(docker compose ps -q worker)" --format '{{.Image}}')
+docker compose exec -T worker python -I -m viberr_executor.compact_worker restart-witness
 docker compose kill -s SIGKILL worker
 docker compose up -d --wait worker runner
 qualification_project=$(docker inspect "$(docker compose ps -q runner)" --format '{{index .Config.Labels "com.docker.compose.project"}}')
@@ -228,8 +228,8 @@ runner_probe_ip=$(docker inspect "$(docker compose ps -q runner)" --format "{{(i
 app_probe_ip=$(docker inspect "$(docker compose ps -q app)" --format "{{(index .NetworkSettings.Networks \"${qualification_project}_runner-api\").IPAddress}}")
 postgres_probe_ip=$(docker inspect "$(docker compose ps -q postgres)" --format "{{(index .NetworkSettings.Networks \"${qualification_project}_database\").IPAddress}}")
 qualification_targets="{\"runner\":\"$runner_probe_ip\",\"app\":\"$app_probe_ip\",\"postgres\":\"$postgres_probe_ip\"}"
-docker compose exec -T -e "VIBEARR_QUALIFICATION_TARGETS=$qualification_targets" worker python -I -m vibearr_executor.compact_worker qualify
-docker compose exec -T worker python -I -m vibearr_executor.compact_worker qualify-roles
+docker compose exec -T -e "VIBERR_QUALIFICATION_TARGETS=$qualification_targets" worker python -I -m viberr_executor.compact_worker qualify
+docker compose exec -T worker python -I -m viberr_executor.compact_worker qualify-roles
 ```
 
 The actual container must match its registered read-only image and CPU, memory,
@@ -271,7 +271,7 @@ Checks create uniquely named disposable Compose projects, refuse existing state,
 clear deployment credential environment, use random loopback web ports, and
 remove only their own containers/volumes on exit. They do not start paid agents
 or modify the live stack. Logs and public evidence are exported to a fresh
-`/tmp/vibearr-check-*-reports` directory; `VIBEARR_CHECK_OUTPUT` overrides it.
+`/tmp/viberr-check-*-reports` directory; `VIBERR_CHECK_OUTPUT` overrides it.
 
 The full run covers application/portable tests, formatting/types, migration drift,
 actual boundary/restart qualification, all eight trusted candidate checks, browser
@@ -295,7 +295,37 @@ bypassed. No check starts paid agents or enables processing.
 
 ## Drain, backup and upgrade
 
-The forward upgrade path starts with an existing stack using canonical Vibearr
+### Upgrade an installation created before the Viberr rename
+
+Use the previous release and its existing environment to drain the controller,
+finish or reconcile its work, stop the state writers and verify a backup using
+the procedure below. The app, runner and worker exchange version-bound
+requests and must be upgraded together.
+
+For the first Viberr start, carry forward the existing Compose project, data
+project, PostgreSQL database and PostgreSQL role. Set these in the new
+checkout's private `.env`. The former default installation uses these values.
+
+```dotenv
+COMPOSE_PROJECT_NAME=vibearr
+VIBERR_DATA_PROJECT=vibearr
+VIBERR_POSTGRES_DB=vibearr
+VIBERR_POSTGRES_USER=vibearr
+```
+
+Use the values configured in your installation if they differ. Rename any
+other configured `VIBEARR_` environment keys to `VIBERR_` and keep their
+values, including credentials. Keep the previous Compose project override so
+Compose continues to select the existing secrets, logs, database and controller
+volumes. Run `docker compose volumes` and check that it lists the existing
+volume names before starting. Confirm the existing database
+and role against the previous deployment configuration.
+
+Startup migrates saved validation settings to the Viberr profile. The new
+controller still recognizes GitHub labels and publication markers created by
+the earlier release. Qualify the new worker boot while processing is drained.
+
+The forward upgrade path starts with an existing stack using canonical Viberr
 service, volume and configuration names and the migration history through
 `projects.0001_initial`, `work_queue.0001_initial` and
 `runner_control.0002_tokenbudget_runnersettings_token_budget`. Keep databases,
@@ -332,8 +362,8 @@ Before upgrading, drain while the trusted controller is running. Wait for
 confirmed idle state before stopping services and taking a quiesced backup.
 
 ```sh
-docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.drain on &&
-docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.drain wait --timeout 3600 &&
+docker compose exec --user 10001:10001 runner python -I -m viberr_runner.drain on &&
+docker compose exec --user 10001:10001 runner python -I -m viberr_runner.drain wait --timeout 3600 &&
 docker compose stop runner worker app &&
 bash deploy/docker/operations.sh backup --quiesced
 ```
@@ -371,7 +401,7 @@ Clear the drain only for that restricted acceptance. Keep ordinary processing
 disabled throughout the exercise.
 
 ```sh
-docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.drain off
+docker compose exec --user 10001:10001 runner python -I -m viberr_runner.drain off
 ```
 
 After live acceptance passes on the upgraded stack, recheck runner, project and
@@ -388,22 +418,22 @@ Use a separate operator shell and the checkout matching the snapshot. Choose a
 fresh Compose project name, data project name, runner identity and unused loopback
 port. All target volumes must be empty. Export distinct image names so builds with
 the snapshot's code use tags reserved for the restore. Export
-`VIBEARR_RESTORE_BACKUP_VOLUME` in this shell because `operations.sh` reads it
+`VIBERR_RESTORE_BACKUP_VOLUME` in this shell because `operations.sh` reads it
 directly. Use the original backup volume name and the database/user names from
 the snapshot in place of the placeholders below.
 
 ```sh
 export COMPOSE_DISABLE_ENV_FILE=1
-export COMPOSE_PROJECT_NAME=vibearr-restore-drill VIBEARR_DATA_PROJECT=vibearr-restore-drill
-export VIBEARR_RUNNER_NAME=vibearr-restore-drill-runner
-export VIBEARR_BIND=127.0.0.1 PORT=17777
-export VIBEARR_POSTGRES_DB=SNAPSHOT_DATABASE VIBEARR_POSTGRES_USER=SNAPSHOT_DATABASE_USER
-export VIBEARR_RESTORE_BACKUP_VOLUME=ORIGINAL_BACKUP_VOLUME
-export VIBEARR_APP_IMAGE="$COMPOSE_PROJECT_NAME-app:restore"
-export VIBEARR_RUNNER_IMAGE="$COMPOSE_PROJECT_NAME-runner:restore"
-export VIBEARR_WORKER_BASE_IMAGE="$COMPOSE_PROJECT_NAME-worker-base:restore"
-export VIBEARR_WORKER_IMAGE="$COMPOSE_PROJECT_NAME-worker:restore"
-export VIBEARR_BACKUP_IMAGE="$COMPOSE_PROJECT_NAME-backup:restore"
+export COMPOSE_PROJECT_NAME=viberr-restore-drill VIBERR_DATA_PROJECT=viberr-restore-drill
+export VIBERR_RUNNER_NAME=viberr-restore-drill-runner
+export VIBERR_BIND=127.0.0.1 PORT=17777
+export VIBERR_POSTGRES_DB=SNAPSHOT_DATABASE VIBERR_POSTGRES_USER=SNAPSHOT_DATABASE_USER
+export VIBERR_RESTORE_BACKUP_VOLUME=ORIGINAL_BACKUP_VOLUME
+export VIBERR_APP_IMAGE="$COMPOSE_PROJECT_NAME-app:restore"
+export VIBERR_RUNNER_IMAGE="$COMPOSE_PROJECT_NAME-runner:restore"
+export VIBERR_WORKER_BASE_IMAGE="$COMPOSE_PROJECT_NAME-worker-base:restore"
+export VIBERR_WORKER_IMAGE="$COMPOSE_PROJECT_NAME-worker:restore"
+export VIBERR_BACKUP_IMAGE="$COMPOSE_PROJECT_NAME-backup:restore"
 ```
 
 Build the matching app image and restore the files, database and fresh authorities

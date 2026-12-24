@@ -111,7 +111,7 @@ class AnalysisBranchTests(SimpleTestCase):
                 )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class AnalysisDiscoveryTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -203,7 +203,7 @@ class AnalysisDiscoveryTests(TestCase):
         self.assertEqual(self.project.base_branch, "stable")
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class AnalysisQueueTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -237,7 +237,7 @@ class AnalysisQueueTests(TestCase):
         self.item = run.item
         return run
 
-    @override_settings(VIBEARR_API_TOKEN="manual-token")
+    @override_settings(VIBERR_API_TOKEN="manual-token")
     def test_explicit_analysis_selector_and_claim_api(self):
         manual = enqueue_item(project=self.project, title="Explicit manual task")
         self.assertEqual(list(claimable_items(native=True)), [])

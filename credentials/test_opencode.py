@@ -10,7 +10,7 @@ from .test_models import TEST_KEY
 from runner_control.validators import validate_backend_model
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class OpenCodeConnectionTests(TestCase):
     def data(self, **values):
         return {

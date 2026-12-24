@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from credentials.models import Credential
 from projects.models import Project
-from vibearr_runner.native_contract import digest
+from viberr_runner.native_contract import digest
 from work_queue.models import QueueItem
 from work_queue.services import finish_review_item
 from work_queue.test_review_queue import pull, reconcile, review_project
@@ -176,7 +176,7 @@ class ReviewFeedbackTests(FeedbackFixture, TestCase):
         self.assertNotIn(removed["evidence"], sent["body"])
         self.assertTrue(sent["body"].startswith("```text\n"))
         self.assertTrue(
-            sent["body"].endswith(f"<!-- vibearr-review:99:1:{'b' * 40} -->")
+            sent["body"].endswith(f"<!-- viberr-review:99:1:{'b' * 40} -->")
         )
         self.assertEqual(self.dispatch(run, prepared).json(), {"status": "done"})
         receipt = run.evidence.get(kind=REVIEW_FEEDBACK_DISPATCH)
@@ -297,7 +297,7 @@ class ReviewFeedbackTests(FeedbackFixture, TestCase):
         )
         client = Client(
             HTTP_AUTHORIZATION=f"Bearer {token}",
-            HTTP_X_VIBEARR_CONTROLLER_SECRET=CONTROLLER_SECRET,
+            HTTP_X_VIBERR_CONTROLLER_SECRET=CONTROLLER_SECRET,
         )
         self.assertEqual(self.request(run, client=client).status_code, 404)
 

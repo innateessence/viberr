@@ -9,12 +9,12 @@ from runner_control.test_support import approve_test_project, provision_test_pro
 from .models import QueueItem
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class QueueViewTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         cls.project = Project.objects.create(
-            name="Vibearr", repository_url="https://github.com/example/vibearr"
+            name="Viberr", repository_url="https://github.com/example/viberr"
         )
         profile = provision_test_profile(
             RunnerIdentity.objects.create(name="queue-view")

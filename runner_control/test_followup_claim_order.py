@@ -21,7 +21,7 @@ from .test_factory_delivery import PublicationObservationMixin
 from .test_support import approve_test_project, claim_hints, verify_fixture_subscription
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
     def setUp(self):
         super().setUp()

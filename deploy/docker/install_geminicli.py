@@ -57,7 +57,7 @@ def geminicli_output(*arguments):
 
 
 def verify_geminicli():
-    from vibearr_executor.geminicli_task import _arguments
+    from viberr_executor.geminicli_task import _arguments
 
     if geminicli_output("--version") != GEMINICLI_VERSION:
         raise RuntimeError("GeminiCLI binary does not match the pinned release.")

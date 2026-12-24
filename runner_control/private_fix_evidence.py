@@ -7,8 +7,8 @@ from django.views.decorators.debug import sensitive_variables
 from credentials.redaction import selected_credential_values
 from credentials.references import snapshot_redaction_credential_ids
 from system_logs.redaction import redact
-from vibearr_runner import native_contract as contract
-from vibearr_runner.private_fix import KIND, OUTCOME, operation_id, safe_diff
+from viberr_runner import native_contract as contract
+from viberr_runner.private_fix import KIND, OUTCOME, operation_id, safe_diff
 
 from .factory_delivery import validate_factory_workspace
 from .native_services import (
@@ -33,8 +33,8 @@ def sanitize_preview(value, *, control_secrets=(), run=None):
         if safe and run is not None:
             secrets = [
                 settings.SECRET_KEY,
-                settings.VIBEARR_API_TOKEN,
-                settings.VIBEARR_CREDENTIAL_KEY,
+                settings.VIBERR_API_TOKEN,
+                settings.VIBERR_CREDENTIAL_KEY,
                 *(
                     database.get("PASSWORD", "")
                     for database in settings.DATABASES.values()

@@ -20,8 +20,8 @@ permissions for the work you enable. GitHub includes **Metadata** read access.
 | Discover issues and PRs | **Issues** read for issues, **Pull requests** read for PRs |
 | Discover scheduled analysis | **Contents** read to resolve the base branch |
 | Read source for execution | **Contents**, **Issues** and **Pull requests** read as needed for the selected workflow, including upstream PR refs |
-| Follow up after a GitHub Actions failure on a private repository | **Actions** read on the repository whose workflow runs Vibearr reads |
-| Open and maintain Vibearr pull requests | **Pull requests** write upstream, **Contents** write where Vibearr pushes the task branch, and read access to upstream source and issue metadata |
+| Follow up after a GitHub Actions failure on a private repository | **Actions** read on the repository whose workflow runs Viberr reads |
+| Open and maintain Viberr pull requests | **Pull requests** write upstream, **Contents** write where Viberr pushes the task branch, and read access to upstream source and issue metadata |
 | Post review comments | **Pull requests** write on the upstream PR repository |
 | File verified analysis issues | **Issues** write and **Contents** read on the upstream repository for filing, duplicate checks and base-branch verification |
 
@@ -48,10 +48,10 @@ leaves code, issue, pull request and write permissions unverified.
 ## Codex and Claude Code
 
 Save a subscription reference, open **Manage**, and choose **Connect**. Keep
-Vibearr open while you authorize the connection in the provider tab.
+Viberr open while you authorize the connection in the provider tab.
 
 - For Codex, enter the displayed device code in ChatGPT and then choose
-  **Check sign-in** in Vibearr. The ChatGPT account or workspace may require
+  **Check sign-in** in Viberr. The ChatGPT account or workspace may require
   you to enable device authorization.
 - For Claude Code, paste the full one-time authorization code from the provider
   page into the sign-in form. It includes the text after `#`.
@@ -67,7 +67,7 @@ another account. If the runner cannot identify a legacy subscription login, it
 preserves the previous login and requires a separate connection for a verified
 replacement.
 
-Vibearr keeps one active connection per verified provider subscription. A
+Viberr keeps one active connection per verified provider subscription. A
 duplicate sign-in points to the existing connection. Renewing that connection
 preserves its token budget and weekly reset history. An account awaiting
 verification may hold processing until you check its stored login or reconnect.
@@ -78,7 +78,7 @@ reserves and weekly drain. If an upgrade found conflicting assignments, the
 connection holds processing until you explicitly save a selection here. See
 [Token Budgets](runner-settings.md#token-budgets).
 
-**Disconnect** blocks the subscription in Vibearr immediately and requests
+**Disconnect** blocks the subscription in Viberr immediately and requests
 cancellation and egress revocation for active work using it. Requests already
 sent to the provider and data already sent through a TLS connection cannot
 be recalled. If work still holds the login lease or the runner is unavailable,

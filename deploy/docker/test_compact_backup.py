@@ -70,7 +70,7 @@ class CompactBackupTests(unittest.TestCase):
 
 
 class BackupConnectionTests(unittest.TestCase):
-    def test_fresh_connection_uses_vibearr_database_and_user(self):
+    def test_fresh_connection_uses_viberr_database_and_user(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             secrets = root / "database-secrets"
@@ -81,8 +81,8 @@ class BackupConnectionTests(unittest.TestCase):
                 patch("deploy.docker.backup.sql", return_value="170000"),
             ):
                 connection(root)
-                self.assertEqual(os.environ["PGDATABASE"], "vibearr")
-                self.assertEqual(os.environ["PGUSER"], "vibearr")
+                self.assertEqual(os.environ["PGDATABASE"], "viberr")
+                self.assertEqual(os.environ["PGUSER"], "viberr")
 
 
 class WorkerChannelModeTests(unittest.TestCase):

@@ -11,7 +11,7 @@ from .models import Credential, CredentialSecretVersion
 from .test_models import TEST_KEY
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class BackendCredentialTests(TestCase):
     def make_credential(
         self, provider="github", kind="token", secret="backend-private-token"

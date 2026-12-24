@@ -9,8 +9,8 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from credentials.models import Credential
-from vibearr_app.api import read_body
-from vibearr_runner.gates import MAX_GATE_REPORT_BYTES, MAX_GATE_REPORT_READINGS
+from viberr_app.api import read_body
+from viberr_runner.gates import MAX_GATE_REPORT_BYTES, MAX_GATE_REPORT_READINGS
 
 from .auth import runner_api_view
 from .gate_models import RunnerGateEvidence

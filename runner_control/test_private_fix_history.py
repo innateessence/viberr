@@ -7,7 +7,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from credentials.test_models import TEST_KEY
-from vibearr_runner.private_fix import KIND, OUTCOME, operation_id
+from viberr_runner.private_fix import KIND, OUTCOME, operation_id
 
 from .models import Run, RunEvidence, RunRetention
 from .services import finish_run
@@ -28,7 +28,7 @@ DIFF = (
 )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class PrivateFixHistoryTests(NativeProtocolMixin, TestCase):
     publish_prs = False
 

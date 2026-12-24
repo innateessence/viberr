@@ -5,7 +5,7 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 
 from credentials.redaction import redact_run_payload
-from vibearr_app.api import read_body, string_field
+from viberr_app.api import read_body, string_field
 
 from .api import bounded_data, response_data, run_response
 from .auth import runner_api_view, token_digest
@@ -27,7 +27,7 @@ from .services import (
 @runner_api_view("POST")
 def bind_controller(request):
     read_body(request, [])
-    proof = request.headers.get("X-Vibearr-Controller-Secret", "")
+    proof = request.headers.get("X-Viberr-Controller-Secret", "")
     if len(proof) != 64 or any(
         character not in "0123456789abcdef" for character in proof
     ):

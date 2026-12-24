@@ -13,10 +13,10 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import selected_credential_values
 from credentials.references import snapshot_redaction_credential_ids
-from vibearr_app.api import read_body
-from vibearr_executor.contracts import digest
-from vibearr_runner import native_contract
-from vibearr_runner.analysis_contract import (
+from viberr_app.api import read_body
+from viberr_executor.contracts import digest
+from viberr_runner import native_contract
+from viberr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
     MAX_ANALYSIS_FILES,
     MAX_ANALYSIS_TOTAL,
@@ -28,7 +28,7 @@ from vibearr_runner.analysis_contract import (
     validate_analysis_path,
     validate_analysis_report,
 )
-from vibearr_runner.review_contract import (
+from viberr_runner.review_contract import (
     CREDENTIAL,
     SOURCE_CREDENTIAL,
     blob_sha,
@@ -502,7 +502,7 @@ def analysis_source_view(request, run_id):
     def operation():
         request_secrets = (
             request.headers["Authorization"].split()[1],
-            request.headers.get("X-Vibearr-Controller-Secret", ""),
+            request.headers.get("X-Viberr-Controller-Secret", ""),
             str(claim_token),
         )
         try:

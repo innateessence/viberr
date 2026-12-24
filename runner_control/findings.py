@@ -17,8 +17,8 @@ from credentials.references import (
 )
 from projects.models import Project
 from projects.validators import normalize_repository_url
-from vibearr_executor.contracts import canonical
-from vibearr_runner.review_contract import (
+from viberr_executor.contracts import canonical
+from viberr_runner.review_contract import (
     MAX_REVIEW_BLOB,
     MAX_REVIEW_FILES,
     MAX_REVIEW_REPORT,

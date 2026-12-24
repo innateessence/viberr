@@ -30,7 +30,7 @@ from runner_control.plan_presentation import (
 from runner_control.services import json_digest
 from runner_control.settings_forms import ProjectRunnerSettingsForm
 from runner_control.settings_models import ProjectRunnerSettings, RunnerSettings
-from vibearr_app.workspace_navigation import return_link, return_query
+from viberr_app.workspace_navigation import return_link, return_query
 from work_queue.models import QueueItem
 
 from .access import (

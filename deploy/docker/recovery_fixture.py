@@ -12,7 +12,7 @@ PROFILES = (("Restore fixture A", 45), ("Restore fixture B", 90))
 
 
 def main():
-    if os.environ.get("VIBEARR_DISPOSABLE_ACCEPTANCE") != "1" or sys.argv[1:] not in (
+    if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1" or sys.argv[1:] not in (
         ["seed"],
         ["verify"],
     ):
@@ -21,7 +21,7 @@ def main():
         )
     import django
 
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "vibearr_app.settings")
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "viberr_app.settings")
     django.setup()
     from django.db import transaction
     from django.utils import timezone

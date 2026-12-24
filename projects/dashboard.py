@@ -30,7 +30,7 @@ from runner_control.plan_presentation import (
     usage_observation_expired,
 )
 from runner_control.run_diagnostics import execution_diagnostics
-from vibearr_runner.gates import (
+from viberr_runner.gates import (
     WAIT_FOR_PROCESSING_CONTROLS,
     WAIT_FOR_SUBSCRIPTION_RESERVES,
     permits_active_prompt,

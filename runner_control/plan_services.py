@@ -3,8 +3,8 @@ from django.db import transaction
 
 from credentials.redaction import redact_run_payload
 
-from vibearr_runner.context import digest
-from vibearr_runner.native_contract import NativeContractError, sha
+from viberr_runner.context import digest
+from viberr_runner.native_contract import NativeContractError, sha
 
 from .models import ContextSnapshot, PlanVersion
 from .services import (

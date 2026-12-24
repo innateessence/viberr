@@ -639,3 +639,53 @@ class IndependentReviewMigrationTests(TransactionTestCase):
             name="New project", repository_url="https://github.com/example/new.git"
         )
         self.assertTrue(fresh.require_independent_review)
+
+
+class ValidationProfileRenameMigrationTests(TransactionTestCase):
+    def test_renames_saved_validation_profiles_and_keeps_other_settings(self):
+        before = [
+            ("projects", "0011_project_require_independent_review"),
+            ("runner_control", "0008_task_routes"),
+        ]
+        after = [
+            ("projects", "0012_rename_validation_profile"),
+            ("runner_control", "0009_rename_validation_policy_profile"),
+        ]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        old_apps = executor.loader.project_state(before).apps
+        project = old_apps.get_model("projects", "Project").objects.create(
+            name="Example",
+            repository_url="https://github.com/example/repo.git",
+            validation_profile="vibearr-python312-v1",
+        )
+        policy = {"validation_profile": project.validation_profile, "cpu_limit": 4}
+        schedules = old_apps.get_model("runner_control", "RunnerSchedule")
+        schedule, _ = schedules.objects.get_or_create(
+            pk=1, defaults={"name": "Always on"}
+        )
+        settings = old_apps.get_model("runner_control", "RunnerSettings")
+        settings.objects.update_or_create(
+            pk=1, defaults={"schedule": schedule, "execution_policy": policy}
+        )
+        override = old_apps.get_model("runner_control", "ProjectRunnerSettings")
+        override.objects.create(
+            project_id=project.pk,
+            overrides={"execution_policy": {"mode": "replace", "value": policy}},
+        )
+
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        new_apps = executor.loader.project_state(after).apps
+        migrated = new_apps.get_model("projects", "Project").objects.get(pk=project.pk)
+        self.assertEqual(migrated.validation_profile, "viberr-python312-v1")
+        expected_policy = {"validation_profile": "viberr-python312-v1", "cpu_limit": 4}
+        settings = new_apps.get_model("runner_control", "RunnerSettings")
+        self.assertEqual(settings.objects.get(pk=1).execution_policy, expected_policy)
+        override = new_apps.get_model("runner_control", "ProjectRunnerSettings")
+        self.assertEqual(
+            override.objects.get(project_id=project.pk).overrides,
+            {"execution_policy": {"mode": "replace", "value": expected_policy}},
+        )

@@ -9,11 +9,11 @@ from django.utils import timezone
 
 from credentials.redaction import redact_run_payload
 from projects.models import Project
-from vibearr_runner import native_contract as contract
-from vibearr_runner.factory_contract import repair_limit
-from vibearr_runner.factory_delivery import factory_enabled
-from vibearr_runner.factory_routing import AGENT_ROLES
-from vibearr_runner.policy import ExecutionPolicy
+from viberr_runner import native_contract as contract
+from viberr_runner.factory_contract import repair_limit
+from viberr_runner.factory_delivery import factory_enabled
+from viberr_runner.factory_routing import AGENT_ROLES
+from viberr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import (
     check_competing_work,
@@ -921,7 +921,7 @@ def validation_profile_binding(run, value, workspace, ctx):
         return None
     if not parent.requires_dependencies:
         raise RunConflict("This validation recipe cannot use a derived build.")
-    from vibearr_executor.validation_profile import validate_dependency_provenance
+    from viberr_executor.validation_profile import validate_dependency_provenance
 
     validate_dependency_provenance(proof, selected, parent=parent, run_id=str(run.pk))
     build = next(
@@ -1002,8 +1002,8 @@ def validate_intent_binding(run, value, operation_id=None):
         raise RunConflict("Unsupported native dispatch kind.")
     ready_build = None
     if kind == "agent":
-        from vibearr_executor.contracts import Limits
-        from vibearr_runner.native_sessions import NativeSession
+        from viberr_executor.contracts import Limits
+        from viberr_runner.native_sessions import NativeSession
 
         session = NativeSession.from_data(data["session"])
         if session.account != selected_account(run) or session.manifest[
@@ -1516,7 +1516,7 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
 
 @checked
 def validate_delivery(run, value):
-    from vibearr_runner.native_evidence import validate_native_evidence
+    from viberr_runner.native_evidence import validate_native_evidence
 
     require_publication_intent(run)
     validate_native_evidence(value)

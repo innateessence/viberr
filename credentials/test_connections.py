@@ -34,7 +34,7 @@ from .models import APISettings, Credential, RunnerPreflightGrant
 from .test_models import TEST_KEY
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ConnectionTests(TestCase):
     def setUp(self):
         self.account = self.credential("github", "token", "private-saved-token")
@@ -377,7 +377,7 @@ probe.main()
                 os.kill(int(pid_file.read_text()), 0)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ConnectionContentionTests(TransactionTestCase):
     @patch("credentials.connection_checks.external_check")
     def test_check_releases_credential_when_project_locked_in_other_transaction(

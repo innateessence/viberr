@@ -20,9 +20,9 @@ from runner_control.auth import token_digest
 from runner_control.models import Run, RunnerIdentity
 from runner_control.recovery_services import record_cancellation_request
 from runner_control.services import lock_controller
-from vibearr_executor.control_token import read_control_token
-from vibearr_runner.compact_connections import MediationClient
-from vibearr_runner.login_protocol import (
+from viberr_executor.control_token import read_control_token
+from viberr_runner.compact_connections import MediationClient
+from viberr_runner.login_protocol import (
     CALLBACK,
     FINGERPRINT,
     LIFETIME,
@@ -37,7 +37,7 @@ from .models import Credential, SubscriptionLogin
 from .references import snapshot_credential_ids
 
 
-TOKEN_FILE = Path("/run/vibearr/runner/api-token")
+TOKEN_FILE = Path("/run/viberr/runner/api-token")
 START_ACTIONS = {"start", "inspect", "disconnect", "recover", "cleanup"}
 FLOW_ACTIONS = {"status", "cancel", "submit"}
 IN_PROGRESS = {"starting", "challenge", "authorizing", "retry", "cleanup_pending"}
@@ -78,7 +78,7 @@ def runner_channel(*, lock=False):
     )
     runner = queryset.filter(
         enabled=True,
-        name=os.environ.get("VIBEARR_RUNNER_NAME", "docker-runner"),
+        name=os.environ.get("VIBERR_RUNNER_NAME", "docker-runner"),
         token_digest=token_digest(token),
     ).first()
     if runner is None or not FINGERPRINT.fullmatch(runner.controller_digest):

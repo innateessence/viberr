@@ -9,8 +9,8 @@ from credentials.models import Credential, RunnerPreflightGrant, SubscriptionLog
 from credentials.redaction import selected_credential_values
 from credentials.subscription_authority import verified_subscription_owner
 from projects.access import github_read_references
-from vibearr_app.api import read_body, string_field
-from vibearr_runner.factory_routing import AGENT_ROLES, factory_role_stage
+from viberr_app.api import read_body, string_field
+from viberr_runner.factory_routing import AGENT_ROLES, factory_role_stage
 from work_queue.models import QueueItem
 
 from .api import run_response
@@ -390,11 +390,11 @@ def credential_document(credential):
             )
     except ImproperlyConfigured:
         unavailable(
-            "Credential encryption is unavailable; configure VIBEARR_CREDENTIAL_KEY."
+            "Credential encryption is unavailable; configure VIBERR_CREDENTIAL_KEY."
         )
     except ValidationError:
         unavailable(
-            "Unable to decrypt or validate the selected credential; replace it or check VIBEARR_CREDENTIAL_KEY."
+            "Unable to decrypt or validate the selected credential; replace it or check VIBERR_CREDENTIAL_KEY."
         )
     return {
         "schema_version": 1,

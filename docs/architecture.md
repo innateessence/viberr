@@ -1,6 +1,6 @@
 # Four-container runtime
 
-Vibearr has four persistent services: `app`, `postgres`, `runner` and `worker`.
+Viberr has four persistent services: `app`, `postgres`, `runner` and `worker`.
 The app supervises Django and durable PostgreSQL jobs for GitHub issue and PR
 discovery and scheduled base-branch scans. PostgreSQL owns application data.
 The trusted runner owns the controller journal, execution scheduling, publication
@@ -115,4 +115,4 @@ All tests, migration, qualification, packaging, browser and recovery processes
 also run in Docker. Maintenance jobs are temporary and do not add persistent
 services. See [operations](docker-operations.md), [execution policy](runner-execution-policy.md),
 [recovery](runner-recovery.md), [factory execution](software-factory-plan.md) and
-[release acceptance](vibearr-mvp.md).
+[release acceptance](viberr-mvp.md).

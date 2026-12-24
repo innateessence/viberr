@@ -10,14 +10,14 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential
 from credentials.redaction import selected_credential_values
-from vibearr_executor.validation_profile import STDLIB_PROFILE_ID
-from vibearr_runner import native_contract as native
-from vibearr_runner.analysis_contract import (
+from viberr_executor.validation_profile import STDLIB_PROFILE_ID
+from viberr_runner import native_contract as native
+from viberr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
     AnalysisContractError,
     validate_analysis_report,
 )
-from vibearr_runner.review_contract import CREDENTIAL, SOURCE_CREDENTIAL, git_sha
+from viberr_runner.review_contract import CREDENTIAL, SOURCE_CREDENTIAL, git_sha
 from work_queue.models import QueueItem
 
 from .analysis_evidence import successful_reviewer, validate_probe_result_binding
@@ -222,6 +222,6 @@ def public_issue(analysis, finding, fingerprint):
             f"**Reproduction.** The same calculation raised `{error}` twice with {reproduction}.\n\n"
             f"**Expected.** Handle or explicitly reject {input_label} according to the function's "
             "input contract before evaluating the expression.\n\n"
-            f"<!-- vibearr-issue:{analysis['repository_id']}:{fingerprint} -->"
+            f"<!-- viberr-issue:{analysis['repository_id']}:{fingerprint} -->"
         ),
     }

@@ -7,7 +7,7 @@ from django.utils import timezone
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project
-from vibearr_runner.native_contract import delivery_record
+from viberr_runner.native_contract import delivery_record
 from work_queue.models import QueueItem
 from .models import Run, RunEvidence, RunnerHealth, RunnerIdentity
 
@@ -86,7 +86,7 @@ class OperationsUITests(TestCase):
         self.assertContains(response, "&lt;img")
         self.assertNotContains(response, "<img")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_activity_redacts_selected_credentials_and_claim_tokens(self):
         credential = Credential(name="UI repository", provider="github", kind="token")
         credential.set_secret("ui-selected-secret")
@@ -160,7 +160,7 @@ class OperationsUITests(TestCase):
         workspace = {
             "repository_id": 30,
             "repository": "example/ui",
-            "branch": "vibearr/queue",
+            "branch": "viberr/queue",
             "base_branch": "main",
             "base_revision": "a" * 40,
             "tree_sha": "b" * 40,

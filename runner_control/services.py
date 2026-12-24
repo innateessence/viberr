@@ -13,11 +13,11 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import redact_run_payload
 from credentials.models import SubscriptionLogin
-from vibearr_runner.private_fix import (
+from viberr_runner.private_fix import (
     KIND as PRIVATE_FIX,
     OUTCOME as PRIVATE_FIX_OUTCOME,
 )
-from vibearr_runner.private_fix import operation_id as private_fix_operation
+from viberr_runner.private_fix import operation_id as private_fix_operation
 
 from work_queue.models import QueueItem
 from work_queue.services import claim_item, finish_item
@@ -213,7 +213,7 @@ def claim_run(
         )
 
     from projects.models import Project
-    from vibearr_runner.gates import schedule
+    from viberr_runner.gates import schedule
     from .configuration import shared_configuration
     from .configuration_order import advance_turn, claim_selection
     from .plan_presentation import present_workspace_payload
@@ -428,7 +428,7 @@ def record_evidence(
         raise RunConflict("This operation ID is reserved for private analysis.")
     if operation_id == private_fix_operation(run.pk) and kind != PRIVATE_FIX:
         raise RunConflict("This operation ID is reserved for private fix evidence.")
-    from vibearr_runner.native_contract import ARTIFACT_KINDS, FACT_KINDS
+    from viberr_runner.native_contract import ARTIFACT_KINDS, FACT_KINDS
 
     if is_review_run(run) and kind not in {
         "native_intent",

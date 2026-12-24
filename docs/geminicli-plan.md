@@ -15,7 +15,7 @@ and containment proof on the selected worker boot.
 
 ## Product decision
 
-Use **GeminiCLI** everywhere in Vibearr's UI. Use `geminicli` as the proposed
+Use **GeminiCLI** everywhere in Viberr's UI. Use `geminicli` as the proposed
 provider ID, `login` as the credential kind and Google's unmodified Antigravity
 CLI (`agy`) as the internal executable. Ship one Google backend. Google
 [ended consumer Google sign-in for Gemini CLI](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals)
@@ -81,8 +81,8 @@ Docker check and the account evidence still required.
   and callback. Keep codes, identity details and CLI state out of logs, browser
   history and saved reports. Commit a staged login only after the app approves
   its fingerprint.
-- Extend [managed login](../vibearr_executor/managed_login.py) and
-  [runner mediation](../vibearr_runner/compact_connections.py) for the storage
+- Extend [managed login](../viberr_executor/managed_login.py) and
+  [runner mediation](../viberr_runner/compact_connections.py) for the storage
   proven in step 1. Existing bounded JSON file handling may need a separate
   storage adapter. Keep durable state in the private runner login volume. Pass
   only the selected opaque CLI state to a disposable task. Accept renewal only
@@ -99,16 +99,16 @@ Docker check and the account evidence still required.
 
 ### 3. Enforce the Plus allowance before spending it
 
-- Register the backend in [usage adapters](../vibearr_runner/backend_registry.py)
+- Register the backend in [usage adapters](../viberr_runner/backend_registry.py)
   and the runner's private usage path. Invoke the CLI with a deadline, bounded
-  output and a current grant. The existing [HTTP usage readers](../vibearr_runner/subscription_usage.py)
+  output and a current grant. The existing [HTTP usage readers](../viberr_runner/subscription_usage.py)
   use provider tokens directly and must stay specific to their current providers.
 - For the first release, support one verified weekly Gemini allowance shared
   across profiles using that subscription. Accept a remaining percentage or
   derive it from counts only with a known total. Block ambiguous model groups,
   unexpected limits, stale readings, missing resets and exhausted quota. After a
   reset, require a fresh reading. Token counts from a task cannot establish quota.
-- Make required windows provider-specific in [runner gates](../vibearr_runner/gates.py),
+- Make required windows provider-specific in [runner gates](../viberr_runner/gates.py),
   [report validation](../runner_control/gate_api.py) and eligibility displays.
   Check the weekly limit before claim, model probe and each new prompt, even
   without a budget. Require remaining usage strictly above the reserve, default
@@ -122,12 +122,12 @@ Docker check and the account evidence still required.
 ### 4. Run a private review through the native adapter
 
 - Wire [project approvals](../projects/access.py), [task routes](../runner_control/task_routes.py),
-  shared selection, preflight grants and [runner dispatch](../vibearr_runner/shared_dispatch.py).
+  shared selection, preflight grants and [runner dispatch](../viberr_runner/shared_dispatch.py).
   Validate the exact model ID against the account listing and pin the credential
   version, model and worker binding. Reject unsupported roles on both sides.
   The **Review PRs** row also feeds factory reviews. Until those roles qualify,
   reject factory fixes that would use GeminiCLI for review or decision.
-- Extend [native task launch](../vibearr_executor/native_task.py) and registered
+- Extend [native task launch](../viberr_executor/native_task.py) and registered
   profiles. Use the [private review contract](runner-execution-policy.md) with
   an empty working directory, fixed prompt and canonical input. Send one JSON
   user event on stdin and close the pipe. Use [headless streaming](https://antigravity.google/docs/cli/headless/)
@@ -138,7 +138,7 @@ Docker check and the account evidence still required.
   hooks, plugins, MCP, subagents, shell, file and web tools. Reject API keys,
   Cloud billing, alternate endpoints and repository overrides. Prove these
   restrictions on the current worker boot.
-- Add a parser to [NativeCLIAdapter](../vibearr_runner/native_cli.py). Require
+- Add a parser to [NativeCLIAdapter](../viberr_runner/native_cli.py). Require
   one conversation, matching model, one successful terminal result, zero exit
   and the worker's protected receipts. Validate the full response against the
   review contract for reviews and the existing greeting probe for authentication.

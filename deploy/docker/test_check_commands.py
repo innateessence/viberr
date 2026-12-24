@@ -29,7 +29,7 @@ class CommandFailureTests(unittest.TestCase):
     def test_failed_target_inspection_records_exact_status(self):
         function = self.section("checks.sh", "qualify_worker() {", "observe_phase() {")
         stub = """
-VIBEARR_TOOLS_IMAGE=unused
+VIBERR_TOOLS_IMAGE=unused
 compose() { printf '%064d\\n' 1 2 3; }
 docker() { if [[ $1 == inspect ]]; then return 23; fi; cat >/dev/null; echo '{}'; }
 """
@@ -41,7 +41,7 @@ docker() { if [[ $1 == inspect ]]; then return 23; fi; cat >/dev/null; echo '{}'
     def qualification_cli(self, status):
         function = self.section("checks.sh", "qualify_worker() {", "observe_phase() {")
         stub = """
-VIBEARR_TOOLS_IMAGE=unused
+VIBERR_TOOLS_IMAGE=unused
 compose() {
   if [[ $1 == ps ]]; then printf '%064d\\n' 1 2 3; return; fi
   if ((CLI_STATUS == 0)); then echo '{"passed":true}'; fi
@@ -147,7 +147,7 @@ failure_state() { echo '{"oom_killed":false}'; }
         section = self.section(
             "checks.sh", "  binding_listing=", "  candidate_result=0"
         )
-        stub = "VIBEARR_TOOLS_IMAGE=unused; docker() { printf '%064d\\n' 1 2 3; return 26; };\n"
+        stub = "VIBERR_TOOLS_IMAGE=unused; docker() { printf '%064d\\n' 1 2 3; return 26; };\n"
         with TemporaryDirectory() as directory:
             (Path(directory) / "source.json").write_text("{}")
             result = self.run_shell(
@@ -170,13 +170,13 @@ failure_state() { echo '{"oom_killed":false}'; }
         text = source.read_text()
         section = text[
             text.index("while IFS=") : text.index(
-                "export VIBEARR_RUNNER_IMAGE_ID VIBEARR_WORKER_IMAGE_ID"
+                "export VIBERR_RUNNER_IMAGE_ID VIBERR_WORKER_IMAGE_ID"
             )
         ]
         stub = """
 image_listing=$'runner-image\\nworker-image'
-VIBEARR_RUNNER_IMAGE_ID=''
-VIBEARR_WORKER_IMAGE_ID=''
+VIBERR_RUNNER_IMAGE_ID=''
+VIBERR_WORKER_IMAGE_ID=''
 docker() { printf '%s sha256:%064d\\n' "${3%-image}" 1; return 28; }
 """
         result = self.run_shell(stub + section + "\necho STARTED\n")
@@ -202,9 +202,9 @@ docker() { printf '%s sha256:%064d\\n' "${3%-image}" 1; return 28; }
     def check_failed_base_inspection(self, source):
         text = source.read_text()
         section = text[
-            text.index("worker_base_after=") : text.index("VIBEARR_RUNNER_IMAGE_ID=")
+            text.index("worker_base_after=") : text.index("VIBERR_RUNNER_IMAGE_ID=")
         ]
-        stub = "VIBEARR_WORKER_BASE_IMAGE=base; VIBEARR_WORKER_BASE_IMAGE_ID=selected; docker() { echo selected; return 31; };\n"
+        stub = "VIBERR_WORKER_BASE_IMAGE=base; VIBERR_WORKER_BASE_IMAGE_ID=selected; docker() { echo selected; return 31; };\n"
         result = self.run_shell(stub + section + "\necho STARTED\n")
         self.assertEqual(result.returncode, 31, result.stderr)
         self.assertNotIn("STARTED", result.stdout)
@@ -251,7 +251,7 @@ docker() { printf '%s sha256:%064d\\n' "${3%-image}" 1; return 28; }
         command = line.split("-c '", 1)[1].split("' >", 1)[0]
         stub = """
 black() { :; }; ruff() { :; }; mypy() { :; }; shellcheck() { :; }; actionlint() { :; }
-python() { if [[ $* == '-m vibearr_runner.verify' ]]; then mkdir permission-probe; fi; }
+python() { if [[ $* == '-m viberr_runner.verify' ]]; then mkdir permission-probe; fi; }
 """
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -287,7 +287,7 @@ python() { if [[ $* == '-m vibearr_runner.verify' ]]; then mkdir permission-prob
             if value == "--volume"
         ]
         self.assertEqual(added, ["DAC_OVERRIDE"])
-        self.assertEqual(mounts, ["$VIBEARR_BACKUP_VOLUME:/backups:ro"])
+        self.assertEqual(mounts, ["$VIBERR_BACKUP_VOLUME:/backups:ro"])
         self.assertEqual(arguments[arguments.index("--cap-drop") + 1], "ALL")
         self.assertEqual(arguments[arguments.index("--network") + 1], "none")
         self.assertIn("--read-only", arguments)
@@ -307,7 +307,7 @@ class NativeCodexImageFailureTests(unittest.TestCase):
         )
         command = (
             stub
-            + "VIBEARR_CHECK_OUTPUT="
+            + "VIBERR_CHECK_OUTPUT="
             + shlex.quote(str(Path(directory) / "evidence"))
             + " bash "
             + shlex.quote(str(script))

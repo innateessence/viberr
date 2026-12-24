@@ -10,7 +10,7 @@ import time
 
 
 STARTUP_LOCK = 839150276410
-HEARTBEAT = Path("/tmp/vibearr-scheduler-heartbeat")
+HEARTBEAT = Path("/tmp/viberr-scheduler-heartbeat")
 
 
 def signal_group(process, signum):
@@ -119,7 +119,7 @@ def main():
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
     HEARTBEAT.unlink(missing_ok=True)
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "vibearr_app.settings")
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "viberr_app.settings")
     import django
     from django.db import OperationalError, connection
 
@@ -148,14 +148,14 @@ def main():
             "python",
             "manage.py",
             "docker_bootstrap_runner",
-            os.environ.get("VIBEARR_RUNNER_NAME", "docker-runner"),
+            os.environ.get("VIBERR_RUNNER_NAME", "docker-runner"),
         ]
         if not startup_command(command, stop):
             return 0
     commands = [
         [
             "gunicorn",
-            "vibearr_app.wsgi:application",
+            "viberr_app.wsgi:application",
             "--bind",
             "0.0.0.0:8000",
             "--workers",

@@ -14,10 +14,10 @@ from django.urls import reverse
 
 from credentials.models import APISettings, RunnerPreflightGrant
 from projects.models import Project, ValidationChecks
-from vibearr_runner import processes
-from vibearr_runner.journal import Journal
-from vibearr_runner.test_factory_spec_sessions import RoleExecutor
-from vibearr_runner.workspaces import Workspace, git
+from viberr_runner import processes
+from viberr_runner.journal import Journal
+from viberr_runner.test_factory_spec_sessions import RoleExecutor
+from viberr_runner.workspaces import Workspace, git
 from work_queue.github import GitHubAPIError
 from work_queue.models import QueueItem
 from work_queue.services import source_wait_reason
@@ -99,7 +99,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
         self.worker = MixedWorkflowWorker(self.login.pk)
         self.enterContext(
             patch(
-                "vibearr_executor.client.Client.from_environment",
+                "viberr_executor.client.Client.from_environment",
                 return_value=self.worker,
             )
         )
@@ -110,7 +110,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
         )
         self.enterContext(
             patch(
-                "vibearr_runner.delivery.SupervisorGit.command",
+                "viberr_runner.delivery.SupervisorGit.command",
                 side_effect=AssertionError("Unexpected remote Git operation."),
             )
         )
@@ -138,7 +138,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             "Held issue",
             fix_issues=True,
             issues=[
-                issue(41, body=PRIVATE_ISSUE_BODY, labels=[{"name": "vibearr:hold"}])
+                issue(41, body=PRIVATE_ISSUE_BODY, labels=[{"name": "viberr:hold"}])
             ],
         )
         self.register_repository(
@@ -311,7 +311,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             payload,
             content_type="application/json",
             HTTP_AUTHORIZATION=f"Bearer {runner.token}",
-            HTTP_X_VIBEARR_CONTROLLER_SECRET=runner.controller_secret,
+            HTTP_X_VIBERR_CONTROLLER_SECRET=runner.controller_secret,
         )
         self.assertEqual(denied.status_code, 400, denied.content)
         self.assertNotIn(PUBLICATION_TOKEN, denied.content.decode())
@@ -405,11 +405,11 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
         self.project.save(update_fields=["permitted_author_ids"])
         with (
             patch(
-                "vibearr_runner.processes.subprocess.Popen",
+                "viberr_runner.processes.subprocess.Popen",
                 side_effect=self.local_git_only,
             ),
             patch(
-                "vibearr_runner.workspaces.WorkspaceManager.prepare",
+                "viberr_runner.workspaces.WorkspaceManager.prepare",
                 autospec=True,
                 side_effect=self.local_checkout,
             ),

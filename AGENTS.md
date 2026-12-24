@@ -6,9 +6,9 @@
 - `projects/` owns repository configuration; `credentials/` owns encrypted credentials and settings.
 - `runner_control/` owns scoped machine APIs, immutable contexts/plans, artifacts, recovery, retention and operator views.
 - `system_logs/` owns redacted application events.
-- `vibearr_runner/` is the independent standard-library supervisor, native backends, workspaces, Git delivery and recovery. Tests and Git/OS acceptance live beside it.
-- `vibearr_executor/` owns the authenticated preprovisioned worker, task isolation, trusted checks and client. It has no runtime Docker daemon access.
-- `vibearr_app/` contains settings, root routing and ASGI/WSGI.
+- `viberr_runner/` is the independent standard-library supervisor, native backends, workspaces, Git delivery and recovery. Tests and Git/OS acceptance live beside it.
+- `viberr_executor/` owns the authenticated preprovisioned worker, task isolation, trusted checks and client. It has no runtime Docker daemon access.
+- `viberr_app/` contains settings, root routing and ASGI/WSGI.
 - App templates/static assets live with each app; shared navigation is `templates/base.html`.
 - `deploy/docker/` owns immutable image recipes, qualification and operator tooling.
 
@@ -75,9 +75,9 @@ PRs. Runtime automatic merging is not supported.
 
 ## Security and configuration
 
-Keep `.env` and tokens untracked. Use `VIBEARR_API_TOKEN` for queue APIs,
-`VIBEARR_URL` for the runner's queue connection, `VIBEARR_POSTGRES_PASSWORD` and
-`VIBEARR_CREDENTIAL_KEY`. The four persistent services are `app`, `postgres`,
+Keep `.env` and tokens untracked. Use `VIBERR_API_TOKEN` for queue APIs,
+`VIBERR_URL` for the runner's queue connection, `VIBERR_POSTGRES_PASSWORD` and
+`VIBERR_CREDENTIAL_KEY`. The four persistent services are `app`, `postgres`,
 `runner` and `worker`. The app owns issue imports;
 the runner owns execution scheduling, selected accounts, Git delivery and private
 journals. Publication credentials are separate from issue-import credentials.

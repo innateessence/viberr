@@ -190,7 +190,7 @@ class RetentionTests(TestCase):
 
     def test_http_reporting_ack_requires_controller_volume_proof(self):
         self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer test-token"
-        self.client.defaults["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = "incorrect-proof"
+        self.client.defaults["HTTP_X_VIBERR_CONTROLLER_SECRET"] = "incorrect-proof"
         response = self.client.post(
             reverse("runner_retention_ack", args=[self.run.pk]),
             json.dumps(
@@ -267,7 +267,7 @@ class RetentionTests(TestCase):
         self.assertEqual(response.status_code, 403)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode("ascii"))
+@override_settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode("ascii"))
 class OperatorPresentationTests(TestCase):
     def setUp(self):
         from credentials.models import Credential
@@ -430,7 +430,7 @@ class OperatorPresentationTests(TestCase):
         self.assertEqual(window["window_id"], "[redacted] [redacted]")
 
     def test_unavailable_selected_key_hides_expanded_content(self):
-        with override_settings(VIBEARR_CREDENTIAL_KEY=""):
+        with override_settings(VIBERR_CREDENTIAL_KEY=""):
             detail = self.client.get(reverse("runner_plan_detail", args=[self.run.pk]))
             history = self.client.get(reverse("runner_system"))
             gate = self.client.get(reverse("runner_gates"))
@@ -629,7 +629,7 @@ class OperatorPresentationTests(TestCase):
             kind="token",
             encrypted_payload="unselected-invalid",
         )
-        with override_settings(VIBEARR_CREDENTIAL_KEY=""):
+        with override_settings(VIBERR_CREDENTIAL_KEY=""):
             response = self.client.get(reverse("api_settings"))
         self.assert_safe(response, global_values=True)
         self.assertContains(response, "unavailable")
@@ -818,7 +818,7 @@ class OperatorPresentationTests(TestCase):
         self.current.save(update_fields=["name"])
         self.project.name = "Project: previous-global-selection"
         self.project.save()
-        with override_settings(VIBEARR_CREDENTIAL_KEY=""):
+        with override_settings(VIBERR_CREDENTIAL_KEY=""):
             created = self.client.get(reverse("project_list"))
             edited = self.client.get(reverse("edit_project", args=[self.project.pk]))
         self.assert_safe(created, global_values=True)

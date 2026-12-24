@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% load static l10n %}
-{% block title %}Dashboard · Vibearr{% endblock %}
+{% block title %}Dashboard · Viberr{% endblock %}
 {% block dashboard_current %} aria-current="page"{% endblock %}
 {% block extra_styles %}<link rel="stylesheet" href="{% static 'projects/dashboard.css' %}">{% endblock %}
 {% block heading %}
@@ -31,7 +31,7 @@
   </section>
 
   {% if setup %}
-  <nav class="panel dashboard-setup" aria-label="Set up Vibearr">
+  <nav class="panel dashboard-setup" aria-label="Set up Viberr">
     <a href="{% url 'credential_list' %}#add-credential">{% include "_icon.html" with name="connection" %}Connect GitHub</a>
     <a href="{% url 'project_list' %}#add-project">{% include "_icon.html" with name="plus" %}Add project</a>
     <a href="{% url 'coding_runner_list' %}">{% include "_icon.html" with name="terminal" %}Configure runner</a>
@@ -86,7 +86,7 @@
       {% elif not contribution_history_unavailable %}<p class="dashboard-empty">No GitHub contributions confirmed in this period.</p>{% endif %}
       <footer>
         <a class="dashboard-link" href="{% url 'runner_plan_history' %}">View contribution history{% include "_icon.html" with name="arrow" %}</a>
-        <span class="dashboard-meta">Times show when Vibearr confirmed each write.</span>
+        <span class="dashboard-meta">Times show when Viberr confirmed each write.</span>
       </footer>
     </section>
     </div>

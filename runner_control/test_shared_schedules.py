@@ -7,7 +7,7 @@ from django.core.management import call_command
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 
-from vibearr_runner.gates import schedule
+from viberr_runner.gates import schedule
 from work_queue.services import enqueue_item
 
 from .configuration import configuration_document

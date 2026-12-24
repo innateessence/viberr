@@ -6,7 +6,7 @@ from django.db import migrations, models
 import django.db.models.deletion
 import runner_control.validators
 import uuid
-import vibearr_runner.policy
+import viberr_runner.policy
 
 
 def seed_defaults(apps, schema_editor):
@@ -294,7 +294,7 @@ class Migration(migrations.Migration):
                 (
                     "execution_policy",
                     models.JSONField(
-                        default=vibearr_runner.policy.default_execution_policy,
+                        default=viberr_runner.policy.default_execution_policy,
                         validators=[
                             runner_control.validators.validate_execution_policy
                         ],

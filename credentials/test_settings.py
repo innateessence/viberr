@@ -12,7 +12,7 @@ from .models import APISettings, Credential
 from .test_models import TEST_KEY
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class APISettingsTests(TestCase):
     def setUp(self):
         self.url = reverse("api_settings")

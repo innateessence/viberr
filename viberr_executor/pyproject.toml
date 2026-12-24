@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "viberr-executor"
+version = "0.1.0"
+description = "Trusted standalone OCI executor and authenticated supervisor client"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+viberr-worker = "viberr_executor.compact_worker:main"
+
+[tool.setuptools]
+packages = ["viberr_executor"]
+package-dir = {viberr_executor = "."}
+
+[tool.setuptools.package-data]
+viberr_executor = ["Worker.Dockerfile", "validation-requirements.txt", "validation_*.toml", "validation_mypy.ini"]

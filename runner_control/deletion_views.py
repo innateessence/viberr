@@ -9,7 +9,7 @@ from django.views.decorators.http import require_http_methods
 
 from credentials.models import Credential
 from projects.models import Project
-from vibearr_app.workspace_navigation import return_link
+from viberr_app.workspace_navigation import return_link
 from work_queue.models import QueueItem
 from work_queue.services import delete_queue_item
 

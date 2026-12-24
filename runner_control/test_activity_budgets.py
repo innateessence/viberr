@@ -21,7 +21,7 @@ from .test_support import (
 )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ActivityBudgetTests(TestCase):
     def setUp(self):
         self.now = timezone.now().replace(microsecond=0)

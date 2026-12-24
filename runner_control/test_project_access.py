@@ -31,7 +31,7 @@ from .test_support import (
 )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ProjectAccessTests(TestCase):
     def setUp(self):
         self.runner = RunnerIdentity.objects.create(
@@ -322,7 +322,7 @@ class ProjectAccessTests(TestCase):
         self.assertEqual(self.claim()["item"]["id"], self.item.pk)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ProjectAccessMigrationTests(TransactionTestCase):
     def test_upgrade_preserves_explicit_choices_without_binding_an_unassigned_profile(
         self,

@@ -11,15 +11,15 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from vibearr_runner.test_factory_spec_sessions import BASE_ROLES, RoleExecutor
+from viberr_runner.test_factory_spec_sessions import BASE_ROLES, RoleExecutor
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
-from vibearr_executor.artifacts import digest, pack
-from vibearr_runner import native_contract as contract
-from vibearr_runner.factory_roles import freeze_context, validate_issue_intake
-from vibearr_runner.factory_routing import route
-from vibearr_runner.native_codex import CODEX_VERSION
-from vibearr_runner.native_sessions import NativeSession
+from viberr_executor.artifacts import digest, pack
+from viberr_runner import native_contract as contract
+from viberr_runner.factory_roles import freeze_context, validate_issue_intake
+from viberr_runner.factory_routing import route
+from viberr_runner.native_codex import CODEX_VERSION
+from viberr_runner.native_sessions import NativeSession
 from work_queue.github import issue_revision
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, import_issue, refresh_issue_for_launch
@@ -413,7 +413,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryNativeTests(FactoryNativeFixture, TestCase):
     def test_reporting_followup_role_uses_its_frozen_review_connection(self):
         credential = Credential(
@@ -709,7 +709,7 @@ class FactoryNativeTests(FactoryNativeFixture, TestCase):
             self.write("native_workspace", document)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class IssueIntakeTests(FactoryNativeFixture, TestCase):
     def setUp(self):
         super().setUp()
@@ -723,7 +723,7 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         self.project.enabled_at = timezone.now() - timedelta(days=1)
         self.project.save()
         self.fresh_issue = source_issue(
-            author_id=456, labels=["vibearr:priority-high"], revision_version=2
+            author_id=456, labels=["viberr:priority-high"], revision_version=2
         )
         import_issue(project=self.project, repository_id=123, **self.fresh_issue)
         self.intake["criteria"].append(
@@ -986,7 +986,7 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         current = dict(self.fresh_issue)
 
         def hold_issue(*args, **kwargs):
-            current["labels"] = [*current["labels"], "vibearr:hold"]
+            current["labels"] = [*current["labels"], "viberr:hold"]
             current["revision"] = issue_revision(current)
             return {}, set()
 
@@ -1212,7 +1212,7 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         self.assertFalse(self.run.factory_artifacts.exists())
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryGenerationTests(FactoryNativeFixture, TestCase):
     def setUp(self):
         super().setUp()
@@ -1423,7 +1423,7 @@ class FactoryGenerationTests(FactoryNativeFixture, TestCase):
         self.assertIn("Published factory work", response.json()["error"])
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryCandidateAuthorityTests(artifact_fixture.FactoryFixture, TestCase):
     factory_checks = True
 
@@ -1464,7 +1464,7 @@ class FactoryCandidateAuthorityTests(artifact_fixture.FactoryFixture, TestCase):
                     require_artifact_binding(artifacts, changed)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryRepairLimitTests(FactoryNativeFixture, TestCase):
     def configure_repairs(self, limit):
         self.configuration["max_repairs"] = limit

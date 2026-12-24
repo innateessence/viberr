@@ -7,8 +7,8 @@ from django.db.models import Case, Exists, OuterRef, When, prefetch_related_obje
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET
-from vibearr_app.workspace_navigation import return_link, return_query
-from vibearr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
+from viberr_app.workspace_navigation import return_link, return_query
+from viberr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
 
 from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available

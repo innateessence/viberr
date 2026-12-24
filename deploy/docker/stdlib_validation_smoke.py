@@ -3,13 +3,13 @@
 from datetime import datetime, timedelta, timezone
 import json
 
-from vibearr_executor.artifacts import pack
-from vibearr_executor.contracts import digest, sha256
-from vibearr_executor.integrated_validate import validation_connection
-from vibearr_executor.validation_profile import STDLIB_PROFILE_ID
-from vibearr_runner.analysis_contract import probe_source
-from vibearr_runner.native_validation import CandidateSource
-from vibearr_runner.validation_cli import run_candidate
+from viberr_executor.artifacts import pack
+from viberr_executor.contracts import digest, sha256
+from viberr_executor.integrated_validate import validation_connection
+from viberr_executor.validation_profile import STDLIB_PROFILE_ID
+from viberr_runner.analysis_contract import probe_source
+from viberr_runner.native_validation import CandidateSource
+from viberr_runner.validation_cli import run_candidate
 
 
 TEST = b"""\

@@ -69,7 +69,7 @@ class ProjectForm(forms.ModelForm):
         initial=1,
         required=False,
         help_text=(
-            "Applies to pull requests opened by Vibearr, including manual tasks. "
+            "Applies to pull requests opened by Viberr, including manual tasks. "
             "Leave blank to keep the saved limit or use 1 for a new project."
         ),
     )
@@ -207,7 +207,7 @@ class ProjectForm(forms.ModelForm):
             "fix_issues": "Fix issues",
             "require_independent_review": "Require independent review",
             "review_prs": "Review PRs",
-            "publish_prs": "Open and maintain Vibearr pull requests",
+            "publish_prs": "Open and maintain Viberr pull requests",
             "publish_reviews": "Post reviews on GitHub",
             "analyze_project": "Analyze project",
             "file_issues": "File verified issues on GitHub",
@@ -225,7 +225,7 @@ class ProjectForm(forms.ModelForm):
                 "The runner stops active automatic work at its next source check. You can still submit manual tasks."
             ),
             "fix_issues": (
-                "With Monitored on, Vibearr imports GitHub issues. Private fixes and their checks appear in History. "
+                "With Monitored on, Viberr imports GitHub issues. Private fixes and their checks appear in History. "
                 "Opening a pull request requires passing checks and required reviews, approved publication access "
                 "and room under the open PR limit."
             ),
@@ -235,7 +235,7 @@ class ProjectForm(forms.ModelForm):
                 "Any other required checks and reviews still apply."
             ),
             "review_prs": (
-                "With Monitored on, review incoming pull requests, including forks. Vibearr saves a private report "
+                "With Monitored on, review incoming pull requests, including forks. Viberr saves a private report "
                 "in History. Reviews use the code runner's review model and the GitHub read credential."
             ),
             "publish_reviews": (
@@ -244,7 +244,7 @@ class ProjectForm(forms.ModelForm):
                 "in any 24 hours."
             ),
             "publish_prs": (
-                "Push branches to the configured fork or upstream and open or update Vibearr pull requests. "
+                "Push branches to the configured fork or upstream and open or update Viberr pull requests. "
                 "A human decides when to merge."
             ),
             "analyze_project": (
@@ -260,7 +260,7 @@ class ProjectForm(forms.ModelForm):
         }
         widgets = {
             "permitted_author_ids": forms.TextInput(),
-            "name": forms.TextInput(attrs={"placeholder": "e.g. vibearr"}),
+            "name": forms.TextInput(attrs={"placeholder": "e.g. viberr"}),
             "repository_url": forms.URLInput(
                 attrs={"placeholder": "https://github.com/owner/repo"}
             ),

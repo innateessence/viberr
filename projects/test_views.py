@@ -29,7 +29,7 @@ class ProjectViewTests(TestCase):
     def setUp(self):
         self.data = {
             "name": "Nightly",
-            "repository_url": "https://github.com/example/vibearr",
+            "repository_url": "https://github.com/example/viberr",
             "base_branch": "develop",
         }
         self.url = reverse("project_list")
@@ -63,7 +63,7 @@ class ProjectViewTests(TestCase):
         row = next(row for row in rows if row.pk == project.pk)
         return {"monitored": state, "edit_version": row.edit_version}
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def create_credential(self, name="GitHub work account"):
         credential = Credential(name=name, kind=Credential.Kind.TOKEN)
         credential.set_secret("private-token")
@@ -115,14 +115,14 @@ class ProjectViewTests(TestCase):
         self.assertContains(response, "Upstream GitHub repository URL")
         self.assertEqual(response.context["form"]["fork_url"].value(), "")
         self.data.update(
-            fork_url="https://github.com/member/vibearr/",
+            fork_url="https://github.com/member/viberr/",
             github_fork_repository_id="99",
             github_fork_owner_id="42",
         )
         response = self.client.post(self.url, self.data, follow=True)
         self.assertRedirects(response, self.url)
         project = Project.objects.get()
-        self.assertEqual(project.fork_url, "https://github.com/member/vibearr.git")
+        self.assertEqual(project.fork_url, "https://github.com/member/viberr.git")
         self.assertIsNone(project.github_fork_repository_id)
         self.assertIsNone(project.github_fork_owner_id)
         self.assertContains(response, f'Upstream <a href="{project.repository_url}"')
@@ -130,9 +130,9 @@ class ProjectViewTests(TestCase):
 
     def test_invalid_fork_is_withheld_and_resubmission_cannot_clear_saved_fork(self):
         project = Project.objects.create(
-            **self.data, fork_url="https://github.com/member/vibearr.git"
+            **self.data, fork_url="https://github.com/member/viberr.git"
         )
-        self.data["fork_url"] = "https://embedded-secret@github.com/member/vibearr"
+        self.data["fork_url"] = "https://embedded-secret@github.com/member/viberr"
         response = self.submit_edit(project)
         self.assertIn("fork_url", response.context["form"].errors)
         self.assertNotContains(response, "embedded-secret")
@@ -141,9 +141,9 @@ class ProjectViewTests(TestCase):
         response = self.submit_edit(project)
         self.assertIn("fork_url", response.context["form"].errors)
         project.refresh_from_db()
-        self.assertEqual(project.fork_url, "https://github.com/member/vibearr.git")
+        self.assertEqual(project.fork_url, "https://github.com/member/viberr.git")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_credential_content_in_fork_url_remains_withheld_after_deselection(self):
         credential = self.create_credential()
         saved = RunnerSettings.objects.get(pk=1)
@@ -170,7 +170,7 @@ class ProjectViewTests(TestCase):
         self.assertIn("fork_url", response.context["form"].errors)
         self.assertEqual(Project.objects.count(), 1)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_stored_import_credential_in_fork_url_can_be_corrected(self):
         credential = self.create_credential()
         project = Project.objects.create(
@@ -194,7 +194,7 @@ class ProjectViewTests(TestCase):
         self.assertEqual(project.credential_id, credential.pk)
         self.assertEqual(project.fork_url, "https://github.com/member/repaired.git")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_fork_url_containing_newly_selected_import_credential_is_hidden_and_rejected(
         self,
     ):
@@ -213,7 +213,7 @@ class ProjectViewTests(TestCase):
                 self.assertContains(response, 'name="fork_url"')
                 self.assertFalse(Project.objects.exists())
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_fork_url_containing_new_runner_override_credential_is_rejected(self):
         credential = self.create_credential()
         response = self.client.post(
@@ -231,7 +231,7 @@ class ProjectViewTests(TestCase):
 
     def test_omitted_fork_is_preserved_and_explicit_blank_removes_it(self):
         project = Project.objects.create(
-            **self.data, fork_url="https://github.com/member/vibearr.git"
+            **self.data, fork_url="https://github.com/member/viberr.git"
         )
         Project.objects.filter(pk=project.pk).update(
             github_fork_repository_id=99, github_fork_owner_id=42
@@ -244,7 +244,7 @@ class ProjectViewTests(TestCase):
         project.refresh_from_db()
         self.assertEqual(project.github_fork_repository_id, 99)
         self.assertEqual(project.github_fork_owner_id, 42)
-        self.assertEqual(project.fork_url, "https://github.com/member/vibearr.git")
+        self.assertEqual(project.fork_url, "https://github.com/member/viberr.git")
         self.data["fork_url"] = ""
         self.assertRedirects(self.submit_edit(project), self.url)
         project.refresh_from_db()
@@ -254,7 +254,7 @@ class ProjectViewTests(TestCase):
 
     def test_stale_fork_edit_cannot_restore_removed_fork(self):
         project = Project.objects.create(
-            **self.data, fork_url="https://github.com/member/vibearr.git"
+            **self.data, fork_url="https://github.com/member/viberr.git"
         )
         url = reverse("edit_project", args=[project.pk])
         edit_version = self.client.get(url).context["edit_version"]
@@ -282,7 +282,7 @@ class ProjectViewTests(TestCase):
         response = self.client.post(self.url, self.data, follow=True)
         self.assertRedirects(response, self.url)
         self.assertEqual(Project.objects.get().max_open_prs, 2)
-        self.assertContains(response, "Limit of 2 open Vibearr PRs")
+        self.assertContains(response, "Limit of 2 open Viberr PRs")
 
     def test_invalid_open_pull_request_limits_are_rejected(self):
         for invalid in ("0", "-1", "1.5", str(MAX_OPEN_PRS + 1)):
@@ -310,7 +310,7 @@ class ProjectViewTests(TestCase):
             '<option value="" selected>Use runner settings</option>',
             html=True,
         )
-        self.assertContains(response, "The default runner selection is Vibearr.")
+        self.assertContains(response, "The default runner selection is Viberr.")
 
     def test_unsupported_project_can_monitor_and_omits_automatic_publication(self):
         self.data.update(monitored="on", fix_issues="on")
@@ -669,7 +669,7 @@ class ProjectViewTests(TestCase):
 
     def test_publication_switch_error_is_visible_in_the_form_summary_once(self):
         controls = (
-            ("publish_prs", "fix_issues", "Open and maintain Vibearr pull requests"),
+            ("publish_prs", "fix_issues", "Open and maintain Viberr pull requests"),
             ("publish_reviews", "review_prs", "Post reviews on GitHub"),
             ("file_issues", "analyze_project", "File verified issues on GitHub"),
         )
@@ -1046,7 +1046,7 @@ class ProjectViewTests(TestCase):
         self.assert_invalid_field("repository_url", "https://example.com/owner/repo")
 
     def test_repository_subpage_is_rejected(self):
-        url = "https://github.com/example/vibearr/issues"
+        url = "https://github.com/example/viberr/issues"
         self.assert_invalid_field("repository_url", url)
 
     def test_invalid_branch_is_rejected(self):
@@ -1137,7 +1137,7 @@ class ProjectViewTests(TestCase):
             {
                 **self.data,
                 "edit_version": edit_version,
-                "validation_profile": ValidationChecks.VIBEARR,
+                "validation_profile": ValidationChecks.VIBERR,
             },
             follow=True,
         )
@@ -1360,7 +1360,7 @@ class ProjectViewTests(TestCase):
 
     def test_admin_cannot_clear_fork_or_set_it_as_upstream(self):
         project = Project.objects.create(
-            **self.data, fork_url="https://github.com/member/vibearr.git"
+            **self.data, fork_url="https://github.com/member/viberr.git"
         )
         self.client.force_login(
             get_user_model().objects.create_superuser(username="admin")
@@ -1382,9 +1382,9 @@ class ProjectViewTests(TestCase):
         self.assertContains(response, "Choose a fork of the upstream repository.")
         project.refresh_from_db()
         self.assertEqual(
-            project.repository_url, "https://github.com/example/vibearr.git"
+            project.repository_url, "https://github.com/example/viberr.git"
         )
-        self.assertEqual(project.fork_url, "https://github.com/member/vibearr.git")
+        self.assertEqual(project.fork_url, "https://github.com/member/viberr.git")
 
     def test_project_added_in_django_admin_defaults_to_unsupported_checks(self):
         self.client.force_login(

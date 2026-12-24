@@ -14,7 +14,7 @@ from django.views.decorators.debug import sensitive_variables
 from credentials.models import APISettings
 from projects.models import Project, ValidationChecks
 from projects.validators import normalize_repository_url, validate_branch
-from vibearr_runner.analysis_contract import (
+from viberr_runner.analysis_contract import (
     AnalysisContractError,
     validate_analysis_identity,
 )
@@ -24,6 +24,7 @@ from .models import IssueDecision, MergeEvidence, QueueItem
 
 
 ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
+ISSUE_HOLD_LABELS = ("viberr:hold", "vibearr:hold")
 ISSUE_AUTHOR_NOT_PERMITTED = "Issue author is not permitted."
 ISSUE_CLOSED_CANCELLATION = "GitHub issue was closed."
 REVIEW_WAIT_REASON = "Waiting for private review."
@@ -386,7 +387,7 @@ def import_issue(
     queued.update(title=title[:200], instructions=body, priority=priority)
     if state == QueueItem.IssueState.CLOSED:
         queued.update(status=QueueItem.Status.CLOSED, finished_at=timezone.now())
-    if state == "closed" or "vibearr:hold" in labels:
+    if state == "closed" or any(label in labels for label in ISSUE_HOLD_LABELS):
         from runner_control.models import Run
 
         Run.objects.filter(
@@ -404,9 +405,9 @@ def import_issue(
 
 
 def issue_priority(labels):
-    if "vibearr:priority-high" in labels:
+    if "viberr:priority-high" in labels or "vibearr:priority-high" in labels:
         return QueueItem.Priority.HIGH
-    if "vibearr:priority-low" in labels:
+    if "viberr:priority-low" in labels or "vibearr:priority-low" in labels:
         return QueueItem.Priority.LOW
     return QueueItem.Priority.NORMAL
 
@@ -454,9 +455,9 @@ def work_branch(item):
     if item.branch_name or item.requested_branch:
         return item.branch_name or item.requested_branch
     return (
-        f"vibearr/issue-{item.issue_number}"
+        f"viberr/issue-{item.issue_number}"
         if item.source == QueueItem.Source.GITHUB
-        else f"vibearr/manual-{item.pk}"
+        else f"viberr/manual-{item.pk}"
     )
 
 
@@ -469,7 +470,9 @@ def branch_wait_reason(item):
     project = item.project
     if branch in {project.base_branch, project.github_default_branch, "HEAD"}:
         return "Requested branch is the repository base branch."
-    if item.source == QueueItem.Source.GITHUB and branch.startswith("vibearr/manual-"):
+    if item.source == QueueItem.Source.GITHUB and branch.startswith(
+        ("viberr/manual-", "vibearr/manual-")
+    ):
         return "Requested branch collides with the reserved manual work namespace."
     others = (
         QueueItem.all_objects.filter(project=project)
@@ -487,7 +490,7 @@ def issue_source_wait_reason(item):
         return ISSUE_MONITORING_DISABLED
     if item.issue_state != QueueItem.IssueState.OPEN:
         return "Issue is closed."
-    if "vibearr:hold" in item.issue_labels:
+    if any(label in item.issue_labels for label in ISSUE_HOLD_LABELS):
         return "Issue is held on GitHub."
     complete = (
         item.github_repository_id
@@ -584,7 +587,7 @@ def issue_work_wait_reason(item, *, competing_pulls=None, owned_pull=None):
         .exclude(pk=item.pk)
         .exists()
     ):
-        return "This issue already has active work in Vibearr."
+        return "This issue already has active work in Viberr."
     return issue_selection_wait_reason(
         item, competing_pulls=competing_pulls, owned_pull=owned_pull
     )
@@ -1322,9 +1325,9 @@ def claim_item(
     branch = item.branch_name or item.requested_branch
     if not branch:
         branch = (
-            f"vibearr/issue-{item.issue_number}"
+            f"viberr/issue-{item.issue_number}"
             if item.issue_number
-            else f"vibearr/manual-{item.pk}"
+            else f"viberr/manual-{item.pk}"
         )
     snapshot = item.source_snapshot or {
         "title": item.title,

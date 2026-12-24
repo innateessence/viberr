@@ -3,7 +3,7 @@ from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 
-from vibearr_app.workspace_navigation import return_link
+from viberr_app.workspace_navigation import return_link
 
 from .services import RunConflict, RunNotFound
 

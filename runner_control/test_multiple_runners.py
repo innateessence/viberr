@@ -11,8 +11,8 @@ from django.urls import reverse
 
 from credentials.models import APISettings
 from projects.models import Project
-from vibearr_runner.gates import schedule
-from vibearr_runner.policy import default_execution_policy
+from viberr_runner.gates import schedule
+from viberr_runner.policy import default_execution_policy
 from work_queue.services import enqueue_item
 
 from .auth import token_digest

@@ -18,7 +18,7 @@ from credentials.test_models import TEST_KEY
 from django.db import models
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ControllerOwnershipTests(TestCase):
     def setUp(self):
         self.runner = RunnerIdentity.objects.create(
@@ -42,7 +42,7 @@ class ControllerOwnershipTests(TestCase):
         )
 
     def bind(self):
-        self.client.defaults["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = self.proof
+        self.client.defaults["HTTP_X_VIBERR_CONTROLLER_SECRET"] = self.proof
         self.assertEqual(self.post("runner_controller").status_code, 200)
         self.runner.refresh_from_db()
         self.runner.controller_proven = True
@@ -75,7 +75,7 @@ class ControllerOwnershipTests(TestCase):
     def test_second_volume_cannot_bind_recover_or_finish(self):
         self.bind()
         token = self.claim()
-        self.client.defaults["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = "b" * 64
+        self.client.defaults["HTTP_X_VIBERR_CONTROLLER_SECRET"] = "b" * 64
         self.assertEqual(self.post("runner_controller").status_code, 409)
         self.assertEqual(self.post("runner_recover", run=True).status_code, 409)
         self.assertEqual(
@@ -88,7 +88,7 @@ class ControllerOwnershipTests(TestCase):
     def test_revoked_bearer_after_authentication_cannot_bind_volume(self):
         from .services import lock_controller
 
-        self.client.defaults["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = self.proof
+        self.client.defaults["HTTP_X_VIBERR_CONTROLLER_SECRET"] = self.proof
 
         def revoke_before_binding(runner):
             RunnerIdentity.objects.filter(pk=runner.pk).update(enabled=False)
@@ -186,7 +186,7 @@ class ControllerOwnershipTests(TestCase):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class OperationLookupTests(NativeProtocolMixin, TestCase):
     def setUp(self):
         super().setUp()
@@ -234,5 +234,5 @@ class OperationLookupTests(NativeProtocolMixin, TestCase):
         self.assertEqual(self.lookup(uuid4()).status_code, 404)
 
     def test_operation_lookup_requires_volume_proof(self):
-        self.client.defaults.pop("HTTP_X_VIBEARR_CONTROLLER_SECRET")
+        self.client.defaults.pop("HTTP_X_VIBERR_CONTROLLER_SECRET")
         self.assertEqual(self.lookup(uuid4()).status_code, 409)

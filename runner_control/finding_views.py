@@ -10,7 +10,7 @@ from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_GET, require_POST
 
 from projects.models import Project
-from vibearr_app.workspace_navigation import return_query
+from viberr_app.workspace_navigation import return_query
 
 from .findings import active_findings, dismiss_finding
 from .plan_presentation import present_project_names

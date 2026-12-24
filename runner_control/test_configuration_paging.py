@@ -4,7 +4,7 @@ from django.test import LiveServerTestCase, override_settings
 
 from credentials.test_models import TEST_KEY
 from projects.models import Project
-from vibearr_runner.client import Client, ConflictError
+from viberr_runner.client import Client, ConflictError
 
 from .auth import token_digest
 from .configuration import shared_configuration
@@ -13,7 +13,7 @@ from .settings_models import RunnerSettings
 from .test_support import approve_test_project, provision_test_profile
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ConfigurationPagingTests(LiveServerTestCase):
     path = "/api/v1/runner/configuration/"
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from playwright.async_api import async_playwright, expect
-from vibearr_runner.browser_receipts import (
+from viberr_runner.browser_receipts import (
     APP_RECEIPT_SCHEMA,
     COLOR_PREFERENCES,
     VIEWPORTS,
@@ -19,7 +19,7 @@ from vibearr_runner.browser_receipts import (
 
 
 ROOT = Path("/artifacts")
-BASE = os.environ.get("VIBEARR_BROWSER_BASE_URL", "http://vibearr:8000")
+BASE = os.environ.get("VIBERR_BROWSER_BASE_URL", "http://viberr:8000")
 
 
 async def check_task_models(page):
@@ -176,7 +176,7 @@ async def assert_dark_rendering(page, preference):
     )
     if appearance != {"prefers": True, "dark": True}:
         raise RuntimeError(
-            f"Vibearr must render dark with a {preference} browser preference."
+            f"Viberr must render dark with a {preference} browser preference."
         )
     return "dark"
 
@@ -347,11 +347,11 @@ async def route_read_only(route):
 async def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, exist_ok=True)
-    raw_binding = os.environ.get("VIBEARR_BROWSER_SOURCE_BINDING", "")
+    raw_binding = os.environ.get("VIBERR_BROWSER_SOURCE_BINDING", "")
     if len(raw_binding) > 8192:
         raise ValueError("Browser source binding exceeds its byte limit.")
     binding = validate_binding(json.loads(raw_binding)) if raw_binding else None
-    disposable = os.environ.get("VIBEARR_DISPOSABLE_ACCEPTANCE") == "1"
+    disposable = os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") == "1"
     capture = operations = ROOT
     if binding is not None:
         identity = uuid4().hex

@@ -72,7 +72,7 @@ class ProjectViewTests(TestCase):
         self.assertContains(response, self.project.repository_url)
         self.assertContains(response, self.project.name)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_filter_combines_with_search_and_priority(self):
         url = "https://github.com/example/other"
         other = Project.objects.create(name="Other", repository_url=url)
@@ -113,7 +113,7 @@ class ProjectViewTests(TestCase):
         self.client.post(url)
         self.assertTrue(QueueItem.objects.filter(pk=item.pk).exists())
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_queue_count_excludes_running_items(self):
         profile = provision_test_profile(
             RunnerIdentity.objects.create(name="running-count")

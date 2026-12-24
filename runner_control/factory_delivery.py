@@ -1,5 +1,5 @@
-from vibearr_runner.delivery import DeliveryError
-from vibearr_runner.factory_delivery import (
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.factory_delivery import (
     factory_enabled,
     checked_factory_workspace as checked_workspace,
     validate_routing as checked_routing,

@@ -5,8 +5,8 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
 from django.utils import timezone
 
-from vibearr_app.managers import ActiveManager
-from vibearr_executor.validation_profile import PROFILE_ID, STDLIB_PROFILE_ID
+from viberr_app.managers import ActiveManager
+from viberr_executor.validation_profile import PROFILE_ID, STDLIB_PROFILE_ID
 
 from .validators import normalize_fork_url, normalize_repository_url, validate_branch
 
@@ -21,12 +21,14 @@ class ProjectMode(models.TextChoices):
 
 
 class ValidationChecks(models.TextChoices):
-    VIBEARR = PROFILE_ID, "Vibearr"
+    VIBERR = PROFILE_ID, "Viberr"
     STDLIB = STDLIB_PROFILE_ID, "Python 3.12 unittest"
     UNSUPPORTED = "unsupported", "No supported checks"
 
     @classmethod
     def from_policy(cls, profile_id):
+        if profile_id == "vibearr-python312-v1":
+            return cls.VIBERR
         return cls(profile_id) if profile_id in cls.values else cls.UNSUPPORTED
 
 

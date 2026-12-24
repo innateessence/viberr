@@ -3,7 +3,7 @@ import json
 from django.core.exceptions import ValidationError
 from django.views.decorators.debug import sensitive_variables
 
-from vibearr_executor.ollama_relay import external_endpoint
+from viberr_executor.ollama_relay import external_endpoint
 
 
 @sensitive_variables()

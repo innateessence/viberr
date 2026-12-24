@@ -26,7 +26,7 @@ from runner_control.plan_presentation import (
     queued_gate_wait_reason,
 )
 from runner_control.publication_services import outstanding_project_counts
-from vibearr_app.workspace_navigation import return_link, return_query
+from viberr_app.workspace_navigation import return_link, return_query
 
 from .forms import QueueItemForm
 from .models import ImportJob, QueueItem

@@ -20,7 +20,7 @@ class Command(BaseCommand):
         while not stop.is_set():
             try:
                 close_old_connections()
-                Path("/tmp/vibearr-scheduler-heartbeat").write_text(str(time.time()))
+                Path("/tmp/viberr-scheduler-heartbeat").write_text(str(time.time()))
                 tick()
                 from runner_control.publication_observations import (
                     observe_delivered_publications,
@@ -30,7 +30,7 @@ class Command(BaseCommand):
                 from credentials.browser_login import retry_cleanup
 
                 retry_cleanup()
-                Path("/tmp/vibearr-scheduler-heartbeat").write_text(str(time.time()))
+                Path("/tmp/viberr-scheduler-heartbeat").write_text(str(time.time()))
             except DatabaseError:
                 logging.getLogger(__name__).warning(
                     "Scheduler database unavailable; retrying."

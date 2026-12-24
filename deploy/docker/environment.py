@@ -6,14 +6,14 @@ from pathlib import Path
 
 
 FILES = {
-    "database/password": "VIBEARR_POSTGRES_PASSWORD",
-    "application/api-token": "VIBEARR_API_TOKEN",
-    "application/encryption-key": "VIBEARR_CREDENTIAL_KEY",
+    "database/password": "VIBERR_POSTGRES_PASSWORD",
+    "application/api-token": "VIBERR_API_TOKEN",
+    "application/encryption-key": "VIBERR_CREDENTIAL_KEY",
     "application/django-key": "DJANGO_SECRET_KEY",
 }
 
 
-def load(root=Path("/run/vibearr")):
+def load(root=Path("/run/viberr")):
     for filename, name in FILES.items():
         path = root / filename
         if not path.exists():

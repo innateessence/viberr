@@ -5,7 +5,7 @@ from credentials.subscription_authority import (
     SUBSCRIPTION_PROVIDERS,
     subscription_authority,
 )
-from vibearr_runner.factory_routing import factory_role_stage
+from viberr_runner.factory_routing import factory_role_stage
 
 from .models import Project
 

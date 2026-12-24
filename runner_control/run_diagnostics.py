@@ -1,8 +1,8 @@
 """Operator labels derived from the frozen claim and retained role evidence."""
 
 from credentials.models import Credential
-from vibearr_runner.factory_routing import AGENT_ROLES, factory_role_stage
-from vibearr_runner.shared_dispatch import routed_fix, workflow_of_snapshot
+from viberr_runner.factory_routing import AGENT_ROLES, factory_role_stage
+from viberr_runner.shared_dispatch import routed_fix, workflow_of_snapshot
 from work_queue.models import QueueItem
 
 from .factory_presentation import ROLE_LABELS

@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def main():
-    if os.environ.get("VIBEARR_DISPOSABLE_ACCEPTANCE") != "1":
+    if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1":
         raise RuntimeError(
             "Controller restart witnesses require a disposable acceptance project."
         )
@@ -16,7 +16,7 @@ def main():
             continue
         try:
             arguments = (process / "cmdline").read_bytes().split(b"\0")
-            if b"vibearr_runner" not in arguments:
+            if b"viberr_runner" not in arguments:
                 continue
             status = dict(
                 line.split(":", 1)
@@ -35,7 +35,7 @@ def main():
         )
     if len(found) != 1:
         raise RuntimeError("Expected exactly one live trusted controller process.")
-    state = json.loads(Path("/var/lib/vibearr/journal.json").read_bytes())
+    state = json.loads(Path("/var/lib/viberr/journal.json").read_bytes())
     if type(state.get("runner_id")) is not int or state.get("operation"):
         raise RuntimeError(
             "Controller restart witness requires an authenticated idle journal."

@@ -3,7 +3,7 @@
 from collections import defaultdict
 from datetime import timedelta
 
-from vibearr_runner.gates import schedule
+from viberr_runner.gates import schedule
 from work_queue.models import QueueItem
 
 from .configuration import shared_configuration

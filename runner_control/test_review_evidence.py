@@ -10,14 +10,14 @@ from django.urls import reverse
 from django.utils import timezone
 
 from credentials.test_models import TEST_KEY
-from vibearr_executor.artifacts import pack
-from vibearr_executor.contracts import digest
-from vibearr_executor.validation_profile import ValidationProfile
-from vibearr_runner import native_contract as contract
-from vibearr_runner.native_cli import NativeCLIAdapter
-from vibearr_runner.native_sessions import NativeSession
-from vibearr_runner.review_contract import REVIEW_PROMPT
-from vibearr_runner.test_factory_spec_sessions import RoleExecutor
+from viberr_executor.artifacts import pack
+from viberr_executor.contracts import digest
+from viberr_executor.validation_profile import ValidationProfile
+from viberr_runner import native_contract as contract
+from viberr_runner.native_cli import NativeCLIAdapter
+from viberr_runner.native_sessions import NativeSession
+from viberr_runner.review_contract import REVIEW_PROMPT
+from viberr_runner.test_factory_spec_sessions import RoleExecutor
 from work_queue.github import GitHubAPIError
 from work_queue.test_review_queue import pull, reconcile
 
@@ -386,7 +386,7 @@ class ReviewEvidenceTests(ReviewClaimFixture, TestCase):
         self.assertEqual(self.run.evidence.count(), 1)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class CodingEvidenceTests(NativeProtocolMixin, TestCase):
     def test_coding_agent_rejects_review_report_digest(self):
         self.complete_agent()

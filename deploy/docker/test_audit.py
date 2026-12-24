@@ -17,7 +17,7 @@ class RuntimeInspectionTests(unittest.TestCase):
                 },
                 "Env": [
                     "UNRELATED_SECRET=must-not-appear-in-report",
-                    "VIBEARR_WORKER_IMAGE_ID=sha256:" + "b" * 64,
+                    "VIBERR_WORKER_IMAGE_ID=sha256:" + "b" * 64,
                 ],
             },
             "HostConfig": {
@@ -39,7 +39,7 @@ class RuntimeInspectionTests(unittest.TestCase):
                 {
                     "Type": "volume",
                     "Name": "checks_worker-secrets",
-                    "Destination": "/run/vibearr/worker",
+                    "Destination": "/run/viberr/worker",
                     "RW": False,
                 },
             ],
@@ -186,8 +186,8 @@ class ComposeAuditTests(unittest.TestCase):
                 for source in mounts
             ]
             service["environment"] = {
-                "VIBEARR_RUNTIME_PROTOCOL": "compact-worker-v1",
-                "VIBEARR_" + name.upper() + "_IMAGE_ID": "sha256:" + "a" * 64,
+                "VIBERR_RUNTIME_PROTOCOL": "compact-worker-v1",
+                "VIBERR_" + name.upper() + "_IMAGE_ID": "sha256:" + "a" * 64,
             }
 
     def test_exact_compact_stack_passes(self):
@@ -215,7 +215,7 @@ class ComposeAuditTests(unittest.TestCase):
 
     def test_runner_cannot_receive_production_encryption_key(self):
         self.config["services"]["runner"]["environment"][
-            "VIBEARR_CREDENTIAL_KEY"
+            "VIBERR_CREDENTIAL_KEY"
         ] = "secret"
         self.assertIn("application credentials are forbidden", str(audit(self.config)))
 
@@ -228,6 +228,6 @@ class ComposeAuditTests(unittest.TestCase):
 
     def test_integrated_runtime_cannot_be_relabeled_as_a_worker(self):
         self.config["services"]["worker"]["environment"][
-            "VIBEARR_RUNTIME_PROTOCOL"
+            "VIBERR_RUNTIME_PROTOCOL"
         ] = "integrated-runner-v1"
         self.assertIn("select the compact worker boundary", str(audit(self.config)))

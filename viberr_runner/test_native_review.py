@@ -1,0 +1,397 @@
+from copy import deepcopy
+from datetime import UTC, datetime
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+from unittest import TestCase, skipUnless
+from unittest.mock import patch
+from uuid import uuid4
+
+from .client import AmbiguousRequest, ConflictError
+from .journal import Journal
+from .lifecycle import Lifecycle
+from .native_contract import digest
+from .native_lifecycle import NativeLifecycle
+from .policy import default_execution_policy
+from .recovery import ReconciliationRequired
+
+SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
+if SDK_AVAILABLE:
+    from viberr_executor.artifacts import unpack
+    from viberr_executor.validation_profile import ValidationProfile
+
+    from .review_contract import REVIEW_PROMPT, review_source
+    from .test_factory_spec_sessions import RoleExecutor
+    from .test_review_contract import review_bundle, review_finding
+
+
+class ReviewQueue:
+    def __init__(self, bundle):
+        self.bundle = bundle
+        self.calls = []
+        self.evidence = {}
+        self.finishes = []
+        self.source_changed = False
+        self.source_unavailable = False
+        self.lose_intent = False
+        self.lose_finish = False
+
+    def request(self, method, path, payload=None, *, query=None):
+        self.calls.append((method, path, deepcopy(payload), query))
+        if path.endswith("/candidates/"):
+            return {
+                "configuration_revision": "fixture",
+                "project_ids": [7],
+                "review_project_ids": [7],
+            }
+        if path.endswith("/secrets/"):
+            assert payload.get("purpose") == "implementation" or payload == {
+                "scope": "preflight",
+                "backend": "codex",
+                "credential_id": 1,
+            }
+            return {
+                "credential": {
+                    "id": 1,
+                    "provider": "codex",
+                    "kind": "login",
+                    "version": 2,
+                },
+                "material": {"secret": "private-selected-login-reference"},
+            }
+        if path.endswith("/review/source/"):
+            if payload["mode"] == "check":
+                if self.source_changed:
+                    raise ConflictError("Fixture source changed.")
+                if self.source_unavailable:
+                    raise AmbiguousRequest("Review source is temporarily unavailable.")
+                return {"eligible": True}
+            assert payload["mode"] == "bundle"
+            assert payload["role_profile"]["source_access"] == "read_only"
+            return {
+                "eligible": True,
+                "source_digest": hashlib.sha256(review_source(self.bundle)).hexdigest(),
+                "bundle": self.bundle,
+            }
+        if path.endswith("/artifacts/"):
+            identifier = payload["operation_id"]
+            response = {
+                "evidence": {
+                    key: payload[key] for key in ("operation_id", "kind", "data")
+                }
+            }
+            self.evidence.setdefault(identifier, response)
+            assert response == self.evidence[identifier]
+            if payload["kind"] == "native_intent" and self.lose_intent:
+                self.lose_intent = False
+                raise AmbiguousRequest("Fixture lost the intent response.")
+            return response
+        if method == "GET" and "/operations/" in path:
+            return {"response": self.evidence[path.split("/")[-2]]}
+        if path.endswith("/finish/"):
+            if self.lose_finish:
+                self.lose_finish = False
+                raise AmbiguousRequest(
+                    "Fixture finish response was lost before completion."
+                )
+            self.finishes.append(deepcopy(payload))
+            return {}
+        if path.endswith(("/native/status/", "/cancellation/")):
+            return {}
+        raise AssertionError(f"Unexpected review API call: {method} {path}")
+
+    def artifacts(self, kind):
+        return [
+            value["evidence"]["data"]
+            for value in self.evidence.values()
+            if value["evidence"]["kind"] == kind
+        ]
+
+
+@skipUnless(SDK_AVAILABLE, "Install the native-runtime extra for private review tests")
+class NativeReviewTests(TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.journal = self.enterContext(Journal(Path(temporary.name) / "runner"))
+        self.bundle = review_bundle()
+        self.report = {"findings": []}
+        self.queue = ReviewQueue(self.bundle)
+        self.profile = ValidationProfile(
+            "sha256:" + "a" * 64, "sha256:" + "b" * 64, "c" * 64
+        )
+        self.executor = RoleExecutor(self.profile)
+        self.executor.role_profiles = {
+            "reviewer-code": self.executor.role_profiles["reviewer-code"]
+        }
+        self.executor.profiles = [
+            self.executor.agent,
+            *self.executor.role_profiles.values(),
+        ]
+        self.executor.results["reviewer-code"] = self.report
+        self.executor.no_change = True
+        self.blocked = set()
+        self.host = Lifecycle(self.queue, self.journal, self.checkpoint)
+        self.run_id = str(uuid4())
+        self.snapshot = {
+            "execution_kind": "native",
+            "execution_policy": default_execution_policy(),
+            "review": {
+                **self.bundle["pull"],
+                "base_ref": "main",
+                "head_ref": "fork-patch",
+            },
+            "effective": {
+                "implementation_backend": "codex",
+                "implementation_credential_id": 1,
+                "implementation_model": "model",
+                "issue_credential_id": 2,
+            },
+            "global": {
+                "task_timeout_seconds": 600,
+                "implementation_timeout_seconds": 300,
+            },
+        }
+        self.state = self.journal.load()
+        self.state["run"] = {
+            "run": {
+                "id": self.run_id,
+                "created_at": datetime.now(UTC).isoformat(),
+                "configuration_snapshot": self.snapshot,
+            },
+            "item": {"claim_token": str(uuid4())},
+        }
+
+    def checkpoint(self, *, checkpoint="stage", verify_authority=None, resume=False):
+        if checkpoint in self.blocked:
+            return False
+        if verify_authority:
+            verify_authority()
+        return True
+
+    def step(self):
+        return NativeLifecycle(self.host, executor=self.executor).step(self.state)
+
+    def test_review_only_preflight_requires_selected_account_and_read_only_worker(self):
+        run = self.state.pop("run")
+        review_model = "review-model"
+        config = {
+            "revision": "fixture",
+            "credentials": [{"id": 1, "secret_version": 2}],
+            "projects": [
+                {
+                    "project_id": 7,
+                    "effective": {
+                        **self.snapshot["effective"],
+                        "review_backend": "codex",
+                        "review_credential_id": 1,
+                        "review_model": review_model,
+                    },
+                    "execution_policy": self.snapshot["execution_policy"],
+                    "review_dispatch_available": True,
+                    "native_dispatch_available": False,
+                    "review_errors": [],
+                    "errors": ["unsupported_checks"],
+                }
+            ],
+        }
+        engine = NativeLifecycle(self.host, executor=self.executor)
+        with patch.object(self.host, "native_engine", return_value=engine):
+            self.host.ready(config, self.state, dispatch_checkpoint=lambda **_: True)
+            self.assertTrue(
+                self.host.ready(
+                    config, self.state, dispatch_checkpoint=lambda **_: True
+                )
+            )
+        self.assertEqual(engine.ready_projects, [])
+        self.assertEqual(engine.preflight.review_projects, [7])
+        self.assertTrue(engine.preflight.manual_only)
+        self.assertEqual(
+            self.queue.calls[0][3],
+            {
+                "include_reviews": "true",
+                "include_analysis": "true",
+                "manual_only": "true",
+            },
+        )
+        self.assertEqual(len(self.executor.started), 1)
+        [probe] = self.executor.manifests.values()
+        self.assertEqual(probe["profile_id"], "native-default")
+        self.assertEqual(
+            json.loads(self.executor.artifacts[probe["context_digest"]])["model"],
+            review_model,
+        )
+
+        self.snapshot["effective"]["implementation_model"] = review_model
+        self.state["run"] = run
+        self.assertEqual(self.step(), "wait")
+        session = self.state["native"]["review"]["session"]
+        self.assertEqual(session["manifest"]["profile_id"], "factory-reviewer-code")
+        self.assertEqual(session["account"]["model"], review_model)
+
+    def test_review_uses_only_the_pinned_archive_and_rechecks_before_finishing(self):
+        self.report["findings"].append(review_finding())
+        self.step()
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(len(self.executor.started), 1)
+        operation = self.executor.started[0]
+        manifest = self.executor.manifests[operation]
+        self.assertEqual(manifest["profile_id"], "factory-reviewer-code")
+        self.assertEqual(
+            set(unpack(self.executor.artifacts[manifest["source_digest"]])),
+            {"review.json"},
+        )
+        context = json.loads(self.executor.artifacts[manifest["context_digest"]])
+        self.assertEqual(context["prompt"], REVIEW_PROMPT)
+        self.assertIs(context["private_review"], True)
+        self.assertEqual(context["model"], "model")
+        self.assertFalse(
+            (self.host.workspaces.directory / self.run_id / "checkout").exists()
+        )
+        self.assertEqual(self.queue.finishes[0]["review_report"], self.report)
+        self.assertEqual(self.queue.finishes[0]["outcome"], "reviewed")
+        self.assertEqual(self.queue.finishes[0]["result_url"], "")
+        self.assertEqual(
+            self.queue.artifacts("native_agent")[0]["receipt"]["export_digest"],
+            manifest["source_digest"],
+        )
+        self.assertEqual(
+            self.queue.artifacts("native_agent")[0]["report_digest"],
+            digest(self.report),
+        )
+        self.assertEqual(
+            len(self.queue.artifacts("native_termination")[0]["operations"]), 1
+        )
+        self.assertEqual(
+            [
+                body["mode"]
+                for _, path, body, _ in self.queue.calls
+                if path.endswith("/review/source/")
+            ],
+            ["bundle", "check", "check"],
+        )
+
+    def test_unproven_review_tool_restrictions_block_a_claim_before_bundle_collection(
+        self,
+    ):
+        capabilities = self.executor.capabilities()
+        checks = capabilities["factory_roles"]["reviewer-code"]["qualification"][
+            "checks"
+        ]
+        del checks["private_review_no_execution"]
+        with patch.object(self.executor, "capabilities", return_value=capabilities):
+            self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(self.executor.manifests, {})
+        self.assertFalse(
+            any(path.endswith("/review/source/") for _, path, _, _ in self.queue.calls)
+        )
+        self.assertIn("tool restrictions", self.queue.finishes[0]["error_summary"])
+
+    def test_restarts_reconcile_lost_intent_start_and_completion_responses(self):
+        self.queue.lose_intent = True
+        self.executor.lose_start = True
+        self.queue.lose_finish = True
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+        self.state = self.journal.load()
+        with self.assertRaises(ReconciliationRequired):
+            self.step()
+        self.state = self.journal.load()
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+        self.state = self.journal.load()
+        self.assertEqual(self.step(), "reporting_pending")
+        finishes = [
+            payload
+            for _, path, payload, _ in self.queue.calls
+            if path.endswith("/finish/")
+        ]
+        self.assertEqual(len(finishes), 2)
+        self.assertEqual(finishes[0], finishes[1])
+        self.assertEqual(len(self.executor.manifests), 1)
+        self.assertEqual(len(self.executor.started), 1)
+        self.assertEqual(len(self.queue.artifacts("native_intent")), 1)
+        self.assertEqual(len(self.queue.artifacts("native_agent")), 1)
+
+    def test_cancellation_recovers_a_lost_intent_and_confirms_worker_termination(self):
+        self.queue.lose_intent = True
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+        self.state = self.journal.load()
+        self.state["run"]["run"]["cancellation_requested_at"] = datetime.now(
+            UTC
+        ).isoformat()
+        self.step()
+        self.assertEqual(self.executor.started, [])
+        termination = self.queue.artifacts("native_termination")[0]
+        self.assertEqual(len(termination["intent_ids"]), 1)
+        self.assertTrue(termination["operations"][0]["canceled"])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "canceled")
+        self.assertNotIn("review_report", self.queue.finishes[0])
+
+    def test_held_model_dispatch_observes_changed_source_before_starting(self):
+        self.blocked.add("model")
+        self.assertEqual(self.step(), "wait")
+        self.assertEqual(self.executor.started, [])
+        self.blocked.clear()
+        self.queue.source_changed = True
+        self.step()
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertNotIn("review_report", self.queue.finishes[0])
+
+    def test_source_changes_after_model_exit_withhold_the_report(self):
+        self.step()
+        self.queue.source_changed = True
+        self.step()
+        self.assertEqual(len(self.executor.started), 1)
+        self.assertEqual(len(self.queue.artifacts("native_termination")), 1)
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertNotIn("review_report", self.queue.finishes[0])
+
+    def test_review_source_outage_exhausts_reads_without_launching(self):
+        self.queue.source_unavailable = True
+        for _ in range(2):
+            self.assertEqual(self.step(), "wait")
+            self.state = self.journal.load()
+            for record in self.state["native"]["transport_reads"].values():
+                record["retry_at"] = 0
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(len(self.executor.manifests), 1)
+        self.assertEqual(len(self.queue.artifacts("native_termination")), 1)
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+
+    def test_restart_resumes_a_worker_paused_before_journal_acknowledgement(self):
+        self.step()
+        operation = self.executor.started[0]
+        terminal = self.executor.states[operation]
+        self.executor.states[operation] = {
+            "operation_id": operation,
+            "state": "running",
+            "paused": True,
+        }
+        self.state = self.journal.load()
+        self.queue.calls.clear()
+        with patch.object(self.executor, "resume", create=True) as resume:
+            self.assertEqual(self.step(), "wait")
+        resume.assert_called_once_with(operation)
+        self.assertTrue(
+            any(
+                path.endswith("/review/source/") and body["mode"] == "check"
+                for _, path, body, _ in self.queue.calls
+            )
+        )
+        self.executor.states[operation] = terminal
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(self.executor.started, [operation])
+
+    def test_modified_read_only_export_fails_review(self):
+        self.executor.mutate_source = True
+        self.step()
+        self.step()
+        self.assertEqual(self.queue.artifacts("native_agent"), [])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertNotIn("review_report", self.queue.finishes[0])

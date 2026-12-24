@@ -10,7 +10,7 @@ from django.utils import timezone
 from credentials.test_models import TEST_KEY
 from credentials.models import Credential
 from projects.models import Project
-from vibearr_runner.merge_github import MergeGitHub
+from viberr_runner.merge_github import MergeGitHub
 from work_queue.models import MergeEvidence, QueueItem
 from work_queue.services import (
     ISSUE_CLOSED_CANCELLATION,
@@ -163,7 +163,7 @@ class PublicationObservationMixin(NativeProtocolMixin):
         self.item.refresh_from_db()
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ForkObservationTests(PublicationObservationMixin, TestCase):
     fork_url = "https://github.com/personal/configured.git"
     fork_identity: dict[str, int | str] = {
@@ -222,7 +222,7 @@ class ForkObservationTests(PublicationObservationMixin, TestCase):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class PublicationObservationTests(PublicationObservationMixin, TestCase):
     def test_provider_owner_change_revokes_consent_without_replacing_delivery_evidence(
         self,
@@ -274,7 +274,7 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
         import_issue(
             project=self.project,
             repository_id=123,
-            **source_issue(author_id=456, labels=["vibearr:priority-high"]),
+            **source_issue(author_id=456, labels=["viberr:priority-high"]),
         )
         manual = enqueue_item(project=self.project, title="Manual", priority="high")
         other = Project.objects.create(

@@ -7,7 +7,7 @@ import stat
 import tempfile
 
 
-ROOT = Path("/run/vibearr")
+ROOT = Path("/run/viberr")
 
 
 def private(directory, uid=10001):
@@ -49,9 +49,9 @@ def require_existing_credentials(root, database):
     if not (database / "PG_VERSION").exists():
         return
     required = {
-        "database/password": os.environ.get("VIBEARR_POSTGRES_PASSWORD", ""),
-        "application/api-token": os.environ.get("VIBEARR_API_TOKEN", ""),
-        "application/encryption-key": os.environ.get("VIBEARR_CREDENTIAL_KEY", ""),
+        "database/password": os.environ.get("VIBERR_POSTGRES_PASSWORD", ""),
+        "application/api-token": os.environ.get("VIBERR_API_TOKEN", ""),
+        "application/encryption-key": os.environ.get("VIBERR_CREDENTIAL_KEY", ""),
         "application/django-key": os.environ.get("DJANGO_SECRET_KEY", ""),
     }
     missing = [

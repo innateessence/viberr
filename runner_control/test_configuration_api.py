@@ -14,7 +14,7 @@ from credentials.models import APISettings, Credential, SubscriptionLogin
 from credentials.test_models import TEST_KEY
 from projects.access import runner_choices
 from projects.models import Project, ValidationChecks
-from vibearr_runner.policy import ExecutionPolicy
+from viberr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
 
@@ -26,7 +26,7 @@ from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .test_settings import ConfiguredProjectTestCase
 
 
-@override_settings(VIBEARR_API_TOKEN="generic-token")
+@override_settings(VIBERR_API_TOKEN="generic-token")
 class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
     def setUp(self):
         super().setUp()
@@ -191,7 +191,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         )
         return document
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_unselected_stored_token_removes_fork_and_blocks_claim(self):
         slug = "unselected-github-token-must-stay-private"
         self.configure_fork_redaction(slug)
@@ -213,7 +213,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         waiting.refresh_from_db()
         self.assertEqual(waiting.status, QueueItem.Status.QUEUED)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_deselected_and_rotated_token_stays_hidden(self):
         slug = "previous-github-token-must-stay-private"
         self.configure_fork_redaction(slug)
@@ -230,7 +230,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         credential.revoke()
         self.read_unsafe_fork(slug)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_global_and_project_import_secrets_are_excluded(self):
         slug = "import-token-must-stay-private"
         self.configure_fork_redaction(slug)
@@ -242,7 +242,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         Project.objects.filter(pk=self.project.pk).update(credential_id=credential.pk)
         self.read_unsafe_fork(slug)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_unavailable_redaction_hides_an_otherwise_valid_fork(self):
         slug = "safe-fork-slug"
         self.configure_fork_redaction(slug)
@@ -255,7 +255,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         )
         self.read_unsafe_fork(slug)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_retained_deleted_token_still_protects_fork_slugs(self):
         slug = "retained-github-token-must-stay-private"
         self.configure_fork_redaction(slug)
@@ -277,7 +277,7 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         )
         self.read_unsafe_fork(new_slug)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_dangling_credential_override_does_not_hide_an_unrelated_fork(self):
         slug = "safe-fork-with-unrelated-dangling-override"
         self.configure_fork_redaction(slug)
@@ -426,28 +426,28 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         field = response.context["form"]["validation_profile"]
         self.assertEqual(field.value(), "")
         self.assertIn(("", "Use runner settings"), field.field.choices)
-        self.assertIn("The default runner selection is Vibearr.", field.help_text)
+        self.assertIn("The default runner selection is Viberr.", field.help_text)
         self.edit_checks("")
         self.project.refresh_from_db()
         self.assertEqual(self.project.validation_profile, "")
         self.assertEqual(
             configuration_document()["projects"][0]["validation_profile"],
-            ValidationChecks.VIBEARR,
+            ValidationChecks.VIBERR,
         )
         self.assertEqual(
             configuration_document(self.runner)["projects"][0]["validation_profile"],
             ValidationChecks.STDLIB,
         )
-        self.edit_checks(ValidationChecks.VIBEARR)
+        self.edit_checks(ValidationChecks.VIBERR)
         self.project.refresh_from_db()
-        self.assertEqual(self.project.validation_profile, ValidationChecks.VIBEARR)
+        self.assertEqual(self.project.validation_profile, ValidationChecks.VIBERR)
         self.assertEqual(
             configuration_document(self.runner)["projects"][0]["validation_profile"],
-            ValidationChecks.VIBEARR,
+            ValidationChecks.VIBERR,
         )
         response = self.client.get(url)
         field = response.context["form"]["validation_profile"]
-        self.assertEqual(field.value(), ValidationChecks.VIBEARR)
+        self.assertEqual(field.value(), ValidationChecks.VIBERR)
         self.assertEqual(list(field.field.choices), ValidationChecks.choices)
 
     def test_legacy_preview_of_unsupported_checks_can_pin_unsupported_for_other_runners(

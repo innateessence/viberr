@@ -2,8 +2,8 @@ from django.core.exceptions import ValidationError
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 
-from vibearr_app.api import string_field
-from vibearr_runner.factory_contract import MAX_ARTIFACT_BYTES
+from viberr_app.api import string_field
+from viberr_runner.factory_contract import MAX_ARTIFACT_BYTES
 
 from .api import run_response
 from .auth import runner_api_view
@@ -53,8 +53,8 @@ def artifacts(request, run_id):
             MAX_ARTIFACT_BYTES + 4096,
         )
         control_secrets = [
-            request.headers.get("X-Vibearr-Controller-Secret", ""),
-            request.headers.get("X-Vibearr-Controller-Secret", ""),
+            request.headers.get("X-Viberr-Controller-Secret", ""),
+            request.headers.get("X-Viberr-Controller-Secret", ""),
         ]
         supplied = [data.get("document"), data.get("reason", "")]
         if redact_payload(supplied, control_secrets) != supplied:

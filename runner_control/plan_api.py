@@ -4,7 +4,7 @@ from django.core.exceptions import ValidationError
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 
-from vibearr_app.api import read_body, string_field
+from viberr_app.api import read_body, string_field
 
 from .api import run_response
 from .auth import runner_api_view
@@ -79,7 +79,7 @@ def document_body(request, fields, limit):
                 str(token),
                 token.hex,
                 bearer,
-                request.headers.get("X-Vibearr-Controller-Secret", ""),
+                request.headers.get("X-Viberr-Controller-Secret", ""),
             ],
         )
         if "document" in data and safe["document"] != data["document"]:

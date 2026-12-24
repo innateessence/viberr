@@ -1,7 +1,7 @@
 # Claude factory roles
 
-Implementation for [issue #163](https://github.com/innateessence/nightly-queue/issues/163)
-under the [factory plan](https://github.com/innateessence/nightly-queue/pull/146).
+Implementation for [issue #163](https://github.com/innateessence/viberr/issues/163)
+under the [factory plan](https://github.com/innateessence/viberr/pull/146).
 It extends the existing `NativeCLIAdapter` and managed subscription connection;
 there is no separate Claude orchestration engine or API-key fallback.
 
@@ -12,7 +12,7 @@ shared native/factory contracts. Role output uses the complete protected termina
 result and shared `parse_role_result`; 4,000-character display previews are not
 an input to artifact validation.
 
-The worker's registered profile sets `VIBEARR_FACTORY_ROLE`. Context cannot select
+The worker's registered profile sets `VIBERR_FACTORY_ROLE`. Context cannot select
 or upgrade that role. `build` retains noninteractive coding tools. Intake,
 specification, all reviewers and the readiness decision expose only Read/Glob/Grep
 through Claude's pinned tool and permission flags. The CLI uses explicit settings,

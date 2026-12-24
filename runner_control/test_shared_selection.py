@@ -18,9 +18,9 @@ from django.utils import timezone
 from credentials.models import Credential, RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
-from vibearr_runner.native_contract import termination_record
-from vibearr_runner.controller import Controller
-from vibearr_runner.journal import Journal
+from viberr_runner.native_contract import termination_record
+from viberr_runner.controller import Controller
+from viberr_runner.journal import Journal
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, finish_item
 
@@ -80,7 +80,7 @@ class SelectionFixture:
     def actor_client(token):
         return Client(
             HTTP_AUTHORIZATION=f"Bearer {token}",
-            HTTP_X_VIBEARR_CONTROLLER_SECRET=CONTROLLER_SECRET,
+            HTTP_X_VIBERR_CONTROLLER_SECRET=CONTROLLER_SECRET,
         )
 
     def enqueue(self, title="Queued change", **kwargs):
@@ -129,7 +129,7 @@ class SelectionFixture:
         return self.runner
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class SharedSelectionTests(SelectionFixture, TestCase):
     def test_numeric_turns_restart_and_replay_once(self):
         self.first.tasks_per_turn = 2
@@ -616,7 +616,7 @@ class SharedSelectionTests(SelectionFixture, TestCase):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class SharedClaimRaceTests(SelectionFixture, TransactionTestCase):
     def test_two_profiles_cannot_both_claim_one_controller_slot(self):
         self.enqueue()

@@ -1,6 +1,6 @@
 # Human-merge factory acceptance
 
-`python -m vibearr_runner.factory_acceptance` is a finite, resumable read-only
+`python -m viberr_runner.factory_acceptance` is a finite, resumable read-only
 observer for the [factory plan](software-factory-plan.md). Run it in the qualified
 four-container deployment's runner. It reads the control and GitHub APIs and
 authenticated worker status. It never starts a controller, provider session,
@@ -12,7 +12,7 @@ so its private journal and `/proc` process environment can be inspected:
 
 ```sh
 docker compose exec --user 10001:10001 runner \
-  python -m vibearr_runner.factory_acceptance --help
+  python -m viberr_runner.factory_acceptance --help
 ```
 
 The runner token is read from the configured private credential file. Worker reads
@@ -31,7 +31,7 @@ Choose two small unmet source changes with testable acceptance criteria. B must
 explicitly contain `Depends on: #<actual A issue number>`. Publish those issues and
 authorize any paid controller execution separately. Save the scenario as JSON
 with owner `10001:10001` and mode `0600` in a private directory in the runner's
-`/var/lib/vibearr` volume.
+`/var/lib/viberr` volume.
 
 ```json
 {
@@ -71,9 +71,9 @@ specification, as a string or an identified criterion's `description`/`text`.
 Frozen UI/security surfaces must remain present in intake and trusted routing.
 
 ```sh
-docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.factory_acceptance prepare \
-  --state /var/lib/vibearr/factory-acceptance \
-  --scenario /var/lib/vibearr/acceptance-input/scenario.json --evidence-kind live
+docker compose exec --user 10001:10001 runner python -I -m viberr_runner.factory_acceptance prepare \
+  --state /var/lib/viberr/factory-acceptance \
+  --scenario /var/lib/viberr/acceptance-input/scenario.json --evidence-kind live
 ```
 
 Preparation freezes the scenario digest, evidence kind and operation UUID.
@@ -89,12 +89,12 @@ Place the input reports and GitHub token in the same private directory. The
 runner reads its scoped queue and worker credentials from the configured files.
 
 ```sh
-docker compose exec --user 10001:10001 runner python -I -m vibearr_runner.factory_acceptance observe \
-  --state /var/lib/vibearr/factory-acceptance --run-a ACTUAL_RUN_UUID \
-  --github-token-file /var/lib/vibearr/acceptance-input/github-read.json \
-  --stack-report /var/lib/vibearr/acceptance-input/compact-stack.json \
-  --failure-evidence /var/lib/vibearr/acceptance-input/failure-matrix.json \
-  --browser-evidence /var/lib/vibearr/acceptance-input/browser-evidence.json
+docker compose exec --user 10001:10001 runner python -I -m viberr_runner.factory_acceptance observe \
+  --state /var/lib/viberr/factory-acceptance --run-a ACTUAL_RUN_UUID \
+  --github-token-file /var/lib/viberr/acceptance-input/github-read.json \
+  --stack-report /var/lib/viberr/acceptance-input/compact-stack.json \
+  --failure-evidence /var/lib/viberr/acceptance-input/failure-matrix.json \
+  --browser-evidence /var/lib/viberr/acceptance-input/browser-evidence.json
 ```
 
 The run must match the frozen project, issue, repository and configuration. Run
@@ -185,7 +185,7 @@ private state, and immutable case identities:
 Use the same identity fields for every case. Checkpoints are objects returned by
 `factory_scenarios.capture_checkpoint(journal_path, worker=read_only_worker(),
 operation_id=acceptance_operation_id)`, using `read_only_worker` from
-`vibearr_runner.factory_acceptance` inside the trusted runner as UID `10001`. The
+`viberr_runner.factory_acceptance` inside the trusted runner as UID `10001`. The
 finite producer reads the owned private journal, actual controller process and
 worker statuses; it acquires no controller lock and starts no work. Save its JSON
 privately. Retry capture if the controller changes its journal during the read.

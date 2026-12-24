@@ -11,15 +11,15 @@ from django.test import TestCase
 
 from credentials.models import APISettings, RunnerPreflightGrant
 from projects.models import ValidationChecks
-from vibearr_executor.artifacts import digest, unpack
-from vibearr_executor.contracts import canonical
-from vibearr_runner.analysis_contract import ANALYSIS_PROMPT
-from vibearr_runner.client import AmbiguousRequest
-from vibearr_runner.controller import Controller
-from vibearr_runner.journal import Journal
-from vibearr_runner.maintenance import Maintenance
-from vibearr_runner.native_contract import digest as evidence_digest
-from vibearr_runner.test_factory_spec_sessions import RoleExecutor
+from viberr_executor.artifacts import digest, unpack
+from viberr_executor.contracts import canonical
+from viberr_runner.analysis_contract import ANALYSIS_PROMPT
+from viberr_runner.client import AmbiguousRequest
+from viberr_runner.controller import Controller
+from viberr_runner.journal import Journal
+from viberr_runner.maintenance import Maintenance
+from viberr_runner.native_contract import digest as evidence_digest
+from viberr_runner.test_factory_spec_sessions import RoleExecutor
 from work_queue.github import GitHubAPIError
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
@@ -137,19 +137,19 @@ class AnalysisIntegrationFixture(ReviewClaimFixture):
         )
         self.enterContext(
             patch(
-                "vibearr_executor.client.Client.from_environment",
+                "viberr_executor.client.Client.from_environment",
                 return_value=self.worker,
             )
         )
         self.enterContext(
             patch(
-                "vibearr_runner.native_validation.load_validation_profile",
+                "viberr_runner.native_validation.load_validation_profile",
                 return_value=self.worker.profile,
             )
         )
         self.github_delivery = self.enterContext(
             patch(
-                "vibearr_runner.delivery.GitHubDeliveryClient.request",
+                "viberr_runner.delivery.GitHubDeliveryClient.request",
                 autospec=True,
                 side_effect=AssertionError(
                     "Analysis attempted a runner GitHub request."
@@ -158,7 +158,7 @@ class AnalysisIntegrationFixture(ReviewClaimFixture):
         )
         self.enterContext(
             patch(
-                "vibearr_runner.processes.subprocess.Popen",
+                "viberr_runner.processes.subprocess.Popen",
                 side_effect=AssertionError("Analysis started a local process."),
             )
         )
@@ -382,7 +382,7 @@ class AnalysisIntegrationTests(AnalysisIntegrationFixture, TestCase):
         files = unpack(archive)
         self.assertEqual(
             set(files),
-            {"subject.txt", "probe.json", "tests/test_vibearr_probe.py"},
+            {"subject.txt", "probe.json", "tests/test_viberr_probe.py"},
         )
         self.assertEqual(files["subject.txt"][1], CONTENT)
         self.assertEqual(
@@ -445,7 +445,7 @@ class AnalysisIntegrationTests(AnalysisIntegrationFixture, TestCase):
         clock = SimpleNamespace(time=lambda: now)
         with (
             Journal(self.root) as journal,
-            patch("vibearr_runner.native_reads.time", clock),
+            patch("viberr_runner.native_reads.time", clock),
         ):
             controller, state = self.controller(journal)
             self.advance(controller, state, "claimed")
@@ -499,7 +499,7 @@ class AnalysisIntegrationTests(AnalysisIntegrationFixture, TestCase):
         clock = SimpleNamespace(time=lambda: now)
         with (
             Journal(self.root) as journal,
-            patch("vibearr_runner.native_reads.time", clock),
+            patch("viberr_runner.native_reads.time", clock),
         ):
             controller, state = self.controller(journal)
             self.advance(controller, state, "claimed")

@@ -3,7 +3,7 @@ from django.core.management.color import no_style
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import connection, models, transaction
 
-from vibearr_runner.policy import default_execution_policy
+from viberr_runner.policy import default_execution_policy
 
 from .validators import (
     BACKENDS,

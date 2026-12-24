@@ -1,7 +1,7 @@
 from django.http import JsonResponse
 
 from runner_control.configuration import configuration_document
-from vibearr_app.api import api_view
+from viberr_app.api import api_view
 
 from .models import Project
 

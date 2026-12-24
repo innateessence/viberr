@@ -1,13 +1,13 @@
-# Vibearr · One runner, multiple accounts
+# Viberr · One runner, multiple accounts
 
 This plan records the original shared runner design and acceptance scenarios.
 See the [product overview](product-overview.md) for implemented behavior and
 [current status](plan-status.md) for rollout and release evidence. The
 [first 16 MRs](project-monitoring-plan.md) are the earlier engineering roadmap.
 
-The goal is to add a GitHub project, see exactly what Vibearr can do with it,
+The goal is to add a GitHub project, see exactly what Viberr can do with it,
 and leave it working within the accounts, hours and permissions you chose.
-On monitored projects, humans alone decide and perform merges. Vibearr never
+On monitored projects, humans alone decide and perform merges. Viberr never
 approves a PR, merges it or enables auto-merge.
 
 | When | What becomes possible |
@@ -40,8 +40,8 @@ no shell, JSON, new container or additional machine identity.
 These design references use fictional data. Runtime screenshots and model
 acceptance evidence will come from the later implementation.
 
-**No Vibearr sign-in.** Open directly to Dashboard. All app pages, settings,
-connection management and private results are available without a Vibearr
+**No Viberr sign-in.** Open directly to Dashboard. All app pages, settings,
+connection management and private results are available without a Viberr
 account or password. Treat everyone who can reach the UI as
 an operator. Keep the installation on a trusted private network. Anyone with
 access can see repository names, PR titles, account balances and retained
@@ -52,11 +52,11 @@ work, and can change settings that authorize future work.
 [Mobile dashboard](images/shared-runner/dashboard-mobile.png) ·
 [Projects](images/shared-runner/projects.png) ·
 [Code Runner editor](images/shared-runner/runners.png) ·
-[Original V concept](images/shared-runner/vibearr-v.svg)
+[Original V concept](images/shared-runner/viberr-v.svg)
 
 ### Navigation and visual language
 
-Use **Vibearr** consistently. Keep the familiar \*arr layout with a slim
+Use **Viberr** consistently. Keep the familiar \*arr layout with a slim
 left sidebar, compact rows, clear headings and one obvious primary action.
 Every configuration page has its own permanent desktop link. Group labels
 organize links without hiding them. On phones the same links live in one
@@ -150,7 +150,7 @@ The example is a fixture, never a migration that changes a real account.
 | Mode | Discovery | Agent work | GitHub writes |
 | --- | --- | --- | --- |
 | **Observe** | Discover and show candidates for enabled workflows | None, including intake and paid probes | None |
-| **Private** | Yes | Run approved tasks and keep results in Vibearr | None, including branches and fork pushes |
+| **Private** | Yes | Run approved tasks and keep results in Viberr | None, including branches and fork pushes |
 | **Contribute** | Yes | Same execution controls as Private | Only the specific actions explicitly enabled on this project |
 
 Private means no publication to GitHub. Approved coding providers still
@@ -163,7 +163,7 @@ receive the task data they need, and people with UI access can see results.
    another claim path.
 2. **Fix issues**, **Review PRs** and **Analyze project** remain independent.
    For Contribute, show separate default-off permissions to open and maintain
-   Vibearr PRs, post review feedback and file verified issues. Turning a
+   Viberr PRs, post review feedback and file verified issues. Turning a
    workflow off removes its write permission. Moving to a lower mode revokes
    writes immediately. Moving back up requires explicit consent again.
    A Contribute workflow without write permission finishes privately.
@@ -309,7 +309,7 @@ evidence blocks publication.
 
 ### Connecting provider accounts
 
-Keep the Vibearr interface open on the trusted network. Keep Django admin,
+Keep the Viberr interface open on the trusted network. Keep Django admin,
 queue APIs, runner authentication and worker control independently protected.
 Routine setup must work without visiting admin. Preserve CSRF checks and use
 explicit, purpose-specific POST requests for changes. Display a connection's
@@ -397,7 +397,7 @@ configured GitHub sync interval, including the new default and saved values.
 **MR 14** owns the final documentation pass. Sol writes the updates. A fresh
 reviewer verifies them against the release candidate before Astra signs off.
 
-1. Rewrite `README.md` for someone deciding whether to install Vibearr.
+1. Rewrite `README.md` for someone deciding whether to install Viberr.
    Lead with the V, a real Dashboard screenshot, the three workflows and
    human-only merging. Put the trusted-network warning before startup.
    Walk through Docker setup, connecting GitHub, adding a project in Observe
@@ -421,7 +421,7 @@ reviewer verifies them against the release candidate before Astra signs off.
 ### Reuse the existing boundaries
 
 In MR 01, update `work_queue/browser_operations.py`, `deploy/docker/browser.py`
-and the app's capture checks in `vibearr_runner/browser_receipts.py` alongside
+and the app's capture checks in `viberr_runner/browser_receipts.py` alongside
 the shared shell. Test both browser color preferences on desktop and mobile.
 Record the requested preference separately from the actual dark rendering.
 Preserve source and image binding, reject missing or duplicate captures and
@@ -430,10 +430,10 @@ keep the worker's multi-theme checks for other projects intact.
 | Area | Start here | Keep intact |
 | --- | --- | --- |
 | Dashboard and workspace | `projects/urls.py`, `projects/views.py`, `projects/overview.py`, `runner_control/plan_presentation.py`, `templates/base.html` | Filtered links, current receipts, redaction and bounded queries. Root Queue parameters already include `q`, `status`, `project` and `priority`. Project filters include `search`, `workflow` and `view`. |
-| Connections | `credentials/`, `runner_control/secrets.py`, `vibearr_executor/managed_login.py` | Exact preflight grants, per-login storage, provider allowlists, execution lock and purpose-specific secret retrieval |
-| Scheduling | `work_queue/services.py`, `work_queue/import_jobs.py`, `work_queue/tasks.py`, `vibearr_runner/controller.py` and `gates.py` | Queue ordering, import leases, provider backoff, pause, maintenance drain and original runtime deadlines |
+| Connections | `credentials/`, `runner_control/secrets.py`, `viberr_executor/managed_login.py` | Exact preflight grants, per-login storage, provider allowlists, execution lock and purpose-specific secret retrieval |
+| Scheduling | `work_queue/services.py`, `work_queue/import_jobs.py`, `work_queue/tasks.py`, `viberr_runner/controller.py` and `gates.py` | Queue ordering, import leases, provider backoff, pause, maintenance drain and original runtime deadlines |
 | Configuration and claims | `runner_control/settings_models.py`, `settings_forms.py`, `configuration.py`, `native_services.py` and `services.py` | Locked revisions, effective project overrides, ownership checks and immutable run history |
-| Task execution | `vibearr_runner/native_preflight.py`, `native_review.py`, `native_analysis.py`, `factory_*` and `vibearr_executor/` | Worker boot proofs, ephemeral credential access, isolated reviewer input, trusted validation and builder-only edits |
+| Task execution | `viberr_runner/native_preflight.py`, `native_review.py`, `native_analysis.py`, `factory_*` and `viberr_executor/` | Worker boot proofs, ephemeral credential access, isolated reviewer input, trusted validation and builder-only edits |
 | Reporting and delivery | `runner_control/gate_api.py`, `gate_models.py`, `publication_services.py`, `review_feedback.py`, `issue_filing.py` | Idempotency, original operation IDs, current credentials, confirmation and reconciliation before retry |
 
 Today `RunnerSettings.identity` and `RunnerGateEvidence.runner` each assume
@@ -496,7 +496,7 @@ general workflow engine, client framework or parallel configuration store.
 When the owner starts this plan, **GPT-6.3 Astra** leads the work, manages
 the GitHub PRs for this repository, reviews each final change personally,
 handles authorized merges and performs one final deployment. These are
-operator actions for developing Vibearr. Vibearr itself never merges or
+operator actions for developing Viberr. Viberr itself never merges or
 enables auto-merge on any project.
 
 1. **Scope.** Astra assigns the smallest change that meets each row's
@@ -537,7 +537,7 @@ goal allowances before each MR or additional agent, after substantial reviews
 and periodically during work. If any shows **32% remaining or less**, stop
 new work, safely pause agents, save progress and report the blocker. Wait for
 the owner to resume. Disclose unavailable readings. Context space and
-Vibearr's runtime budgets are separate from this reserve.
+Viberr's runtime budgets are separate from this reserve.
 
 Follow [AGENTS.md](../AGENTS.md) and [Docker validation](docker-operations.md#development-and-ci).
 Use disposable environments and controlled fixtures. For each MR run relevant
@@ -549,6 +549,6 @@ Use `bash deploy/docker/checks.sh boundary` for affected isolation paths,
 and `bash test.sh` for full qualification.
 
 Planning and mockup work never starts implementation, publishes PRs or
-deploys the application. Keep provider sessions, paid [live acceptance](vibearr-mvp.md)
+deploys the application. Keep provider sessions, paid [live acceptance](viberr-mvp.md)
 and activity on monitored projects separately authorized. Keep live processing
 disabled until the selected worker, connections and models pass acceptance.

@@ -12,7 +12,7 @@ from .models import Credential
 TEST_KEY = Fernet.generate_key().decode("ascii")
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class CredentialTests(TestCase):
     def make_credential(
         self,
@@ -88,13 +88,13 @@ class CredentialTests(TestCase):
         with self.assertRaises(ValidationError):
             credential.save()
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     def test_missing_encryption_key_disables_storage(self):
         with self.assertRaises(ImproperlyConfigured):
             self.make_credential()
         self.assertFalse(Credential.objects.exists())
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="invalid")
+    @override_settings(VIBERR_CREDENTIAL_KEY="invalid")
     def test_invalid_encryption_key_disables_storage(self):
         with self.assertRaises(ImproperlyConfigured):
             self.make_credential()
@@ -102,7 +102,7 @@ class CredentialTests(TestCase):
     def test_wrong_key_cannot_decrypt(self):
         credential = self.make_credential()
         with override_settings(
-            VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode("ascii")
+            VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode("ascii")
         ):
             with self.assertRaises(ValidationError):
                 credential.get_secret()

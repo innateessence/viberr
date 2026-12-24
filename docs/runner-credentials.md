@@ -1,7 +1,7 @@
 # Runner credential boundary
 
 Runner authentication is provisioned separately with `provision_runner`.
-The queue's `VIBEARR_API_TOKEN` cannot retrieve selected secrets. The runner never
+The queue's `VIBERR_API_TOKEN` cannot retrieve selected secrets. The runner never
 receives the application's encryption key or database credentials.
 
 Supported credential selections are:
@@ -19,7 +19,7 @@ See [GitHub permissions](connections.md#github).
 
 GitLab, SSH keys, model API keys and uploaded subscription-session JSON are not
 supported credential types. Keep credential records and private state from before
-the canonical Vibearr schema separate. For an existing canonical installation,
+the canonical Viberr schema separate. For an existing canonical installation,
 take a quiesced backup that includes the stored credentials and encryption key
 before upgrading.
 See [drain, backup and upgrade](docker-operations.md#drain-backup-and-upgrade).

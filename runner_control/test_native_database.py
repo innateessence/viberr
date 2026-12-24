@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from vibearr_executor import native_task
+from viberr_executor import native_task
 
 
 class NativeDatabaseEnvironmentTests(unittest.TestCase):
@@ -21,8 +21,8 @@ class NativeDatabaseEnvironmentTests(unittest.TestCase):
             connection.write_text(json.dumps({"provider": "opencode"}))
             environment = {
                 "HOME": directory,
-                "VIBEARR_CONTEXT": str(context),
-                "VIBEARR_BACKEND_SECRET_FILE": str(connection),
+                "VIBERR_CONTEXT": str(context),
+                "VIBERR_BACKEND_SECRET_FILE": str(connection),
                 "DATABASE_URL": "postgresql://task:fixture-password@127.0.0.2:6543/task",
             }
             process = Mock()
@@ -34,7 +34,7 @@ class NativeDatabaseEnvironmentTests(unittest.TestCase):
             ):
                 self.assertEqual(native_task.main(), 0)
                 settings_path = (
-                    Path(__file__).resolve().parents[1] / "vibearr_app/settings.py"
+                    Path(__file__).resolve().parents[1] / "viberr_app/settings.py"
                 )
                 database = runpy.run_path(str(settings_path))["DATABASES"]["default"]
             self.assertEqual(database["HOST"], "127.0.0.2")

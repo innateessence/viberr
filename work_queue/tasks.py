@@ -92,7 +92,7 @@ def sync_ready(now):
 
 def import_project_token(job):
     # Keep the project lock distinct from the durable job's renewal token.
-    return uuid.uuid5(uuid.NAMESPACE_OID, f"vibearr-import-project:{job.lease_token}")
+    return uuid.uuid5(uuid.NAMESPACE_OID, f"viberr-import-project:{job.lease_token}")
 
 
 def lock_import_owner(job):

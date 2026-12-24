@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from deploy.docker.engineering_report import restored_boundary
-from vibearr_runner.compact_evidence import digest
+from viberr_runner.compact_evidence import digest
 
 
 class RestoredBoundaryResponseTests(unittest.TestCase):

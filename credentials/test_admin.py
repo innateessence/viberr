@@ -9,7 +9,7 @@ from .models import Credential
 from .test_models import TEST_KEY
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY, VIBEARR_API_TOKEN="api-token")
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY, VIBERR_API_TOKEN="api-token")
 class CredentialAdminTests(TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_superuser(
@@ -101,10 +101,10 @@ class CredentialAdminTests(TestCase):
         credential.refresh_from_db()
         self.assertEqual(credential.kind, "token")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     def test_missing_key_shows_configuration_error(self):
         response = self.client.post(self.url, self.data)
-        self.assertContains(response, "Configure VIBEARR_CREDENTIAL_KEY")
+        self.assertContains(response, "Configure VIBERR_CREDENTIAL_KEY")
         self.assertFalse(Credential.objects.exists())
 
     def test_admin_log_does_not_contain_secret(self):

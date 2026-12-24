@@ -2,14 +2,14 @@
 
 from django.core.exceptions import ValidationError
 
-from vibearr_runner.factory_routing import (
+from viberr_runner.factory_routing import (
     AGENT_ROLES,
     FactoryRoutingError,
     default_configuration,
     factory_role_stage,
     normalize_configuration,
 )
-from vibearr_runner.policy import ExecutionPolicy
+from viberr_runner.policy import ExecutionPolicy
 
 from .validators import validate_backend_model
 

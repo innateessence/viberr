@@ -36,7 +36,7 @@ from .settings_models import ProjectRunnerSettings, RunnerSchedule, RunnerSettin
 from .test_support import approve_test_project, provision_test_profile
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class DeletionTests(TestCase):
     def setUp(self):
         runner_settings()

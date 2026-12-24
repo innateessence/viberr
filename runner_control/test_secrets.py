@@ -31,7 +31,7 @@ from .services import claim_run
 from .settings_models import ProjectRunnerSettings, RunnerSettings
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY, VIBEARR_API_TOKEN="generic-token")
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY, VIBERR_API_TOKEN="generic-token")
 class SelectedSecretTests(TestCase):
     def setUp(self):
         self.runner = RunnerIdentity.objects.create(
@@ -325,15 +325,15 @@ class SelectedSecretTests(TestCase):
             ],
         )
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     def test_missing_encryption_key_returns_redacted_error(self):
         response = self.preflight()
         self.assertEqual(response.status_code, 400)
-        self.assertIn("VIBEARR_CREDENTIAL_KEY", response.content.decode())
+        self.assertIn("VIBERR_CREDENTIAL_KEY", response.content.decode())
         self.assertNotIn("repository-private-secret", response.content.decode())
 
     def test_wrong_encryption_key_returns_redacted_error(self):
-        with override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode()):
+        with override_settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode()):
             response = self.preflight()
         self.assertEqual(response.status_code, 400)
         self.assertIn("decrypt", response.content.decode())
@@ -443,7 +443,7 @@ class SelectedSecretTests(TestCase):
         }
         url = reverse("runner_finish", args=[self.run.pk])
         first = self.client.post(url, json.dumps(data), content_type="application/json")
-        with override_settings(VIBEARR_CREDENTIAL_KEY=""):
+        with override_settings(VIBERR_CREDENTIAL_KEY=""):
             second = self.client.post(
                 url, json.dumps(data), content_type="application/json"
             )
@@ -519,7 +519,7 @@ class SelectedSecretTests(TestCase):
 
     def test_report_with_unavailable_encryption_fails_closed(self):
         self.claim()
-        with override_settings(VIBEARR_CREDENTIAL_KEY=""):
+        with override_settings(VIBERR_CREDENTIAL_KEY=""):
             response = self.client.post(
                 reverse("runner_artifact", args=[self.run.pk]),
                 json.dumps(
@@ -533,7 +533,7 @@ class SelectedSecretTests(TestCase):
                 content_type="application/json",
             )
         self.assertEqual(response.status_code, 400)
-        self.assertIn("VIBEARR_CREDENTIAL_KEY", response.content.decode())
+        self.assertIn("VIBERR_CREDENTIAL_KEY", response.content.decode())
         self.assertNotIn("repository-private-secret", response.content.decode())
         self.assertFalse(self.run.evidence.exists())
 
@@ -542,7 +542,7 @@ class SelectedSecretTests(TestCase):
         self.settings.repository_credential = self.unselected
         self.settings.save()
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     def test_snapshot_selection_protects_deselected_credential(self):
         self.claim()
         self.deselect_repository()
@@ -595,7 +595,7 @@ class SelectedSecretTests(TestCase):
         self.run.refresh_from_db()
         self.assertEqual(self.run.state, Run.State.COMPLETED)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     def test_admin_reports_snapshot_protection_before_deletion(self):
         from django.contrib.auth import get_user_model
 

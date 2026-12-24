@@ -17,9 +17,9 @@ from credentials.models import Credential
 from credentials.redaction import selected_credential_values
 from projects.models import Project
 from projects.validators import normalize_repository_url
-from vibearr_runner.gates import schedule
-from vibearr_runner.native_contract import digest as native_digest
-from vibearr_runner.review_contract import ReviewContractError
+from viberr_runner.gates import schedule
+from viberr_runner.native_contract import digest as native_digest
+from viberr_runner.review_contract import ReviewContractError
 from work_queue.models import QueueItem
 from work_queue.services import review_wait_reason
 
@@ -259,7 +259,7 @@ def _body(run, findings, previous):
     if not blocks:
         return "duplicate" if repeated else "unavailable", "", []
     pull = run.configuration_snapshot["review"]
-    marker = f"<!-- vibearr-review:{pull['repository_id']}:{pull['number']}:{pull['head_sha']} -->"
+    marker = f"<!-- viberr-review:{pull['repository_id']}:{pull['number']}:{pull['head_sha']} -->"
     return (
         "",
         "```text\n" + "\n\n".join(blocks) + f"\n```\n\n{marker}",

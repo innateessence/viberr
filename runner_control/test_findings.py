@@ -310,7 +310,7 @@ class ActiveFindingsTests(TestCase):
         source.update(payload=original, operation_id=uuid4())
         self.assertEqual(active_findings(), [])
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_findings_use_history_redaction_and_hide_unavailable_reports(self):
         secret = "retained-review-secret"
         credential = ReviewClaimFixture.review_credential(
@@ -322,11 +322,11 @@ class ActiveFindingsTests(TestCase):
         original = run.evidence.get(kind="review_report").payload
         [group] = active_findings()
         self.assertEqual(group["findings"][0]["evidence"], "Observed value [redacted]")
-        with self.settings(VIBEARR_CREDENTIAL_KEY=""):
+        with self.settings(VIBERR_CREDENTIAL_KEY=""):
             self.assertEqual(active_findings(), [])
         self.assertEqual(run.evidence.get(kind="review_report").payload, original)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_uri_encoded_credential_in_old_path_withholds_its_citation(self):
         secret = "retained#opaque?marker%"
         credential = ReviewClaimFixture.review_credential(
@@ -354,7 +354,7 @@ class ActiveFindingsTests(TestCase):
             [entry["code_path"] for entry in group["findings"]], [right["path"]]
         )
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_current_import_and_runner_credentials_are_redacted_from_project_name(self):
         secret = "current-review-import-material"
         runner_secret = "current-runner-read-material"

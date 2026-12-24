@@ -20,7 +20,7 @@ from .models import QueueItem
 from .services import claim_next, enqueue_item
 
 
-@override_settings(VIBEARR_API_TOKEN="test-token")
+@override_settings(VIBERR_API_TOKEN="test-token")
 class APITests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -39,7 +39,7 @@ class APITests(TestCase):
         body = json.dumps(data)
         return self.client.post(url, body, content_type="application/json")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def managed_claim(self):
         token = "managed-test-runner-token"
         runner = RunnerIdentity.objects.create(
@@ -59,7 +59,7 @@ class APITests(TestCase):
             },
             content_type="application/json",
             HTTP_AUTHORIZATION=f"Bearer {token}",
-            HTTP_X_VIBEARR_CONTROLLER_SECRET=CONTROLLER_SECRET,
+            HTTP_X_VIBERR_CONTROLLER_SECRET=CONTROLLER_SECRET,
         )
 
     def enqueue(self, **fields):
@@ -206,7 +206,7 @@ class APITests(TestCase):
         self.assertEqual(claimed["status"], "running")
         self.assertEqual(claimed["repository_url"], self.project.repository_url)
         self.assertEqual(claimed["base_branch"], "develop")
-        self.assertEqual(claimed["branch_name"], f"vibearr/manual-{item.pk}")
+        self.assertEqual(claimed["branch_name"], f"viberr/manual-{item.pk}")
         self.assertEqual(
             claimed["execution_ref"], f"runner:{response.json()['run']['id']}"
         )
@@ -334,7 +334,7 @@ class APITests(TestCase):
         self.assertEqual(response.status_code, 409)
 
 
-@override_settings(VIBEARR_API_TOKEN="test-token")
+@override_settings(VIBERR_API_TOKEN="test-token")
 class CompletionTransactionTests(TransactionTestCase):
     def test_finish_updates_and_reads_response_in_one_transaction(self):
         url = "https://github.com/example/repo"

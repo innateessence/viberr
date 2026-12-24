@@ -171,7 +171,7 @@ class ReviewPullClientTests(SimpleTestCase):
         self.assertEqual(read.call_count, 10)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ReviewSyncTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -323,7 +323,7 @@ class ReviewSyncTests(TestCase):
     @patch("work_queue.github.github_read")
     def test_incomplete_review_scan_still_reconciles_issue_selection(self, read):
         self.project.fix_issues = True
-        self.project.validation_profile = ValidationChecks.VIBEARR
+        self.project.validation_profile = ValidationChecks.VIBERR
         self.project.save(update_fields=["fix_issues", "validation_profile"])
         competition = issue(17, pull_request={}, title="Closes #1")
         read.side_effect = [([issue(), competition], {}), ([raw_pull()], {})]

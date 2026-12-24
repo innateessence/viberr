@@ -22,7 +22,7 @@ jobs:
       - name: Build disposable audit image
         env:
           BUILDX_CONFIG: ${{ runner.temp }}/boundary-buildx
-        run: docker build --target tools --tag "vibearr-boundary-audit:$GITHUB_RUN_ID" .
+        run: docker build --target tools --tag "viberr-boundary-audit:$GITHUB_RUN_ID" .
       - name: Inspect the current compact worker boot
         shell: bash
         env:
@@ -36,11 +36,11 @@ jobs:
           worker_listing=$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=worker)
           mapfile -t worker <<< "$worker_listing"
           ((${#worker[@]} == 1))
-          docker exec "${worker[0]}" python -I -c 'import json; from pathlib import Path; from vibearr_executor.client import Client; c=Client("http://127.0.0.1:8791",Path("/run/vibearr/worker/control-token").read_text().strip()); r=c.capabilities(); assert r["runtime"] == "compact-worker-v1" and r["qualified"] is True; print(json.dumps(r))' > "$RUNNER_TEMP/runner-boundary.json"
-          docker inspect "${ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "vibearr-boundary-audit:$GITHUB_RUN_ID" -m deploy.docker.audit --inspect > "$RUNNER_TEMP/runtime-inspection.json"
+          docker exec "${worker[0]}" python -I -c 'import json; from pathlib import Path; from viberr_executor.client import Client; c=Client("http://127.0.0.1:8791",Path("/run/viberr/worker/control-token").read_text().strip()); r=c.capabilities(); assert r["runtime"] == "compact-worker-v1" and r["qualified"] is True; print(json.dumps(r))' > "$RUNNER_TEMP/runner-boundary.json"
+          docker inspect "${ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "viberr-boundary-audit:$GITHUB_RUN_ID" -m deploy.docker.audit --inspect > "$RUNNER_TEMP/runtime-inspection.json"
       - name: Remove disposable audit image
         if: always()
-        run: docker image rm --no-prune "vibearr-boundary-audit:$GITHUB_RUN_ID"
+        run: docker image rm --no-prune "viberr-boundary-audit:$GITHUB_RUN_ID"
       - name: Upload actual deployment observations
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from vibearr_runner.compact_evidence import (
+from viberr_runner.compact_evidence import (
     EVIDENCE,
     SERVICES,
     digest,

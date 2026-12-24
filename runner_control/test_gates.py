@@ -24,7 +24,7 @@ from .models import RunnerIdentity
 from .settings_models import RunnerSettings, TokenBudget
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class GateEvidenceTests(TestCase):
     def setUp(self):
         self.runner = RunnerIdentity.objects.create(
@@ -36,7 +36,7 @@ class GateEvidenceTests(TestCase):
         RunnerSettings.objects.filter(pk=1).update(identity=self.runner)
         self.auth = {
             "HTTP_AUTHORIZATION": "Bearer gate-test-token",
-            "HTTP_X_VIBEARR_CONTROLLER_SECRET": CONTROLLER_SECRET,
+            "HTTP_X_VIBERR_CONTROLLER_SECRET": CONTROLLER_SECRET,
         }
         now = timezone.now()
         self.report = {
@@ -315,7 +315,7 @@ class GateEvidenceTests(TestCase):
             self.client.get(reverse("runner_activity")), 'id="activity-token-budgets"'
         )
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_weekly_drain_report_hides_budget_name_after_credential_deselection(self):
         secret = "private-gate-selected-credential-value"
         credential = Credential(name="Repository", provider="github", kind="token")

@@ -12,20 +12,20 @@ from django.utils import timezone
 
 from credentials.models import RunnerPreflightGrant
 from projects.models import Project, ValidationChecks
-from vibearr_executor.contracts import digest
-from vibearr_executor.validation_profile import ValidationProfile
-from vibearr_runner import native_contract as contract
-from vibearr_runner.analysis_contract import (
+from viberr_executor.contracts import digest
+from viberr_executor.validation_profile import ValidationProfile
+from viberr_runner import native_contract as contract
+from viberr_runner.analysis_contract import (
     ANALYSIS_PROMPT,
     analysis_files,
     analysis_source,
     probe_source,
 )
-from vibearr_runner.native_cli import NativeCLIAdapter
-from vibearr_runner.native_sessions import NativeSession
-from vibearr_runner.native_validation import CandidateSource, ValidationRunner
-from vibearr_runner.review_contract import REVIEW_PROMPT, blob_sha
-from vibearr_runner.test_factory_spec_sessions import RoleExecutor
+from viberr_runner.native_cli import NativeCLIAdapter
+from viberr_runner.native_sessions import NativeSession
+from viberr_runner.native_validation import CandidateSource, ValidationRunner
+from viberr_runner.review_contract import REVIEW_PROMPT, blob_sha
+from viberr_runner.test_factory_spec_sessions import RoleExecutor
 from work_queue.github import GitHubAPIError
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, reconcile_analysis
@@ -174,7 +174,7 @@ class AnalysisClaimTests(AnalysisFixture, TestCase):
         )
 
     def test_disabled_and_unsupported_configs_cannot_claim_scan(self):
-        self.project.validation_profile = ValidationChecks.VIBEARR
+        self.project.validation_profile = ValidationChecks.VIBERR
         self.project.save(update_fields=["validation_profile"])
         [configuration] = configuration_document(self.runner)["projects"]
         self.assertFalse(configuration["analysis_dispatch_available"])

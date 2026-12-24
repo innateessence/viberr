@@ -18,8 +18,8 @@ from .services import (
     owned_run,
 )
 from .settings_models import RunnerSettings
-from vibearr_runner.native_contract import ARTIFACT_KINDS, digest
-from vibearr_runner.private_fix import KIND as PRIVATE_FIX
+from viberr_runner.native_contract import ARTIFACT_KINDS, digest
+from viberr_runner.private_fix import KIND as PRIVATE_FIX
 from work_queue.services import normalized_issue_revision
 
 PRESERVED_EVIDENCE = {

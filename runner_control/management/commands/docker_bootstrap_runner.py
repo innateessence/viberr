@@ -15,11 +15,11 @@ from deploy.docker.initialize import write_once
 from runner_control.auth import token_digest
 from runner_control.models import RunnerController, RunnerIdentity
 from runner_control.settings_models import RunnerSettings
-from vibearr_runner.bootstrap_files import private_json
+from viberr_runner.bootstrap_files import private_json
 
 
-ROOT = Path("/run/vibearr/runner")
-STATE = Path("/var/lib/vibearr")
+ROOT = Path("/run/viberr/runner")
+STATE = Path("/var/lib/viberr")
 
 
 class Command(BaseCommand):
@@ -121,7 +121,7 @@ class Command(BaseCommand):
             if (
                 len(token) < 32
                 or any(value.isspace() for value in token)
-                or token == settings.VIBEARR_API_TOKEN
+                or token == settings.VIBERR_API_TOKEN
             ):
                 raise CommandError(
                     "The saved runner token must be dedicated and private."

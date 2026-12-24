@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Projects · Vibearr{% endblock %}
+{% block title %}Projects · Viberr{% endblock %}
 {% block projects_current %} aria-current="page"{% endblock %}
 {% block heading %}
 <section class="page-heading projects-heading" aria-labelledby="page-title">
@@ -88,7 +88,7 @@
           {% endif %}
           {% if project.fix_issues or not project.review_prs and not project.analyze_project %}
           <span class="cell-note">{{ project.checks_label }}</span>
-          <span class="cell-note">Limit of {{ project.max_open_prs }} open Vibearr PR{{ project.max_open_prs|pluralize }} when PR publication is enabled</span>
+          <span class="cell-note">Limit of {{ project.max_open_prs }} open Viberr PR{{ project.max_open_prs|pluralize }} when PR publication is enabled</span>
           {% endif %}
           {% if project.review_prs %}
           <span class="cell-note">{% if project.mode == 'observe' %}PR discovery only{% elif project.publish_reviews %}{% if project.monitored %}GitHub reviews if eligible{% else %}GitHub reviews paused{% endif %}{% else %}Private PR reviews{% endif %}</span>
@@ -117,11 +117,11 @@
             <a class="cell-title pending-work{% if not project.pending_count %} project-work-empty{% endif %}" href="{% url 'index' %}?project={{ project.pk }}&amp;status={{ queued_status }}" aria-label="{{ project.pending_count }} pending work item{{ project.pending_count|pluralize }} for {{ project.name }}">{{ project.pending_count }} pending</a>
             <a class="cell-title project-findings{% if not project.finding_count %} project-work-empty{% endif %}" href="{% url 'findings' %}?project={{ project.pk }}" aria-label="{{ project.finding_count }} active finding{{ project.finding_count|pluralize }} for {{ project.name }}">{{ project.finding_count }} finding{{ project.finding_count|pluralize }}</a>
           </div>
-          <span class="project-pr-count{% if not project.outstanding_count %} cell-note{% endif %}">{{ project.outstanding_count }} outstanding Vibearr PR{{ project.outstanding_count|pluralize }}</span>
+          <span class="project-pr-count{% if not project.outstanding_count %} cell-note{% endif %}">{{ project.outstanding_count }} outstanding Viberr PR{{ project.outstanding_count|pluralize }}</span>
           {% if project.outstanding_pulls %}
-          <ul class="project-pr-links" role="list" aria-label="Outstanding Vibearr pull requests">
+          <ul class="project-pr-links" role="list" aria-label="Outstanding Viberr pull requests">
             {% for pull in project.outstanding_pulls %}
-            <li><a href="{{ pull.url }}" target="_blank" rel="noopener noreferrer" aria-label="Outstanding Vibearr PR #{{ pull.number }} for {{ project.name }}">#{{ pull.number }}</a></li>
+            <li><a href="{{ pull.url }}" target="_blank" rel="noopener noreferrer" aria-label="Outstanding Viberr PR #{{ pull.number }} for {{ project.name }}">#{{ pull.number }}</a></li>
             {% endfor %}
           </ul>
           {% endif %}

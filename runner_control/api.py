@@ -4,8 +4,8 @@ from django.core.exceptions import ValidationError
 from django.http import JsonResponse
 from django.views.decorators.debug import sensitive_variables
 
-from vibearr_app.api import read_body, string_field
-from vibearr_runner.private_fix import KIND as PRIVATE_FIX
+from viberr_app.api import read_body, string_field
+from viberr_runner.private_fix import KIND as PRIVATE_FIX
 from work_queue.api import item_data
 from work_queue.github import GitHubAPIError
 
@@ -29,7 +29,7 @@ from .services import (
 def evidence_data(evidence):
     payload = evidence.payload
     if evidence.kind == PRIVATE_FIX:
-        from vibearr_runner.private_fix import BINDING_FIELDS
+        from viberr_runner.private_fix import BINDING_FIELDS
 
         payload = {
             key: payload[key]
@@ -262,7 +262,7 @@ def bounded_data(request, fields):
         token,
         claim.hex,
         bearer,
-        request.headers.get("X-Vibearr-Controller-Secret", ""),
+        request.headers.get("X-Viberr-Controller-Secret", ""),
     ]
     if data.get("kind") == PRIVATE_FIX:
         from .native_services import checked

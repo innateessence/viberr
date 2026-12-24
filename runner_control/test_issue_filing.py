@@ -11,9 +11,9 @@ from django.utils import timezone
 
 from credentials.models import APISettings
 from projects.models import Project
-from vibearr_executor.contracts import digest as byte_digest
-from vibearr_runner import native_contract as native
-from vibearr_runner.analysis_contract import probe_source
+from viberr_executor.contracts import digest as byte_digest
+from viberr_runner import native_contract as native
+from viberr_runner.analysis_contract import probe_source
 from work_queue.models import QueueItem
 
 from .auth import token_digest
@@ -189,7 +189,7 @@ class IssueFilingAPITests(FilingFixture, TestCase):
         self.assertNotIn(prepared["token"], str(issue))
         self.assertTrue(
             issue["body"].endswith(
-                f"<!-- vibearr-issue:99:{prepared['fingerprint']} -->"
+                f"<!-- viberr-issue:99:{prepared['fingerprint']} -->"
             )
         )
         self.assert_done(self.dispatch(prepared))
