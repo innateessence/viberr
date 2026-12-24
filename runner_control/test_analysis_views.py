@@ -40,7 +40,7 @@ def crash(**changes):
     }
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class AnalysisViewsTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -215,7 +215,7 @@ class AnalysisViewsTests(TestCase):
             self.assertContains(response, "Issue delivery unconfirmed")
             self.assertContains(response, "Reproduced crash")
             self.assertNotContains(response, "/issues/7")
-        self.assertContains(self.detail(run), "Vibearr skips automatic retries.")
+        self.assertContains(self.detail(run), "Viberr skips automatic retries.")
 
     def test_posted_issue_requires_a_matching_dispatch_and_positive_number(self):
         for dispatch_changes, number in (

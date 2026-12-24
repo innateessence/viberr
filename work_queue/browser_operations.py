@@ -11,9 +11,9 @@ from playwright.sync_api import expect, sync_playwright
 class OperationsBrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.base_url = os.environ["VIBEARR_UI_PREVIEW_URL"].rstrip("/")
+        cls.base_url = os.environ["VIBERR_UI_PREVIEW_URL"].rstrip("/")
         cls.artifacts = Path(
-            os.environ.get("VIBEARR_UI_ARTIFACTS", "/tmp/ui-screenshots")
+            os.environ.get("VIBERR_UI_ARTIFACTS", "/tmp/ui-screenshots")
         )
         cls.artifacts.mkdir(parents=True, exist_ok=True)
         cls.playwright = sync_playwright().start()
@@ -282,7 +282,7 @@ class OperationsBrowserTests(unittest.TestCase):
         expect(
             self.page.get_by_role("heading", name="Projects", exact=True)
         ).to_be_visible()
-        project = "Vibearr UI preview"
+        project = "Viberr UI preview"
         row = self.page.get_by_role("row").filter(has_text=project)
         row.get_by_role("button", name=f"Resume monitoring for {project}").click()
         expect(self.page.get_by_label("Search projects")).to_have_value("example/ui")
@@ -305,7 +305,7 @@ class OperationsBrowserTests(unittest.TestCase):
         expect(
             rows.get_by_text("Add keyboard shortcuts to the queue", exact=True)
         ).to_be_visible()
-        self.page.get_by_role("link", name="Vibearr home").click()
+        self.page.get_by_role("link", name="Viberr home").click()
         self.assertEqual(urlparse(self.page.url).path, "/")
         expect(
             self.page.get_by_role("heading", name="Dashboard", level=1)
@@ -519,7 +519,7 @@ class OperationsBrowserTests(unittest.TestCase):
         state.select_option("waiting")
         self.page.get_by_role("button", name="Filter", exact=True).click()
         expect(rows).to_have_count(1)
-        expect(rows).to_contain_text("Vibearr UI preview")
+        expect(rows).to_contain_text("Viberr UI preview")
         expect(rows.locator(".project-wait")).to_contain_text("Active work is waiting")
 
     def test_health_mobile_and_unknown_state(self):
@@ -597,7 +597,7 @@ class OperationsBrowserTests(unittest.TestCase):
         self.visit("/")
         self.page.keyboard.press("Tab")
         self.page.keyboard.press("Tab")
-        expect(self.page.get_by_role("link", name="Vibearr home")).to_be_focused()
+        expect(self.page.get_by_role("link", name="Viberr home")).to_be_focused()
         self.page.keyboard.press("Tab")
         dashboard = nav.get_by_role("link", name="Dashboard", exact=True)
         expect(dashboard).to_be_focused()

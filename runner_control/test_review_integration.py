@@ -14,10 +14,10 @@ from django.urls import reverse
 
 from credentials.models import APISettings
 from projects.models import ValidationChecks
-from vibearr_executor.artifacts import digest, unpack
-from vibearr_executor.validation_profile import ValidationProfile
-from vibearr_runner.backend_registry import BackendRegistry
-from vibearr_runner.client import (
+from viberr_executor.artifacts import digest, unpack
+from viberr_executor.validation_profile import ValidationProfile
+from viberr_runner.backend_registry import BackendRegistry
+from viberr_runner.client import (
     APIError,
     AmbiguousRequest,
     AuthenticationError,
@@ -26,15 +26,15 @@ from vibearr_runner.client import (
     NotFoundError,
     UnavailableError,
 )
-from vibearr_runner.controller import Controller
-from vibearr_runner.delivery import DeliveryError
-from vibearr_runner.journal import Journal
-from vibearr_runner.maintenance import Maintenance
-from vibearr_runner.native_contract import digest as evidence_digest
-from vibearr_runner.review_contract import REVIEW_PROMPT
-from vibearr_runner.subscription_usage import SubscriptionUsage
-from vibearr_runner.test_factory_spec_sessions import RoleExecutor
-from vibearr_runner.test_review_contract import review_finding
+from viberr_runner.controller import Controller
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.journal import Journal
+from viberr_runner.maintenance import Maintenance
+from viberr_runner.native_contract import digest as evidence_digest
+from viberr_runner.review_contract import REVIEW_PROMPT
+from viberr_runner.subscription_usage import SubscriptionUsage
+from viberr_runner.test_factory_spec_sessions import RoleExecutor
+from viberr_runner.test_review_contract import review_finding
 from work_queue.github import GitHubAPIError
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
@@ -148,7 +148,7 @@ class ReviewRunnerClient(Client):
             self.before_request(method, path, payload)
         headers = {"HTTP_AUTHORIZATION": f"Bearer {self.token}"}
         if self.controller_secret:
-            headers["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = self.controller_secret
+            headers["HTTP_X_VIBERR_CONTROLLER_SECRET"] = self.controller_secret
         response = self.django.generic(
             method,
             f"{path}?{urlencode(query)}" if query else path,
@@ -259,19 +259,19 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         )
         self.enterContext(
             patch(
-                "vibearr_executor.client.Client.from_environment",
+                "viberr_executor.client.Client.from_environment",
                 return_value=self.worker,
             )
         )
         self.enterContext(
             patch(
-                "vibearr_runner.native_validation.load_validation_profile",
+                "viberr_runner.native_validation.load_validation_profile",
                 return_value=self.worker.profile,
             )
         )
         self.github_feedback = self.enterContext(
             patch(
-                "vibearr_runner.delivery.GitHubDeliveryClient.request",
+                "viberr_runner.delivery.GitHubDeliveryClient.request",
                 autospec=True,
                 side_effect=AssertionError(
                     "Private review attempted a runner GitHub request."
@@ -280,7 +280,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         )
         self.enterContext(
             patch(
-                "vibearr_runner.processes.subprocess.Popen",
+                "viberr_runner.processes.subprocess.Popen",
                 side_effect=AssertionError("Private review started a local process."),
             )
         )
@@ -659,7 +659,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         for finding in report["findings"]:
             self.assertNotIn(finding["impact"].rstrip("."), body)
             self.assertNotIn(finding["evidence"].rstrip("."), body)
-        self.assertTrue(body.endswith(f"<!-- vibearr-review:99:17:{'b' * 40} -->"))
+        self.assertTrue(body.endswith(f"<!-- viberr-review:99:17:{'b' * 40} -->"))
         self.assertNotIn(PUBLICATION_TOKEN, body)
         self.assertEqual(
             dispatch.payload["digest"], hashlib.sha256(body.encode()).hexdigest()
@@ -692,7 +692,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.assertContains(detail, "Private review")
         self.assertContains(detail, report["findings"][0]["impact"])
         self.assertNotContains(detail, PUBLICATION_TOKEN)
-        self.assertNotContains(detail, "vibearr-review:")
+        self.assertNotContains(detail, "viberr-review:")
 
     def test_feedback_retries_known_result_when_github_becomes_unavailable(self):
         item = self.discover()
@@ -1012,7 +1012,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
                 seconds=self.settings.task_timeout_seconds + 1
             )
             with patch(
-                "vibearr_runner.native_lifecycle.utcnow", return_value=after_deadline
+                "viberr_runner.native_lifecycle.utcnow", return_value=after_deadline
             ):
                 self.advance(controller, state, "completed")
 

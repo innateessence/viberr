@@ -1,4 +1,4 @@
-name: "${COMPOSE_PROJECT_NAME:-vibearr}"
+name: "${COMPOSE_PROJECT_NAME:-viberr}"
 
 x-security: &security
   read_only: true
@@ -12,7 +12,7 @@ services:
   app:
     <<: *security
     build: {context: ., target: application}
-    image: "${VIBEARR_APP_IMAGE:-vibearr-app:local}"
+    image: "${VIBERR_APP_IMAGE:-viberr-app:local}"
     user: "0:0"
     cap_add: [CHOWN, FOWNER, DAC_OVERRIDE, SETUID, SETGID]
     entrypoint: [python, -m, deploy.docker.bootstrap]
@@ -24,27 +24,27 @@ services:
     environment:
       DJANGO_DEBUG: "False"
       DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:-*}"
-      VIBEARR_POSTGRES_DB: "${VIBEARR_POSTGRES_DB:-vibearr}"
-      VIBEARR_POSTGRES_USER: "${VIBEARR_POSTGRES_USER:-vibearr}"
-      VIBEARR_POSTGRES_PASSWORD: "${VIBEARR_POSTGRES_PASSWORD-}"
-      VIBEARR_API_TOKEN: "${VIBEARR_API_TOKEN-}"
-      VIBEARR_CREDENTIAL_KEY: "${VIBEARR_CREDENTIAL_KEY-}"
+      VIBERR_POSTGRES_DB: "${VIBERR_POSTGRES_DB:-viberr}"
+      VIBERR_POSTGRES_USER: "${VIBERR_POSTGRES_USER:-viberr}"
+      VIBERR_POSTGRES_PASSWORD: "${VIBERR_POSTGRES_PASSWORD-}"
+      VIBERR_API_TOKEN: "${VIBERR_API_TOKEN-}"
+      VIBERR_CREDENTIAL_KEY: "${VIBERR_CREDENTIAL_KEY-}"
       DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY-}"
-      VIBEARR_POSTGRES_HOST: postgres
-      VIBEARR_POSTGRES_PORT: "5432"
-      VIBEARR_RUNTIME_PROTOCOL: compact-worker-v1
-      VIBEARR_RUNNER_NAME: "${VIBEARR_RUNNER_NAME:-docker-runner}"
-    ports: ["${VIBEARR_BIND:-127.0.0.1}:${PORT:-7777}:8000"]
+      VIBERR_POSTGRES_HOST: postgres
+      VIBERR_POSTGRES_PORT: "5432"
+      VIBERR_RUNTIME_PROTOCOL: compact-worker-v1
+      VIBERR_RUNNER_NAME: "${VIBERR_RUNNER_NAME:-docker-runner}"
+    ports: ["${VIBERR_BIND:-127.0.0.1}:${PORT:-7777}:8000"]
     volumes:
-      - application-secrets:/run/vibearr/application
-      - database-secrets:/run/vibearr/database
-      - runner-secrets:/run/vibearr/runner
-      - worker-secrets:/run/vibearr/worker
+      - application-secrets:/run/viberr/application
+      - database-secrets:/run/viberr/database
+      - runner-secrets:/run/viberr/runner
+      - worker-secrets:/run/viberr/worker
       - postgres-data:/var/lib/existing-postgres:ro
     networks:
       database: {}
       runner-api: {}
-      app-egress: {aliases: [vibearr]}
+      app-egress: {aliases: [viberr]}
     depends_on:
       postgres: {condition: service_started}
     healthcheck:
@@ -61,14 +61,14 @@ services:
     mem_limit: 1024m
     memswap_limit: 1024m
     cpus: 1
-    entrypoint: [sh, -c, 'until test -s /run/vibearr/database/password; do sleep 1; done; exec docker-entrypoint.sh postgres']
+    entrypoint: [sh, -c, 'until test -s /run/viberr/database/password; do sleep 1; done; exec docker-entrypoint.sh postgres']
     environment:
-      POSTGRES_DB: "${VIBEARR_POSTGRES_DB:-vibearr}"
-      POSTGRES_USER: "${VIBEARR_POSTGRES_USER:-vibearr}"
-      POSTGRES_PASSWORD_FILE: /run/vibearr/database/password
+      POSTGRES_DB: "${VIBERR_POSTGRES_DB:-viberr}"
+      POSTGRES_USER: "${VIBERR_POSTGRES_USER:-viberr}"
+      POSTGRES_PASSWORD_FILE: /run/viberr/database/password
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - database-secrets:/run/vibearr/database:ro
+      - database-secrets:/run/viberr/database:ro
     tmpfs: ["/tmp:rw,nosuid,nodev,size=64m", "/var/run/postgresql:rw,nosuid,nodev,size=16m"]
     networks: [database]
     healthcheck:
@@ -80,7 +80,7 @@ services:
   runner:
     <<: *security
     build: {context: ., target: runner}
-    image: "${VIBEARR_RUNNER_IMAGE:-vibearr-runner:local}"
+    image: "${VIBERR_RUNNER_IMAGE:-viberr-runner:local}"
     user: "0:0"
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETUID, SETGID]
     mem_limit: 512m
@@ -90,27 +90,27 @@ services:
       - "/tmp:rw,nosuid,nodev,size=64m,mode=1777"
       - "/login-work:rw,nosuid,nodev,exec,size=128m,mode=0711"
     environment:
-      VIBEARR_URL: http://app:8000
-      VIBEARR_RUNNER_STATE_DIR: /var/lib/vibearr
-      VIBEARR_RUNNER_API_TOKEN_FILE: /run/vibearr/runner/api-token
-      VIBEARR_RUNNER_IMAGE_ID: "${VIBEARR_RUNNER_IMAGE_ID:-}"
-      VIBEARR_WORKER_IMAGE_ID: "${VIBEARR_WORKER_IMAGE_ID:-}"
-      VIBEARR_RUNTIME_PROTOCOL: compact-worker-v1
-      VIBEARR_EXECUTOR_URL: http://worker:8791
-      VIBEARR_EXECUTOR_TOKEN_FILE: /run/vibearr/worker/control-token
-      VIBEARR_MEDIATION_TOKEN_FILE: /run/vibearr/worker/mediation-token
-      VIBEARR_MEDIATION_CONTROLLER_TOKEN_FILE: /var/lib/vibearr/mediation-controller-token
+      VIBERR_URL: http://app:8000
+      VIBERR_RUNNER_STATE_DIR: /var/lib/viberr
+      VIBERR_RUNNER_API_TOKEN_FILE: /run/viberr/runner/api-token
+      VIBERR_RUNNER_IMAGE_ID: "${VIBERR_RUNNER_IMAGE_ID:-}"
+      VIBERR_WORKER_IMAGE_ID: "${VIBERR_WORKER_IMAGE_ID:-}"
+      VIBERR_RUNTIME_PROTOCOL: compact-worker-v1
+      VIBERR_EXECUTOR_URL: http://worker:8791
+      VIBERR_EXECUTOR_TOKEN_FILE: /run/viberr/worker/control-token
+      VIBERR_MEDIATION_TOKEN_FILE: /run/viberr/worker/mediation-token
+      VIBERR_MEDIATION_CONTROLLER_TOKEN_FILE: /var/lib/viberr/mediation-controller-token
     volumes:
-      - runner-data:/var/lib/vibearr
-      - runner-secrets:/run/vibearr/runner
-      - worker-secrets:/run/vibearr/worker:ro
+      - runner-data:/var/lib/viberr
+      - runner-secrets:/run/viberr/runner
+      - worker-secrets:/run/viberr/worker:ro
       - runner-logins:/logins
     networks: [runner-api, worker-control, runner-egress]
     depends_on:
       app: {condition: service_healthy}
       worker: {condition: service_healthy}
     healthcheck:
-      test: [CMD, python, -I, -m, vibearr_runner.compact_connections, health]
+      test: [CMD, python, -I, -m, viberr_runner.compact_connections, health]
       interval: 10s
       timeout: 5s
       start_period: 20s
@@ -120,11 +120,11 @@ services:
     <<: *security
     build:
       context: .
-      dockerfile: vibearr_executor/Worker.Dockerfile
+      dockerfile: viberr_executor/Worker.Dockerfile
       args:
-        RUNTIME_IMAGE: "${VIBEARR_WORKER_BASE_IMAGE:-vibearr-worker-base:local}"
-        RUNTIME_IMAGE_ID: "${VIBEARR_WORKER_BASE_IMAGE_ID:-}"
-    image: "${VIBEARR_WORKER_IMAGE:-vibearr-worker:local}"
+        RUNTIME_IMAGE: "${VIBERR_WORKER_BASE_IMAGE:-viberr-worker-base:local}"
+        RUNTIME_IMAGE_ID: "${VIBERR_WORKER_BASE_IMAGE_ID:-}"
+    image: "${VIBERR_WORKER_IMAGE:-viberr-worker:local}"
     user: "0:0"
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETUID, SETGID, SETPCAP, NET_ADMIN]
     mem_limit: 4096m
@@ -140,19 +140,19 @@ services:
       - "/test-database:rw,nosuid,nodev,noexec,size=1024m,mode=0700"
       - "/browser-services:rw,nosuid,nodev,exec,size=128m,mode=0711"
     environment:
-      VIBEARR_WORKER_IMAGE_ID: "${VIBEARR_WORKER_IMAGE_ID:-}"
-      VIBEARR_RUNTIME_PROTOCOL: compact-worker-v1
-      VIBEARR_EXECUTOR_TOKEN_FILE: /run/vibearr/worker/control-token
-      VIBEARR_MEDIATION_URL: http://runner:8792
-      VIBEARR_MEDIATION_TOKEN_FILE: /run/vibearr/worker/mediation-token
+      VIBERR_WORKER_IMAGE_ID: "${VIBERR_WORKER_IMAGE_ID:-}"
+      VIBERR_RUNTIME_PROTOCOL: compact-worker-v1
+      VIBERR_EXECUTOR_TOKEN_FILE: /run/viberr/worker/control-token
+      VIBERR_MEDIATION_URL: http://runner:8792
+      VIBERR_MEDIATION_TOKEN_FILE: /run/viberr/worker/mediation-token
     volumes:
       - worker-control:/control
-      - worker-secrets:/run/vibearr/worker:ro
+      - worker-secrets:/run/viberr/worker:ro
     networks: [worker-control]
     depends_on:
       app: {condition: service_healthy}
     healthcheck:
-      test: [CMD, python, -I, -m, vibearr_executor.compact_worker, health]
+      test: [CMD, python, -I, -m, viberr_executor.compact_worker, health]
       interval: 10s
       timeout: 5s
       start_period: 20s
@@ -167,12 +167,12 @@ networks:
 
 volumes:
   postgres-data:
-    name: "${VIBEARR_DATA_PROJECT:-${COMPOSE_PROJECT_NAME:-vibearr}}_postgres-data"
+    name: "${VIBERR_DATA_PROJECT:-${COMPOSE_PROJECT_NAME:-viberr}}_postgres-data"
   application-secrets:
   database-secrets:
   runner-secrets:
   runner-data:
-    name: "${VIBEARR_DATA_PROJECT:-${COMPOSE_PROJECT_NAME:-vibearr}}_runner-data"
+    name: "${VIBERR_DATA_PROJECT:-${COMPOSE_PROJECT_NAME:-viberr}}_runner-data"
   runner-logins:
   worker-control:
   worker-secrets:

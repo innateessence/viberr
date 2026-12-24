@@ -11,8 +11,8 @@ from django.views.decorators.debug import sensitive_variables
 
 from projects.models import Project
 from projects.validators import normalize_repository_url
-from vibearr_runner.gates import schedule
-from vibearr_runner.native_contract import digest
+from viberr_runner.gates import schedule
+from viberr_runner.native_contract import digest
 from work_queue.models import QueueItem
 from work_queue.services import analysis_wait_reason
 

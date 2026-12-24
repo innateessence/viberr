@@ -1,6 +1,6 @@
 # Current implementation and release status
 
-Vibearr runs four services in Docker. The app and PostgreSQL handle project
+Viberr runs four services in Docker. The app and PostgreSQL handle project
 configuration, GitHub discovery and the queue. The trusted runner and isolated
 worker share one active task slot across issue fixes, incoming PR reviews and
 scheduled Python analysis. Reviews and analysis save private reports and offer
@@ -24,7 +24,7 @@ until the actual worker boot and selected provider, account and model pass accep
 Release evidence also includes real account renewal, two dependent source tasks
 with verified human merges, and designated-repository demonstrations of fork
 delivery, private and authorized GitHub reviews, and verified issue filing.
-[Release contract](vibearr-mvp.md), [read-only acceptance observer](factory-acceptance.md).
+[Release contract](viberr-mvp.md), [read-only acceptance observer](factory-acceptance.md).
 
 ## Design and acceptance plans
 

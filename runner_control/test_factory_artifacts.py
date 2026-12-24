@@ -13,10 +13,10 @@ from django.urls import reverse
 from django.utils import timezone
 
 from credentials.test_models import TEST_KEY
-from vibearr_executor.artifacts import pack
-from vibearr_executor.contracts import digest as source_digest
-from vibearr_runner import factory_contract as contract
-from vibearr_runner import native_contract as native
+from viberr_executor.artifacts import pack
+from viberr_executor.contracts import digest as source_digest
+from viberr_runner import factory_contract as contract
+from viberr_runner import native_contract as native
 from work_queue.models import QueueItem
 from work_queue.services import requeue_items
 
@@ -244,7 +244,7 @@ class FactoryFixture(NativeProtocolMixin):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryArtifactTests(FactoryFixture, TestCase):
     def test_save_binds_actual_native_result_and_preserves_immutable_document(self):
         document = self.document()
@@ -431,8 +431,8 @@ class FactoryArtifactTests(FactoryFixture, TestCase):
         self.assertFalse(FactoryArtifact.objects.exists())
 
     def test_current_controller_header_secret_is_rejected(self):
-        self.client.defaults.pop("HTTP_X_VIBEARR_CONTROLLER_SECRET")
-        self.client.defaults["HTTP_X_VIBEARR_CONTROLLER_SECRET"] = CONTROLLER_SECRET
+        self.client.defaults.pop("HTTP_X_VIBERR_CONTROLLER_SECRET")
+        self.client.defaults["HTTP_X_VIBERR_CONTROLLER_SECRET"] = CONTROLLER_SECRET
         document = self.document()
         document["payload"]["summary"] = "Leaked " + CONTROLLER_SECRET
         self.assertEqual(self.post_document(document).status_code, 400)
@@ -527,7 +527,7 @@ class FactoryArtifactTests(FactoryFixture, TestCase):
             self.save(document)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryChecksTests(FactoryFixture, TestCase):
     factory_checks = True
 
@@ -578,7 +578,7 @@ class FactoryChecksTests(FactoryFixture, TestCase):
             self.save(self.checks_document())
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryRepairRoundTests(FactoryFixture, TestCase):
     factory_repair = True
 
@@ -605,7 +605,7 @@ class FactoryRepairRoundTests(FactoryFixture, TestCase):
         self.assertEqual(checks.specification_id, build.specification_id)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryBootstrapTests(FactoryFixture, TestCase):
     bootstrap_role = "intake"
 
@@ -623,7 +623,7 @@ class FactoryBootstrapTests(FactoryFixture, TestCase):
             self.save(self.document(role="intake"))
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactorySpecificationBootstrapTests(FactoryFixture, TestCase):
     bootstrap_role = "specification"
 
@@ -633,7 +633,7 @@ class FactorySpecificationBootstrapTests(FactoryFixture, TestCase):
         self.assertEqual(entry.document["specification_digest"], "")
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryRetentionTests(FactoryFixture, TestCase):
     def finish(self, *, state="completed", acknowledged=True):
         now = timezone.now()
@@ -690,7 +690,7 @@ class FactoryRetentionTests(FactoryFixture, TestCase):
         self.assertTrue(FactoryArtifact.objects.filter(pk=artifact.pk).exists())
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FactoryArtifactConcurrencyTests(FactoryFixture, TransactionTestCase):
     def test_concurrent_exact_retry_creates_one_sequence(self):
         document = self.document()

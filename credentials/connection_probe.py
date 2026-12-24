@@ -12,8 +12,8 @@ import ssl
 import sys
 
 
-from vibearr_executor.ollama_relay import resolve_endpoint
-from vibearr_runner.opencode_connection import valid_model
+from viberr_executor.ollama_relay import resolve_endpoint
+from viberr_runner.opencode_connection import valid_model
 
 
 TIMEOUT = 3
@@ -92,7 +92,7 @@ def github_get(path, token):
         {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
-            "User-Agent": "vibearr-connection-check",
+            "User-Agent": "viberr-connection-check",
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )

@@ -17,7 +17,7 @@ from .models import IssueDecision, QueueItem
 from .test_review_queue import pull, review_project
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class WorkspaceUITests(TestCase):
     @classmethod
     def setUpTestData(cls):

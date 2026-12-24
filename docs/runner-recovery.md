@@ -1,7 +1,7 @@
 # Runner recovery, cancellation and retention
 
 The trusted runner keeps its journal in the private `runner-data` volume at
-`/var/lib/vibearr`. It persists controller/run/operation identities before external
+`/var/lib/viberr`. It persists controller/run/operation identities before external
 effects and saves durable checkpoints around dispatch, validation and publication.
 The app stores scoped run history and immutable public evidence separately.
 
@@ -43,4 +43,4 @@ volumes in a separate Docker project, retaining the snapshot's own recipe and
 credentials. Restore disables processing and replaces controller/worker authority;
 old tokens and reports never establish the restored installation's readiness.
 See [Docker operations](docker-operations.md) for the supported commands and
-[release acceptance](vibearr-mvp.md) for current proof requirements.
+[release acceptance](viberr-mvp.md) for current proof requirements.

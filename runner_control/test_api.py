@@ -26,9 +26,7 @@ from .auth import token_digest
 from .models import Run, RunEvidence, RunnerIdentity
 
 
-@override_settings(
-    VIBEARR_API_TOKEN="generic-api-token", VIBEARR_CREDENTIAL_KEY=TEST_KEY
-)
+@override_settings(VIBERR_API_TOKEN="generic-api-token", VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class RunnerAPITests(TestCase):
     def setUp(self):
         self.token = "runner-test-token-" + "a" * 32
@@ -623,7 +621,7 @@ class RunnerAPITests(TestCase):
     def test_bootstrap_rejects_shared_api_token(self):
         token = "generic-" + "g" * 32
         with (
-            override_settings(VIBEARR_API_TOKEN=token),
+            override_settings(VIBERR_API_TOKEN=token),
             patch.dict(os.environ, {"RUNNER_BOOTSTRAP_TEST": token}),
         ):
             with self.assertRaises(CommandError):

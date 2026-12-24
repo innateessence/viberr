@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from vibearr_runner.native_validation import CandidateSource
+from viberr_runner.native_validation import CandidateSource
 from .git_input import ancestry, freeze_worktree, repository
 
 

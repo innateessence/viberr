@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "viberr-runner"
+version = "0.1.0"
+description = "Standalone Viberr supervisor"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+native-runtime = ["viberr-executor==0.1.0"]
+
+[project.scripts]
+viberr-runner = "viberr_runner.__main__:main"
+
+[tool.setuptools]
+packages = ["viberr_runner"]
+package-dir = {viberr_runner = "."}
+
+[tool.setuptools.package-data]
+viberr_runner = ["acceptance/test_*.py"]

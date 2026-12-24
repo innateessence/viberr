@@ -1,6 +1,6 @@
 from django.http import JsonResponse
 
-from vibearr_app.api import read_body, string_field
+from viberr_app.api import read_body, string_field
 
 from .api import run_response
 from .auth import runner_api_view
@@ -73,7 +73,7 @@ def health(request):
 
     secrets = [
         request.headers.get("Authorization", "").split()[-1],
-        request.headers.get("X-Vibearr-Controller-Secret", ""),
+        request.headers.get("X-Viberr-Controller-Secret", ""),
     ]
     from .models import Run
 

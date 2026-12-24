@@ -13,7 +13,7 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
 
 from projects.validators import normalize_repository_url, validate_branch
-from vibearr_runner.issue_references import referenced_issues
+from viberr_runner.issue_references import referenced_issues
 
 
 class GitHubAPIError(Exception):
@@ -108,7 +108,7 @@ def github_read(
             "application/vnd.github.diff" if diff else "application/vnd.github+json"
         ),
         "Authorization": f"Bearer {token}",
-        "User-Agent": "vibearr",
+        "User-Agent": "viberr",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     if etag:

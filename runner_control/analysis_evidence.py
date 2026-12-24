@@ -6,10 +6,10 @@ from django.core.exceptions import ValidationError
 from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import redact_run_payload
-from vibearr_executor.contracts import Manifest
-from vibearr_executor.validation_profile import STDLIB_PROFILE_ID
-from vibearr_runner import native_contract as contract
-from vibearr_runner.analysis_contract import (
+from viberr_executor.contracts import Manifest
+from viberr_executor.validation_profile import STDLIB_PROFILE_ID
+from viberr_runner import native_contract as contract
+from viberr_runner.analysis_contract import (
     ANALYSIS_PROMPT,
     AnalysisContractError,
     validate_analysis_report,

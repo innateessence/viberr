@@ -3,7 +3,7 @@ from uuid import uuid4
 from django.core.exceptions import ValidationError
 from django.test import override_settings
 
-from vibearr_runner.policy import ExecutionPolicy, default_execution_policy
+from viberr_runner.policy import ExecutionPolicy, default_execution_policy
 from credentials.test_models import TEST_KEY
 from work_queue.services import enqueue_item, requeue_items
 
@@ -63,7 +63,7 @@ class NativeConfigurationTests(ConfiguredProjectTestCase):
         self.assertEqual(document["delivery_contract"]["schema_version"], 2)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class NativePolicyOwnershipTests(ConfiguredProjectTestCase):
     def setUp(self):
         super().setUp()

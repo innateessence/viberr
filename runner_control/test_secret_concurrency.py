@@ -15,7 +15,7 @@ from .secrets import secret_document
 from .test_support import approve_test_project, provision_test_profile
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class SelectedSecretConcurrencyTests(TransactionTestCase):
     def setUp(self):
         self.runner = RunnerIdentity.objects.create(

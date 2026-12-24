@@ -199,7 +199,7 @@ the default runner; each runner's editor shows its own effective project
 configuration. Setup/validation commands are lists of strings, executed only
 inside the configured isolated task policy.
 
-Choose **Checks** on the project editor. **Vibearr** runs its installed eight-check
+Choose **Checks** on the project editor. **Viberr** runs its installed eight-check
 recipe. **Python 3.12 unittest** discovers tests in `tests/` for standard-library
 projects, including projects with source in `src/`. The worker runs those checks
 without third-party packages. Missing or failing tests block pull request delivery.
@@ -237,7 +237,7 @@ permission on the upstream repository, including when a fork supplies the PR
 branch. Missing, changed, revoked or insufficient credentials hold GitHub
 feedback while the private review can still proceed with its own credentials.
 
-Vibearr can post one comment review of up to three suggestions per PR head. Each
+Viberr can post one comment review of up to three suggestions per PR head. Each
 suggestion uses fixed wording for its check and a verified file path and line.
 Suggestions on deleted lines identify the original side of the change. The
 model’s impact, evidence and other prose stay in the private report. Every
@@ -246,7 +246,7 @@ empty input, missing values, zero divisors, off-by-one errors, compatibility,
 lost updates, error paths and resource leaks. Clean reports and reports with any
 sensitive, potentially private or uncategorized finding stay private.
 
-Vibearr skips dismissed findings and repeats of the same check at the same
+Viberr skips dismissed findings and repeats of the same check at the same
 location within a review. Across revisions of a PR, it also skips feedback
 already attempted for the same original path, check and normalized impact.
 It skips the publication account’s own PRs, stale revisions and reviews
@@ -281,7 +281,7 @@ account, release qualification, schedule, reserve and single active slot with
 the runner's other tasks.
 The app uses GitHub read access to fetch the pinned source. An explicit GitHub
 rate limit stops the current scan. Other transient source-read failures can be
-retried within the read deadline. The full report is saved privately in Vibearr.
+retried within the read deadline. The full report is saved privately in Viberr.
 
 A scan rotates through a sample of up to eight Python application files, each
 up to 64 KiB and up to 384 KiB total. Tests and common vendor and dependency
@@ -347,10 +347,10 @@ or permissions can race the issue submission.
 
 There is at most one attempt per upstream repository in a rolling 24 hours
 across projects, including rejected attempts and those with uncertain delivery.
-After an attempt is dispatched, Vibearr skips that finding on later scans even
+After an attempt is dispatched, Viberr skips that finding on later scans even
 if its wording, line or commit changes or the GitHub issue is edited or closed.
 After an interrupted or ambiguous submission, a read-only lookup requires the
-original actor and an exact match for the marker, title and body. Vibearr never
+original actor and an exact match for the marker, title and body. Viberr never
 submits again for that finding. If two transient attempts to record the
 result fail, the runner keeps the completed claim and checks again until
 reporting succeeds or the 15-minute window closes. **History** shows the filing
@@ -373,19 +373,19 @@ The project fields `require_independent_review`, `review_prs`, `publish_reviews`
 
 In **Projects**, enter the original repository in **Upstream GitHub repository URL**
 and optionally enter an existing GitHub fork in **Fork URL**. Both use HTTPS URLs.
-With a fork configured, Vibearr reads and tests against upstream, pushes its task
+With a fork configured, Viberr reads and tests against upstream, pushes its task
 branch to the fork, and opens the pull request upstream for human review. The
 selected runner publication credential needs upstream read and pull request access
 and permission to push to the fork. Issue imports use their existing credential.
 Leave **Fork URL** blank to use the upstream repository for task branches as well.
 
-Vibearr verifies that the configured repository is a fork of upstream and records
+Viberr verifies that the configured repository is a fork of upstream and records
 the fork's GitHub repository and owner IDs before work starts. Changes to **Fork URL**
 apply to future work and prevent further execution and publication under the previous
 selection. `GET /api/v1/projects/` includes the normalized `fork_url` for a valid
 selection and returns `null` when the URL is blank or withheld.
-If Vibearr cannot read its stored GitHub credentials, it withholds fork URLs.
-Restore the original `VIBEARR_CREDENTIAL_KEY` if it is missing before setting or
+If Viberr cannot read its stored GitHub credentials, it withholds fork URLs.
+Restore the original `VIBERR_CREDENTIAL_KEY` if it is missing before setting or
 editing a fork URL.
 
 `GET /api/v1/runner/configuration/` requires a runner identity bearer token.

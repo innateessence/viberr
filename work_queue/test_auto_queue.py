@@ -23,7 +23,7 @@ from .services import claim_item, claim_next, enqueue_item, import_issue
 from .test_selection import source_issue
 
 
-@override_settings(VIBEARR_API_TOKEN="test-token", VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_API_TOKEN="test-token", VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class UnifiedQueueTests(TestCase):
     def setUp(self):
         self.project = Project.objects.create(

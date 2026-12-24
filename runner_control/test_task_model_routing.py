@@ -9,11 +9,11 @@ from django.test import TestCase
 from django.urls import reverse
 
 from credentials.models import RunnerPreflightGrant, SubscriptionLogin
-from vibearr_runner.controller import Controller
-from vibearr_runner.factory_routing import AGENT_ROLES, REVIEWERS
-from vibearr_runner.gates import SubscriptionBinding, UsageReading, UsageWindow
-from vibearr_runner.journal import Journal
-from vibearr_runner.recovery import RecoveryCoordinator
+from viberr_runner.controller import Controller
+from viberr_runner.factory_routing import AGENT_ROLES, REVIEWERS
+from viberr_runner.gates import SubscriptionBinding, UsageReading, UsageWindow
+from viberr_runner.journal import Journal
+from viberr_runner.recovery import RecoveryCoordinator
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
 from work_queue.test_review_queue import pull, reconcile

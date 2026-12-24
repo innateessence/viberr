@@ -27,7 +27,7 @@ from credentials.references import (
 )
 from projects.models import Project
 from projects.validators import normalize_repository_url
-from vibearr_runner.analysis_contract import (
+from viberr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
     MAX_ANALYSIS_FILES,
     AnalysisContractError,
@@ -35,12 +35,12 @@ from vibearr_runner.analysis_contract import (
     validate_analysis_path,
     validate_analysis_report,
 )
-from vibearr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS
-from vibearr_runner.native_contract import NativeContractError, validate_native_artifact
-from vibearr_runner.native_evidence import EvidenceError, validate_native_evidence
-from vibearr_runner.policy import PolicyError
-from vibearr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
-from vibearr_runner.review_contract import git_sha
+from viberr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS
+from viberr_runner.native_contract import NativeContractError, validate_native_artifact
+from viberr_runner.native_evidence import EvidenceError, validate_native_evidence
+from viberr_runner.policy import PolicyError
+from viberr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
+from viberr_runner.review_contract import git_sha
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 
@@ -626,7 +626,7 @@ ISSUE_FILING_REASONS = {
 }
 ISSUE_FILING_UNKNOWN = {
     "label": "Issue delivery unconfirmed",
-    "detail": "Check the upstream issues on GitHub. Vibearr skips automatic retries.",
+    "detail": "Check the upstream issues on GitHub. Viberr skips automatic retries.",
 }
 
 
@@ -847,7 +847,7 @@ REVIEW_FEEDBACK_REASONS = {
 }
 REVIEW_FEEDBACK_UNKNOWN = {
     "label": "Delivery could not be confirmed.",
-    "detail": "Check the upstream pull request on GitHub. Vibearr skips automatic retries.",
+    "detail": "Check the upstream pull request on GitHub. Viberr skips automatic retries.",
 }
 
 

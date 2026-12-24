@@ -3,7 +3,7 @@ from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.debug import sensitive_variables
 
-from vibearr_app.api import read_body
+from viberr_app.api import read_body
 from work_queue.github import GitHubAPIError
 from work_queue.models import QueueItem
 from work_queue.services import (

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Activity · Vibearr{% endblock %}
+{% block title %}Activity · Viberr{% endblock %}
 {% block activity_current %} aria-current="page"{% endblock %}
 {% block heading %}<section class="page-heading"><div><h1>Activity</h1><p class="subtitle">{{ page.paginator.count }} active attempt{{ page.paginator.count|pluralize }}</p></div><a class="button-filter" href="{% url 'runner_activity' %}{% if page.number > 1 %}?page={{ page.number }}{% endif %}">{% include "_icon.html" with name="refresh" %}Refresh activity</a></section>{% endblock %}
 {% block content %}

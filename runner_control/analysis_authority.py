@@ -1,6 +1,6 @@
 """Current authority for the scan attached to an owned native claim."""
 
-from vibearr_runner.analysis_contract import (
+from viberr_runner.analysis_contract import (
     AnalysisContractError,
     validate_analysis_identity,
 )

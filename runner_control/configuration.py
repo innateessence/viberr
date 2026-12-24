@@ -20,11 +20,11 @@ from projects.access import (
 )
 from projects.models import Project, ProjectMode, ValidationChecks
 from projects.validators import normalize_fork_url
-from vibearr_runner.native_contract import NativeContractError, validate_fork
-from vibearr_runner.factory_delivery import factory_enabled as frozen_factory_enabled
-from vibearr_runner.policy import ExecutionPolicy, PolicyError
-from vibearr_runner.native_evidence import native_evidence_contract
-from vibearr_executor import (
+from viberr_runner.native_contract import NativeContractError, validate_fork
+from viberr_runner.factory_delivery import factory_enabled as frozen_factory_enabled
+from viberr_runner.policy import ExecutionPolicy, PolicyError
+from viberr_runner.native_evidence import native_evidence_contract
+from viberr_executor import (
     SLOT_QUALIFICATION_VERSION as QUALIFICATION_VERSION,
     SLOT_PROTOCOL_VERSION as PROTOCOL_VERSION,
 )
@@ -812,7 +812,7 @@ def _configuration_document(
     }
     document["runtime_contract"] = {
         "schema_version": 1,
-        "runtime": os.environ.get("VIBEARR_RUNTIME_PROTOCOL", "compact-worker-v1"),
+        "runtime": os.environ.get("VIBERR_RUNTIME_PROTOCOL", "compact-worker-v1"),
         "protocol_version": PROTOCOL_VERSION,
         "qualification_version": QUALIFICATION_VERSION,
         "qualification_source": "authenticated_executor_capabilities",

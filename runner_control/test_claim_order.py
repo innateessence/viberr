@@ -106,7 +106,7 @@ class ClaimOrderMixin(ConfiguredProjectMixin):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ClaimOrderTests(ClaimOrderMixin, TestCase):
     def test_three_projects_rotate_despite_one_large_fifo_backlog(self):
         project_b, project_c = self.another_project("B"), self.another_project("C")
@@ -227,9 +227,7 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         unsupported.save(update_fields=["validation_profile"])
         monitored = selected_project()
         self.approve(monitored)
-        import_issue(
-            project=monitored, **source_issue(labels=["vibearr:priority-high"])
-        )
+        import_issue(project=monitored, **source_issue(labels=["viberr:priority-high"]))
         queued_issue = QueueItem.objects.get(project=monitored)
         unavailable = enqueue_item(
             project=unsupported, title="No recipe", priority="high"
@@ -267,9 +265,9 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         )
         self.approve(monitored)
         self.approve(paused)
-        high = ["vibearr:priority-high"]
+        high = ["viberr:priority-high"]
         import_issue(
-            project=monitored, **source_issue(1, labels=[*high, "vibearr:hold"])
+            project=monitored, **source_issue(1, labels=[*high, "viberr:hold"])
         )
         import_issue(
             project=monitored, **source_issue(2, labels=high, body="Depends on: #123")
@@ -346,7 +344,7 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         self.assertEqual(run.item.project_id, projects[0].pk)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ConcurrentClaimOrderTests(ClaimOrderMixin, TransactionTestCase):
     def test_two_runner_identities_share_one_claim_and_one_turn(self):
         RunnerController.objects.get_or_create(pk=1)

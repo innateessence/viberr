@@ -69,4 +69,4 @@ class CredentialInitializationTests(unittest.TestCase):
         path.chmod(0o600)
         with patch.dict(os.environ, {}, clear=True):
             load(self.path.parent)
-            self.assertEqual(dict(os.environ), {"VIBEARR_API_TOKEN": "container-token"})
+            self.assertEqual(dict(os.environ), {"VIBERR_API_TOKEN": "container-token"})

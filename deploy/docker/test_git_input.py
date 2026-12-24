@@ -4,8 +4,8 @@ import subprocess
 import tempfile
 import unittest
 
-from vibearr_executor.artifacts import unpack
-from vibearr_runner.native_validation import CandidateSource
+from viberr_executor.artifacts import unpack
+from viberr_runner.native_validation import CandidateSource
 
 from .git_input import ancestry, freeze_worktree, repository, revision, validate
 

@@ -187,7 +187,7 @@ class CodingRunnerTaskModelsViewTests(TestCase):
             data.pop(f"runner-{field}")
         return data
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    @override_settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode())
     def test_mixed_routes_infer_provider_from_connection_and_save_with_no_script(self):
         local = Credential(name="Home", provider="opencode", kind="connection")
         local.set_secret(
@@ -227,7 +227,7 @@ class CodingRunnerTaskModelsViewTests(TestCase):
         self.assertEqual(self.saved.analysis_mode, "disabled")
         self.assertEqual(self.saved.review_credential, codex)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    @override_settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode())
     def test_explicit_routes_require_compatible_model_and_provider_connection(self):
         github = Credential(name="GitHub", provider="github", kind="token")
         github.set_secret("synthetic-github-token")
@@ -250,7 +250,7 @@ class CodingRunnerTaskModelsViewTests(TestCase):
         self.assertEqual(self.saved.review_mode, "inherit")
         self.assertIsNone(self.saved.review_credential)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    @override_settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode())
     def test_blank_connection_cannot_replace_saved_or_revoked_account(self):
         account = Credential(name="Personal", provider="codex", kind="login")
         account.set_secret("managed-subscription-login")
@@ -291,7 +291,7 @@ class CodingRunnerTaskModelsViewTests(TestCase):
         )
         return project, account
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    @override_settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode())
     def test_inherited_routes_can_resolve_blank_defaults_through_project_overrides(
         self,
     ):
@@ -322,7 +322,7 @@ class CodingRunnerTaskModelsViewTests(TestCase):
         preview = self.client.get(self.url).context["project_workflows"][0]["workflows"]
         self.assertEqual(preview[1]["status"], "Configured")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    @override_settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode())
     def test_review_only_profile_preview_shows_workflow_states_independently(self):
         project, account = self.access_fixture()
         self.saved.implementation_enabled = False
@@ -422,7 +422,7 @@ class CodingRunnerTaskModelsViewTests(TestCase):
         self.assertEqual(self.saved.review_model, "")
         self.assertEqual(self.saved.analysis_model, "")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode())
+    @override_settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode())
     def test_switching_providers_requires_updating_populated_models(self):
         claude = Credential(name="Claude subscription", provider="claude", kind="login")
         codex = Credential(name="Codex subscription", provider="codex", kind="login")

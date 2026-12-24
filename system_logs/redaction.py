@@ -13,8 +13,8 @@ from credentials.redaction import credential_values
 def secret_values():
     names = (
         "SECRET_KEY",
-        "VIBEARR_API_TOKEN",
-        "VIBEARR_CREDENTIAL_KEY",
+        "VIBERR_API_TOKEN",
+        "VIBERR_CREDENTIAL_KEY",
     )
     values = [getattr(settings, name, "") for name in names]
     values.extend(

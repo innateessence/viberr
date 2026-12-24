@@ -101,7 +101,7 @@ class CredentialForm(forms.ModelForm):
                 "placeholder": "http://ollama.example:11434",
             }
         ),
-        help_text="Your external Ollama HTTP(S) origin and port. Vibearr does not provide Ollama or download models.",
+        help_text="Your external Ollama HTTP(S) origin and port. Viberr does not provide Ollama or download models.",
     )
 
     class Meta:
@@ -176,7 +176,7 @@ class CredentialForm(forms.ModelForm):
                     "Use either the Ollama endpoint or connection JSON.",
                 )
                 return data
-            from vibearr_executor.ollama_relay import external_endpoint
+            from viberr_executor.ollama_relay import external_endpoint
 
             try:
                 endpoint = external_endpoint(endpoint)

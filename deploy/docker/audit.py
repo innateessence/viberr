@@ -18,14 +18,14 @@ WORKER_LIMITS = {
     "nano_cpus": 2_000_000_000,
     "pids": 128,
 }
-IMAGE_KEYS = {"runner": "VIBEARR_RUNNER_IMAGE_ID", "worker": "VIBEARR_WORKER_IMAGE_ID"}
+IMAGE_KEYS = {"runner": "VIBERR_RUNNER_IMAGE_ID", "worker": "VIBERR_WORKER_IMAGE_ID"}
 APPLICATION_CREDENTIALS = {
     "DJANGO_SECRET_KEY",
-    "VIBEARR_CREDENTIAL_KEY",
-    "VIBEARR_POSTGRES_PASSWORD",
+    "VIBERR_CREDENTIAL_KEY",
+    "VIBERR_POSTGRES_PASSWORD",
     "POSTGRES_PASSWORD",
     "POSTGRES_PASSWORD_FILE",
-    "VIBEARR_API_TOKEN",
+    "VIBERR_API_TOKEN",
 }
 
 
@@ -37,8 +37,8 @@ def environment_errors(name, environment):
     if name == "worker" and keys & {
         "GH_TOKEN",
         "GITHUB_TOKEN",
-        "VIBEARR_RUNNER_API_TOKEN",
-        "VIBEARR_RUNNER_API_TOKEN_FILE",
+        "VIBERR_RUNNER_API_TOKEN",
+        "VIBERR_RUNNER_API_TOKEN_FILE",
     }:
         errors.append("worker: publication and controller credentials are forbidden")
     return errors
@@ -107,7 +107,7 @@ def audit(config):
             image = service.get("environment", {}).get(IMAGE_KEYS[name], "")
             if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
                 errors.append(f"{name}: select the actual registered image ID")
-            protocol = service.get("environment", {}).get("VIBEARR_RUNTIME_PROTOCOL")
+            protocol = service.get("environment", {}).get("VIBERR_RUNTIME_PROTOCOL")
             if protocol != "compact-worker-v1":
                 errors.append(f"{name}: select the compact worker boundary")
     return errors
@@ -243,7 +243,7 @@ def inspect_stack(containers):
         runner = dict(
             value.split("=", 1) for value in by_service["runner"]["Config"]["Env"]
         )
-        if runner.get("VIBEARR_WORKER_IMAGE_ID") != by_service["worker"]["Image"]:
+        if runner.get("VIBERR_WORKER_IMAGE_ID") != by_service["worker"]["Image"]:
             report["errors"].append(
                 "Runner selected worker image differs from the actual worker."
             )

@@ -144,7 +144,7 @@ class ImportConcurrencyTests(TransactionTestCase):
         self.assertEqual(QueueItem.objects.count(), 1)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class SourceClaimConcurrencyTests(TransactionTestCase):
     def setUp(self):
         from runner_control.auth import token_digest
@@ -278,7 +278,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         snapshot = run.item.source_snapshot
         import_issue(
             project=self.project,
-            **source_issue(body="Edited after launch", labels=["vibearr:hold"]),
+            **source_issue(body="Edited after launch", labels=["viberr:hold"]),
         )
         run.refresh_from_db()
         run.item.refresh_from_db()
@@ -489,7 +489,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
             state="closed",
             revision="c" * 64,
             body="Revoked response",
-            labels=["vibearr:hold"],
+            labels=["viberr:hold"],
         )
 
         def provider(project, number, token, **kwargs):

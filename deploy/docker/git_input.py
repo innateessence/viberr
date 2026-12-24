@@ -115,8 +115,8 @@ def ancestry(checkout, base, introduction):
 
 
 def freeze_worktree(root, target):
-    from vibearr_executor.artifacts import extract, snapshot
-    from vibearr_runner.native_validation import CandidateSource
+    from viberr_executor.artifacts import extract, snapshot
+    from viberr_runner.native_validation import CandidateSource
 
     extract(snapshot(root), target)
     environment = {

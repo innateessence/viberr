@@ -12,15 +12,15 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential
 from projects.models import Project
-from vibearr_runner.delivery import DeliveryError, DeliveryReadUnavailable
-from vibearr_runner.followup import exact_open_pull, feedback_events
-from vibearr_runner.merge_github import (
+from viberr_runner.delivery import DeliveryError, DeliveryReadUnavailable
+from viberr_runner.followup import exact_open_pull, feedback_events
+from viberr_runner.merge_github import (
     MergeGitHub,
     exact_pull,
     merged_observation,
     observed,
 )
-from vibearr_runner.native_contract import digest, validate_workspace
+from viberr_runner.native_contract import digest, validate_workspace
 from work_queue.models import QueueItem
 from work_queue.services import (
     ISSUE_CLOSED_CANCELLATION,

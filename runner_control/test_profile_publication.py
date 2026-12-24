@@ -8,7 +8,7 @@ from django.core.management.base import CommandError
 from django.test import TestCase
 from django.utils import timezone
 
-from vibearr_runner.native_contract import PUBLICATION_WINDOW
+from viberr_runner.native_contract import PUBLICATION_WINDOW
 
 from .deletion import delete_runner
 from .models import Run, RunRetention, RunnerIdentity

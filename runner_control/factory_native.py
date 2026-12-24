@@ -1,17 +1,17 @@
 """Owned factory dispatch authority extends, rather than replaces, native receipts."""
 
 from .services import RunConflict
-from vibearr_runner import native_contract as contract
-from vibearr_runner.factory_contract import repair_limit, validate_role_intent
-from vibearr_runner.factory_delivery import factory_enabled
-from vibearr_runner.factory_routing import factory_role_stage
-from vibearr_runner.factory_roles import (
+from viberr_runner import native_contract as contract
+from viberr_runner.factory_contract import repair_limit, validate_role_intent
+from viberr_runner.factory_delivery import factory_enabled
+from viberr_runner.factory_routing import factory_role_stage
+from viberr_runner.factory_roles import (
     retain_criteria,
     retain_requested_criteria,
     validate_context,
     validate_issue_intake,
 )
-from vibearr_runner.native_sessions import NativeSession
+from viberr_runner.native_sessions import NativeSession
 
 
 def intake_only(run):
@@ -251,7 +251,7 @@ def dispatch_binding(run, value, ctx, policy):
         selected_account,
         workspace_fact,
     )
-    from vibearr_runner.native_conformance import validate_role_binding
+    from viberr_runner.native_conformance import validate_role_binding
 
     descriptor = validate_role_intent(value["data"]["factory"])
     if "specification_id" not in descriptor:

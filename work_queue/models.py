@@ -2,7 +2,7 @@ from django.core.exceptions import ValidationError
 from django.db import models, transaction
 
 from projects.models import Project
-from vibearr_app.managers import ActiveManager
+from viberr_app.managers import ActiveManager
 
 
 class QueueItem(models.Model):

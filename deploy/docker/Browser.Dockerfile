@@ -3,12 +3,12 @@ FROM mcr.microsoft.com/playwright/python:v1.65.2-noble@sha256:38dd67fc654b56b3cb
 RUN python -c 'import sys; assert sys.version_info[:2] == (3, 12)' \
     && python -m pip install --no-cache-dir playwright==1.65.2 greenlet==3.5.6
 COPY deploy/docker/browser.py /opt/browser.py
-COPY vibearr_runner/browser_receipts.py /opt/browser_receipts.py
+COPY viberr_runner/browser_receipts.py /opt/browser_receipts.py
 RUN python - <<'PY'
 from pathlib import Path
 import shutil
 import site
-package = Path(site.getsitepackages()[0]) / 'vibearr_runner'
+package = Path(site.getsitepackages()[0]) / 'viberr_runner'
 package.mkdir()
 (package / '__init__.py').write_text('')
 shutil.copyfile('/opt/browser_receipts.py', package / 'browser_receipts.py')

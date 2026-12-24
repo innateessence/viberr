@@ -36,7 +36,7 @@ class ReviewClaimFixture:
 
     def setUp(self):
         super().setUp()
-        self.enterContext(override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY))
+        self.enterContext(override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY))
         self.runner_token = "review-runner-token"
         self.runner = RunnerIdentity.objects.create(
             name="review-runner", token_digest=token_digest(self.runner_token)
@@ -163,7 +163,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         )
         self.settings.repository_credential = repository
         self.settings.save(update_fields=["repository_credential"])
-        self.project.validation_profile = ValidationChecks.VIBEARR
+        self.project.validation_profile = ValidationChecks.VIBERR
         self.project.save(update_fields=["validation_profile"])
         return repository
 

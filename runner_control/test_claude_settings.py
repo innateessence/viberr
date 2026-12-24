@@ -87,7 +87,7 @@ class ClaudeSettingsTests(TestCase):
     def test_claude_login_is_available_for_implementation(self):
         from cryptography.fernet import Fernet
 
-        with self.settings(VIBEARR_CREDENTIAL_KEY=Fernet.generate_key().decode()):
+        with self.settings(VIBERR_CREDENTIAL_KEY=Fernet.generate_key().decode()):
             credential = Credential(
                 name="Claude subscription", provider="claude", kind="login"
             )

@@ -1,4 +1,4 @@
-# Vibearr implementation plan by merge request
+# Viberr implementation plan by merge request
 
 This is the original workflow roadmap. See [current status](plan-status.md)
 for the shared runner rollout and release requirements.
@@ -12,7 +12,7 @@ See [implementation progress](implementation-progress.md) for recorded evidence.
 | After | What you can try |
 | --- | --- |
 | MR 03 | Add a project, turn monitoring on and see work from the home screen. |
-| MR 05 | Give Vibearr an issue on a supported repository you own and inspect the resulting PR. |
+| MR 05 | Give Viberr an issue on a supported repository you own and inspect the resulting PR. |
 | MR 08 | Contribute through a fork and follow a PR through requested changes. |
 | MR 12 | Monitor other projects and read private PR findings without notifying anyone. |
 | MR 13 | Allow selected projects to receive concise GitHub reviews automatically. |
@@ -46,13 +46,13 @@ that the current worker can validate and the runner can push to.
 | --- | --- | --- | --- |
 | 04 | **Decide which issues to fix.** Apply author, hold, backfill and dependency rules first. Check for active work and use intake to assess clarity and scope. Record reasons in History. | 02 | An actionable bug reaches the builder. A duplicate, question, competing PR or unresolved design decision produces no branch. Changed issues can be reconsidered. |
 | 05 | **Limit and track outgoing PRs.** Recheck the issue, competing work, permissions and project limit before publishing. Link the tested PR to the issue and track open, closed and merged states. | 04 | One suitable issue produces one PR even after a lost response or restart. At the open PR limit, other projects keep running. Only a verified human merge unlocks dependent work. |
-| 06 | **Validate a second codebase.** Add one tested, image-owned validation recipe for a non-Vibearr repository. Show unsupported projects clearly. | — | A representative external project passes its own checks. A broken change fails. Missing checks block delivery. No runner JSON editing is needed. |
+| 06 | **Validate a second codebase.** Add one tested, image-owned validation recipe for a non-Viberr repository. Show unsupported projects clearly. | — | A representative external project passes its own checks. A broken change fails. Missing checks block delivery. No runner JSON editing is needed. |
 | 07 | **Publish through a fork.** Distinguish the upstream target from the authorized fork. Push only to the fork and open the PR against upstream. | 05, 06 | Test with read-only upstream source access and a writable fork. Wrong owners, branches or commits block delivery. Retries find the same PR. |
 | 08 | **Follow up on our PRs.** Detect relevant CI failures and maintainer change requests. Apply bounded repairs to the existing branch, rerun checks and update the PR. | 07 | One event triggers one attempt. Stop on closure, merge, unexpected branch changes or exhausted retries. Never push to a contributor’s branch. |
 
-Demonstrate **MR 05** before expanding delivery beyond the Vibearr checks and
+Demonstrate **MR 05** before expanding delivery beyond the Viberr checks and
 same-repository PRs. MRs 06 and 07 extend those capabilities independently.
-New projects default to a limit of one outstanding Vibearr PR.
+New projects default to a limit of one outstanding Viberr PR.
 
 ## 09–13 · Share capacity and review incoming PRs
 
@@ -62,7 +62,7 @@ New projects default to a limit of one outstanding Vibearr PR.
 | 10 | **Discover review candidates.** Extend polling and the queue with PR identity, base and head commits. Include existing open PRs, forks and drafts marked ready. Keep review tasks out of coding claims. | 02 | Three pushes while waiting leave one pending revision. Repeated syncs skip reviewed commits. Closed and draft PRs leave the queue. |
 | 11 | **Run private reviews.** Enable Review PRs. Give the isolated reviewer read-only access to the recorded diff and relevant source. Skip repository scripts, building and delivery. Save the report in History. | 10 | Review a fork PR without a publication credential or GitHub write. A review-only project cannot start an old coding task. Recheck eligibility and revision before launch and reporting. |
 | 12 | **Show findings.** Link Projects to a filtered list grouped by PR. Include impact, evidence, code links, Copy and Dismiss. | 03, 11 | Clean reviews stay in History. Repeated, dismissed, outdated, closed and draft findings stay out of the active list. |
-| 13 | **Publish reviews when enabled.** Keep private as the default. The trusted runner rechecks the head, permissions and limits before posting one consolidated review. | 05, 12 | New actionable feedback appears once. Clean reviews, stale commits, repeat findings and sensitive reports produce no comment. Vibearr never approves or merges. |
+| 13 | **Publish reviews when enabled.** Keep private as the default. The trusted runner rechecks the head, permissions and limits before posting one consolidated review. | 05, 12 | New actionable feedback appears once. Clean reviews, stale commits, repeat findings and sensitive reports produce no comment. Viberr never approves or merges. |
 
 ## 14–16 · Analyze projects and bring the workflows together
 
@@ -84,7 +84,7 @@ auto-merge.
 ## Live acceptance
 
 Keep live processing disabled until the actual worker and selected provider,
-account and model qualify. Use the [release contract](vibearr-mvp.md) for
+account and model qualify. Use the [release contract](viberr-mvp.md) for
 account renewal, recovery, failures and two dependent tasks with human merges.
 Separately demonstrate fork delivery, private and authorized public reviews,
 and analysis through issue creation on designated test repositories.

@@ -14,8 +14,8 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import selected_credential_values
 from credentials.references import snapshot_credential_ids
-from vibearr_app.api import read_body
-from vibearr_runner.review_contract import (
+from viberr_app.api import read_body
+from viberr_runner.review_contract import (
     FILE_STATUSES,
     MAX_REVIEW_BLOB,
     MAX_REVIEW_BUNDLE,
@@ -467,7 +467,7 @@ def review_source_view(request, run_id):
         _, bearer = request.headers["Authorization"].split()
         request_secrets = (
             bearer,
-            request.headers.get("X-Vibearr-Controller-Secret", ""),
+            request.headers.get("X-Viberr-Controller-Secret", ""),
             str(claim_token),
         )
         try:

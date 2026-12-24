@@ -10,22 +10,22 @@ from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from vibearr_runner.test_native_delivery import GitHub, Transport
-from vibearr_runner import test_native_lifecycle as lifecycle_fixture
+from viberr_runner.test_native_delivery import GitHub, Transport
+from viberr_runner import test_native_lifecycle as lifecycle_fixture
 from credentials.test_models import TEST_KEY
 from projects.models import Project
-from vibearr_runner.client import (
+from viberr_runner.client import (
     APIError,
     AmbiguousRequest,
     ConflictError,
     NotFoundError,
 )
-from vibearr_runner.native_delivery import NativeDelivery
-from vibearr_runner.delivery import SupervisorGit
-from vibearr_runner import processes
-from vibearr_runner.native_lifecycle import NativeLifecycle
-from vibearr_runner.recovery import ReconciliationRequired
-from vibearr_runner.workspaces import git
+from viberr_runner.native_delivery import NativeDelivery
+from viberr_runner.delivery import SupervisorGit
+from viberr_runner import processes
+from viberr_runner.native_lifecycle import NativeLifecycle
+from viberr_runner.recovery import ReconciliationRequired
+from viberr_runner.workspaces import git
 from work_queue.models import MergeEvidence
 
 from .api import response_data
@@ -91,7 +91,7 @@ class NativeSupervisionFixture(NativeProtocolMixin):
         open_pulls.start()
         self.addCleanup(open_pulls.stop)
         native_repository = patch(
-            "vibearr_runner.native_github.NativeGitHub.repository",
+            "viberr_runner.native_github.NativeGitHub.repository",
             return_value=(
                 {
                     **observation,
@@ -123,7 +123,7 @@ class NativeSupervisionFixture(NativeProtocolMixin):
     shutil.which("git"),
     "Native supervisor integration requires the runner Git boundary",
 )
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class NativeSupervisionTests(NativeSupervisionFixture, TestCase):
     def publication_clients(self):
         github, transport = GitHub(), Transport()
@@ -300,7 +300,7 @@ class NativeSupervisionTests(NativeSupervisionFixture, TestCase):
         self.journal.save(self.state)
         with (
             patch(
-                "vibearr_runner.followup.require_feedback", return_value=diagnostic
+                "viberr_runner.followup.require_feedback", return_value=diagnostic
             ) as verify_feedback,
             patch.object(NativeDelivery, "clients", return_value=(github, transport)),
             patch.object(github, "pull", side_effect=read_pull),

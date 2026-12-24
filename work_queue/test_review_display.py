@@ -16,7 +16,7 @@ from .models import QueueItem
 from .test_review_queue import pull, review_project
 
 
-@override_settings(VIBEARR_API_TOKEN="test-token")
+@override_settings(VIBERR_API_TOKEN="test-token")
 class ReviewDisplayTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -110,7 +110,7 @@ class ReviewDisplayTests(TestCase):
             },
         )
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_review_wait_coexists_with_schedule_wait_and_queued_counts(self):
         self.project.mode = ProjectMode.PRIVATE
         self.project.save(update_fields=["mode"])
@@ -141,7 +141,7 @@ class ReviewDisplayTests(TestCase):
             rows[task.pk].runner_wait_reason, "Outside the processing schedule."
         )
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_configured_review_is_eligible_and_shows_the_runner_wait(self):
         runner = RunnerIdentity.objects.create(name="schedule-reporter")
         profile = provision_test_profile(runner, writer=False)

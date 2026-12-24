@@ -15,13 +15,13 @@ from django.utils import timezone
 from credentials.models import RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
 from projects.models import Project
-from vibearr_executor.artifacts import pack, result_manifest
-from vibearr_executor.contracts import canonical, digest
-from vibearr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
-from vibearr_runner import native_contract as contract
-from vibearr_executor.compact_profiles import profiles as installed_profiles
-from vibearr_executor.integrated_profiles import VERSIONS
-from vibearr_runner.native_sessions import NativeSession
+from viberr_executor.artifacts import pack, result_manifest
+from viberr_executor.contracts import canonical, digest
+from viberr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
+from viberr_runner import native_contract as contract
+from viberr_executor.compact_profiles import profiles as installed_profiles
+from viberr_executor.integrated_profiles import VERSIONS
+from viberr_runner.native_sessions import NativeSession
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, requeue_items, refresh_issue_for_launch
 
@@ -72,7 +72,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         saved.enabled = True
         saved.validation_commands = []
         saved.execution_policy.update(
-            runtime_profile="native-default", validation_profile="vibearr-python312-v1"
+            runtime_profile="native-default", validation_profile="viberr-python312-v1"
         )
         saved.save()
         Project.objects.filter(pk=self.project.pk).update(
@@ -547,7 +547,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
     fork_url = "https://github.com/Personal/Configured.git"
     fork_identity: dict[str, int | str] = {
@@ -857,7 +857,7 @@ class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
             self.grant(scope="reconciliation")
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class NativeProtocolTests(NativeProtocolMixin, TestCase):
     def test_native_context_and_plan_need_no_approval_or_research(self):
         self.prepare_agent()
@@ -1279,7 +1279,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         self.item.source = "github"
         self.item.issue_number = 1
         self.item.github_repository_id = 123
-        self.item.branch_name = "vibearr/issue-1"
+        self.item.branch_name = "viberr/issue-1"
         self.item.issue_repository = self.project.repository_url
         self.item.save()
         fresh = source_issue(
@@ -1461,7 +1461,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
     def test_active_source_health_does_not_excuse_hold_label(self):
         fresh, observation = self.failed_import_during_native_attempt()
         response = self.continuation_response(
-            dict(fresh, labels=["vibearr:hold"]), observation
+            dict(fresh, labels=["viberr:hold"]), observation
         )
         self.assertEqual(response.status_code, 400, response.content)
         self.assertIn("Issue is held", response.content.decode())
@@ -1575,7 +1575,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         self.assertEqual(self.run.source_snapshot["body"], fresh["body"])
 
     def test_dependency_validation_requires_owned_source_and_runtime(self):
-        from vibearr_executor.validation_profile import PACKAGE_HOSTS
+        from viberr_executor.validation_profile import PACKAGE_HOSTS
         from .native_services import validation_profile_binding
 
         self.changed = pack(
@@ -1680,7 +1680,7 @@ class NativeProtocolTests(NativeProtocolMixin, TestCase):
         self.assertEqual(frozen["body"], "New explicit attempt")
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class NativeProtocolConcurrencyTests(NativeProtocolMixin, TransactionTestCase):
     def test_import_can_supersede_inflight_source_read_without_mutating_run(self):
         from work_queue.services import (
@@ -1751,7 +1751,7 @@ class NativeProtocolConcurrencyTests(NativeProtocolMixin, TransactionTestCase):
     def upload(self, payload, operation_id):
         client = Client(
             HTTP_AUTHORIZATION="Bearer " + self.runner_token,
-            HTTP_X_VIBEARR_CONTROLLER_SECRET=CONTROLLER_SECRET,
+            HTTP_X_VIBERR_CONTROLLER_SECRET=CONTROLLER_SECRET,
         )
         response = client.post(
             reverse("runner_artifact", args=[self.run.pk]),
@@ -1850,7 +1850,7 @@ class NativeProtocolConcurrencyTests(NativeProtocolMixin, TransactionTestCase):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class UnittestRecipeProtocolTests(NativeProtocolMixin, TestCase):
     project_checks = STDLIB_PROFILE_ID
 
@@ -1975,7 +1975,7 @@ class UnittestRecipeProtocolTests(NativeProtocolMixin, TestCase):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class NativeHTTPTests(NativeProtocolMixin, TestCase):
     def assert_source_response_rechecks_owner(self, mode=None):
         from work_queue.services import (

@@ -5,11 +5,11 @@ from datetime import timedelta
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
-from vibearr_runner.delivery import DeliveryError
-from vibearr_runner.factory_contract import repair_limit
-from vibearr_runner.followup import validate_followup
-from vibearr_runner.native_contract import pull as validate_pull, validate_workspace
-from vibearr_runner.policy import ExecutionPolicy
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.factory_contract import repair_limit
+from viberr_runner.followup import validate_followup
+from viberr_runner.native_contract import pull as validate_pull, validate_workspace
+from viberr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import normalized_issue_revision
 

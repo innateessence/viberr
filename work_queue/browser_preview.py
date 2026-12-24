@@ -52,7 +52,7 @@ def subscription_fixtures():
 
 
 def main():
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "vibearr_app.settings")
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "viberr_app.settings")
     import django
 
     django.setup()
@@ -66,17 +66,17 @@ def main():
     from runner_control.models import Run, RunEvidence, RunnerIdentity
     from runner_control.settings_models import RunnerSettings
     from runner_control.test_support import verify_fixture_subscription
-    from vibearr_runner.native_contract import delivery_record
+    from viberr_runner.native_contract import delivery_record
 
     database = connection.settings_dict
-    if database["NAME"] != "vibearr_ui" or database["HOST"] != "vibearr-ui-check-db":
+    if database["NAME"] != "viberr_ui" or database["HOST"] != "viberr-ui-check-db":
         raise RuntimeError(
-            "UI fixtures require the isolated vibearr-ui-check-db database."
+            "UI fixtures require the isolated viberr-ui-check-db database."
         )
     call_command("migrate", verbosity=0, interactive=False)
     subscription_fixtures()
     project = Project.objects.create(
-        name="Vibearr UI preview",
+        name="Viberr UI preview",
         repository_url="https://github.com/example/ui",
         mode=ProjectMode.CONTRIBUTE,
         fix_issues=True,
@@ -185,7 +185,7 @@ def main():
         "repository": "example/ui",
         "repository_id": 30,
         "base_branch": "main",
-        "branch": "vibearr/queue-filters",
+        "branch": "viberr/queue-filters",
         "base_revision": "a" * 40,
         "tree_sha": "b" * 40,
         "commit_sha": "c" * 40,

@@ -1,7 +1,7 @@
 # Runner control API
 
 The queue HTTP API and machine control API use separate bearer credentials.
-`VIBEARR_API_TOKEN` is the generic queue token. A provisioned runner identity uses
+`VIBERR_API_TOKEN` is the generic queue token. A provisioned runner identity uses
 its dedicated token; it cannot authenticate generic queue calls, and the generic
 token cannot claim owned runner work or retrieve execution credentials.
 

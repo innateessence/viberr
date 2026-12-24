@@ -13,7 +13,7 @@ from runner_control.test_support import approve_test_project, provision_test_pro
 from .models import Project, ProjectMode, ValidationChecks
 
 
-@override_settings(VIBEARR_API_TOKEN="test-token")
+@override_settings(VIBERR_API_TOKEN="test-token")
 class ProjectAPITests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -59,7 +59,7 @@ class ProjectAPITests(TestCase):
         response = self.client.get(reverse("api_projects"))
         self.assertEqual(response.status_code, 401)
 
-    @override_settings(VIBEARR_API_TOKEN="")
+    @override_settings(VIBERR_API_TOKEN="")
     def test_missing_server_token_disables_api(self):
         response = self.client.get(reverse("api_projects"))
         self.assertEqual(response.status_code, 503)
@@ -92,7 +92,7 @@ class ProjectAPITests(TestCase):
         response = self.client.get(reverse("api_projects"))
         self.assertEqual(response.json()["projects"], [expected])
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_listing_distinguishes_analysis_filing_from_issue_monitoring(self):
         profile = provision_test_profile(
             RunnerIdentity.objects.create(name="analysis-api-profile")
@@ -121,7 +121,7 @@ class ProjectAPITests(TestCase):
         self.assertNotIn("github_fork_owner_id", row)
         self.assertNotIn("github_fork_authority_version", row)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_listing_withholds_fork_url_containing_selected_credentials(self):
         credential = Credential(name="Publication", provider="github", kind="token")
         credential.set_secret("private-token")
@@ -135,7 +135,7 @@ class ProjectAPITests(TestCase):
         self.assertNotContains(response, "private-token")
         self.assertIsNone(response.json()["projects"][0]["fork_url"])
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_listing_withholds_fork_urls_containing_import_only_credentials(
         self,
     ):
@@ -183,7 +183,7 @@ class ProjectAPITests(TestCase):
             },
         )
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_listing_includes_monitoring_switches_and_legacy_value(self):
         profile = provision_test_profile(
             RunnerIdentity.objects.create(name="review-api-profile")

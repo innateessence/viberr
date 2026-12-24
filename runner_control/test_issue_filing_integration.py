@@ -14,10 +14,10 @@ from django.utils import timezone
 
 from credentials.models import APISettings, RunnerPreflightGrant
 from projects.models import Project
-from vibearr_runner.client import AmbiguousRequest
-from vibearr_runner.journal import Journal
-from vibearr_runner.native_contract import digest
-from vibearr_runner.test_factory_spec_sessions import RoleExecutor
+from viberr_runner.client import AmbiguousRequest
+from viberr_runner.journal import Journal
+from viberr_runner.native_contract import digest
+from viberr_runner.test_factory_spec_sessions import RoleExecutor
 from work_queue.models import QueueItem
 from work_queue.services import source_wait_reason
 
@@ -175,7 +175,7 @@ class IssueFilingIntegrationFixture(AnalysisIntegrationFixture):
         self.assertIn(PATH, body)
         self.assertIn(finding["probe"]["function"], body)
         self.assertIn(finding["probe"]["error"], body)
-        self.assertTrue(body.endswith(f"\n<!-- vibearr-issue:99:{fingerprint} -->"))
+        self.assertTrue(body.endswith(f"\n<!-- viberr-issue:99:{fingerprint} -->"))
         dispatch = run.evidence.get(kind=DISPATCH)
         self.assertEqual(dispatch.payload["digest"], digest(posted))
         self.assertEqual(dispatch.payload["fingerprint"], fingerprint)
@@ -373,7 +373,7 @@ class IssueFilingIntegrationTests(IssueFilingIntegrationFixture, TestCase):
             self.project.permitted_author_ids = [ACTOR_ID]
             self.project.save(update_fields=["permitted_author_ids"])
             with patch(
-                "vibearr_runner.processes.subprocess.Popen",
+                "viberr_runner.processes.subprocess.Popen",
                 side_effect=check_preflight_branch,
             ):
                 self.advance(controller, state, "claimed")

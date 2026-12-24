@@ -11,8 +11,8 @@ from django.utils import timezone
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project
-from vibearr_runner.native_contract import digest
-from vibearr_runner.factory_routing import default_configuration, route
+from viberr_runner.native_contract import digest
+from viberr_runner.factory_routing import default_configuration, route
 from work_queue.models import QueueItem
 
 from .factory_models import FactoryArtifact
@@ -344,7 +344,7 @@ class FactoryUITests(TestCase):
         self.assertContains(history, "Merge not yet observed")
         self.assertContains(self.detail(), "worker capacity is released")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_saved_role_execution_and_payload_redact_unrelated_credential_material(
         self,
     ):
@@ -551,7 +551,7 @@ class FactoryUITests(TestCase):
         self.assertNotContains(response, "<img src=x")
         self.assertNotContains(response, 'href="javascript:')
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_artifact_findings_redact_selected_credentials_and_claim_tokens(self):
         credential = Credential(name="UI redaction", provider="github", kind="token")
         credential.set_secret("selected-factory-secret")

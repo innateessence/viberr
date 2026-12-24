@@ -1,6 +1,6 @@
-# <img src="docs/images/shared-runner/vibearr-v.svg" alt="" width="44" height="44" align="center"> Vibearr
+# <img src="docs/images/shared-runner/viberr-v.svg" alt="" width="44" height="44" align="center"> Viberr
 
-Vibearr is a self-hosted app that discovers GitHub work and uses Codex, Claude
+Viberr is a self-hosted app that discovers GitHub work and uses Codex, Claude
 Code or OpenCode with your Ollama server to run three workflows.
 
 - **Fix issues** and save a tested change privately or open a pull request.
@@ -12,7 +12,7 @@ You choose which repositories to monitor, which accounts may receive source
 and which GitHub writes to allow. **Humans decide whether to merge and perform
 every merge.** See the [product overview](docs/product-overview.md).
 
-![Vibearr Dashboard with queued work, contribution counts, account reserves and projects, captured with sample data](docs/screenshots/shared-13/mixed-dashboard-desktop.png)
+![Viberr Dashboard with queued work, contribution counts, account reserves and projects, captured with sample data](docs/screenshots/shared-13/mixed-dashboard-desktop.png)
 
 ## Start with Docker
 
@@ -61,7 +61,7 @@ See [installation details](docs/docker-operations.md#fresh-installation).
 - **Observe** discovers work for enabled workflows.
 - **Private** lets approved Code Runners work on the project. **History** keeps
   the results and **Findings** shows current review and analysis findings.
-- **Contribute** adds separate switches to open and maintain Vibearr PRs, post
+- **Contribute** adds separate switches to open and maintain Viberr PRs, post
   PR reviews and file verified issues. Each switch defaults off and each action
   requires approved publication access. Use a separate GitHub connection for
   publication.

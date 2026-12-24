@@ -5,7 +5,7 @@ from django.db import transaction
 from django.views.decorators.debug import sensitive_variables
 
 from runner_control.services import redact_payload
-from vibearr_runner.login_protocol import FINGERPRINT
+from viberr_runner.login_protocol import FINGERPRINT
 
 from .models import Credential, SubscriptionLogin
 from .redaction import retired_subscription_fingerprints, selected_credential_values

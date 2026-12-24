@@ -5,7 +5,7 @@ from .models import Credential
 from .test_models import TEST_KEY
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class CredentialViewTests(TestCase):
     def setUp(self):
         self.url = reverse("credential_list")
@@ -110,10 +110,10 @@ class CredentialViewTests(TestCase):
         self.assertContains(response, "Enter a secret value.")
         self.assertFalse(Credential.objects.exists())
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     def test_missing_encryption_key_shows_error_without_saving(self):
         response = self.client.post(self.url, self.data)
-        self.assertContains(response, "Configure VIBEARR_CREDENTIAL_KEY")
+        self.assertContains(response, "Configure VIBERR_CREDENTIAL_KEY")
         self.assertNotContains(response, "private-token")
         self.assertFalse(Credential.objects.exists())
 

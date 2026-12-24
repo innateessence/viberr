@@ -89,7 +89,7 @@ class ImportJobTests(TestCase):
         self.assertEqual(ImportJob.objects.filter(status="queued").count(), 1)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ImportSchedulerTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -140,7 +140,7 @@ class ImportSchedulerTests(TestCase):
         self.metadata.assert_not_called()
         self.assertFalse(ImportJob.objects.exists())
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     def test_unreadable_credential_leaves_direct_manual_feedback_available(self):
         self.make_project(monitored=True, fix_issues=True)
         with self.assertNoLogs("work_queue", level="INFO"):

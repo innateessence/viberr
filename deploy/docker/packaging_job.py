@@ -8,12 +8,12 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from vibearr_executor.contracts import Limits, Manifest, Profile, digest
-from vibearr_executor.artifacts import unpack
-from vibearr_executor.slot_safety import binding
-from vibearr_executor.slots import SlotRuntime
-from vibearr_runner.native_validation import CandidateSource
-from vibearr_runner.native_contract import receipt_passed, receipt_summary
+from viberr_executor.contracts import Limits, Manifest, Profile, digest
+from viberr_executor.artifacts import unpack
+from viberr_executor.slot_safety import binding
+from viberr_executor.slots import SlotRuntime
+from viberr_runner.native_validation import CandidateSource
+from viberr_runner.native_contract import receipt_passed, receipt_summary
 
 from .git_input import ancestry, freeze_worktree, repository
 
@@ -24,12 +24,12 @@ def main():
         checkout, selected = repository(
             Path("/input-source/git-input"),
             Path("/tmp/candidate.git"),
-            os.environ.get("VIBEARR_CHECK_COMMIT") or None,
+            os.environ.get("VIBERR_CHECK_COMMIT") or None,
         )
         ancestry(
             checkout,
-            os.environ.get("VIBEARR_CHECK_BASE"),
-            os.environ.get("VIBEARR_CHECK_INTRODUCTION"),
+            os.environ.get("VIBERR_CHECK_BASE"),
+            os.environ.get("VIBERR_CHECK_INTRODUCTION"),
         )
         source = CandidateSource.from_git(checkout, selected).archive
     else:
@@ -40,12 +40,12 @@ def main():
     profile = Profile(
         "offline-distributions",
         1,
-        os.environ["VIBEARR_CHECK_IMAGE_ID"],
+        os.environ["VIBERR_CHECK_IMAGE_ID"],
         "setup",
         (
             "/opt/application-python/bin/python",
             "-I",
-            "/opt/executor/vibearr_executor/packaging_checks.py",
+            "/opt/executor/viberr_executor/packaging_checks.py",
         ),
         Limits(2, 2048, 128, 1024),
     )

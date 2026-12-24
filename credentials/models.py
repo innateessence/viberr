@@ -8,7 +8,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 
 from .encryption import credential_cipher
-from vibearr_app.managers import ActiveManager
+from viberr_app.managers import ActiveManager
 
 
 class Credential(models.Model):
@@ -146,7 +146,7 @@ class Credential(models.Model):
             payload = cipher.decrypt(self.encrypted_payload.encode("ascii"))
         except (InvalidToken, UnicodeEncodeError):
             raise ValidationError(
-                "Unable to decrypt this credential; check VIBEARR_CREDENTIAL_KEY."
+                "Unable to decrypt this credential; check VIBERR_CREDENTIAL_KEY."
             ) from None
         try:
             value = json.loads(payload)

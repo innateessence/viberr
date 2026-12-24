@@ -1,14 +1,14 @@
 # OpenCode factory roles
 
-Issue [#164](https://github.com/innateessence/nightly-queue/issues/164) extends the
-[factory plan](https://github.com/innateessence/nightly-queue/pull/146) using the
+Issue [#164](https://github.com/innateessence/viberr/issues/164) extends the
+[factory plan](https://github.com/innateessence/viberr/pull/146) using the
 existing native OpenCode adapter and checksum-pinned CLI **1.19.5**. The selected
 operator connection supplies one external Ollama origin and installed model;
 the factory does not start Ollama, download a model or fall back to cloud billing.
 
 Factory sessions select the common orchestrator's registered role profile and
 bind the selected provider/model, operation, source and worker boot. Trusted
-worker code sets `VIBEARR_FACTORY_ROLE`; the context must match it. Build keeps
+worker code sets `VIBERR_FACTORY_ROLE`; the context must match it. Build keeps
 task-scoped tools. Intake, specification, code/security/UX/UI reviewers and decision
 use the pinned V1 `permission` mapping with default deny and read/list/glob/grep
 allowed. These CLI permissions complement the worker's independently verified
@@ -33,9 +33,9 @@ termination still decide whether the native operation succeeded.
 
 ## Verification and limits
 
-`vibearr_runner.test_factory_opencode` covers stream, connection and configuration
+`viberr_runner.test_factory_opencode` covers stream, connection and configuration
 failure cases alongside existing native/relay regression tests. The explicit
-`vibearr_runner.acceptance.test_factory_opencode_cli` suite runs the actual pinned
+`viberr_runner.acceptance.test_factory_opencode_cli` suite runs the actual pinned
 binary offline: version/help and effective configuration for every role, including
 candidate-plugin/model injection and inherited environment overrides. It needs a
 Docker image containing the verified 1.19.5 artifact and runs with network disabled.

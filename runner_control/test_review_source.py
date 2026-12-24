@@ -10,8 +10,8 @@ from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
 from projects.access import approved_recipients, runner_choices
-from vibearr_runner.review_contract import blob_sha, review_source
-from vibearr_runner.test_review_contract import review_bundle, reviewer_profile
+from viberr_runner.review_contract import blob_sha, review_source
+from viberr_runner.test_review_contract import review_bundle, reviewer_profile
 from work_queue.github import GitHubAPIError, GitHubResponseTooLarge, github_read
 from work_queue.services import (
     accept_repository_observation,

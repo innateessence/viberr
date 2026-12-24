@@ -17,7 +17,7 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("name")
-        parser.add_argument("--token-env", default="VIBEARR_RUNNER_API_TOKEN")
+        parser.add_argument("--token-env", default="VIBERR_RUNNER_API_TOKEN")
         action = parser.add_mutually_exclusive_group()
         action.add_argument("--disable", action="store_true")
         action.add_argument("--assign-profile", type=int, metavar="ID")
@@ -49,8 +49,8 @@ class Command(BaseCommand):
                 raise CommandError(
                     "Set the token environment variable to at least 32 characters without whitespace."
                 )
-            if token == settings.VIBEARR_API_TOKEN:
-                raise CommandError("Use a separate token from VIBEARR_API_TOKEN.")
+            if token == settings.VIBERR_API_TOKEN:
+                raise CommandError("Use a separate token from VIBERR_API_TOKEN.")
             digest = token_digest(token)
             if (
                 RunnerIdentity.objects.filter(token_digest=digest)

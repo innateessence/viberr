@@ -106,7 +106,7 @@ class IssueHistoryTests(TestCase):
         Project.objects.filter(pk=self.project.pk).update(deleted_at=timezone.now())
         self.assert_decision_unavailable(self.decision.pk)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_decision_project_name_redacts_retained_credential_versions(self):
         secret = "historical-issue-material"
         credential = Credential(

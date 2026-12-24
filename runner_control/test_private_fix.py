@@ -15,19 +15,19 @@ from django.utils import timezone
 from credentials.models import Credential, RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
 from projects.models import ProjectMode
-from vibearr_executor.artifacts import digest, pack, result_manifest, unpack
-from vibearr_runner.client import AmbiguousRequest
-from vibearr_runner.controller import Controller
-from vibearr_runner.delivery import DeliveryError
-from vibearr_runner.factory_roles import BASE_ROLES
-from vibearr_runner.native_lifecycle import NativeFailure
-from vibearr_runner.native_preflight import NativePreflight
-from vibearr_runner.native_sessions import NativeSessionError
-from vibearr_runner.policy import ExecutionPolicy
-from vibearr_runner.private_fix import KIND, OUTCOME, operation_id
-from vibearr_runner.recovery import ReconciliationRequired
-from vibearr_runner.test_factory_spec_sessions import CRITERIA, RoleExecutor
-from vibearr_runner.workspaces import git
+from viberr_executor.artifacts import digest, pack, result_manifest, unpack
+from viberr_runner.client import AmbiguousRequest
+from viberr_runner.controller import Controller
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.factory_roles import BASE_ROLES
+from viberr_runner.native_lifecycle import NativeFailure
+from viberr_runner.native_preflight import NativePreflight
+from viberr_runner.native_sessions import NativeSessionError
+from viberr_runner.policy import ExecutionPolicy
+from viberr_runner.private_fix import KIND, OUTCOME, operation_id
+from viberr_runner.recovery import ReconciliationRequired
+from viberr_runner.test_factory_spec_sessions import CRITERIA, RoleExecutor
+from viberr_runner.workspaces import git
 from work_queue.github import issue_data
 from work_queue.models import QueueItem
 from work_queue.services import delete_queue_item, import_issue, requeue_items
@@ -77,7 +77,7 @@ class PrivateFixFixture(NativeSupervisionFixture):
         )
         self.enterContext(
             patch(
-                "vibearr_runner.native_delivery.NativeDelivery",
+                "viberr_runner.native_delivery.NativeDelivery",
                 side_effect=AssertionError("Private work entered publication."),
             )
         )
@@ -151,7 +151,7 @@ class PrivateFixFixture(NativeSupervisionFixture):
 
 
 @skipUnless(shutil.which("git"), "Private fix fixture requires Docker Git tooling")
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class PrivateFixTests(PrivateFixFixture, TestCase):
     def test_read_only_issue_intake_validation_repair_and_private_finish_survive_restart(
         self,
@@ -281,7 +281,7 @@ class PrivateFixTests(PrivateFixFixture, TestCase):
     def test_local_git_timeout_terminates_and_finishes_private_run_as_failed(self):
         self.run_to("finish_private_fix")
         with patch(
-            "vibearr_runner.native_lifecycle.git",
+            "viberr_runner.native_lifecycle.git",
             side_effect=TimeoutExpired(["git", "rev-parse"], 1),
         ):
             self.assertEqual(self.engine().step(self.state), "reporting_pending")
@@ -402,7 +402,7 @@ class PrivateFixTests(PrivateFixFixture, TestCase):
             late = self.post("runner_artifact", self.state["request"]["payload"])
         self.assertContains(late, "Private fix dispatch ended", status_code=409)
         with patch(
-            "vibearr_runner.native_lifecycle.utcnow", return_value=after_deadline
+            "viberr_runner.native_lifecycle.utcnow", return_value=after_deadline
         ):
             self.assertEqual(self.engine().step(self.state), "reporting_pending")
         self.run.refresh_from_db()
@@ -419,7 +419,7 @@ class PrivateFixTests(PrivateFixFixture, TestCase):
         ):
             self.engine().step(self.state)
         with patch(
-            "vibearr_executor.client.Client.from_environment",
+            "viberr_executor.client.Client.from_environment",
             return_value=self.executor,
         ):
             Controller(self.host.client, self.journal).suspend_owned(self.state)
@@ -547,11 +547,11 @@ class PrivateFixTests(PrivateFixFixture, TestCase):
         }
         with (
             patch(
-                "vibearr_runner.native_github.NativeGitHub.repository",
+                "viberr_runner.native_github.NativeGitHub.repository",
                 return_value=(repository_identity, {"push": False}),
             ),
             patch(
-                "vibearr_runner.native_github.NativeGitHub.base_sha",
+                "viberr_runner.native_github.NativeGitHub.base_sha",
                 return_value="1" * 40,
             ) as base,
         ):
@@ -569,11 +569,11 @@ class PrivateFixTests(PrivateFixFixture, TestCase):
         self.assert_no_publication()
         with (
             patch(
-                "vibearr_runner.native_github.NativeGitHub.repository",
+                "viberr_runner.native_github.NativeGitHub.repository",
                 return_value=(repository_identity, {"push": False}),
             ),
             patch(
-                "vibearr_runner.native_github.NativeGitHub.base_sha",
+                "viberr_runner.native_github.NativeGitHub.base_sha",
                 side_effect=DeliveryError("Contents read permission unavailable."),
             ),
             patch.object(preflight, "account_readiness") as model,
@@ -620,7 +620,7 @@ class PrivateFixTests(PrivateFixFixture, TestCase):
             project = configuration_document(self.runner)["projects"][0]
             with (
                 patch(
-                    "vibearr_runner.native_github.NativeGitHub.repository",
+                    "viberr_runner.native_github.NativeGitHub.repository",
                     side_effect=AssertionError(
                         "Unverified grant attempted a GitHub read."
                     ),
@@ -650,7 +650,7 @@ class PrivateFixTests(PrivateFixFixture, TestCase):
         with (
             patch.object(self.host.client, "request", side_effect=inspect_request),
             patch(
-                "vibearr_runner.private_fix.candidate_diff",
+                "viberr_runner.private_fix.candidate_diff",
                 return_value=(
                     f"diff --git a/answer.py b/answer.py\n+{secret}\n",
                     "available",
@@ -718,7 +718,7 @@ class PrivateFactoryWorker(PrivateFixWorker):
 
 
 @skipUnless(shutil.which("git"), "Private fix fixture requires Docker Git tooling")
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class PrivateFactoryFixTests(PrivateFixFixture, TestCase):
     def enqueue_native_task(self):
         item = super().enqueue_native_task()
@@ -814,7 +814,7 @@ class MixedPrivateFactoryWorker(PrivateFactoryWorker):
 
 
 @skipUnless(shutil.which("git"), "Private fix fixture requires Docker Git tooling")
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class MixedPrivateFactoryFixTests(PrivateFixFixture, TestCase):
     def enqueue_native_task(self):
         self.project.require_independent_review = True

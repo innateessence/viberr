@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 from uuid import UUID
 
-from vibearr_runner.client import AuthenticationError, Client
-from vibearr_runner.shared_dispatch import profile_documents
+from viberr_runner.client import AuthenticationError, Client
+from viberr_runner.shared_dispatch import profile_documents
 
 
 def login_digest():
@@ -17,7 +17,7 @@ def login_digest():
 
 
 def seed_state():
-    state = Path("/var/lib/vibearr")
+    state = Path("/var/lib/viberr")
     witness = state / "backup-state-witness.json"
     if witness.exists():
         raise RuntimeError("Preserve the existing recovery witness.")
@@ -34,9 +34,9 @@ def seed_state():
 
 
 def verify_worker(identity):
-    from vibearr_executor.client import Client as WorkerClient, ExecutorRejected
+    from viberr_executor.client import Client as WorkerClient, ExecutorRejected
 
-    root = Path("/run/vibearr/worker")
+    root = Path("/run/viberr/worker")
     history = Path("/control/restore-history") / identity
     old = (root / ("retired-control-token." + identity)).read_text().strip()
     current = (root / "control-token").read_text().strip()
@@ -87,7 +87,7 @@ def main():
     parser.add_argument("backup_id")
     parser.add_argument("--worker", action="store_true")
     options = parser.parse_args()
-    if os.environ.get("VIBEARR_DISPOSABLE_ACCEPTANCE") != "1" or (
+    if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1" or (
         options.backup_id != "seed-state"
         and str(UUID(options.backup_id)) != options.backup_id
     ):
@@ -100,10 +100,10 @@ def main():
     if options.worker:
         print(json.dumps(verify_worker(options.backup_id)))
         return
-    root = Path("/run/vibearr/runner")
+    root = Path("/run/viberr/runner")
     old = (root / ("retired-api-token." + options.backup_id)).read_text().strip()
     token = (root / "api-token").read_text().strip()
-    history = Path("/var/lib/vibearr/restore-history") / options.backup_id
+    history = Path("/var/lib/viberr/restore-history") / options.backup_id
     if (
         old == token
         or (root / "restore-required.json").exists()
@@ -130,7 +130,7 @@ def main():
         raise RuntimeError(
             "Restored login storage differs from the original private state."
         )
-    active = Path("/var/lib/vibearr/journal.json")
+    active = Path("/var/lib/viberr/journal.json")
     if active.exists():
         current = json.loads(active.read_bytes())
         previous = json.loads((history / "journal.json").read_bytes())

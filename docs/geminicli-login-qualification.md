@@ -11,12 +11,12 @@ Build and run the disposable image from the checkout. The CLI gets a fixed
 environment, a temporary home, no external network, and no volumes.
 
 ```sh
-docker build --target geminicli-qualification --tag vibearr-geminicli-qualification:local .
+docker build --target geminicli-qualification --tag viberr-geminicli-qualification:local .
 docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true --user 10001:10001 \
   --memory 384m --pids-limit 32 --cpus 1 \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m \
-  vibearr-geminicli-qualification:local
+  viberr-geminicli-qualification:local
 ```
 
 The JSON report compares the CLI version with the image's pin and checks login
@@ -38,7 +38,7 @@ the reserve at the claim and prompt gates. The parser requires an independently
 verified mapping from the selected account's exact model IDs to its weekly
 Gemini bucket. Model names displayed in the interactive usage panel cannot
 establish that mapping. Live signed-in quota and catalog evidence remains open.
-[Weekly usage parser](../vibearr_runner/geminicli_usage.py)
+[Weekly usage parser](../viberr_runner/geminicli_usage.py)
 
 The private review fixture passes canonical review input to a synthetic process
 and validates the streamed

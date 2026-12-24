@@ -334,7 +334,7 @@ class ReviewQueueTests(TestCase):
         Project.objects.filter(pk=other.pk).update(deleted_at=timezone.now())
 
         self.assertEqual(
-            self.scan(pull(), pull(2), pull(3, head_ref="vibearr/issue-3")), 1
+            self.scan(pull(), pull(2), pull(3, head_ref="viberr/issue-3")), 1
         )
         self.assertEqual(self.item().status, QueueItem.Status.CLOSED)
         self.assertFalse(QueueItem.objects.filter(pull_number=2).exists())
@@ -352,7 +352,7 @@ class ReviewQueueTests(TestCase):
             self.assertEqual(self.item().status, QueueItem.Status.QUEUED)
         self.assertEqual(QueueItem.objects.count(), 1)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_coding_claims_skip_reviews_even_with_approved_source_access(self):
         approve_test_project(
             self.project, provision_test_profile(self.runner, writer=False)

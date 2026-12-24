@@ -7,11 +7,11 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from vibearr_executor.artifacts import pack
-from vibearr_executor.integrated_validate import validation_connection
-from vibearr_executor.contracts import canonical, digest
-from vibearr_executor.runtime import durable
-from vibearr_executor.validation_profile import (
+from viberr_executor.artifacts import pack
+from viberr_executor.integrated_validate import validation_connection
+from viberr_executor.contracts import canonical, digest
+from viberr_executor.runtime import durable
+from viberr_executor.validation_profile import (
     PACKAGE_HOSTS,
     ValidationProfile,
     validate_dependency_provenance,

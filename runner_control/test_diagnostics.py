@@ -23,7 +23,7 @@ from .test_support import approve_test_project
 NOW = datetime(2026, 6, 5, 15, 0, tzinfo=UTC)
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class DispatchDiagnosticsTests(SelectionFixture, TestCase):
     def setUp(self):
         super().setUp()

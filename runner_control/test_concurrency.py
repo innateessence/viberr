@@ -22,7 +22,7 @@ from .auth import token_digest
 from .models import Run, RunEvidence, RunnerController, RunnerIdentity
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class RunConcurrencyTests(TransactionTestCase):
     def setUp(self):
         self.token = "runner-concurrency-token-" + "a" * 32
@@ -51,7 +51,7 @@ class RunConcurrencyTests(TransactionTestCase):
                 cursor.execute("SET statement_timeout = '5s'")
             client = Client(
                 HTTP_AUTHORIZATION=f"Bearer {self.token}",
-                HTTP_X_VIBEARR_CONTROLLER_SECRET=CONTROLLER_SECRET,
+                HTTP_X_VIBERR_CONTROLLER_SECRET=CONTROLLER_SECRET,
             )
             kwargs = {"run_id": run_id} if run_id else {}
             if barrier:

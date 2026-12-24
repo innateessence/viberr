@@ -23,7 +23,7 @@ from .test_support import (
 )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class TokenBudgetTests(TestCase):
     def budget(self, **changes):
         return TokenBudget.objects.create(name="Keep weekly reserve", **changes)

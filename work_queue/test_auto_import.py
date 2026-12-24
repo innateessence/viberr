@@ -160,7 +160,7 @@ class GitHubClientTests(SimpleTestCase):
             open_pull_references("https://github.com/example/repo.git", "token")
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class AutoImportTests(TestCase):
     def setUp(self):
         metadata = patch(
@@ -252,7 +252,7 @@ class AutoImportTests(TestCase):
         self.assertEqual(APISettings.objects.get().last_auto_sync_at, last_sync)
         fetch.assert_called_once()
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     @patch("work_queue.tasks.repository_issues")
     def test_skipped_scheduled_sync_does_not_advance_timer(self, fetch):
         with self.assertLogs("work_queue.tasks", level="ERROR"):
@@ -478,7 +478,7 @@ class AutoImportTests(TestCase):
         assigned = issue(1, assignees=[{"id": 52}], title="Unused issue title")
         candidate = issue(2, body="Unused issue body")
         unrelated = issue(3)
-        held = issue(4, labels=[{"name": "vibearr:hold"}], assignees=[{"id": 52}])
+        held = issue(4, labels=[{"name": "viberr:hold"}], assignees=[{"id": 52}])
         pull = issue(
             9,
             pull_request={},
@@ -593,7 +593,7 @@ class AutoImportTests(TestCase):
         self.assertEqual(second.source_snapshot["revision"], parsed["revision"])
         self.assertEqual(second.source_snapshot["metadata"]["revision_version"], 2)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY="")
+    @override_settings(VIBERR_CREDENTIAL_KEY="")
     @patch("work_queue.tasks.repository_issues")
     def test_missing_encryption_key_does_not_expose_secret(self, fetch):
         with self.assertLogs("work_queue.tasks", level="ERROR") as logs:
@@ -871,7 +871,7 @@ class AutoImportTests(TestCase):
                 ),
                 expected=repository_authority_state(current),
             )
-            return [issue(state="closed", labels=["vibearr:hold"])]
+            return [issue(state="closed", labels=["viberr:hold"])]
 
         fetch.side_effect = page
         with self.assertLogs("work_queue.tasks", level="WARNING"):

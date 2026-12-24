@@ -31,7 +31,7 @@ from runner_control.test_support import (
     provision_test_profile,
     verify_fixture_subscription,
 )
-from vibearr_runner.gates import WAIT_FOR_PROCESSING_CONTROLS
+from viberr_runner.gates import WAIT_FOR_PROCESSING_CONTROLS
 from work_queue.models import ImportJob, QueueItem
 from work_queue.test_review_queue import pull
 
@@ -44,7 +44,7 @@ MICROSECOND = timedelta(microseconds=1)
 
 
 @override_settings(
-    VIBEARR_CREDENTIAL_KEY=TEST_KEY, VIBEARR_API_TOKEN="dashboard-queue-token"
+    VIBERR_CREDENTIAL_KEY=TEST_KEY, VIBERR_API_TOKEN="dashboard-queue-token"
 )
 class DashboardTests(TestCase):
     @classmethod

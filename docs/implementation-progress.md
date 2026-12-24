@@ -1,4 +1,4 @@
-# Vibearr implementation progress
+# Viberr implementation progress
 
 This is the record of the original 16-MR roadmap. Its UI previews and qualification
 reports are historical evidence. See [current status](plan-status.md) for the
@@ -98,7 +98,7 @@ without a saved revision and late conflicts after claim need explicit retry.
 ### MR 05 · Limit outgoing pull requests and reconcile verified deliveries
 
 Apply projects.0003_project_max_open_prs for a default limit of one.
-Count outstanding Vibearr PRs across configurations of the same repository.
+Count outstanding Viberr PRs across configurations of the same repository.
 Recheck permissions, work, source, capacity and the tested commit before
 writing. Use trusted commit messages and a journaled PR identity. Only
 verified human merges can satisfy issue dependencies.
@@ -135,7 +135,7 @@ and explicit choices, stale edits, navigation and deletion. The qualified
 worker passed [PyPA sampleproject](https://github.com/pypa/sampleproject/tree/621e4974ca25ce531773def586ba3ed8e736b3fc)
 offline and rejected broken and empty variants.
 The worker's Django run covered 2,776 tests with 45 skips.
-All nine Vibearr checks, packaging, worker restart and the isolated
+All nine Viberr checks, packaging, worker restart and the isolated
 browser proof passed.
 
 Both Sol reviews passed after fixes to relative imports, browser
@@ -365,7 +365,7 @@ Independent Sol re-review and Astra final review passed.
 ### MR 16 · Show workflow status and outstanding work in Projects
 
 Filter Projects by name, repository, workflow and state. Show the latest
-run or issue decision, outstanding Vibearr PRs, findings, and a current
+run or issue decision, outstanding Viberr PRs, findings, and a current
 reason for waiting. Keep Queue bookmarks and version-checked monitoring
 controls. Use saved evidence for links and counts. No schema change.
 

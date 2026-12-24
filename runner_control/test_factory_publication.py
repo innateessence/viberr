@@ -6,10 +6,10 @@ from django.test import TestCase, override_settings
 
 from credentials.test_models import TEST_KEY
 from projects.models import Project
-from vibearr_runner import native_contract as contract
-from vibearr_runner.test_factory_delivery import review_chain
-from vibearr_runner.factory_routing import default_configuration, route
-from vibearr_runner.native_contract import digest
+from viberr_runner import native_contract as contract
+from viberr_runner.test_factory_delivery import review_chain
+from viberr_runner.factory_routing import default_configuration, route
+from viberr_runner.native_contract import digest
 
 from .factory_delivery import validate_factory_workspace
 from .factory_models import FactoryArtifact
@@ -21,7 +21,7 @@ from .settings_models import RunnerSettings
 from .test_native_protocol import NativeProtocolMixin
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ServerFactoryPublicationTests(NativeProtocolMixin, TestCase):
     def setUp(self):
         super().setUp()
@@ -179,7 +179,7 @@ class ServerFactoryPublicationTests(NativeProtocolMixin, TestCase):
             self.check()
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class PublicationSourceFenceTests(NativeProtocolMixin, TestCase):
     def setUp(self):
         super().setUp()

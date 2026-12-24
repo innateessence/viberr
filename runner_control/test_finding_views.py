@@ -103,7 +103,7 @@ class FindingViewTests(TestCase):
         self.assertContains(response, "data-finding-code><code>old path.py:3</code>")
         self.assertNotContains(response, "new path.py:3")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_names_redact_current_import_and_named_runner_credentials(self):
         import_secret = "current-import-material"
         runner_secret = "current-runner-material"
@@ -141,7 +141,7 @@ class FindingViewTests(TestCase):
             self.assertNotContains(response, import_secret)
             self.assertNotContains(response, runner_secret)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_project_names_redact_retained_material_independently_of_findings(self):
         secret = "historical-review-material"
         credential = ReviewClaimFixture.review_credential(
@@ -182,7 +182,7 @@ class FindingViewTests(TestCase):
         )
         self.assertNotContains(response, secret)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_unreadable_unselected_credential_withholds_project_display(self):
         credential = ReviewClaimFixture.review_credential(
             "Unused account", "github", "token", "unselected-credential-material"

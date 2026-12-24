@@ -8,7 +8,7 @@ imported issues. Launch checks enforce the pause even for an issue already
 claimed. The runner stops active issue work at its next source check.
 Manual tasks submitted through the Queue or the queue API can be claimed by an
 approved managed runner while monitoring is off. Fixes use private execution
-when **Open and maintain Vibearr pull requests** is off. A fix can open a PR in
+when **Open and maintain Viberr pull requests** is off. A fix can open a PR in
 Contribute when that switch is on, required checks pass and the runner has
 approved publication access. Humans merge PRs.
 
@@ -27,8 +27,8 @@ Discovery imports all issues for visibility. Execution permits new open issues
 from the repository owner ID by default. `permitted_author_ids` replaces that
 default with explicit GitHub user IDs. Public access and collaborator status
 never grant execution permission. Issue bodies and comments remain task data.
-Older open issues wait unless `backfill_issues` is explicitly enabled. `vibearr:hold` excludes work. Priority labels
-`vibearr:priority-high` and `vibearr:priority-low` map to high and low; otherwise
+Older open issues wait unless `backfill_issues` is explicitly enabled. `viberr:hold` excludes work. Priority labels
+`viberr:priority-high` and `viberr:priority-low` map to high and low; otherwise
 normal. Native claims consider high, normal, then low priority. Within each
 priority, verified PR follow-ups go first. Projects that have never had a native
 claim go ahead of those that have. The project with the oldest previous claim
@@ -46,16 +46,16 @@ items and results for existing legacy claims. New claims use the authored
 **Open pull request limit** defaults to one per project. It applies to automatic
 issue work and manual tasks claimed by the native runner. Queue shows when a
 task is waiting for room under that limit, and the runner can claim work from
-another project. Vibearr counts distinct PRs it opened for the repository,
+another project. Viberr counts distinct PRs it opened for the repository,
 including publications from another configuration of the same repository and
 PRs whose current status is unknown. An unbound project at a previously verified canonical URL counts
 the known publications for that URL while it waits for a verified repository ID.
 
 Once those source rules pass, a GitHub issue waits if it already has active work
-in Vibearr, has an assignee, or is labeled `in progress`, `in-progress`,
+in Viberr, has an assignee, or is labeled `in progress`, `in-progress`,
 `duplicate`, `question`, `design`, `needs design` or `needs-design`. An open PR
 that names the issue in its title or body also blocks selection, including drafts.
-Vibearr recognizes `#123`, `owner/repository#123` and GitHub issue links for the
+Viberr recognizes `#123`, `owner/repository#123` and GitHub issue links for the
 same repository. **History** records the issue number and reason for each such
 skip. Repeated observations of the same issue revision and reason share one
 entry. Issue edits, assignment changes and PR closure or edits can remove the
@@ -81,7 +81,7 @@ cross-repository, cyclic, and unmerged dependencies have visible waiting reasons
 Closing an issue or creating a PR never satisfies a dependency. The branch must
 be a valid branch ref, differ from the base branch, and avoid other work-item
 branches. Claim freezes branch identity; retry retains it. Fallbacks are
-`vibearr/issue-N` and `vibearr/manual-ID`.
+`viberr/issue-N` and `viberr/manual-ID`.
 
 ## Synchronization
 
@@ -157,12 +157,12 @@ either workflow.
 
 Each review item stores the PR number and numeric identities, the branch names
 and commit SHAs for both sides, and the draft flag. Multiple changes while
-waiting update the same queue item. Verified PRs published by Vibearr are
+waiting update the same queue item. Verified PRs published by Viberr are
 excluded. Drafting or closing a PR removes its pending review from the queue.
 
 The runner's selected GitHub issue-read credential needs **Contents** and
 **Pull requests** read access on the upstream repository for both sides of the
-private review. Vibearr reads the three-dot comparison between the pinned base
+private review. Viberr reads the three-dot comparison between the pinned base
 and head commits, checks the changed-file and patch line counts, and verifies
 UTF-8 source text against the Git blob SHA.
 A review accepts up to eight complete text patches, with limits of 96 KiB per
@@ -178,7 +178,7 @@ GitHub access. Reviews share the runner's schedule, usage reserves and single
 execution slot with coding tasks. A review-only project accepts review work
 through approved managed runner claims.
 
-Vibearr checks that the PR is still eligible and at the expected revision before
+Viberr checks that the PR is still eligible and at the expected revision before
 launch and before accepting the report. **History** shows each attempt, including
 findings, clean reviews, failures and cancellations. The complete report is saved
 privately against its original commits. The **Post reviews on GitHub** switch
@@ -287,13 +287,13 @@ keeps unresolved PRs counted. An attempt with only an unconfirmed branch push
 needs the existing publication reconciliation before retry.
 
 With **Monitored** and **Fix issues** on, the same checks also watch open,
-non-draft PRs that Vibearr delivered. A current GitHub Actions failure or a
+non-draft PRs that Viberr delivered. A current GitHub Actions failure or a
 trusted maintainer's formal request for changes can queue one new native attempt
 for that event, subject to the original and current repair limits. This applies
 to PRs from manual submissions too. Follow-ups use the original task and the
 last verified commit. Issue-linked follow-ups still require the original issue
 to be eligible and unchanged. A follow-up can proceed when its original PR
-fills the project limit. Other Vibearr PRs still count toward the limit, and
+fills the project limit. Other Viberr PRs still count toward the limit, and
 competing PRs can block work on the same issue.
 
 If the PR closes, becomes a draft, changes head or base, or the feedback is
@@ -361,7 +361,7 @@ use this durable snapshot. A provider response must match both the frozen source
 and the accepted current database revision; delayed older responses cannot undo
 newer synchronization or authorize stale work.
 
-The generated `vibearr/manual-` branch namespace is reserved for manual tasks.
+The generated `viberr/manual-` branch namespace is reserved for manual tasks.
 Collision checks include both explicit and inferred branches for every source;
 a conflicting imported directive cannot take a manual fallback or starve the
 remaining queue. Oversized dependency numerals become visible selection errors,
@@ -406,7 +406,7 @@ Projects start at authority version zero; accepted provider observations advance
 Set **Fork URL** to publish through an existing GitHub fork. The configured
 repository remains the upstream for issue discovery, checkout, base selection,
 open PR limits, and merge evidence. The publication credential needs upstream
-read access and fork push access. Vibearr pushes the task branch to the fork
+read access and fork push access. Viberr pushes the task branch to the fork
 and opens the PR in the upstream repository for human review and merge. A blank
 fork URL uses the configured repository for the task branch as well.
 

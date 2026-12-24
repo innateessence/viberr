@@ -9,9 +9,9 @@ from django.utils import timezone
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project
-from vibearr_executor.artifacts import pack
-from vibearr_runner import native_contract as contract
-from vibearr_runner.delivery import DeliveryReadUnavailable
+from viberr_executor.artifacts import pack
+from viberr_runner import native_contract as contract
+from viberr_runner.delivery import DeliveryReadUnavailable
 from work_queue.models import MergeEvidence, QueueItem
 from work_queue.services import claim_next, enqueue_item, import_issue
 from work_queue.test_selection import source_issue
@@ -27,7 +27,7 @@ from .test_support import approve_test_project, claim_hints
 from .test_factory_delivery import Provider, PublicationObservationMixin
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FollowupTests(PublicationObservationMixin, TestCase):
     def setUp(self):
         super().setUp()
@@ -508,7 +508,7 @@ class FollowupTests(PublicationObservationMixin, TestCase):
         self.assertFalse(MergeEvidence.objects.exists())
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class MixedCaseForkFollowupTests(PublicationObservationMixin, TestCase):
     fork_url = "https://github.com/Personal/Configured.git"
     fork_identity = {

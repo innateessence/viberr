@@ -36,7 +36,7 @@ account volumes, network or model execution:
 docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --pids-limit 64 --memory 512m --cpus 1 \
   --tmpfs /tmp:rw,nosuid,nodev,exec,size=128m --entrypoint python \
-  "$VIBEARR_WORKER_IMAGE_ID" -I -m vibearr_runner.native_conformance \
+  "$VIBERR_WORKER_IMAGE_ID" -I -m viberr_runner.native_conformance \
   --provider codex --version-probe
 ```
 

@@ -14,22 +14,22 @@ from credentials.forms import CredentialForm
 from credentials.models import Credential
 from projects.access import validate_approvals
 from runner_control.settings_models import RunnerSettings
-from vibearr_executor.client import Client
-from vibearr_executor.compact_profiles import profiles
-from vibearr_executor.contracts import canonical, digest
-from vibearr_executor.geminicli_task import UNAVAILABLE, invocation
-from vibearr_executor.private_review_task import REVIEW_PROMPT, ROLE
-from vibearr_runner.gates import GateEvaluator
-from vibearr_runner.geminicli_usage import parse_geminicli_usage
-from vibearr_runner.journal import Journal
-from vibearr_runner.native_geminicli import GeminiEvents
-from vibearr_runner.native_sessions import NativeBackendRegistry, NativeSessionError
-from vibearr_runner.review_contract import blob_sha, review_source
-from vibearr_runner.shared_dispatch import task_available, task_route
-from vibearr_runner.test_gates import CONFIG
-from vibearr_runner.test_geminicli_usage import OBSERVED, usage_payload
-from vibearr_runner.test_review_contract import review_bundle
-from vibearr_runner.test_subscription_gates import BoundUsage
+from viberr_executor.client import Client
+from viberr_executor.compact_profiles import profiles
+from viberr_executor.contracts import canonical, digest
+from viberr_executor.geminicli_task import UNAVAILABLE, invocation
+from viberr_executor.private_review_task import REVIEW_PROMPT, ROLE
+from viberr_runner.gates import GateEvaluator
+from viberr_runner.geminicli_usage import parse_geminicli_usage
+from viberr_runner.journal import Journal
+from viberr_runner.native_geminicli import GeminiEvents
+from viberr_runner.native_sessions import NativeBackendRegistry, NativeSessionError
+from viberr_runner.review_contract import blob_sha, review_source
+from viberr_runner.shared_dispatch import task_available, task_route
+from viberr_runner.test_gates import CONFIG
+from viberr_runner.test_geminicli_usage import OBSERVED, usage_payload
+from viberr_runner.test_review_contract import review_bundle
+from viberr_runner.test_subscription_gates import BoundUsage
 
 
 PROVIDER = "geminicli"
@@ -130,7 +130,7 @@ class GeminiCLIReviewContractTests(TestCase):
         run_id = "synthetic-private-review"
         proxy = "http://grant:" + "x" * 32 + "@10.0.0.2:3128"
         environment = {
-            "VIBEARR_FACTORY_ROLE": ROLE,
+            "VIBERR_FACTORY_ROLE": ROLE,
             "HTTP_PROXY": proxy,
             "HTTPS_PROXY": proxy,
             "http_proxy": proxy,
@@ -233,13 +233,13 @@ class GeminiCLIReviewContractTests(TestCase):
 
         installed, _ = profiles("sha256:" + "a" * 64, "b" * 64)
         reviewer = next(p for p in installed if p.profile_id == "factory-reviewer-code")
-        self.assertEqual(reviewer.argv[-1], "vibearr_executor.native_task")
+        self.assertEqual(reviewer.argv[-1], "viberr_executor.native_task")
         with TemporaryDirectory() as scratch:
             context = Path(scratch) / "context.json"
             context.write_bytes(canonical(review_context()))
             result = subprocess.run(
                 [sys.executable, "-m", reviewer.argv[-1]],
-                env={"VIBEARR_CONTEXT": str(context)},
+                env={"VIBERR_CONTEXT": str(context)},
                 capture_output=True,
                 timeout=10,
             )

@@ -5,12 +5,12 @@ import unittest
 
 
 @unittest.skipUnless(
-    os.environ.get("VIBEARR_COMPOSE_CONFIG"),
+    os.environ.get("VIBERR_COMPOSE_CONFIG"),
     "Rendered Compose facts are supplied by the Docker check harness",
 )
 class ComposeTests(unittest.TestCase):
     def configuration(self):
-        return json.loads(Path(os.environ["VIBEARR_COMPOSE_CONFIG"]).read_text())
+        return json.loads(Path(os.environ["VIBERR_COMPOSE_CONFIG"]).read_text())
 
     def test_default_stack_has_exactly_four_services(self):
         self.assertEqual(
@@ -50,19 +50,19 @@ class ComposeTests(unittest.TestCase):
 
     def test_runner_and_worker_use_distinct_actual_image_bindings(self):
         services = self.configuration()["services"]
-        self.assertIn("VIBEARR_RUNNER_IMAGE_ID", services["runner"]["environment"])
-        self.assertIn("VIBEARR_WORKER_IMAGE_ID", services["worker"]["environment"])
+        self.assertIn("VIBERR_RUNNER_IMAGE_ID", services["runner"]["environment"])
+        self.assertIn("VIBERR_WORKER_IMAGE_ID", services["worker"]["environment"])
         self.assertEqual(
-            services["runner"]["environment"]["VIBEARR_EXECUTOR_URL"],
+            services["runner"]["environment"]["VIBERR_EXECUTOR_URL"],
             "http://worker:8791",
         )
 
     def test_mediator_passes_explicit_private_controller_identity(self):
         environment = self.configuration()["services"]["runner"]["environment"]
-        self.assertEqual(environment["VIBEARR_RUNNER_STATE_DIR"], "/var/lib/vibearr")
+        self.assertEqual(environment["VIBERR_RUNNER_STATE_DIR"], "/var/lib/viberr")
         self.assertEqual(
-            environment["VIBEARR_RUNNER_API_TOKEN_FILE"],
-            "/run/vibearr/runner/api-token",
+            environment["VIBERR_RUNNER_API_TOKEN_FILE"],
+            "/run/viberr/runner/api-token",
         )
 
     def test_startup_does_not_depend_on_qualified_worker_or_running_mediation(self):
@@ -74,7 +74,7 @@ class ComposeTests(unittest.TestCase):
     def test_runner_journal_has_one_canonical_mount(self):
         mounts = self.configuration()["services"]["runner"]["volumes"]
         targets = {entry["target"]: entry["source"] for entry in mounts}
-        self.assertEqual(targets["/var/lib/vibearr"], "runner-data")
+        self.assertEqual(targets["/var/lib/viberr"], "runner-data")
         self.assertEqual(list(targets.values()).count("runner-data"), 1)
 
     def test_runner_and_database_use_declared_named_volumes(self):

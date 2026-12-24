@@ -1,10 +1,10 @@
-# Vibearr at a glance
+# Viberr at a glance
 
-Vibearr is a self-hosted \*arr app for autonomous development on GitHub.
-Add the repositories you care about, choose what Vibearr can do on each
+Viberr is a self-hosted \*arr app for autonomous development on GitHub.
+Add the repositories you care about, choose what Viberr can do on each
 one, and use spare capacity from Codex, Claude Code or OpenCode with an
 operator-provided Ollama server. Once the runtime and account are accepted,
-Vibearr can work independently within each project's configured permissions.
+Viberr can work independently within each project's configured permissions.
 **Humans decide whether to merge and perform every merge.**
 
 ## Three workflows per project
@@ -17,17 +17,17 @@ during active work. **Resume** keeps your workflow and publication choices.
 Manual submissions can be queued while monitoring is off. An approved managed
 runner claims manual work under the same project access and publication rules.
 
-| Mode | What Vibearr can do |
+| Mode | What Viberr can do |
 | --- | --- |
 | **Observe** | Discover candidates for enabled workflows without model calls or GitHub writes |
-| **Private** | Let approved runners fix issues, review PRs and analyze the project, and save results in Vibearr |
+| **Private** | Let approved runners fix issues, review PRs and analyze the project, and save results in Viberr |
 | **Contribute** | Run approved workflows and allow each explicitly enabled GitHub write through its approved publication connection |
 
 Select and confirm the allowed runners in **Projects**. The editor shows which
 accounts can receive source and where approved GitHub writes can go. A changed
 runner identity, model account, Ollama connection or GitHub source credential
 requires fresh confirmation. Private fixes need approved source access and
-supported checks. Enable **Open and maintain Vibearr pull requests** in Contribute to
+supported checks. Enable **Open and maintain Viberr pull requests** in Contribute to
 allow future fixes to open PRs through an approved publication connection.
 
 | Workflow | Watches | Produces |
@@ -38,25 +38,25 @@ allow future fixes to open PRs through an approved publication connection.
 
 ### 1. Fix issues
 
-Vibearr applies the project’s author, label and dependency rules before assessing
+Viberr applies the project’s author, label and dependency rules before assessing
 whether an issue has a clear fix. By default new issues from the repository owner
 are eligible for consideration, and older open issues require enabling backfill.
 Assignments, competing PRs, duplicates and unresolved design questions can hold
 work. See the reason in **History**.
 
-For a suitable issue, Vibearr implements the change, runs supported checks,
+For a suitable issue, Viberr implements the change, runs supported checks,
 and repairs failures within configured limits. Open **History** and choose a
 **Fixed privately** attempt to see its candidate commit, trusted checks and
-retained redacted diff. Private fixes stay in Vibearr and do not add to
+retained redacted diff. Private fixes stay in Viberr and do not add to
 Dashboard's GitHub contribution counts. GitHub delivery
 requires passing checks, publication access and room under the open PR limit,
-which defaults to one. Vibearr can push to an authorized fork and open the PR
+which defaults to one. Viberr can push to an authorized fork and open the PR
 upstream. Independent work can continue while a human reviews the PR.
 [Issue selection and delivery](github-work-selection.md).
 
 ### 2. Review PRs
 
-Vibearr reviews existing and newly opened PRs, including contributions from forks.
+Viberr reviews existing and newly opened PRs, including contributions from forks.
 Drafts become eligible when marked ready. If several commits arrive while a
 review is waiting, it reviews the latest revision. Private reviews use GitHub
 read access and an isolated reviewer with tools disabled.
@@ -76,7 +76,7 @@ History keeps the full private report and shows the posting outcome.
 
 ### 3. Analyze project
 
-Select **Python 3.12 unittest** under **Checks** to scan a project. Vibearr
+Select **Python 3.12 unittest** under **Checks** to scan a project. Viberr
 can queue one scan per project per UTC day. Each scan samples Python application
 files at a pinned base-branch commit and saves the result privately in **History**.
 **Findings** shows current reports with pinned code citations and verification
@@ -94,17 +94,17 @@ a filed issue goes through ordinary discovery and selection before it can be
 picked up for a fix. [Private analysis](runner-settings.md#private-project-analysis),
 [GitHub issue filing](runner-settings.md#optional-github-issue-filing).
 
-## A night with Vibearr
+## A night with Viberr
 
 Suppose you maintain a Python music server and follow a community player.
 
 - **Music server** has all three workflows enabled and opts into **File
   verified issues on GitHub**. The isolated check reproduces a division-by-zero
-  error in the calculation for an empty playlist. Vibearr files the issue
+  error in the calculation for an empty playlist. Viberr files the issue
   and, after it passes ordinary issue selection, opens a linked PR with a fix
   and regression test. With **Post reviews on GitHub** enabled, it also flags
   a separate playback regression in a contributor’s PR.
-- **Community player** has only private PR reviews enabled. Vibearr reviews
+- **Community player** has only private PR reviews enabled. Viberr reviews
   six PRs and saves one finding without notifying the player’s contributors.
 
 ## Check work in Projects
@@ -112,7 +112,7 @@ Suppose you maintain a Python music server and follow a community player.
 Use **Search projects** to find a project by name or repository. Combine it
 with **Workflow** and **State** to narrow the list. The workflow filter includes
 paused projects with that workflow configured. Filter for attention to find
-current failures, held work, uncertain posting outcomes, outstanding Vibearr PRs
+current failures, held work, uncertain posting outcomes, outstanding Viberr PRs
 or active findings. The waiting filter shows projects with work waiting for a
 runner or an eligibility check. The reason describes the affected work. Other
 workflows or projects may still run.

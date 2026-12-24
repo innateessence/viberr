@@ -75,7 +75,7 @@ class ReviewHistoryTests(TestCase):
     def detail(self, run):
         return self.client.get(reverse("runner_plan_detail", args=[run.pk]))
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_history_shows_the_frozen_review_connection_and_model(self):
         from credentials.models import Credential
 
@@ -247,7 +247,7 @@ class ReviewHistoryTests(TestCase):
             self.assertContains(response, f"<code>{revision[key]}</code>", html=True)
         self.assertContains(response, "https://github.com/example/project/pull/17")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_review_detail_renders_only_escaped_report_and_protected_identity(self):
         credential = ReviewClaimFixture.review_credential(
             "Read account", "github", "token", "retained-review-secret"

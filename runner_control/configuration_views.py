@@ -8,7 +8,7 @@ from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
-from vibearr_runner.policy import PolicyError
+from viberr_runner.policy import PolicyError
 from credentials.connection_scopes import ollama_model_choices
 from projects.models import ProjectMode
 

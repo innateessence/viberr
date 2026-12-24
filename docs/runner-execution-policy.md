@@ -1,6 +1,6 @@
 # Native execution policy
 
-Vibearr dispatches only into a registered, authenticated, qualified
+Viberr dispatches only into a registered, authenticated, qualified
 `compact-worker-v1` runtime. The app controls frozen configuration, ownership and
 grants; the trusted runner controls native dispatch and publication; the worker
 enforces the task boundary. Host execution and runtime Docker-daemon control are
@@ -56,7 +56,7 @@ within the raw file bounds. Place the cited calculation near the end of the
 larger input to check that the provider received the complete sample. Confirm
 that the installed check succeeds on the control input and reproduces the exact
 failure twice at the pinned calculation. With **File verified issues on
-GitHub** off, confirm that each scan records private results in Vibearr and
+GitHub** off, confirm that each scan records private results in Viberr and
 leaves GitHub issues, reviews and refs unchanged. Qualify optional filing
 separately on a designated test repository. The trusted runner handles filing
 after a successful scan, using its selected publication credential. The worker
@@ -72,7 +72,7 @@ Dependency artifacts are run-bound, and protected tool changes cannot replace
 the checks that evaluate them. Publication requires the complete current factory
 chain, original terminal receipts and exact source/export verification.
 
-Choose **Checks** in Projects. **Vibearr** runs the eight checks for this repository,
+Choose **Checks** in Projects. **Viberr** runs the eight checks for this repository,
 including the disposable PostgreSQL checks. **Python 3.12 unittest** runs the
 project's `tests/test*.py` suite with the repository root and `src/` on the import
 path. It requires a suite that runs on the Python standard library. Tests that
@@ -83,4 +83,4 @@ installation. A project without a supported recipe can still be monitored.
 Use PR delivery. Every PR requires a human merge, and automatic deployment remains
 disabled. Configuration changes do not qualify a worker, provider or account.
 See [architecture](architecture.md), [factory routing](factory-routing.md),
-[native conformance](native-factory-conformance.md), and [release acceptance](vibearr-mvp.md).
+[native conformance](native-factory-conformance.md), and [release acceptance](viberr-mvp.md).

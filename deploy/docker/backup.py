@@ -22,7 +22,7 @@ from .backup_files import (
 )
 
 
-ROOT = Path("/var/lib/vibearr-backups")
+ROOT = Path("/var/lib/viberr-backups")
 RUNTIME = "compact-worker-v1"
 
 
@@ -32,7 +32,7 @@ def backup_volumes(manifest):
         or manifest.get("runtime") != RUNTIME
         or manifest.get("state_volumes") != list(VOLUMES)
     ):
-        raise ValueError("Vibearr backup state-volume mapping is invalid.")
+        raise ValueError("Viberr backup state-volume mapping is invalid.")
     return VOLUMES
 
 
@@ -58,8 +58,8 @@ def connection(root):
     os.environ.update(
         PGHOST="postgres",
         PGPORT="5432",
-        PGUSER=os.environ.get("VIBEARR_POSTGRES_USER", "vibearr"),
-        PGDATABASE=os.environ.get("VIBEARR_POSTGRES_DB", "vibearr"),
+        PGUSER=os.environ.get("VIBERR_POSTGRES_USER", "viberr"),
+        PGDATABASE=os.environ.get("VIBERR_POSTGRES_DB", "viberr"),
         PGPASSWORD=password,
         PGCONNECT_TIMEOUT="10",
         PGOPTIONS="-c timezone=UTC -c extra_float_digits=3 -c statement_timeout=3600000",

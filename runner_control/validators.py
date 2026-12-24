@@ -85,7 +85,7 @@ def validate_json_text(value):
 
 
 def validate_execution_policy(value):
-    from vibearr_runner.policy import ExecutionPolicy, PolicyError
+    from viberr_runner.policy import ExecutionPolicy, PolicyError
 
     try:
         ExecutionPolicy.from_data(value)
@@ -142,7 +142,7 @@ def validate_overrides(value):
 def validate_backend_model(backend, model):
     if not model:
         return
-    from vibearr_runner.opencode_connection import valid_backend_model, valid_model
+    from viberr_runner.opencode_connection import valid_backend_model, valid_model
 
     if valid_backend_model(backend, model):
         return

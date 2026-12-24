@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 
-from vibearr_runner.browser_receipts import validate_binding
+from viberr_runner.browser_receipts import validate_binding
 
 
 def main():

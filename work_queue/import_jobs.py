@@ -159,7 +159,7 @@ def run_import(job):
                 close_old_connections()
                 if not renew_import(job):
                     return
-                Path("/tmp/vibearr-scheduler-heartbeat").write_text(str(time.time()))
+                Path("/tmp/viberr-scheduler-heartbeat").write_text(str(time.time()))
         finally:
             close_old_connections()
 

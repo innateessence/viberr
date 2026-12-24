@@ -32,7 +32,7 @@ from .services import (
 from .test_selection import selected_project, source_issue, source_repository
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class FollowupQueueTests(TestCase):
     def setUp(self):
         self.project = selected_project()
@@ -114,7 +114,7 @@ class FollowupQueueTests(TestCase):
             source_snapshot=item.source_snapshot,
         )
 
-    @override_settings(VIBEARR_API_TOKEN="test")
+    @override_settings(VIBERR_API_TOKEN="test")
     def test_manual_item_followup_is_reserved_for_automated_native_claims(self):
         item, run, candidate = self.delivered()
         self.observe(run, candidate)
@@ -185,7 +185,7 @@ class FollowupQueueTests(TestCase):
         self.assertContains(response, "Changes requested")
         self.assertNotContains(response, candidate["event"]["digest"])
 
-    @override_settings(VIBEARR_API_TOKEN="test")
+    @override_settings(VIBERR_API_TOKEN="test")
     def test_enqueue_rejects_followup_metadata(self):
         response = self.client.post(
             reverse("api_enqueue"),

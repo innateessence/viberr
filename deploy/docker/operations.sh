@@ -4,14 +4,14 @@ cd "$(dirname "$0")/../.."
 action=${1:-}
 identity=${2:-}
 case "$action" in backup|restore-files|restore-database|restore-bootstrap|browser) ;; *) echo 'Choose backup, restore-files UUID, restore-database UUID, restore-bootstrap UUID, or browser.' >&2; exit 2 ;; esac
-backup_image=${VIBEARR_BACKUP_IMAGE:-vibearr-backup:local}
-export BUILDX_CONFIG=${BUILDX_CONFIG:-/tmp/vibearr-operations-buildx}
+backup_image=${VIBERR_BACKUP_IMAGE:-viberr-backup:local}
+export BUILDX_CONFIG=${BUILDX_CONFIG:-/tmp/viberr-operations-buildx}
 docker build --file deploy/docker/Backup.Dockerfile --tag "$backup_image" . >&2
 facts_text=$(docker compose config --format json | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python3.12 "$backup_image" -I -c '
 import json,sys
 config=json.load(sys.stdin)
 app=config["services"]["app"]
-values=[config["name"], app["environment"]["VIBEARR_POSTGRES_DB"], app["environment"]["VIBEARR_POSTGRES_USER"], config["networks"]["database"]["name"], app["image"], app["environment"]["VIBEARR_RUNNER_NAME"], config["networks"]["app-egress"]["name"]]
+values=[config["name"], app["environment"]["VIBERR_POSTGRES_DB"], app["environment"]["VIBERR_POSTGRES_USER"], config["networks"]["database"]["name"], app["image"], app["environment"]["VIBERR_RUNNER_NAME"], config["networks"]["app-egress"]["name"]]
 if set(config["services"]) != {"app","postgres","runner","worker"}:
     raise ValueError("Compact operations require exactly four runtime services")
 values += [config["volumes"][name]["name"] for name in ("application-secrets", "database-secrets", "runner-secrets", "runner-data", "runner-logins", "worker-secrets", "worker-control", "postgres-data")]
@@ -25,10 +25,10 @@ mapfile -t facts <<< "$facts_text"
 project=${facts[0]}
 [[ $project =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || exit 2
 volumes=(application-secrets database-secrets runner-secrets runner-data runner-logins worker-secrets worker-control)
-backup_volume=${VIBEARR_BACKUP_VOLUME:-${project}_backup-data}
-source_volume=${VIBEARR_RESTORE_BACKUP_VOLUME:-$backup_volume}
+backup_volume=${VIBERR_BACKUP_VOLUME:-${project}_backup-data}
+source_volume=${VIBERR_RESTORE_BACKUP_VOLUME:-$backup_volume}
 limits=(--rm --read-only --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add FOWNER --security-opt no-new-privileges:true --user 0:0 --memory 1g --memory-swap 1g --pids-limit 64 --cpus 1 --tmpfs "/tmp:rw,nosuid,nodev,size=64m" --tmpfs "/var/lib/postgresql/data:rw,nosuid,nodev,noexec,size=1m")
-environment=(-e "VIBEARR_POSTGRES_DB=${facts[1]}" -e "VIBEARR_POSTGRES_USER=${facts[2]}")
+environment=(-e "VIBERR_POSTGRES_DB=${facts[1]}" -e "VIBERR_POSTGRES_USER=${facts[2]}")
 case "$action" in
   backup)
     [[ $identity == --quiesced ]] || { echo 'Stop app, runner and worker, then supply backup --quiesced.' >&2; exit 2; }
@@ -38,7 +38,7 @@ case "$action" in
     done <<< "$running"
     docker volume create "$backup_volume" >/dev/null
     docker run "${limits[@]}" --network none --volume "$backup_volume:/backups" --entrypoint python3.12 "$backup_image" -I -c 'import os; os.chmod("/backups",0o700)'
-    mounts=(--volume "$backup_volume:/var/lib/vibearr-backups")
+    mounts=(--volume "$backup_volume:/var/lib/viberr-backups")
     for index in "${!volumes[@]}"; do
       mounts+=(--volume "${facts[index+7]}:/snapshot/${volumes[index]}:ro")
     done
@@ -69,14 +69,14 @@ case "$action" in
     [[ -z $existing ]] || { echo 'Retire restored worker authority before starting its container.' >&2; exit 1; }
     docker run "${limits[@]}" --network none --volume "${facts[12]}:/restore/worker-secrets" --volume "${facts[13]}:/restore/worker-control" --entrypoint python3.12 "$backup_image" -I -m deploy.docker.worker_recovery "$identity"
     docker run --rm --network none --read-only --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add CHOWN --security-opt no-new-privileges:true --user 0:0 --memory 128m --pids-limit 16 --cpus 1 --volume "${facts[9]}:/restore/runner-secrets:ro" --volume "${facts[10]}:/restore/runner-data" --entrypoint python3.12 "$backup_image" -I -m deploy.docker.runner_recovery "$identity"
-    docker run --rm --network "${facts[3]}" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 512m --pids-limit 64 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,size=64m "${environment[@]}" -e VIBEARR_POSTGRES_HOST=postgres --volume "${facts[7]}:/run/vibearr/application:ro" --volume "${facts[8]}:/run/vibearr/database:ro" --volume "${facts[9]}:/run/vibearr/runner" --volume "${facts[10]}:/var/lib/vibearr" --entrypoint python "${facts[4]}" -m deploy.docker.entrypoint python manage.py docker_bootstrap_runner "${facts[5]}" --restored-backup "$identity"
+    docker run --rm --network "${facts[3]}" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 512m --pids-limit 64 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,size=64m "${environment[@]}" -e VIBERR_POSTGRES_HOST=postgres --volume "${facts[7]}:/run/viberr/application:ro" --volume "${facts[8]}:/run/viberr/database:ro" --volume "${facts[9]}:/run/viberr/runner" --volume "${facts[10]}:/var/lib/viberr" --entrypoint python "${facts[4]}" -m deploy.docker.entrypoint python manage.py docker_bootstrap_runner "${facts[5]}" --restored-backup "$identity"
     ;;
   browser)
-    browser_image=${VIBEARR_BROWSER_IMAGE:-vibearr-browser:local}
+    browser_image=${VIBERR_BROWSER_IMAGE:-viberr-browser:local}
     artifact_volume=${project}_browser-artifacts
     disposable=0
-    if [[ ${VIBEARR_DISPOSABLE_ACCEPTANCE:-0} == 1 ]]; then
-      if [[ ! $project =~ ^vibearr-check-[a-z0-9-]+$ || ${facts[6]} != "${project}_app-egress" ]]; then
+    if [[ ${VIBERR_DISPOSABLE_ACCEPTANCE:-0} == 1 ]]; then
+      if [[ ! $project =~ ^viberr-check-[a-z0-9-]+$ || ${facts[6]} != "${project}_app-egress" ]]; then
         echo 'Browser write checks require the disposable check project and its own app-egress network.' >&2
         exit 2
       fi
@@ -85,6 +85,6 @@ case "$action" in
     docker build --file deploy/docker/Browser.Dockerfile --tag "$browser_image" . >&2
     docker volume create "$artifact_volume" >/dev/null
     docker run "${limits[@]}" --network none --volume "$artifact_volume:/artifacts" --entrypoint python3.12 "$backup_image" -I -c 'import os; os.chown("/artifacts",10001,10001); os.chmod("/artifacts",0o700)'
-    docker run --rm --network "${facts[6]}" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 1g --pids-limit 128 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m --volume "$artifact_volume:/artifacts" -e "VIBEARR_BROWSER_SOURCE_BINDING=${VIBEARR_BROWSER_SOURCE_BINDING:-}" -e "VIBEARR_DISPOSABLE_ACCEPTANCE=$disposable" "$browser_image"
+    docker run --rm --network "${facts[6]}" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 1g --pids-limit 128 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m --volume "$artifact_volume:/artifacts" -e "VIBERR_BROWSER_SOURCE_BINDING=${VIBERR_BROWSER_SOURCE_BINDING:-}" -e "VIBERR_DISPOSABLE_ACCEPTANCE=$disposable" "$browser_image"
     ;;
 esac

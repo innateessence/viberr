@@ -23,7 +23,7 @@ NO_RUNNER_WAIT = "Native work is waiting for an enabled runner."
 PROJECT_ACCESS_WAIT = "Confirm the runner, account and source access in Projects."
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class WaitReasonsUITests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -290,7 +290,7 @@ class WaitReasonsUITests(TestCase):
             source=QueueItem.Source.GITHUB,
             issue_number=1,
             issue_state=QueueItem.IssueState.OPEN,
-            issue_labels=["vibearr:hold"],
+            issue_labels=["viberr:hold"],
         )
         limited = Project.objects.create(
             name="Limited project",

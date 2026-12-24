@@ -29,6 +29,7 @@ from runner_control.services import (
 from work_queue.models import IssueDecision, MergeEvidence, QueueItem
 from work_queue.services import (
     ISSUE_AUTHOR_NOT_PERMITTED,
+    ISSUE_HOLD_LABELS,
     REVIEW_WAIT_REASON,
     REVIEW_WITHDRAWN,
     analysis_wait_reason,
@@ -196,7 +197,10 @@ def overview_projects():
                 .values("pk")[:1]
             ),
             issue_on_hold=Exists(
-                issues.filter(issue_labels__contains=["vibearr:hold"])
+                issues.filter(
+                    Q(issue_labels__contains=[ISSUE_HOLD_LABELS[0]])
+                    | Q(issue_labels__contains=[ISSUE_HOLD_LABELS[1]])
+                )
             ),
             failed_work=Exists(items.filter(status=QueueItem.Status.FAILED)),
             uncertain_post=Subquery(

@@ -9,8 +9,8 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import Credential
 from projects.models import Project
-from vibearr_runner.delivery import DeliveryError
-from vibearr_runner.merge_github import MergeGitHub, MergeRepair, MergeWait
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.merge_github import MergeGitHub, MergeRepair, MergeWait
 
 from .models import RunEvidence
 from .services import RunConflict

@@ -2,10 +2,10 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 
 from credentials.redaction import redact_run_payload
-from vibearr_runner import factory_contract as contract
-from vibearr_runner import native_contract as native
-from vibearr_runner.factory_roles import validate_issue_intake
-from vibearr_runner.native_sessions import NativeSessionError
+from viberr_runner import factory_contract as contract
+from viberr_runner import native_contract as native
+from viberr_runner.factory_roles import validate_issue_intake
+from viberr_runner.native_sessions import NativeSessionError
 
 from .factory_models import FactoryArtifact
 from .factory_native import intake_only

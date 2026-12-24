@@ -19,7 +19,7 @@ from work_queue.services import (
 from .models import Project, ProjectMode, ValidationChecks
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ProjectAccessFormTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -154,7 +154,7 @@ class ProjectAccessFormTests(TestCase):
         self.assertEqual(review["model"], "gpt-5.4-mini")
         self.assertEqual(profile["source_name"], self.reader.name)
         self.assertEqual(profile["publication_name"], self.writer.name)
-        self.assertEqual(summary["writes"], ["Open and maintain Vibearr pull requests"])
+        self.assertEqual(summary["writes"], ["Open and maintain Viberr pull requests"])
         for secret in (
             "synthetic-import-secret",
             "synthetic-reader-secret",

@@ -24,7 +24,7 @@ from .access import approved_recipients, runner_choices
 from .models import Project, ProjectMode, ValidationChecks
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class ProjectOverviewTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -173,7 +173,7 @@ class ProjectOverviewTests(TestCase):
         self.assertRedirects(response, "/queue/?q=music&status=queued&theme=dark")
         self.assertNotIn("private-input", response["Location"])
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_redacts_search_and_complete_pull_urls(self):
         credential = Credential(name="Saved GitHub access", kind=Credential.Kind.TOKEN)
         credential.set_secret("pull/36")
@@ -194,7 +194,7 @@ class ProjectOverviewTests(TestCase):
         self.assertEqual(row.outstanding_pulls, [])
         self.assertNotContains(response, "pull/36")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_corrupt_unused_credential_does_not_expose_other_unused_material(self):
         credential = Credential(name="Unused access", kind=Credential.Kind.TOKEN)
         credential.set_secret("unused-reference")
@@ -216,7 +216,7 @@ class ProjectOverviewTests(TestCase):
         self.assertEqual(row.base_branch, "Branch unavailable")
         self.assertNotContains(response, "unused-reference")
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_corrupt_credential_may_be_the_material_in_the_repository_slug(self):
         credential = Credential(name="Unused access", kind=Credential.Kind.TOKEN)
         credential.set_secret("corrupt-reference")
@@ -539,7 +539,7 @@ class ProjectOverviewTests(TestCase):
             source=QueueItem.Source.GITHUB,
             title="Private issue",
             issue_state=QueueItem.IssueState.OPEN,
-            issue_labels=["vibearr:hold"],
+            issue_labels=["viberr:hold"],
         )
         _, rows = self.rows(view="waiting")
         self.assertEqual(list(rows), [held.pk, scan.pk])
@@ -628,7 +628,7 @@ class ProjectOverviewTests(TestCase):
         _, rows = self.rows(view="waiting")
         self.assertNotIn(project.pk, rows)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_daily_analysis_wait_uses_the_current_queue_reason(self):
         reader = self.enable_read_only_runner()
         project = self.project(
@@ -670,7 +670,7 @@ class ProjectOverviewTests(TestCase):
         _, rows = self.rows(view="waiting")
         self.assertIn("model and GitHub read access", rows[project.pk].wait_reason)
 
-    @override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_queued_review_waits_on_revoked_reader_or_disabled_review_workflow(self):
         reader = self.enable_read_only_runner()
         project = review_project(fix_issues=True, mode=ProjectMode.PRIVATE)

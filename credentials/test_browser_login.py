@@ -26,11 +26,11 @@ from runner_control.test_support import (
     approve_test_project,
     provision_test_profile,
 )
-from vibearr_executor.contracts import Conflict
-from vibearr_executor.managed_login import remove_login, save_login
-from vibearr_executor.test_browser_login import CODEX_TEST_ID, LoginFixture, USER_CODE
-from vibearr_runner.compact_connections import MediationClient
-from vibearr_runner.login_protocol import LIFETIME, authorization_key
+from viberr_executor.contracts import Conflict
+from viberr_executor.managed_login import remove_login, save_login
+from viberr_executor.test_browser_login import CODEX_TEST_ID, LoginFixture, USER_CODE
+from viberr_runner.compact_connections import MediationClient
+from viberr_runner.login_protocol import LIFETIME, authorization_key
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item
 from projects.models import Project
@@ -54,11 +54,11 @@ class BrowserLoginFixture:
         token_file.write_text(self.runner_token)
         token_file.chmod(0o600)
         self.enterContext(
-            patch.dict("os.environ", {"VIBEARR_RUNNER_NAME": self.runner.name})
+            patch.dict("os.environ", {"VIBERR_RUNNER_NAME": self.runner.name})
         )
         self.enterContext(patch("credentials.browser_login.TOKEN_FILE", token_file))
         self.use_service_token_owner(token_file)
-        self.enterContext(patch("vibearr_runner.browser_login.os.chown"))
+        self.enterContext(patch("viberr_runner.browser_login.os.chown"))
         self.fixture = None
         self.addCleanup(self.stop_runner)
         self.start_runner()
@@ -71,7 +71,7 @@ class BrowserLoginFixture:
         import os
         from types import SimpleNamespace
 
-        from vibearr_executor import control_token
+        from viberr_executor import control_token
 
         if os.geteuid() in {0, 10001}:
             return
@@ -188,7 +188,7 @@ class BrowserLoginFixture:
         return path
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class BrowserLoginTests(BrowserLoginFixture, TestCase):
 
     def test_duplicate_sign_in_points_to_original_without_saving_second_login(self):
@@ -684,7 +684,7 @@ class BrowserLoginTests(BrowserLoginFixture, TestCase):
         )
 
 
-@override_settings(VIBEARR_CREDENTIAL_KEY=TEST_KEY)
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class BrowserLoginConcurrencyTests(BrowserLoginFixture, TransactionTestCase):
     def test_simultaneous_reconnects_share_one_login_attempt(self):
         credential = self.connection()
