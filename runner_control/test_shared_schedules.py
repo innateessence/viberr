@@ -66,7 +66,7 @@ class SharedScheduleViewsTests(TestCase):
         data = form_data(RunnerSettings.objects.get(pk=1), schedule="")
         response = self.client.post(reverse("coding_runner_edit", args=[1]), data)
         self.assertFormError(
-            response, "runner_form", "schedule", "This field is required."
+            response.context["runner_form"], "schedule", "This field is required."
         )
         self.assertEqual(RunnerSettings.objects.get(pk=1).schedule_id, 1)
 
