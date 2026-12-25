@@ -6,14 +6,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import UUID
 
-from viberr_executor.contracts import Conflict, identifier, sha256
-
 from .client import APIError, AuthenticationError, Client, InvalidResponse
-from .connection_retention import (
-    CONNECTION_BATCH,
-    CONNECTION_COUNTS,
-    CONNECTION_REASONS,
-)
 from .journal import Journal, JournalError
 from datetime import UTC, datetime
 
@@ -170,6 +163,14 @@ class Maintenance:
     def connection_cleanup(self, state):
         if self.mediation is None:
             return
+        from viberr_executor.contracts import Conflict, identifier, sha256
+
+        from .connection_retention import (
+            CONNECTION_BATCH,
+            CONNECTION_COUNTS,
+            CONNECTION_REASONS,
+        )
+
         counters = state.setdefault(
             "maintenance", {"removed": 0, "missing": 0, "busy": 0}
         )
