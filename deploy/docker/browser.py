@@ -334,6 +334,50 @@ async def check_configuration(page, name, folder, *, disposable):
     await expect(row).to_contain_text("24h before reset · 0% target")
     await screenshot("token-budgets")
     await check_schedule_ranges(page, name)
+    captures.extend(await capture_diagnostics(page, name, folder))
+    return captures
+
+
+async def capture_diagnostics(page, name, folder):
+    captures = []
+    for route, heading in [("/system/", "Health"), ("/activity/", "Activity")]:
+        await page.goto(BASE + route, wait_until="networkidle")
+        await expect(
+            page.get_by_role("heading", name=heading, exact=True)
+        ).to_be_visible()
+        await expect(
+            page.get_by_role("region", name="Worker and connection health")
+        ).to_be_visible()
+        await expect(
+            page.get_by_role("region", name="Scheduler progress")
+        ).to_be_visible()
+        if heading == "Health":
+            eligibility = await page.get_by_role(
+                "region", name="Current runner eligibility"
+            ).bounding_box()
+            scheduler = await page.get_by_role(
+                "region", name="Scheduler progress"
+            ).bounding_box()
+            worker = await page.get_by_role(
+                "region", name="Worker and connection health"
+            ).bounding_box()
+            assert (
+                eligibility is not None and scheduler is not None and worker is not None
+            )
+            assert eligibility["x"] == scheduler["x"]
+            assert eligibility["y"] < scheduler["y"]
+            if name == "mobile":
+                assert worker["x"] == scheduler["x"] and worker["y"] > scheduler["y"]
+            else:
+                assert worker["x"] > scheduler["x"] and worker["y"] < scheduler["y"]
+        assert await page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+        path = folder / f"{heading.lower()}-{name}.png"
+        await page.screenshot(path=str(path), full_page=True)
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
     return captures
 
 

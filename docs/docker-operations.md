@@ -106,7 +106,17 @@ and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 | GitHub sync is skipped or fails | In **Queue**, read the last sync result. Verify **Monitored**, the workflow switches and the import connection in **Settings**. Use **Connections → Test connection** to check repository metadata. Check repository permissions and retry after any displayed provider backoff. [GitHub setup](connections.md#github) |
 | Work is queued and waiting | Follow the wait link from **Queue**. Check processing controls, schedule, project access and required model rows, then check **Activity** for allowance and **Health** for current worker evidence. [Runner settings](runner-settings.md) |
 | Provider cannot connect | Check the selected subscription's **Manage** page or test the installed model list on the saved Ollama connection. Check that the runner has preflight access and the worker has recent qualification. [Connections](connections.md) |
+| Connection capacity is near the limit or full | In **Health**, check the observation and cleanup times. Check runner maintenance logs and completion acknowledgements. Keep pending connection records and replay receipts in place. [Runner recovery](runner-recovery.md) |
+| Connection recovery is blocked | Reconcile the original worker operation and verify any subscription login return before releasing its fence. After a worker restart, check its current boot qualification. [Runner recovery](runner-recovery.md) |
+| Worker qualification is unavailable or required | Check `docker compose ps` and `docker compose logs --tail=100 worker runner`. Follow the current boot qualification procedure before allowing dispatch. [Qualification and readiness](#qualification-and-readiness) |
+| Scheduler progress is retrying, stale or unknown | Check `docker compose logs --tail=100 app postgres` and database readiness. Compare each workload’s last progress and completion time. A recent idle observation means the workload is responsive and waiting. |
 | Interrupted attempt or uncertain GitHub publication | Open the saved attempt from **Activity** or **History** and reconcile the original operation before retrying. [Runner recovery](runner-recovery.md) |
+
+**Health** and **Activity** show the most recent saved observations. Capacity is
+near its limit at 90% used. A runner observation becomes stale after the longer
+of three minutes or three configured polling intervals. Reports can age during
+an active attempt. Watch the attempt and its heartbeat in **Activity** while
+it runs.
 
 Use **System → Logs** for redacted application events such as discovery
 failures. Runner process output is available separately through Docker.

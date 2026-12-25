@@ -1,0 +1,89 @@
+<section class="panel plan-section" aria-labelledby="runner-health">
+  <h2 id="runner-health">Worker and connection health</h2>
+  {% if show_storage %}<p class="field-hint">Live execution requires Docker worker qualification for the current boot and acceptance of the selected provider, connection and model.</p>{% endif %}
+  {% for health in health_reports %}
+  <article class="health-runner">
+    <h3>{{ health.runner.name }}</h3>
+    {% if health.presentation_error %}
+      <p role="status">{{ health.presentation_error }}</p>
+      <p><a href="{{ operator_guide }}">Check the runner report and credentials</a></p>
+    {% else %}
+    <dl class="health-list">
+      {% if show_storage %}
+      <div>
+        <dt>Worker storage</dt>
+        <dd>
+          <strong>{% if health.stale %}Stale{% elif health.report.free_bytes != None %}{{ health.report.free_bytes|filesizeformat }} free{% else %}Unknown{% endif %}</strong>
+          <span>Observed {% include "runner_control/_health_time.html" with stamp=health.received_at %}</span>
+          {% if health.stale %}
+            <a href="{{ operator_guide }}">Check runner readiness and eligible storage</a>
+          {% endif %}
+        </dd>
+      </div>
+      {% endif %}
+      {% if health.report.blocking_reason %}
+      <div>
+        <dt>Runner hold</dt>
+        <dd>
+          <strong>{% if health.stale %}Stale{% else %}Blocked{% endif %}</strong>
+          <span>{{ health.report.blocking_reason }}</span>
+          <span>Observed {% include "runner_control/_health_time.html" with stamp=health.received_at %}</span>
+          <a href="{{ operator_guide }}">Check the reported runner hold</a>
+        </dd>
+      </div>
+      {% endif %}
+      {% with connection=health.connections %}
+      <div>
+        <dt>Connection capacity</dt>
+        <dd>
+          <strong>{{ connection.status }}</strong>
+          {% if connection.used != None and connection.limit %}<span>{{ connection.used }} of {{ connection.limit }} records used</span>{% endif %}
+          {% if connection.observed_at %}<span>Observed {% include "runner_control/_health_time.html" with stamp=connection.observed_at %}</span>{% endif %}
+          {% if connection.cleanup_hold %}<span>{{ connection.cleanup_hold }}</span>{% endif %}
+          {% if connection.status == "Full" or connection.status == "Near capacity" %}
+            <a href="{{ operator_guide }}">Check retention acknowledgements and cleanup</a>
+          {% elif connection.status == "Stale" or connection.status == "Unknown" %}
+            <a href="{{ operator_guide }}">Check runner reporting</a>
+          {% endif %}
+        </dd>
+      </div>
+      <div>
+        <dt>Connection recovery</dt>
+        <dd>
+          <strong>{% if connection.status == "Stale" %}Stale{% elif connection.status == "Unknown" %}Unknown{% elif connection.hold or connection.unresolved %}Blocked{% else %}Clear{% endif %}</strong>
+          {% if connection.hold or connection.unresolved %}
+            {% if connection.hold %}<span>{{ connection.hold }}</span>{% endif %}
+            <a href="{{ operator_guide }}">Reconcile the original operation and subscription login</a>
+          {% endif %}
+        </dd>
+      </div>
+      {% if show_storage %}
+      <div>
+        <dt>Last connection cleanup</dt>
+        <dd>
+          {% if connection.cleanup_at %}<strong>{% include "runner_control/_health_time.html" with stamp=connection.cleanup_at %}</strong>{% else %}<strong>No removal reported</strong>{% endif %}
+          {% if connection.removed != None %}<span>{{ connection.removed }} removed during the latest pass</span>{% endif %}
+        </dd>
+      </div>
+      {% endif %}
+      {% endwith %}
+      <div>
+        <dt>Worker boot qualification</dt>
+        <dd>
+          <strong>{{ health.qualification.status }}</strong>
+          {% if health.qualification.observed_at %}<span>Observed {% include "runner_control/_health_time.html" with stamp=health.qualification.observed_at %}</span>{% endif %}
+          {% if health.qualification.status != "Qualified" %}
+            <a href="{{ operator_guide }}">Check the worker and qualify its current boot</a>
+          {% endif %}
+        </dd>
+      </div>
+    </dl>
+    {% endif %}
+  </article>
+  {% empty %}
+    <p>No storage report received. Free space and worker health are unknown.</p>
+    <p><a href="{{ operator_guide }}">Check runner and worker reporting</a></p>
+  {% endfor %}
+  {% if health_reports_truncated %}<p>Showing the 20 most recent runner reports.</p>{% endif %}
+  {% if not show_storage %}<p><a href="{% url 'runner_system' %}#runner-health">Open Health for storage and cleanup details</a></p>{% endif %}
+</section>

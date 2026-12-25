@@ -508,6 +508,38 @@ class OperatorPresentationTests(TestCase):
             self.client.get(reverse("runner_plan_detail", args=[self.run.pk]))
         )
 
+    def test_health_api_validates_optional_worker_qualification(self):
+        report = {
+            "free_bytes": 2000000000,
+            "minimum_free_bytes": 1000000000,
+            "removed": 0,
+            "missing": 0,
+            "busy": 0,
+            "blocking_reason": "",
+            "worker_qualification": "qualified",
+            "connection_recovery_reason": "Verify original login for previous-global-selection",
+            "worker_qualification_checked_at": 1800000000,
+        }
+        url = reverse("runner_health")
+        self.assertEqual(
+            self.client.post(url, report, content_type="application/json").status_code,
+            200,
+        )
+        self.health.refresh_from_db()
+        self.assertEqual(self.health.report["worker_qualification"], "qualified")
+        self.assertEqual(
+            self.health.report["connection_recovery_reason"],
+            "Verify original login for [redacted]",
+        )
+        for invalid in (
+            {"worker_qualification": "credential detail"},
+            {"worker_qualification_checked_at": True},
+        ):
+            response = self.client.post(
+                url, {**report, **invalid}, content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 400)
+
     def test_health_api_redacts_selected_and_machine_secrets_before_storage(self):
         from .test_support import CONTROLLER_SECRET
 
