@@ -1,8 +1,8 @@
 # Viberr project plan
 
-**Start with item 3, worker restart recovery.** Eleven implementation MRs cover
+Eleven implementation MRs cover
 review items 2–11 and the worker memory setting (item 15). The table gives the
-suggested build order. Items 12–14 remain separate live checks.
+merge prerequisites. Items 12–14 remain separate live checks.
 
 - [Hardening work](#hardening-work) covers the current engineering scope.
 - [GeminiCLI pilot](#geminicli-pilot) remains blocked on provider evidence.
@@ -25,16 +25,16 @@ when opened and record any blocker or merge commit in the same row.
 | Item | Change | Branch | Needs | Status |
 | --- | --- | --- | --- | --- |
 | 3 | [Recover after a worker restart](#worker-restart-recovery) | `fix/03-worker-recovery` | — | In review [#225](https://github.com/innateessence/viberr/pull/225) |
-| 2 | [Retire finished connection records](#connection-retention) | `fix/02-connection-retention` | 3 | Planned |
+| 2 | [Retire finished connection records](#connection-retention) | `fix/02-connection-retention` | 3 | In review [#232](https://github.com/innateessence/viberr/pull/232) |
 | 15 | [Make worker memory configurable](#worker-memory-limit) | `feat/15-worker-memory` | — | Merged [#224](https://github.com/innateessence/viberr/pull/224) ([84e48f5](https://github.com/innateessence/viberr/commit/84e48f539d5dbe43ce2a155c15154755bff8f8d6)) |
 | 4 | [Upgrade Django](#django-upgrade) | `upgrade/04-django-lts` | — | In review [#226](https://github.com/innateessence/viberr/pull/226) |
-| 8 | [Keep the UI available during scheduler failures](#scheduler-resilience) | `fix/08-scheduler-resilience` | 4 | Planned |
-| 11 | [Explain blocked work in Health](#health-and-diagnostics) | `feat/11-health-diagnostics` | 2, 3, 8 | Planned |
-| 9 | [Separate dependency sets](#dependency-cleanup) | `build/09-dependency-sets` | 4 | Planned |
-| 10 | [Automate update proposals and alerts](#dependency-maintenance) | `ci/10-dependency-updates` | 9 | Planned |
-| 7 | [Bound logging overhead](#logging-performance) | `perf/07-system-logs` | 8 | Planned |
-| 5 | [Simplify queue decisions](#queue-service-refactoring) | `refactor/05-queue-decisions` | 4 | Planned |
-| 6 | [Separate runner lifecycle phases](#runner-lifecycle-refactoring) | `refactor/06-runner-lifecycle` | 2, 3 | Planned |
+| 8 | [Keep the UI available during scheduler failures](#scheduler-resilience) | `fix/08-scheduler-resilience` | 4 | In review [#228](https://github.com/innateessence/viberr/pull/228) |
+| 11 | [Explain blocked work in Health](#health-and-diagnostics) | `feat/11-health-diagnostics` | 2, 3, 8 | In review [#234](https://github.com/innateessence/viberr/pull/234) |
+| 9 | [Separate dependency sets](#dependency-cleanup) | `build/09-dependency-sets` | 4 | In review [#227](https://github.com/innateessence/viberr/pull/227) |
+| 10 | [Automate update proposals and alerts](#dependency-maintenance) | `ci/10-dependency-updates` | 9 | In review [#230](https://github.com/innateessence/viberr/pull/230) |
+| 7 | [Bound logging overhead](#logging-performance) | `perf/07-system-logs` | 8 | In review [#231](https://github.com/innateessence/viberr/pull/231) |
+| 5 | [Simplify queue decisions](#queue-service-refactoring) | `refactor/05-queue-decisions` | 4 | In review [#229](https://github.com/innateessence/viberr/pull/229) |
+| 6 | [Separate runner lifecycle phases](#runner-lifecycle-refactoring) | `refactor/06-runner-lifecycle` | 2, 3 | In review [#233](https://github.com/innateessence/viberr/pull/233) |
 
 Fix recovery before retiring records so an interrupted task keeps its evidence.
 Upgrade Django against the current dependency layout before separating dependencies.
@@ -44,10 +44,10 @@ until the behavior they must preserve is covered by regression tests.
 ### How to deliver each MR
 
 1. The lead checks prerequisites and assigns **one GPT 6.2 Sol subagent**
-   (`gpt-6.2-sol`) to implement that item on its branch from current `main`.
-   Give it the item, relevant files, acceptance tests and [repository rules](../AGENTS.md).
-   Independent items can proceed in separate isolated checkouts. Schedule
-   overlapping changes one at a time.
+   (`gpt-6.2-sol`) per item. Give it the item, relevant files, acceptance tests
+   and [repository rules](../AGENTS.md). Work in parallel in separate isolated
+   checkouts. Branch from current `main` for independent work. For dependent
+   work, target the prerequisite branch so the diff covers just one item.
 2. The Sol subagent reproduces the bug or records current behavior, adds tests,
    implements the change and updates affected operator docs. Include migrations
    for model changes. Report the commit, changed behavior, test results, skips,
@@ -55,10 +55,11 @@ until the behavior they must preserve is covered by regression tests.
 3. The lead reviews the diff against the item's acceptance criteria, checks
    failure paths and verifies the exact commit. Return corrections to the same
    subagent in the same MR. Keep unrelated changes out. A human reviews and merges.
-4. Confirm prerequisite merges on GitHub before starting dependent work.
-   Include status updates in the item MR and record prior merges in the next
-   MR. Keep test evidence in the MR. Move finished work into the
-   [history](#completed-work) when the batch closes.
+4. Before merging a dependent MR, confirm all prerequisites have merged into
+   `main`. Retarget the MR to `main`, reconcile its changes and verify the new
+   diff and checks. For example, item 11 targets item 2 and also needs item 8.
+   Keep test evidence in the MR and record the merge commit here. Move finished
+   work into the [history](#completed-work) when the batch closes.
 
 Follow [Docker validation](docker-operations.md#development-and-ci). Start with
 focused tests such as `bash test.sh work_queue.test_concurrency`, then run
