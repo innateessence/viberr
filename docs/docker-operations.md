@@ -366,6 +366,9 @@ candidate revision; none is a status-only alias. Repository protections and
 workflow producer identities are separate trusted configuration and must not be
 bypassed. No check starts paid agents or enables processing.
 
+See [Dependency maintenance](dependency-maintenance.md) for proposal review and
+security alert triage.
+
 ## Drain, backup and upgrade
 
 ### Upgrade from Django 4.1 to 5.2 LTS
