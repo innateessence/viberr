@@ -258,6 +258,39 @@ Task UID 1000 and candidate app UID 10003 can reach only scoped mediation ports
 The agent can access its own selected subscription credentials. See the
 [runtime contract](architecture.md).
 
+### Change the worker memory ceiling
+
+`VIBERR_WORKER_MEMORY_LIMIT` sets the worker container memory ceiling. An unset
+setting uses `8g` (8 GiB). Compose sets the memory and combined memory/swap limits
+to the same size, which prevents swap use. The app and runner use the same value
+when constructing and verifying registered worker profiles.
+
+For an authorized change to 32 GiB, verify that the Docker host has enough RAM
+for the worker, other services and at least 1 GiB of additional available memory
+before the pressure probe. For nested Docker, also check available capacity in
+the parent cgroup because the worker's host memory reading omits that restriction.
+Drain the controller and wait for active runs to
+finish using the drain commands below. Set `VIBERR_WORKER_MEMORY_LIMIT=32g` in the
+installation's untracked `.env`. With the registered image IDs selected, run
+`docker compose up -d --wait app worker runner` to apply the setting across those
+containers. Compare the Docker inspection limits and worker cgroup values.
+
+```sh
+docker inspect "$(docker compose ps -q worker)" --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}'
+docker compose exec -T worker cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max
+```
+
+At 32 GiB, Docker reports `34359738368` for both limits and the cgroup reports
+`34359738368` and `0`. Requalify the new boot and roles while still drained.
+Review saved execution policies before resuming, since their explicit memory
+limits remain in force. A stricter policy blocks work when the worker cannot
+enforce it. New policies default to the configured ceiling. Follow the account
+and model acceptance procedure before resuming processing.
+
+For rollback, remove the override and repeat the drain, recreate and qualification
+procedure. At 8 GiB, Docker reports `8589934592` for both limits and the cgroup
+reports `8589934592` and `0`.
+
 ## Development and CI
 
 ```sh
@@ -272,6 +305,12 @@ clear deployment credential environment, use random loopback web ports, and
 remove only their own containers/volumes on exit. They do not start paid agents
 or modify the live stack. Logs and public evidence are exported to a fresh
 `/tmp/viberr-check-*-reports` directory; `VIBERR_CHECK_OUTPUT` overrides it.
+
+Disposable checks ignore the installation's worker memory setting. They verify
+the unset 8 GiB default and a 32 GiB override through rendered Compose, Docker
+inspection and cgroup reads without applying memory pressure. Qualification jobs
+then use a dedicated 4 GiB ceiling for model-free OOM testing. The worker checks
+available host memory before starting the pressure probe.
 
 The full run covers application/portable tests, formatting/types, migration drift,
 actual boundary/restart qualification, all eight trusted candidate checks, browser

@@ -1,11 +1,11 @@
 """Immutable CLI and validation recipes installed in the dedicated worker."""
 
-from .contracts import Limits, Profile
+from .contracts import Profile
 from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
+from .worker_resources import worker_limits
 
 
 VERSIONS = {"codex": "0.169.0", "claude": "2.1.118", "opencode": "1.19.5"}
-LIMITS = Limits(2, 4096, 128, 2048)
 MODEL_HOSTS = (
     "chatgpt.com",
     "auth.openai.com",
@@ -24,7 +24,7 @@ def profiles(image, requirements_digest):
         image,
         "agent",
         ARGV,
-        LIMITS,
+        worker_limits(),
         MODEL_HOSTS,
         "VIBERR_NATIVE_CONNECTION",
         image,

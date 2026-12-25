@@ -3,13 +3,22 @@
 import hashlib
 import ipaddress
 import json
+import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
 class PolicyError(ValueError):
     pass
+
+
+def default_memory_mb() -> int:
+    if "VIBERR_WORKER_MEMORY_LIMIT" not in os.environ:
+        return 8192
+    from viberr_executor.worker_resources import worker_limits
+
+    return worker_limits().memory_mb
 
 
 @dataclass(frozen=True)
@@ -30,7 +39,7 @@ class ExecutionPolicy:
         "files.pythonhosted.org",
     )
     cpu_limit: int = 2
-    memory_mb: int = 4096
+    memory_mb: int = field(default_factory=default_memory_mb)
     pids_limit: int = 128
     workspace_mb: int = 2048
     repair_limit: int = 2

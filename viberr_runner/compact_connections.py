@@ -46,6 +46,7 @@ from viberr_executor.managed_login import (
 from viberr_executor.ollama_relay import external_endpoint
 from viberr_executor.runtime import durable
 from viberr_executor.worker import task_pids
+from viberr_executor.worker_resources import MEMORY_SETTING
 from .browser_login import BrowserLogin
 from .bootstrap_files import private_json
 from .environment import getenv
@@ -990,6 +991,26 @@ def prepare_state_directory(state):
         os.close(descriptor)
 
 
+def controller_environment(state, token_path, profile_path):
+    names = {
+        "PATH",
+        "VIBERR_URL",
+        "VIBERR_RUNNER_STATE_DIR",
+        "VIBERR_RUNNER_API_TOKEN_FILE",
+        "VIBERR_EXECUTOR_URL",
+        "VIBERR_EXECUTOR_TOKEN_FILE",
+        "VIBERR_RUNTIME_PROTOCOL",
+        MEMORY_SETTING,
+    }
+    return {
+        **{key: value for key, value in os.environ.items() if key in names},
+        "HOME": str(state),
+        "VIBERR_MEDIATION_URL": "http://127.0.0.1:8792",
+        "VIBERR_MEDIATION_CONTROLLER_TOKEN_FILE": str(token_path),
+        "VIBERR_VALIDATION_PROFILE_FILE": str(profile_path),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -1082,26 +1103,10 @@ def main():
         relay.denied = denied
         for service in (server, proxy, relay):
             threading.Thread(target=service.serve_forever, daemon=True).start()
-        names = {
-            "PATH",
-            "VIBERR_URL",
-            "VIBERR_RUNNER_STATE_DIR",
-            "VIBERR_RUNNER_API_TOKEN_FILE",
-            "VIBERR_EXECUTOR_URL",
-            "VIBERR_EXECUTOR_TOKEN_FILE",
-            "VIBERR_RUNTIME_PROTOCOL",
-        }
-        environment = {key: value for key, value in os.environ.items() if key in names}
-        environment.update(
-            HOME=str(state),
-            VIBERR_MEDIATION_URL="http://127.0.0.1:8792",
-            VIBERR_MEDIATION_CONTROLLER_TOKEN_FILE=str(token_path),
-            VIBERR_VALIDATION_PROFILE_FILE=str(profile_path),
-        )
         controller = subprocess.Popen(
             ["python", "-I", "-m", "viberr_runner"],
             cwd="/opt/executor",
-            env=environment,
+            env=controller_environment(state, token_path, profile_path),
             preexec_fn=_controller_identity,
             start_new_session=True,
         )

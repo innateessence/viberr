@@ -31,8 +31,9 @@ from viberr_runner.policy import ExecutionPolicy, default_execution_policy
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.artifacts import pack, result_manifest
-    from viberr_executor.contracts import Limits, Profile
+    from viberr_executor.contracts import Profile
     from viberr_executor.integrated_profiles import ARGV, VERSIONS
+    from viberr_executor.worker_resources import worker_limits
     from viberr_runner.native_cli import NativeCLIAdapter
 
 
@@ -91,7 +92,7 @@ class RecordedExecutor:
                 self.image,
                 "agent",
                 ARGV,
-                Limits(2, 4096, 128, 2048),
+                worker_limits(),
                 ("chatgpt.com",),
                 "VIBERR_NATIVE_CONNECTION",
                 self.image,

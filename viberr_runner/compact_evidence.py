@@ -141,6 +141,7 @@ def validate_document(name, document, source, worker, images, containers=None):
 
 def boundary_proof(boundary, authority):
     from viberr_executor.compact_profiles import REQUIRED_BOUNDARY_CHECKS
+    from viberr_executor.worker_resources import ceilings_match, worker_limits
 
     if (
         boundary["kind"] != "actual-worker-boundary"
@@ -158,6 +159,10 @@ def boundary_proof(boundary, authority):
     for key in ("binding_digest", "instance_id", "worker_boot", "image_digest"):
         if boundary[key] != authority[key]:
             raise ValueError("Worker boundary has stale identity or image provenance.")
+    if not ceilings_match(boundary["resources"], worker_limits()):
+        raise ValueError(
+            "Worker boundary resource observations differ from the configured ceilings."
+        )
     if not HEX.fullmatch(boundary["restart_receipt"]) or not boundary["receipts"]:
         raise ValueError("Worker boundary lacks actual restart or execution receipts.")
     for receipt in boundary["receipts"]:
@@ -169,8 +174,9 @@ def boundary_proof(boundary, authority):
 
 def fixed_probe(record, worker, case, *, reconciled=False):
     from viberr_executor.contracts import Manifest, Profile
-    from viberr_executor.integrated_profiles import LIMITS, MODEL_HOSTS
+    from viberr_executor.integrated_profiles import MODEL_HOSTS
     from viberr_executor.slot_qualification import ARGV
+    from viberr_executor.worker_resources import worker_limits
 
     profile = Profile(
         "worker-qualification",
@@ -178,7 +184,7 @@ def fixed_probe(record, worker, case, *, reconciled=False):
         worker["image_digest"],
         "agent",
         ARGV,
-        LIMITS,
+        worker_limits(),
         MODEL_HOSTS,
         "",
         worker["image_digest"],
@@ -300,6 +306,8 @@ def validate_payload(name, payload, source, worker, images, containers=None):
         if artifact_manifest(artifact) != provenance["artifact"]:
             raise ValueError
     elif name == "resource_limits":
+        from viberr_executor.worker_resources import ceilings_match, worker_limits
+
         boundary = payload["boundary"]
         resources = boundary["resources"]
         if (
@@ -307,10 +315,7 @@ def validate_payload(name, payload, source, worker, images, containers=None):
             or not boundary["receipts"]
         ):
             raise ValueError
-        if (
-            int(resources["memory_max"]) != 4096 * 1024**2
-            or int(resources["pids_max"]) != 128
-        ):
+        if not ceilings_match(resources, worker_limits()):
             raise ValueError
         if resources["oom_kill_after"] <= resources["oom_kill_before"]:
             raise ValueError
@@ -800,8 +805,9 @@ def validate_browser(payload, source, worker):
     import tempfile
     from pathlib import Path
     from viberr_executor.artifacts import unpack
-    from viberr_executor.contracts import Limits, Manifest
+    from viberr_executor.contracts import Manifest
     from viberr_executor.local_services import browser_profile
+    from viberr_executor.worker_resources import worker_limits
     from .browser_receipts import validate_worker_report
 
     report = payload["report"]
@@ -830,7 +836,7 @@ def validate_browser(payload, source, worker):
     } != {worker["image_digest"]}:
         raise ValueError
     manifest, result = protected_operation(payload["operation"], worker)
-    expected = browser_profile(worker["image_digest"], Limits(2, 4096, 128, 2048))
+    expected = browser_profile(worker["image_digest"], worker_limits())
     Manifest.parse_archived(manifest, expected, result["started_at"])
     if (
         manifest["source_digest"] != binding["source_digest"]

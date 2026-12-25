@@ -24,9 +24,9 @@ when opened and record any blocker or merge commit in the same row.
 
 | Item | Change | Branch | Needs | Status |
 | --- | --- | --- | --- | --- |
-| 3 | [Recover after a worker restart](#worker-restart-recovery) | `fix/03-worker-recovery` | — | Planned |
+| 3 | [Recover after a worker restart](#worker-restart-recovery) | `fix/03-worker-recovery` | — | In review [#225](https://github.com/innateessence/viberr/pull/225) |
 | 2 | [Retire finished connection records](#connection-retention) | `fix/02-connection-retention` | 3 | Planned |
-| 15 | [Make worker memory configurable](#worker-memory-limit) | `feat/15-worker-memory` | — | In review [#224](https://github.com/innateessence/viberr/pull/224) |
+| 15 | [Make worker memory configurable](#worker-memory-limit) | `feat/15-worker-memory` | — | Merged [#224](https://github.com/innateessence/viberr/pull/224) ([84e48f5](https://github.com/innateessence/viberr/commit/84e48f539d5dbe43ce2a155c15154755bff8f8d6)) |
 | 4 | [Upgrade Django](#django-upgrade) | `upgrade/04-django-lts` | — | Planned |
 | 8 | [Keep the UI available during scheduler failures](#scheduler-resilience) | `fix/08-scheduler-resilience` | 4 | Planned |
 | 11 | [Explain blocked work in Health](#health-and-diagnostics) | `feat/11-health-diagnostics` | 2, 3, 8 | Planned |

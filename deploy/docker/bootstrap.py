@@ -10,6 +10,7 @@ import stat
 import sys
 import time
 
+from viberr_executor.worker_resources import worker_limits
 from .environment import load
 from .initialize import (
     ROOT,
@@ -83,6 +84,7 @@ def initialize(root=ROOT, existing_database=Path("/var/lib/existing-postgres")):
 
 
 def main():
+    worker_limits()
     if os.getuid() == 0:
         initialize()
         os.setgroups([10001])

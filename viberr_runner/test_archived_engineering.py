@@ -10,8 +10,9 @@ from .compact_evidence import digest, validate_payload
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.contracts import Profile
-    from viberr_executor.integrated_profiles import LIMITS, MODEL_HOSTS
+    from viberr_executor.integrated_profiles import MODEL_HOSTS
     from viberr_executor.slot_qualification import ARGV
+    from viberr_executor.worker_resources import worker_limits
 
 
 @unittest.skipUnless(
@@ -28,13 +29,14 @@ class ArchivedRestartProofTests(unittest.TestCase):
             "image_digest": "sha256:" + "a" * 64,
         }
         identity = {**self.worker, "worker_boot": str(uuid4())}
+        limits = worker_limits()
         profile = Profile(
             "worker-qualification",
             1,
             self.worker["image_digest"],
             "agent",
             ARGV,
-            LIMITS,
+            limits,
             MODEL_HOSTS,
             "",
             self.worker["image_digest"],
@@ -55,7 +57,7 @@ class ArchivedRestartProofTests(unittest.TestCase):
                 "source_digest": "c" * 64,
                 "context_digest": digest({"case": "wait"}),
                 "phase": "agent",
-                "limits": asdict(LIMITS),
+                "limits": asdict(limits),
                 "deadline": (self.ended + timedelta(seconds=180)).isoformat(),
                 "network_hosts": list(MODEL_HOSTS),
             },

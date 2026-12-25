@@ -33,6 +33,7 @@ services:
       VIBERR_POSTGRES_HOST: postgres
       VIBERR_POSTGRES_PORT: "5432"
       VIBERR_RUNTIME_PROTOCOL: compact-worker-v1
+      VIBERR_WORKER_MEMORY_LIMIT: "${VIBERR_WORKER_MEMORY_LIMIT-8g}"
       VIBERR_RUNNER_NAME: "${VIBERR_RUNNER_NAME:-docker-runner}"
     ports: ["${VIBERR_BIND:-127.0.0.1}:${PORT:-7777}:8000"]
     volumes:
@@ -95,6 +96,7 @@ services:
       VIBERR_RUNNER_API_TOKEN_FILE: /run/viberr/runner/api-token
       VIBERR_RUNNER_IMAGE_ID: "${VIBERR_RUNNER_IMAGE_ID:-}"
       VIBERR_WORKER_IMAGE_ID: "${VIBERR_WORKER_IMAGE_ID:-}"
+      VIBERR_WORKER_MEMORY_LIMIT: "${VIBERR_WORKER_MEMORY_LIMIT-8g}"
       VIBERR_RUNTIME_PROTOCOL: compact-worker-v1
       VIBERR_EXECUTOR_URL: http://worker:8791
       VIBERR_EXECUTOR_TOKEN_FILE: /run/viberr/worker/control-token
@@ -127,8 +129,8 @@ services:
     image: "${VIBERR_WORKER_IMAGE:-viberr-worker:local}"
     user: "0:0"
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETUID, SETGID, SETPCAP, NET_ADMIN]
-    mem_limit: 4096m
-    memswap_limit: 4096m
+    mem_limit: "${VIBERR_WORKER_MEMORY_LIMIT-8g}"
+    memswap_limit: "${VIBERR_WORKER_MEMORY_LIMIT-8g}"
     cpus: 2
     tmpfs:
       - "/work:rw,nosuid,nodev,exec,size=2048m,uid=1000,gid=1000,mode=0700"
@@ -141,6 +143,7 @@ services:
       - "/browser-services:rw,nosuid,nodev,exec,size=128m,mode=0711"
     environment:
       VIBERR_WORKER_IMAGE_ID: "${VIBERR_WORKER_IMAGE_ID:-}"
+      VIBERR_WORKER_MEMORY_LIMIT: "${VIBERR_WORKER_MEMORY_LIMIT-8g}"
       VIBERR_RUNTIME_PROTOCOL: compact-worker-v1
       VIBERR_EXECUTOR_TOKEN_FILE: /run/viberr/worker/control-token
       VIBERR_MEDIATION_URL: http://runner:8792

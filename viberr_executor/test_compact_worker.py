@@ -27,6 +27,7 @@ from .runtime import durable
 from .slot_http import SlotServer
 from .slots import SlotRuntime
 from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
+from .worker_resources import MIB
 from viberr_runner.native_cli import NativeCLIAdapter
 from viberr_runner.native_sessions import NativeSessionError
 from viberr_runner.policy import ExecutionPolicy, default_execution_policy
@@ -77,11 +78,18 @@ class CompactWorkerTests(unittest.TestCase):
             "schema_version": 1,
             "runtime": RUNTIME,
             "worker_boot": self.runtime.boot,
+            "instance_id": self.runtime.instance,
+            "image_digest": self.profile.image,
             "binding_digest": self.runtime.execution_identity()["binding_digest"],
             "passed": True,
             "checks": sorted(REQUIRED_BOUNDARY_CHECKS),
             "restart_receipt": "metadata-fixture",
             "receipts": ["metadata-fixture"],
+            "resources": {
+                "memory_max": str(self.profile.limits.memory_mb * MIB),
+                "memory_swap_max": "0",
+                "pids_max": str(self.profile.limits.pids),
+            },
         }
         durable(self.root / "compact-qualification.json", canonical(value))
         return value
@@ -111,6 +119,17 @@ class CompactWorkerTests(unittest.TestCase):
         report["checks"].remove("production-network-denial")
         durable(self.root / "compact-qualification.json", canonical(report))
         self.assertFalse(self.runtime.capabilities()["qualified"])
+
+    def test_stale_memory_proof_cannot_qualify_current_worker(self):
+        report = self.report()
+        report["resources"]["memory_max"] = str(3072 * MIB)
+        durable(self.root / "compact-qualification.json", canonical(report))
+        self.assertFalse(self.runtime.capabilities()["qualified"])
+
+    def test_task_manifest_cannot_raise_worker_memory(self):
+        self.manifest["limits"]["memory_mb"] += 1024
+        with self.assertRaises(Rejected):
+            self.runtime.prepare(self.manifest)
 
     def test_capabilities_publish_actual_validation_profile(self):
         capability = self.runtime.capabilities()
