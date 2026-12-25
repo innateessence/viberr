@@ -139,7 +139,7 @@ class MaintenanceTests(unittest.TestCase):
             self.state["budgets"][self.run_id]["pending_model"], "preserve"
         )
 
-    @unittest.skipUnless(HAS_EXECUTOR, "Connection mediation requires the executor SDK.")
+    @unittest.skipUnless(HAS_EXECUTOR, "Requires the executor SDK.")
     def test_maintenance_retires_only_confirmed_unprotected_runs_and_reports_progress(
         self,
     ):
@@ -188,7 +188,7 @@ class MaintenanceTests(unittest.TestCase):
             "POST", "/api/v1/runner/health/", counters
         )
 
-    @unittest.skipUnless(HAS_EXECUTOR, "Connection mediation requires the executor SDK.")
+    @unittest.skipUnless(HAS_EXECUTOR, "Requires the executor SDK.")
     def test_unlisted_connection_receipt_cannot_advance_or_compact(self):
         self.maintenance.mediation = Mock()
         self.maintenance.mediation.request.return_value = {
@@ -201,7 +201,7 @@ class MaintenanceTests(unittest.TestCase):
         self.maintenance.mediation.request.assert_called_once()
         self.assertNotIn("connection_retention_cursor", self.state)
 
-    @unittest.skipUnless(HAS_EXECUTOR, "Connection mediation requires the executor SDK.")
+    @unittest.skipUnless(HAS_EXECUTOR, "Requires the executor SDK.")
     def test_occupied_work_can_continue_when_cleanup_cannot_verify_acknowledgement(
         self,
     ):
