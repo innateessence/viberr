@@ -151,6 +151,7 @@ class Controller:
         lifecycle_factory=Lifecycle,
         maintenance=None,
         completed=None,
+        connection_maintenance=None,
     ):
         self.client = client
         self.journal = journal
@@ -160,6 +161,7 @@ class Controller:
             backends if backends is not None else BackendRegistry(queue_client=client)
         )
         self.maintenance, self.completed = maintenance, completed
+        self.connection_maintenance = connection_maintenance
         self.lifecycle_factory = lifecycle_factory
         self.state: dict[str, Any] = {}
 
@@ -699,10 +701,13 @@ class Controller:
         lifecycle = self.lifecycle_factory(
             self.client, self.journal, self.checkpoint, stop=self.stop
         )
-        if self.pending_preflight(state):
+        pending_preflight = self.pending_preflight(state)
+        local = state.get("run")
+        if self.connection_maintenance and (pending_preflight or local):
+            self.connection_maintenance(state)
+        if pending_preflight:
             self.settle_shared_preflight(state, configuration, lifecycle)
             return "preflight_pending"
-        local = state.get("run")
         if local:
             if local["run"]["state"] == "completed":
                 self.publish_review_feedback(local, configuration)

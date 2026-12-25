@@ -334,6 +334,12 @@ bypassed. No check starts paid agents or enables processing.
 
 ## Drain, backup and upgrade
 
+Connection journal compaction creates replay receipts in the private runner
+volume. Keep the complete runner volume in backups. For a rollback to a runner
+image predating connection compaction, use the matching quiescent backup and
+recovery procedure. Earlier images do not read these receipts. Reconcile any
+operations after the backup before allowing dispatch.
+
 ### Upgrade an installation created before the Viberr rename
 
 Use the previous release and its existing environment to drain the controller,
