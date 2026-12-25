@@ -1,6 +1,5 @@
 """PostgreSQL-backed issue import jobs shared by UI and scheduler."""
 
-import logging
 import threading
 from datetime import timedelta
 from uuid import uuid4
@@ -14,6 +13,8 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings, Credential
 from projects.models import Project
+from system_logs.events import Event, log_event
+
 from .models import ImportJob
 from .tasks import (
     import_auto_issues,
@@ -22,8 +23,6 @@ from .tasks import (
     sync_ready,
 )
 
-
-logger = logging.getLogger(__name__)
 LEASE_SECONDS = 120
 RETRY_SECONDS = 60
 IMPORT_FAILURE = "Issue import failed."
@@ -184,7 +183,7 @@ def run_import(job, *, progress=None):
             if finish_import(job, {"error": IMPORT_FAILURE}, failed=True):
                 job.refresh_from_db(fields=["sync_attempt_at"])
                 recover_import(job, timezone.now(), delay=RETRY_SECONDS)
-                logger.warning("Issue import failed; retry queued.", exc_info=False)
+                log_event(Event.IMPORT_RETRY_QUEUED)
     finally:
         stopped.set()
         thread.join(timeout=5)
