@@ -1,16 +1,18 @@
 import subprocess
 import sys
+from importlib.util import find_spec
 
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-from viberr_executor import SLOT_PROTOCOL_VERSION, SLOT_QUALIFICATION_VERSION
-from viberr_executor.client import ExecutorUnavailable
 
 from .worker_health import WorkerHealth
 
 
 class WorkerHealthTests(TestCase):
+    @skipUnless(
+        find_spec("viberr_executor") is not None, "Executor SDK is not installed"
+    )
     @patch.dict(
         "os.environ",
         {
@@ -23,6 +25,9 @@ class WorkerHealthTests(TestCase):
     def test_observations_distinguish_unqualified_and_unreachable_worker(
         self, client, read_token
     ):
+        from viberr_executor import SLOT_PROTOCOL_VERSION, SLOT_QUALIFICATION_VERSION
+        from viberr_executor.client import ExecutorUnavailable
+
         capabilities = client.return_value.capabilities
         capabilities.return_value = {
             "schema_version": 1,
