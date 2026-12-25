@@ -301,8 +301,7 @@ class CompactConnections:
                 and receipt["state"] == "exited"
                 and receipt["resources_terminated"] is True
                 and all(
-                    receipt[key] == value
-                    for key, value in original_manifest.items()
+                    receipt[key] == value for key, value in original_manifest.items()
                 )
             ):
                 return True, ""
