@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -15,8 +18,8 @@ class WorkerHealthTests(TestCase):
             "VIBERR_EXECUTOR_TOKEN_FILE": "/private/token",
         },
     )
-    @patch("viberr_runner.worker_health.read_control_token")
-    @patch("viberr_runner.worker_health.Client")
+    @patch("viberr_executor.control_token.read_control_token")
+    @patch("viberr_executor.client.Client")
     def test_observations_distinguish_unqualified_and_unreachable_worker(
         self, client, read_token
     ):
@@ -41,3 +44,31 @@ class WorkerHealthTests(TestCase):
         self.assertEqual(WorkerHealth()()["worker_qualification"], "unqualified")
         capabilities.side_effect = ExecutorUnavailable("internal details")
         self.assertEqual(WorkerHealth()()["worker_qualification"], "unavailable")
+
+    def test_runner_works_without_optional_executor_package(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import os
+import sys
+sys.modules["viberr_executor"] = None
+from viberr_runner.__main__ import main
+from viberr_runner.worker_health import WorkerHealth
+
+os.environ.pop("VIBERR_EXECUTOR_URL", None)
+assert WorkerHealth()() == {}
+os.environ["VIBERR_EXECUTOR_URL"] = "http://worker:8791"
+assert WorkerHealth()()["worker_qualification"] == "unavailable"
+
+sys.argv = ["viberr_runner", "--help"]
+main()
+""",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Recoverable native queue supervisor", result.stdout)

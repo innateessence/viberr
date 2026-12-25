@@ -1,10 +1,6 @@
 import os
 import time
 
-from viberr_executor import SLOT_PROTOCOL_VERSION, SLOT_QUALIFICATION_VERSION
-from viberr_executor.client import Client, ExecutorUnavailable
-from viberr_executor.control_token import read_control_token
-
 
 WORKER_QUALIFICATION = ("qualified", "unqualified", "unavailable")
 
@@ -29,6 +25,18 @@ class WorkerHealth:
         return self.report
 
     def qualification(self):
+        try:
+            from viberr_executor import (
+                SLOT_PROTOCOL_VERSION,
+                SLOT_QUALIFICATION_VERSION,
+            )
+            from viberr_executor.client import Client, ExecutorUnavailable
+            from viberr_executor.control_token import read_control_token
+        except ModuleNotFoundError as exc:
+            if exc.name != "viberr_executor":
+                raise
+            return "unavailable"
+
         try:
             capabilities = Client(
                 os.environ["VIBERR_EXECUTOR_URL"],
