@@ -173,7 +173,9 @@ class CompactConnectionHTTPTests(unittest.TestCase):
 
     def test_actual_http_cancels_prelaunch_without_losing_selected_login(self):
         client, manager, connections = self.stack()
-        operation = self.prepare(client).manifest["operation_id"]
+        session = self.prepare(client)
+        operation = session.manifest["operation_id"]
+        adapter = NativeBackendRegistry().create("codex", client)
         preparing = threading.Event()
 
         def blocked_preparation(_operation_id, _profile, _record):
@@ -191,7 +193,7 @@ class CompactConnectionHTTPTests(unittest.TestCase):
             patch("viberr_executor.slots.subprocess.Popen") as launch,
         ):
             try:
-                self.assertEqual(client.start(operation)["state"], "running")
+                self.assertEqual(adapter.start(session)["state"], "running")
                 self.assertTrue(preparing.wait(5))
                 self.assertIs(
                     self.runtime.record(operation)["task_launch_intent"], False

@@ -17,6 +17,25 @@ the original run and cumulative charges. A worker restart invalidates its
 boot-bound qualifications. Requalify the new worker boot before further dispatch.
 Resolve the original attempt before requesting another invocation.
 
+After a worker restart, the runner keeps read-only status available and checks
+the original setup or agent operation for termination on the same worker
+instance. The original egress grant expires with that boot. A verified
+termination releases setup and other connections without a subscription login
+to return. For a subscription, the runner also needs a recorded return digest
+that matches the persisted login. The connection fence blocks new claims
+until that evidence is available, even if the new boot passes qualification.
+
+Use the readiness reason and operation UUID to inspect the original attempt.
+If a worker was replaced, keep processing paused and recover the original
+worker state under the maintenance procedure below. A new instance cannot
+prove termination of the original operation, even when it uses the same image.
+For a missing subscription return, preserve the original runner and worker
+records and reconcile the return against the same selected account. If the
+original state or return cannot be verified, leave processing paused and
+escalate to the operator responsible for recovery. Keep the journal and login
+lease intact. Once the runner confirms settlement, qualify the current worker
+boot before resuming.
+
 Delivery intents retain exact repository, base, candidate commit, verified branch
 and PR identities. Reconcile an ambiguous GitHub response by those identities
 before publishing again. A delivered PR does not mean it was merged or deployed.

@@ -22,7 +22,10 @@ from viberr_runner.compact_connections import (
 from viberr_runner.journal import Journal, JournalError
 from viberr_runner.gates import UsageReading
 from viberr_runner.login_protocol import PREFIX
+from viberr_runner.native_preflight import NativePreflight, available_worker
 
+from . import SLOT_PROTOCOL_VERSION, SLOT_QUALIFICATION_VERSION
+from .client import ExecutorNotFound
 from .compact_connections import WorkerConnections
 from .contracts import Conflict, Rejected, canonical, digest
 from .managed_login import account_fingerprint, install_login, write_login_record
@@ -115,15 +118,34 @@ class Worker:
         self.credential_id = 1
         self.exited = False
         self.supplied = []
+        self.proof = None
+        self.boot = self.scope["worker_boot"]
+        self.instance = self.scope["worker_instance"]
+        self.qualified = True
+        self.run_id = str(uuid4())
+        self.manifest_digest = "d" * 64
 
     def capabilities(self):
         return {
-            "instance_id": self.scope["worker_instance"],
-            "worker_boot": self.scope["worker_boot"],
+            "instance_id": self.instance,
+            "worker_boot": self.boot,
             "binding_digest": self.scope["binding_digest"],
+            "schema_version": 1,
+            "protocol_version": SLOT_PROTOCOL_VERSION,
+            "qualification_version": SLOT_QUALIFICATION_VERSION,
+            "runtime": "compact-worker-v1",
+            "qualified": self.qualified,
+            "accepting_work": self.qualified,
         }
 
     def request(self, path, data=None):
+        if (
+            path
+            == f"/v4/operations/{self.scope['operation_id']}/connection-termination"
+        ):
+            if self.proof is None:
+                raise ExecutorNotFound("No historical operation.", http_status=404)
+            return self.proof
         if path != f"/v4/operations/{self.scope['operation_id']}/connection-binding":
             raise Rejected("Unknown operation.")
         return {
@@ -134,6 +156,26 @@ class Worker:
             "state": "exited" if self.exited else "running",
             "descendants_terminated": self.exited,
             "deadline": datetime.fromtimestamp(1100, timezone.utc).isoformat(),
+            "run_id": self.run_id,
+            "manifest_digest": self.manifest_digest,
+        }
+
+    def recover(self):
+        self.boot = str(uuid4())
+        self.qualified = False
+        self.proof = {
+            "current_boot": self.boot,
+            "scope": dict(self.scope),
+            "receipt": {
+                "schema_version": 1,
+                "instance_id": self.instance,
+                "operation_id": self.scope["operation_id"],
+                "run_id": self.run_id,
+                "manifest_digest": self.manifest_digest,
+                "state": "exited",
+                "resources_terminated": True,
+                "receipt_digest": "e" * 64,
+            },
         }
 
     def prepare(self, manifest):
@@ -614,6 +656,104 @@ class ConnectionTests(unittest.TestCase):
         self.activate()
         self.manager.reconcile()
         self.assertTrue((self.root / "logins/execution-lease.json").exists())
+        self.assertEqual(
+            self.manager._read(self.worker.scope["operation_id"])["state"], "active"
+        )
+
+    def reopen_manager(self):
+        self.manager.close()
+        self.manager = CompactConnections(
+            self.root / "connections",
+            self.worker,
+            login_root=self.root / "logins",
+            now=lambda: self.clock,
+        )
+        self.addCleanup(self.manager.close)
+
+    def test_restart_claim_gate_waits_for_matching_setup_proof_and_qualification(self):
+        self.worker.scope["phase"] = "setup"
+        token = self.manager.activate(self.worker.scope)["token"]
+        self.worker.recover()
+        proof = self.worker.proof
+        self.worker.proof = None
+        for _ in range(2):
+            self.manager.reconcile()
+        self.reopen_manager()
+        self.assertFalse(self.manager.admission()["ready"])
+        self.worker.proof = proof
+        proof["receipt"]["manifest_digest"] = "f" * 64
+        self.manager.reconcile()
+        self.assertFalse(self.manager.admission()["ready"])
+        proof["receipt"]["manifest_digest"] = self.worker.manifest_digest
+        proof["receipt"]["schema_version"] = True
+        self.manager.reconcile()
+        self.assertFalse(self.manager.admission()["ready"])
+        proof["receipt"]["schema_version"] = 1
+        self.worker.instance = str(uuid4())
+        self.manager.reconcile()
+        self.assertIn("original worker state", self.manager.admission()["reason"])
+        self.worker.instance = self.worker.scope["worker_instance"]
+
+        with ConnectionServer(
+            ("127.0.0.1", 0), self.manager, "c" * 48, "w" * 48
+        ) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = CompactClient(
+                    self.worker,
+                    f"http://127.0.0.1:{server.server_port}",
+                    "c" * 48,
+                    directory=self.root / "client",
+                )
+                preflight = NativePreflight(None, client, Journal(self.root / "state"))
+                self.worker.qualified = True
+                preflight.ready_worker = available_worker(self.worker.capabilities())
+                self.assertFalse(preflight.claim_ready())
+                self.manager.reconcile()
+                self.manager.reconcile()
+                self.assertEqual(self.manager.admission(), {"ready": True})
+                self.worker.qualified = False
+                self.assertFalse(preflight.claim_ready())
+                self.worker.qualified = True
+                self.assertTrue(preflight.claim_ready())
+                with self.assertRaises(Rejected):
+                    self.manager.grant(token, host="pypi.org")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertFalse(preflight.claim_ready())
+
+    def test_restart_keeps_agent_fenced_without_a_durable_login_return(self):
+        token = self.activate()
+        self.worker.recover()
+        for _ in range(2):
+            self.manager.reconcile()
+        self.reopen_manager()
+        self.manager.reconcile()
+        self.assertIn("subscription login return", self.manager.admission()["reason"])
+        self.assertEqual(self.manager.status("codex", 1)["available"], True)
+        with self.assertRaises(Conflict):
+            self.manager.finish(
+                self.worker.scope, token, files=self.files, terminated=True
+            )
+        with self.assertRaises(Rejected):
+            self.manager.grant(token, host="chatgpt.com")
+
+    def test_restart_matches_original_scope_for_pre_upgrade_setup_records(self):
+        self.worker.scope["phase"] = "setup"
+        self.manager.activate(self.worker.scope)
+        operation = self.worker.scope["operation_id"]
+        record = self.manager._read(operation)
+        del record["worker_manifest"]
+        self.manager._save(record)
+        self.worker.recover()
+        self.worker.proof["scope"]["source_digest"] = "f" * 64
+        self.manager.reconcile()
+        self.assertFalse(self.manager.admission()["ready"])
+        self.worker.proof["scope"] = dict(self.worker.scope)
+        self.manager.reconcile()
+        self.assertTrue(self.manager.admission()["ready"])
 
     def test_reconciliation_fences_lost_subscription_return(self):
         token = self.activate()
@@ -665,6 +805,9 @@ class ConnectionTests(unittest.TestCase):
                 terminated=True,
             )
         self.assertEqual(self.manager.completed_login(**request), {"available": False})
+        self.worker.recover()
+        self.reopen_manager()
+        self.manager.reconcile()
         self.manager.reconcile()
         self.assertFalse((self.root / "logins/execution-lease.json").exists())
         self.assertEqual(

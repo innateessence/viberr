@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from viberr_executor.client import ExecutorRejected, ExecutorUnavailable
 from viberr_executor.contracts import (
     Conflict,
     Rejected,
@@ -81,6 +82,12 @@ def checked_scope(value):
     if value["phase"] not in {"agent", "setup", "validation"}:
         raise Rejected("Unknown connection phase.")
     return value
+
+
+def connection_manifest(binding):
+    return {
+        key: binding[key] for key in ("run_id", "manifest_digest") if key in binding
+    }
 
 
 class CompactConnections:
@@ -250,6 +257,75 @@ class CompactConnections:
             )
         return bound
 
+    def _termination_observation(self, record, capabilities):
+        scope = record["scope"]
+        if scope["worker_instance"] != capabilities.get("instance_id"):
+            return (
+                False,
+                "Restore the original worker state to reconcile the connection.",
+            )
+        if scope["worker_boot"] == capabilities.get("worker_boot"):
+            if scope["binding_digest"] != capabilities.get("binding_digest"):
+                return False, "Worker binding changed; verify the original operation."
+            try:
+                observation = self._current_scope(scope)
+            except (ExecutorRejected, Rejected):
+                return (
+                    False,
+                    "Worker evidence is unavailable; verify the original operation.",
+                )
+            terminated = (
+                observation.get("state") == "exited"
+                and observation.get("descendants_terminated") is True
+            )
+            return terminated, ""
+
+        try:
+            proof = self.worker.request(
+                f"/v4/operations/{scope['operation_id']}/connection-termination"
+            )
+            current_boot = identifier(proof["current_boot"])
+            receipt = proof["receipt"]
+            identifier(receipt["run_id"])
+            sha256(receipt["manifest_digest"])
+            sha256(receipt["receipt_digest"])
+            # Existing records still bind the worker instance, operation and input digests.
+            original_manifest = record.get("worker_manifest", {})
+            if (
+                proof["scope"] == scope
+                and current_boot == capabilities.get("worker_boot")
+                and type(receipt["schema_version"]) is int
+                and receipt["schema_version"] == 1
+                and receipt["operation_id"] == scope["operation_id"]
+                and receipt["instance_id"] == scope["worker_instance"]
+                and receipt["state"] == "exited"
+                and receipt["resources_terminated"] is True
+                and all(
+                    receipt[key] == value
+                    for key, value in original_manifest.items()
+                )
+            ):
+                return True, ""
+        except (ExecutorUnavailable, KeyError, ValueError, TypeError):
+            pass
+        return (
+            False,
+            "Confirm termination for the original operation on the original worker.",
+        )
+
+    def admission(self):
+        with self.lock:
+            for path in self.directory.glob("*.json"):
+                record = self._read(path.stem)
+                if record["state"] != "finished":
+                    return {
+                        "ready": False,
+                        "reason": record.get("recovery_reason")
+                        or "Wait for the original connection operation to finish.",
+                        "operation_id": record["scope"]["operation_id"],
+                    }
+            return {"ready": True}
+
     def prepare(self, scope, connection, *, model, deadline):
         with self.lock:
             bound = self._current_scope(scope)
@@ -330,6 +406,7 @@ class CompactConnections:
                     "expires_at": deadline,
                     "state": "prepared",
                 }
+                record["worker_manifest"] = connection_manifest(bound)
                 if login_started_at is not None:
                     record["login_started_at"] = login_started_at
                 self._save(record)
@@ -387,6 +464,7 @@ class CompactConnections:
                             "token": secrets.token_urlsafe(48),
                             "expires_at": min(deadline, self.now() + 1800),
                             "state": "prepared",
+                            "worker_manifest": connection_manifest(bound),
                         }
                     )
                 record = self._read(scope["operation_id"])
@@ -652,30 +730,47 @@ class CompactConnections:
     def reconcile(self):
         with self.lock:
             self._prune_login_grants()
+            capabilities = None
             for path in self.directory.glob("*.json"):
                 record = self._read(path.stem)
                 if record["state"] == "finished":
                     continue
-                observation = self._current_scope(record["scope"])
-                if (
-                    observation.get("state") != "exited"
-                    or observation.get("descendants_terminated") is not True
-                ):
+                if capabilities is None:
+                    capabilities = self.worker.capabilities()
+                terminated, reason = self._termination_observation(record, capabilities)
+                if not terminated:
+                    if reason and (
+                        record["state"] != "revoked"
+                        or record.get("recovery_reason") != reason
+                    ):
+                        record.update(state="revoked", recovery_reason=reason)
+                        self._save(record)
                     continue
                 provider = record["intent"]["connection"]["provider"]
                 if provider in FILES:
                     selected = record["intent"]["connection"]
                     returned = record.get("returned_digest")
-                    persisted = digest(
-                        canonical(self._login(provider, selected["credential_id"]))
-                    )
+                    try:
+                        persisted = digest(
+                            canonical(self._login(provider, selected["credential_id"]))
+                        )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        persisted = None
                     if not returned or persisted != returned:
-                        record.update(state="revoked", renewal_unverified=True)
-                        self._save(record)
+                        reason = "Verify the original subscription login return before releasing its fence."
+                        if record.get("recovery_reason") != reason:
+                            record.update(
+                                state="revoked",
+                                renewal_unverified=True,
+                                recovery_reason=reason,
+                            )
+                            self._save(record)
                         continue
                 record.update(
                     state="finished", returned_digest=record.get("returned_digest", "")
                 )
+                record.pop("recovery_reason", None)
+                record.pop("renewal_unverified", None)
                 self._save(record)
             self._unlock_if_idle()
 
@@ -727,6 +822,7 @@ class ConnectionHandler(BaseHTTPRequestHandler):
                 raise Rejected("Invalid mediation request size.")
             controller_paths = {
                 "/v4/usage/read",
+                "/v4/connections/admission",
                 "/v4/connections/status",
                 "/v4/connections/prepare",
                 "/v4/logins/begin",
@@ -756,6 +852,8 @@ class ConnectionHandler(BaseHTTPRequestHandler):
                 result = manager.browser_login.request(
                     self.path.removeprefix(PREFIX), data
                 )
+            elif self.path == "/v4/connections/admission" and not data:
+                result = manager.admission()
             elif self.path == "/v4/usage/read" and set(data) == {
                 "provider",
                 "credential_id",
@@ -916,6 +1014,24 @@ class CompactClient:
 
     def __getattr__(self, name):
         return getattr(self.worker, name)
+
+    def capabilities(self):
+        capabilities = self.worker.capabilities()
+        try:
+            admission = self.mediation.request("/v4/connections/admission", {})
+        except Conflict:
+            admission = {"reason": "Runner connection reconciliation is unavailable."}
+        if admission.get("ready") is not True:
+            reason = (
+                admission.get("reason") or "Runner connection admission is uncertain."
+            )
+            if admission.get("operation_id"):
+                reason += " Operation " + admission["operation_id"] + "."
+            return {
+                **capabilities,
+                "connection_hold": reason,
+            }
+        return capabilities
 
     def request(self, path, data=None):
         if path.startswith("/v3/logins/"):
@@ -1119,8 +1235,6 @@ def main():
                     raise RuntimeError("Controller exited; restart the runner.")
                 manager.browser_login.update()
                 if time.monotonic() >= next_reconcile:
-                    from viberr_executor.client import ExecutorUnavailable
-
                     try:
                         manager.reconcile()
                     except ExecutorUnavailable:
