@@ -1,4 +1,5 @@
 import fcntl
+from importlib.util import find_spec
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,9 +8,10 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from .client import InvalidResponse
-from .connection_retention import CAPACITY_REASON
 from .journal import Journal
 from .maintenance import Maintenance, MINIMUM_FREE_BYTES
+
+HAS_EXECUTOR = find_spec("viberr_executor") is not None
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -157,9 +159,12 @@ class MaintenanceTests(unittest.TestCase):
             self.state["budgets"][self.run_id]["pending_model"], "preserve"
         )
 
+    @unittest.skipUnless(HAS_EXECUTOR, "Connection mediation requires the executor SDK.")
     def test_maintenance_retires_only_confirmed_unprotected_runs_and_reports_progress(
         self,
     ):
+        from .connection_retention import CAPACITY_REASON
+
         self.state["remote_active_run_id"] = self.run_id
         acknowledged_id = str(uuid4())
         cursor = str(uuid4())
@@ -203,6 +208,7 @@ class MaintenanceTests(unittest.TestCase):
             "POST", "/api/v1/runner/health/", counters
         )
 
+    @unittest.skipUnless(HAS_EXECUTOR, "Connection mediation requires the executor SDK.")
     def test_unlisted_connection_receipt_cannot_advance_or_compact(self):
         self.maintenance.mediation = Mock()
         self.maintenance.mediation.request.return_value = {
@@ -215,6 +221,7 @@ class MaintenanceTests(unittest.TestCase):
         self.maintenance.mediation.request.assert_called_once()
         self.assertNotIn("connection_retention_cursor", self.state)
 
+    @unittest.skipUnless(HAS_EXECUTOR, "Connection mediation requires the executor SDK.")
     def test_occupied_work_can_continue_when_cleanup_cannot_verify_acknowledgement(
         self,
     ):
