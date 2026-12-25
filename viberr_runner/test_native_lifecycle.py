@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from urllib.error import URLError
 from uuid import uuid4
 
-from viberr_runner.client import ConflictError, SupersededSourceError
+from viberr_runner.client import ConflictError, NotFoundError, SupersededSourceError
 from viberr_runner.controller import Controller
 from viberr_runner.backend_registry import BackendRegistry
 from viberr_runner.gates import GateEvaluator, UsageReading, UsageWindow
@@ -24,6 +24,7 @@ from viberr_runner.journal import Journal
 from viberr_runner.native_lifecycle import NativeLifecycle
 from viberr_runner.native_github import NativeGitHub
 from viberr_runner.policy import ExecutionPolicy
+from viberr_runner.private_fix import KIND as PRIVATE_FIX
 from viberr_runner.recovery import ReconciliationRequired
 from viberr_runner.workspaces import Workspace, git
 from viberr_runner.workspaces import WorkspaceManager
@@ -39,6 +40,7 @@ if SDK_AVAILABLE:
         SLOT_QUALIFICATION_VERSION as QUALIFICATION_VERSION,
     )
     from viberr_executor.artifacts import pack, unpack, result_manifest
+    from viberr_executor.client import ExecutorUnavailable
     from viberr_executor.contracts import canonical, digest
     from viberr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 
@@ -235,6 +237,7 @@ class Queue:
         self.finishes = []
         self.fail_source = False
         self.default_branch = "main"
+        self.private_source_reader = False
 
     def request(self, method, path, payload=None):
         if path.endswith("/source/refresh/"):
@@ -250,6 +253,17 @@ class Queue:
                 },
             }
         if path.endswith("/secrets/"):
+            if payload["purpose"] == "issue" and self.private_source_reader:
+                return {
+                    "credential": {
+                        "id": 2,
+                        "provider": "github",
+                        "kind": "token",
+                        "version": 1,
+                    },
+                    "material": {"secret": "fixture-source-token"},
+                    "access_mode": "source-read-only",
+                }
             return {
                 "credential": {
                     "id": 1,
@@ -268,6 +282,8 @@ class Queue:
                     "document": payload["document"],
                 }
             }
+        if method == "GET" and "/operations/" in path:
+            raise NotFoundError("Fixture operation does not exist")
         if path.endswith("/artifacts/"):
             self.artifacts.append(deepcopy(payload))
             return {
@@ -1258,6 +1274,81 @@ class StdlibLifecycleTests(unittest.TestCase):
         self.assertNotEqual(
             failed["checks"][0]["receipt"]["operation_id"],
             passed["checks"][0]["receipt"]["operation_id"],
+        )
+
+    def test_private_fix_resumes_interrupted_validation_then_repairs_once(self):
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["fix_intent"] = "private"
+        snapshot["effective"]["issue_credential_id"] = 2
+        snapshot["credential_references"] = [{"id": 2, "secret_version": 1}]
+        self.queue.private_source_reader = True
+        self.executor.validation_failures = 1
+        self.advance("import_candidate")
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["schema_version"], 1)
+        self.assertEqual(self.state["native"]["phase"], "import_candidate")
+        self.advance("validation")
+        launch = self.executor.start
+
+        def start_then_disconnect(identity):
+            launch(identity)
+            raise ExecutorUnavailable("Fixture lost the validation start response")
+
+        with patch.object(
+            self.executor, "start", side_effect=start_then_disconnect
+        ) as start:
+            with self.assertRaises(ReconciliationRequired):
+                self.engine().step(self.state)
+        failed_operation = start.call_args.args[0]
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["phase"], "validation")
+        deadline = self.state["native"]["deadline:validation_timeout_seconds"]
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["phase"], "agent")
+        self.assertEqual(self.state["native"]["attempt"], 1)
+        self.advance("finish_private_fix")
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(
+            self.state["native"]["deadline:validation_timeout_seconds"], deadline
+        )
+        self.assertEqual(
+            [
+                (
+                    entry["data"]["kind"] + "-intent"
+                    if entry["kind"] == "native_intent"
+                    else entry["kind"]
+                )
+                for entry in self.queue.artifacts
+            ],
+            [
+                "agent-intent",
+                "native_agent",
+                "native_workspace",
+                "validation-intent",
+                "native_validation",
+                "agent-intent",
+                "native_agent",
+                "native_workspace",
+                "validation-intent",
+                "native_validation",
+                PRIVATE_FIX,
+                "native_termination",
+            ],
+        )
+        failed, passed = self.check_artifacts()
+        self.assertEqual([failed["state"], passed["state"]], ["failed", "passed"])
+        self.assertEqual(len(self.executor.started), 4)
+        self.assertEqual(len(set(self.executor.started)), 4)
+        self.assertEqual(
+            [
+                entry["checks"][0]["receipt"]["operation_id"]
+                for entry in (failed, passed)
+            ],
+            [failed_operation, self.executor.started[-1]],
+        )
+        self.assertEqual(
+            [entry["outcome"] for entry in self.queue.finishes], ["fixed_privately"]
         )
 
     def test_missing_checks_in_saved_session_block_delivery(self):

@@ -21,8 +21,6 @@ from .native_sessions import NativeBackendRegistry, NativeSession, NativeSession
 from .native_workspace import (
     NoChange,
     artifact_file,
-    commit_candidate,
-    import_files,
     recover_import,
     save_artifact,
 )
@@ -964,6 +962,14 @@ class NativeLifecycle:
             if stage == "context":
                 return self.context()
             with self.workspace().locked():
+                if stage == "import_candidate":
+                    from .native_candidate import import_candidate
+
+                    return import_candidate(self)
+                if stage == "validation":
+                    from .native_candidate import validate_candidate
+
+                    return validate_candidate(self)
                 return getattr(self, stage)()
         except NoChange as exc:
             self.native.update(failure=str(exc), outcome="no_change")
@@ -1577,266 +1583,6 @@ class NativeLifecycle:
         self.save()
         return "continue"
 
-    def import_candidate(self):
-        from .native_contract import workspace_record
-        from .native_validation import CandidateSource, candidate_dependency_digest
-
-        workspace = self.workspace()
-        data = self.native["agent"]
-        operation = data["request"]["operation_id"]
-        original = artifact_file(workspace, operation, "input.tar").read_bytes()
-        result = artifact_file(workspace, operation, "output.tar").read_bytes()
-        inventory = json.loads(
-            artifact_file(workspace, operation, "result.json").read_bytes()
-        )
-        if not data.get("imported"):
-            import_files(
-                workspace,
-                original,
-                result,
-                inventory,
-                operation,
-                self.journal,
-                self.state,
-            )
-            data["imported"] = True
-            self.save()
-        followup = self.followup
-        commit = commit_candidate(
-            workspace,
-            base_tree=self.native["context"]["document"]["repository"]["base_tree_sha"],
-            operation_id=operation,
-            journal=self.journal,
-            state=self.state,
-            expected_parent=followup["workspace"]["commit_sha"] if followup else None,
-        )
-        source = CandidateSource.from_git(workspace.checkout, commit)
-        requirements_digest = candidate_dependency_digest(source, self.selected_profile)
-        repository = self.native["repository"]
-        frozen_repository = self.native["context"]["document"]["repository"]
-        identity = {
-            "repository_id": repository["repository_id"],
-            "repository": repository["repository_url"]
-            .removeprefix("https://github.com/")
-            .removesuffix(".git"),
-            "branch": workspace.branch_name,
-            "base_branch": workspace.resolved_base_branch,
-            "base_revision": self.native.get(
-                "publication_base", workspace.base_revision
-            ),
-            "tree_sha": source.tree_sha,
-            "commit_sha": commit,
-            **(
-                {"fork": frozen_repository["fork"]}
-                if "fork" in frozen_repository
-                else {}
-            ),
-        }
-        factory_data = {}
-        if self.factory_enabled:
-            from .factory_reviews import collect_factory_paths
-
-            factory_data["factory_paths"] = collect_factory_paths(
-                workspace.checkout, identity["base_revision"], source.commit_sha
-            )
-        payload = workspace_record(
-            context_id=self.native["context"]["id"],
-            context_digest=self.native["context"]["digest"],
-            attempt=self.native["attempt"],
-            agent_intent_id=data["intent_id"],
-            workspace=identity,
-            source_digest=source.digest,
-            export_digest=data["export_digest"],
-            requirements_digest=requirements_digest,
-            **factory_data,
-        )
-        self.native["workspace_id"] = self.artifact(
-            "native_workspace", payload, f"workspace:{operation}"
-        )
-        self.native["candidate"] = payload
-        self.native["phase"] = "validation"
-        if self.factory_enabled:
-            from .factory_lifecycle import FactoryLifecycle
-            from .factory_reviews import FactoryReviewLoop
-
-            FactoryReviewLoop(FactoryLifecycle(self)).candidate_imported(source)
-        self.save()
-        return "continue"
-
-    def validation(self):
-        from .native_contract import (
-            dependency_intent,
-            validation_intent,
-            validation_result,
-        )
-        from .native_validation import CandidateSource
-        from viberr_executor.validation_profile import (
-            ValidationProfile,
-            validate_dependency_provenance,
-        )
-
-        workspace = self.workspace()
-        candidate = self.native["candidate"]
-        source = CandidateSource.from_git(
-            workspace.checkout, candidate["workspace"]["commit_sha"]
-        )
-        if source.digest != candidate["source_digest"]:
-            raise NativeFailure("Committed validation source changed.")
-        data = self.native.setdefault("validation", {})
-        parent = self.selected_profile
-        selected = parent
-        provenance = None
-        cached = (
-            self.native.get("dependency_provenance")
-            if parent.requires_dependencies
-            else None
-        )
-        if cached and cached["requirements_digest"] == candidate["requirements_digest"]:
-            selected = ValidationProfile.parse(self.native["dependency_profile"])
-            provenance = validate_dependency_provenance(
-                cached, selected, parent=parent, run_id=self.run_id
-            )
-        elif candidate["requirements_digest"] != parent.dependency_digest:
-            if not parent.requires_dependencies:
-                raise NativeFailure(
-                    "Candidate dependency binding differs from the frozen validation recipe."
-                )
-            build = self.native.setdefault("dependency", {})
-            if not build.get("build_id"):
-                build["build_id"] = str(uuid4())
-                self.save()
-            if not build.get("request"):
-                self.resources.reserve(self.run_id, build["build_id"], build=True)
-                build["request"] = self.builder.prepare(
-                    run_id=self.run_id,
-                    build_id=build["build_id"],
-                    source=source,
-                    profile=parent,
-                    policy=self.policy,
-                    deadline=self.stage_deadline("validation_timeout_seconds"),
-                )
-                self.resources.build(self.run_id, build["request"])
-                self.save()
-            request = build["request"]
-            payload = dependency_intent(
-                **self.context_binding(),
-                request=request,
-                workspace_id=self.native["workspace_id"],
-            )
-            build["intent_id"] = self.intent(
-                payload, f"dependency-intent:{request['build_id']}"
-            )
-            observed = self.builder.status(request)
-            if observed["state"] == "prepared":
-                if not self.checkpoint(force_source=True):
-                    return "wait"
-                self.resources.dispatch(self.run_id, request["build_id"], build=True)
-                self.builder.start(request)
-                return "running"
-            if observed["state"] not in {"ready", "failed", "canceled", "unknown"}:
-                self.status(
-                    "validation",
-                    detail="Building and qualifying the isolated candidate dependencies.",
-                    validation_status="running",
-                )
-                return "running"
-            if observed["state"] == "unknown":
-                raise ReconciliationRequired(
-                    "Candidate image assembly is unknown; retain the build identity."
-                )
-            if observed["state"] != "ready":
-                raise NativeFailure("Isolated candidate dependency build failed.")
-            selected = ValidationProfile.parse(observed["profile"])
-            provenance = validate_dependency_provenance(
-                observed["provenance"],
-                selected,
-                parent=parent,
-                run_id=self.run_id,
-            )
-            self.native.update(
-                dependency_profile=selected.data(), dependency_provenance=provenance
-            )
-            self.save()
-        if not data.get("session"):
-            if not data.get("attempt_id"):
-                data["attempt_id"] = str(uuid4())
-                self.save()
-            from uuid import UUID, uuid5
-
-            for check_id in selected.check_ids:
-                operation = str(uuid5(UUID(data["attempt_id"]), check_id))
-                self.resources.reserve(self.run_id, operation)
-            data["session"] = self.validator.prepare(
-                run_id=self.run_id,
-                attempt_id=data["attempt_id"],
-                source=source,
-                profile=selected,
-                policy=self.policy,
-                deadline=self.stage_deadline("validation_timeout_seconds"),
-            )
-            for entry in data["session"]["operations"]:
-                self.resources.operation(
-                    self.run_id, entry["manifest"], kind="validation"
-                )
-            self.save()
-        session = data["session"]
-        if session["profile_digest"] != selected.digest:
-            raise NativeFailure(
-                "Saved validation session differs from the frozen recipe."
-            )
-        payload = validation_intent(
-            **self.context_binding(),
-            session=session,
-            workspace_id=self.native["workspace_id"],
-            provenance=provenance,
-        )
-        data["intent_id"] = self.intent(
-            payload, f"validation-intent:{session['attempt_id']}"
-        )
-        observed = self.validator.status(session)
-        if observed["state"] == "not-started":
-            if not self.checkpoint(force_source=True):
-                return "wait"
-            self.resources.dispatch(self.run_id, observed["operation"]["operation_id"])
-            self.validator.start(session)
-            self.status(
-                "validation", validation_status="running", detail=observed["check_id"]
-            )
-            return "running"
-        if observed["state"] == "running":
-            self.status(
-                "validation", validation_status="running", detail=observed["check_id"]
-            )
-            return "running"
-        if observed["state"] == "unknown":
-            raise ReconciliationRequired("Validation operation outcome is unknown.")
-        if observed["state"] == "failed":
-            self.validator.stop(session)
-        operations = self.validator.reconcile(session)["operations"]
-        payload = validation_result(
-            intent_id=data["intent_id"],
-            session=session,
-            operations=operations,
-            provenance=provenance,
-            result=observed,
-        )
-        data["result_id"] = self.artifact(
-            "native_validation", payload, f"validation-result:{session['attempt_id']}"
-        )
-        if observed["state"] == "passed":
-            data["evidence"] = observed["validation"]
-        if self.factory_enabled:
-            from .factory_lifecycle import FactoryLifecycle
-            from .factory_reviews import FactoryReviewLoop
-
-            return FactoryReviewLoop(FactoryLifecycle(self)).validated(observed)
-        if observed["state"] != "passed":
-            return self.repair(observed)
-        data["evidence"] = observed["validation"]
-        self.native["phase"] = "finish_private_fix" if self.private_fix else "delivery"
-        self.save()
-        return "continue"
-
     def stage_deadline(self, field):
         key = "deadline:" + field
         if key not in self.native:
@@ -1846,33 +1592,6 @@ class NativeLifecycle:
             ).isoformat()
             self.save()
         return self.native[key]
-
-    def repair(self, observed):
-        if self.followup is not None:
-            raise NativeFailure(
-                "Independent validation failed on the pull request repair."
-            )
-        if self.native["attempt"] >= min(2, self.policy.repair_limit):
-            raise NativeFailure(
-                "Independent validation failed; the bounded repair allowance is exhausted."
-            )
-        operation = observed.get("operation", {}).get("operation_id")
-        logs = self.executor.logs(operation, 0, 65536) if operation else b""
-        self.native["repair_diagnostic"] = (
-            f"Check {observed.get('check_id', 'unknown')} failed.\n"
-            + logs.decode(errors="replace")
-        )[-16000:]
-        self.native["attempt"] += 1
-        for key in (
-            "agent",
-            "validation",
-            "dependency",
-            "commit",
-        ):
-            self.native.pop(key, None)
-        self.native["phase"] = "agent"
-        self.save()
-        return "continue"
 
     def delivery(self):
         from .native_delivery import NativeDelivery
