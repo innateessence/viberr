@@ -334,6 +334,15 @@ bypassed. No check starts paid agents or enables processing.
 
 ## Drain, backup and upgrade
 
+### Upgrade from Django 4.1 to 5.2 LTS
+
+Use the drain and backup procedure below, and record the exact pre-upgrade image
+set. Django 5.2 requires PostgreSQL 14 or newer. The Compose PostgreSQL 17
+image and the PostgreSQL 15 server in the validation worker both meet that
+requirement.
+Restore a verified pre-upgrade backup into a separate project using
+its matching checkout and images for rollback.
+
 ### Upgrade an installation created before the Viberr rename
 
 Use the previous release and its existing environment to drain the controller,

@@ -94,7 +94,7 @@ class TokenBudget(models.Model):
         ordering = ["name", "pk"]
         constraints = [
             models.CheckConstraint(
-                check=models.Q(drain_at_hours=0)
+                condition=models.Q(drain_at_hours=0)
                 | models.Q(
                     drain_remaining_percent__lte=models.F("weekly_remaining_percent")
                 ),
@@ -237,7 +237,7 @@ class RunnerSettings(models.Model):
     class Meta:
         constraints = [
             models.CheckConstraint(
-                check=models.Q(tasks_per_turn__isnull=True)
+                condition=models.Q(tasks_per_turn__isnull=True)
                 | models.Q(tasks_per_turn__gt=0),
                 name="runner_tasks_per_turn_positive",
             ),
