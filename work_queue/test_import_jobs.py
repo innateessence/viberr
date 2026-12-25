@@ -1,7 +1,8 @@
 from datetime import timedelta
-from unittest.mock import patch
+import threading
+from unittest.mock import Mock, patch
 
-from django.core.management import call_command
+from django.db import OperationalError
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -19,6 +20,7 @@ from .import_jobs import (
     tick,
 )
 from .models import ImportJob, QueueItem
+from .management.commands.run_scheduler import run_workload
 from .tasks import import_auto_issues
 from .test_analysis_queue import revision
 from .test_selection import source_repository
@@ -87,6 +89,72 @@ class ImportJobTests(TestCase):
         self.assertEqual(job.summary, {"error": "Issue import failed."})
         self.assertIsNone(claim_import())
         self.assertEqual(ImportJob.objects.filter(status="queued").count(), 1)
+
+    @patch("work_queue.import_jobs.import_auto_issues")
+    def test_failed_import_recovers_after_backoff(self, importer):
+        importer.side_effect = [RuntimeError("private"), {"created": 1}]
+        enqueue_import()
+        tick()
+        self.assertIsNone(claim_import())
+        ImportJob.objects.filter(status=ImportJob.Status.QUEUED).update(
+            available_at=timezone.now()
+        )
+        tick()
+        self.assertEqual(
+            ImportJob.objects.get(status=ImportJob.Status.SUCCEEDED).summary,
+            {"created": 1},
+        )
+        self.assertEqual(importer.call_count, 2)
+
+    @patch("work_queue.import_jobs.renew_import")
+    @patch("work_queue.import_jobs.import_auto_issues")
+    def test_import_lease_renewal_is_independent_of_progress(self, importer, renew):
+        renewed = threading.Event()
+        heartbeat_stop = Mock()
+        heartbeat_stop.wait.side_effect = [False, True]
+        renew.side_effect = lambda job: renewed.set() or True
+        progress = Mock()
+
+        def import_issues(**options):
+            self.assertTrue(renewed.wait(3))
+            progress.assert_not_called()
+            options["checkpoint"]()
+            return {"created": 1}
+
+        importer.side_effect = import_issues
+        enqueue_import()
+        with patch(
+            "work_queue.import_jobs.threading",
+            Mock(Event=Mock(return_value=heartbeat_stop), Thread=threading.Thread),
+        ):
+            run_import(claim_import(), progress=progress)
+        renew.assert_called_once()
+        progress.assert_called_once()
+
+    def test_scheduler_database_failure_exits_and_next_attempt_recovers(self):
+        enqueue_import()
+        stop = Mock()
+        stop.is_set.side_effect = [False, False, True]
+        with (
+            patch(
+                "work_queue.management.commands.run_scheduler.write_report"
+            ) as report,
+            patch(
+                "work_queue.management.commands.run_scheduler.close_old_connections",
+                side_effect=[OperationalError("private details"), None, None],
+            ),
+            self.assertLogs("work_queue", level="WARNING") as captured,
+        ):
+            self.assertEqual(run_workload("imports", stop), 1)
+            self.assertTrue(
+                ImportJob.objects.filter(status=ImportJob.Status.QUEUED).exists()
+            )
+            self.assertEqual(run_workload("imports", stop), 0)
+        self.assertTrue(
+            ImportJob.objects.filter(status=ImportJob.Status.SUCCEEDED).exists()
+        )
+        self.assertNotIn("private details", repr(captured.output))
+        report.assert_called_with("imports", "idle", progress=True, completed=True)
 
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
@@ -452,19 +520,16 @@ class ImportSchedulerTests(TestCase):
         self.assertEqual(saved.last_auto_sync_success_at, self.clock.return_value)
 
     def test_idle_scheduler_still_checks_publication_state(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
         with (
-            patch(
-                "work_queue.management.commands.run_scheduler.threading"
-            ) as threading,
-            patch("work_queue.management.commands.run_scheduler.signal"),
-            patch("work_queue.management.commands.run_scheduler.Path"),
+            patch("work_queue.management.commands.run_scheduler.write_report"),
             patch("work_queue.management.commands.run_scheduler.close_old_connections"),
             patch(
-                "runner_control.publication_observations.observe_delivered_publications"
+                "work_queue.management.commands.run_scheduler.observe_delivered_publications"
             ) as observe,
             self.assertNoLogs("work_queue", level="INFO"),
         ):
-            threading.Event.return_value.is_set.side_effect = [False, True]
-            call_command("run_scheduler")
+            run_workload("publications", stop)
         observe.assert_called_once_with(limit=1)
         self.assertFalse(ImportJob.objects.exists())

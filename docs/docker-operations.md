@@ -103,6 +103,7 @@ and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 | Symptom | Where to check |
 | --- | --- |
 | Dashboard fails to load | Run `docker compose ps` and inspect `docker compose logs --tail=100 app postgres`. Check the bind address, port, PostgreSQL readiness and startup migrations. |
+| Dashboard loads but discovery, PR observations or login cleanup stop progressing | Check the scheduler section below and the logs for the affected workload. |
 | GitHub sync is skipped or fails | In **Queue**, read the last sync result. Verify **Monitored**, the workflow switches and the import connection in **Settings**. Use **Connections → Test connection** to check repository metadata. Check repository permissions and retry after any displayed provider backoff. [GitHub setup](connections.md#github) |
 | Work is queued and waiting | Follow the wait link from **Queue**. Check processing controls, schedule, project access and required model rows, then check **Activity** for allowance and **Health** for current worker evidence. [Runner settings](runner-settings.md) |
 | Provider cannot connect | Check the selected subscription's **Manage** page or test the installed model list on the saved Ollama connection. Check that the runner has preflight access and the worker has recent qualification. [Connections](connections.md) |
@@ -111,6 +112,35 @@ and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 Use **System → Logs** for redacted application events such as discovery
 failures. Runner process output is available separately through Docker.
 [Log contents and retention](system-logs.md).
+
+### Scheduler progress
+
+The app reports readiness through `/health/` when Gunicorn can serve requests
+and PostgreSQL answers a query. A scheduler can retry while the Docker app
+still reports healthy. After a database outage, the web probe resumes on a
+successful query and each scheduler retries on its own.
+
+Run `docker compose logs --tail=100 app` for restart messages. The app retries
+each workload after 1 second, doubling the delay up to 30 seconds. A workload
+with no progress for 3 minutes is restarted. Login cleanup uses a 30-second
+deadline. Import lease renewals are independent of the progress deadline.
+Durable leases and retry timestamps continue to control when interrupted work
+can next be claimed. A publication observation uses the existing read lease.
+Login cleanup retries the same runner disconnect cutoff after an uncertain
+response.
+
+The app's local progress files are
+`/tmp/viberr-scheduler-imports.json`,
+`/tmp/viberr-scheduler-publications.json`, and
+`/tmp/viberr-scheduler-login_cleanup.json`. For example, inspect the import
+report with `docker compose exec app cat /tmp/viberr-scheduler-imports.json`.
+The timestamps are Unix seconds. `idle` indicates a completed pass and
+`working` indicates a pass in progress. `retrying` follows a failed process
+and `stale` indicates a progress timeout. Missing reports are expected before
+the first pass. If a workload repeatedly stalls, inspect its GitHub connection,
+runner connectivity or database logs before restarting the app. If the app
+cannot confirm termination of an old scheduler process group, inspect the app
+logs and restart the app to clear the group.
 
 ## Subscription login
 
