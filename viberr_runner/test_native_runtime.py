@@ -16,7 +16,12 @@ else:
 
 class ExecutorFixture:
     def __init__(self):
-        limits = {"cpu": 2, "memory_mb": 4096, "pids": 128, "workspace_mb": 2048}
+        limits = {
+            "cpu": 2,
+            "memory_mb": default_execution_policy()["memory_mb"],
+            "pids": 128,
+            "workspace_mb": 2048,
+        }
         agent = {
             "profile_id": "native-default",
             "profile_digest": "a" * 64,
@@ -112,6 +117,15 @@ class NativeRuntimeTests(unittest.TestCase):
         client = ExecutorFixture()
         client.document["profiles"][0]["limits"]["memory_mb"] = 512
         self.assertFalse(self.diagnostics(client)["runtime_ready"])
+
+    @unittest.skipUnless(QUALIFICATION_VERSION, "Install the native-runtime extra")
+    def test_worker_ceiling_does_not_raise_a_stricter_project_policy(self):
+        with patch.dict("os.environ", {"VIBERR_WORKER_MEMORY_LIMIT": "32g"}):
+            client = ExecutorFixture()
+            policy = {**default_execution_policy(), "memory_mb": 4096}
+            result = self.diagnostics(client, policy=policy)
+        self.assertFalse(result["runtime_ready"])
+        self.assertIn("cannot enforce", result["reason"])
 
     def test_credentialed_validation_profile_blocks_readiness(self):
         client = ExecutorFixture()

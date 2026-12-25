@@ -18,14 +18,15 @@ class RuntimeInspectionTests(unittest.TestCase):
                 "Env": [
                     "UNRELATED_SECRET=must-not-appear-in-report",
                     "VIBERR_WORKER_IMAGE_ID=sha256:" + "b" * 64,
+                    "VIBERR_WORKER_MEMORY_LIMIT=8g",
                 ],
             },
             "HostConfig": {
                 "ReadonlyRootfs": True,
                 "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges:true"],
-                "Memory": 4096 * 1024**2,
-                "MemorySwap": 4096 * 1024**2,
+                "Memory": 8 * 1024**3,
+                "MemorySwap": 8 * 1024**3,
                 "NanoCpus": 2_000_000_000,
                 "PidsLimit": 128,
             },
@@ -63,6 +64,17 @@ class RuntimeInspectionTests(unittest.TestCase):
         self.container["HostConfig"]["Memory"] = 0
         report = inspect_containers([self.container])
         self.assertIn("actual worker ceilings differ", report["errors"][0])
+
+    def test_actual_finite_override_must_disable_swap(self):
+        self.container["Config"]["Env"][-1] = "VIBERR_WORKER_MEMORY_LIMIT=32g"
+        host = self.container["HostConfig"]
+        host["Memory"] = host["MemorySwap"] = 32 * 1024**3
+        self.assertEqual(inspect_containers([self.container])["errors"], [])
+        host["MemorySwap"] = -1
+        self.assertIn(
+            "actual worker ceilings differ",
+            str(inspect_containers([self.container])["errors"]),
+        )
 
     def test_declared_image_must_match_the_running_worker(self):
         self.container["Image"] = "sha256:" + "c" * 64
@@ -189,9 +201,31 @@ class ComposeAuditTests(unittest.TestCase):
                 "VIBERR_RUNTIME_PROTOCOL": "compact-worker-v1",
                 "VIBERR_" + name.upper() + "_IMAGE_ID": "sha256:" + "a" * 64,
             }
+        for name in ("app", "runner", "worker"):
+            self.config["services"][name]["environment"][
+                "VIBERR_WORKER_MEMORY_LIMIT"
+            ] = "8g"
+        self.config["services"]["worker"].update(
+            mem_limit="8589934592", memswap_limit="8589934592"
+        )
 
     def test_exact_compact_stack_passes(self):
         self.assertEqual(audit(self.config), [])
+
+    def test_rendered_memory_override_must_match_on_each_service(self):
+        services = self.config["services"]
+        for name in ("app", "runner", "worker"):
+            services[name]["environment"]["VIBERR_WORKER_MEMORY_LIMIT"] = "32g"
+        services["worker"].update(mem_limit="34359738368", memswap_limit="34359738368")
+        self.assertEqual(audit(self.config), [])
+        services["runner"]["environment"]["VIBERR_WORKER_MEMORY_LIMIT"] = "8g"
+        self.assertIn("same worker memory ceiling", str(audit(self.config)))
+
+    def test_rendered_worker_memory_mismatch_is_rejected(self):
+        self.config["services"]["worker"]["memswap_limit"] = "16g"
+        self.assertIn(
+            "rendered memory and memory-swap ceilings differ", str(audit(self.config))
+        )
 
     def test_hidden_fifth_service_is_rejected(self):
         self.config["services"]["proxy"] = {"read_only": True}

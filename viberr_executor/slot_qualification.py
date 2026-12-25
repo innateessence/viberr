@@ -13,8 +13,8 @@ from .runtime import durable
 ARGV = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.slot_probe")
 
 
-def wait(runtime, operation, *, terminal=True):
-    deadline = time.monotonic() + 45
+def wait(runtime, operation, *, terminal=True, seconds=45):
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         value = runtime.status(operation)
         if terminal and value["state"] in {"exited", "unknown"}:
@@ -94,6 +94,9 @@ def check_restart(runtime):
         raise Rejected(
             "Qualification requires the same worker volume and a new worker boot."
         )
+    limits = next(iter(runtime.profiles.values())).limits
+    if record.get("manifest", {}).get("limits") != limits.__dict__:
+        raise Rejected("The restart witness uses different worker resource ceilings.")
     if (
         record["state"] != "exited"
         or record.get("descendants_terminated") is not True

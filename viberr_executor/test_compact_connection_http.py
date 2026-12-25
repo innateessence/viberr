@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import socket
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from viberr_runner.compact_connections import (
     CompactConnections,
     ConnectionServer,
     MediationClient,
+    controller_environment,
 )
 from viberr_runner.native_sessions import NativeBackendRegistry
 from viberr_runner.login_protocol import PREFIX
@@ -27,6 +29,7 @@ from .contracts import Conflict, Rejected, canonical
 from .managed_login import install_login, write_login_record
 from .proxy import Handler, Proxy, resolve_public
 from .slot_http import SlotServer
+from .validation_profile import ValidationProfile
 from . import test_compact_connections as connection_fixtures
 from . import test_compact_worker as worker_fixtures
 
@@ -34,6 +37,21 @@ login_files = connection_fixtures.login_files
 
 
 class CompactAdapterRoutingTests(unittest.TestCase):
+    def test_controller_loads_its_registered_profile_with_the_worker_override(self):
+        root = Path("/var/lib/viberr")
+        with patch.dict(
+            "os.environ", {"VIBERR_WORKER_MEMORY_LIMIT": "32g"}, clear=True
+        ):
+            profile = ValidationProfile(
+                "sha256:" + "a" * 64, "sha256:" + "a" * 64, "b" * 64
+            ).data()
+            environment = controller_environment(
+                root, root / "token", root / "validation-profile.json"
+            )
+        with patch.dict("os.environ", environment, clear=True):
+            loaded = ValidationProfile.parse(profile)
+            self.assertEqual(loaded.executor_profiles()[0].limits.memory_mb, 32768)
+
     def test_compact_client_selects_native_cli_without_integrated_identity(self):
         with TemporaryDirectory() as directory:
             client = CompactClient(

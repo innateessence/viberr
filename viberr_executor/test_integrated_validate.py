@@ -62,3 +62,8 @@ class OperatorValidationTests(unittest.TestCase):
         os.environ["VIBERR_WORKER_IMAGE_ID"] = "sha256:" + "d" * 64
         with self.assertRaises(Rejected):
             self.connect()
+
+    def test_old_memory_profile_cannot_supply_validation_tools(self):
+        with patch.dict(os.environ, {"VIBERR_WORKER_MEMORY_LIMIT": "32g"}):
+            with self.assertRaisesRegex(Rejected, "installed trusted recipe"):
+                self.connect()

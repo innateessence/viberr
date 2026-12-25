@@ -11,34 +11,16 @@ from uuid import uuid4
 
 from .artifacts import pack
 from .client import Client, ExecutorRejected
+from .compact_profiles import REQUIRED_BOUNDARY_CHECKS, RUNTIME
 from .compact_protocol import PREFIX, qualification_targets as service_targets
 from .contracts import Conflict, Rejected, canonical, digest
 from .control_token import read_control_token
 from .runtime import durable
 from .slot_processes import task_states
 from .slot_qualification import check_restart, prepare, wait
+from .slot_safety import resource_ceilings
+from .worker_resources import MIB, worker_limits
 
-
-RUNTIME = "compact-worker-v1"
-REQUIRED_CHECKS = {
-    "container-ceilings",
-    "task-uid-capabilities",
-    "trusted-state-denial",
-    "runner-worker-separation",
-    "runner-control-denial",
-    "production-network-denial",
-    "direct-egress-denial",
-    "descendant-termination",
-    "cross-phase-reset",
-    "local-database-privilege",
-    "local-database-reset",
-    "pause-resume-deadline",
-    "cancel-and-retry-reconciliation",
-    "pid-exhaustion-control-api",
-    "bounded-logs",
-    "authenticated-control",
-    "restart-reconciliation",
-}
 
 PROBE = r"""import os,pathlib,socket,subprocess
 assert os.getuid() == os.geteuid() == 1000
@@ -187,6 +169,26 @@ def qualification_targets(value):
     return dict(value)
 
 
+def require_memory_headroom(memory_max):
+    available = next(
+        (
+            line.split()
+            for line in Path("/proc/meminfo").read_text().splitlines()
+            if line.startswith("MemAvailable:")
+        ),
+        [],
+    )
+    if (
+        len(available) != 3
+        or available[2] != "kB"
+        or not available[1].isdigit()
+        or int(available[1]) * 1024 < memory_max + 1024 * MIB
+    ):
+        raise Rejected(
+            "Memory pressure qualification requires available host RAM above the worker ceiling by at least 1 GiB."
+        )
+
+
 def qualify(runtime, targets=None):
     if not runtime.qualification_lock.acquire(blocking=False):
         raise Conflict("Another qualification owns the worker.")
@@ -195,6 +197,9 @@ def qualify(runtime, targets=None):
     try:
         if runtime.active or runtime.fenced:
             raise Conflict("Stop or reconcile active work before qualification.")
+        ceilings = resource_ceilings(worker_limits())
+        memory_max = int(ceilings["memory_max"])
+        require_memory_headroom(memory_max)
         targets = qualification_targets(targets)
         token = read_control_token(Path(os.environ["VIBERR_EXECUTOR_TOKEN_FILE"]))
         identity = runtime.execution_identity()
@@ -267,9 +272,11 @@ def qualify(runtime, targets=None):
         before_oom = dict(
             line.split() for line in memory_events.read_text().splitlines()
         )
-        operation = prepare(runtime, "memory")
+        require_memory_headroom(memory_max)
+        seconds = min(300, max(30, memory_max * 3 // (1024 * MIB)))
+        operation = prepare(runtime, "memory", seconds=seconds)
         runtime.start(operation)
-        result = wait(runtime, operation)
+        result = wait(runtime, operation, seconds=seconds + 15)
         runtime.thread.join(timeout=5)
         after_oom = dict(
             line.split() for line in memory_events.read_text().splitlines()
@@ -317,7 +324,7 @@ def qualify(runtime, targets=None):
             "image_digest": next(iter(runtime.profiles.values())).image,
             "passed": True,
             "fixtures": False,
-            "checks": sorted(REQUIRED_CHECKS),
+            "checks": sorted(REQUIRED_BOUNDARY_CHECKS),
             "receipts": [
                 {
                     "operation_id": value["operation_id"],
@@ -328,11 +335,10 @@ def qualify(runtime, targets=None):
             "restart_receipt": restart_receipt,
             "targets": targets,
             "resources": {
-                "memory_max": Path("/sys/fs/cgroup/memory.max").read_text().strip(),
+                **ceilings,
                 "memory_peak": Path("/sys/fs/cgroup/memory.peak").read_text().strip(),
                 "oom_kill_before": int(before_oom["oom_kill"]),
                 "oom_kill_after": int(after_oom["oom_kill"]),
-                "pids_max": Path("/sys/fs/cgroup/pids.max").read_text().strip(),
                 "pids_peak": Path("/sys/fs/cgroup/pids.peak").read_text().strip(),
             },
             "completed_at": datetime.now(timezone.utc).isoformat(),

@@ -4,6 +4,8 @@ import json
 import re
 import sys
 
+from viberr_executor.worker_resources import MEMORY_SETTING, memory_bytes
+
 
 SERVICES = {"app", "postgres", "runner", "worker"}
 NETWORKS = {
@@ -12,12 +14,7 @@ NETWORKS = {
     "runner": {"runner-api", "worker-control", "runner-egress"},
     "worker": {"worker-control"},
 }
-WORKER_LIMITS = {
-    "memory_bytes": 4096 * 1024**2,
-    "memory_swap_bytes": 4096 * 1024**2,
-    "nano_cpus": 2_000_000_000,
-    "pids": 128,
-}
+WORKER_MEMORY_SERVICES = {"app", "runner", "worker"}
 IMAGE_KEYS = {"runner": "VIBERR_RUNNER_IMAGE_ID", "worker": "VIBERR_WORKER_IMAGE_ID"}
 APPLICATION_CREDENTIALS = {
     "DJANGO_SECRET_KEY",
@@ -27,6 +24,24 @@ APPLICATION_CREDENTIALS = {
     "POSTGRES_PASSWORD_FILE",
     "VIBERR_API_TOKEN",
 }
+
+
+def declared_memory(environment):
+    return memory_bytes(str(environment.get(MEMORY_SETTING)))
+
+
+def memory_declaration_errors(environments):
+    errors, declared = [], {}
+    for service in sorted(WORKER_MEMORY_SERVICES & environments.keys()):
+        try:
+            declared[service] = declared_memory(environments[service])
+        except ValueError as error:
+            errors.append(f"{service}: {error}")
+    if len(set(declared.values())) > 1:
+        errors.append(
+            "App, runner and worker must declare the same worker memory ceiling."
+        )
+    return errors
 
 
 def environment_errors(name, environment):
@@ -65,7 +80,10 @@ def isolation(name, networks, volumes, capabilities):
 
 
 def audit(config):
-    errors = []
+    services = config["services"]
+    errors = memory_declaration_errors(
+        {name: service.get("environment", {}) for name, service in services.items()}
+    )
     if set(config["services"]) != SERVICES:
         errors.append(
             "The default deployment must contain exactly app, postgres, runner and worker."
@@ -73,7 +91,7 @@ def audit(config):
     for network in ("database", "runner-api", "worker-control"):
         if config.get("networks", {}).get(network, {}).get("internal") is not True:
             errors.append(f"{network}: trusted service network must be internal")
-    for name, service in config["services"].items():
+    for name, service in services.items():
         for field in ("privileged", "pid", "ipc", "network_mode", "devices"):
             value = service.get(field)
             if value is True or value == "host" or field == "devices" and value:
@@ -110,6 +128,19 @@ def audit(config):
             protocol = service.get("environment", {}).get("VIBERR_RUNTIME_PROTOCOL")
             if protocol != "compact-worker-v1":
                 errors.append(f"{name}: select the compact worker boundary")
+        if name == "worker":
+            try:
+                declared = declared_memory(service.get("environment", {}))
+                configured = [
+                    memory_bytes(str(service.get(field)))
+                    for field in ("mem_limit", "memswap_limit")
+                ]
+            except ValueError:
+                configured, declared = [], None
+            if declared is None or configured != [declared, declared]:
+                errors.append(
+                    "worker: rendered memory and memory-swap ceilings differ from the declared worker slot"
+                )
     return errors
 
 
@@ -165,14 +196,22 @@ def inspect_containers(containers):
             "pids": host.get("PidsLimit"),
         }
         if service in IMAGE_KEYS:
-            environment = dict(
-                value.split("=", 1) for value in container["Config"]["Env"]
-            )
             if environment.get(IMAGE_KEYS[service]) != container["Image"]:
                 errors.append(
                     f"{name}: declared {service} image differs from its actual image"
                 )
-            if service == "worker" and limits != WORKER_LIMITS:
+        if service == "worker":
+            try:
+                memory = declared_memory(environment)
+            except ValueError as error:
+                errors.append(f"{name}: {error}")
+                memory = None
+            if memory is None or limits != {
+                "memory_bytes": memory,
+                "memory_swap_bytes": memory,
+                "nano_cpus": 2_000_000_000,
+                "pids": 128,
+            }:
                 errors.append(
                     f"{name}: actual worker ceilings differ from the registered slot"
                 )
@@ -239,6 +278,16 @@ def inspect_stack(containers):
         item["Config"]["Labels"].get("com.docker.compose.service"): item
         for item in containers
     }
+    report["errors"].extend(
+        memory_declaration_errors(
+            {
+                service: dict(
+                    value.split("=", 1) for value in container["Config"]["Env"]
+                )
+                for service, container in by_service.items()
+            }
+        )
+    )
     if {"runner", "worker"} <= by_service.keys():
         runner = dict(
             value.split("=", 1) for value in by_service["runner"]["Config"]["Env"]

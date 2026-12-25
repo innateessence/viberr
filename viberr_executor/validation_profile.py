@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from .contracts import Limits, Profile, Rejected, canonical, digest
+from .contracts import Profile, Rejected, canonical, digest
+from .worker_resources import worker_limits
 
 PROFILE_ID = "viberr-python312-v1"
 STDLIB_PROFILE_ID = "python312-unittest-v1"
@@ -38,7 +39,6 @@ BUILD_ARGV = (
     "viberr_executor.dependency_task",
 )
 PACKAGE_HOSTS = ("pypi.org", "files.pythonhosted.org")
-VALIDATION_LIMITS = Limits(cpu=2, memory_mb=4096, pids=128, workspace_mb=2048)
 
 
 def recipe_digest(profile_id: str = PROFILE_ID) -> str:
@@ -153,6 +153,7 @@ class ValidationProfile:
 
     def executor_profiles(self) -> list[Profile]:
         profiles = []
+        limits = worker_limits()
         for check_id in self.check_ids:
             database = (
                 self.database_image
@@ -171,7 +172,7 @@ class ValidationProfile:
                             if self.requires_dependencies
                             else list(STDLIB_ARGV)
                         ),
-                        "limits": VALIDATION_LIMITS.__dict__,
+                        "limits": limits.__dict__,
                         "network_hosts": [],
                         "backend_secret_env": "",
                         "database_image": database,
@@ -190,7 +191,7 @@ class ValidationProfile:
                 "image": self.image,
                 "phase": "setup",
                 "argv": list(BUILD_ARGV),
-                "limits": VALIDATION_LIMITS.__dict__,
+                "limits": worker_limits().__dict__,
                 "network_hosts": list(PACKAGE_HOSTS),
                 "backend_secret_env": "",
                 "database_image": "",
