@@ -253,7 +253,7 @@ class Queue:
                 },
             }
         if path.endswith("/secrets/"):
-            if payload["purpose"] == "issue" and self.private_source_reader:
+            if self.private_source_reader and (payload or {}).get("purpose") == "issue":
                 return {
                     "credential": {
                         "id": 2,
