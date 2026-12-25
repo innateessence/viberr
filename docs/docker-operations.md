@@ -98,6 +98,40 @@ binary or unavailable. Use the code area's scrollbars to inspect long lines.
 See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
 and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 
+## Python dependency pins
+
+The application installs the exact Python 3.12 runtime closure in
+`requirements.txt`. The worker binds the original bytes of this file to the
+registered validation profile. Candidate changes to those bytes require a
+verified setup artifact before the offline validation checks can run.
+
+The worker and tools image install the additional trusted check dependencies
+from `viberr_executor/validation-requirements.txt`. The validation recipe
+selects the image's Black, Ruff, mypy and Django plugin. Application checks use
+the baseline runtime environment or a verified candidate environment. The
+tools and offline distribution job also use the build dependencies in
+`requirements-dev.txt`.
+
+Edit the matching `.in` file to change a direct pin. From the checkout, regenerate
+the three locks with the Docker resolver and review the exported files before
+copying them into the checkout.
+
+```sh
+pins=$(mktemp -d)
+docker build --no-cache --target dependency-pins --output "type=local,dest=$pins" .
+cp "$pins/requirements.txt" requirements.txt
+cp "$pins/viberr_executor/validation-requirements.txt" viberr_executor/validation-requirements.txt
+cp "$pins/requirements-dev.txt" requirements-dev.txt
+```
+
+This command may refresh transitive pins. For a targeted transitive-only update,
+edit its lock entry directly and check that the package still satisfies the
+dependency graph. `bash test.sh` builds the tools image, resolves the declared
+dependency sets offline from the downloaded pinned wheels, and rejects missing,
+extra or incompatible pins. The Docker images also install those wheels with
+network access disabled. The boundary checks exercise exact baseline binding,
+credential-free dependency setup and rejection of candidate tool overrides.
+
 ## Troubleshooting
 
 | Symptom | Where to check |
