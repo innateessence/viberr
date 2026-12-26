@@ -40,7 +40,7 @@ def main():
     site = (
         dependencies
         if dependencies.exists()
-        else Path("/usr/local/lib/python3.12/site-packages")
+        else Path("/opt/application-python/lib/python3.12/site-packages")
     )
     sys.path.insert(0, str(site))
     sys.path.insert(0, str(WORK))

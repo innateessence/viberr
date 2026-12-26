@@ -19,7 +19,15 @@ from .compact_profiles import (
     profiles,
     source_access,
 )
-from .contracts import Conflict, Manifest, Rejected, canonical, digest, identifier
+from .contracts import (
+    Conflict,
+    Manifest,
+    Rejected,
+    canonical,
+    digest,
+    identifier,
+    sha256,
+)
 from .control_token import read_control_token
 from .dependency_gateway import DependencyGateway
 from .local_database import LocalDatabase
@@ -265,9 +273,53 @@ class CompactWorkerRuntime(SlotRuntime):
             "model": context.get("model", ""),
             "credential_id": context.get("credential_id"),
             "deadline": manifest["deadline"],
+            "run_id": manifest["run_id"],
+            "manifest_digest": digest(canonical(manifest)),
             "state": self.public(record)["state"],
             "descendants_terminated": record.get("descendants_terminated", False),
         }
+
+    def connection_termination(self, operation_id):
+        with self.lock:
+            record = self.record(operation_id)
+            receipt = self.termination_receipt(operation_id)
+            identity = record.get("execution_identity", {})
+            boot = record.get("worker_boot")
+            manifest = record["manifest"]
+            result = record.get("result", {})
+            if (
+                not boot
+                or boot == self.boot
+                or record["operation_id"] != operation_id
+                or manifest["operation_id"] != operation_id
+                or identity.get("worker_boot") != boot
+                or identity.get("instance_id") != self.instance
+                or receipt["state"] != "exited"
+                or receipt["resources_terminated"] is not True
+                or result.get("terminated") is not True
+                or result.get("operation_id") != operation_id
+                or result.get("run_id") != manifest["run_id"]
+                or receipt["receipt_digest"]
+                != (
+                    record.get("verified_termination_digest")
+                    if "source" in record.get("resources_removed", [])
+                    else self.receipt_digest(record)
+                )
+            ):
+                raise Conflict("No matching historical connection operation.")
+            return {
+                "current_boot": self.boot,
+                "scope": {
+                    "operation_id": operation_id,
+                    "phase": manifest["phase"],
+                    "worker_instance": self.instance,
+                    "worker_boot": boot,
+                    "binding_digest": sha256(identity.get("binding_digest")),
+                    "source_digest": manifest["source_digest"],
+                    "context_digest": manifest["context_digest"],
+                },
+                "receipt": receipt,
+            }
 
     def network(self, profile):
         if (
@@ -421,7 +473,10 @@ class CompactWorkerRuntime(SlotRuntime):
 
     def stop(self, operation_id):
         with self.lock:
-            prepared = self.record(operation_id)["state"] == "prepared"
+            record = self.record(operation_id)
+            if record.get("worker_boot") not in {None, self.boot}:
+                return super().stop(operation_id)
+            prepared = record["state"] == "prepared"
             if operation_id == self.active:
                 self.cancel.set()
         if self.connections is not None:
@@ -509,12 +564,11 @@ class CompactHandler(Handler):
             return {"report": report, "sha256": digest(canonical(report))}
         if self.command == "GET" and not data:
             parts = self.path.split("/")
-            if (
-                len(parts) == 5
-                and parts[:3] == ["", "v4", "operations"]
-                and parts[4] == "connection-binding"
-            ):
-                return runtime.connection_binding(parts[3])
+            if len(parts) == 5 and parts[:3] == ["", "v4", "operations"]:
+                if parts[4] == "connection-binding":
+                    return runtime.connection_binding(parts[3])
+                if parts[4] == "connection-termination":
+                    return runtime.connection_termination(parts[3])
         if self.command == "POST" and self.path == "/v4/qualify":
             from .compact_protocol import qualification_targets
 

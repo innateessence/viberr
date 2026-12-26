@@ -1,5 +1,3 @@
-import logging
-
 from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -10,6 +8,7 @@ from django.urls import reverse
 from runner_control.configuration import configuration_document
 from runner_control.deletion import lock_configuration
 from runner_control.plan_presentation import form_presentation_error
+from system_logs.events import Event, log_event
 
 from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_post_parameters
@@ -24,8 +23,6 @@ from .connection_presentation import (
 )
 from .models import APISettings, Credential
 
-logger = logging.getLogger(__name__)
-
 
 @never_cache
 @require_http_methods(["GET", "POST"])
@@ -37,7 +34,7 @@ def api_settings(request):
         saved = form.save(commit=False)
         fields = list(form.fields) if not saved._state.adding else None
         saved.save(update_fields=fields)
-        logger.info("Issue discovery settings saved.")
+        log_event(Event.DISCOVERY_SETTINGS_SAVED)
         messages.success(request, "Settings saved.")
         return redirect("api_settings")
     configuration = configuration_document()
@@ -58,7 +55,7 @@ def credential_list(request):
     form = CredentialForm(data)
     if request.method == "POST" and form.is_valid():
         saved = form.save()
-        logger.info("Credential %s created.", saved.pk)
+        log_event(Event.CREDENTIAL_CREATED, saved.pk)
         messages.success(request, "Connection saved.")
         return redirect("credential_list")
     credentials = list(
@@ -118,7 +115,7 @@ def credential_edit(request, credential_id):
         except ValidationError as exc:
             form.add_error(None, exc)
         else:
-            logger.info("Credential %s updated.", saved.pk)
+            log_event(Event.CREDENTIAL_UPDATED, saved.pk)
             messages.success(request, "Connection updated.")
             return redirect("credential_list")
     if form.is_bound:
@@ -180,7 +177,7 @@ def credential_budget(request, credential_id):
 def credential_revoke(request, credential_id):
     credential = get_object_or_404(Credential, pk=credential_id)
     credential.revoke()
-    logger.info("Credential %s revoked.", credential.pk)
+    log_event(Event.CREDENTIAL_REVOKED, credential.pk)
     messages.success(
         request,
         "Connection revoked. Future runner secret retrieval is blocked; stop existing backend processes separately.",

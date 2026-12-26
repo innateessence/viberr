@@ -56,6 +56,7 @@ def available_worker(capabilities):
         or capabilities.get("qualification_version") != SLOT_QUALIFICATION_VERSION
         or capabilities.get("qualified") is not True
         or capabilities.get("accepting_work") is not True
+        or capabilities.get("connection_hold")
         or not all(isinstance(value, str) and value for value in identity)
     ):
         return None
@@ -385,6 +386,8 @@ class NativePreflight:
                 policy = ExecutionPolicy.from_data(project["execution_policy"])
                 capabilities = self.executor.capabilities()
                 worker = available_worker(capabilities) if self.scoped else None
+                if capabilities.get("connection_hold"):
+                    raise NativeSessionError(capabilities["connection_hold"])
                 if self.scoped and worker is None:
                     raise NativeSessionError(
                         "Worker qualification or capacity blocks the selected task."
