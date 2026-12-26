@@ -190,6 +190,48 @@ class CompactWorkerTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.runtime.connection_binding(self.manifest["operation_id"])
 
+    def test_historical_connection_evidence_checks_the_sealed_original_operation(self):
+        operation = self.manifest["operation_id"]
+        self.runtime.prepare(self.manifest)
+        scope = self.runtime.connection_binding(operation)["scope"]
+        self.runtime.boot = str(uuid4())
+        with self.assertRaises(Conflict):
+            self.runtime.connection_termination(operation)
+        self.runtime.stop(operation)
+        proof = self.runtime.connection_termination(operation)
+        self.assertEqual(proof["scope"], scope)
+        self.assertEqual(proof["current_boot"], self.runtime.boot)
+        self.assertEqual(proof["receipt"], self.runtime.termination_receipt(operation))
+        self.runtime.purge(operation, self.manifest["run_id"], ["source"])
+        self.assertEqual(self.runtime.connection_termination(operation), proof)
+        record = self.runtime.record(operation)
+        record["receipt_digest"] = "f" * 64
+        self.runtime.save(record)
+        with self.assertRaises(Conflict):
+            self.runtime.connection_termination(operation)
+
+    def test_worker_restart_seals_original_prepared_connection_without_launch(self):
+        operation = self.manifest["operation_id"]
+        self.runtime.prepare(self.manifest)
+        scope = self.runtime.connection_binding(operation)["scope"]
+        self.runtime.close()
+        with (
+            patch("viberr_executor.slots.terminate_children"),
+            patch.object(SlotRuntime, "reset"),
+        ):
+            restarted = CompactWorkerRuntime(
+                self.root,
+                list(self.runtime.profiles.values()),
+                validation_profile=self.runtime.validation_profile,
+            )
+        self.addCleanup(restarted.close)
+        result = restarted.status(operation)["result"]
+        self.assertEqual(restarted.connection_termination(operation)["scope"], scope)
+        self.assertTrue(result["canceled"])
+        self.assertIsNone(result["started_at"])
+        self.assertEqual(restarted.start(operation)["state"], "exited")
+        self.assertIsNone(restarted.process)
+
     def test_worker_does_not_load_persistent_account_files(self):
         self.runtime.prepare(self.manifest)
         with self.assertRaisesRegex(Rejected, "mediation"):
