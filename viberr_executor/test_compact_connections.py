@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from viberr_runner.compact_connections import (
     CompactClient,
@@ -22,7 +22,10 @@ from viberr_runner.compact_connections import (
 from viberr_runner.journal import Journal, JournalError
 from viberr_runner.gates import UsageReading
 from viberr_runner.login_protocol import PREFIX
+from viberr_runner.native_preflight import NativePreflight, available_worker
 
+from . import SLOT_PROTOCOL_VERSION, SLOT_QUALIFICATION_VERSION
+from .client import ExecutorNotFound
 from .compact_connections import WorkerConnections
 from .contracts import Conflict, Rejected, canonical, digest
 from .managed_login import account_fingerprint, install_login, write_login_record
@@ -115,15 +118,34 @@ class Worker:
         self.credential_id = 1
         self.exited = False
         self.supplied = []
+        self.proof = None
+        self.boot = self.scope["worker_boot"]
+        self.instance = self.scope["worker_instance"]
+        self.qualified = True
+        self.run_id = str(uuid4())
+        self.manifest_digest = "d" * 64
 
     def capabilities(self):
         return {
-            "instance_id": self.scope["worker_instance"],
-            "worker_boot": self.scope["worker_boot"],
+            "instance_id": self.instance,
+            "worker_boot": self.boot,
             "binding_digest": self.scope["binding_digest"],
+            "schema_version": 1,
+            "protocol_version": SLOT_PROTOCOL_VERSION,
+            "qualification_version": SLOT_QUALIFICATION_VERSION,
+            "runtime": "compact-worker-v1",
+            "qualified": self.qualified,
+            "accepting_work": self.qualified,
         }
 
     def request(self, path, data=None):
+        if (
+            path
+            == f"/v4/operations/{self.scope['operation_id']}/connection-termination"
+        ):
+            if self.proof is None:
+                raise ExecutorNotFound("No historical operation.", http_status=404)
+            return self.proof
         if path != f"/v4/operations/{self.scope['operation_id']}/connection-binding":
             raise Rejected("Unknown operation.")
         return {
@@ -134,6 +156,26 @@ class Worker:
             "state": "exited" if self.exited else "running",
             "descendants_terminated": self.exited,
             "deadline": datetime.fromtimestamp(1100, timezone.utc).isoformat(),
+            "run_id": self.run_id,
+            "manifest_digest": self.manifest_digest,
+        }
+
+    def recover(self):
+        self.boot = str(uuid4())
+        self.qualified = False
+        self.proof = {
+            "current_boot": self.boot,
+            "scope": dict(self.scope),
+            "receipt": {
+                "schema_version": 1,
+                "instance_id": self.instance,
+                "operation_id": self.scope["operation_id"],
+                "run_id": self.run_id,
+                "manifest_digest": self.manifest_digest,
+                "state": "exited",
+                "resources_terminated": True,
+                "receipt_digest": "e" * 64,
+            },
         }
 
     def prepare(self, manifest):
@@ -614,6 +656,264 @@ class ConnectionTests(unittest.TestCase):
         self.activate()
         self.manager.reconcile()
         self.assertTrue((self.root / "logins/execution-lease.json").exists())
+        self.assertEqual(
+            self.manager._read(self.worker.scope["operation_id"])["state"], "active"
+        )
+
+    def reopen_manager(self):
+        self.manager.close()
+        self.manager = CompactConnections(
+            self.root / "connections",
+            self.worker,
+            login_root=self.root / "logins",
+            now=lambda: self.clock,
+        )
+        self.addCleanup(self.manager.close)
+
+    def finished_connection(self, operation_id, *, run_id=None, state="finished"):
+        record = {
+            "scope": {**self.worker.scope, "operation_id": operation_id},
+            "worker_manifest": {
+                "run_id": run_id or self.worker.run_id,
+                "manifest_digest": self.worker.manifest_digest,
+            },
+            "intent": {"connection": {"provider": "setup"}, "model": ""},
+            "token": "completed-grant",
+            "expires_at": 1100,
+            "state": state,
+            "returned_digest": "",
+        }
+        self.manager._save(record)
+        return record
+
+    def test_capacity_recovers_after_restart_for_setup_and_agent(self):
+        history_run = self.worker.run_id
+        for operation in range(1, 1000):
+            self.finished_connection(str(UUID(int=operation)))
+
+        self.worker.run_id = str(uuid4())
+        token = self.activate()
+        full_scope = dict(self.worker.scope)
+        self.assertFalse(self.manager.admission()["ready"])
+        self.assertEqual(self.prepare()["grant"]["token"], token)
+        self.manager.finish(full_scope, token, files=self.files, terminated=True)
+
+        self.worker.scope["operation_id"] = str(uuid4())
+        with self.assertRaisesRegex(Conflict, "capacity"):
+            self.prepare()
+        self.assertIsNone(self.manager.login_lock)
+        self.assertFalse((self.manager.login_root / "execution-lease.json").exists())
+        self.worker.scope["phase"] = "setup"
+        with self.assertRaisesRegex(Conflict, "capacity"):
+            self.manager.activate(self.worker.scope)
+
+        self.reopen_manager()
+        page = self.manager.retention_candidates("")
+        self.assertEqual(page["run_ids"], [history_run])
+        before = self.manager.compact_connections("", {})
+        self.assertEqual(before["connection_records"], 1000)
+        self.assertEqual(before["connection_removed"], 0)
+        self.assertIn("capacity", before["connection_blocking_reason"])
+        result = self.manager.compact_connections("", {history_run: "a" * 64})
+        self.assertEqual(result["connection_records"], 900)
+        self.assertEqual(result["connection_removed"], 100)
+        self.assertTrue(self.manager.admission()["ready"])
+
+        self.worker.scope["operation_id"] = str(UUID(int=1))
+        with self.assertRaisesRegex(Conflict, "retired"):
+            self.manager.activate(self.worker.scope)
+        self.worker.scope["phase"] = "agent"
+        with self.assertRaisesRegex(Conflict, "retired"):
+            self.prepare()
+        self.assertIsNone(self.manager.login_lock)
+        self.assertEqual(
+            self.manager._read(full_scope["operation_id"])["state"], "finished"
+        )
+
+        self.worker.scope.update(phase="setup", operation_id=str(uuid4()))
+        setup = self.manager.activate(self.worker.scope)
+        self.manager.finish(self.worker.scope, setup["token"], terminated=True)
+        self.worker.scope.update(phase="agent", operation_id=str(uuid4()))
+        self.assertTrue(self.prepare()["grant"]["token"])
+        self.assertEqual(len(list(self.manager.directory.glob("*.json"))), 902)
+        self.assertEqual(len(list(self.manager.replay.directory.glob("*.json"))), 100)
+
+    def test_cleanup_preserves_login_owner_and_unresolved_or_wrong_run(self):
+        run_id = self.worker.run_id
+        finished = str(uuid4())
+        wrong_run = str(uuid4())
+        self.finished_connection(finished)
+        self.finished_connection(wrong_run, run_id=str(uuid4()))
+        token = self.activate()
+        self.manager.revoke(self.worker.scope, token)
+        lease = self.manager.login_lock
+        result = self.manager.compact_connections("", {run_id: "b" * 64})
+        self.assertEqual(result["connection_records"], 2)
+        self.assertEqual(result["connection_unresolved"], 1)
+        self.assertEqual(result["connection_blocked"], 2)
+        self.assertIs(self.manager.login_lock, lease)
+        self.assertEqual(
+            self.manager._read(self.worker.scope["operation_id"])["state"], "revoked"
+        )
+        self.assertTrue(self.manager._path(wrong_run).exists())
+        self.assertFalse(self.manager._path(finished).exists())
+        self.assertTrue((self.manager.login_root / "execution-lease.json").exists())
+
+    def test_retirement_retries_after_durable_receipt_precedes_unlink(self):
+        operation_id = self.worker.scope["operation_id"]
+        self.finished_connection(operation_id)
+        approvals = {self.worker.run_id: "c" * 64}
+        with patch.object(Path, "unlink", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self.manager.compact_connections("", approvals)
+        self.assertTrue(self.manager._path(operation_id).exists())
+        self.assertTrue(self.manager.replay.path(operation_id).exists())
+        self.reopen_manager()
+        self.assertEqual(
+            self.manager.compact_connections("", approvals)["connection_removed"], 1
+        )
+        self.assertEqual(
+            self.manager.compact_connections("", approvals)["connection_removed"], 0
+        )
+        receipt = json.loads(self.manager.replay.path(operation_id).read_bytes())
+        self.assertEqual(receipt["scope"], self.worker.scope)
+        self.assertEqual(receipt["run_id"], self.worker.run_id)
+        self.assertEqual(receipt["finish_digest"], "c" * 64)
+        self.assertNotIn("completed-grant", json.dumps(receipt))
+        self.assertIsNone(self.manager.login_lock)
+        with self.assertRaisesRegex(Conflict, "retired"):
+            self.prepare()
+
+    def test_cleanup_skips_unverified_bindings_for_an_acknowledged_run(self):
+        partial_id, invalid_id, verified_id = (str(UUID(int=i)) for i in range(1, 4))
+        partial = self.finished_connection(partial_id)
+        partial["worker_manifest"].pop("manifest_digest")
+        self.manager._save(partial)
+        invalid = self.finished_connection(invalid_id)
+        invalid["worker_manifest"]["manifest_digest"] = "invalid"
+        self.manager._save(invalid)
+        self.finished_connection(verified_id)
+
+        result = self.manager.compact_connections("", {self.worker.run_id: "b" * 64})
+
+        self.assertEqual(result["connection_removed"], 1)
+        self.assertEqual(result["connection_records"], 2)
+        self.assertEqual(self.manager._read(partial_id), partial)
+        self.assertEqual(self.manager._read(invalid_id), invalid)
+        self.assertTrue(self.manager.replay.path(verified_id).exists())
+
+    def test_legacy_finished_record_requires_original_worker_scope_and_termination(
+        self,
+    ):
+        operation_id = self.worker.scope["operation_id"]
+        record = self.finished_connection(operation_id)
+        record.pop("worker_manifest")
+        self.manager._save(record)
+        self.worker.recover()
+        receipt = self.worker.proof["receipt"]
+        receipt["operation_id"] = str(uuid4())
+        self.assertEqual(self.manager.retention_candidates("")["run_ids"], [])
+        self.assertEqual(
+            self.manager.compact_connections("", {self.worker.run_id: "d" * 64})[
+                "connection_removed"
+            ],
+            0,
+        )
+        receipt["operation_id"] = operation_id
+        self.assertEqual(
+            self.manager.retention_candidates("")["run_ids"], [self.worker.run_id]
+        )
+        self.assertEqual(
+            self.manager.compact_connections("", {self.worker.run_id: "d" * 64})[
+                "connection_removed"
+            ],
+            1,
+        )
+
+    def test_restart_claim_gate_waits_for_matching_setup_proof_and_qualification(self):
+        self.worker.scope["phase"] = "setup"
+        token = self.manager.activate(self.worker.scope)["token"]
+        self.worker.recover()
+        proof = self.worker.proof
+        self.worker.proof = None
+        for _ in range(2):
+            self.manager.reconcile()
+        self.reopen_manager()
+        self.assertFalse(self.manager.admission()["ready"])
+        self.worker.proof = proof
+        proof["receipt"]["manifest_digest"] = "f" * 64
+        self.manager.reconcile()
+        self.assertFalse(self.manager.admission()["ready"])
+        proof["receipt"]["manifest_digest"] = self.worker.manifest_digest
+        proof["receipt"]["schema_version"] = True
+        self.manager.reconcile()
+        self.assertFalse(self.manager.admission()["ready"])
+        proof["receipt"]["schema_version"] = 1
+        self.worker.instance = str(uuid4())
+        self.manager.reconcile()
+        self.assertIn("original worker state", self.manager.admission()["reason"])
+        self.worker.instance = self.worker.scope["worker_instance"]
+
+        with ConnectionServer(
+            ("127.0.0.1", 0), self.manager, "c" * 48, "w" * 48
+        ) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = CompactClient(
+                    self.worker,
+                    f"http://127.0.0.1:{server.server_port}",
+                    "c" * 48,
+                    directory=self.root / "client",
+                )
+                preflight = NativePreflight(None, client, Journal(self.root / "state"))
+                self.worker.qualified = True
+                preflight.ready_worker = available_worker(self.worker.capabilities())
+                self.assertFalse(preflight.claim_ready())
+                self.manager.reconcile()
+                self.manager.reconcile()
+                self.assertEqual(self.manager.admission(), {"ready": True})
+                self.worker.qualified = False
+                self.assertFalse(preflight.claim_ready())
+                self.worker.qualified = True
+                self.assertTrue(preflight.claim_ready())
+                with self.assertRaises(Rejected):
+                    self.manager.grant(token, host="pypi.org")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertFalse(preflight.claim_ready())
+
+    def test_restart_keeps_agent_fenced_without_a_durable_login_return(self):
+        token = self.activate()
+        self.worker.recover()
+        for _ in range(2):
+            self.manager.reconcile()
+        self.reopen_manager()
+        self.manager.reconcile()
+        self.assertIn("subscription login return", self.manager.admission()["reason"])
+        self.assertEqual(self.manager.status("codex", 1)["available"], True)
+        with self.assertRaises(Conflict):
+            self.manager.finish(
+                self.worker.scope, token, files=self.files, terminated=True
+            )
+        with self.assertRaises(Rejected):
+            self.manager.grant(token, host="chatgpt.com")
+
+    def test_restart_matches_original_scope_for_pre_upgrade_setup_records(self):
+        self.worker.scope["phase"] = "setup"
+        self.manager.activate(self.worker.scope)
+        operation = self.worker.scope["operation_id"]
+        record = self.manager._read(operation)
+        del record["worker_manifest"]
+        self.manager._save(record)
+        self.worker.recover()
+        self.worker.proof["scope"]["source_digest"] = "f" * 64
+        self.manager.reconcile()
+        self.assertFalse(self.manager.admission()["ready"])
+        self.worker.proof["scope"] = dict(self.worker.scope)
+        self.manager.reconcile()
+        self.assertTrue(self.manager.admission()["ready"])
 
     def test_reconciliation_fences_lost_subscription_return(self):
         token = self.activate()
@@ -665,6 +965,9 @@ class ConnectionTests(unittest.TestCase):
                 terminated=True,
             )
         self.assertEqual(self.manager.completed_login(**request), {"available": False})
+        self.worker.recover()
+        self.reopen_manager()
+        self.manager.reconcile()
         self.manager.reconcile()
         self.assertFalse((self.root / "logins/execution-lease.json").exists())
         self.assertEqual(

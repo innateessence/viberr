@@ -104,6 +104,11 @@ a working selected account/model.
 
 Trusted candidate validation uses fresh snapshots and image-owned commands.
 Dependency changes produce run-bound artifacts without replacing trusted tools.
+The native lifecycle checks ownership and source authority before dispatching
+candidate import and validation under the workspace lock. On restart it resumes
+the saved phase with the original operation identities and deadline. An
+ordinary repair starts a new attempt only after failed validation has a
+termination receipt.
 Visual review requires actual source-bound browser captures. Delivery checks
 source/export digests, protected receipts, checks, reviews and repository identity
 before publishing a PR. A human reviews and merges it.
