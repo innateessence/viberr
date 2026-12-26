@@ -23,7 +23,11 @@ discovery and source reads.
 Project discovery follows monitoring and workflow switches. A claim additionally
 requires a processing mode and an approved profile bound to the current runner
 identity. The app offers exact queue items in queue order and eligible profiles
-in turn order. Each profile resolves a connection and model for fixes, incoming
+in turn order. [Queue decisions](../work_queue/decisions.py) evaluate eligibility,
+dependencies and ordering. [Queue services](../work_queue/services.py) own the
+claim transaction and recheck eligibility using the same branch selection as
+the preview. Reviews and analysis do not receive a work branch. Each profile
+resolves a connection and model for fixes, incoming
 PR reviews and project analysis. A task can run only if its route is enabled.
 Factory fixes need both the fixes route and an approved review route. Intake,
 specification and build use the fixes connection. Reviewers and the decision
