@@ -1,0 +1,50 @@
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    # The pip fetcher also reads requirements files one directory below the root.
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      python-routine:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "docker"
+    directories: ["/", "/deploy/docker"]
+    # Compose has its own updater.
+    exclude-paths: ["docker-compose.yml"]
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "python"
+        versions: [">= 3.13"]
+      - dependency-name: "postgres"
+        versions: [">= 18"]
+    groups:
+      docker-bases:
+        patterns: ["*"]
+
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    ignore:
+      - dependency-name: "postgres"
+        versions: [">= 18"]
+    groups:
+      compose-images:
+        patterns: ["*"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    groups:
+      workflow-routine:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
