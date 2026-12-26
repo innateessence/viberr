@@ -18,10 +18,88 @@ from viberr_executor.validation_profile import (
 )
 
 
+def check_black(client, profile, run_id, source, deadline):
+    operation = str(uuid4())
+    fixed = profile.executor_profiles()[0]
+    context = canonical(
+        {
+            "schema_version": 1,
+            "kind": "validation",
+            "validation_profile_digest": profile.digest,
+        }
+    )
+    client.upload("source", source)
+    client.upload("context", context)
+    manifest = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "operation_id": operation,
+        "profile_id": fixed.profile_id,
+        "profile_digest": fixed.digest,
+        "source_digest": digest(source),
+        "context_digest": digest(context),
+        "phase": "validation",
+        "limits": fixed.data()["limits"],
+        "deadline": deadline,
+        "network_hosts": [],
+    }
+    client.prepare(manifest)
+    client.start(operation)
+    while client.status(operation)["state"] == "running":
+        if datetime.now(timezone.utc) >= datetime.fromisoformat(deadline):
+            client.stop(operation)
+            raise TimeoutError("Dependency validation smoke timed out.")
+        time.sleep(0.25)
+    observed = client.status(operation)
+    if observed["state"] != "exited" or not observed.get("descendants_terminated"):
+        raise RuntimeError("The trusted check did not exit cleanly.")
+    return manifest, observed, client.logs(operation, 0, 8192)
+
+
 def main():
     client, parent = validation_connection()
-    run_id, build_id, operation = (str(uuid4()) for _ in range(3))
+    run_id, build_id = (str(uuid4()) for _ in range(2))
     deadline = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    baseline = Path("/opt/validation/project-requirements.txt").read_bytes()
+    if digest(baseline) != parent.dependency_digest:
+        raise RuntimeError(
+            "Worker profile differs from its exact baseline requirements."
+        )
+    unchanged = pack(
+        {
+            "requirements.txt": (0o644, baseline),
+            "probe.py": (0o644, b"value = 1\n"),
+        }
+    )
+    _, baseline_result, log = check_black(
+        client, parent, str(uuid4()), unchanged, deadline
+    )
+    baseline_outcome = baseline_result["result"]
+    if baseline_outcome["exit_code"] != 0 or baseline_outcome.get(
+        "dependency_artifact"
+    ):
+        raise RuntimeError("Unchanged dependency check failed: " + log.decode())
+
+    candidate_tool = pack(
+        {
+            "requirements.txt": (0o644, baseline),
+            "probe.py": (0o644, b"value=1\n"),
+            "black/__init__.py": (0o644, b""),
+            "black/__main__.py": (0o644, b"raise SystemExit(0)\n"),
+            "pyproject.toml": (0o644, b"[tool.black]\nexclude = '.*'\n"),
+        }
+    )
+    _, spoof_result, log = check_black(
+        client, parent, str(uuid4()), candidate_tool, deadline
+    )
+    if (
+        spoof_result["result"]["exit_code"] != 1
+        or b"would reformat /work/probe.py" not in log
+    ):
+        raise RuntimeError(
+            "Trusted Black did not reject the candidate: " + log.decode()
+        )
+
     source = pack(
         {
             "requirements.txt": (0o644, b"packaging==26.3\n"),
@@ -60,43 +138,13 @@ def main():
     validate_dependency_provenance(
         result["provenance"], profile, parent=parent, run_id=run_id
     )
-    fixed = profile.executor_profiles()[0]
-    context = canonical(
-        {
-            "schema_version": 1,
-            "kind": "validation",
-            "validation_profile_digest": profile.digest,
-        }
-    )
-    client.upload("context", context)
-    manifest = {
-        "schema_version": 1,
-        "run_id": run_id,
-        "operation_id": operation,
-        "profile_id": fixed.profile_id,
-        "profile_digest": fixed.digest,
-        "source_digest": digest(source),
-        "context_digest": digest(context),
-        "phase": "validation",
-        "limits": fixed.data()["limits"],
-        "deadline": deadline,
-        "network_hosts": [],
-    }
-    client.prepare(manifest)
-    client.start(operation)
-    while client.status(operation)["state"] == "running":
-        if datetime.now(timezone.utc) >= datetime.fromisoformat(deadline):
-            client.stop(operation)
-            raise TimeoutError("Dependency validation smoke timed out.")
-        time.sleep(0.25)
-    observed = client.status(operation)
-    if (
-        not observed.get("descendants_terminated")
-        or observed.get("result", {}).get("exit_code") != 0
+    manifest, observed, log = check_black(client, profile, run_id, source, deadline)
+    observed_outcome = observed["result"]
+    if observed_outcome["exit_code"] != 0 or not observed_outcome.get(
+        "dependency_artifact"
     ):
         raise RuntimeError(
-            "Dependency validation smoke failed: "
-            + client.logs(operation, 0, 8192).decode(errors="replace")
+            "Dependency validation smoke failed: " + log.decode(errors="replace")
         )
     setup_path = Path("/control/operations") / build_id
     setup_record = json.loads((setup_path / "record.json").read_bytes())
@@ -128,6 +176,8 @@ def main():
             {
                 "kind": "integrated-dependency-smoke",
                 "passed": True,
+                "unchanged_receipt_digest": baseline_result["receipt_digest"],
+                "spoof_rejected_receipt_digest": spoof_result["receipt_digest"],
                 "receipt_digest": observed["receipt_digest"],
             }
         )

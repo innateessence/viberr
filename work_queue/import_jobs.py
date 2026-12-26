@@ -1,10 +1,7 @@
 """PostgreSQL-backed issue import jobs shared by UI and scheduler."""
 
-import logging
 import threading
-import time
 from datetime import timedelta
-from pathlib import Path
 from uuid import uuid4
 
 from django.core.exceptions import ImproperlyConfigured, ValidationError
@@ -16,6 +13,8 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import APISettings, Credential
 from projects.models import Project
+from system_logs.events import Event, log_event
+
 from .models import ImportJob
 from .tasks import (
     import_auto_issues,
@@ -24,8 +23,6 @@ from .tasks import (
     sync_ready,
 )
 
-
-logger = logging.getLogger(__name__)
 LEASE_SECONDS = 120
 RETRY_SECONDS = 60
 IMPORT_FAILURE = "Issue import failed."
@@ -150,7 +147,7 @@ def finish_import(job, summary, *, failed=False):
     )
 
 
-def run_import(job):
+def run_import(job, *, progress=None):
     stopped = threading.Event()
 
     def heartbeat():
@@ -159,7 +156,6 @@ def run_import(job):
                 close_old_connections()
                 if not renew_import(job):
                     return
-                Path("/tmp/viberr-scheduler-heartbeat").write_text(str(time.time()))
         finally:
             close_old_connections()
 
@@ -175,6 +171,8 @@ def run_import(job):
                 lease_until__gt=timezone.now(),
             ).exists():
                 raise RuntimeError("Issue import ownership expired.")
+            if progress is not None:
+                progress()
 
         summary = import_auto_issues(
             scheduled=job.scheduled, checkpoint=checkpoint, job=job
@@ -185,7 +183,7 @@ def run_import(job):
             if finish_import(job, {"error": IMPORT_FAILURE}, failed=True):
                 job.refresh_from_db(fields=["sync_attempt_at"])
                 recover_import(job, timezone.now(), delay=RETRY_SECONDS)
-                logger.warning("Issue import failed; retry queued.", exc_info=False)
+                log_event(Event.IMPORT_RETRY_QUEUED)
     finally:
         stopped.set()
         thread.join(timeout=5)
@@ -225,7 +223,7 @@ def enqueue_scheduled_import(settings, now):
     ).update(sync_attempt_at=None, available_at=now)
 
 
-def tick():
+def tick(*, progress=None):
     settings = APISettings.objects.filter(
         pk=1,
         github_credential__provider=Credential.Provider.GITHUB,
@@ -243,4 +241,4 @@ def tick():
             enqueue_scheduled_import(settings, now)
     job = claim_import()
     if job is not None:
-        run_import(job)
+        run_import(job, progress=progress)

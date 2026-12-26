@@ -98,11 +98,46 @@ binary or unavailable. Use the code area's scrollbars to inspect long lines.
 See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
 and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 
+## Python dependency pins
+
+The application installs the exact Python 3.12 runtime closure in
+`requirements.txt`. The worker binds the original bytes of this file to the
+registered validation profile. Candidate changes to those bytes require a
+verified setup artifact before the offline validation checks can run.
+
+The worker and tools image install the additional trusted check dependencies
+from `viberr_executor/validation-requirements.txt`. The validation recipe
+selects the image's Black, Ruff, mypy and Django plugin. Application checks use
+the baseline runtime environment or a verified candidate environment. The
+tools and offline distribution job also use the build dependencies in
+`requirements-dev.txt`.
+
+Edit the matching `.in` file to change a direct pin. From the checkout, regenerate
+the three locks with the Docker resolver and review the exported files before
+copying them into the checkout.
+
+```sh
+pins=$(mktemp -d)
+docker build --no-cache --target dependency-pins --output "type=local,dest=$pins" .
+cp "$pins/requirements.txt" requirements.txt
+cp "$pins/viberr_executor/validation-requirements.txt" viberr_executor/validation-requirements.txt
+cp "$pins/requirements-dev.txt" requirements-dev.txt
+```
+
+This command may refresh transitive pins. For a targeted transitive-only update,
+edit its lock entry directly and check that the package still satisfies the
+dependency graph. `bash test.sh` builds the tools image, resolves the declared
+dependency sets offline from the downloaded pinned wheels, and rejects missing,
+extra or incompatible pins. The Docker images also install those wheels with
+network access disabled. The boundary checks exercise exact baseline binding,
+credential-free dependency setup and rejection of candidate tool overrides.
+
 ## Troubleshooting
 
 | Symptom | Where to check |
 | --- | --- |
 | Dashboard fails to load | Run `docker compose ps` and inspect `docker compose logs --tail=100 app postgres`. Check the bind address, port, PostgreSQL readiness and startup migrations. |
+| Dashboard loads but discovery, PR observations or login cleanup stop progressing | Check the scheduler section below and the logs for the affected workload. |
 | GitHub sync is skipped or fails | In **Queue**, read the last sync result. Verify **Monitored**, the workflow switches and the import connection in **Settings**. Use **Connections → Test connection** to check repository metadata. Check repository permissions and retry after any displayed provider backoff. [GitHub setup](connections.md#github) |
 | Work is queued and waiting | Follow the wait link from **Queue**. Check processing controls, schedule, project access and required model rows, then check **Activity** for allowance and **Health** for current worker evidence. [Runner settings](runner-settings.md) |
 | Provider cannot connect | Check the selected subscription's **Manage** page or test the installed model list on the saved Ollama connection. Check that the runner has preflight access and the worker has recent qualification. [Connections](connections.md) |
@@ -121,6 +156,35 @@ it runs.
 Use **System → Logs** for redacted application events such as discovery
 failures. Runner process output is available separately through Docker.
 [Log contents and retention](system-logs.md).
+
+### Scheduler progress
+
+The app reports readiness through `/health/` when Gunicorn can serve requests
+and PostgreSQL answers a query. A scheduler can retry while the Docker app
+still reports healthy. After a database outage, the web probe resumes on a
+successful query and each scheduler retries on its own.
+
+Run `docker compose logs --tail=100 app` for restart messages. The app retries
+each workload after 1 second, doubling the delay up to 30 seconds. A workload
+with no progress for 3 minutes is restarted. Login cleanup uses a 30-second
+deadline. Import lease renewals are independent of the progress deadline.
+Durable leases and retry timestamps continue to control when interrupted work
+can next be claimed. A publication observation uses the existing read lease.
+Login cleanup retries the same runner disconnect cutoff after an uncertain
+response.
+
+The app's local progress files are
+`/tmp/viberr-scheduler-imports.json`,
+`/tmp/viberr-scheduler-publications.json`, and
+`/tmp/viberr-scheduler-login_cleanup.json`. For example, inspect the import
+report with `docker compose exec app cat /tmp/viberr-scheduler-imports.json`.
+The timestamps are Unix seconds. `idle` indicates a completed pass and
+`working` indicates a pass in progress. `retrying` follows a failed process
+and `stale` indicates a progress timeout. Missing reports are expected before
+the first pass. If a workload repeatedly stalls, inspect its GitHub connection,
+runner connectivity or database logs before restarting the app. If the app
+cannot confirm termination of an old scheduler process group, inspect the app
+logs and restart the app to clear the group.
 
 ## Subscription login
 
@@ -342,7 +406,19 @@ candidate revision; none is a status-only alias. Repository protections and
 workflow producer identities are separate trusted configuration and must not be
 bypassed. No check starts paid agents or enables processing.
 
+See [Dependency maintenance](dependency-maintenance.md) for proposal review and
+security alert triage.
+
 ## Drain, backup and upgrade
+
+### Upgrade from Django 4.1 to 5.2 LTS
+
+Use the drain and backup procedure below, and record the exact pre-upgrade image
+set. Django 5.2 requires PostgreSQL 14 or newer. The Compose PostgreSQL 17
+image and the PostgreSQL 15 server in the validation worker both meet that
+requirement.
+Restore a verified pre-upgrade backup into a separate project using
+its matching checkout and images for rollback.
 
 ### Upgrade an installation created before the Viberr rename
 

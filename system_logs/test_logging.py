@@ -1,12 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import sys
 from datetime import timedelta
+from threading import Barrier
 from unittest.mock import patch
 from urllib.parse import quote
 
-from django.db import DatabaseError, connection, transaction
-from django.test import RequestFactory, TestCase, override_settings
+from django.db import DatabaseError, connection, connections, transaction
+from django.test import RequestFactory, TestCase, TransactionTestCase, override_settings
 from django.urls import resolve
 from django.utils import timezone
 
@@ -14,6 +16,7 @@ from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from work_queue.tasks import import_auto_issues
 
+from .events import Event, log_event
 from .handlers import SystemLogHandler
 from .models import SystemLog
 
@@ -31,7 +34,8 @@ class SystemLogHandlerTests(TestCase):
     ):
         record = logging.LogRecord(source, level, __file__, 1, message, (), exc_info)
         record.__dict__.update(extra or {})
-        SystemLogHandler().handle(record)
+        with self.captureOnCommitCallbacks(execute=True):
+            SystemLogHandler().handle(record)
         return SystemLog.objects.first()
 
     def credential(self, secret="private-log-token"):
@@ -41,14 +45,16 @@ class SystemLogHandlerTests(TestCase):
         return credential
 
     def test_configured_application_logger_persists_formatted_event(self):
-        logging.getLogger("work_queue.tasks").info("Project %s synced.", 42)
+        with self.captureOnCommitCallbacks(execute=True):
+            logging.getLogger("work_queue.tasks").info("Project %s synced.", 42)
         entry = SystemLog.objects.get()
         self.assertEqual(entry.message, "Project 42 synced.")
         self.assertEqual(entry.source, "work_queue.tasks")
         self.assertEqual(entry.level, "info")
 
     def test_issue_sync_creates_a_real_system_log(self):
-        import_auto_issues()
+        with self.captureOnCommitCallbacks(execute=True):
+            import_auto_issues()
         self.assertIn("Auto issue import skipped", SystemLog.objects.get().message)
 
     def test_configured_credentials_are_redacted_before_storage(self):
@@ -142,6 +148,15 @@ class SystemLogHandlerTests(TestCase):
             cursor.execute("SELECT 1")
             self.assertEqual(cursor.fetchone(), (1,))
 
+    def test_pruning_failure_rolls_back_the_new_entry(self):
+        with patch(
+            "django.db.models.QuerySet.delete",
+            side_effect=DatabaseError("private failure"),
+        ):
+            self.emit("Safe event")
+        self.assertFalse(SystemLog.objects.exists())
+        self.assertFalse(connection.needs_rollback)
+
     def test_failed_database_write_rolls_back_its_savepoint(self):
         with patch(
             "system_logs.handlers.safe_record",
@@ -167,7 +182,8 @@ class SystemLogHandlerTests(TestCase):
         self.assertFalse(connection.needs_rollback)
 
     def test_real_request_warning_is_captured_without_request_data(self):
-        self.client.get("/missing-private-path/?token=private-query")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.get("/missing-private-path/?token=private-query")
         entry = SystemLog.objects.get(source="django.request")
         self.assertEqual(entry.message, "HTTP 404 · unmatched route")
         self.assertNotIn("private", entry.message)
@@ -203,3 +219,151 @@ class SystemLogHandlerTests(TestCase):
         entry = self.emit("x" * 70000)
         self.assertIn("withheld", entry.message)
         self.assertLess(len(entry.message), 4000)
+
+    def test_routine_event_ignores_broken_credentials_without_a_scan(self):
+        Credential.objects.create(
+            name="Broken", provider="github", kind="token", encrypted_payload="broken"
+        )
+        with (
+            patch("system_logs.redaction.secret_values") as secret_values,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            log_event(Event.SYNC_FINISHED, 4, 3, 2)
+        secret_values.assert_not_called()
+        entry = SystemLog.objects.get()
+        self.assertEqual(entry.source, "work_queue.tasks")
+        self.assertEqual(entry.level, "info")
+        self.assertEqual(
+            entry.message,
+            "GitHub sync finished. Projects synced: 4. New items: 3. Failed projects: 2.",
+        )
+
+    def test_malformed_structured_records_withhold_message_and_source(self):
+        class UntrustedInt(int):
+            def __str__(self):
+                return "private-value"
+
+        fields = [
+            ("private-value",),
+            (b"private-value",),
+            ({"password": "private-value"},),
+            (UntrustedInt(1),),
+            (True,),
+            (-1,),
+            (2**63,),
+            (1, 2),
+            (),
+        ]
+        for args in fields:
+            with self.subTest(args=args):
+                record = logging.LogRecord(
+                    "credentials.views",
+                    logging.INFO,
+                    __file__,
+                    1,
+                    Event.CREDENTIAL_UPDATED,
+                    (),
+                    None,
+                )
+                record.args = args
+                with self.captureOnCommitCallbacks(execute=True):
+                    SystemLogHandler().handle(record)
+                entry = SystemLog.objects.first()
+                self.assertEqual(entry.source, "application")
+                self.assertIn("withheld", entry.message)
+                self.assertEqual(entry.details, "")
+
+    def test_forged_structured_metadata_cannot_bypass_redaction(self):
+        self.credential("private-value")
+        entry = self.emit(
+            "private-value",
+            source="credentials.views",
+            extra={"event": Event.CREDENTIAL_UPDATED, "fields": (1,)},
+        )
+        self.assertEqual(entry.message, "[redacted]")
+
+    def test_unexpected_source_or_traceback_on_structured_record_is_withheld(self):
+        for source, exc_info in (
+            ("private-value", None),
+            ("credentials.views", (ValueError, ValueError("private-value"), None)),
+        ):
+            record = logging.LogRecord(
+                source,
+                logging.INFO,
+                __file__,
+                1,
+                Event.CREDENTIAL_UPDATED,
+                (1,),
+                exc_info,
+            )
+            with self.captureOnCommitCallbacks(execute=True):
+                SystemLogHandler().handle(record)
+            entry = SystemLog.objects.first()
+            self.assertEqual(entry.source, "application")
+            self.assertIn("withheld", entry.message)
+            self.assertEqual(entry.details, "")
+
+    def test_failed_redaction_query_does_not_break_callers_transaction(self):
+        def fail_query():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 / 0")
+
+        with patch("system_logs.redaction.secret_values", side_effect=fail_query):
+            entry = self.emit("private event")
+        self.assertIn("withheld", entry.message)
+        self.assertFalse(connection.needs_rollback)
+
+
+class SystemLogTransactionTests(TransactionTestCase):
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+    def test_commit_redacts_uncommitted_credential_and_rollback_discards_event(self):
+        with transaction.atomic():
+            credential = Credential(name="Pending", provider="github", kind="token")
+            credential.set_secret("pending-secret-value")
+            credential.save()
+            logging.getLogger("work_queue.tasks").info("Access pending-secret-value")
+            self.assertFalse(SystemLog.objects.exists())
+        self.assertEqual(SystemLog.objects.get().message, "Access [redacted]")
+
+        with transaction.atomic():
+            log_event(Event.IMPORT_NO_CREDENTIAL)
+            transaction.set_rollback(True)
+        self.assertEqual(SystemLog.objects.count(), 1)
+
+    def test_delayed_commit_uses_original_event_time_for_retention(self):
+        with transaction.atomic():
+            expired = timezone.now() - timedelta(days=8)
+            with patch("system_logs.handlers.timezone.now", return_value=expired):
+                log_event(Event.IMPORT_NO_CREDENTIAL)
+        self.assertFalse(SystemLog.objects.exists())
+
+    @patch("system_logs.handlers.MAX_ENTRIES", 8)
+    def test_concurrent_connections_never_exceed_retention_without_scheduler(self):
+        now = timezone.now()
+        for number in range(8):
+            SystemLog.objects.create(
+                level="info", source="fixture", message=f"Old {number}", created_at=now
+            )
+        SystemLog.objects.create(
+            level="info",
+            source="fixture",
+            message="Expired with highest primary key",
+            created_at=now - timedelta(days=8),
+        )
+        ready = Barrier(8, timeout=15)
+
+        def write(number):
+            try:
+                ready.wait()
+                log_event(Event.CREDENTIAL_UPDATED, number)
+                return SystemLog.objects.count()
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            counts = list(pool.map(write, range(8)))
+        self.assertEqual(counts, [8] * 8)
+        self.assertCountEqual(
+            SystemLog.objects.values_list("message", flat=True),
+            [f"Credential {number} updated." for number in range(8)],
+        )
