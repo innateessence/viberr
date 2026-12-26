@@ -20,19 +20,17 @@ def secret_values():
     values.extend(
         database.get("PASSWORD", "") for database in settings.DATABASES.values()
     )
-    for credential in Credential.all_objects.exclude(encrypted_payload="").iterator():
+    fields = ("provider", "kind", "encrypted_payload")
+    current = Credential.all_objects.exclude(encrypted_payload="").order_by()
+    retained = CredentialSecretVersion.objects.exclude(encrypted_payload="").order_by()
+    # Read both sets in one snapshot so concurrent rotation cannot split the scan.
+    payloads = current.values_list(*fields).union(
+        retained.values_list(*fields), all=True
+    )
+    for provider, kind, payload in payloads.iterator():
+        credential = Credential(provider=provider, kind=kind, encrypted_payload=payload)
         values.extend(credential_values(credential))
-        values.append(credential.encrypted_payload)
-    for version in CredentialSecretVersion.objects.exclude(
-        encrypted_payload=""
-    ).iterator():
-        credential = Credential(
-            provider=version.provider,
-            kind=version.kind,
-            encrypted_payload=version.encrypted_payload,
-        )
-        values.extend(credential_values(credential))
-        values.append(version.encrypted_payload)
+        values.append(payload)
     variants = set()
     for value in values:
         if value:
