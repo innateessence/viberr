@@ -429,6 +429,12 @@ hashes, ownership and permissions. Treat backups as credentials. Record the
 reported backup UUID and volume. Verify the backup by [restoring into a
 separate project](#restore-into-a-separate-project) with processing disabled.
 
+Connection journal compaction creates replay receipts in the private runner
+volume. Keep the complete runner volume in backups. For a rollback to a runner
+image predating connection compaction, use the matching quiescent backup and
+recovery procedure. Earlier images do not read these receipts. Reconcile any
+operations after the backup before allowing dispatch.
+
 After verifying the separate restore, return to the original installation's
 checkout and deployment environment in a separate shell. Build reviewed images
 with `bash run.sh --build`. While still drained, disable or pause previously

@@ -192,6 +192,14 @@ def eligible_runs(runner):
     )
 
 
+def connection_receipts(runner, run_ids):
+    runs = eligible_runs(runner).filter(pk__in=run_ids).exclude(finish_digest="")
+    return {
+        str(run_id): digest
+        for run_id, digest in runs.values_list("pk", "finish_digest")
+    }
+
+
 def purge_candidates(runner, now=None):
     now = now or timezone.now()
     runs = candidates(runner, legacy_profile(runner), now, "document_days", "log_days")
