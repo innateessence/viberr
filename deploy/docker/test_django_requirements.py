@@ -16,16 +16,17 @@ def pinned_versions(path: Path) -> dict[str, str]:
 
 
 class DjangoRequirementsTests(unittest.TestCase):
-    def test_application_and_validation_use_matching_django_pins(self):
+    def test_application_and_validation_keep_distinct_dependency_sets(self):
         application = pinned_versions(ROOT / "requirements.txt")
         validation = pinned_versions(
             ROOT / "viberr_executor" / "validation-requirements.txt"
         )
-        for package in ("django", "django-stubs", "django-stubs-ext"):
-            with self.subTest(package=package):
-                self.assertIn(package, application)
-                self.assertIn(package, validation)
-                self.assertEqual(application[package], validation[package])
+        self.assertIn("django", application)
+        self.assertTrue(
+            {"black", "ruff", "mypy", "django-stubs", "django-stubs-ext"}
+            <= validation.keys()
+        )
+        self.assertFalse(application.keys() & validation.keys())
 
     def test_installed_django_matches_application_pin(self):
         application = pinned_versions(ROOT / "requirements.txt")
