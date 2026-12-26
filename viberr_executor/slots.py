@@ -129,6 +129,9 @@ class SlotRuntime:
                     ]
                 (path / "backend-secret").unlink(missing_ok=True)
                 self.seal(record)
+            elif record.get("state") == "prepared":
+                # The old boot's prepared operation can never launch on this boot.
+                SlotRuntime.stop(self, record["operation_id"])
         self.sweep_abandoned_uploads()
 
     def reset(self):
@@ -184,8 +187,9 @@ class SlotRuntime:
             "binding_digest": digest(canonical(binding(self))),
         }
 
-    def seal(self, record):
-        record["receipt_digest"] = digest(
+    @staticmethod
+    def receipt_digest(record):
+        return digest(
             canonical(
                 {
                     "manifest": record["manifest"],
@@ -194,6 +198,9 @@ class SlotRuntime:
                 }
             )
         )
+
+    def seal(self, record):
+        record["receipt_digest"] = self.receipt_digest(record)
         self.save(record)
 
     @staticmethod
@@ -802,6 +809,12 @@ class SlotRuntime:
             if record["state"] != "exited" or not record.get("descendants_terminated"):
                 raise Conflict("Only terminated operations may be purged.")
             done = set(record.get("resources_removed", [])) | selected
+            if (
+                "source" in selected
+                and "source" not in record.get("resources_removed", [])
+                and record["receipt_digest"] == self.receipt_digest(record)
+            ):
+                record["verified_termination_digest"] = record["receipt_digest"]
             record["resources_removed"] = sorted(done)
             self.save(record)
             if "source" in selected:
