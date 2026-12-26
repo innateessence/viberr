@@ -33,7 +33,7 @@ jobs:
         run: bash deploy/docker/checks.sh unit --candidate "$GITHUB_WORKSPACE" --commit "$CANDIDATE_SHA"
       - name: Upload bounded Docker evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: docker-test-evidence-${{ github.job }}
           path: ${{ runner.temp }}/docker-checks
@@ -57,7 +57,7 @@ jobs:
         run: bash deploy/docker/checks.sh full --candidate "$GITHUB_WORKSPACE" --commit "$CANDIDATE_SHA"
       - name: Upload bounded Docker evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: docker-test-evidence-${{ github.job }}
           path: ${{ runner.temp }}/docker-checks
@@ -81,7 +81,7 @@ jobs:
         run: bash deploy/docker/checks.sh boundary --candidate "$GITHUB_WORKSPACE" --commit "$CANDIDATE_SHA"
       - name: Upload bounded Docker evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: docker-test-evidence-${{ github.job }}
           path: ${{ runner.temp }}/docker-checks
@@ -105,7 +105,7 @@ jobs:
         run: bash deploy/docker/check-native-codex.sh --candidate "$GITHUB_WORKSPACE" --commit "$CANDIDATE_SHA"
       - name: Upload bounded Docker evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: docker-test-evidence-${{ github.job }}
           path: ${{ runner.temp }}/docker-checks
