@@ -65,6 +65,11 @@ urlpatterns = [
     path("health/", operations_api.health, name="runner_health"),
     path("retention/", operations_api.retention, name="runner_retention"),
     path(
+        "retention/connections/",
+        operations_api.retention_connections,
+        name="runner_retention_connections",
+    ),
+    path(
         "runs/<uuid:run_id>/retention/ack/",
         operations_api.retention_ack,
         name="runner_retention_ack",

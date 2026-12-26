@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from viberr_executor.client import ExecutorRejected, ExecutorUnavailable
 from viberr_executor.contracts import (
     Conflict,
     Rejected,
@@ -49,6 +50,12 @@ from viberr_executor.worker import task_pids
 from viberr_executor.worker_resources import MEMORY_SETTING
 from .browser_login import BrowserLogin
 from .bootstrap_files import private_json
+from .connection_retention import (
+    CAPACITY_REASON,
+    CONNECTION_BATCH,
+    CONNECTION_LIMIT,
+    ConnectionReplay,
+)
 from .environment import getenv
 from .login_protocol import FINGERPRINT, PREFIX, authorization_key
 
@@ -83,8 +90,34 @@ def checked_scope(value):
     return value
 
 
+def connection_manifest(binding):
+    return {
+        key: binding[key] for key in ("run_id", "manifest_digest") if key in binding
+    }
+
+
+def _verified_connection_manifest(record):
+    manifest = record.get("worker_manifest", {})
+    if not isinstance(manifest, dict) or set(manifest) != {"run_id", "manifest_digest"}:
+        return {}
+    try:
+        identifier(manifest["run_id"])
+        sha256(manifest["manifest_digest"])
+    except ValueError:
+        return {}
+    return manifest
+
+
 class CompactConnections:
-    def __init__(self, directory, worker, *, login_root=ROOT, now=time.time):
+    def __init__(
+        self,
+        directory,
+        worker,
+        *,
+        login_root=ROOT,
+        now=time.time,
+        retention_worker=None,
+    ):
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.directory.chmod(0o700)
@@ -100,9 +133,11 @@ class CompactConnections:
         self.login_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.login_root.chmod(0o700)
         self.worker, self.now = worker, now
+        self.retention_worker = worker if retention_worker is None else retention_worker
         self.lock = threading.RLock()
         self.login_lock = None
         self.login_grants = {}
+        self.replay = ConnectionReplay(self.directory)
         self.browser_login = BrowserLogin(self)
         self._restore_lock()
 
@@ -155,6 +190,21 @@ class CompactConnections:
             durable(
                 self.login_root / "execution-lease.json", canonical(record["scope"])
             )
+
+    def _save_new(self, record):
+        operation_id = record["scope"]["operation_id"]
+        self.replay.require_new(operation_id)
+        records = list(self.directory.glob("*.json"))
+        if len(records) >= CONNECTION_LIMIT:
+            raise Conflict(CAPACITY_REASON)
+        if any(self._read(path.stem)["state"] != "finished" for path in records):
+            raise Conflict("Another connection operation needs reconciliation.")
+        self._lock_login()
+        try:
+            self._save(record)
+        except OSError:
+            self._unlock_if_idle()
+            raise
 
     def _login_path(self, provider, credential_id):
         return login_file_path(provider, credential_id, root=self.login_root)
@@ -231,9 +281,10 @@ class CompactConnections:
             ],
         }
 
-    def _current_scope(self, scope):
+    def _current_scope(self, scope, *, worker=None):
         checked_scope(scope)
-        capabilities = self.worker.capabilities()
+        worker = self.worker if worker is None else worker
+        capabilities = worker.capabilities()
         expected = {
             "worker_instance": capabilities.get("instance_id"),
             "worker_boot": capabilities.get("worker_boot"),
@@ -241,7 +292,7 @@ class CompactConnections:
         }
         if any(scope[key] != value for key, value in expected.items()):
             raise Conflict("Connection scope belongs to another worker boot.")
-        bound = self.worker.request(
+        bound = worker.request(
             f"/v4/operations/{scope['operation_id']}/connection-binding"
         )
         if bound.get("scope") != scope:
@@ -249,6 +300,207 @@ class CompactConnections:
                 "Connection scope differs from the registered worker operation."
             )
         return bound
+
+    def _termination_observation(self, record, capabilities):
+        scope = record["scope"]
+        if scope["worker_instance"] != capabilities.get("instance_id"):
+            return (
+                False,
+                "Restore the original worker state to reconcile the connection.",
+            )
+        if scope["worker_boot"] == capabilities.get("worker_boot"):
+            if scope["binding_digest"] != capabilities.get("binding_digest"):
+                return False, "Worker binding changed; verify the original operation."
+            try:
+                observation = self._current_scope(scope)
+            except (ExecutorRejected, Rejected):
+                return (
+                    False,
+                    "Worker evidence is unavailable; verify the original operation.",
+                )
+            terminated = (
+                observation.get("state") == "exited"
+                and observation.get("descendants_terminated") is True
+            )
+            return terminated, ""
+
+        if self._historical_termination(record, capabilities):
+            return True, ""
+        return (
+            False,
+            "Confirm termination for the original operation on the original worker.",
+        )
+
+    def _historical_termination(self, record, capabilities, *, worker=None):
+        scope = record["scope"]
+        worker = self.worker if worker is None else worker
+        try:
+            proof = worker.request(
+                f"/v4/operations/{scope['operation_id']}/connection-termination"
+            )
+            current_boot = identifier(proof["current_boot"])
+            receipt = proof["receipt"]
+            identifier(receipt["run_id"])
+            sha256(receipt["manifest_digest"])
+            sha256(receipt["receipt_digest"])
+            # Existing records still bind the worker instance, operation and input digests.
+            original_manifest = record.get("worker_manifest", {})
+            if (
+                proof["scope"] == scope
+                and current_boot == capabilities.get("worker_boot")
+                and type(receipt["schema_version"]) is int
+                and receipt["schema_version"] == 1
+                and receipt["operation_id"] == scope["operation_id"]
+                and receipt["instance_id"] == scope["worker_instance"]
+                and receipt["state"] == "exited"
+                and receipt["resources_terminated"] is True
+                and all(
+                    receipt[key] == value for key, value in original_manifest.items()
+                )
+            ):
+                return receipt
+        except (ExecutorUnavailable, KeyError, ValueError, TypeError):
+            pass
+        return None
+
+    def _retention_binding(self, record):
+        manifest = record.get("worker_manifest", {})
+        if not isinstance(manifest, dict):
+            return {}
+        if set(manifest) == {"run_id", "manifest_digest"}:
+            return _verified_connection_manifest(record)
+        # Earlier runners did not save the worker's run and manifest identities.
+        scope = record["scope"]
+        worker = self.retention_worker
+        try:
+            capabilities = worker.capabilities()
+            if capabilities.get("instance_id") != scope["worker_instance"]:
+                return {}
+            if capabilities.get("worker_boot") == scope["worker_boot"]:
+                observation = self._current_scope(scope, worker=worker)
+                if (
+                    observation.get("state") != "exited"
+                    or observation.get("descendants_terminated") is not True
+                ):
+                    return {}
+            else:
+                observation = (
+                    self._historical_termination(record, capabilities, worker=worker)
+                    or {}
+                )
+            binding = connection_manifest(observation)
+            identifier(binding["run_id"])
+            sha256(binding["manifest_digest"])
+            if any(binding[key] != value for key, value in manifest.items()):
+                return {}
+        except (ExecutorUnavailable, KeyError, ValueError, TypeError):
+            return {}
+        with self.lock:
+            try:
+                if self._read(scope["operation_id"]) != record:
+                    return {}
+            except FileNotFoundError:
+                return {}
+            self._save({**record, "worker_manifest": binding})
+        return binding
+
+    def _retention_page(self, after):
+        if after != "":
+            identifier(after)
+        paths = sorted(self.directory.glob("*.json"))
+        return [path for path in paths if path.stem > after][: CONNECTION_BATCH + 1]
+
+    def retention_candidates(self, after):
+        with self.lock:
+            page = self._retention_page(after)
+            records = [self._read(path.stem) for path in page[:CONNECTION_BATCH]]
+        run_ids = set()
+        processed = 0
+        for record in records:
+            processed += 1
+            if record["state"] != "finished":
+                continue
+            manifest = record.get("worker_manifest", {})
+            unbound = isinstance(manifest, dict) and set(manifest) != {
+                "run_id",
+                "manifest_digest",
+            }
+            binding = self._retention_binding(record)
+            if binding:
+                run_ids.add(identifier(binding["run_id"]))
+            # Old records may need worker requests. Resolve at most one per pass.
+            if unbound:
+                break
+        next_cursor = page[processed - 1].stem if len(page) > processed else ""
+        return {"run_ids": sorted(run_ids), "next_cursor": next_cursor}
+
+    def compact_connections(self, after, receipts):
+        if not isinstance(receipts, dict) or len(receipts) > CONNECTION_BATCH:
+            raise Rejected("Invalid connection retention receipts.")
+        for run_id, finish_digest in receipts.items():
+            identifier(run_id)
+            sha256(finish_digest)
+        with self.lock:
+            page = self._retention_page(after)[:CONNECTION_BATCH]
+            removed = 0
+            for path in page:
+                record = self._read(path.stem)
+                if record["state"] != "finished":
+                    continue
+                manifest = _verified_connection_manifest(record)
+                finish_digest = receipts.get(manifest.get("run_id"))
+                if finish_digest:
+                    if record["scope"]["operation_id"] != path.stem:
+                        raise Conflict(
+                            "Connection journal identity differs from its operation."
+                        )
+                    self.replay.retire(path, record, finish_digest)
+                    removed += 1
+            remaining = [
+                self._read(path.stem) for path in self.directory.glob("*.json")
+            ]
+            finished = sum(record["state"] == "finished" for record in remaining)
+            unresolved = next(
+                (record for record in remaining if record["state"] != "finished"), None
+            )
+            recovery_reason = ""
+            if unresolved is not None:
+                recovery_reason = (
+                    unresolved.get("recovery_reason")
+                    or "Wait for the original connection operation to finish."
+                )
+            blocking_reason = ""
+            if len(remaining) >= CONNECTION_LIMIT:
+                blocking_reason = CAPACITY_REASON
+            elif page and not removed:
+                blocking_reason = "No connection records in this batch have verified terminal acknowledgement."
+            return {
+                "connection_records": len(remaining),
+                "connection_finished": finished,
+                "connection_unresolved": len(remaining) - finished,
+                "connection_removed": removed,
+                "connection_blocked": len(page) - removed,
+                "connection_limit": CONNECTION_LIMIT,
+                "connection_checked_at": int(self.now()),
+                "connection_blocking_reason": blocking_reason,
+                "connection_recovery_reason": recovery_reason,
+            }
+
+    def admission(self):
+        with self.lock:
+            paths = list(self.directory.glob("*.json"))
+            for path in paths:
+                record = self._read(path.stem)
+                if record["state"] != "finished":
+                    return {
+                        "ready": False,
+                        "reason": record.get("recovery_reason")
+                        or "Wait for the original connection operation to finish.",
+                        "operation_id": record["scope"]["operation_id"],
+                    }
+            if len(paths) >= CONNECTION_LIMIT:
+                return {"ready": False, "reason": CAPACITY_REASON}
+            return {"ready": True}
 
     def prepare(self, scope, connection, *, model, deadline):
         with self.lock:
@@ -313,16 +565,6 @@ class CompactConnections:
                         "Connection operation already binds another intent or is terminal."
                     )
             else:
-                self._lock_login()
-                records = list(self.directory.glob("*.json"))
-                if len(records) >= 1000:
-                    raise Conflict(
-                        "Connection journal capacity requires retention before new work."
-                    )
-                if any(
-                    self._read(item.stem)["state"] != "finished" for item in records
-                ):
-                    raise Conflict("Another connection operation needs reconciliation.")
                 record = {
                     "scope": scope,
                     "intent": intent,
@@ -330,11 +572,11 @@ class CompactConnections:
                     "expires_at": deadline,
                     "state": "prepared",
                 }
+                record["worker_manifest"] = connection_manifest(bound)
                 if login_started_at is not None:
                     record["login_started_at"] = login_started_at
-                self._save(record)
             if files is not None:
-                selected["files"] = files
+                selected = {**selected, "files": files}
             envelope = {
                 "schema_version": 1,
                 "scope": dict(scope),
@@ -345,6 +587,8 @@ class CompactConnections:
                 raise Rejected(
                     "Selected operation connection exceeds the worker credential bound."
                 )
+            if not path.exists():
+                self._save_new(record)
             return envelope
 
     def _bound(self, scope, token):
@@ -366,18 +610,10 @@ class CompactConnections:
             if scope["phase"] == "setup":
                 path = self._path(scope["operation_id"])
                 if not path.exists():
-                    records = list(self.directory.glob("*.json"))
-                    if len(records) >= 1000:
-                        raise Conflict(
-                            "Connection journal capacity requires retention before new work."
-                        )
-                    if any(
-                        self._read(item.stem)["state"] != "finished" for item in records
-                    ):
-                        raise Conflict("Another phase owns network mediation.")
-                    self._lock_login()
                     deadline = datetime.fromisoformat(bound["deadline"]).timestamp()
-                    self._save(
+                    if deadline <= self.now():
+                        raise Conflict("Connection grant expired or is terminal.")
+                    self._save_new(
                         {
                             "scope": scope,
                             "intent": {
@@ -387,6 +623,7 @@ class CompactConnections:
                             "token": secrets.token_urlsafe(48),
                             "expires_at": min(deadline, self.now() + 1800),
                             "state": "prepared",
+                            "worker_manifest": connection_manifest(bound),
                         }
                     )
                 record = self._read(scope["operation_id"])
@@ -652,30 +889,47 @@ class CompactConnections:
     def reconcile(self):
         with self.lock:
             self._prune_login_grants()
+            capabilities = None
             for path in self.directory.glob("*.json"):
                 record = self._read(path.stem)
                 if record["state"] == "finished":
                     continue
-                observation = self._current_scope(record["scope"])
-                if (
-                    observation.get("state") != "exited"
-                    or observation.get("descendants_terminated") is not True
-                ):
+                if capabilities is None:
+                    capabilities = self.worker.capabilities()
+                terminated, reason = self._termination_observation(record, capabilities)
+                if not terminated:
+                    if reason and (
+                        record["state"] != "revoked"
+                        or record.get("recovery_reason") != reason
+                    ):
+                        record.update(state="revoked", recovery_reason=reason)
+                        self._save(record)
                     continue
                 provider = record["intent"]["connection"]["provider"]
                 if provider in FILES:
                     selected = record["intent"]["connection"]
                     returned = record.get("returned_digest")
-                    persisted = digest(
-                        canonical(self._login(provider, selected["credential_id"]))
-                    )
+                    try:
+                        persisted = digest(
+                            canonical(self._login(provider, selected["credential_id"]))
+                        )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        persisted = None
                     if not returned or persisted != returned:
-                        record.update(state="revoked", renewal_unverified=True)
-                        self._save(record)
+                        reason = "Verify the original subscription login return before releasing its fence."
+                        if record.get("recovery_reason") != reason:
+                            record.update(
+                                state="revoked",
+                                renewal_unverified=True,
+                                recovery_reason=reason,
+                            )
+                            self._save(record)
                         continue
                 record.update(
                     state="finished", returned_digest=record.get("returned_digest", "")
                 )
+                record.pop("recovery_reason", None)
+                record.pop("renewal_unverified", None)
                 self._save(record)
             self._unlock_if_idle()
 
@@ -727,6 +981,9 @@ class ConnectionHandler(BaseHTTPRequestHandler):
                 raise Rejected("Invalid mediation request size.")
             controller_paths = {
                 "/v4/usage/read",
+                "/v4/connections/admission",
+                "/v4/connections/retention/candidates",
+                "/v4/connections/retention/compact",
                 "/v4/connections/status",
                 "/v4/connections/prepare",
                 "/v4/logins/begin",
@@ -756,6 +1013,17 @@ class ConnectionHandler(BaseHTTPRequestHandler):
                 result = manager.browser_login.request(
                     self.path.removeprefix(PREFIX), data
                 )
+            elif self.path == "/v4/connections/admission" and not data:
+                result = manager.admission()
+            elif self.path == "/v4/connections/retention/candidates" and set(data) == {
+                "after",
+            }:
+                result = manager.retention_candidates(data["after"])
+            elif self.path == "/v4/connections/retention/compact" and set(data) == {
+                "after",
+                "receipts",
+            }:
+                result = manager.compact_connections(**data)
             elif self.path == "/v4/usage/read" and set(data) == {
                 "provider",
                 "credential_id",
@@ -917,6 +1185,24 @@ class CompactClient:
     def __getattr__(self, name):
         return getattr(self.worker, name)
 
+    def capabilities(self):
+        capabilities = self.worker.capabilities()
+        try:
+            admission = self.mediation.request("/v4/connections/admission", {})
+        except Conflict:
+            admission = {"reason": "Runner connection reconciliation is unavailable."}
+        if admission.get("ready") is not True:
+            reason = (
+                admission.get("reason") or "Runner connection admission is uncertain."
+            )
+            if admission.get("operation_id"):
+                reason += " Operation " + admission["operation_id"] + "."
+            return {
+                **capabilities,
+                "connection_hold": reason,
+            }
+        return capabilities
+
     def request(self, path, data=None):
         if path.startswith("/v3/logins/"):
             parts = path.split("/")
@@ -1044,11 +1330,14 @@ def main():
     from viberr_executor.control_token import read_control_token
 
     worker_token = read_control_token(os.environ["VIBERR_MEDIATION_TOKEN_FILE"])
-    worker = Client(
-        os.environ["VIBERR_EXECUTOR_URL"],
-        read_control_token(os.environ["VIBERR_EXECUTOR_TOKEN_FILE"]),
+    worker_origin = os.environ["VIBERR_EXECUTOR_URL"]
+    executor_token = read_control_token(os.environ["VIBERR_EXECUTOR_TOKEN_FILE"])
+    worker = Client(worker_origin, executor_token)
+    manager = CompactConnections(
+        state / "connections",
+        worker,
+        retention_worker=Client(worker_origin, executor_token, timeout=5),
     )
-    manager = CompactConnections(state / "connections", worker)
     capabilities = worker.capabilities()
     from viberr_executor.validation_profile import ValidationProfile
 
@@ -1119,8 +1408,6 @@ def main():
                     raise RuntimeError("Controller exited; restart the runner.")
                 manager.browser_login.update()
                 if time.monotonic() >= next_reconcile:
-                    from viberr_executor.client import ExecutorUnavailable
-
                     try:
                         manager.reconcile()
                     except ExecutorUnavailable:
