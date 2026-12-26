@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from viberr_runner.compact_connections import (
     CompactClient,
@@ -669,6 +669,166 @@ class ConnectionTests(unittest.TestCase):
             now=lambda: self.clock,
         )
         self.addCleanup(self.manager.close)
+
+    def finished_connection(self, operation_id, *, run_id=None, state="finished"):
+        record = {
+            "scope": {**self.worker.scope, "operation_id": operation_id},
+            "worker_manifest": {
+                "run_id": run_id or self.worker.run_id,
+                "manifest_digest": self.worker.manifest_digest,
+            },
+            "intent": {"connection": {"provider": "setup"}, "model": ""},
+            "token": "completed-grant",
+            "expires_at": 1100,
+            "state": state,
+            "returned_digest": "",
+        }
+        self.manager._save(record)
+        return record
+
+    def test_capacity_recovers_after_restart_for_setup_and_agent(self):
+        history_run = self.worker.run_id
+        for operation in range(1, 1000):
+            self.finished_connection(str(UUID(int=operation)))
+
+        self.worker.run_id = str(uuid4())
+        token = self.activate()
+        full_scope = dict(self.worker.scope)
+        self.assertFalse(self.manager.admission()["ready"])
+        self.assertEqual(self.prepare()["grant"]["token"], token)
+        self.manager.finish(full_scope, token, files=self.files, terminated=True)
+
+        self.worker.scope["operation_id"] = str(uuid4())
+        with self.assertRaisesRegex(Conflict, "capacity"):
+            self.prepare()
+        self.assertIsNone(self.manager.login_lock)
+        self.assertFalse((self.manager.login_root / "execution-lease.json").exists())
+        self.worker.scope["phase"] = "setup"
+        with self.assertRaisesRegex(Conflict, "capacity"):
+            self.manager.activate(self.worker.scope)
+
+        self.reopen_manager()
+        page = self.manager.retention_candidates("")
+        self.assertEqual(page["run_ids"], [history_run])
+        before = self.manager.compact_connections("", {})
+        self.assertEqual(before["connection_records"], 1000)
+        self.assertEqual(before["connection_removed"], 0)
+        self.assertIn("capacity", before["connection_blocking_reason"])
+        result = self.manager.compact_connections("", {history_run: "a" * 64})
+        self.assertEqual(result["connection_records"], 900)
+        self.assertEqual(result["connection_removed"], 100)
+        self.assertTrue(self.manager.admission()["ready"])
+
+        self.worker.scope["operation_id"] = str(UUID(int=1))
+        with self.assertRaisesRegex(Conflict, "retired"):
+            self.manager.activate(self.worker.scope)
+        self.worker.scope["phase"] = "agent"
+        with self.assertRaisesRegex(Conflict, "retired"):
+            self.prepare()
+        self.assertIsNone(self.manager.login_lock)
+        self.assertEqual(
+            self.manager._read(full_scope["operation_id"])["state"], "finished"
+        )
+
+        self.worker.scope.update(phase="setup", operation_id=str(uuid4()))
+        setup = self.manager.activate(self.worker.scope)
+        self.manager.finish(self.worker.scope, setup["token"], terminated=True)
+        self.worker.scope.update(phase="agent", operation_id=str(uuid4()))
+        self.assertTrue(self.prepare()["grant"]["token"])
+        self.assertEqual(len(list(self.manager.directory.glob("*.json"))), 902)
+        self.assertEqual(len(list(self.manager.replay.directory.glob("*.json"))), 100)
+
+    def test_cleanup_preserves_login_owner_and_unresolved_or_wrong_run(self):
+        run_id = self.worker.run_id
+        finished = str(uuid4())
+        wrong_run = str(uuid4())
+        self.finished_connection(finished)
+        self.finished_connection(wrong_run, run_id=str(uuid4()))
+        token = self.activate()
+        self.manager.revoke(self.worker.scope, token)
+        lease = self.manager.login_lock
+        result = self.manager.compact_connections("", {run_id: "b" * 64})
+        self.assertEqual(result["connection_records"], 2)
+        self.assertEqual(result["connection_unresolved"], 1)
+        self.assertEqual(result["connection_blocked"], 2)
+        self.assertIs(self.manager.login_lock, lease)
+        self.assertEqual(
+            self.manager._read(self.worker.scope["operation_id"])["state"], "revoked"
+        )
+        self.assertTrue(self.manager._path(wrong_run).exists())
+        self.assertFalse(self.manager._path(finished).exists())
+        self.assertTrue((self.manager.login_root / "execution-lease.json").exists())
+
+    def test_retirement_retries_after_durable_receipt_precedes_unlink(self):
+        operation_id = self.worker.scope["operation_id"]
+        self.finished_connection(operation_id)
+        approvals = {self.worker.run_id: "c" * 64}
+        with patch.object(Path, "unlink", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self.manager.compact_connections("", approvals)
+        self.assertTrue(self.manager._path(operation_id).exists())
+        self.assertTrue(self.manager.replay.path(operation_id).exists())
+        self.reopen_manager()
+        self.assertEqual(
+            self.manager.compact_connections("", approvals)["connection_removed"], 1
+        )
+        self.assertEqual(
+            self.manager.compact_connections("", approvals)["connection_removed"], 0
+        )
+        receipt = json.loads(self.manager.replay.path(operation_id).read_bytes())
+        self.assertEqual(receipt["scope"], self.worker.scope)
+        self.assertEqual(receipt["run_id"], self.worker.run_id)
+        self.assertEqual(receipt["finish_digest"], "c" * 64)
+        self.assertNotIn("completed-grant", json.dumps(receipt))
+        self.assertIsNone(self.manager.login_lock)
+        with self.assertRaisesRegex(Conflict, "retired"):
+            self.prepare()
+
+    def test_cleanup_skips_unverified_bindings_for_an_acknowledged_run(self):
+        partial_id, invalid_id, verified_id = (str(UUID(int=i)) for i in range(1, 4))
+        partial = self.finished_connection(partial_id)
+        partial["worker_manifest"].pop("manifest_digest")
+        self.manager._save(partial)
+        invalid = self.finished_connection(invalid_id)
+        invalid["worker_manifest"]["manifest_digest"] = "invalid"
+        self.manager._save(invalid)
+        self.finished_connection(verified_id)
+
+        result = self.manager.compact_connections("", {self.worker.run_id: "b" * 64})
+
+        self.assertEqual(result["connection_removed"], 1)
+        self.assertEqual(result["connection_records"], 2)
+        self.assertEqual(self.manager._read(partial_id), partial)
+        self.assertEqual(self.manager._read(invalid_id), invalid)
+        self.assertTrue(self.manager.replay.path(verified_id).exists())
+
+    def test_legacy_finished_record_requires_original_worker_scope_and_termination(
+        self,
+    ):
+        operation_id = self.worker.scope["operation_id"]
+        record = self.finished_connection(operation_id)
+        record.pop("worker_manifest")
+        self.manager._save(record)
+        self.worker.recover()
+        receipt = self.worker.proof["receipt"]
+        receipt["operation_id"] = str(uuid4())
+        self.assertEqual(self.manager.retention_candidates("")["run_ids"], [])
+        self.assertEqual(
+            self.manager.compact_connections("", {self.worker.run_id: "d" * 64})[
+                "connection_removed"
+            ],
+            0,
+        )
+        receipt["operation_id"] = operation_id
+        self.assertEqual(
+            self.manager.retention_candidates("")["run_ids"], [self.worker.run_id]
+        )
+        self.assertEqual(
+            self.manager.compact_connections("", {self.worker.run_id: "d" * 64})[
+                "connection_removed"
+            ],
+            1,
+        )
 
     def test_restart_claim_gate_waits_for_matching_setup_proof_and_qualification(self):
         self.worker.scope["phase"] = "setup"

@@ -222,6 +222,59 @@ class RetentionTests(TestCase):
         self.assertEqual(plan_response.json()["workspaces"], [str(self.run.pk)])
         self.assertEqual(plan_response.headers["Cache-Control"], "no-store")
 
+    def test_connection_retention_receipts_require_owned_terminal_acknowledgement(self):
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer test-token"
+        url = reverse("runner_retention_connections")
+        attempts = {"run_ids": [str(self.run.pk), str(uuid.uuid4())]}
+        response = self.client.post(url, attempts, content_type="application/json")
+        self.assertEqual(response.json(), {"receipts": {}})
+
+        self.ack()
+        foreign = RunnerIdentity.objects.create(
+            name="other", token_digest=token_digest("other-token")
+        )
+        foreign_run = Run.objects.create(
+            runner=foreign,
+            state="completed",
+            finished_at=timezone.now(),
+            finish_digest="a" * 64,
+        )
+        RunRetention.objects.create(
+            run=foreign_run, reporting_acknowledged_at=timezone.now()
+        )
+        nonterminal_run = Run.objects.create(
+            runner=self.runner,
+            state=Run.State.OBSOLETE,
+            finished_at=timezone.now(),
+            finish_digest="b" * 64,
+        )
+        RunRetention.objects.create(
+            run=nonterminal_run, reporting_acknowledged_at=timezone.now()
+        )
+        attempts["run_ids"].extend([str(foreign_run.pk), str(nonterminal_run.pk)])
+        response = self.client.post(url, attempts, content_type="application/json")
+        self.assertEqual(response.json(), {"receipts": {str(self.run.pk): "f" * 64}})
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_connection_retention_receipts_require_proof_and_bounded_canonical_ids(
+        self,
+    ):
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer test-token"
+        url = reverse("runner_retention_connections")
+        response = self.client.post(
+            url,
+            {"run_ids": [str(self.run.pk)]},
+            content_type="application/json",
+            HTTP_X_VIBERR_CONTROLLER_SECRET="incorrect-proof",
+        )
+        self.assertEqual(response.status_code, 409)
+        for run_ids in (["invalid"], [str(self.run.pk)] * 101):
+            with self.subTest(run_ids=len(run_ids)):
+                response = self.client.post(
+                    url, {"run_ids": run_ids}, content_type="application/json"
+                )
+                self.assertEqual(response.status_code, 400)
+
     def older_acknowledged_runs(self):
         runs = [
             Run(
@@ -466,6 +519,10 @@ class OperatorPresentationTests(TestCase):
             "busy": 0,
             "blocking_reason": "previous-global-selection operator-test-token "
             + CONTROLLER_SECRET,
+            "connection_limit": 1000,
+            "connection_records": 1000,
+            "connection_blocking_reason": "operator-test-token",
+            "connection_recovery_reason": CONTROLLER_SECRET,
         }
         response = self.client.post(
             reverse("runner_health"),
@@ -477,6 +534,10 @@ class OperatorPresentationTests(TestCase):
         self.assertEqual(
             self.health.report["blocking_reason"], "[redacted] [redacted] [redacted]"
         )
+        self.assertEqual(self.health.report["connection_limit"], 1000)
+        self.assertEqual(self.health.report["connection_records"], 1000)
+        self.assertEqual(self.health.report["connection_blocking_reason"], "[redacted]")
+        self.assertEqual(self.health.report["connection_recovery_reason"], "[redacted]")
 
     def test_health_gate_sections_use_safe_presentation(self):
         response = self.client.get(reverse("runner_system"))

@@ -32,14 +32,26 @@ def main() -> int:
             max_bytes=8388608,
         )
         directory = Path(getenv("VIBERR_RUNNER_STATE_DIR", "/var/lib/viberr"))
+        mediation = None
+        token_file = getenv("VIBERR_MEDIATION_CONTROLLER_TOKEN_FILE", "")
+        if token_file:
+            from .compact_connections import MediationClient
+
+            mediation = MediationClient(
+                getenv("VIBERR_MEDIATION_URL", "http://127.0.0.1:8792"),
+                Path(token_file).read_text().strip(),
+            )
         with Journal(directory) as journal:
-            maintenance = Maintenance(client, journal, directory / "workspaces")
+            maintenance = Maintenance(
+                client, journal, directory / "workspaces", mediation=mediation
+            )
             Controller(
                 client,
                 journal,
                 stop,
                 maintenance=maintenance,
                 completed=maintenance.acknowledge,
+                connection_maintenance=maintenance.occupied_connections,
             ).run(check=arguments.check)
     except (APIError, JournalError, ValueError, OSError) as exc:
         logging.error(

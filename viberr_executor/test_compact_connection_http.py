@@ -128,6 +128,37 @@ class CompactConnectionHTTPTests(unittest.TestCase):
             },
         )
 
+    def test_worker_and_browser_tokens_cannot_authorize_connection_retirement(self):
+        client, manager, _ = self.stack()
+        scope = {
+            "operation_id": str(uuid4()),
+            "phase": "setup",
+            "worker_instance": str(uuid4()),
+            "worker_boot": str(uuid4()),
+            "binding_digest": "1" * 64,
+            "source_digest": "2" * 64,
+            "context_digest": "3" * 64,
+        }
+        run_id = str(uuid4())
+        manager._save(
+            {
+                "scope": scope,
+                "state": "finished",
+                "worker_manifest": {"run_id": run_id, "manifest_digest": "4" * 64},
+            }
+        )
+        path = "/v4/connections/retention/compact"
+        payload = {"after": "", "receipts": {run_id: "5" * 64}}
+        for token in ("m" * 48, "b" * 48):
+            with self.subTest(token=token[0]):
+                unauthorized = MediationClient(client.mediation.origin, token)
+                with self.assertRaises(Conflict):
+                    unauthorized.request(path, payload)
+        self.assertTrue(manager._path(scope["operation_id"]).exists())
+        self.assertEqual(
+            client.mediation.request(path, payload)["connection_removed"], 1
+        )
+
     def test_actual_adapter_and_both_http_channels_return_selected_refresh(self):
         client, manager, connections = self.stack()
         session = self.prepare(client)
