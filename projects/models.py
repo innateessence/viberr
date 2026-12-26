@@ -109,19 +109,19 @@ class Project(models.Model):
         default_manager_name = "objects"
         constraints = [
             models.CheckConstraint(
-                check=models.Q(max_open_prs__gte=1, max_open_prs__lte=MAX_OPEN_PRS),
+                condition=models.Q(max_open_prs__gte=1, max_open_prs__lte=MAX_OPEN_PRS),
                 name="projects_project_max_open_prs_valid",
             ),
             models.CheckConstraint(
-                check=models.Q(publish_prs=False) | models.Q(fix_issues=True),
+                condition=models.Q(publish_prs=False) | models.Q(fix_issues=True),
                 name="projects_publication_requires_fixes",
             ),
             models.CheckConstraint(
-                check=models.Q(publish_reviews=False) | models.Q(review_prs=True),
+                condition=models.Q(publish_reviews=False) | models.Q(review_prs=True),
                 name="projects_publication_requires_reviews",
             ),
             models.CheckConstraint(
-                check=models.Q(file_issues=False) | models.Q(analyze_project=True),
+                condition=models.Q(file_issues=False) | models.Q(analyze_project=True),
                 name="projects_filing_requires_analysis",
             ),
         ]

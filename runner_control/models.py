@@ -86,7 +86,7 @@ class Run(models.Model):
         ordering = ["created_at", "pk"]
         constraints = [
             models.CheckConstraint(
-                check=models.Q(
+                condition=models.Q(
                     state="active",
                     active_slot=1,
                     active_slot__isnull=False,

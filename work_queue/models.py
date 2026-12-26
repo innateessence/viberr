@@ -100,7 +100,7 @@ class QueueItem(models.Model):
                 name="unique_project_github_pull",
             ),
             models.CheckConstraint(
-                check=models.Q(
+                condition=models.Q(
                     source="pr",
                     pull_number__isnull=False,
                     pull_number__gt=0,

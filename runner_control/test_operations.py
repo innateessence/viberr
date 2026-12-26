@@ -772,7 +772,9 @@ class OperatorPresentationTests(TestCase):
         )
         self.assert_escaped_secret_absent(response, token)
         self.assertContains(response, "Save code runner settings")
-        self.assertFormError(response, "runner_form", "name", "This field is required.")
+        self.assertFormError(
+            response.context["runner_form"], "name", "This field is required."
+        )
         self.settings.refresh_from_db()
         self.assertEqual(self.settings.setup_commands, [])
 
