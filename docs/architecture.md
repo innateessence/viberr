@@ -1,8 +1,12 @@
 # Four-container runtime
 
 Viberr has four persistent services: `app`, `postgres`, `runner` and `worker`.
-The app supervises Django and durable PostgreSQL jobs for GitHub issue and PR
-discovery and scheduled base-branch scans. PostgreSQL owns application data.
+The app supervises Django and three independent schedulers for GitHub discovery
+and base-branch scans, publication observations, and login cleanup.
+PostgreSQL owns application data and durable work claims. Each scheduler
+executes one pass at a time and waits for its old process group to stop before
+restarting. Gunicorn failure exits the app container. Docker checks web and
+database readiness through `/health/` independently of scheduler progress.
 The trusted runner owns the controller journal, execution scheduling, publication
 credentials, subscription logins and scoped network mediation. One worker sequences
 setup, coding and reviewer roles, validation and disposable test database,

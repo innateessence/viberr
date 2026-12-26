@@ -6,10 +6,17 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+import urllib.request
+from unittest.mock import Mock, call, patch
 
 from django.db import connection
 from django.test import TransactionTestCase
+
+from viberr_app.scheduler_progress import (
+    read_scheduler_progress,
+    report_path,
+    write_report,
+)
 
 from .application import (
     STARTUP_LOCK,
@@ -18,6 +25,7 @@ from .application import (
     startup_command,
     stop_processes,
     supervise,
+    supervise_scheduler,
 )
 
 
@@ -55,15 +63,14 @@ class ApplicationProcessTests(unittest.TestCase):
                 startup_command(command, threading.Event(), timeout=0)
         self.assertFalse(group_running(launched[0]))
 
-    def test_unexpected_successful_child_exit_fails_supervisor(self):
-        commands = [self.command("pass"), self.command("import time; time.sleep(60)")]
-        self.assertEqual(supervise(commands, threading.Event()), 1)
+    def test_unexpected_successful_web_exit_fails_supervisor(self):
+        self.assertEqual(supervise(self.command("pass"), threading.Event()), 1)
 
     def test_stop_before_supervision_does_not_start_children(self):
         stop = threading.Event()
         stop.set()
         with patch("deploy.docker.application.subprocess.Popen") as launch:
-            self.assertEqual(supervise([self.command("pass")], stop), 0)
+            self.assertEqual(supervise(self.command("pass"), stop), 0)
         launch.assert_not_called()
 
     def test_hung_child_is_killed_within_shutdown_bound(self):
@@ -90,26 +97,137 @@ class ApplicationProcessTests(unittest.TestCase):
         timer.start()
         started = time.monotonic()
         command = self.command("import time; time.sleep(60)")
-        self.assertEqual(supervise([command], stop, shutdown_timeout=0.1), 0)
+        self.assertEqual(supervise(command, stop, shutdown_timeout=0.1), 0)
         self.assertLess(time.monotonic() - started, 3)
 
-    def test_failed_second_launch_terminates_first_child(self):
-        launched = []
-        original = subprocess.Popen
+    def check_scheduler_recovery(self, workload, first_attempt):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            web = self.command(
+                "from http.server import HTTPServer, SimpleHTTPRequestHandler\n"
+                "from pathlib import Path\n"
+                "server = HTTPServer(('127.0.0.1', 0), SimpleHTTPRequestHandler)\n"
+                f"Path({str(root / 'port')!r}).write_text(str(server.server_port))\n"
+                "server.serve_forever()"
+            )
+            setup = (
+                "import fcntl, os, signal, time\n"
+                "from pathlib import Path\n"
+                "from viberr_app import scheduler_progress as progress\n"
+                f"progress.REPORT_DIRECTORY = root = Path({directory!r})\n"
+            )
+            failing = self.command(
+                setup
+                + "lock = (root / 'lock').open('w')\n"
+                + "fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                + "if not (root / 'attempt').exists():\n"
+                + "    (root / 'attempt').write_text(str(os.getpid()))\n"
+                + f"    {first_attempt}\n"
+                + f"progress.write_report({workload!r}, 'idle', progress=True, completed=True)\n"
+                + "time.sleep(60)"
+            )
+            healthy = next(
+                name for name in ("imports", "publications") if name != workload
+            )
+            other = self.command(
+                setup
+                + "while True:\n"
+                + f"    progress.write_report({healthy!r}, 'idle', progress=True, completed=True)\n"
+                + "    time.sleep(0.05)"
+            )
+            stop = threading.Event()
+            result = []
+            supervisor = threading.Thread(
+                target=lambda: result.append(
+                    supervise(
+                        web,
+                        stop,
+                        workloads=[(workload, failing, 0.7), (healthy, other, 0.7)],
+                        shutdown_timeout=0.1,
+                    )
+                ),
+            )
+            with patch("viberr_app.scheduler_progress.REPORT_DIRECTORY", root):
+                supervisor.start()
+                try:
+                    deadline = time.monotonic() + 7
+                    during_failure = False
+                    while time.monotonic() < deadline:
+                        reports = read_scheduler_progress()
+                        if (
+                            not during_failure
+                            and reports[workload]["status"] in {"retrying", "stale"}
+                            and reports[healthy]["status"] == "idle"
+                            and (root / "port").exists()
+                        ):
+                            port = (root / "port").read_text()
+                            with urllib.request.urlopen(
+                                f"http://127.0.0.1:{port}/", timeout=2
+                            ) as response:
+                                self.assertEqual(response.status, 200)
+                            during_failure = True
+                        if during_failure and reports[workload]["status"] == "idle":
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(during_failure)
+                    self.assertEqual(reports[workload]["status"], "idle")
+                    self.assertIsNotNone(reports[workload]["completed_at"])
+                finally:
+                    stop.set()
+                    supervisor.join(5)
+            self.assertEqual(result, [0])
 
-        def launch(*args, **kwargs):
-            if launched:
-                raise FileNotFoundError("second executable is missing")
-            process = original(*args, **kwargs)
-            launched.append(process)
-            return process
+    def test_scheduler_exit_preserves_web_and_recovers(self):
+        self.check_scheduler_recovery("imports", "raise SystemExit(7)")
 
-        with patch("deploy.docker.application.subprocess.Popen", side_effect=launch):
-            with self.assertRaises(FileNotFoundError):
-                supervise(
-                    [self.command("import time; time.sleep(60)")] * 2, threading.Event()
-                )
-        self.assertFalse(group_running(launched[0]))
+    def test_stalled_github_read_does_not_block_imports(self):
+        self.check_scheduler_recovery(
+            "publications",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        )
+
+    def test_stalled_login_cleanup_does_not_block_imports(self):
+        self.check_scheduler_recovery(
+            "login_cleanup",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        )
+
+    def test_scheduler_retries_cap_at_thirty_seconds(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False] * 21 + [True]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("viberr_app.scheduler_progress.REPORT_DIRECTORY", Path(directory)),
+            patch(
+                "deploy.docker.application.subprocess.Popen",
+                side_effect=FileNotFoundError("private"),
+            ),
+            self.assertLogs("deploy.docker.application", level="WARNING"),
+        ):
+            supervise_scheduler("imports", self.command("pass"), 180, stop, 20)
+        self.assertEqual(
+            stop.wait.call_args_list,
+            [call(delay) for delay in (1, 2, 4, 8, 16, 30, 30)],
+        )
+
+    def test_scheduler_progress_distinguishes_idle_stale_and_missing(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("viberr_app.scheduler_progress.REPORT_DIRECTORY", Path(directory)),
+            patch(
+                "viberr_app.scheduler_progress.time.time", return_value=1000
+            ) as clock,
+        ):
+            write_report("imports", "idle", progress=True, completed=True)
+            report_path("publications").write_text("x" * 513)
+            reports = read_scheduler_progress()
+            self.assertEqual(reports["imports"]["status"], "idle")
+            self.assertEqual(reports["publications"]["status"], "unknown")
+            self.assertEqual(reports["login_cleanup"]["status"], "unknown")
+            clock.return_value += 181
+            stale = read_scheduler_progress()["imports"]
+        self.assertEqual(stale["status"], "stale")
+        self.assertEqual(stale["completed_at"], 1000)
 
     def test_exited_leader_does_not_leave_a_surviving_process_group(self):
         with tempfile.TemporaryDirectory() as directory:

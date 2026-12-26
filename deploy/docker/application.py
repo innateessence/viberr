@@ -1,6 +1,7 @@
-"""Supervise the web server and durable import scheduler together."""
+"""Supervise web readiness and durable scheduler workloads independently."""
 
 from contextlib import contextmanager
+import logging
 import os
 from pathlib import Path
 import signal
@@ -8,9 +9,16 @@ import subprocess
 import threading
 import time
 
+from viberr_app.scheduler_progress import (
+    STALE_SECONDS,
+    read_report,
+    report_path,
+    write_report,
+)
+
 
 STARTUP_LOCK = 839150276410
-HEARTBEAT = Path("/tmp/viberr-scheduler-heartbeat")
+logger = logging.getLogger(__name__)
 
 
 def signal_group(process, signum):
@@ -99,18 +107,96 @@ def database_startup_lock(connection, stop, timeout=120):
             connection.close()
 
 
-def supervise(commands, stop, shutdown_timeout=20):
-    processes = []
-    try:
-        for command in commands:
+def watch_scheduler(process, workload, stop, deadline):
+    last_progress = time.monotonic()
+    stamp = read_report(workload)["progress_at"]
+    while not stop.wait(0.2):
+        if process.poll() is not None:
+            return "retrying"
+        current = read_report(workload)["progress_at"]
+        now = time.monotonic()
+        if current != stamp:
+            stamp = current
+            last_progress = now
+        if now - last_progress >= deadline:
+            return "stale"
+    return None
+
+
+def supervise_scheduler(workload, command, deadline, stop, shutdown_timeout):
+    delay = 1
+    while not stop.is_set():
+        process = None
+        started = time.monotonic()
+        completed = read_report(workload)["completed_at"]
+        status = "retrying"
+        try:
+            write_report(workload, "starting")
             if stop.is_set():
-                return 0
-            processes.append(subprocess.Popen(command, start_new_session=True))
+                return
+            process = subprocess.Popen(command, start_new_session=True)
+            status = watch_scheduler(process, workload, stop, deadline)
+        except OSError:
+            logger.warning("Could not start or monitor scheduler %s.", workload)
+        finally:
+            if process is not None:
+                try:
+                    timeout = (
+                        min(shutdown_timeout, 2)
+                        if status == "stale"
+                        else shutdown_timeout
+                    )
+                    stop_processes([process], timeout)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    # An unconfirmed process group must never be replaced.
+                    logger.error("Scheduler %s termination is unconfirmed.", workload)
+                    status = "stale"
+                    try:
+                        write_report(workload, status)
+                    except OSError:
+                        pass
+                    return
+        if stop.is_set() or status is None:
+            return
+        if (
+            time.monotonic() - started >= 60
+            and read_report(workload)["completed_at"] != completed
+        ):
+            delay = 1
+        try:
+            write_report(workload, status)
+        except OSError:
+            logger.warning("Could not record scheduler %s progress.", workload)
+        logger.warning(
+            "Scheduler %s is %s; restarting in %s seconds.", workload, status, delay
+        )
+        stop.wait(delay)
+        delay = min(delay * 2, 30)
+
+
+def supervise(web_command, stop, *, workloads=(), shutdown_timeout=20):
+    if stop.is_set():
+        return 0
+    web = subprocess.Popen(web_command, start_new_session=True)
+    threads = []
+    try:
+        for workload, command, deadline in workloads:
+            thread = threading.Thread(
+                target=supervise_scheduler,
+                args=(workload, command, deadline, stop, shutdown_timeout),
+            )
+            thread.start()
+            threads.append(thread)
         while not stop.wait(0.1):
-            if any(process.poll() is not None for process in processes):
+            if web.poll() is not None:
                 return 1
     finally:
-        stop_processes(processes, shutdown_timeout)
+        stop.set()
+        try:
+            stop_processes([web], shutdown_timeout)
+        finally:
+            for thread in threads:
+                thread.join()
     return 0
 
 
@@ -118,7 +204,8 @@ def main():
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
-    HEARTBEAT.unlink(missing_ok=True)
+    for workload in STALE_SECONDS:
+        report_path(workload).unlink(missing_ok=True)
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "viberr_app.settings")
     import django
     from django.db import OperationalError, connection
@@ -152,24 +239,25 @@ def main():
         ]
         if not startup_command(command, stop):
             return 0
-    commands = [
-        [
-            "gunicorn",
-            "viberr_app.wsgi:application",
-            "--bind",
-            "0.0.0.0:8000",
-            "--workers",
-            "2",
-            "--timeout",
-            "90",
-            "--access-logfile",
-            "-",
-            "--error-logfile",
-            "-",
-        ],
-        ["python", "manage.py", "run_scheduler"],
+    web_command = [
+        "gunicorn",
+        "viberr_app.wsgi:application",
+        "--bind",
+        "0.0.0.0:8000",
+        "--workers",
+        "2",
+        "--timeout",
+        "90",
+        "--access-logfile",
+        "-",
+        "--error-logfile",
+        "-",
     ]
-    return supervise(commands, stop)
+    workloads = [
+        (workload, ["python", "manage.py", "run_scheduler", workload], deadline)
+        for workload, deadline in STALE_SECONDS.items()
+    ]
+    return supervise(web_command, stop, workloads=workloads)
 
 
 if __name__ == "__main__":

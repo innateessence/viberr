@@ -2,9 +2,7 @@
 
 import logging
 import threading
-import time
 from datetime import timedelta
-from pathlib import Path
 from uuid import uuid4
 
 from django.core.exceptions import ImproperlyConfigured, ValidationError
@@ -150,7 +148,7 @@ def finish_import(job, summary, *, failed=False):
     )
 
 
-def run_import(job):
+def run_import(job, *, progress=None):
     stopped = threading.Event()
 
     def heartbeat():
@@ -159,7 +157,6 @@ def run_import(job):
                 close_old_connections()
                 if not renew_import(job):
                     return
-                Path("/tmp/viberr-scheduler-heartbeat").write_text(str(time.time()))
         finally:
             close_old_connections()
 
@@ -175,6 +172,8 @@ def run_import(job):
                 lease_until__gt=timezone.now(),
             ).exists():
                 raise RuntimeError("Issue import ownership expired.")
+            if progress is not None:
+                progress()
 
         summary = import_auto_issues(
             scheduled=job.scheduled, checkpoint=checkpoint, job=job
@@ -225,7 +224,7 @@ def enqueue_scheduled_import(settings, now):
     ).update(sync_attempt_at=None, available_at=now)
 
 
-def tick():
+def tick(*, progress=None):
     settings = APISettings.objects.filter(
         pk=1,
         github_credential__provider=Credential.Provider.GITHUB,
@@ -243,4 +242,4 @@ def tick():
             enqueue_scheduled_import(settings, now)
     job = claim_import()
     if job is not None:
-        run_import(job)
+        run_import(job, progress=progress)
