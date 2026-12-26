@@ -1,10 +1,10 @@
 # Viberr project plan
 
-Eleven implementation MRs cover
-review items 2–11 and the worker memory setting (item 15). The table gives the
-merge prerequisites. Items 12–14 remain separate live checks.
+The eleven MRs for review items 2–11 and worker memory (item 15) have merged.
+Items 12–14 remain separate live checks. Keep processing disabled until the
+installation and its selected accounts and models pass acceptance.
 
-- [Hardening work](#hardening-work) covers the current engineering scope.
+- [Hardening work](#hardening-work) records the merged changes and their acceptance criteria.
 - [GeminiCLI pilot](#geminicli-pilot) remains blocked on provider evidence.
 - [Release acceptance](#release-acceptance) separates Docker evidence from the
   live checks that still require authorization.
@@ -17,24 +17,23 @@ provider sign-in, paid model calls or live GitHub delivery tests.
 
 ## Hardening work
 
-Each row owns one branch and one GitHub pull request (MR). Keep the item number
-when the order changes. “Needs” lists prerequisite items to merge first.
-Track each item here as Planned, In review, Blocked or Merged. Link the MR
-when opened and record any blocker or merge commit in the same row.
+The table records the branch, PR and merge commit for each item. “Needs”
+lists its prerequisites. The original problem statements, delivery process
+and acceptance criteria below are preserved for regression checks.
 
 | Item | Change | Branch | Needs | Status |
 | --- | --- | --- | --- | --- |
-| 3 | [Recover after a worker restart](#worker-restart-recovery) | `fix/03-worker-recovery` | — | In review [#225](https://github.com/innateessence/viberr/pull/225) |
-| 2 | [Retire finished connection records](#connection-retention) | `fix/02-connection-retention` | 3 | In review [#232](https://github.com/innateessence/viberr/pull/232) |
+| 3 | [Recover after a worker restart](#worker-restart-recovery) | `fix/03-worker-recovery` | — | Merged [#225](https://github.com/innateessence/viberr/pull/225) ([0dec9a9](https://github.com/innateessence/viberr/commit/0dec9a9c6bec299035ede1d385e6d0d8ea40f010)) |
+| 2 | [Retire finished connection records](#connection-retention) | `fix/02-connection-retention` | 3 | Merged [#232](https://github.com/innateessence/viberr/pull/232) ([112cf8e](https://github.com/innateessence/viberr/commit/112cf8e7a56db5bb9575312b561b571e7a5bc2a5)) |
 | 15 | [Make worker memory configurable](#worker-memory-limit) | `feat/15-worker-memory` | — | Merged [#224](https://github.com/innateessence/viberr/pull/224) ([84e48f5](https://github.com/innateessence/viberr/commit/84e48f539d5dbe43ce2a155c15154755bff8f8d6)) |
-| 4 | [Upgrade Django](#django-upgrade) | `upgrade/04-django-lts` | — | In review [#226](https://github.com/innateessence/viberr/pull/226) |
-| 8 | [Keep the UI available during scheduler failures](#scheduler-resilience) | `fix/08-scheduler-resilience` | 4 | In review [#228](https://github.com/innateessence/viberr/pull/228) |
-| 11 | [Explain blocked work in Health](#health-and-diagnostics) | `feat/11-health-diagnostics` | 2, 3, 8 | In review [#234](https://github.com/innateessence/viberr/pull/234) |
-| 9 | [Separate dependency sets](#dependency-cleanup) | `build/09-dependency-sets` | 4 | In review [#227](https://github.com/innateessence/viberr/pull/227) |
-| 10 | [Automate update proposals and alerts](#dependency-maintenance) | `ci/10-dependency-updates` | 9 | In review [#230](https://github.com/innateessence/viberr/pull/230) |
-| 7 | [Bound logging overhead](#logging-performance) | `perf/07-system-logs` | 8 | In review [#231](https://github.com/innateessence/viberr/pull/231) |
-| 5 | [Simplify queue decisions](#queue-service-refactoring) | `refactor/05-queue-decisions` | 4 | In review [#229](https://github.com/innateessence/viberr/pull/229) |
-| 6 | [Separate runner lifecycle phases](#runner-lifecycle-refactoring) | `refactor/06-runner-lifecycle` | 2, 3 | In review [#233](https://github.com/innateessence/viberr/pull/233) |
+| 4 | [Upgrade Django](#django-upgrade) | `upgrade/04-django-lts` | — | Merged [#226](https://github.com/innateessence/viberr/pull/226) ([7998474](https://github.com/innateessence/viberr/commit/7998474984e6fb5a6db462e5d1ed70bb6106ecc2)) |
+| 8 | [Keep the UI available during scheduler failures](#scheduler-resilience) | `fix/08-scheduler-resilience` | 4 | Merged [#228](https://github.com/innateessence/viberr/pull/228) ([101287e](https://github.com/innateessence/viberr/commit/101287e4e8b35803308efce53d8796147115067c)) |
+| 11 | [Explain blocked work in Health](#health-and-diagnostics) | `feat/11-health-diagnostics` | 2, 3, 8 | Merged [#234](https://github.com/innateessence/viberr/pull/234) ([5eca031](https://github.com/innateessence/viberr/commit/5eca0313e2440dbf9455c37c0433e3d22a8aa02f)) |
+| 9 | [Separate dependency sets](#dependency-cleanup) | `build/09-dependency-sets` | 4 | Merged [#227](https://github.com/innateessence/viberr/pull/227) ([8bdd6ad](https://github.com/innateessence/viberr/commit/8bdd6ad8767a96ba07990996256837f740484050)) |
+| 10 | [Automate update proposals and alerts](#dependency-maintenance) | `ci/10-dependency-updates` | 9 | Merged [#230](https://github.com/innateessence/viberr/pull/230) ([bda9732](https://github.com/innateessence/viberr/commit/bda973280d638c9910a4756858538faa7655758d)) |
+| 7 | [Bound logging overhead](#logging-performance) | `perf/07-system-logs` | 8 | Merged [#231](https://github.com/innateessence/viberr/pull/231) ([c102593](https://github.com/innateessence/viberr/commit/c102593c3c9212c485d47ae0f133f6c98427c2e3)) |
+| 5 | [Simplify queue decisions](#queue-service-refactoring) | `refactor/05-queue-decisions` | 4 | Merged [#229](https://github.com/innateessence/viberr/pull/229) ([11ffc6b](https://github.com/innateessence/viberr/commit/11ffc6b20f72dd8d87816772f1af647579774eca)) |
+| 6 | [Separate runner lifecycle phases](#runner-lifecycle-refactoring) | `refactor/06-runner-lifecycle` | 2, 3 | Merged [#233](https://github.com/innateessence/viberr/pull/233) ([c536dbb](https://github.com/innateessence/viberr/commit/c536dbbb7423827770eb28069e17c924c4dfa661)) |
 
 Fix recovery before retiring records so an interrupted task keeps its evidence.
 Upgrade Django against the current dependency layout before separating dependencies.
@@ -385,6 +384,7 @@ and [architecture](architecture.md) describe current behavior.
 
 | Delivered | Historical evidence |
 | --- | --- |
+| Runner recovery, connection retention, worker memory, Django, scheduling, diagnostics, dependencies, logging and refactoring, 11 MRs | [Changes and merge commits](#hardening-work) · [Remaining live checks](#live-checks-under-separate-authorization) |
 | Project monitoring, queue and three workflows, 16 MRs | [Integrated revision](https://github.com/innateessence/viberr/commit/aa86eaebc407a43b067b65641e6255f706529e13) · [Original scope](https://github.com/innateessence/viberr/blob/c7fbe8b328f669c709e7fb53d10cc64ce7e348fb/docs/project-monitoring-plan.md) · [Test results and captures](https://github.com/innateessence/viberr/blob/c7fbe8b328f669c709e7fb53d10cc64ce7e348fb/docs/implementation-progress.md) |
 | Shared runner, account budgets, routing and diagnostics, 14 MRs | [Final merged MR](https://github.com/innateessence/viberr/pull/220) · [Design and scenarios](https://github.com/innateessence/viberr/blob/c7fbe8b328f669c709e7fb53d10cc64ce7e348fb/docs/shared-runner-plan.md) · [Rollout record](https://github.com/innateessence/viberr/blob/c7fbe8b328f669c709e7fb53d10cc64ce7e348fb/docs/shared-runner-progress.md) |
 | Viberr rename and saved-profile migration | [MR 222](https://github.com/innateessence/viberr/pull/222) · [Upgrade instructions](docker-operations.md#upgrade-an-installation-created-before-the-viberr-rename) |

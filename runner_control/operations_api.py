@@ -1,10 +1,24 @@
+from django.core.exceptions import ValidationError
 from django.http import JsonResponse
+from viberr_executor.contracts import identifier
+from viberr_runner.connection_retention import (
+    CONNECTION_BATCH,
+    CONNECTION_COUNTS,
+    CONNECTION_REASONS,
+)
 
 from viberr_app.api import read_body, string_field
 
 from .api import run_response
 from .auth import runner_api_view
-from .retention import acknowledge, plan, purge_candidates, purge_run, workspace_removed
+from .retention import (
+    acknowledge,
+    connection_receipts,
+    plan,
+    purge_candidates,
+    purge_run,
+    workspace_removed,
+)
 from .services import uuid_field
 from .plan_presentation import present_configuration_payload
 
@@ -16,6 +30,21 @@ def retention(request):
         for run in purge_candidates(request.runner_identity):
             run_response(lambda run=run: purge_run(run.pk))
     return JsonResponse(plan(request.runner_identity))
+
+
+@runner_api_view("POST")
+def retention_connections(request):
+    data = read_body(request, ["run_ids"])
+    run_ids = data.get("run_ids")
+    if not isinstance(run_ids, list) or len(run_ids) > CONNECTION_BATCH:
+        raise ValidationError({"run_ids": "Send up to 100 run identities."})
+    try:
+        run_ids = [identifier(run_id) for run_id in run_ids]
+    except ValueError:
+        raise ValidationError({"run_ids": "Send canonical run identities."}) from None
+    return JsonResponse(
+        {"receipts": connection_receipts(request.runner_identity, run_ids)}
+    )
 
 
 @runner_api_view("POST")
@@ -51,24 +80,38 @@ def _removed(runner, run_id, status, resource):
 
 @runner_api_view("POST")
 def health(request):
-    from django.core.exceptions import ValidationError
     from .models import RunnerHealth
+    from viberr_runner.worker_health import WORKER_QUALIFICATION
 
+    counters = ("free_bytes", "minimum_free_bytes", "removed", "missing", "busy")
     data = read_body(
         request,
         [
-            "free_bytes",
-            "minimum_free_bytes",
-            "removed",
-            "missing",
-            "busy",
+            *counters,
             "blocking_reason",
+            *CONNECTION_COUNTS,
+            *CONNECTION_REASONS,
+            "worker_qualification",
+            "worker_qualification_checked_at",
         ],
     )
-    for key in ("free_bytes", "minimum_free_bytes", "removed", "missing", "busy"):
+    for key in (*counters, *(key for key in CONNECTION_COUNTS if key in data)):
         if type(data.get(key)) is not int or not 0 <= data[key] < 2**63:
             raise ValidationError({key: "Send a nonnegative integer."})
     data["blocking_reason"] = string_field(data, "blocking_reason", max_length=500)
+    for key in CONNECTION_REASONS:
+        if key in data:
+            data[key] = string_field(data, key, max_length=500)
+    if "worker_qualification" in data or "worker_qualification_checked_at" in data:
+        if data.get("worker_qualification") not in WORKER_QUALIFICATION:
+            raise ValidationError(
+                {"worker_qualification": "Send a known qualification status."}
+            )
+        checked_at = data.get("worker_qualification_checked_at")
+        if type(checked_at) is not int or not 0 < checked_at < 253402300799:
+            raise ValidationError(
+                {"worker_qualification_checked_at": "Send a Unix timestamp."}
+            )
     from .configuration import shared_configuration
 
     secrets = [

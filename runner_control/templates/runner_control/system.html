@@ -4,17 +4,12 @@
 {% block heading %}<section class="page-heading"><div><p class="eyebrow">OPERATIONS</p><h1>Health</h1><p class="subtitle">Processing, connections and the latest runner health reports.</p></div><a class="button-filter" href="{% url 'coding_runner_list' %}">Configure runners</a></section>{% endblock %}
 {% block content %}
 <div class="system-grid">
-  {% include "runner_control/_dispatch_overview.html" %}
   <div>
-    <section class="panel plan-section"><h2>Worker storage</h2>
-      <p class="field-hint">Live execution requires Docker worker qualification for the current boot and acceptance of the selected provider, connection and model.</p>
-      {% for health in health_reports %}
-        {% if health.presentation_error %}<p role="status">{{ health.presentation_error }}</p>{% else %}
-        <h3>{{ health.runner.name }}</h3><p>{{ health.report.free_bytes|filesizeformat }} free · Received {{ health.received_at }}</p>
-        {% if health.report.blocking_reason %}<p class="notice" role="status">{{ health.report.blocking_reason }}</p>{% endif %}
-        {% endif %}
-      {% empty %}<p>No storage report received. Free space and worker health are unknown.</p>{% endfor %}
-    </section>
+    {% include "runner_control/_dispatch_overview.html" %}
+    {% include "runner_control/_scheduler_health.html" %}
+  </div>
+  <div>
+    {% include "runner_control/_runner_health.html" with show_storage=True %}
     <section class="panel plan-section"><h2>Connections and discovery</h2>
       <p>{{ connection_count }} saved, unrevoked connection{{ connection_count|pluralize }}.</p>
       <p>GitHub sync interval · {{ sync.auto_sync_interval_seconds }} seconds</p>

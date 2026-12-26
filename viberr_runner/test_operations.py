@@ -1,4 +1,5 @@
 import fcntl
+from importlib.util import find_spec
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,8 @@ from uuid import uuid4
 from .client import InvalidResponse
 from .journal import Journal
 from .maintenance import Maintenance, MINIMUM_FREE_BYTES
+
+HAS_EXECUTOR = find_spec("viberr_executor") is not None
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -43,6 +46,26 @@ class MaintenanceTests(unittest.TestCase):
         directory.mkdir(mode=0o700)
         (directory / "changes.txt").write_text("recoverable")
         return directory
+
+    def test_worker_health_is_included_in_idle_and_blocked_reports(self):
+        worker = {
+            "worker_qualification": "qualified",
+            "worker_qualification_checked_at": 1800000000,
+        }
+        self.maintenance.worker_health = lambda: worker
+        self.maintenance(self.state, {})
+        self.assertEqual(
+            self.client.request.call_args.args[:2], ("POST", "/api/v1/runner/health/")
+        )
+        self.assertEqual(
+            self.client.request.call_args.args[2]["worker_qualification"], "qualified"
+        )
+        self.assertNotIn("worker_qualification", self.state["maintenance"])
+        self.maintenance.blocked(self.state, "Reconcile the prior operation.")
+        self.assertEqual(
+            self.client.request.call_args.args[2]["worker_qualification_checked_at"],
+            1800000000,
+        )
 
     def test_eligible_workspace_is_removed_and_acknowledged(self):
         directory = self.workspace()
@@ -134,4 +157,84 @@ class MaintenanceTests(unittest.TestCase):
             )
         self.assertEqual(
             self.state["budgets"][self.run_id]["pending_model"], "preserve"
+        )
+
+    @unittest.skipUnless(HAS_EXECUTOR, "Requires the executor SDK.")
+    def test_maintenance_retires_only_confirmed_unprotected_runs_and_reports_progress(
+        self,
+    ):
+        from .connection_retention import CAPACITY_REASON
+
+        self.state["remote_active_run_id"] = self.run_id
+        acknowledged_id = str(uuid4())
+        cursor = str(uuid4())
+        receipt = {acknowledged_id: "f" * 64}
+        mediation = self.maintenance.mediation = Mock()
+        mediation.request.side_effect = [
+            {"run_ids": [self.run_id, acknowledged_id], "next_cursor": cursor},
+            {
+                "connection_records": 1000,
+                "connection_finished": 999,
+                "connection_unresolved": 1,
+                "connection_removed": 2,
+                "connection_blocked": 2,
+                "connection_limit": 1000,
+                "connection_checked_at": 1234,
+                "connection_blocking_reason": CAPACITY_REASON,
+                "connection_recovery_reason": "Confirm termination for the original operation.",
+            },
+        ]
+        self.client.request.side_effect = [
+            {"receipts": receipt},
+            {"schema_version": 1, "workspaces": [], "logs": []},
+            {},
+        ]
+
+        self.assertTrue(self.maintenance(self.state, {}))
+        self.client.request.assert_any_call(
+            "POST",
+            "/api/v1/runner/retention/connections/",
+            {"run_ids": [acknowledged_id]},
+        )
+        mediation.request.assert_called_with(
+            "/v4/connections/retention/compact", {"after": "", "receipts": receipt}
+        )
+        persisted = self.journal.load()
+        self.assertEqual(persisted["connection_retention_cursor"], cursor)
+        counters = persisted["maintenance"]
+        self.assertEqual(counters["connection_last_cleanup_at"], 1234)
+        self.assertEqual(counters["connection_blocking_reason"], CAPACITY_REASON)
+        self.client.request.assert_called_with(
+            "POST", "/api/v1/runner/health/", counters
+        )
+
+    @unittest.skipUnless(HAS_EXECUTOR, "Requires the executor SDK.")
+    def test_unlisted_connection_receipt_cannot_advance_or_compact(self):
+        self.maintenance.mediation = Mock()
+        self.maintenance.mediation.request.return_value = {
+            "run_ids": [self.run_id],
+            "next_cursor": "",
+        }
+        self.client.request.return_value = {"receipts": {str(uuid4()): "f" * 64}}
+        with self.assertRaises(InvalidResponse):
+            self.maintenance(self.state, {})
+        self.maintenance.mediation.request.assert_called_once()
+        self.assertNotIn("connection_retention_cursor", self.state)
+
+    @unittest.skipUnless(HAS_EXECUTOR, "Requires the executor SDK.")
+    def test_occupied_work_can_continue_when_cleanup_cannot_verify_acknowledgement(
+        self,
+    ):
+        self.maintenance.mediation = Mock()
+        self.maintenance.mediation.request.return_value = {
+            "run_ids": [self.run_id],
+            "next_cursor": "",
+        }
+        self.client.request.side_effect = InvalidResponse("Receipt unavailable")
+        self.maintenance.occupied_connections(self.state)
+        self.maintenance.occupied_connections(self.state)
+        self.maintenance.mediation.request.assert_called_once()
+        self.assertNotIn("connection_retention_cursor", self.state)
+        self.assertIn(
+            "could not verify", self.state["maintenance"]["connection_blocking_reason"]
         )

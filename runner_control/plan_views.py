@@ -13,8 +13,8 @@ from viberr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
 from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available
 
-from .models import Run, RunRetention, RunnerHealth
-from .configuration import shared_configuration
+from .models import Run, RunRetention
+from .health_presentation import diagnostics
 from .dispatch_presentation import (
     current_configurations,
     current_profiles,
@@ -31,10 +31,8 @@ from .plan_presentation import (
     is_analysis_run,
     is_review_run,
     present_run,
-    report_run,
     present_delivery_evidence,
     present_evidence,
-    present_global_record,
     present_gates,
     present_project_names,
     review_feedback,
@@ -75,8 +73,9 @@ def activity(request):
         configurations=configurations,
         for_activity=True,
     )
+    now = timezone.now()
     dispatch = dispatch_overview(
-        timezone.now(),
+        now,
         settings=settings,
         configurations=configurations,
         evidence=evidence,
@@ -116,6 +115,7 @@ def activity(request):
                 report for report in drain_reports if report.weekly_drain_configured
             ],
             **dispatch,
+            **diagnostics(now, settings, redaction),
         },
     )
     response["Cache-Control"] = "no-store"
@@ -230,27 +230,19 @@ def system(request):
         )
     )
     reports = present_gates(evidence, configurations=configurations)
-    health = [
-        present_global_record(
-            entry,
-            configurations.get(entry.runner_id)
-            or shared_configuration(entry.runner, for_reports=True, read_only=True),
-            run=report_run(entry),
-        )
-        for entry in RunnerHealth.objects.select_related("runner")
-    ]
+    now = timezone.now()
     response = render(
         request,
         "runner_control/system.html",
         {
             "runner_gate_evidence": reports,
-            "health_reports": health,
+            **diagnostics(now, settings, WorkspaceRedaction()),
             "connection_count": Credential.objects.filter(
                 revoked_at__isnull=True
             ).count(),
             "sync": APISettings.objects.filter(pk=1).first() or APISettings(),
             **dispatch_overview(
-                timezone.now(),
+                now,
                 settings=settings,
                 configurations=configurations,
                 evidence=evidence,

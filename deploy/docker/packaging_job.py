@@ -43,7 +43,7 @@ def main():
         os.environ["VIBERR_CHECK_IMAGE_ID"],
         "setup",
         (
-            "/opt/application-python/bin/python",
+            "/opt/packaging-python/bin/python",
             "-I",
             "/opt/executor/viberr_executor/packaging_checks.py",
         ),

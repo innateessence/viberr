@@ -222,6 +222,59 @@ class RetentionTests(TestCase):
         self.assertEqual(plan_response.json()["workspaces"], [str(self.run.pk)])
         self.assertEqual(plan_response.headers["Cache-Control"], "no-store")
 
+    def test_connection_retention_receipts_require_owned_terminal_acknowledgement(self):
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer test-token"
+        url = reverse("runner_retention_connections")
+        attempts = {"run_ids": [str(self.run.pk), str(uuid.uuid4())]}
+        response = self.client.post(url, attempts, content_type="application/json")
+        self.assertEqual(response.json(), {"receipts": {}})
+
+        self.ack()
+        foreign = RunnerIdentity.objects.create(
+            name="other", token_digest=token_digest("other-token")
+        )
+        foreign_run = Run.objects.create(
+            runner=foreign,
+            state="completed",
+            finished_at=timezone.now(),
+            finish_digest="a" * 64,
+        )
+        RunRetention.objects.create(
+            run=foreign_run, reporting_acknowledged_at=timezone.now()
+        )
+        nonterminal_run = Run.objects.create(
+            runner=self.runner,
+            state=Run.State.OBSOLETE,
+            finished_at=timezone.now(),
+            finish_digest="b" * 64,
+        )
+        RunRetention.objects.create(
+            run=nonterminal_run, reporting_acknowledged_at=timezone.now()
+        )
+        attempts["run_ids"].extend([str(foreign_run.pk), str(nonterminal_run.pk)])
+        response = self.client.post(url, attempts, content_type="application/json")
+        self.assertEqual(response.json(), {"receipts": {str(self.run.pk): "f" * 64}})
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_connection_retention_receipts_require_proof_and_bounded_canonical_ids(
+        self,
+    ):
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer test-token"
+        url = reverse("runner_retention_connections")
+        response = self.client.post(
+            url,
+            {"run_ids": [str(self.run.pk)]},
+            content_type="application/json",
+            HTTP_X_VIBERR_CONTROLLER_SECRET="incorrect-proof",
+        )
+        self.assertEqual(response.status_code, 409)
+        for run_ids in (["invalid"], [str(self.run.pk)] * 101):
+            with self.subTest(run_ids=len(run_ids)):
+                response = self.client.post(
+                    url, {"run_ids": run_ids}, content_type="application/json"
+                )
+                self.assertEqual(response.status_code, 400)
+
     def older_acknowledged_runs(self):
         runs = [
             Run(
@@ -455,6 +508,38 @@ class OperatorPresentationTests(TestCase):
             self.client.get(reverse("runner_plan_detail", args=[self.run.pk]))
         )
 
+    def test_health_api_validates_optional_worker_qualification(self):
+        report = {
+            "free_bytes": 2000000000,
+            "minimum_free_bytes": 1000000000,
+            "removed": 0,
+            "missing": 0,
+            "busy": 0,
+            "blocking_reason": "",
+            "worker_qualification": "qualified",
+            "connection_recovery_reason": "Verify original login for previous-global-selection",
+            "worker_qualification_checked_at": 1800000000,
+        }
+        url = reverse("runner_health")
+        self.assertEqual(
+            self.client.post(url, report, content_type="application/json").status_code,
+            200,
+        )
+        self.health.refresh_from_db()
+        self.assertEqual(self.health.report["worker_qualification"], "qualified")
+        self.assertEqual(
+            self.health.report["connection_recovery_reason"],
+            "Verify original login for [redacted]",
+        )
+        for invalid in (
+            {"worker_qualification": "credential detail"},
+            {"worker_qualification_checked_at": True},
+        ):
+            response = self.client.post(
+                url, {**report, **invalid}, content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 400)
+
     def test_health_api_redacts_selected_and_machine_secrets_before_storage(self):
         from .test_support import CONTROLLER_SECRET
 
@@ -466,6 +551,10 @@ class OperatorPresentationTests(TestCase):
             "busy": 0,
             "blocking_reason": "previous-global-selection operator-test-token "
             + CONTROLLER_SECRET,
+            "connection_limit": 1000,
+            "connection_records": 1000,
+            "connection_blocking_reason": "operator-test-token",
+            "connection_recovery_reason": CONTROLLER_SECRET,
         }
         response = self.client.post(
             reverse("runner_health"),
@@ -477,6 +566,10 @@ class OperatorPresentationTests(TestCase):
         self.assertEqual(
             self.health.report["blocking_reason"], "[redacted] [redacted] [redacted]"
         )
+        self.assertEqual(self.health.report["connection_limit"], 1000)
+        self.assertEqual(self.health.report["connection_records"], 1000)
+        self.assertEqual(self.health.report["connection_blocking_reason"], "[redacted]")
+        self.assertEqual(self.health.report["connection_recovery_reason"], "[redacted]")
 
     def test_health_gate_sections_use_safe_presentation(self):
         response = self.client.get(reverse("runner_system"))
@@ -711,7 +804,9 @@ class OperatorPresentationTests(TestCase):
         )
         self.assert_escaped_secret_absent(response, token)
         self.assertContains(response, "Save code runner settings")
-        self.assertFormError(response, "runner_form", "name", "This field is required.")
+        self.assertFormError(
+            response.context["runner_form"], "name", "This field is required."
+        )
         self.settings.refresh_from_db()
         self.assertEqual(self.settings.setup_commands, [])
 

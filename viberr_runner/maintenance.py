@@ -1,15 +1,17 @@
 import fcntl
 import os
 import shutil
+from time import monotonic
 from pathlib import Path
 from typing import Any, Callable
 from uuid import UUID
 
-from .client import Client, InvalidResponse
+from .client import APIError, AuthenticationError, Client, InvalidResponse
 from .journal import Journal, JournalError
 from datetime import UTC, datetime
 
 MINIMUM_FREE_BYTES = 1024 * 1024 * 1024
+OCCUPIED_CLEANUP_INTERVAL = 30
 
 
 class Maintenance:
@@ -20,11 +22,16 @@ class Maintenance:
         workspaces: Path,
         *,
         disk_usage: Callable = shutil.disk_usage,
+        mediation=None,
+        worker_health: Callable[[], dict] | None = None,
     ):
         self.client = client
         self.journal = journal
         self.workspaces = workspaces
         self.disk_usage = disk_usage
+        self.mediation = mediation
+        self.next_occupied_cleanup = 0.0
+        self.worker_health = worker_health
 
     def has_disk_capacity(self) -> bool:
         return self.disk_usage(self.journal.directory).free >= MINIMUM_FREE_BYTES
@@ -89,6 +96,7 @@ class Maintenance:
         self.journal.save(state)
 
     def __call__(self, state: dict[str, Any], configuration: dict[str, Any]) -> bool:
+        self.connection_cleanup(state)
         report = self.client.request("POST", "/api/v1/runner/retention/", {})
         candidates = report.get("workspaces")
         if (
@@ -151,10 +159,102 @@ class Maintenance:
             else "Disk pressure: less than 1 GiB free; preserve recoverable work and expand or clean eligible storage."
         )
         self.journal.save(state)
-        self.client.request("POST", "/api/v1/runner/health/", counters)
+        self.report_health(counters)
         return not counters["blocking_reason"]
 
+    def connection_cleanup(self, state):
+        if self.mediation is None:
+            return
+        from viberr_executor.contracts import Conflict, identifier, sha256
+
+        from .connection_retention import (
+            CONNECTION_BATCH,
+            CONNECTION_COUNTS,
+            CONNECTION_REASONS,
+        )
+
+        counters = state.setdefault(
+            "maintenance", {"removed": 0, "missing": 0, "busy": 0}
+        )
+        protected = {
+            state.get("remote_active_run_id"),
+            (state.get("run") or {}).get("run", {}).get("id"),
+            (state.get("operation") or {}).get("run_id"),
+        }
+        for entry in state.get("native_preflight", {}).get("accounts", {}).values():
+            if entry.get("pending"):
+                protected.add(entry["request"]["run_id"])
+        cursor = state.get("connection_retention_cursor", "")
+        try:
+            page = self.mediation.request(
+                "/v4/connections/retention/candidates", {"after": cursor}
+            )
+            run_ids = page.get("run_ids")
+            next_cursor = page.get("next_cursor")
+            if not isinstance(run_ids, list) or len(run_ids) > CONNECTION_BATCH:
+                raise InvalidResponse("Connection retention candidates are invalid.")
+            if next_cursor != "" and identifier(next_cursor) <= cursor:
+                raise InvalidResponse("Connection retention cursor did not advance.")
+            selected = sorted({identifier(run_id) for run_id in run_ids} - protected)
+            receipts = {}
+            if selected:
+                report = self.client.request(
+                    "POST",
+                    "/api/v1/runner/retention/connections/",
+                    {"run_ids": selected},
+                )
+                receipts = report.get("receipts")
+                if not isinstance(receipts, dict) or set(receipts) - set(selected):
+                    raise InvalidResponse("Connection retention receipts are invalid.")
+                for finish_digest in receipts.values():
+                    sha256(finish_digest)
+            result = self.mediation.request(
+                "/v4/connections/retention/compact",
+                {"after": cursor, "receipts": receipts},
+            )
+        except Conflict:
+            counters["connection_blocking_reason"] = (
+                "Connection retention is unavailable; retrying."
+            )
+            return
+        except ValueError as exc:
+            raise InvalidResponse(
+                "Connection retention returned invalid evidence."
+            ) from exc
+
+        count_fields = set(CONNECTION_COUNTS) - {"connection_last_cleanup_at"}
+        for key in count_fields:
+            if type(result.get(key)) is not int or not 0 <= result[key] < 2**63:
+                raise InvalidResponse("Connection retention counters are invalid.")
+        for key in CONNECTION_REASONS:
+            reason = result.get(key)
+            if not isinstance(reason, str) or len(reason) > 500:
+                raise InvalidResponse("Connection retention reason is invalid.")
+        counters.update(
+            {key: result[key] for key in (*count_fields, *CONNECTION_REASONS)}
+        )
+        if result["connection_removed"]:
+            counters["connection_last_cleanup_at"] = result["connection_checked_at"]
+        state["connection_retention_cursor"] = next_cursor
+        self.journal.save(state)
+
+    def occupied_connections(self, state):
+        now = monotonic()
+        if self.mediation is None or now < self.next_occupied_cleanup:
+            return
+        self.next_occupied_cleanup = now + OCCUPIED_CLEANUP_INTERVAL
+        try:
+            self.connection_cleanup(state)
+        except AuthenticationError:
+            raise
+        except APIError:
+            state["maintenance"][
+                "connection_blocking_reason"
+            ] = "Connection retention could not verify acknowledgement; retrying."
+            self.journal.save(state)
+
     def blocked(self, state, reason):
+        self.occupied_connections(state)
         counters = dict(
             state.get("maintenance", {"removed": 0, "missing": 0, "busy": 0})
         )
@@ -163,7 +263,11 @@ class Maintenance:
             minimum_free_bytes=MINIMUM_FREE_BYTES,
             blocking_reason=reason[:500],
         )
-        self.client.request("POST", "/api/v1/runner/health/", counters)
+        self.report_health(counters)
+
+    def report_health(self, counters):
+        worker = self.worker_health() if self.worker_health is not None else {}
+        self.client.request("POST", "/api/v1/runner/health/", {**counters, **worker})
 
     def remove(self, run_id: str, root: Path) -> str:
         directory = root / run_id

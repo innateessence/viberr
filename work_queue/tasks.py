@@ -1,4 +1,3 @@
-import logging
 import uuid
 from datetime import timedelta
 
@@ -12,6 +11,7 @@ from django.views.decorators.debug import sensitive_variables
 from credentials.models import APISettings, Credential
 from projects.models import Project, ValidationChecks
 from runner_control.settings_models import RunnerSettings
+from system_logs.events import Event, log_event
 
 from .github import (
     GitHubAPIError,
@@ -35,7 +35,6 @@ from .services import (
     verify_sync_lease,
 )
 
-logger = logging.getLogger(__name__)
 SKIPPED = {"projects": 0, "created": 0, "failed": 0, "skipped": True}
 ISSUE_SYNC_ERROR = "GitHub synchronization failed; source execution is waiting."
 
@@ -144,24 +143,18 @@ def import_auto_issues(scheduled=False, checkpoint=None, *, job=None):
         )
         credential = saved.github_credential if saved else None
         if credential is None or credential.revoked_at or credential.deleted_at:
-            logger.info(
-                "Auto issue import skipped: select an available GitHub API credential in Settings."
-            )
+            log_event(Event.IMPORT_NO_CREDENTIAL)
             return SKIPPED.copy()
         if (
             credential.provider != Credential.Provider.GITHUB
             or credential.kind != Credential.Kind.TOKEN
         ):
-            logger.error(
-                "Auto issue import skipped: the selected credential must be a GitHub token."
-            )
+            log_event(Event.IMPORT_WRONG_CREDENTIAL)
             return SKIPPED.copy()
         try:
             token = credential.get_secret()["secret"]
         except (ImproperlyConfigured, ValidationError):
-            logger.error(
-                "Auto issue import skipped: unable to decrypt the selected credential."
-            )
+            log_event(Event.IMPORT_DECRYPTION_FAILED)
             return SKIPPED.copy()
         if scheduled and not claim_scheduled_import(saved, job):
             return SKIPPED.copy()
@@ -397,10 +390,7 @@ def import_auto_issues(scheduled=False, checkpoint=None, *, job=None):
             if discover_analysis:
                 failure["sync_analysis_failed"] = True
             if owned.filter(sync_lock_until__gt=timezone.now()).update(**failure):
-                logger.warning(
-                    "GitHub import failed for project %s; check API access and retry next scheduled sync.",
-                    project.pk,
-                )
+                log_event(Event.IMPORT_PROJECT_FAILED, project.pk)
                 result["failed"] += 1
             continue
         finally:
@@ -412,10 +402,7 @@ def import_auto_issues(scheduled=False, checkpoint=None, *, job=None):
             or review_error is not None
             or analysis_error is not None
         ):
-            logger.warning(
-                "GitHub discovery failed for project %s; retry next scheduled sync.",
-                project.pk,
-            )
+            log_event(Event.DISCOVERY_PROJECT_FAILED, project.pk)
             result["failed"] += 1
             continue
         result["projects"] += 1
@@ -426,8 +413,8 @@ def import_auto_issues(scheduled=False, checkpoint=None, *, job=None):
                 APISettings.objects.filter(pk=saved.pk).update(
                     last_auto_sync_success_at=timezone.now()
                 )
-    logger.info(
-        "GitHub sync finished. Projects synced: %s. New items: %s. Failed projects: %s.",
+    log_event(
+        Event.SYNC_FINISHED,
         result["projects"],
         result["created"],
         result["failed"],

@@ -119,7 +119,7 @@ class CodingRunnerConfigurationViewsTests(TestCase):
                     form_data(saved, name="", paused="on", setup_commands='["unclosed'),
                 )
                 self.assertFormError(
-                    response, "runner_form", "name", "This field is required."
+                    response.context["runner_form"], "name", "This field is required."
                 )
                 self.assert_execution_controls_absent(response)
                 self.assertNotContains(response, "unclosed")
@@ -248,7 +248,7 @@ class CodingRunnerConfigurationViewsTests(TestCase):
         }
         response = self.client.post(reverse("runner_schedule_add"), data)
         self.assertFormError(
-            response, "form", "windows", "Add at least one processing window."
+            response.context["form"], "windows", "Add at least one processing window."
         )
         self.assertFalse(RunnerSchedule.objects.filter(name="Invalid").exists())
 
