@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-FROM rhysd/actionlint:1.7.7@sha256:887a259a5a534f3c4f36cb02dca341673c6089431057242cdc931e9f133147e9 AS workflow-lint
-FROM python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c AS base
+FROM rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 AS workflow-lint
+FROM python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOME=/tmp XDG_CACHE_HOME=/tmp/cache RUFF_CACHE_DIR=/tmp/cache/ruff MYPY_CACHE_DIR=/tmp/cache/mypy
 WORKDIR /app
@@ -59,7 +59,7 @@ COPY deploy/docker/install_agents.py /opt/install_agents.py
 RUN python /opt/install_agents.py
 RUN codex --version && claude --version && opencode --version
 
-FROM python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c AS geminicli-qualification
+FROM python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS geminicli-qualification
 ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1 AGY_CLI_DISABLE_AUTO_UPDATE=true
 WORKDIR /opt/geminicli
 COPY deploy/docker/install_agents.py deploy/docker/install_geminicli.py deploy/docker/
@@ -99,7 +99,7 @@ WORKDIR /opt/executor
 USER 0:0
 ENTRYPOINT ["python", "-I", "-m", "viberr_executor.compact_worker"]
 
-FROM python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c AS runner
+FROM python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS runner
 LABEL io.viberr.role="runner"
 RUN apt-get update && apt-get install -y --no-install-recommends git gh ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
