@@ -98,6 +98,40 @@ binary or unavailable. Use the code area's scrollbars to inspect long lines.
 See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
 and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 
+## Python dependency pins
+
+The application installs the exact Python 3.12 runtime closure in
+`requirements.txt`. The worker binds the original bytes of this file to the
+registered validation profile. Candidate changes to those bytes require a
+verified setup artifact before the offline validation checks can run.
+
+The worker and tools image install the additional trusted check dependencies
+from `viberr_executor/validation-requirements.txt`. The validation recipe
+selects the image's Black, Ruff, mypy and Django plugin. Application checks use
+the baseline runtime environment or a verified candidate environment. The
+tools and offline distribution job also use the build dependencies in
+`requirements-dev.txt`.
+
+Edit the matching `.in` file to change a direct pin. From the checkout, regenerate
+the three locks with the Docker resolver and review the exported files before
+copying them into the checkout.
+
+```sh
+pins=$(mktemp -d)
+docker build --no-cache --target dependency-pins --output "type=local,dest=$pins" .
+cp "$pins/requirements.txt" requirements.txt
+cp "$pins/viberr_executor/validation-requirements.txt" viberr_executor/validation-requirements.txt
+cp "$pins/requirements-dev.txt" requirements-dev.txt
+```
+
+This command may refresh transitive pins. For a targeted transitive-only update,
+edit its lock entry directly and check that the package still satisfies the
+dependency graph. `bash test.sh` builds the tools image, resolves the declared
+dependency sets offline from the downloaded pinned wheels, and rejects missing,
+extra or incompatible pins. The Docker images also install those wheels with
+network access disabled. The boundary checks exercise exact baseline binding,
+credential-free dependency setup and rejection of candidate tool overrides.
+
 ## Troubleshooting
 
 | Symptom | Where to check |
@@ -362,6 +396,9 @@ candidate revision; none is a status-only alias. Repository protections and
 workflow producer identities are separate trusted configuration and must not be
 bypassed. No check starts paid agents or enables processing.
 
+See [Dependency maintenance](dependency-maintenance.md) for proposal review and
+security alert triage.
+
 ## Drain, backup and upgrade
 
 ### Upgrade from Django 4.1 to 5.2 LTS
@@ -458,6 +495,12 @@ encrypted connections, keys, journals, receipts and subscription login state wit
 hashes, ownership and permissions. Treat backups as credentials. Record the
 reported backup UUID and volume. Verify the backup by [restoring into a
 separate project](#restore-into-a-separate-project) with processing disabled.
+
+Connection journal compaction creates replay receipts in the private runner
+volume. Keep the complete runner volume in backups. For a rollback to a runner
+image predating connection compaction, use the matching quiescent backup and
+recovery procedure. Earlier images do not read these receipts. Reconcile any
+operations after the backup before allowing dispatch.
 
 After verifying the separate restore, return to the original installation's
 checkout and deployment environment in a separate shell. Build reviewed images
