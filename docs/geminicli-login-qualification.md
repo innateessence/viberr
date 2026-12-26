@@ -102,4 +102,4 @@ attestation remains pending.
 Activation requires supported identity and handoff evidence, as well as the
 model, quota and containment proof on the current worker boot. A later,
 separately authorized model check must pass the gates in the
-[integration plan](geminicli-plan.md) before any private review.
+[GeminiCLI pilot](plan.md#geminicli-pilot) before any private review.

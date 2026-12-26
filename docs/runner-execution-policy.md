@@ -83,4 +83,4 @@ installation. A project without a supported recipe can still be monitored.
 Use PR delivery. Every PR requires a human merge, and automatic deployment remains
 disabled. Configuration changes do not qualify a worker, provider or account.
 See [architecture](architecture.md), [factory routing](factory-routing.md),
-[native conformance](native-factory-conformance.md), and [release acceptance](viberr-mvp.md).
+[native conformance](native-factory-conformance.md), and [release acceptance](plan.md#release-acceptance).

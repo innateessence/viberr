@@ -127,5 +127,5 @@ claim, context, candidate, checks and termination receipts.
 All tests, migration, qualification, packaging, browser and recovery processes
 also run in Docker. Maintenance jobs are temporary and do not add persistent
 services. See [operations](docker-operations.md), [execution policy](runner-execution-policy.md),
-[recovery](runner-recovery.md), [factory execution](software-factory-plan.md) and
-[release acceptance](viberr-mvp.md).
+[recovery](runner-recovery.md), [factory execution](factory-execution.md) and
+[release acceptance](plan.md#release-acceptance).
