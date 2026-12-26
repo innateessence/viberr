@@ -81,11 +81,19 @@ def _removed(runner, run_id, status, resource):
 @runner_api_view("POST")
 def health(request):
     from .models import RunnerHealth
+    from viberr_runner.worker_health import WORKER_QUALIFICATION
 
     counters = ("free_bytes", "minimum_free_bytes", "removed", "missing", "busy")
     data = read_body(
         request,
-        [*counters, "blocking_reason", *CONNECTION_COUNTS, *CONNECTION_REASONS],
+        [
+            *counters,
+            "blocking_reason",
+            *CONNECTION_COUNTS,
+            *CONNECTION_REASONS,
+            "worker_qualification",
+            "worker_qualification_checked_at",
+        ],
     )
     for key in (*counters, *(key for key in CONNECTION_COUNTS if key in data)):
         if type(data.get(key)) is not int or not 0 <= data[key] < 2**63:
@@ -94,6 +102,16 @@ def health(request):
     for key in CONNECTION_REASONS:
         if key in data:
             data[key] = string_field(data, key, max_length=500)
+    if "worker_qualification" in data or "worker_qualification_checked_at" in data:
+        if data.get("worker_qualification") not in WORKER_QUALIFICATION:
+            raise ValidationError(
+                {"worker_qualification": "Send a known qualification status."}
+            )
+        checked_at = data.get("worker_qualification_checked_at")
+        if type(checked_at) is not int or not 0 < checked_at < 253402300799:
+            raise ValidationError(
+                {"worker_qualification_checked_at": "Send a Unix timestamp."}
+            )
     from .configuration import shared_configuration
 
     secrets = [

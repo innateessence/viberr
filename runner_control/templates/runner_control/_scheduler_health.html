@@ -1,0 +1,19 @@
+<section class="panel plan-section" aria-labelledby="scheduler-health">
+  <h2 id="scheduler-health">Scheduler progress</h2>
+  <dl class="health-list">
+    {% for scheduler in scheduler_reports %}
+    <div>
+      <dt>{{ scheduler.name }}</dt>
+      <dd>
+        <strong>{{ scheduler.status }}</strong>
+        {% if scheduler.observed_at %}<span>Observed {% include "runner_control/_health_time.html" with stamp=scheduler.observed_at %}</span>{% else %}<span>No progress report received.</span>{% endif %}
+        {% if scheduler.progress_at %}<span>Last progress {% include "runner_control/_health_time.html" with stamp=scheduler.progress_at %}</span>{% endif %}
+        {% if scheduler.completed_at %}<span>Last completed {% include "runner_control/_health_time.html" with stamp=scheduler.completed_at %}</span>{% endif %}
+        {% if scheduler.status == "Retrying" or scheduler.status == "Unknown" or scheduler.status == "Stale" %}
+          <a href="{{ operator_guide }}">Check scheduler logs and database readiness</a>
+        {% endif %}
+      </dd>
+    </div>
+    {% endfor %}
+  </dl>
+</section>

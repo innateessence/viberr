@@ -47,6 +47,26 @@ class MaintenanceTests(unittest.TestCase):
         (directory / "changes.txt").write_text("recoverable")
         return directory
 
+    def test_worker_health_is_included_in_idle_and_blocked_reports(self):
+        worker = {
+            "worker_qualification": "qualified",
+            "worker_qualification_checked_at": 1800000000,
+        }
+        self.maintenance.worker_health = lambda: worker
+        self.maintenance(self.state, {})
+        self.assertEqual(
+            self.client.request.call_args.args[:2], ("POST", "/api/v1/runner/health/")
+        )
+        self.assertEqual(
+            self.client.request.call_args.args[2]["worker_qualification"], "qualified"
+        )
+        self.assertNotIn("worker_qualification", self.state["maintenance"])
+        self.maintenance.blocked(self.state, "Reconcile the prior operation.")
+        self.assertEqual(
+            self.client.request.call_args.args[2]["worker_qualification_checked_at"],
+            1800000000,
+        )
+
     def test_eligible_workspace_is_removed_and_acknowledged(self):
         directory = self.workspace()
         self.assertTrue(self.maintenance(self.state, {}))

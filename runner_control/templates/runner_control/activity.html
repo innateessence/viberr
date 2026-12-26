@@ -25,6 +25,10 @@
 </section>
 {% endif %}
 {% include "runner_control/_dispatch_overview.html" %}
+<div class="system-grid">
+  {% include "runner_control/_runner_health.html" %}
+  {% include "runner_control/_scheduler_health.html" %}
+</div>
 </div>
 {% if page.paginator.num_pages > 1 %}<nav class="pagination" aria-label="Activity pages">{% if page.has_previous %}<a href="?page={{ page.previous_page_number }}">Previous attempts</a>{% endif %}<span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a href="?page={{ page.next_page_number }}">More attempts</a>{% endif %}</nav>{% endif %}
 {% endblock %}

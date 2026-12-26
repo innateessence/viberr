@@ -9,6 +9,7 @@ from .client import APIError, Client
 from .controller import Controller
 from .journal import Journal, JournalError
 from .maintenance import Maintenance
+from .worker_health import WorkerHealth
 
 
 def main() -> int:
@@ -43,7 +44,11 @@ def main() -> int:
             )
         with Journal(directory) as journal:
             maintenance = Maintenance(
-                client, journal, directory / "workspaces", mediation=mediation
+                client,
+                journal,
+                directory / "workspaces",
+                mediation=mediation,
+                worker_health=WorkerHealth(),
             )
             Controller(
                 client,

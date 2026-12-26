@@ -272,6 +272,13 @@ label input:not([type="checkbox"]), label textarea { margin-top: 7px; }
 .plan-section h3 { margin-top: 24px; }
 .plan-section p, .plan-section li { font-size: 13px; line-height: 1.7; }
 .plan-section li { margin-bottom: 6px; }
+.health-list, .health-list dd { margin: 0; }
+.health-list > div { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(0, 1.5fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.health-list > div:last-child { border-bottom: 0; }
+.health-list dt, .health-list dd { font-size: 13px; line-height: 1.55; }
+.health-list dt { font-weight: 600; }
+.health-list dd > * { display: block; }
+.health-list dd a { margin-top: 4px; }
 hr { border: 0; border-top: 1px solid var(--border); margin: 24px 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--input); border: 1px solid var(--border); padding: 14px; border-radius: 3px; max-height: 360px; overflow: auto; font-size: 12px; line-height: 1.7; }
 code { font-family: "SFMono-Regular", Consolas, monospace; font-size: .9em; overflow-wrap: anywhere; }

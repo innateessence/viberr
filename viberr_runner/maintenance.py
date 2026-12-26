@@ -23,6 +23,7 @@ class Maintenance:
         *,
         disk_usage: Callable = shutil.disk_usage,
         mediation=None,
+        worker_health: Callable[[], dict] | None = None,
     ):
         self.client = client
         self.journal = journal
@@ -30,6 +31,7 @@ class Maintenance:
         self.disk_usage = disk_usage
         self.mediation = mediation
         self.next_occupied_cleanup = 0.0
+        self.worker_health = worker_health
 
     def has_disk_capacity(self) -> bool:
         return self.disk_usage(self.journal.directory).free >= MINIMUM_FREE_BYTES
@@ -157,7 +159,7 @@ class Maintenance:
             else "Disk pressure: less than 1 GiB free; preserve recoverable work and expand or clean eligible storage."
         )
         self.journal.save(state)
-        self.client.request("POST", "/api/v1/runner/health/", counters)
+        self.report_health(counters)
         return not counters["blocking_reason"]
 
     def connection_cleanup(self, state):
@@ -261,7 +263,11 @@ class Maintenance:
             minimum_free_bytes=MINIMUM_FREE_BYTES,
             blocking_reason=reason[:500],
         )
-        self.client.request("POST", "/api/v1/runner/health/", counters)
+        self.report_health(counters)
+
+    def report_health(self, counters):
+        worker = self.worker_health() if self.worker_health is not None else {}
+        self.client.request("POST", "/api/v1/runner/health/", {**counters, **worker})
 
     def remove(self, run_id: str, root: Path) -> str:
         directory = root / run_id
