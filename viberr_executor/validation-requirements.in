@@ -1,4 +1,4 @@
-black==25.1.0
+black==26.12.0
 django-stubs==5.2.9
 django-stubs-ext==5.2.9
 mypy==1.13.0
