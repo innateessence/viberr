@@ -623,8 +623,13 @@ def main():
             "Restored worker authority must be retired and reprovisioned before startup."
         )
     if args.action != "serve":
+        origin = "http://127.0.0.1:8791"
+        if args.action == "qualify" and os.environ.get("VIBERR_EXECUTOR_URL"):
+            origin = os.environ["VIBERR_EXECUTOR_URL"]
+            if origin != "http://worker:8791":
+                raise Rejected("Qualification requires the registered worker origin.")
         client = Client(
-            "http://127.0.0.1:8791",
+            origin,
             token,
             timeout={"health": 3, "qualify": 600}.get(args.action, 90),
         )

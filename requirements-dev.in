@@ -1,2 +1,4 @@
+-c requirements.txt
+-c viberr_executor/validation-requirements.txt
 setuptools==80.9.0
 wheel==0.48.0

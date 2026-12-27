@@ -44,6 +44,7 @@ docker() { if [[ $1 == inspect ]]; then return 23; fi; cat >/dev/null; echo '{}'
 VIBERR_TOOLS_IMAGE=unused
 compose() {
   if [[ $1 == ps ]]; then printf '%064d\\n' 1 2 3; return; fi
+  [[ $* == *' runner python -I -m viberr_executor.compact_worker qualify' ]] || return 98
   if ((CLI_STATUS == 0)); then echo '{"passed":true}'; fi
   return "$CLI_STATUS"
 }
@@ -94,6 +95,7 @@ failure_state() { echo '{"oom_killed":false}'; }
     def test_cleanup_failure_preserves_original_137(self):
         result, evidence = self.failed_cleanup(137)
         self.assertEqual(result.returncode, 137, result.stderr)
+        self.assertIn("Docker checks failed during setup (exit 137)", result.stderr)
         self.assertEqual(
             evidence, '{"original_status":137,"cleanup_status":1,"final_status":137}\n'
         )

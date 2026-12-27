@@ -112,6 +112,11 @@ the baseline runtime environment or a verified candidate environment. The
 tools and offline distribution job also use the build dependencies in
 `requirements-dev.txt`.
 
+Each lock lists its own complete dependency graph. The validation input constrains
+shared packages to the application lock. Development uses both earlier locks as
+constraints. This gives pip and Dependabot the same versions for shared packages
+such as Django without bringing validation tools into the application.
+
 Edit the matching `.in` file to change a direct pin. From the checkout, regenerate
 the three locks with the Docker resolver and review the exported files before
 copying them into the checkout.
@@ -302,7 +307,7 @@ runner_probe_ip=$(docker inspect "$(docker compose ps -q runner)" --format "{{(i
 app_probe_ip=$(docker inspect "$(docker compose ps -q app)" --format "{{(index .NetworkSettings.Networks \"${qualification_project}_runner-api\").IPAddress}}")
 postgres_probe_ip=$(docker inspect "$(docker compose ps -q postgres)" --format "{{(index .NetworkSettings.Networks \"${qualification_project}_database\").IPAddress}}")
 qualification_targets="{\"runner\":\"$runner_probe_ip\",\"app\":\"$app_probe_ip\",\"postgres\":\"$postgres_probe_ip\"}"
-docker compose exec -T -e "VIBERR_QUALIFICATION_TARGETS=$qualification_targets" worker python -I -m viberr_executor.compact_worker qualify
+docker compose exec -T -e "VIBERR_QUALIFICATION_TARGETS=$qualification_targets" runner python -I -m viberr_executor.compact_worker qualify
 docker compose exec -T worker python -I -m viberr_executor.compact_worker qualify-roles
 ```
 
@@ -384,7 +389,9 @@ Disposable checks ignore the installation's worker memory setting. They verify
 the unset 8 GiB default and a 32 GiB override through rendered Compose, Docker
 inspection and cgroup reads without applying memory pressure. Qualification jobs
 then use a dedicated 4 GiB ceiling for model-free OOM testing. The worker checks
-available host memory before starting the pressure probe.
+available host memory before starting the pressure probe. The runner sends the
+authenticated qualification request over the existing private control network
+so the waiting client stays outside the worker's memory limit.
 
 The full run covers application/portable tests, formatting/types, migration drift,
 actual boundary/restart qualification, all eight trusted candidate checks, browser
@@ -399,10 +406,15 @@ configuration, hooks or credentials. Git reads and source freezing happen in a
 container. Local runs without exact input are labeled disposable snapshots and
 must not be presented as proof of a committed revision.
 
-The **Four-container checks** workflow runs the four required checks:
+The **Four-container checks** workflow verifies the Python locks before starting
+the four required checks. A failed preflight also fails **Run test.sh**.
+The required checks are
 **Run test.sh**, **Validate candidate**, **Qualify OCI executor**, and
 **Check native Codex image**. They exercise actual Docker jobs on the exact
-candidate revision; none is a status-only alias. Repository protections and
+candidate revision. The candidate job uses `integration` mode to run packaging,
+worker qualification, candidate validation, browser and recovery checks while
+the unit job runs the application and portable suites. Local `bash test.sh`
+still runs everything. Repository protections and
 workflow producer identities are separate trusted configuration and must not be
 bypassed. No check starts paid agents or enables processing.
 

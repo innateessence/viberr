@@ -8,7 +8,7 @@ updates by ecosystem. [Update configuration](../.github/dependabot.yml).
 | Proposal | Maintainer review |
 | --- | --- |
 | Python | Review the direct pins in `requirements.in`, `requirements-dev.in` and `viberr_executor/validation-requirements.in` and their generated locks. Regenerate all three locks with the [Docker regeneration procedure](docker-operations.md#python-dependency-pins) and inspect the resulting changes across layers. |
-| Docker and Compose | Keep every external base or service image pinned to a registry digest. Check both supported architectures. Keep the Python 3.12 base aligned in the root and backup Dockerfiles and the PostgreSQL 17 digest aligned between Compose and the backup Dockerfile. When the Playwright base changes version, match the Python Playwright package in `deploy/docker/Browser.Dockerfile` to the image's browser version. |
+| Docker and Compose | Keep every external base or service image pinned to a registry digest. Check both supported architectures. Keep the Python 3.12 base aligned in the root and backup Dockerfiles and the PostgreSQL 17 digest aligned between Compose and the backup Dockerfile. The browser image installs the Playwright driver version recorded in its pinned base. The worker installs its own matching Chromium browser. |
 | GitHub Actions | Match each new full commit SHA to the upstream release and review the action changes. Check both workflows for repeated pins, read-only permissions and credential persistence. |
 
 If a Python proposal changes a direct pin without a usable lock change, carry
@@ -16,14 +16,22 @@ the reviewed input changes onto a maintainer branch and run the Docker
 regeneration procedure there. For a transitive proposal, retain the reviewed exact
 lock entry and run the offline closure check across all affected scopes. Keep
 the original proposal linked in the maintainer PR. If an image proposal spans
-Docker and Compose or needs a matching browser package change, use the same
-maintainer PR approach to validate the coordinated pins together.
+Docker and Compose, use the same maintainer PR approach to validate the
+coordinated pins together.
 
-The **Four-container checks** workflow runs on every pull request. Require
+The **Four-container checks** workflow starts with **Check Python locks**.
+Inspect its build output for dependency conflicts before retrying any job.
+Reproduce it with `docker build --progress=plain --target tools-wheels .`.
+For tool upgrades, check both the repository and worker configurations. Keep
+the Ruff rule selection aligned in `pyproject.toml` and
+`viberr_executor/validation_ruff.toml`. Review formatter changes with the
+proposed Black release before merging a major upgrade.
+
+Require
 **Run test.sh**, **Validate candidate**, **Qualify OCI executor**, and
 **Check native Codex image** on the exact proposed revision before human approval
-and merge. The candidate job exercises the browser and backup images as part of
-its full run. To reproduce relevant checks locally, use the disposable Docker
+and merge. The candidate job exercises the browser and backup images. To
+reproduce relevant checks locally, use the disposable Docker
 commands in [Development and CI](docker-operations.md#development-and-ci).
 The separate deployment-boundary workflow uses manual dispatch against a live
 installation.

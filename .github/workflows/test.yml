@@ -16,11 +16,32 @@ env:
   CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
+  dependencies:
+    name: Check Python locks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out exact candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Download pinned wheels and verify all three locks offline
+        run: docker build --progress=plain --target tools-wheels .
+
   unit:
     name: Run test.sh
+    needs: dependencies
+    # Keep an existing required check red even when all expensive work is skipped.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      - name: Require valid dependency locks
+        if: needs.dependencies.result != 'success'
+        run: |
+          echo "::error::Dependency preflight failed. See Check Python locks for the resolver output."
+          exit 1
       - name: Check out exact candidate for operator image builds
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -32,7 +53,7 @@ jobs:
           VIBERR_CHECK_OUTPUT: ${{ runner.temp }}/docker-checks
         run: bash deploy/docker/checks.sh unit --candidate "$GITHUB_WORKSPACE" --commit "$CANDIDATE_SHA"
       - name: Upload bounded Docker evidence
-        if: always()
+        if: always() && needs.dependencies.result == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: docker-test-evidence-${{ github.job }}
@@ -42,6 +63,7 @@ jobs:
 
   candidate:
     name: Validate candidate
+    needs: dependencies
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -54,7 +76,7 @@ jobs:
       - name: Run actual Docker checks without model credentials
         env:
           VIBERR_CHECK_OUTPUT: ${{ runner.temp }}/docker-checks
-        run: bash deploy/docker/checks.sh full --candidate "$GITHUB_WORKSPACE" --commit "$CANDIDATE_SHA"
+        run: bash deploy/docker/checks.sh integration --candidate "$GITHUB_WORKSPACE" --commit "$CANDIDATE_SHA"
       - name: Upload bounded Docker evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -66,6 +88,7 @@ jobs:
 
   boundary:
     name: Qualify OCI executor
+    needs: dependencies
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -90,6 +113,7 @@ jobs:
 
   native_codex:
     name: Check native Codex image
+    needs: dependencies
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
