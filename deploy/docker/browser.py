@@ -335,6 +335,87 @@ async def check_configuration(page, name, folder, *, disposable):
     await screenshot("token-budgets")
     await check_schedule_ranges(page, name)
     captures.extend(await capture_diagnostics(page, name, folder))
+    captures.extend(await capture_automatic_checks(page, name, folder))
+    return captures
+
+
+async def capture_automatic_checks(page, name, folder):
+    captures = []
+
+    async def screenshot(filename, element):
+        assert await page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+        path = folder / f"{filename}-{name}.png"
+        await element.screenshot(path=str(path))
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
+    await page.goto(BASE + "/projects/", wait_until="networkidle")
+    await expect(
+        page.get_by_role("heading", name="Projects", exact=True)
+    ).to_be_visible()
+    await page.get_by_role("link", name="Add project", exact=True).click()
+    add_project = page.get_by_role("region", name="Add a project", exact=True)
+    await add_project.locator("summary").filter(has_text="Advanced settings").click()
+    await expect(
+        add_project.get_by_role("combobox", name="Checks optional", exact=True)
+    ).to_have_value("unsupported")
+    await add_project.get_by_role("button", name="Close add project").click()
+    await page.get_by_role("link", name="Automatic checks example", exact=True).click()
+    advanced = page.locator("summary").filter(has_text="Advanced settings")
+    await advanced.click()
+    checks = page.get_by_role("combobox", name="Checks optional", exact=True)
+    await expect(checks).to_have_value("automatic-v1")
+    await expect(checks.locator("option")).to_have_text(
+        ["Automatic", "Viberr", "Python 3.12 unittest", "No supported checks"]
+    )
+    await screenshot("project-automatic-checks", advanced.locator(".."))
+
+    await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
+    attempt = page.get_by_role("row").filter(has_text="Verify API and watch tests")
+    await attempt.get_by_role("link", name="Automatic checks", exact=True).click()
+    evidence = page.get_by_role("region", name="Automatic checks", exact=True)
+    await expect(
+        evidence.get_by_role("heading", name="Builder checks", exact=True)
+    ).to_be_visible()
+    await expect(
+        evidence.get_by_text("'${TOOLS}/bin/go' test ./...", exact=True)
+    ).to_be_visible()
+    await expect(
+        evidence.get_by_text("'${TOOLS}/bin/node' --test", exact=True)
+    ).to_be_visible()
+    await expect(evidence.get_by_text("Passed · exit 0", exact=True)).to_be_visible()
+    await expect(evidence.get_by_text("Failed · exit 1", exact=True)).to_be_visible()
+    await expect(evidence.get_by_text("Tests 6", exact=False)).to_be_visible()
+    await expect(
+        evidence.get_by_text("The watch interval assertion failed.", exact=True)
+    ).to_be_visible()
+    await screenshot("history-automatic-checks", evidence)
+
+    await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
+    attempt = page.get_by_role("row").filter(
+        has_text="Restore the watch verification script"
+    )
+    await attempt.get_by_role("link", name="Automatic checks", exact=True).click()
+    await expect(
+        evidence.get_by_role("heading", name="Verification pre-check", exact=True)
+    ).to_be_visible()
+    await expect(evidence.get_by_text("Failed", exact=True)).to_be_visible()
+    await expect(
+        evidence.get_by_text("watch/[redacted]/check.sh", exact=True)
+    ).to_be_visible()
+    await expect(
+        evidence.get_by_role(
+            "heading", name="Planned verification commands", exact=True
+        )
+    ).to_be_visible()
+    await expect(
+        evidence.get_by_text("No command results were recorded.", exact=True)
+    ).to_be_visible()
+    assert "fixture-redaction-segment" not in await page.content()
+    await screenshot("history-automatic-pre-check", evidence)
     return captures
 
 

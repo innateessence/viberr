@@ -8,7 +8,7 @@ from viberr_runner.factory_roles import validate_issue_intake
 from viberr_runner.native_sessions import NativeSessionError
 
 from .factory_models import FactoryArtifact
-from .factory_native import intake_only
+from .factory_native import bind_automatic_intake, intake_only
 from .plan_models import ContextSnapshot, PlanVersion
 from .plan_services import locked_run, previous_operation, require_safe_document
 from .services import RunConflict, redact_payload
@@ -181,21 +181,35 @@ def bind_execution(run, document, context, workspace):
 
 def bind_checks(run, document):
     payload = document["payload"]
+    workspace = run.evidence.filter(kind="native_workspace").latest("pk")
+    workspace_id = str(workspace.operation_id)
+    if "workspace_id" in payload:
+        if (
+            payload["workspace_id"] != workspace_id
+            or payload["state"] != "failed"
+            or not workspace.payload.get("missing_automatic_inputs")
+            or workspace.payload["attempt"] != document["round"] - 1
+        ):
+            raise RunConflict(
+                "Factory input failure requires the current inspected missing inputs."
+            )
+        return
     validation = evidence(run, payload["validation_id"], "native_validation")
     intent = evidence(run, validation["intent_id"], "native_intent")
-    workspace_id = (
-        run.evidence.filter(kind="native_workspace").latest("pk").operation_id
-    )
     expected = {key: document[key] for key in ("tree_sha", "source_digest")}
     if any(validation[key] != value for key, value in expected.items()):
         raise RunConflict("Factory checks differ from their native validation source.")
     if (
         validation["state"] != payload["state"]
+        or (
+            payload["state"] == "passed"
+            and not native.independent_validation(validation)
+        )
         or validation["run_id"] != str(run.pk)
         or intent["kind"] != "validation"
         or intent["context_id"] != document["context_id"]
         or intent["context_digest"] != document["context_digest"]
-        or intent["data"]["workspace_id"] != str(workspace_id)
+        or intent["data"]["workspace_id"] != workspace_id
         or intent["attempt"] != document["round"] - 1
     ):
         raise RunConflict("Factory checks differ from their saved outcome/context.")
@@ -291,6 +305,8 @@ def save_artifact(*, runner, run_id, claim_token, operation_id, document, reason
         bind_checks(run, document)
     if document["role"] == "decision":
         bind_references(run, document)
+    if document["role"] == "intake":
+        bind_automatic_intake(run, context, document["payload"])
     if (
         document["role"] == "intake"
         and run.configuration_snapshot.get("issue_intake_required") is True

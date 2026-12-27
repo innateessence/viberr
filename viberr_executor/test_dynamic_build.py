@@ -7,18 +7,20 @@ import stat
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from viberr_runner.dynamic_build import DynamicBuild
 
-from .artifacts import pack
+from .artifacts import extract, pack, snapshot
+from .automatic_evidence import inspect_output, report_for
 from .build_cache import BuildCache, cache_key
-from .build_plan import Package
+from .build_downloads import SETUP_WAIT_REASONS
+from .build_plan import Package, parse_build_plan
 from .compact_profiles import profiles
 from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .client import Client, ExecutorRejected
-from .contracts import digest
+from .contracts import canonical, digest
 from .dynamic_build import SETUP_ARGV, SETUP_PROFILE_ID, VALIDATION_ARGV, BuildWaiting
 from .server import Server
 from .slot_child import descriptor_limit
@@ -186,7 +188,13 @@ class DynamicBuildContractTests(unittest.TestCase):
         self.plan = {
             "schema_version": 1,
             "locks": [{"path": "fixture.lock", "sha256": digest(b"pinned")}],
-            "packages": [vars(package("artifact", b"fixture"))],
+            "packages": [
+                {
+                    key: value
+                    for key, value in vars(package("artifact", b"fixture")).items()
+                    if key != "sha512"
+                }
+            ],
             "checks": [{"cwd": ".", "argv": ["./check"]}],
         }
         self.deadline = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
@@ -271,6 +279,15 @@ class DynamicBuildContractTests(unittest.TestCase):
         )
         return value
 
+    def automatic_plan(self):
+        plan = deepcopy(self.plan)
+        plan["schema_version"] = 2
+        plan["checks"][0].update(
+            argv=["${TOOLS}/bin/test-runner"],
+            evidence=[{"kind": "junit", "path": "scratch/tests.xml"}],
+        )
+        return plan
+
     def test_setup_checks_locks_and_exposes_only_derived_hosts(self):
         source = pack({"fixture.lock": (0o644, b"changed")})
         with self.assertRaises(ExecutorRejected) as error:
@@ -290,6 +307,21 @@ class DynamicBuildContractTests(unittest.TestCase):
         setup = self.runtime.profiles[SETUP_PROFILE_ID]
         with self.assertRaisesRegex(BuildWaiting, "mediation is unavailable"):
             self.runtime.network(setup)
+
+    def test_automatic_download_reasons_require_the_fixed_version_two_setup(self):
+        setup = self.runtime.profiles[SETUP_PROFILE_ID]
+        offline = next(
+            profile for profile in self.installed if profile.argv == VALIDATION_ARGV
+        )
+        for code, reason in SETUP_WAIT_REASONS.items():
+            with self.subTest(code=code):
+                result = {"exit_code": code}
+                automatic = {"build_plan_version": 2}
+                with self.assertRaises(BuildWaiting) as error:
+                    self.runtime.complete_phase("", setup, automatic, result)
+                self.assertEqual(str(error.exception), reason)
+                self.runtime.complete_phase("", setup, {}, result)
+                self.runtime.complete_phase("", offline, automatic, result)
 
     def test_offline_validation_binds_successful_setup_run_source_plan_and_boot(self):
         setup_operation_id = self.setup()
@@ -312,6 +344,108 @@ class DynamicBuildContractTests(unittest.TestCase):
         with self.assertRaises(ExecutorRejected) as error:
             self.validation(setup_operation_id)
         self.assertEqual(error.exception.http_status, 409)
+
+    def test_automatic_validation_can_be_prepared_but_start_requires_sealed_setup(self):
+        plan = self.automatic_plan()
+        setup = self.setup(plan=plan)
+        changed = deepcopy(plan)
+        changed["checks"][0]["evidence"][0]["path"] = "scratch/different.xml"
+        for mismatch in ({"plan": changed}, {"run_id": str(uuid4())}):
+            with self.assertRaises(ExecutorRejected) as error:
+                self.validation(setup, **({"plan": plan} | mismatch))
+            self.assertEqual(error.exception.http_status, 409)
+        pending = self.validation(setup, plan=plan)
+        operation = pending["operation_id"]
+        self.assertEqual(pending["state"], "not-started")
+        with self.assertRaises(ExecutorRejected) as error:
+            self.build.client.start(operation)
+        self.assertEqual(error.exception.http_status, 409)
+        self.seal_setup(setup, {**self.setup_result(setup), "exit_code": 1})
+        with self.assertRaises(ExecutorRejected) as error:
+            self.build.client.start(operation)
+        self.assertEqual(error.exception.http_status, 409)
+        stopped = self.build.client.stop(operation)
+        self.assertEqual(stopped["state"], "exited")
+        self.assertTrue(stopped["result"]["canceled"])
+        self.assertFalse(self.runtime.record(operation)["task_launch_intent"])
+
+    def test_automatic_validation_does_not_read_report_from_command_logs(self):
+        plan = self.automatic_plan()
+        setup = self.setup(plan=plan)
+        self.seal_setup(setup)
+        operation = self.validation(setup, plan=plan)["operation_id"]
+        record = self.runtime.record(operation)
+        profile = self.runtime.profile_for(record["manifest"])
+        (self.runtime.path(operation) / "logs.bin").write_text('{"state":"passed"}')
+        result = {"exit_code": 0}
+        with self.assertRaises(FileNotFoundError):
+            self.runtime.observe_phase(operation, profile, record, result)
+        self.assertNotIn("automatic_checks", result)
+
+    def test_automatic_validation_expires_during_source_export(self):
+        plan = self.automatic_plan()
+        setup = self.setup(plan=plan)
+        self.seal_setup(setup)
+        operation = self.validation(setup, plan=plan)["operation_id"]
+        record = self.runtime.record(operation)
+        profile = self.runtime.profile_for(record["manifest"])
+        self.runtime.work = self.root / "work"
+        self.runtime.scratch = self.root / "scratch"
+        extract(self.source, self.runtime.work)
+        extract(self.source, self.runtime.scratch / "validation" / "source")
+        parsed = parse_build_plan(plan)
+        evidence = parsed.checks[0].evidence[0]
+        output = self.root / evidence.path
+        output.write_text('<testsuite><testcase name="fixture"/></testsuite>')
+        report = report_for(parsed, digest(self.source), record["build_plan_digest"])
+        report["checks"].append(
+            {
+                **plan["checks"][0],
+                "state": "passed",
+                "exit_code": 0,
+                "evidence": [inspect_output(self.root, evidence)],
+            }
+        )
+        path = self.runtime.path(operation)
+        (path / "automatic-checks.json").write_bytes(canonical(report))
+        deadline = datetime.fromisoformat(self.deadline).timestamp()
+        clock = Mock(return_value=deadline - 1)
+
+        def export(directory, *, exclude_git):
+            clock.return_value = deadline
+            return snapshot(directory, exclude_git=exclude_git)
+
+        with (
+            tempfile.TemporaryFile() as stdout,
+            patch("viberr_executor.slots.subprocess.Popen") as launch,
+            patch("viberr_executor.slots.terminate_children"),
+            patch(
+                "viberr_executor.slots.snapshot", side_effect=export
+            ) as export_source,
+            patch("viberr_executor.slots.time.time", clock),
+            patch.object(
+                self.runtime, "complete_phase", wraps=self.runtime.complete_phase
+            ) as complete,
+            patch.object(self.runtime, "reset"),
+        ):
+            launch.return_value = Mock(stdout=stdout)
+            launch.return_value.wait.return_value = 0
+            self.runtime.run(operation, profile, environment={})
+
+        export_source.assert_called_once_with(self.runtime.work, exclude_git=False)
+        complete.assert_called_once()
+        observed = self.runtime.status(operation)
+        self.assertEqual(observed["state"], "exited")
+        result = observed["result"]
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["ended_at"], deadline)
+        self.assertTrue(result["timed_out"])
+        self.assertTrue(result["terminated"])
+        self.assertFalse(result["canceled"])
+        self.assertNotIn("automatic_checks", result)
+        self.assertNotIn("artifact", result)
+        self.assertFalse((path / "source.tar").exists())
+        self.assertFalse((path / "automatic-checks.json").exists())
 
     def test_late_stop_discards_a_complete_pending_cache_generation(self):
         operation_id = self.setup()

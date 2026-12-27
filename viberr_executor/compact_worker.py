@@ -14,7 +14,10 @@ import threading
 import time
 
 from .artifacts import unpack
+from .automatic_evidence import MAX_REPORT_BYTES, parse_report, require_plan_report
+from .automatic_task import AUTOMATIC_EXITS
 from .build_cache import BuildCache, cache_key
+from .build_downloads import SETUP_WAIT_REASONS
 from .build_plan import validate_locks
 from .client import Client
 from .compact_profiles import (
@@ -239,11 +242,20 @@ class CompactWorkerRuntime(SlotRuntime):
         validate_locks(
             plan, unpack((self.artifacts / manifest.source_digest).read_bytes())
         )
+        native_binding = document.get("native_binding")
+        metadata = {"build_plan_digest": plan_digest, "build_hosts": plan_hosts(plan)}
+        if plan.version == 2:
+            metadata.update(build_plan_version=2, native_build_binding=native_binding)
         if profile.argv == VALIDATION_ARGV:
             self.require_build_setup(
-                document["setup_operation_id"], manifest.data(), plan_digest, identity
+                document["setup_operation_id"],
+                manifest.data(),
+                plan_digest,
+                identity,
+                native_binding=native_binding,
+                allow_pending=plan.version == 2,
             )
-        return {"build_plan_digest": plan_digest, "build_hosts": plan_hosts(plan)}
+        return metadata
 
     def successful_build_setup(self, operation_id):
         setup = self.record(operation_id)
@@ -280,18 +292,37 @@ class CompactWorkerRuntime(SlotRuntime):
         )
         return setup if receipt == expected else None
 
-    def require_build_setup(self, operation_id, manifest, plan_digest, identity):
-        setup = self.successful_build_setup(operation_id)
+    def require_build_setup(
+        self,
+        operation_id,
+        manifest,
+        plan_digest,
+        identity,
+        *,
+        native_binding=None,
+        allow_pending=False,
+    ):
+        setup = self.record(operation_id)
+        original = setup.get("manifest", {})
         if (
-            setup is None
-            or "source" in setup.get("resources_removed", ())
-            or setup["execution_identity"] != identity
-            or setup["manifest"]["run_id"] != manifest["run_id"]
-            or setup["manifest"]["source_digest"] != manifest["source_digest"]
-            or setup["build_plan_digest"] != plan_digest
+            "source" in setup.get("resources_removed", ())
+            or setup.get("execution_identity") != identity
+            or setup.get("worker_boot") != self.boot
+            or original.get("profile_id") != SETUP_PROFILE_ID
+            or original.get("phase") != "setup"
+            or original.get("run_id") != manifest["run_id"]
+            or original.get("source_digest") != manifest["source_digest"]
+            or setup.get("build_plan_digest") != plan_digest
+            or setup.get("native_build_binding") != native_binding
         ):
             raise Conflict(
                 "Offline build validation requires a verified setup for the same run, source and plan."
+            )
+        if allow_pending and setup["state"] in {"prepared", "launching", "running"}:
+            return
+        if self.successful_build_setup(operation_id) is None:
+            raise Conflict(
+                "Offline build validation requires a successful sealed setup receipt."
             )
 
     def check_stdlib_context(self, manifest, profile):
@@ -447,6 +478,18 @@ class CompactWorkerRuntime(SlotRuntime):
                 return super().start(operation_id)
             if self.active or self.fenced:
                 raise Conflict("Worker phase is active or fenced.")
+            if (
+                record.get("build_plan_version") == 2
+                and record["manifest"]["phase"] == "validation"
+            ):
+                document = self.context(record)
+                self.require_build_setup(
+                    document["setup_operation_id"],
+                    record["manifest"],
+                    record["build_plan_digest"],
+                    self.execution_identity(),
+                    native_binding=record.get("native_build_binding"),
+                )
             if record["manifest"]["profile_id"] == "factory-" + ROLE:
                 workflow = private_workflow(self.context(record), ROLE)
                 if workflow is not None and not (
@@ -566,7 +609,11 @@ class CompactWorkerRuntime(SlotRuntime):
         download = profile.argv == SETUP_ARGV
         if not download:
             self.require_build_setup(
-                document["setup_operation_id"], manifest, plan_digest, identity
+                document["setup_operation_id"],
+                manifest,
+                plan_digest,
+                identity,
+                native_binding=document.get("native_binding"),
             )
         directory = self.scratch / "verified-packages"
         directory.mkdir(mode=0o700)
@@ -594,11 +641,47 @@ class CompactWorkerRuntime(SlotRuntime):
             VIBERR_BUILD_PLAN=str(path), VIBERR_BUILD_PACKAGES=str(directory)
         )
 
+    def observe_phase(self, operation_id, profile, record, result):
+        if profile.argv != VALIDATION_ARGV or record.get("build_plan_version") != 2:
+            return
+        source_digest = record["manifest"]["source_digest"]
+        plan_digest = record["build_plan_digest"]
+        with (self.path(operation_id) / "automatic-checks.json").open("rb") as stream:
+            content = stream.read(MAX_REPORT_BYTES + 1)
+        if len(content) > MAX_REPORT_BYTES:
+            raise Rejected("Automatic validation receipt exceeds its byte limit.")
+        report = parse_report(
+            json.loads(content), source_digest=source_digest, plan_digest=plan_digest
+        )
+        plan, bound_digest = check_context(
+            self.context(record),
+            profile,
+            record["execution_identity"]["binding_digest"],
+        )
+        require_plan_report(report, plan)
+        if (
+            bound_digest != plan_digest
+            or result["exit_code"] != AUTOMATIC_EXITS[report["state"]]
+        ):
+            raise Rejected(
+                "Automatic validation receipt differs from the protected operation."
+            )
+        result["automatic_checks"] = report
+
     def complete_phase(self, operation_id, profile, record, result):
         if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
             return
+        if (
+            profile.argv == SETUP_ARGV
+            and record.get("build_plan_version") == 2
+            and result["exit_code"] in SETUP_WAIT_REASONS
+        ):
+            raise BuildWaiting(SETUP_WAIT_REASONS[result["exit_code"]])
         if result["exit_code"] in WAITING_EXITS:
-            raise BuildWaiting(WAITING_EXITS[result["exit_code"]])
+            reason = result.get("automatic_checks", {}).get(
+                "reason", WAITING_EXITS[result["exit_code"]]
+            )
+            raise BuildWaiting(reason)
         if profile.argv == SETUP_ARGV and result["exit_code"] == 0:
             deadline = datetime.fromisoformat(
                 record["manifest"]["deadline"]
@@ -616,6 +699,35 @@ class CompactWorkerRuntime(SlotRuntime):
             }
 
     def finalize_phase(self, operation_id, record, result):
+        if (
+            record.get("build_plan_version") == 2
+            and record["manifest"]["phase"] == "validation"
+        ):
+            path = self.path(operation_id)
+            (path / "automatic-checks.json").unlink(missing_ok=True)
+            (path / "automatic-checks.pending").unlink(missing_ok=True)
+            deadline = datetime.fromisoformat(
+                record["manifest"]["deadline"]
+            ).timestamp()
+            result["ended_at"] = time.time()
+            result["timed_out"] = result["timed_out"] or result["ended_at"] >= deadline
+            report = result.get("automatic_checks", {})
+            if result["timed_out"]:
+                result.pop("automatic_checks", None)
+            elif report.get("state") == "passed" and (
+                result["canceled"]
+                or result.get("export_error")
+                or not result["terminated"]
+            ):
+                report.update(
+                    state="failed",
+                    reason="Automatic validation did not finish with a verified source export.",
+                )
+            else:
+                return
+            result.pop("artifact", None)
+            (path / "source.tar").unlink(missing_ok=True)
+            return
         if record["manifest"]["profile_id"] != SETUP_PROFILE_ID:
             return
         try:

@@ -546,6 +546,7 @@ class Controller:
         visited = set()
         decisions = {}
         selection_revision = None
+        intake_reason = ""
         while True:
             self.check_shutdown()
             page = candidate_page(self.client, manual_only, after)
@@ -555,6 +556,15 @@ class Controller:
             ):
                 return "wait"
             selection_revision = page["selection_revision"]
+            if (
+                after is None
+                and manual_only
+                and page.get("automatic_intake_blocked") is True
+            ):
+                intake_reason = (
+                    "Automatic checks require qualified intake. "
+                    + lifecycle.intake_readiness_error
+                )
             for item in page["items"]:
                 if not set(item["profile_ids"]).issubset(profiles):
                     raise InvalidResponse("Candidates named an unknown runner profile.")
@@ -618,6 +628,8 @@ class Controller:
                             drain,
                         )
                         if result is not None:
+                            if self.maintenance and intake_reason:
+                                self.maintenance.blocked(state, intake_reason)
                             return result
             if not page["items"] and after is None:
                 usage_ids = page.get("usage_credential_ids", [])
@@ -626,8 +638,11 @@ class Controller:
                 self.refresh_idle_usage(configuration, state, set(usage_ids))
             after = page["next_after"]
             if after is None:
-                if self.maintenance and state.get("native_readiness_error"):
-                    self.maintenance.blocked(state, state["native_readiness_error"])
+                reason = state.get("native_readiness_error", "")
+                if intake_reason:
+                    reason = f"{reason} {intake_reason}".strip()
+                if self.maintenance and reason:
+                    self.maintenance.blocked(state, reason)
                 return "wait"
             if after in visited:
                 raise InvalidResponse(

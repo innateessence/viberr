@@ -199,7 +199,12 @@ the default runner; each runner's editor shows its own effective project
 configuration. Setup/validation commands are lists of strings, executed only
 inside the configured isolated task policy.
 
-Choose **Checks** on the project editor. **Viberr** runs its installed eight-check
+Choose **Checks** in the project editor. **Automatic** discovers build and test
+requirements during intake for fixes, including manually queued fixes. The worker
+prepares tools and dependencies from approved package sources and runs the required
+checks offline against the candidate. Open the attempt in **History** to see the
+detected tools, check commands and results, and any setup or verification blocker.
+Private project analysis requires **Python 3.12 unittest**. **Viberr** runs its installed eight-check
 recipe. **Python 3.12 unittest** discovers tests in `tests/` for standard-library
 projects, including projects with source in `src/`. The worker runs those checks
 without third-party packages. Missing or failing tests block pull request delivery.
@@ -207,8 +212,8 @@ New projects start with **No supported checks**, which allows issue monitoring a
 sync while native work waits for a recipe. The queue API accepts manual submissions.
 New claims require an approved managed runner and current project access.
 Existing projects can keep **Use runner settings** to inherit their assigned
-runner's validation policy. The editor previews the default runner. Selecting one
-of the three explicit options applies it to every runner for that project.
+runner's validation policy. The editor previews the default runner. Selecting
+an explicit option applies it to every runner for that project.
 Changing the recipe invalidates preflight for future claims and prevents further
 execution or publication under an incompatible active policy.
 

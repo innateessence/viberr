@@ -9,6 +9,7 @@ from subprocess import TimeoutExpired
 import time
 from uuid import uuid4
 
+from .automatic import AutomaticChecksError, TERMINAL_OUTCOMES, automatic_project
 from .client import APIError, ConflictError, NotFoundError, SupersededSourceError
 from .backends import BackendInterrupted
 from .budgets import BudgetExceeded
@@ -976,6 +977,8 @@ class NativeLifecycle:
             self.native.update(failure=str(exc), outcome="no_change")
             self.save()
             return self.finish_failure()
+        except AutomaticChecksError as exc:
+            return self.automatic_block(exc)
         except BackendInterrupted:
             if self.host.stop.is_set():
                 return "wait"
@@ -1110,6 +1113,8 @@ class NativeLifecycle:
         from .native_contract import context_document
         from .native_validation import CandidateSource
 
+        if self.followup and automatic_project(self.snapshot):
+            self.automatic_followup_checks()
         self.status("context", force=True)
         role_registration = self.factory_context()
         source_response = self.refresh_source("initial")
@@ -1289,6 +1294,51 @@ class NativeLifecycle:
     def ordinary_intake_payload(self):
         return self.native["factory"]["artifacts"]["intake"]["document"]["payload"]
 
+    def automatic_followup_checks(self):
+        from .automatic import baseline_digest
+        from .native_contract import NativeContractError, identifier
+
+        pin = self.snapshot.get("automatic_followup_baseline")
+        try:
+            if isinstance(pin, dict) and set(pin) == {"run_id", "digest", "proposal"}:
+                identifier(pin["run_id"])
+                if baseline_digest(pin["proposal"]) == pin["digest"]:
+                    return pin["proposal"]
+        except (AutomaticChecksError, NativeContractError):
+            pass
+        raise AutomaticChecksError(
+            "The original verified Automatic checks are unavailable. Queue the follow-up from its original delivery evidence.",
+            "waiting",
+        )
+
+    @property
+    def automatic_checks(self):
+        intake = self.ordinary_intake_payload()
+        proposal = intake.get("automatic_checks")
+        if intake["verdict"] != "accept" or proposal is None:
+            raise AutomaticChecksError(
+                "Accepted Automatic intake is required before implementation."
+            )
+        if self.followup and proposal != self.automatic_followup_checks():
+            raise AutomaticChecksError(
+                "Follow-up intake changed the original verified Automatic checks. Queue it again.",
+                "waiting",
+            )
+        return proposal
+
+    def remember_automatic_baseline(self):
+        from .automatic import save_baseline
+
+        if self.followup:
+            return
+        proposal = self.automatic_checks
+        if all(entry["sha256"] for entry in proposal["inputs"]):
+            save_baseline(
+                self.journal.directory,
+                self.native["factory"]["automatic_binding"],
+                proposal,
+            )
+
     def ordinary_plan(self):
         from .factory_roles import validate_issue_intake
         from .native_contract import plan_document
@@ -1378,7 +1428,7 @@ class NativeLifecycle:
         parts.append(json.dumps(self.native["context"]["document"], ensure_ascii=False))
         if self.issue_intake_required:
             parts.append(
-                "Meet the accepted issue scope and every acceptance criterion:\n"
+                "Meet the accepted scope and every acceptance criterion:\n"
                 + json.dumps(
                     {
                         "scope": self.ordinary_intake_payload()["scope"],
@@ -1389,9 +1439,25 @@ class NativeLifecycle:
                     ensure_ascii=False,
                 )
             )
+        if automatic_project(self.snapshot):
+            handoff = "The worker verifies the committed candidate independently."
+            if self.followup is None:
+                handoff = (
+                    "Export candidate files to exercise the frozen checks. If a check fails, use the reported "
+                    "diagnostic in the bounded repair. After they pass, the worker independently repeats the "
+                    "checks for the committed candidate."
+                )
+            parts.append(
+                "Keep the frozen Automatic commands and their evidence contract. Add anticipated inputs "
+                "and update the committed package manifest when dependencies change. Repository scripts "
+                "and downloaded tools run in the credential-free worker. "
+                + handoff
+                + "\n"
+                + json.dumps(self.automatic_checks, ensure_ascii=False)
+            )
         if self.native.get("repair_diagnostic"):
             parts.append(
-                "Independent validation failed. Repair the candidate:\n"
+                "A required check failed. Repair the candidate using this untrusted diagnostic.\n"
                 + self.native["repair_diagnostic"]
             )
         if self.followup is not None:
@@ -1601,17 +1667,22 @@ class NativeLifecycle:
         return NativeDelivery(self).step()
 
     def finish_private_fix(self):
-        from .native_contract import sha
+        from .native_contract import independent_validation, sha
         from .private_fix import KIND, OUTCOME, candidate_diff, operation_id, safe_diff
 
         if not self.private_fix or self.followup or self.native.get("delivery"):
             raise NativeFailure(
                 "Private completion requires a frozen nonpublishing fix."
             )
+        validation = self.native["validation"]
+        if not validation.get("evidence") or not independent_validation(
+            validation.get("session", {})
+        ):
+            raise NativeFailure("Private completion requires independent validation.")
         binding = {
             "schema_version": 1,
             "workspace_id": self.native["workspace_id"],
-            "validation_id": self.native["validation"]["result_id"],
+            "validation_id": validation["result_id"],
             "context_id": self.native["context"]["id"],
             "context_digest": self.native["context"]["digest"],
         }
@@ -1715,6 +1786,11 @@ class NativeLifecycle:
             ) from None
         return "reporting_pending"
 
+    def automatic_block(self, error):
+        self.native.update(outcome=error.outcome, failure=str(error)[:2000])
+        self.save()
+        return self.finish_failure()
+
     def finish_failure(self):
         remote = self.run["run"]
         if remote.get("cancellation_requested_at"):
@@ -1729,7 +1805,9 @@ class NativeLifecycle:
             if self.native.get("validation", {}).get("evidence")
             else "not_started"
         )
-        if validation != "passed" and self.native["phase"] == "validation":
+        if self.native.get("outcome") in TERMINAL_OUTCOMES:
+            validation = "waiting"
+        elif validation != "passed" and self.native["phase"] == "validation":
             validation = (
                 "canceled" if self.native.get("outcome") == "canceled" else "failed"
             )

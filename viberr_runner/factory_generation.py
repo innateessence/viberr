@@ -153,6 +153,7 @@ class FactoryBaseUpdate:
             "context_request",
             "agent",
             "validation",
+            "builder_validation",
             "dependency",
             "commit",
             "candidate",
@@ -225,6 +226,7 @@ class FactoryBaseUpdate:
                 "factory",
                 "clone",
                 "validation",
+                "builder_validation",
                 "agent",
             )
         }

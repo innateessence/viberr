@@ -1,6 +1,6 @@
 <section class="panel plan-section" aria-labelledby="private-fix">
   <h2 id="private-fix">Private fix</h2>
-  <p><span class="status-pill {% if run.result_status == 'succeeded' and not run.private_fix %}status-blocked{% else %}status-{{ run.result_status }}{% endif %}">{% include "runner_control/_private_fix_outcome.html" %}</span></p>
+  <p><span class="status-pill {% if run.automatic_outcome or run.result_status == 'succeeded' and not run.private_fix %}status-blocked{% else %}status-{{ run.result_status }}{% endif %}">{% include "runner_control/_private_fix_outcome.html" %}</span></p>
   {% if run.private_fix %}
   <dl class="run-facts private-fix-revisions">
     <div><dt>Candidate commit</dt><dd>{% if run.private_fix.workspace %}<code>{{ run.private_fix.workspace.commit_sha }}</code>{% else %}Unavailable{% endif %}</dd></div>

@@ -115,6 +115,8 @@ class SlotRuntime:
         for path in self.operations.iterdir():
             record = self.record(path.name)
             if record.get("state") in {"launching", "running", "stopping", "unknown"}:
+                (path / "automatic-checks.json").unlink(missing_ok=True)
+                (path / "automatic-checks.pending").unlink(missing_ok=True)
                 record.update(
                     state="exited",
                     descendants_terminated=True,
@@ -545,6 +547,9 @@ class SlotRuntime:
     def complete_phase(self, operation_id, profile, record, result):
         pass
 
+    def observe_phase(self, operation_id, profile, record, result):
+        pass
+
     def finalize_phase(self, operation_id, record, result):
         pass
 
@@ -605,6 +610,19 @@ class SlotRuntime:
                 str(directory),
                 *profile.argv,
             ]
+            if (
+                profile.argv == VALIDATION_ARGV
+                and record.get("build_plan_version") == 2
+            ):
+                from .automatic_task import AUTOMATIC_ARGV
+
+                command = [
+                    *AUTOMATIC_ARGV,
+                    str(file_limit),
+                    str(self.path(operation_id) / "automatic-checks.json"),
+                    record["manifest"]["source_digest"],
+                    record["build_plan_digest"],
+                ]
             with self.lock:
                 self.check_preparation(record)
                 record["task_launch_intent"] = True
@@ -650,6 +668,7 @@ class SlotRuntime:
                 result["dependency_artifact"] = record["dependency_artifact"]
             if not self.cancel.is_set() and not result["timed_out"]:
                 protected = self.protected_material(secret, record)
+                self.observe_phase(operation_id, profile, record, result)
                 self.finish_source(profile, record)
                 source = snapshot(self.work, exclude_git=False)
                 if contains_secret(source, protected):

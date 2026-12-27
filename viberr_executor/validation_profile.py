@@ -9,7 +9,9 @@ from .worker_resources import worker_limits
 
 PROFILE_ID = "viberr-python312-v1"
 STDLIB_PROFILE_ID = "python312-unittest-v1"
+AUTOMATIC_PROFILE_ID = "automatic-v1"
 STDLIB_DEPENDENCY_DIGEST = digest(b"python312-unittest-v1\0stdlib-only")
+AUTOMATIC_DEPENDENCY_DIGEST = digest(b"automatic-v1\0dependencies-bound-by-plan")
 CHECK_IDS = (
     "black",
     "ruff",
@@ -63,6 +65,15 @@ def recipe_digest(profile_id: str = PROFILE_ID) -> str:
             "validation_mypy.ini",
         )
     )
+    if profile_id == AUTOMATIC_PROFILE_ID:
+        files = (
+            "validation_profile.py",
+            "dynamic_build.py",
+            "build_plan.py",
+            "build_task.py",
+            "automatic_task.py",
+            "automatic_evidence.py",
+        )
     return digest(
         b"".join(name.encode() + b"\0" + (root / name).read_bytes() for name in files)
     )
@@ -80,7 +91,7 @@ class ValidationProfile:
         from .contracts import sha256
 
         if (
-            self.profile_id not in (PROFILE_ID, STDLIB_PROFILE_ID)
+            self.profile_id not in (PROFILE_ID, STDLIB_PROFILE_ID, AUTOMATIC_PROFILE_ID)
             or type(self.version) is not int
             or self.version != 1
         ):
@@ -94,6 +105,14 @@ class ValidationProfile:
                     "Trusted validation requires a pinned disposable PostgreSQL image."
                 )
             sha256(self.database_image[7:])
+        elif self.is_automatic:
+            if (
+                self.database_image != ""
+                or self.dependency_digest != AUTOMATIC_DEPENDENCY_DIGEST
+            ):
+                raise Rejected(
+                    "Automatic validation dependencies must be bound by the build plan."
+                )
         elif (
             self.database_image != ""
             or self.dependency_digest != STDLIB_DEPENDENCY_DIGEST
@@ -110,11 +129,21 @@ class ValidationProfile:
             return ValidationProfile(
                 self.image, "", STDLIB_DEPENDENCY_DIGEST, STDLIB_PROFILE_ID
             )
+        if self.profile_id == PROFILE_ID and profile_id == AUTOMATIC_PROFILE_ID:
+            return ValidationProfile(
+                self.image, "", AUTOMATIC_DEPENDENCY_DIGEST, AUTOMATIC_PROFILE_ID
+            )
         raise Rejected("The selected validation recipe is not installed.")
 
     @property
     def check_ids(self) -> tuple[str, ...]:
+        if self.is_automatic:
+            return ("setup", "automatic")
         return CHECK_IDS if self.requires_dependencies else ("unittest",)
+
+    @property
+    def is_automatic(self) -> bool:
+        return self.profile_id == AUTOMATIC_PROFILE_ID
 
     @property
     def requires_dependencies(self) -> bool:
@@ -160,8 +189,15 @@ class ValidationProfile:
         return profile
 
     def executor_profiles(self) -> list[Profile]:
-        profiles = []
         limits = worker_limits()
+        if self.is_automatic:
+            from .dynamic_build import profiles as dynamic_profiles
+
+            return [
+                Profile.parse(profile.data())
+                for profile in dynamic_profiles(self.image, limits)
+            ]
+        profiles = []
         for check_id in self.check_ids:
             database = (
                 self.database_image

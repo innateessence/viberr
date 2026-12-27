@@ -25,6 +25,7 @@ from viberr_runner.workspaces import git
 
 from . import test_native_lifecycle as native_fixture
 from .test_native_delivery import GitHub, Transport
+from .test_automatic import proposed_checks
 
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
@@ -32,6 +33,7 @@ if SDK_AVAILABLE:
     from viberr_executor.client import ExecutorUnavailable
     from viberr_executor.compact_profiles import profiles as worker_profiles
     from viberr_executor.compact_role_qualification import role_entry
+    from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
 
 
 RUNTIME = "compact-worker-v1"
@@ -271,6 +273,92 @@ class RoleExecutor(native_fixture.Executor):
         return self.status(identity)
 
 
+class AutomaticRoleExecutor(RoleExecutor):
+    omit_verification_input = False
+
+    def start(self, identity):
+        if self.states[identity]["state"] != "not-started":
+            return self.status(identity)
+        manifest = self.manifests[identity]
+        profile = manifest["profile_id"]
+        super().start(identity)
+        if profile in {self.agent.profile_id, "factory-build"}:
+            source = self.artifacts[manifest["source_digest"]]
+            files = unpack(source)
+            repaired = "build.plan" in files or "check" in files
+            files.update(
+                {
+                    "build.plan": (0o644, b"fixture check interface v1\n"),
+                    "check": (0o755, b"fixed\n" if repaired else b"broken\n"),
+                }
+            )
+            if self.omit_verification_input and not repaired:
+                del files["build.plan"]
+            output = pack(files)
+            self.outputs[identity] = output
+            self.states[identity]["result"]["artifact"] = result_manifest(
+                source, output
+            )
+        if manifest["phase"] in {"setup", "validation"}:
+            self.automatic_receipt(identity, manifest)
+        return self.status(identity)
+
+    def automatic_receipt(self, identity, manifest):
+        observed = self.states[identity]
+        result = observed["result"]
+        context = json.loads(self.artifacts[manifest["context_digest"]])
+        plan = digest(context["plan"])
+        source = unpack(self.artifacts[manifest["source_digest"]])
+        assert "build.plan" in source
+        assert identity not in self.connections
+        if manifest["phase"] == "setup":
+            result["dynamic_build"] = {"plan_digest": plan, "downloaded_bytes": 0}
+        else:
+            assert manifest["network_hosts"] == []
+            setup = self.states[context["setup_operation_id"]]["result"]
+            assert setup["dynamic_build"]["plan_digest"] == plan
+            failed = source["check"][1] == b"broken\n"
+            state, code = ("failed", 1) if failed else ("passed", 0)
+            checks = context["plan"]["checks"]
+            if failed:
+                logs = b"First-build fixture expected an answer greater than zero."
+                self.logfiles[identity] = logs
+                checks = [
+                    {**checks[0], "reason": "The test command failed.", "evidence": []}
+                ]
+                result.update(
+                    log_bytes=len(logs), log_digest=hashlib.sha256(logs).hexdigest()
+                )
+            else:
+                for check in checks:
+                    check["evidence"][0].update(
+                        sha256="e" * 64,
+                        bytes=173,
+                        tests=1,
+                        skipped=0,
+                        failures=0,
+                        errors=0,
+                    )
+            result.update(
+                exit_code=code,
+                automatic_checks={
+                    "schema_version": 1,
+                    "plan_digest": plan,
+                    "source_digest": manifest["source_digest"],
+                    "state": state,
+                    "tools": [],
+                    "checks": [
+                        {**check, "state": state, "exit_code": code} for check in checks
+                    ],
+                },
+            )
+            if failed:
+                result["automatic_checks"]["reason"] = "The test command failed."
+        observed["receipt_digest"] = digest(
+            {"manifest": manifest, "result": result, "boot": self.boot}
+        )
+
+
 @unittest.skipUnless(
     SDK_AVAILABLE, "Install the native-runtime extra for native executor tests"
 )
@@ -335,6 +423,20 @@ class FactorySpecSessionTests(unittest.TestCase):
             return self.workspace
 
         self.host.workspaces.prepare = prepare
+
+    def automatic_issue(self, *, factory=False):
+        self.automated_issue(factory=factory)
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        recipe = self.profile.for_recipe(AUTOMATIC_PROFILE_ID)
+        profiles = recipe.executor_profiles()
+        snapshot["execution_policy"].update(
+            validation_profile=recipe.profile_id,
+            network_hosts=sorted(
+                set(snapshot["execution_policy"]["network_hosts"])
+                | set(profiles[0].network_hosts)
+            ),
+        )
+        self.executor.profiles.extend(profiles)
 
     def publication_provider(self):
         github, transport = GitHub(), Transport()
@@ -739,6 +841,314 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertTrue(
             any(entry["kind"] == "native_termination" for entry in self.queue.artifacts)
         )
+
+    def test_automatic_checks_are_frozen_before_either_builder_dispatches(self):
+        self.automatic_issue(factory=True)
+        self.executor.results["intake"]["automatic_checks"] = proposed_checks()
+        self.executor.results["build"] = {"summary": "Improved answer", "criteria": {}}
+        self.advance(
+            lambda: self.state["native"].get("factory", {}).get("stage") == "build"
+        )
+        self.assertEqual(
+            self.started_profiles(), ["factory-intake", "factory-specification"]
+        )
+        self.assertEqual(self.task_branch(), "")
+        frozen = self.queue.factory_artifacts[0]["document"]["payload"][
+            "automatic_checks"
+        ]
+        self.assertEqual(frozen["inputs"][0]["sha256"], hashlib.sha256(b"").hexdigest())
+        self.advance(lambda: len(self.executor.started) == 3)
+        build = self.state["native"]["factory"]["roles"]["build:1"]["request"]["prompt"]
+        self.assertIn(frozen["inputs"][0]["sha256"], build)
+        self.assertEqual(self.task_branch(), self.workspace.branch_name)
+
+    def prepare_automatic_first_build(self, *, factory):
+        self.executor = AutomaticRoleExecutor(self.profile)
+        self.automatic_issue(factory=factory)
+        proposal = proposed_checks()
+        proposal["inputs"] = [{"path": "build.plan", "sha256": "", "dependency": False}]
+        proposal["checks"] = proposal["checks"][:1]
+        proposal["checks"][0]["argv"] = ["${TOOLS}/bin/test-runner"]
+        self.executor.results["intake"]["automatic_checks"] = proposal
+        self.executor.results["build"] = {
+            "summary": "Add the first working build.",
+            "criteria": [entry["id"] for entry in CRITERIA],
+        }
+
+    def assert_automatic_first_build_feedback(self, *, factory):
+        self.prepare_automatic_first_build(factory=factory)
+
+        def results():
+            return [
+                entry["data"]
+                for entry in self.queue.artifacts
+                if entry["kind"] == "native_validation"
+            ]
+
+        paused = False
+        for _ in range(45):
+            self.step()
+            if len(results()) >= 3:
+                break
+            if len(results()) == 2:
+                self.assertEqual(self.state["native"]["phase"], "validation")
+                self.assertFalse(
+                    self.state["native"].get("validation", {}).get("evidence")
+                )
+                self.assertNotIn(
+                    "checks:2",
+                    self.state["native"].get("factory", {}).get("artifacts", {}),
+                )
+                if not paused:
+                    paused = True
+                    started = list(self.executor.started)
+                    self.host.stop.set()
+                    self.assertEqual(self.step(), "wait")
+                    self.assertEqual(self.executor.started, started)
+                    self.host.stop.clear()
+                    self.state = self.journal.load()
+            if self.queue.finishes:
+                self.fail(str(self.queue.finishes[-1]))
+        failed, checkpoint, independent = results()
+        self.assertEqual(
+            [(entry["purpose"], entry["state"]) for entry in results()],
+            [("builder", "failed"), ("builder", "passed"), ("independent", "passed")],
+        )
+        self.assertNotEqual(failed["source_digest"], checkpoint["source_digest"])
+        self.assertEqual(checkpoint["source_digest"], independent["source_digest"])
+        self.assertEqual(checkpoint["automatic"], independent["automatic"])
+        self.assertEqual(
+            independent["automatic"]["commit_sha"],
+            git(["rev-parse", "HEAD"], self.workspace.checkout),
+        )
+        operations = [
+            entry["receipt"]["operation_id"]
+            for evidence in results()
+            for entry in evidence["checks"]
+        ]
+        self.assertEqual(len(set(operations)), 6)
+        self.assertEqual(self.started_profiles().count("factory-intake"), 1)
+        build_profile = "factory-build" if factory else self.executor.agent.profile_id
+        self.assertEqual(self.started_profiles().count(build_profile), 2)
+        native = self.state["native"]
+        builder = native["factory"]["roles"]["build:2"] if factory else native["agent"]
+        self.assertIn(
+            "First-build fixture expected an answer", builder["request"]["prompt"]
+        )
+        self.assertEqual(native["attempt"], 1)
+        self.assertEqual(native["validation"]["session"]["purpose"], "independent")
+        if factory:
+            check_gate = native["factory"]["artifacts"]["checks:2"]["document"][
+                "payload"
+            ]
+            self.assertEqual(
+                check_gate["validation_id"], native["validation"]["result_id"]
+            )
+            self.assertEqual(native["factory"]["stage"], "review")
+        else:
+            self.assertEqual(native["phase"], "delivery")
+
+    def test_ordinary_first_build_uses_check_feedback_then_verifies_independently(self):
+        self.assert_automatic_first_build_feedback(factory=False)
+
+    def test_factory_first_build_uses_check_feedback_then_verifies_independently(self):
+        self.assert_automatic_first_build_feedback(factory=True)
+
+    def assert_missing_automatic_input_repairs(self, *, factory):
+        self.prepare_automatic_first_build(factory=factory)
+        self.executor.omit_verification_input = True
+        native_fixture.NativeLifecycleTests.advance(self, "validation")
+        candidate = self.state["native"]["candidate"]
+        self.assertEqual(candidate["missing_automatic_inputs"], ["build.plan"])
+        workspace = self.state["native"]["workspace_id"]
+        before = list(self.executor.started)
+        self.host.stop.set()
+        self.assertEqual(self.step(), "wait")
+        self.host.stop.clear()
+        self.state = self.journal.load()
+        self.assertEqual(self.executor.started, before)
+        self.step()
+        self.assertEqual(self.state["native"]["attempt"], 1)
+        self.assertIn("build.plan", self.state["native"]["repair_diagnostic"])
+        self.assertFalse(
+            any(entry["kind"] == "native_validation" for entry in self.queue.artifacts)
+        )
+        if factory:
+            checks = self.state["native"]["factory"]["artifacts"]["checks:1"][
+                "document"
+            ]["payload"]
+            self.assertEqual(checks, {"workspace_id": workspace, "state": "failed"})
+            for _ in range(25):
+                self.step()
+                if self.state["native"]["factory"]["stage"] == "review":
+                    break
+            self.assertEqual(self.state["native"]["factory"]["stage"], "review")
+        else:
+            native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        results = [
+            entry["data"]
+            for entry in self.queue.artifacts
+            if entry["kind"] == "native_validation"
+        ]
+        self.assertEqual(
+            [(entry["purpose"], entry["state"]) for entry in results],
+            [("builder", "passed"), ("independent", "passed")],
+        )
+
+    def test_ordinary_builder_repairs_missing_accepted_verification_input(self):
+        self.assert_missing_automatic_input_repairs(factory=False)
+
+    def test_factory_builder_repairs_missing_accepted_verification_input(self):
+        self.assert_missing_automatic_input_repairs(factory=True)
+
+    def test_followup_retains_original_first_build_checks_and_ignores_intake_downgrade(
+        self,
+    ):
+        from .automatic import baseline_digest, freeze_automatic_checks
+        from .native_validation import CandidateSource
+
+        self.executor = AutomaticRoleExecutor(self.profile)
+        self.automatic_issue()
+        checkout = self.workspace.checkout
+        base = CandidateSource.from_git(checkout, self.workspace.base_revision)
+        proposal = proposed_checks()
+        proposal["inputs"] = [{"path": "build.plan", "sha256": "", "dependency": False}]
+        proposal["checks"] = [
+            {
+                "cwd": ".",
+                "argv": ["${TOOLS}/bin/test-runner", suite],
+                "evidence": [{"kind": "junit", "path": f"source/reports/{suite}.xml"}],
+            }
+            for suite in ("api", "watch")
+        ]
+        baseline = freeze_automatic_checks(proposal, base)
+        self.assertEqual(baseline["inputs"][0]["sha256"], "")
+        (checkout / "build.plan").write_text("The first PR provides both suites.\n")
+        (checkout / "check").write_text("First implementation\n")
+        git(["add", "build.plan", "check"], checkout)
+        git(
+            [
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-m",
+                "First build",
+            ],
+            checkout,
+        )
+        head = CandidateSource.from_git(checkout, git(["rev-parse", "HEAD"], checkout))
+        git(["checkout", "-b", self.workspace.branch_name], checkout)
+        self.host.workspaces.prepare = lambda *_args, **_kwargs: self.workspace
+        original = str(uuid4())
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["followup"] = {
+            "run_id": original,
+            "owner_id": 1,
+            "pull_number": 19,
+            "event": {"kind": "review", "id": 33, "attempt": 1, "digest": "a" * 64},
+            "workspace": {
+                "repository_id": 17,
+                "repository": "owner/repo",
+                "branch": self.workspace.branch_name,
+                "base_branch": "main",
+                "base_revision": self.workspace.base_revision,
+                "tree_sha": head.tree_sha,
+                "commit_sha": head.commit_sha,
+            },
+        }
+        snapshot["automatic_followup_baseline"] = {
+            "run_id": original,
+            "digest": baseline_digest(baseline),
+            "proposal": baseline,
+        }
+        self.executor.results["intake"]["automatic_checks"] = {
+            **proposal,
+            "checks": proposal["checks"][:1],
+        }
+        self.executor.results["intake"]["criteria"].append(
+            {
+                "id": "followup",
+                "description": "Address the current pull request feedback and preserve the original task's accepted behavior.",
+            }
+        )
+        with (
+            patch.object(
+                NativeLifecycle,
+                "verify_followup",
+                return_value="Add a review regression.",
+            ),
+            patch(
+                "viberr_runner.factory_lifecycle.load_baseline",
+                side_effect=AssertionError("Follow-up must use its pinned baseline"),
+            ),
+        ):
+            native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        intake = self.queue.factory_artifacts[0]["document"]["payload"][
+            "automatic_checks"
+        ]
+        self.assertEqual(intake, baseline)
+        receipts = [
+            entry["data"]
+            for entry in self.queue.artifacts
+            if entry["kind"] == "native_validation"
+        ]
+        self.assertEqual([entry["purpose"] for entry in receipts], ["independent"])
+        self.assertEqual(
+            [check["argv"] for check in receipts[0]["automatic_checks"]["checks"]],
+            [check["argv"] for check in baseline["checks"]],
+        )
+        self.assertEqual(
+            self.started_profiles().count(self.executor.agent.profile_id), 1
+        )
+
+    def test_automatic_ordinary_intake_without_checks_needs_input_and_releases(self):
+        self.automatic_issue()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.task_branch(), "")
+        self.assertEqual(self.queue.plans, [])
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "needs_input")
+        self.assertIn(
+            "versioned Automatic checks proposal",
+            self.queue.finishes[-1]["error_summary"],
+        )
+        self.assertTrue(
+            any(entry["kind"] == "native_termination" for entry in self.queue.artifacts)
+        )
+
+    def test_ambiguous_automatic_checks_keep_the_intake_question(self):
+        self.automatic_issue()
+        question = "Which suite should verify the watch behavior?"
+        self.executor.results["intake"].update(
+            verdict="needs_info",
+            questions_about="automatic_checks",
+            questions=[question],
+            rationale="Two watch suites have different purposes.",
+        )
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.task_branch(), "")
+        self.assertEqual(self.queue.plans, [])
+        intake = self.queue.factory_artifacts[0]["document"]["payload"]
+        self.assertEqual(intake["questions"], [question])
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "needs_input")
+        self.assertIn(question, self.queue.finishes[-1]["error_summary"])
+        self.assertTrue(
+            any(entry["kind"] == "native_termination" for entry in self.queue.artifacts)
+        )
+
+    def test_automatic_project_task_clarification_keeps_the_issue_outcome(self):
+        self.automatic_issue()
+        self.executor.results["intake"].update(
+            verdict="needs_info",
+            questions=["What should replace an empty answer?"],
+            rationale="The requested behavior needs a decision.",
+        )
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "needs_info")
 
     def test_automated_factory_rejects_duplicate_before_creating_branch(self):
         self.automated_issue(factory=True)

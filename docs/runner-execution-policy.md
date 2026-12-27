@@ -67,12 +67,22 @@ policy and never exceeds two. Explicit zero remains zero. Retries and resumes
 retain original deadlines, usage charges and operation identities. Unsupported
 quota information cannot authorize further work.
 
-Validation uses fresh candidate snapshots and trusted image-owned commands.
+The trusted worker validates fresh candidate snapshots.
 Dependency artifacts are run-bound, and protected tool changes cannot replace
 the checks that evaluate them. Publication requires the complete current factory
 chain, original terminal receipts and exact source/export verification.
 
-Choose **Checks** in Projects. **Viberr** runs the eight checks for this repository,
+Choose **Checks** in Projects. **Automatic** opts fixes into a build plan based on
+the pinned base. The worker can fetch tools and dependencies only from its
+approved package sources during setup. Changed or newly discovered dependency
+inputs require an exact lock resolution and verified artifact pins. The npm v3
+adapter supports exact direct registry packages. The worker
+runs verification offline against the exact candidate and requires evidence for
+the frozen checks. Open the attempt in **History** for check results and setup
+blockers, including unavailable pins and unsupported dependency inputs. Ambiguous
+requirements need operator input. Project analysis requires **Python 3.12 unittest**.
+
+**Viberr** runs the eight checks for this repository,
 including the disposable PostgreSQL checks. **Python 3.12 unittest** runs the
 project's `tests/test*.py` suite with the repository root and `src/` on the import
 path. It requires a suite that runs on the Python standard library. Tests that

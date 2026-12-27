@@ -15,11 +15,15 @@ from viberr_runner.test_factory_spec_sessions import BASE_ROLES, RoleExecutor
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
 from viberr_executor.artifacts import digest, pack
+from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
 from viberr_runner import native_contract as contract
 from viberr_runner.factory_roles import freeze_context, validate_issue_intake
 from viberr_runner.factory_routing import route
 from viberr_runner.native_codex import CODEX_VERSION
 from viberr_runner.native_sessions import NativeSession
+from viberr_runner.native_validation import CandidateSource
+from viberr_runner.automatic import freeze_automatic_checks
+from viberr_runner.test_automatic import proposed_checks
 from work_queue.github import issue_revision
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, import_issue, refresh_issue_for_launch
@@ -35,6 +39,7 @@ from .native_services import selected_account, update_status
 from .plan_services import save_context, save_plan
 from .retention import acknowledge, purge_run
 from .services import RunConflict, claim_run, finish_run
+from .shared_selection import candidates
 from .run_diagnostics import execution_diagnostics
 from .test_support import claim_hints
 from .settings_models import ProjectRunnerSettings
@@ -43,7 +48,7 @@ from .settings_models import ProjectRunnerSettings
 class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
     def setUp(self):
         super().setUp()
-        self.executor = RoleExecutor(self.profile)
+        self.executor = RoleExecutor(self.parent_profile)
         self.worker_identity = self.executor.identity()
         factory = {
             "schema_version": 1,
@@ -707,6 +712,103 @@ class FactoryNativeTests(FactoryNativeFixture, TestCase):
         )
         with self.assertRaisesMessage(RunConflict, "Only a factory builder"):
             self.write("native_workspace", document)
+
+
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
+    project_checks = AUTOMATIC_PROFILE_ID
+
+    def test_manual_claim_requires_intake_even_without_the_factory(self):
+        self.assertEqual(self.item.source, QueueItem.Source.MANUAL)
+        self.assertTrue(self.run.configuration_snapshot["issue_intake_required"])
+        self.assertEqual(self.run.configuration_snapshot["fix_intent"], "publish")
+        factory = self.run.configuration_snapshot["effective"]["factory"]
+        self.assertFalse(factory["enabled"])
+        self.assertEqual(
+            factory["roles"]["intake"]["model"],
+            self.run.configuration_snapshot["effective"]["implementation_model"],
+        )
+        claimed = self.run
+        finish_run(
+            runner=self.runner,
+            run_id=claimed.pk,
+            claim_token=self.claim,
+            status=QueueItem.Status.FAILED,
+            outcome="waiting",
+            error_summary="The project lock must be refreshed.",
+        )
+        claimed.refresh_from_db()
+        self.assertIsNone(claimed.active_slot)
+        self.assertEqual(claimed.native_outcome, "waiting")
+        item = self.enqueue_native_task()
+        self.assertNotIn(
+            item.pk,
+            [
+                row["item_id"]
+                for row in candidates(self.runner, manual_only=True)["items"]
+            ],
+        )
+        self.assertIn(
+            item.pk, [row["item_id"] for row in candidates(self.runner)["items"]]
+        )
+
+
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
+    project_checks = AUTOMATIC_PROFILE_ID
+
+    def test_factory_accept_artifact_requires_a_frozen_automatic_proposal(self):
+        self.save_context()
+        intent, result = self.record_role("intake")
+        document = self.bootstrap_artifact("intake", self.intake, intent, result)
+        with self.assertRaisesMessage(
+            RunConflict, "versioned Automatic checks proposal"
+        ):
+            self.save_role_document(document)
+        candidate = CandidateSource("c" * 40, "d" * 40, self.original)
+        checks = freeze_automatic_checks(proposed_checks(), candidate)
+        document["payload"] = {**self.intake, "automatic_checks": checks}
+        saved = self.save_role_document(document)
+        self.assertEqual(saved.document["payload"]["automatic_checks"], checks)
+
+    def test_automatic_check_question_requires_termination_and_reaches_operator_views(
+        self,
+    ):
+        self.save_context()
+        question = "Which test suite is required when the watch service changes?"
+        self.complete_role(
+            "intake",
+            {
+                **self.intake,
+                "verdict": "needs_info",
+                "questions_about": "automatic_checks",
+                "questions": [question],
+            },
+        )
+        result = {
+            "runner": self.runner,
+            "run_id": self.run.pk,
+            "claim_token": self.claim,
+            "status": QueueItem.Status.FAILED,
+            "error_summary": question,
+        }
+        with self.assertRaisesMessage(RunConflict, "require a Needs input outcome"):
+            finish_run(outcome="needs_info", **result)
+        with self.assertRaisesMessage(
+            RunConflict, "Confirm every native/local/publication resource terminal"
+        ):
+            finish_run(outcome="needs_input", **result)
+        self.terminate()
+        run = finish_run(outcome="needs_input", **result)
+        self.assertEqual(run.native_outcome, "needs_input")
+        self.assertIsNone(run.active_slot)
+        self.assertFalse(run.plans.exists())
+        self.assertFalse(run.result_url)
+        queue = self.client.get(reverse("index"), {"status": "failed"})
+        self.assertContains(queue, '#automatic-checks">Needs input</a>')
+        self.assertContains(queue, question)
+        detail = self.client.get(reverse("runner_plan_detail", args=[run.pk]))
+        self.assertContains(detail, question)
 
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)

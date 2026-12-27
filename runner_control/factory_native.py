@@ -2,6 +2,11 @@
 
 from .services import RunConflict
 from viberr_runner import native_contract as contract
+from viberr_runner.automatic import (
+    AutomaticChecksError,
+    automatic_project,
+    validate_automatic_checks,
+)
 from viberr_runner.factory_contract import repair_limit, validate_role_intent
 from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.factory_routing import factory_role_stage
@@ -128,6 +133,51 @@ def latest_artifact(run, ctx, role, *, round=None):
     return value
 
 
+def bind_automatic_intake(run, ctx, payload):
+    proposal = payload.get("automatic_checks")
+    if not automatic_project(run.configuration_snapshot):
+        if proposal is not None or "questions_about" in payload:
+            raise RunConflict(
+                "Automatic checks require the project's Automatic validation profile."
+            )
+        return None
+    if payload.get("verdict") != "accept":
+        return None
+    try:
+        validate_automatic_checks(proposal)
+    except AutomaticChecksError as exc:
+        raise RunConflict(str(exc)) from None
+    if run.configuration_snapshot.get("followup"):
+        from viberr_runner.automatic import baseline_digest
+
+        baseline = run.configuration_snapshot.get("automatic_followup_baseline")
+        if (
+            not isinstance(baseline, dict)
+            or baseline.get("proposal") != proposal
+            or baseline.get("digest") != baseline_digest(proposal)
+        ):
+            raise RunConflict(
+                "Follow-up intake must keep the original verified Automatic checks."
+            )
+    generation = ctx.document.get("factory_generation")
+    if generation:
+        previous = run.contexts.get(pk=generation["previous_context_id"])
+        prior_intake = latest_artifact(run, previous, "intake").document["payload"]
+        if proposal != prior_intake.get("automatic_checks"):
+            raise RunConflict(
+                "A base refresh cannot change the frozen Automatic checks."
+            )
+    return proposal
+
+
+def automatic_baseline(run, ctx):
+    intake = latest_artifact(run, ctx, "intake").document["payload"]
+    proposal = bind_automatic_intake(run, ctx, intake)
+    if proposal is None:
+        raise RunConflict("Implementation requires accepted Automatic checks.")
+    return proposal
+
+
 def candidate_binding(run, plan, workspace):
     from .native_services import saved
 
@@ -210,6 +260,7 @@ def plan_binding(run, document, ctx):
         raise RunConflict(
             "Only accepted intake can produce an implementation specification."
         )
+    bind_automatic_intake(run, ctx, intake.document["payload"])
     retain_requested_criteria(ctx.document, intake.document["payload"])
     retain_criteria(intake.document["payload"], payload)
     retain_generation_criteria(run, ctx, payload)
@@ -234,6 +285,7 @@ def intake_plan_binding(run, document, ctx):
     intake = latest_artifact(run, ctx, "intake", round=1).document["payload"]
     if intake["verdict"] != "accept":
         raise RunConflict("Native implementation requires accepted issue intake.")
+    bind_automatic_intake(run, ctx, intake)
     if document != validate_issue_intake(
         {"id": str(ctx.pk), "digest": ctx.digest, "document": ctx.document},
         intake,
@@ -339,6 +391,7 @@ def dispatch_binding(run, value, ctx, policy):
             intake = latest_artifact(run, ctx, "intake", round=round)
             if intake.document["payload"].get("verdict") != "accept":
                 raise RunConflict("Specification requires accepted intake.")
+            bind_automatic_intake(run, ctx, intake.document["payload"])
             retain_generation_criteria(run, ctx, intake.document["payload"])
     else:
         plan = (
@@ -415,5 +468,7 @@ def terminal_outcome(run, outcome):
     )
     if intake is None or intake.document["payload"].get("verdict") != expected:
         raise RunConflict("Factory terminal reason requires its actual intake verdict.")
+    if intake.document["payload"].get("questions_about") == "automatic_checks":
+        raise RunConflict("Ambiguous Automatic checks require a Needs input outcome.")
     if run.evidence.filter(kind="native_delivery").exists():
         raise RunConflict("Delivered work cannot be reported as unresolved intake.")

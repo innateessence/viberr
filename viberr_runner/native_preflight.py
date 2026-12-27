@@ -485,12 +485,14 @@ class NativePreflight:
         return ready
 
     def check_coding_project(self, project, policy, capabilities, report):
+        from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
+
         from .factory_routing import require_factory_capabilities as require_factory
         from .native_conformance import require_factory_capabilities as require_roles
         from .native_validation import validation_diagnostics
 
         require_human_delivery(policy)
-        if not self.manual_only:
+        if not self.manual_only or policy.validation_profile == AUTOMATIC_PROFILE_ID:
             require_roles(capabilities, ["intake"])
         validation = validation_diagnostics(
             policy, self.executor, self.profile, capabilities=capabilities

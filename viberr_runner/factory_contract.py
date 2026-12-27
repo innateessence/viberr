@@ -7,6 +7,7 @@ import re
 from uuid import UUID
 
 from . import native_contract as native
+from .automatic import AutomaticChecksError, validate_automatic_checks
 
 MAX_ARTIFACT_BYTES = 256 * 1024
 MAX_DEPTH = 20
@@ -221,6 +222,13 @@ def validate_payload(role, payload):
             raise FactoryContractError(
                 "Needs-information intake requires concrete questions."
             )
+        if "questions_about" in payload and (
+            payload["verdict"] != "needs_info"
+            or payload["questions_about"] != "automatic_checks"
+        ):
+            raise FactoryContractError(
+                "Automatic checks questions require a needs-information verdict."
+            )
     elif role == "specification":
         criteria(payload.get("criteria"))
         text(payload.get("scope"))
@@ -244,9 +252,19 @@ def validate_payload(role, payload):
             if field in payload:
                 sha(payload[field])
     elif role == "checks":
-        identifier(payload.get("validation_id"))
-        if payload.get("state") not in {"passed", "failed"}:
-            raise FactoryContractError("Record the actual validation state.")
+        if "workspace_id" in payload:
+            identifier(payload["workspace_id"])
+            if (
+                set(payload) != {"workspace_id", "state"}
+                or payload["state"] != "failed"
+            ):
+                raise FactoryContractError(
+                    "Missing verification inputs require a failed workspace check."
+                )
+        else:
+            identifier(payload.get("validation_id"))
+            if payload.get("state") not in {"passed", "failed"}:
+                raise FactoryContractError("Record the actual validation state.")
     elif role in REVIEWERS:
         if payload.get("verdict") not in {"pass", "changes", "blocked"}:
             raise FactoryContractError("Unknown reviewer verdict.")
@@ -325,6 +343,15 @@ def validate_artifact(value):
         if role in AGENT_ROLES:
             execution(value["execution"])
         validate_payload(role, value["payload"])
+        if role == "intake" and "automatic_checks" in value["payload"]:
+            if value["payload"]["verdict"] != "accept":
+                raise FactoryContractError(
+                    "Only accepted intake freezes Automatic checks."
+                )
+            try:
+                validate_automatic_checks(value["payload"]["automatic_checks"])
+            except AutomaticChecksError as exc:
+                raise FactoryContractError(str(exc)) from None
     except (UnicodeError, RecursionError, ValueError, TypeError, KeyError) as exc:
         if isinstance(exc, FactoryContractError):
             raise

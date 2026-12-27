@@ -14,7 +14,7 @@ from .delivery import (
     SupervisorGit,
 )
 from .merge_github import MergeGitHub, exact_pull
-from .native_contract import validate_fork
+from .native_contract import independent_validation, validate_fork
 from .native_github import fork_url
 from .native_sessions import NativeSession
 from .native_workspace import verify_candidate_history
@@ -173,6 +173,11 @@ class NativeDelivery:
 
         workspace = self.host.workspace()
         candidate = self.native["candidate"]
+        validation = self.native.get("validation", {})
+        if not validation.get("evidence") or not independent_validation(
+            validation.get("session", {})
+        ):
+            raise DeliveryError("Publication requires independent validation.")
         head = git(["rev-parse", "HEAD"], workspace.checkout)
         if head != candidate["workspace"]["commit_sha"]:
             raise DeliveryError(
@@ -181,7 +186,7 @@ class NativeDelivery:
         exact = CandidateSource.from_git(workspace.checkout, head)
         if (
             exact.digest != candidate["source_digest"]
-            or exact.tree_sha != self.native["validation"]["evidence"]["tree_sha"]
+            or exact.tree_sha != validation["evidence"]["tree_sha"]
         ):
             raise DeliveryError("Publication tree differs from independent validation.")
         try:

@@ -20,6 +20,7 @@ from projects.access import (
 )
 from projects.models import Project, ProjectMode, ValidationChecks
 from projects.validators import normalize_fork_url
+from viberr_executor.build_plan import PACKAGE_HOSTS
 from viberr_runner.native_contract import NativeContractError, validate_fork
 from viberr_runner.factory_delivery import factory_enabled as frozen_factory_enabled
 from viberr_runner.policy import ExecutionPolicy, PolicyError
@@ -287,8 +288,24 @@ def project_configuration(
     policy = ExecutionPolicy.from_data(effective["execution_policy"])
     if project.validation_profile:
         policy = replace(policy, validation_profile=project.validation_profile)
+    automatic_selected = project.validation_profile == ValidationChecks.AUTOMATIC
+    if automatic_selected:
+        setup_hosts = tuple(dict.fromkeys((*policy.network_hosts, *PACKAGE_HOSTS)))
+        expanded = replace(policy, network_hosts=setup_hosts)
+        try:
+            policy = ExecutionPolicy.from_data(expanded.to_data())
+        except PolicyError:
+            errors.append(
+                {
+                    "field": "execution_policy",
+                    "code": "automatic_setup_hosts_exceed_policy",
+                    "message": "Automatic setup exceeds the Code Runner's network host limit.",
+                }
+            )
     effective["execution_policy"] = policy.to_data()
     checks = ValidationChecks.from_policy(policy.validation_profile)
+    if checks == ValidationChecks.AUTOMATIC and not automatic_selected:
+        checks = ValidationChecks.UNSUPPORTED
     checks_supported = checks != ValidationChecks.UNSUPPORTED
     if project.validation_profile != ValidationChecks.STDLIB:
         analysis_errors.append(
@@ -364,7 +381,9 @@ def project_configuration(
         "execution_ready": False,
         "native_dispatch_available": defaults["implementation_enabled"]
         and checks_supported
-        and not any(error["field"] == "factory" for error in errors)
+        and not any(
+            error["field"] in {"factory", "execution_policy"} for error in errors
+        )
         and not (
             (project.review_prs or project.analyze_project) and not project.fix_issues
         ),

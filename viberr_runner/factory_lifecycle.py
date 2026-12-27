@@ -5,6 +5,13 @@ import hashlib
 import json
 from uuid import uuid4
 
+from .automatic import (
+    AutomaticChecksError,
+    automatic_project,
+    cache_binding,
+    freeze_automatic_checks,
+    load_baseline,
+)
 from .factory_contract import FactoryContractError, artifact_document, validate_payload
 from .factory_roles import prompt, retain_criteria, validate_issue_intake
 from .factory_routing import factory_progress_stage
@@ -47,6 +54,41 @@ class FactoryLifecycle:
 
         return FactoryRecovery(self.host, self.state)
 
+    def automatic_intake(self, source):
+        context = self.host.native["context"]["document"]
+        if source.digest != context["source_digest"]:
+            raise ReconciliationRequired(
+                "Automatic intake differs from the pinned source."
+            )
+        if self.host.followup:
+            return self.host.automatic_followup_checks()
+        if "automatic_baseline" in self.state:
+            return self.state["automatic_baseline"]
+        binding = cache_binding(
+            context, source, project_id=self.host.snapshot.get("project_id")
+        )
+        if context.get("factory_generation"):
+            previous = self.host.native["factory_generations"][-1]["factory"]
+            proposal = previous["artifacts"]["intake"]["document"]["payload"][
+                "automatic_checks"
+            ]
+            try:
+                current = freeze_automatic_checks(proposal, source)
+            except AutomaticChecksError as exc:
+                raise AutomaticChecksError(
+                    f"The refreshed base changed the Automatic inputs. {exc}", "waiting"
+                ) from None
+            if current != proposal:
+                raise AutomaticChecksError(
+                    "The refreshed base changed the frozen Automatic inputs.", "waiting"
+                )
+        else:
+            proposal = load_baseline(self.host.journal.directory, binding, source)
+        self.state["automatic_baseline"] = proposal
+        self.state["automatic_binding"] = binding
+        self.host.save()
+        return proposal
+
     def step(self):
         if self.state.get("schema_version") != 1:
             raise ReconciliationRequired(
@@ -64,6 +106,12 @@ class FactoryLifecycle:
                 validate_issue_intake(self.host.native["context"], result)
                 if previous and result["verdict"] == "accept":
                     retain_criteria(previous["document"]["payload"], result)
+            if result.get("questions_about") == "automatic_checks":
+                self.state["stage"] = "finished"
+                question = " ".join(result["questions"])
+                return self.host.automatic_block(
+                    AutomaticChecksError(f"{question}\n{result['rationale']}")
+                )
             if result["verdict"] != "accept":
                 outcome = (
                     "needs_info" if result["verdict"] == "needs_info" else "rejected"
@@ -73,13 +121,28 @@ class FactoryLifecycle:
                     decision = (
                         "needs information"
                         if outcome == "needs_info"
-                        else "rejected this issue"
+                        else "rejected this task"
                     )
+                    if (
+                        outcome == "rejected"
+                        and self.host.run["item"].get("source") == "github"
+                    ):
+                        decision = "rejected this issue"
                     failure = f"Intake {decision}. {result['rationale']}"
                 self.host.native.update(outcome=outcome, failure=failure[:2000])
                 self.state["stage"] = "finished"
                 self.host.save()
                 return self.host.finish_failure()
+            if (
+                self.host.followup
+                and automatic_project(self.host.snapshot)
+                and result.get("automatic_checks")
+                != self.host.automatic_followup_checks()
+            ):
+                raise AutomaticChecksError(
+                    "Follow-up intake changed the original verified Automatic checks. Queue it again.",
+                    "waiting",
+                )
             if self.host.factory_enabled:
                 self.state["stage"] = "specification"
             else:
@@ -222,6 +285,7 @@ class FactoryLifecycle:
 
         source = source or self.source()
         self.recovery()
+        automatic = automatic_project(self.host.snapshot)
         previous = self.state["artifacts"].get(key)
         if previous is not None:
             context = self.host.native["context"]
@@ -248,6 +312,11 @@ class FactoryLifecycle:
                 )
             return previous
         data = self.state["roles"].setdefault(key, {})
+        automatic_baseline = None
+        if automatic and role == "intake":
+            automatic_baseline = self.automatic_intake(source)
+        elif automatic and role == "build":
+            automatic_baseline = self.host.automatic_checks
         capabilities = self.host.executor.capabilities()
         selected = require_factory_capabilities(capabilities, [role])[role]
         frozen = self.host.native["context"]["document"]["factory"]["profiles"].get(
@@ -269,8 +338,10 @@ class FactoryLifecycle:
                 self.host.native["context"]["document"],
                 self.configuration,
                 payload,
-                issue_fix=self.host.issue_intake_required,
+                issue_fix=self.host.issue_intake_required
+                and self.host.run["item"].get("source") == "github",
                 pull_request_feedback=self.host.native.get("followup_feedback"),
+                automatic_baseline=automatic_baseline,
             )
             deadline = self.state.setdefault(
                 "agent_deadline",
@@ -433,6 +504,24 @@ class FactoryLifecycle:
         if role != "build" and outcome["source"] != original:
             raise NativeSessionError("Read-only factory role changed candidate source.")
         if role == "intake":
+            if "questions_about" in payload and not automatic:
+                raise NativeSessionError(
+                    "Automatic checks questions require the Automatic profile."
+                )
+            if automatic:
+                payload = dict(payload)
+                proposed = payload.pop("automatic_checks", None)
+                if payload["verdict"] == "accept":
+                    baseline = (
+                        automatic_baseline
+                        if automatic_baseline is not None
+                        else proposed
+                    )
+                    payload["automatic_checks"] = (
+                        baseline
+                        if self.host.followup
+                        else freeze_automatic_checks(baseline, source)
+                    )
             validate_issue_intake(
                 self.host.native["context"],
                 payload,

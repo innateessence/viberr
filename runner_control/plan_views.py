@@ -27,6 +27,7 @@ from .plan_presentation import (
     MIXED_RUNNER_WAITS,
     WorkspaceRedaction,
     analysis_report_evidence,
+    automatic_check_summary,
     gate_wait_reason,
     is_analysis_run,
     is_review_run,
@@ -363,6 +364,9 @@ def detail(request, run_id):
         "runner_control/plan_detail.html",
         {
             "run": safe_run,
+            "automatic_check_summary": automatic_check_summary(
+                run, safe_run, redaction=redaction
+            ),
             "factory_artifacts": factory,
             "factory_error": factory_error,
             "native_run": native_run,

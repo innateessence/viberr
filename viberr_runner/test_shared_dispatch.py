@@ -1,9 +1,11 @@
 from copy import deepcopy
 from datetime import timedelta
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from .backend_registry import BackendRegistry
@@ -79,12 +81,13 @@ class SharedQueue(Queue):
         self.claims = []
         self.claim_override = None
         self.usage_credential_ids = []
+        self.automatic_intake_blocked = False
 
     def request(self, method, path, payload=None, *, query=None, **limits):
         if path.endswith("/candidates/"):
             self.calls.append((method, path, query))
             items, after = self.pages[(query or {}).get("after")]
-            return {
+            page = {
                 "schema_version": 2,
                 "configuration_revision": self.configuration_document["revision"],
                 "selection_revision": self.selection_revision,
@@ -92,6 +95,12 @@ class SharedQueue(Queue):
                 "next_after": after,
                 "usage_credential_ids": self.usage_credential_ids,
             }
+            if (
+                self.automatic_intake_blocked
+                and (query or {}).get("manual_only") == "true"
+            ):
+                page["automatic_intake_blocked"] = True
+            return page
         if path.endswith("/secrets/"):
             self.calls.append((method, path, payload))
             return {
@@ -175,9 +184,10 @@ class SharedQueue(Queue):
 
 class ReadyLifecycle:
     selected = None
+    intake_readiness_error = ""
 
     def candidate_mode(self):
-        return False
+        return bool(self.intake_readiness_error)
 
     def ready(self, profile, state, *, dispatch_checkpoint, selection):
         self.selected = selection
@@ -244,6 +254,97 @@ class SharedDispatchTests(TestCase):
                 review_model="fixture-review",
                 analysis_model="fixture-ollama",
             )
+
+    def block_intake_qualification(self):
+        if find_spec("viberr_executor") is None:
+            self.lifecycle.intake_readiness_error = (
+                "Factory intake has no qualified worker profile."
+            )
+
+            def qualify_stub():
+                self.lifecycle.intake_readiness_error = ""
+
+            return qualify_stub
+
+        from viberr_executor.validation_profile import ValidationProfile
+
+        from .lifecycle import Lifecycle
+        from .native_preflight import NativePreflight
+        from .test_factory_spec_sessions import RoleExecutor
+
+        self.lifecycle = Lifecycle(self.queue, self.journal, self.controller.checkpoint)
+        validation = ValidationProfile(
+            "sha256:" + "a" * 64, "sha256:" + "b" * 64, "c" * 64
+        )
+        executor = RoleExecutor(validation)
+        preflight = NativePreflight(
+            self.queue, executor, self.journal, profile=validation
+        )
+        engine = SimpleNamespace(executor=executor, preflight=preflight)
+        qualified = executor.role_profiles.pop("intake")
+        self.enterContext(
+            patch.object(self.lifecycle, "native_engine", return_value=engine)
+        )
+
+        def qualify_native():
+            executor.role_profiles["intake"] = qualified
+
+        return qualify_native
+
+    def test_automatic_intake_block_reports_and_clears_without_stopping_idle_usage(
+        self,
+    ):
+        from .maintenance import Maintenance, MINIMUM_FREE_BYTES
+
+        usage = self.allowance()
+        self.wire([])
+        self.queue.automatic_intake_blocked = True
+        self.queue.usage_credential_ids = [22]
+        qualify = self.block_intake_qualification()
+        health = []
+        request = self.queue.request
+
+        def report(method, path, payload=None, **kwargs):
+            if path.endswith("/retention/"):
+                return {"schema_version": 1, "workspaces": []}
+            if path.endswith("/health/"):
+                health.append(payload["blocking_reason"])
+                return {}
+            return request(method, path, payload, **kwargs)
+
+        self.controller.maintenance = Maintenance(
+            self.queue,
+            self.journal,
+            self.journal.directory,
+            disk_usage=lambda _: SimpleNamespace(free=MINIMUM_FREE_BYTES + 1),
+        )
+        with patch.object(self.queue, "request", side_effect=report):
+            self.assertEqual(self.cycle(), "wait")
+            self.assertEqual(
+                health[-1],
+                "Automatic checks require qualified intake. Factory intake has no qualified worker profile.",
+            )
+            self.assertTrue(usage.calls)
+            self.assertFalse(self.queue.claims)
+            qualify()
+            self.assertEqual(self.cycle(), "wait")
+            self.assertEqual(health[-1], "")
+            self.assertEqual(self.lifecycle.intake_readiness_error, "")
+
+    def test_automatic_intake_block_does_not_stop_eligible_review(self):
+        self.wire([candidate(71, 1, [1], workflow="review")])
+        self.queue.automatic_intake_blocked = True
+        self.lifecycle.intake_readiness_error = (
+            "Factory intake has no qualified worker profile."
+        )
+        self.controller.maintenance = Mock(return_value=True)
+        self.assertEqual(self.cycle(), "claimed")
+        self.assertEqual(self.queue.claims[0]["item_id"], 71)
+        self.assertTrue(self.queue.claims[0]["manual_only"])
+        self.controller.maintenance.blocked.assert_called_once_with(
+            self.state,
+            "Automatic checks require qualified intake. Factory intake has no qualified worker profile.",
+        )
 
     def test_codex_review_reserve_does_not_block_ollama_analysis_on_same_profile(self):
         usage = self.allowance(five_hour=10)

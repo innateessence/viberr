@@ -141,16 +141,90 @@ credential-free dependency setup and rejection of candidate tool overrides.
 
 The compact worker can prepare and run a supplied build plan through its
 authenticated operation API. This path is for controlled acceptance and
-runner integration. Project check selection and automatic discovery are
-separate work. Use a qualified disposable worker with matching runner and
-worker images. A plan is a versioned JSON object with the following fields.
+runner integration. Use a qualified disposable worker with matching runner and
+worker images. Both supplied plans and plans discovered by the **Automatic**
+project checks option use the same pinned setup and offline validation phases.
+A plan is a versioned JSON object with the following fields.
 
 | Field | Contents |
 | --- | --- |
-| `schema_version` | `1` |
+| `schema_version` | `1` for the supplied command contract, or `2` with required output evidence |
 | `locks` | Source-relative `path` and SHA-256 `sha256` for each required lock or manifest |
-| `packages` | `name`, resolved `version`, approved HTTPS `url`, `sha256` and byte `size`, `format`, installation `target` and `strip_components` |
-| `checks` | Ordered commands with source-relative `cwd` and an `argv` list. `${SOURCE}`, `${TOOLS}` and `${SCRATCH}` resolve to the disposable source, tools and scratch directories. |
+| `packages` | `name`, resolved `version`, approved HTTPS `url`, `sha256` and byte `size`, `format`, installation `target` and `strip_components`. Version 2 also accepts an exact `sha512` digest. |
+| `checks` | Ordered commands with source-relative `cwd` and an `argv` list. `${SOURCE}`, `${TOOLS}` and `${SCRATCH}` resolve to the disposable source, tools and scratch directories. Version 2 also requires an `evidence` list for each command. |
+
+Version 2 names exact output paths under `source/` or `scratch/` in the
+disposable validation directory. Each command must produce fresh evidence in
+a regular file without links. The plan must include a JUnit report and may
+name up to 32 distinct output paths. A JUnit check starts with a canonical
+`${TOOLS}/` executable path and selects the test runner's test mode explicitly.
+The worker requires a native Linux executable installed from the verified
+packages and checks its path for links. Repository scripts can produce lint or
+build artifacts in separate checks. The worker supports four evidence types.
+
+For interpreter-driven checks, use an explicit test mode such as `--test` or
+start with a harness entrypoint in the pinned tool tree. The worker rejects
+common inline execution options and candidate or generated files used as the
+leading operand.
+
+| Kind | Required output |
+| --- | --- |
+| `junit` | A JUnit XML report with named test cases, at least one executed test and zero failures or errors |
+| `lint` | A lint XML `<issues>` report with zero issues |
+| `file` | A nonempty build artifact with an optional hexadecimal `prefix` |
+| `zip` | A ZIP with nonempty `required_entries` and optional hexadecimal `entry_prefixes` keyed by ZIP member name |
+
+For example, a debug APK can require `AndroidManifest.xml`, `classes.dex`,
+resources and a signature member. Entry prefixes can verify the compiled
+manifest and DEX formats. Reports are capped at 2 MiB per file and artifacts at
+128 MiB per file. The worker bounds archive entries and expanded data separately.
+It checks that each path is absent before its command, stops the command's
+descendants, verifies the original source files and inspects the output with
+image-owned code. The worker rejects evidence that duplicates any original
+source file. The receipt records the commands and observed outputs. Reviewers
+assess whether the frozen command and test code exercise the required behavior.
+
+List committed test suite files as plan inputs. Reserve the `${TOOLS}/` path
+roots used by the harness and its supporting files for packages in the frozen
+proposal. Candidate dependency locks resolve into separate locations.
+Each JUnit check starts with the original source tree. Earlier checks must write
+generated dependencies, caches and outputs under `${SCRATCH}`.
+
+`bash deploy/docker/checks.sh boundary` includes an offline worker subprocess
+check under the task UID. It exercises real fixture tests and checks that
+fabricated evidence, tool replacement and source changes or additions are
+rejected. The output is recorded in `automatic-subprocess-tests.log`.
+
+Automatic intake freezes the checks and records discovery inputs from the pinned
+base. The runner also scans the candidate for conventional lock and dependency
+manifest paths, including paths omitted during intake. Ordinary build configuration
+listed at intake can be hashed as a verification input when it consumes separate
+dependency locks. A changed or new dependency input needs an exact resolution
+before setup. Dependent files that the runner cannot verify put the attempt in
+**Waiting** with the path to resolve.
+
+A generic `.lock.json` input uses `schema_version` 1 and `artifacts` containing
+the exact package pins consumed by the offline build. Each additional dependency
+input needs its own supported resolution. The worker plan records
+the resulting pins, and the candidate source digest binds discovered input bytes
+along with the required paths recorded at intake.
+
+The npm v3 adapter supports exact direct registry packages declared in
+`dependencies` and `devDependencies`. The lock must contain the same declarations
+and exactly those installed package entries. Version ranges, aliases, transitive
+graphs, workspaces, bundled, optional and peer dependencies put the attempt in
+**Waiting**. The separate package manifest uses `schema_version` 1, `inputs`
+containing `path` and `sha256` for each `package.json` and its lock, and `packages`
+containing precisely their locked npm artifact pins. The runner checks the pinned
+registry URL, name, version and lock integrity. The worker verifies the mandatory
+SHA-256 and any lock-derived SHA-512 on both newly downloaded and cached bytes.
+Run offline locked installation during verification to check the package manager's
+resolution.
+
+For plan-only bases, intake can anticipate the first candidate's input paths and
+checks. Artifact sizes and digests still need verified source or publisher metadata.
+The disposable Android and watch fixture supplies known metadata for the Maven and
+npm artifacts. Unavailable pins block setup or appear as missing tools in History.
 
 Use `viberr_runner.dynamic_build.DynamicBuild` with the existing executor
 client. Supply the exact worker source archive and a unique operation ID for
@@ -178,14 +252,22 @@ command produces exit status `1`. The worker confirms cleanup and source
 integrity independently of command output. Keep the setup record until its
 validation has finished. A new worker boot requires a new setup operation.
 
+Version 2 validation can be prepared alongside its matching setup operation.
+The worker requires a successful sealed setup receipt before it starts
+validation. In terminal operation status, `result.automatic_checks` binds the
+source and plan digests to a bounded inventory of verified package pins and
+individual commands, return codes and evidence. The worker includes test and
+lint counts and output digests when available.
+
 Setup runs the image's downloader as the task UID. The runner permits only the
 approved artifact hosts referenced by that plan during its active setup grant.
 The downloader checks the approved paths and verifies the declared bytes.
-Validation stages read-only verified inputs and expands writable tools and
-scratch in the 2 GiB worker workspace. It receives no connection, database or
-provider credential. Reusing downloads leaves the existing source archive,
-command and slot limits in force. Dynamic build outputs are discarded when
-the operation ends.
+Validation stages read-only verified inputs and expands tools in the 2 GiB
+worker workspace. In version 2, the worker seals the tool tree before launching
+checks in the writable workspace. Validation receives no connection, database
+or provider credential. Reusing downloads leaves the existing source archive,
+command and slot limits in force. Dynamic build outputs are discarded when the
+operation ends.
 
 Downloads pass through the runner's HTTPS tunnel. The worker keeps the cache
 under `/control/build-cache` and never serializes its blobs through the app or

@@ -13,6 +13,7 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.redaction import redact_run_payload
 from credentials.models import SubscriptionLogin
+from viberr_runner.automatic import TERMINAL_OUTCOMES, automatic_project
 from viberr_runner.private_fix import (
     KIND as PRIVATE_FIX,
     OUTCOME as PRIVATE_FIX_OUTCOME,
@@ -272,9 +273,16 @@ def claim_run(
         snapshot["analysis"] = deepcopy(item.source_snapshot)
     elif item.followup:
         snapshot["followup"] = deepcopy(item.followup)
-    if (
+        if automatic_project(snapshot):
+            from .followup_services import original_automatic_checks, prior_run
+
+            previous = prior_run(item, item.followup)
+            snapshot["automatic_followup_baseline"] = original_automatic_checks(
+                item, previous, item.followup
+            )
+    if snapshot.get("execution_kind") == "native" and (
         item.source == QueueItem.Source.GITHUB
-        and snapshot.get("execution_kind") == "native"
+        or (not review and not analysis and automatic_project(snapshot))
     ):
         snapshot = {**snapshot, "issue_intake_required": True}
         effective = deepcopy(snapshot["effective"])
@@ -559,7 +567,8 @@ def _finish_run(
 
     followup = run.configuration_snapshot.get("followup")
     private = run.configuration_snapshot.get("fix_intent") == "private"
-    native = private or bool(followup) or registered(run)
+    automatic = automatic_project(run.configuration_snapshot)
+    native = private or bool(followup) or registered(run) or automatic
     if private and result_url:
         raise RunConflict("Private fixes cannot report a publication URL.")
     if outcome == PRIVATE_FIX_OUTCOME and not private:
@@ -581,7 +590,7 @@ def _finish_run(
         "error_summary": error_summary,
     }
     if outcome:
-        if outcome not in {
+        if outcome not in TERMINAL_OUTCOMES | {
             "delivered",
             "failed",
             "canceled",
@@ -611,6 +620,17 @@ def _finish_run(
         from .factory_native import terminal_outcome
 
         terminal_outcome(run, outcome)
+    if outcome in TERMINAL_OUTCOMES and (
+        not automatic
+        or run.configuration_snapshot.get("execution_kind") != "native"
+        or status != QueueItem.Status.FAILED
+        or not error_summary.strip()
+        or run.evidence.filter(kind="native_intent", payload__kind="delivery").exists()
+        or run.evidence.filter(kind="native_delivery").exists()
+    ):
+        raise RunConflict(
+            "An Automatic checks blocker requires an unfinished native fix and a reason."
+        )
     if run.cancellation_requested_at and (
         status != QueueItem.Status.FAILED or not run.cancellation_confirmed_at
     ):

@@ -18,6 +18,7 @@ from projects.validators import normalize_repository_url
 from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.models import Run
 from runner_control.plan_presentation import (
+    AUTOMATIC_OUTCOME_LABELS,
     MIXED_RUNNER_WAITS,
     NO_ENABLED_RUNNER,
     eligible_queue_items,
@@ -214,6 +215,7 @@ class Index(ListView):
         )
         items = items.annotate(
             latest_run_id=Subquery(latest_run.values("pk")[:1]),
+            latest_native_outcome=Subquery(latest_run.values("native_outcome")[:1]),
             latest_fix_intent=Subquery(
                 latest_run.values("configuration_snapshot__fix_intent")[:1]
             ),
@@ -231,6 +233,10 @@ class Index(ListView):
             and item.source not in (QueueItem.Source.PULL, QueueItem.Source.ANALYSIS)
         )
         for item in items:
+            if item.status == QueueItem.Status.FAILED:
+                item.automatic_outcome = AUTOMATIC_OUTCOME_LABELS.get(
+                    item.latest_native_outcome, ""
+                )
             if item.source == QueueItem.Source.ANALYSIS:
                 item.is_analysis = True
                 if item.status == QueueItem.Status.QUEUED:

@@ -1,7 +1,9 @@
 """Image-owned operation contracts for supplied build plans."""
 
+import re
+
 from .build_plan import PACKAGE_HOSTS, package_host, parse_build_plan
-from .contracts import Profile, Rejected, canonical, digest, identifier
+from .contracts import Profile, Rejected, canonical, digest, identifier, sha256
 
 
 SETUP_PROFILE_ID = "dynamic-build-setup"
@@ -26,7 +28,9 @@ def profiles(image, limits):
     )
 
 
-def context_document(plan, worker_binding, setup_operation_id=None):
+def context_document(
+    plan, worker_binding, setup_operation_id=None, *, native_binding=None
+):
     result = {
         "schema_version": 1,
         "kind": "dynamic-build",
@@ -35,6 +39,23 @@ def context_document(plan, worker_binding, setup_operation_id=None):
     }
     if setup_operation_id is not None:
         result["setup_operation_id"] = identifier(setup_operation_id)
+    if native_binding is not None:
+        if (
+            not isinstance(plan, dict)
+            or plan.get("schema_version") != 2
+            or not isinstance(native_binding, dict)
+            or set(native_binding) != {"commit_sha", "tree_sha", "baseline_digest"}
+            or not all(
+                isinstance(native_binding[key], str)
+                and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", native_binding[key])
+                for key in ("commit_sha", "tree_sha")
+            )
+        ):
+            raise Rejected(
+                "Native build context requires an exact v2 candidate and baseline."
+            )
+        sha256(native_binding["baseline_digest"])
+        result["native_binding"] = native_binding
     return result
 
 
@@ -43,7 +64,11 @@ def check_context(document, profile, worker_binding):
     setup = document.get("setup_operation_id")
     if (profile.argv == VALIDATION_ARGV) != (setup is not None) or canonical(
         document
-    ) != canonical(context_document(plan, worker_binding, setup)):
+    ) != canonical(
+        context_document(
+            plan, worker_binding, setup, native_binding=document.get("native_binding")
+        )
+    ):
         raise Rejected(
             "Build context differs from the registered phase or worker policy."
         )

@@ -6,7 +6,11 @@ from django.db import models, transaction
 from django.utils import timezone
 
 from viberr_app.managers import ActiveManager
-from viberr_executor.validation_profile import PROFILE_ID, STDLIB_PROFILE_ID
+from viberr_executor.validation_profile import (
+    AUTOMATIC_PROFILE_ID,
+    PROFILE_ID,
+    STDLIB_PROFILE_ID,
+)
 
 from .validators import normalize_fork_url, normalize_repository_url, validate_branch
 
@@ -21,6 +25,7 @@ class ProjectMode(models.TextChoices):
 
 
 class ValidationChecks(models.TextChoices):
+    AUTOMATIC = AUTOMATIC_PROFILE_ID, "Automatic"
     VIBERR = PROFILE_ID, "Viberr"
     STDLIB = STDLIB_PROFILE_ID, "Python 3.12 unittest"
     UNSUPPORTED = "unsupported", "No supported checks"

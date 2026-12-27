@@ -22,7 +22,13 @@ from viberr_runner.native_contract import termination_record
 from viberr_runner.controller import Controller
 from viberr_runner.journal import Journal
 from work_queue.models import QueueItem
-from work_queue.services import enqueue_item, finish_item
+from work_queue.services import (
+    enqueue_item,
+    finish_item,
+    import_issue,
+    source_wait_reason,
+)
+from work_queue.test_selection import source_issue
 
 from .auth import token_digest
 from .configuration import configuration_for_run
@@ -86,8 +92,8 @@ class SelectionFixture:
     def enqueue(self, title="Queued change", **kwargs):
         return enqueue_item(project=self.project, title=title, **kwargs)
 
-    def page(self):
-        response = self.client.get(reverse("runner_candidates"))
+    def page(self, **query):
+        response = self.client.get(reverse("runner_candidates"), query)
         self.assertEqual(response.status_code, 200, response.content)
         return response.json()
 
@@ -131,6 +137,82 @@ class SelectionFixture:
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class SharedSelectionTests(SelectionFixture, TestCase):
+    def test_manual_only_marks_eligible_automatic_imports_and_excludes_them_from_claims(
+        self,
+    ):
+        Project.objects.filter(pk=self.project.pk).update(
+            github_repository_id=99, github_owner_id=42, github_default_branch="main"
+        )
+        self.project.refresh_from_db()
+        self.project.validation_profile = ValidationChecks.AUTOMATIC
+        self.project.monitored = self.project.fix_issues = True
+        for profile in (self.first, self.second):
+            approve_test_project(self.project, profile)
+        import_issue(project=self.project, **source_issue(1, labels=["in progress"]))
+        self.assertEqual(self.page()["items"], [])
+        self.assertNotIn("automatic_intake_blocked", self.page(manual_only="true"))
+
+        self.assertTrue(import_issue(project=self.project, **source_issue(2)))
+        issue = QueueItem.objects.get(project=self.project, issue_number=2)
+        self.assertEqual(source_wait_reason(issue), "")
+        [item] = self.page()["items"]
+        self.assertEqual(item["item_id"], issue.pk)
+        blocked = self.page(manual_only="true")
+        self.assertIs(blocked["automatic_intake_blocked"], True)
+        self.assertEqual(blocked["items"], [])
+        claim = self.claim(
+            {
+                "run_id": str(uuid4()),
+                "configuration_revision": blocked["configuration_revision"],
+                "selection_revision": blocked["selection_revision"],
+                "item_id": issue.pk,
+                "profile_id": self.first.pk,
+                "manual_only": True,
+            }
+        )
+        self.assertEqual(claim.status_code, 409)
+        self.assertFalse(Run.objects.exists())
+
+    def test_manual_only_reports_filtered_automatic_work_and_preserves_other_candidates(
+        self,
+    ):
+        self.project.validation_profile = ValidationChecks.AUTOMATIC
+        self.project.save(update_fields=["validation_profile"])
+        for profile in (self.first, self.second):
+            approve_test_project(self.project, profile)
+        self.assertNotIn("automatic_intake_blocked", self.page(manual_only="true"))
+        automatic = self.enqueue()
+        RunnerPreflightGrant.objects.create(
+            runner=self.runner, credential=self.first.implementation_credential
+        )
+        blocked = self.page(manual_only="true")
+        self.assertIs(blocked["automatic_intake_blocked"], True)
+        self.assertEqual(blocked["items"], [])
+        self.assertEqual(
+            blocked["usage_credential_ids"], [self.first.implementation_credential_id]
+        )
+
+        _, outsider = self.actor("isolated-controller")
+        response = outsider.get(reverse("runner_candidates"), {"manual_only": "true"})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertNotIn("automatic_intake_blocked", response.json())
+
+        ordinary = Project.objects.create(
+            name="Ordinary",
+            repository_url="https://github.com/fixture/ordinary",
+            validation_profile=ValidationChecks.STDLIB,
+        )
+        approve_test_project(ordinary, self.first)
+        manual = enqueue_item(project=ordinary, title="Ordinary change")
+        filtered = self.page(manual_only="true")
+        self.assertIs(filtered["automatic_intake_blocked"], True)
+        self.assertEqual([row["item_id"] for row in filtered["items"]], [manual.pk])
+        unfiltered = self.page()
+        self.assertNotIn("automatic_intake_blocked", unfiltered)
+        self.assertEqual(
+            {row["item_id"] for row in unfiltered["items"]}, {automatic.pk, manual.pk}
+        )
+
     def test_numeric_turns_restart_and_replay_once(self):
         self.first.tasks_per_turn = 2
         self.first.save()

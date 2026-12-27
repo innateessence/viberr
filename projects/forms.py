@@ -58,6 +58,7 @@ class ProjectForm(forms.ModelForm):
         choices=ValidationChecks.choices,
         required=False,
         help_text=(
+            "Automatic discovers build and test requirements for fixes. "
             "Python 3.12 unittest runs tests in tests/ without third-party packages. "
             "Reviews work with any checks selection."
         ),

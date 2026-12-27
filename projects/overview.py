@@ -10,6 +10,7 @@ from django.urls import reverse
 
 from runner_control.models import Run, RunEvidence
 from runner_control.plan_presentation import (
+    AUTOMATIC_OUTCOME_LABELS,
     NO_ENABLED_RUNNER,
     analysis_queue_project_ids,
     gate_wait_reason,
@@ -260,6 +261,8 @@ def _activity(project, run):
                     "no_change": "made no changes",
                     "fixed_privately": "fixed privately",
                 }.get(run.native_outcome)
+                if run.native_outcome in AUTOMATIC_OUTCOME_LABELS:
+                    status = AUTOMATIC_OUTCOME_LABELS[run.native_outcome].lower()
                 if not status:
                     status = (
                         "failed"
@@ -277,7 +280,10 @@ def _activity(project, run):
                     "at": at,
                     "url": reverse("runner_plan_detail", args=[run.pk]),
                 },
-                status == "failed" and run.item.status == QueueItem.Status.FAILED,
+                run.item.status == QueueItem.Status.FAILED
+                and (
+                    status == "failed" or run.native_outcome in AUTOMATIC_OUTCOME_LABELS
+                ),
             )
     if project.latest_decision_at is not None:
         history = reverse("runner_plan_history")

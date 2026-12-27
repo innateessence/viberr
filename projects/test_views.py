@@ -289,15 +289,36 @@ class ProjectViewTests(TestCase):
             with self.subTest(limit=invalid):
                 self.assert_invalid_field("max_open_prs", invalid)
 
-    def test_checks_selector_has_three_image_owned_choices_and_safe_default(self):
+    def test_checks_selector_offers_automatic_and_keeps_the_safe_default(self):
         response = self.client.get(self.url)
         field = response.context["form"]["validation_profile"]
         self.assertEqual(list(field.field.choices), ValidationChecks.choices)
         self.assertEqual(field.value(), ValidationChecks.UNSUPPORTED)
+        self.assertContains(
+            response, '<option value="automatic-v1">Automatic</option>', html=True
+        )
         self.assertContains(response, "Python 3.12 unittest")
         self.assertContains(
             response, "runs tests in tests/ without third-party packages"
         )
+
+    def test_automatic_checks_can_be_selected_and_persist_on_edit(self):
+        self.data["validation_profile"] = ValidationChecks.AUTOMATIC
+        response = self.client.post(self.url, self.data, follow=True)
+        self.assertRedirects(response, self.url)
+        project = Project.objects.get()
+        self.assertEqual(project.validation_profile, ValidationChecks.AUTOMATIC)
+        self.assertEqual(response.context["projects"][0].checks_label, "Automatic")
+        response = self.client.get(reverse("edit_project", args=[project.pk]))
+        self.assertContains(
+            response,
+            '<option value="automatic-v1" selected>Automatic</option>',
+            html=True,
+        )
+        del self.data["validation_profile"]
+        self.submit_edit(project)
+        project.refresh_from_db()
+        self.assertEqual(project.validation_profile, ValidationChecks.AUTOMATIC)
 
     def test_unknown_checks_cannot_be_saved(self):
         self.assert_invalid_field("validation_profile", "custom-python")

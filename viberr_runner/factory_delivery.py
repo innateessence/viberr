@@ -2,7 +2,7 @@
 
 from .delivery import DeliveryError
 from .factory_generation import PublicationBaseChanged as PublicationBaseChanged
-from .native_contract import digest
+from .native_contract import digest, independent_validation
 from .factory_routing import FactoryRoutingError, changed_paths, route
 
 
@@ -409,6 +409,7 @@ def checked_factory_workspace(
     if (
         not receipts
         or str(receipts[-1]["operation_id"]) != receipt_id
+        or not independent_validation(receipts[-1]["payload"])
         or any(
             receipts[-1]["payload"].get(key) != value
             for key, value in {

@@ -84,6 +84,40 @@ receipt for the same run, source and plan on the current worker boot. It stages
 verified cache bytes afresh and builds offline in the disposable candidate
 copy. See [Supplied build plans](docker-operations.md#supplied-build-plans).
 
+Projects can select **Automatic** validation. The existing read-only intake
+inspects the pinned source and proposes project checks, tool versions, pinned
+packages, input paths, and expected command evidence. The runner computes input
+hashes and saves the baseline with the intake result before the implementation
+branch can be edited. Task scope and acceptance criteria stay in the separate
+intake fields. A documented first build can identify required files that the
+candidate will add. An accepted baseline remains fixed through candidate repairs.
+The runner can reuse a verified baseline for another task in the same project,
+repository, and branch when the path inventory, declared input hashes, and worker policy
+match. Baselines with anticipated inputs stay scoped to their original run.
+
+The implementation prompt gives the editing agent the frozen checks. The runner
+imports each builder export as a local Git checkpoint and sends it to the
+credential-free worker. Setup resolves inputs and downloads approved artifacts.
+The worker then exercises the frozen checks offline on a disposable copy. A
+failed check passes bounded worker diagnostics back to the builder through the
+existing repair allowance. The runner can also request a repair when it finds
+an accepted verification input missing from the committed export. Missing
+dependency inputs and unavailable tools remain setup blockers. A passing
+checkpoint triggers fresh setup and independent offline verification on the
+exact committed candidate. Review,
+private completion, and publication require the independent result. A pull
+request follow-up uses its existing single build and independent verification.
+Its claim carries the checks that the original published candidate passed, even
+when the original intake anticipated files added by that first build. Follow-up
+intake retains those commands and expected outputs. Setup resolves the original
+plan against the current candidate and checks updated dependency inputs.
+Projects with larger dependency closures can supply their artifact pins in a
+declared source manifest. Changed dependencies require a reconciled package
+closure. Mandatory outputs include JUnit results with executed tests and
+any declared lint or archive evidence. History records the discovery, verified
+results, or a precise **Waiting** or **Needs input** reason. An unresolved check
+releases the claim after resource termination and requires an explicit retry.
+
 Account login is explicit operator activity. The app binds browser login requests
 to one saved connection, version, browser session and the enrolled runner. The
 runner's existing internal mediation listener authenticates those requests with

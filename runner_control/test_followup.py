@@ -8,14 +8,18 @@ from django.utils import timezone
 
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
-from projects.models import Project
+from projects.models import Project, ValidationChecks
 from viberr_executor.artifacts import pack
 from viberr_runner import native_contract as contract
+from viberr_runner.automatic import baseline_digest
 from viberr_runner.delivery import DeliveryReadUnavailable
 from work_queue.models import MergeEvidence, QueueItem
 from work_queue.services import claim_next, enqueue_item, import_issue
 from work_queue.test_selection import source_issue
 
+from .factory_models import FactoryArtifact
+from .factory_native import bind_automatic_intake
+from .followup_services import original_automatic_checks
 from .models import Run
 from .publication_observations import claim_observation, finish_observation, observe_run
 from .publication_services import outstanding_pull_numbers
@@ -114,6 +118,90 @@ class FollowupTests(PublicationObservationMixin, TestCase):
         self.assertEqual(repair.source_snapshot, original_source)
         self.assertEqual(repair.item.result_url, self.pull["url"])
         self.assertNotEqual(repair.item.claim_token, self.claim)
+
+    def test_automatic_followup_uses_verified_original_intake_and_blocks_a_dropped_check(
+        self,
+    ):
+        self.observe_events(self.event)
+        followup = self.item.followup
+        self.run.configuration_snapshot["execution_policy"][
+            "validation_profile"
+        ] = ValidationChecks.AUTOMATIC
+        proposal = {
+            "schema_version": 1,
+            "inputs": [{"path": "build.plan", "sha256": "", "dependency": False}],
+            "packages": [],
+            "checks": [
+                {
+                    "cwd": ".",
+                    "argv": ["${TOOLS}/bin/test-runner", suite],
+                    "evidence": [
+                        {"kind": "junit", "path": f"source/reports/{suite}.xml"}
+                    ],
+                }
+                for suite in ("api", "watch")
+            ],
+        }
+        intake = {"verdict": "accept", "automatic_checks": proposal}
+        document = {"payload": intake}
+        FactoryArtifact.objects.create(
+            run=self.run,
+            context=self.context,
+            operation_id=uuid4(),
+            role="intake",
+            sequence=1,
+            round=1,
+            document=document,
+            digest=contract.digest(document),
+        )
+        validation = self.evidence["validation"]
+        with (
+            patch(
+                "runner_control.native_services.passing_workspace_validation",
+                return_value=validation,
+            ),
+            patch(
+                "runner_control.followup_services.contract.validation_evidence",
+                return_value=validation,
+            ),
+        ):
+            pin = original_automatic_checks(self.item, self.run, followup)
+            self.assertEqual(
+                pin,
+                {
+                    "run_id": str(self.run.pk),
+                    "digest": baseline_digest(proposal),
+                    "proposal": proposal,
+                },
+            )
+            current = Run(
+                configuration_snapshot={
+                    **self.run.configuration_snapshot,
+                    "followup": followup,
+                    "automatic_followup_baseline": pin,
+                }
+            )
+            self.assertEqual(
+                bind_automatic_intake(current, self.context, intake), proposal
+            )
+            downgraded = {
+                **intake,
+                "automatic_checks": {**proposal, "checks": proposal["checks"][:1]},
+            }
+            with self.assertRaisesMessage(
+                RunConflict, "keep the original verified Automatic checks"
+            ):
+                bind_automatic_intake(current, self.context, downgraded)
+            with (
+                patch(
+                    "runner_control.factory_native.latest_artifact",
+                    side_effect=RunConflict("Original intake is unavailable."),
+                ),
+                self.assertRaisesMessage(
+                    RunConflict, "Restore the original delivery evidence"
+                ),
+            ):
+                original_automatic_checks(self.item, self.run, followup)
 
     def test_withdrawn_feedback_restores_terminal_status_and_cancels_active_work(self):
         self.observe_events(self.event)

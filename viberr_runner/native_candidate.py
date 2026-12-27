@@ -1,5 +1,6 @@
 """Import the committed candidate, bind validation evidence, and prepare bounded repairs."""
 
+from datetime import datetime, timezone
 import json
 from uuid import uuid4
 
@@ -62,13 +63,31 @@ def import_candidate(host):
         "commit_sha": commit,
         **({"fork": frozen_repository["fork"]} if "fork" in frozen_repository else {}),
     }
-    factory_data = {}
+    additional_facts = {}
     if host.factory_enabled:
         from .factory_reviews import collect_factory_paths
 
-        factory_data["factory_paths"] = collect_factory_paths(
+        additional_facts["factory_paths"] = collect_factory_paths(
             workspace.checkout, identity["base_revision"], source.commit_sha
         )
+    if host.selected_profile.is_automatic and not followup:
+        from .automatic import (
+            AutomaticChecksError,
+            MissingAutomaticVerificationInputs,
+            candidate_plan,
+        )
+
+        try:
+            plan, baseline = candidate_plan(host, source, candidate_feedback=True)
+        except MissingAutomaticVerificationInputs as exc:
+            additional_facts["missing_automatic_inputs"] = exc.paths
+        except AutomaticChecksError:
+            # Other resolution blockers are reported by the validation stage.
+            pass
+        else:
+            host.native.setdefault("validation", {}).update(
+                automatic_plan=plan, automatic_baseline=baseline
+            )
     payload = workspace_record(
         context_id=host.native["context"]["id"],
         context_digest=host.native["context"]["digest"],
@@ -78,7 +97,7 @@ def import_candidate(host):
         source_digest=source.digest,
         export_digest=data["export_digest"],
         requirements_digest=requirements_digest,
-        **factory_data,
+        **additional_facts,
     )
     host.native["workspace_id"] = host.artifact(
         "native_workspace", payload, f"workspace:{operation}"
@@ -115,6 +134,16 @@ def validate_candidate(host):
         raise NativeFailure("Committed validation source changed.")
     data = host.native.setdefault("validation", {})
     parent = host.selected_profile
+    checkpoint = host.native.get("builder_validation")
+    purpose = None
+    if parent.is_automatic:
+        from .workspaces import git
+
+        if git(["rev-parse", "HEAD"], workspace.checkout) != source.commit_sha:
+            raise NativeFailure("The Automatic candidate changed after import.")
+        if candidate.get("missing_automatic_inputs"):
+            return repair_missing_automatic_inputs(host, source, candidate)
+        purpose = "independent" if checkpoint or host.followup else "builder"
     selected = parent
     provenance = None
     cached = (
@@ -189,6 +218,29 @@ def validate_candidate(host):
         )
         host.save()
     if not data.get("session"):
+        deadline = host.stage_deadline("validation_timeout_seconds")
+        options = {}
+        if selected.is_automatic:
+            from .automatic import AutomaticChecksError, candidate_plan
+
+            if datetime.fromisoformat(deadline) <= datetime.now(timezone.utc):
+                return host.automatic_block(
+                    AutomaticChecksError(
+                        "The Automatic validation stage allowance has expired.",
+                        outcome="waiting",
+                    )
+                )
+            if "automatic_plan" not in data:
+                try:
+                    plan, baseline = candidate_plan(host, source)
+                except AutomaticChecksError as exc:
+                    return host.automatic_block(exc)
+                data.update(automatic_plan=plan, automatic_baseline=baseline)
+                host.save()
+            options = {
+                key: data[key] for key in ("automatic_plan", "automatic_baseline")
+            }
+            options["purpose"] = purpose
         if not data.get("attempt_id"):
             data["attempt_id"] = str(uuid4())
             host.save()
@@ -203,14 +255,37 @@ def validate_candidate(host):
             source=source,
             profile=selected,
             policy=host.policy,
-            deadline=host.stage_deadline("validation_timeout_seconds"),
+            deadline=deadline,
+            **options,
         )
         for entry in data["session"]["operations"]:
             host.resources.operation(host.run_id, entry["manifest"], kind="validation")
+        for key in options:
+            data.pop(key, None)
         host.save()
     session = data["session"]
     if session["profile_digest"] != selected.digest:
         raise NativeFailure("Saved validation session differs from the frozen recipe.")
+    if (
+        session["tree_sha"] != source.tree_sha
+        or session["source_digest"] != source.digest
+        or selected.is_automatic
+        and session["automatic"]["commit_sha"] != source.commit_sha
+    ):
+        raise NativeFailure(
+            "Saved validation session belongs to another committed candidate."
+        )
+    if session.get("purpose") != purpose:
+        raise NativeFailure("Saved Automatic validation purpose changed.")
+    if checkpoint and (
+        checkpoint["workspace_id"] != host.native["workspace_id"]
+        or checkpoint["source_digest"] != source.digest
+        or checkpoint["automatic"] != session.get("automatic")
+        or checkpoint["attempt_id"] == session["attempt_id"]
+    ):
+        raise NativeFailure(
+            "Independent checks differ from the verified builder checkpoint."
+        )
     payload = validation_intent(
         **host.context_binding(),
         session=session,
@@ -221,6 +296,16 @@ def validate_candidate(host):
         payload, f"validation-intent:{session['attempt_id']}"
     )
     observed = host.validator.status(session)
+    if (
+        selected.is_automatic
+        and observed["state"] == "not-started"
+        and datetime.fromisoformat(session["operations"][0]["manifest"]["deadline"])
+        <= datetime.now(timezone.utc)
+    ):
+        observed.update(
+            state="waiting",
+            automatic_blocker="The Automatic validation stage allowance expired before the next check could start.",
+        )
     if observed["state"] == "not-started":
         if not host.checkpoint(force_source=True):
             return "wait"
@@ -237,7 +322,7 @@ def validate_candidate(host):
         return "running"
     if observed["state"] == "unknown":
         raise ReconciliationRequired("Validation operation outcome is unknown.")
-    if observed["state"] == "failed":
+    if observed["state"] in {"failed", "waiting"}:
         host.validator.stop(session)
     operations = host.validator.reconcile(session)["operations"]
     payload = validation_result(
@@ -251,7 +336,35 @@ def validate_candidate(host):
         "native_validation", payload, f"validation-result:{session['attempt_id']}"
     )
     if observed["state"] == "passed":
+        if session.get("purpose") == "builder":
+            host.native["builder_validation"] = {
+                "workspace_id": host.native["workspace_id"],
+                "source_digest": source.digest,
+                "automatic": session["automatic"],
+                "attempt_id": session["attempt_id"],
+            }
+            host.native.pop("validation")
+            host.save()
+            return "continue"
         data["evidence"] = observed["validation"]
+        if selected.is_automatic:
+            host.remember_automatic_baseline()
+    if observed["state"] == "waiting":
+        from .automatic import AutomaticChecksError
+
+        reason = observed.get("automatic_blocker") or observed.get(
+            "automatic_checks", {}
+        ).get("reason")
+        return host.automatic_block(
+            AutomaticChecksError(
+                reason or "The verified Automatic build environment is unavailable.",
+                outcome="waiting",
+            )
+        )
+    if selected.is_automatic and observed.get("operation", {}).get("result", {}).get(
+        "canceled"
+    ):
+        raise NativeFailure("The Automatic check was canceled.")
     if host.factory_enabled:
         from .factory_lifecycle import FactoryLifecycle
         from .factory_reviews import FactoryReviewLoop
@@ -259,10 +372,92 @@ def validate_candidate(host):
         return FactoryReviewLoop(FactoryLifecycle(host)).validated(observed)
     if observed["state"] != "passed":
         return repair_candidate(host, observed)
-    data["evidence"] = observed["validation"]
     host.native["phase"] = "finish_private_fix" if host.private_fix else "delivery"
     host.save()
     return "continue"
+
+
+def validation_diagnostic(host, observed, *, log_limit=65536):
+    report = observed.get("automatic_checks")
+    if report:
+        from viberr_executor.contracts import MAX_LOG, digest
+
+        failures = [
+            {
+                "cwd": check["cwd"],
+                "argv": check["argv"],
+                "reason": check.get("reason", ""),
+                "exit_code": check.get("exit_code"),
+            }
+            for check in report["checks"]
+            if check["state"] != "passed"
+        ]
+        summary = json.dumps({"reason": report.get("reason", ""), "checks": failures})[
+            :8000
+        ]
+        operation = observed["operation"]
+        result = operation["result"]
+        length = result.get("log_bytes")
+        if type(length) is int and 0 < length <= MAX_LOG:
+            log = b"".join(
+                host.executor.logs(
+                    operation["operation_id"], offset, min(65536, length - offset)
+                )
+                for offset in range(0, length, 65536)
+            )
+            if len(log) == length and digest(log) == result.get("log_digest"):
+                summary += (
+                    "\n" + log.decode(errors="replace")[-(15999 - len(summary)) :]
+                )
+        return summary
+    if observed.get("automatic_blocker"):
+        return observed["automatic_blocker"]
+    operation = observed.get("operation", {}).get("operation_id")
+    logs = host.executor.logs(operation, 0, log_limit) if operation else b""
+    return (
+        f"Check {observed.get('check_id', 'unknown')} failed.\n"
+        + logs.decode(errors="replace")
+    )[-16000:]
+
+
+def repair_missing_automatic_inputs(host, source, candidate):
+    from .automatic import (
+        AutomaticChecksError,
+        MissingAutomaticVerificationInputs,
+        candidate_plan,
+    )
+
+    if host.followup or host.native.get("validation", {}).get("intent_id"):
+        raise NativeFailure(
+            "The Automatic input repair differs from the current attempt."
+        )
+    deadline = host.stage_deadline("validation_timeout_seconds")
+    if datetime.fromisoformat(deadline) <= datetime.now(timezone.utc):
+        return host.automatic_block(
+            AutomaticChecksError(
+                "The Automatic validation stage allowance has expired.", "waiting"
+            )
+        )
+    try:
+        candidate_plan(host, source, candidate_feedback=True)
+    except MissingAutomaticVerificationInputs as exc:
+        if exc.paths != candidate["missing_automatic_inputs"]:
+            raise NativeFailure(
+                "The Automatic verification input inventory changed."
+            ) from None
+        diagnostic = str(exc)
+    else:
+        raise NativeFailure(
+            "The recorded missing Automatic verification inputs are present."
+        )
+    if host.factory_enabled:
+        from .factory_lifecycle import FactoryLifecycle
+        from .factory_reviews import FactoryReviewLoop
+
+        return FactoryReviewLoop(FactoryLifecycle(host)).missing_verification_inputs(
+            diagnostic
+        )
+    return repair_candidate(host, {"automatic_blocker": diagnostic})
 
 
 def repair_candidate(host, observed):
@@ -272,16 +467,12 @@ def repair_candidate(host, observed):
         raise NativeFailure(
             "Independent validation failed; the bounded repair allowance is exhausted."
         )
-    operation = observed.get("operation", {}).get("operation_id")
-    logs = host.executor.logs(operation, 0, 65536) if operation else b""
-    host.native["repair_diagnostic"] = (
-        f"Check {observed.get('check_id', 'unknown')} failed.\n"
-        + logs.decode(errors="replace")
-    )[-16000:]
+    host.native["repair_diagnostic"] = validation_diagnostic(host, observed)
     host.native["attempt"] += 1
     for key in (
         "agent",
         "validation",
+        "builder_validation",
         "dependency",
         "commit",
     ):

@@ -13,7 +13,11 @@ from .factory_routing import (
     require_route_capabilities,
     route,
 )
-from .native_contract import receipt_summary, validate_execution_identity
+from .native_contract import (
+    independent_validation,
+    receipt_summary,
+    validate_execution_identity,
+)
 from .native_sessions import NativeSessionError
 from .native_validation import CandidateSource
 from .recovery import ReconciliationRequired
@@ -183,6 +187,10 @@ class FactoryReviewLoop:
         result_id = validation.get("result_id")
         if not result_id:
             raise FactoryReviewError("Checks lack their protected validation receipt.")
+        if state == "passed" and not independent_validation(
+            validation.get("session", {})
+        ):
+            raise FactoryReviewError("Builder checks cannot authorize review.")
         self.factory.save_artifact(
             "checks",
             {"validation_id": result_id, "state": state},
@@ -190,10 +198,11 @@ class FactoryReviewLoop:
             source=self.source(),
         )
         if state != "passed":
-            operation = observed.get("operation", {}).get("operation_id")
-            logs = self.host.executor.logs(operation, 0, 16000) if operation else b""
-            diagnostics = f"Check {observed.get('check_id', 'unknown')} failed.\n"
-            return self.repair("checks", diagnostics + logs.decode(errors="replace"))
+            from .native_candidate import validation_diagnostic
+
+            return self.repair(
+                "checks", validation_diagnostic(self.host, observed, log_limit=16000)
+            )
         self.state["stage"] = "review"
         self.host.native["phase"] = "factory"
         self.host.save()
@@ -204,9 +213,15 @@ class FactoryReviewLoop:
 
         if reason == "checks":
             saved = self.artifact("checks")
-            validation = self.host.native.get("validation", {})
+            native = self.host.native
+            if native["candidate"].get("missing_automatic_inputs"):
+                reference = {"workspace_id": native["workspace_id"]}
+            else:
+                reference = {
+                    "validation_id": native.get("validation", {}).get("result_id")
+                }
             if saved is None or saved["document"]["payload"] != {
-                "validation_id": validation.get("result_id"),
+                **reference,
                 "state": "failed",
             }:
                 raise FactoryReviewError(
@@ -242,6 +257,19 @@ class FactoryReviewLoop:
         }
         self.host.save()
         return FactoryRecovery(self.host, self.state).repair(reason, diagnostics)
+
+    def missing_verification_inputs(self, diagnostics):
+        if self.artifact("build") is None:
+            raise FactoryReviewError(
+                "Missing verification inputs require an imported builder artifact."
+            )
+        self.factory.save_artifact(
+            "checks",
+            {"workspace_id": self.host.native["workspace_id"], "state": "failed"},
+            key=self.key("checks"),
+            source=self.source(),
+        )
+        return self.repair("checks", diagnostics)
 
     def step(self):
         stage = self.state.get("stage")
@@ -333,15 +361,18 @@ class FactoryReviewLoop:
             raise FactoryReviewError("Passing checks lack native validation evidence.")
         session = validation.get("session", {})
         source = self.source()
-        if checks["document"]["payload"]["validation_id"] != validation.get(
-            "result_id"
-        ) or any(
-            session.get(key) != value
-            for key, value in {
-                "run_id": self.host.run_id,
-                "source_digest": source.digest,
-                "tree_sha": source.tree_sha,
-            }.items()
+        if (
+            not independent_validation(session)
+            or checks["document"]["payload"]["validation_id"]
+            != validation.get("result_id")
+            or any(
+                session.get(key) != value
+                for key, value in {
+                    "run_id": self.host.run_id,
+                    "source_digest": source.digest,
+                    "tree_sha": source.tree_sha,
+                }.items()
+            )
         ):
             raise FactoryReviewError(
                 "Passing checks differ from the current protected validation receipt."

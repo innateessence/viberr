@@ -2,6 +2,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from credentials.models import RunnerPreflightGrant, SubscriptionLogin
+from viberr_runner.automatic import automatic_project
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 
@@ -107,7 +108,7 @@ def selections(runner, configuration, *, manual_only):
         Run.objects.filter(state=Run.State.ACTIVE).exists()
         or SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists()
     ):
-        return [], documents
+        return [], documents, False
     choices = eligible_pairs(documents.values())
     limits = {
         profile_id: profile["global"]["tasks_per_turn"]
@@ -128,7 +129,6 @@ def selections(runner, configuration, *, manual_only):
     items = claimable_items(
         native=True,
         project_ids=choices["native"],
-        manual_only=manual_only,
         review_project_ids=choices["review"],
         analysis_project_ids=choices["analysis"],
         followup_configurations={
@@ -137,6 +137,7 @@ def selections(runner, configuration, *, manual_only):
         },
     )
     result = []
+    automatic_intake_blocked = False
     for item in items.iterator():
         workflow = item_workflow(item)
         eligible = choices[workflow][item.project_id]
@@ -149,6 +150,18 @@ def selections(runner, configuration, *, manual_only):
                     followup_configurations[item.project_id][profile_id],
                 )
             }
+        if manual_only and workflow == "native":
+            available = {
+                profile_id: (project, account)
+                for profile_id, (project, account) in eligible.items()
+                if not automatic_project(project)
+            }
+            manual = item.source == QueueItem.Source.MANUAL and item.followup == {}
+            if len(available) < len(eligible) and (not manual or not available):
+                automatic_intake_blocked = True
+            if not manual:
+                continue
+            eligible = available
         if eligible:
             result.append(
                 (
@@ -175,7 +188,7 @@ def selections(runner, configuration, *, manual_only):
                     item_binding(item),
                 )
             )
-    return result, documents
+    return result, documents, automatic_intake_blocked
 
 
 def selection_token(configuration, choices, manual_only):
@@ -198,7 +211,7 @@ def selected_item(
     manual_only=False,
     drain=False,
 ):
-    choices, documents = selections(runner, configuration, manual_only=manual_only)
+    choices, documents, _ = selections(runner, configuration, manual_only=manual_only)
     if selection_revision != selection_token(configuration, choices, manual_only):
         raise RunConflict("Candidate selection changed; fetch candidates again.")
     key = "drain_profile_ids" if drain else "profile_ids"
@@ -212,7 +225,9 @@ def selected_item(
 def candidates(runner, *, manual_only=False, after=None):
     runner = lock_controller(runner)
     configuration = shared_configuration(runner)
-    choices, _ = selections(runner, configuration, manual_only=manual_only)
+    choices, _, automatic_intake_blocked = selections(
+        runner, configuration, manual_only=manual_only
+    )
     revision = selection_token(configuration, choices, manual_only)
     start = 0
     if after is not None:
@@ -230,6 +245,8 @@ def candidates(runner, *, manual_only=False, after=None):
         "items": page,
         "next_after": page[-1]["item_id"] if start + PAGE_SIZE < len(choices) else None,
     }
+    if automatic_intake_blocked:
+        result["automatic_intake_blocked"] = True
     if (
         not choices
         and not Run.objects.filter(state=Run.State.ACTIVE).exists()

@@ -402,10 +402,18 @@ class FactoryRecovery:
             return document["payload"]
 
         checks = evidence("checks")
-        validation_id = native.get("validation", {}).get("result_id")
-        if not validation_id or checks.get("validation_id") != validation_id:
+        if "workspace_id" in checks:
+            bound = (
+                reason == "checks"
+                and checks["workspace_id"] == native.get("workspace_id")
+                and native["candidate"].get("missing_automatic_inputs")
+            )
+        else:
+            validation_id = native.get("validation", {}).get("result_id")
+            bound = validation_id and checks.get("validation_id") == validation_id
+        if not bound:
             raise ReconciliationRequired(
-                "Factory repair checks lack their protected validation result."
+                "Factory repair checks lack their protected failure evidence."
             )
         if reason == "checks" and checks.get("state") != "failed":
             raise ReconciliationRequired(
@@ -469,7 +477,13 @@ class FactoryRecovery:
         )
         self.native.native["attempt"] = attempt + 1
         self.native.native["repair_diagnostic"] = str(diagnostics)[-16000:]
-        for key in ("agent", "validation", "dependency", "commit"):
+        for key in (
+            "agent",
+            "validation",
+            "builder_validation",
+            "dependency",
+            "commit",
+        ):
             self.native.native.pop(key, None)
         for key in ("decision", "current_decision", "ready"):
             self.factory.pop(key, None)

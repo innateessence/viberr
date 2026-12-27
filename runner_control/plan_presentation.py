@@ -2,6 +2,7 @@ import json
 import re
 from copy import copy
 from datetime import timedelta
+from shlex import join
 from urllib.parse import quote
 from uuid import uuid5
 
@@ -27,6 +28,10 @@ from credentials.references import (
 )
 from projects.models import Project
 from projects.validators import normalize_repository_url
+from viberr_executor.automatic_evidence import parse_report
+from viberr_executor.contracts import Rejected
+from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
+from viberr_runner.automatic import MAX_INPUTS, MAX_PROPOSAL
 from viberr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
     MAX_ANALYSIS_FILES,
@@ -36,7 +41,12 @@ from viberr_runner.analysis_contract import (
     validate_analysis_report,
 )
 from viberr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS
-from viberr_runner.native_contract import NativeContractError, validate_native_artifact
+from viberr_runner.native_contract import (
+    NativeContractError,
+    canonical,
+    validate_factory_paths,
+    validate_native_artifact,
+)
 from viberr_runner.native_evidence import EvidenceError, validate_native_evidence
 from viberr_runner.policy import PolicyError
 from viberr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
@@ -63,6 +73,14 @@ from .run_diagnostics import execution_diagnostics
 
 REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
+)
+AUTOMATIC_OUTCOME_LABELS = {"waiting": "Waiting", "needs_input": "Needs input"}
+AUTOMATIC_METRICS = (
+    ("tests", "Tests"),
+    ("skipped", "Skipped"),
+    ("failures", "Failures"),
+    ("errors", "Errors"),
+    ("issues", "Issues"),
 )
 MIXED_RUNNER_WAITS = "Enabled runners report different waits."
 NO_ENABLED_RUNNER = "Native work is waiting for an enabled runner."
@@ -954,6 +972,16 @@ def present_run(run, *, redaction=None):
     if is_analysis_run(run):
         return present_analysis_run(run, redaction)
     safe = copy(run)
+    policy = run.configuration_snapshot.get("execution_policy")
+    safe.automatic_checks = (
+        isinstance(policy, dict)
+        and policy.get("validation_profile") == AUTOMATIC_PROFILE_ID
+    )
+    safe.automatic_outcome = (
+        AUTOMATIC_OUTCOME_LABELS.get(run.native_outcome, "")
+        if safe.automatic_checks
+        else ""
+    )
     title = "Empty queue"
     if run.item_id:
         if (
@@ -991,6 +1019,12 @@ def present_run(run, *, redaction=None):
     for index, field in enumerate(fields, 1):
         empty = {} if field == "native_status" else ""
         setattr(safe, field, data[index] if data is not None else empty)
+    if data is not None and safe.automatic_checks:
+        validation, workspace = automatic_evidence(run)
+        if independently_verified_candidate(run, validation, workspace):
+            safe.native_status["validation_status"] = "passed"
+        elif current_missing_automatic_inputs(run, workspace):
+            safe.native_status["validation_status"] = "failed"
     safe.private_fix_attempt = (
         run.configuration_snapshot.get("fix_intent") == "private"
         or run.native_outcome == PRIVATE_FIX_OUTCOME
@@ -1037,9 +1071,199 @@ def present_run(run, *, redaction=None):
     return safe
 
 
+@sensitive_variables()
+def automatic_intake_plan(run, *, redaction):
+    for entry in getattr(run, "_factory_documents", ()):
+        document = entry["document"]
+        if (
+            entry["role"] != "intake"
+            or not document
+            or document["context_id"] != run.context_reference
+        ):
+            continue
+        intake = document["payload"]
+        proposal = intake.get("automatic_checks")
+        if intake["verdict"] != "accept" or proposal is None:
+            return {}
+        safe, _ = redaction.present(
+            [
+                [
+                    [tool["name"], tool["version"]]
+                    for tool in proposal.get("tools") or proposal["packages"]
+                ],
+                [[check["cwd"], check["argv"]] for check in proposal["checks"]],
+            ],
+            run=run,
+        )
+        if safe is None:
+            return {}
+        tools, checks = safe
+        return {
+            "tools": tools,
+            "checks": [{"cwd": cwd, "command": join(argv)} for cwd, argv in checks],
+        }
+    return {}
+
+
+@sensitive_variables()
+def automatic_evidence(run):
+    latest = getattr(run, "_automatic_evidence", None)
+    if latest is None:
+        latest = {
+            kind: run.evidence.filter(kind=kind)
+            .values_list("payload", flat=True)
+            .last()
+            for kind in ("native_validation", "native_workspace")
+        }
+    return tuple(latest.get(kind) for kind in ("native_validation", "native_workspace"))
+
+
+def superseded_automatic_evidence(run, validation, workspace):
+    automatic = validation.get("automatic")
+    return (
+        workspace.get("source_digest") != validation.get("source_digest")
+        or (
+            run.context_reference
+            and workspace.get("context_id")
+            and workspace["context_id"] != run.context_reference
+        )
+        or (
+            validation.get("purpose") in ("builder", "independent")
+            and (
+                not isinstance(automatic, dict)
+                or not automatic.get("commit_sha")
+                or automatic["commit_sha"]
+                != workspace.get("workspace", {}).get("commit_sha")
+            )
+        )
+    )
+
+
+def independently_verified_candidate(run, validation, workspace):
+    return (
+        validation
+        and workspace
+        and validation.get("purpose") == "independent"
+        and validation.get("state") == "passed"
+        and validation.get("tree_sha")
+        and validation["tree_sha"] == workspace.get("workspace", {}).get("tree_sha")
+        and not superseded_automatic_evidence(run, validation, workspace)
+    )
+
+
+def current_missing_automatic_inputs(run, workspace):
+    if (
+        not workspace
+        or not run.context_reference
+        or workspace.get("context_id") != run.context_reference
+        or run.result_status == QueueItem.Status.SUCCEEDED
+        or run.native_outcome in ("delivered", PRIVATE_FIX_OUTCOME)
+    ):
+        return []
+    repair = run.native_status.get("repair_count")
+    attempt = workspace.get("attempt")
+    if type(repair) is int and type(attempt) is int and repair > attempt:
+        return []
+    paths = workspace.get("missing_automatic_inputs")
+    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_INPUTS:
+        return []
+    try:
+        validate_factory_paths(paths)
+        return paths if len(canonical(paths)) <= MAX_PROPOSAL else []
+    except NativeContractError:
+        return []
+
+
+@sensitive_variables()
+def automatic_check_summary(run, safe_run, *, redaction):
+    if not safe_run.automatic_checks:
+        return {}
+    payload, latest_workspace = automatic_evidence(run)
+    missing = current_missing_automatic_inputs(run, latest_workspace)
+    if missing and not independently_verified_candidate(run, payload, latest_workspace):
+        paths, error = redaction.present(missing, run=run)
+        return {
+            "state": "failed",
+            "purpose_label": "Verification pre-check",
+            "reason": error or "The candidate is missing required verification inputs.",
+            "missing_inputs": paths,
+            "planned": automatic_intake_plan(run, redaction=redaction),
+        }
+    report, blocker = (None, None)
+    if isinstance(payload, dict):
+        report = payload.get("automatic_checks")
+        blocker = payload.get("automatic_blocker")
+    if report is None and blocker is None:
+        return {"planned": automatic_intake_plan(run, redaction=redaction)}
+    source_digest = payload.get("source_digest")
+    automatic = payload.get("automatic")
+    purpose = payload.get("purpose")
+    if latest_workspace and superseded_automatic_evidence(
+        run, payload, latest_workspace
+    ):
+        return {"superseded": True}
+    label = ""
+    if purpose == "builder":
+        label = "Builder checks"
+    elif purpose == "independent":
+        label = "Independent verification"
+    if report is None:
+        state = payload.get("state")
+        if (
+            state in ("failed", "waiting")
+            and isinstance(blocker, str)
+            and 0 < len(blocker) <= 500
+        ):
+            reason, error = redaction.present(blocker, run=run)
+            return {
+                "state": state,
+                "purpose_label": label,
+                "reason": reason or error,
+                "planned": automatic_intake_plan(run, redaction=redaction),
+            }
+        return {"unavailable": True}
+    if not isinstance(automatic, dict):
+        return {"unavailable": True}
+    try:
+        report = parse_report(
+            report,
+            source_digest=source_digest,
+            plan_digest=automatic.get("plan_digest"),
+        )
+    except Rejected:
+        return {"unavailable": True}
+    safe, error = redaction.present(report, run=run)
+    if safe is None:
+        return {"unavailable": True, "reason": error}
+    safe["purpose_label"] = label
+    safe["independent_required"] = purpose == "builder" and report["state"] == "passed"
+    for check in safe.get("checks", ()):
+        check["command"] = join(check.get("argv", ()))
+        for evidence in check.get("evidence", ()):
+            evidence["counts"] = [
+                (label, evidence[key])
+                for key, label in AUTOMATIC_METRICS
+                if key in evidence
+            ]
+            if "required_entries" in evidence:
+                evidence["counts"].append(
+                    ("Required entries", len(evidence["required_entries"]))
+                )
+    return safe
+
+
 def present_evidence(entry, *, redaction):
     safe = copy(entry)
-    data, error = redaction.present([entry.kind, entry.payload], run=entry.run)
+    payload = entry.payload
+    dedicated_details = {
+        "native_validation": {"automatic_checks", "automatic_blocker"},
+        "native_workspace": {"missing_automatic_inputs"},
+    }.get(entry.kind)
+    if dedicated_details and isinstance(payload, dict):
+        payload = {
+            key: value for key, value in payload.items() if key not in dedicated_details
+        }
+    data, error = redaction.present([entry.kind, payload], run=entry.run)
     safe.kind = data[0] if data is not None else "Content unavailable"
     safe.payload = data[1] if data is not None else error
     return safe

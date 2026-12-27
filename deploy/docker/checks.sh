@@ -255,6 +255,10 @@ VIBERR_WORKER_IMAGE_ID=$(docker image inspect "$VIBERR_WORKER_IMAGE" --format '{
 export VIBERR_RUNNER_IMAGE_ID VIBERR_WORKER_IMAGE_ID
 recipe=$scratch/source
 cd "$recipe"
+if [[ $mode == full || $mode == unit || $mode == boundary || $mode == candidate ]]; then
+  stage='worker subprocess tests (automatic-subprocess-tests.log)'
+  docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --security-opt no-new-privileges:true --user 0:0 --memory 512m --memory-swap 512m --pids-limit 64 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,exec,size=64m -e VIBERR_TEST_AUTOMATIC_SUBPROCESS=1 --entrypoint python "$VIBERR_WORKER_IMAGE" -I -m unittest -v viberr_executor.test_automatic_evidence.AutomaticSubprocessTests > "$output/automatic-subprocess-tests.log" 2>&1
+fi
 stage='Compose audit and startup (compose-audit.log, start.log)'
 check_worker_memory default "$((8 * 1024**3))"
 VIBERR_WORKER_MEMORY_LIMIT=32g check_worker_memory override "$((32 * 1024**3))"

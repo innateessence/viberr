@@ -790,6 +790,7 @@ def passing_workspace_validation(run, ctx, workspace_id, workspace):
     if (
         passed is None
         or passed.payload["state"] != "passed"
+        or not contract.independent_validation(passed.payload)
         or passed.payload["tree_sha"] != workspace["workspace"]["tree_sha"]
         or passed.payload["source_digest"] != workspace["source_digest"]
     ):
@@ -806,6 +807,17 @@ def passing_workspace_validation(run, ctx, workspace_id, workspace):
             "Passing validation differs from the inspected workspace/context."
         )
     validation_profile_binding(run, passed.payload, workspace, ctx)
+    if contract.profile_from_reference(ctx.document["validation_profile"]).is_automatic:
+        if passed.payload.get("purpose") != "independent":
+            raise RunConflict("Independent Automatic validation must pass.")
+        latest = run.evidence.filter(kind="native_workspace").last()
+        if latest is None or str(latest.operation_id) != workspace_id:
+            raise RunConflict(
+                "Automatic validation must pass for the current candidate."
+            )
+        contract.validate_intent(intent)
+        contract.validate_native_artifact("native_validation", passed.payload)
+        validate_validation_binding(run, passed.payload)
     return passed.payload
 
 
@@ -901,6 +913,8 @@ def failed_local_validation(run, workspace_id, attempt):
 
 
 def validation_profile_binding(run, value, workspace, ctx):
+    if workspace.get("missing_automatic_inputs"):
+        raise RunConflict("Restore the missing verification inputs before validation.")
     selected = contract.profile_from_reference(value["profile"])
     parent = contract.profile_from_reference(ctx.document["validation_profile"])
     if (
@@ -913,6 +927,13 @@ def validation_profile_binding(run, value, workspace, ctx):
             "Validation image does not bind the committed candidate requirements."
         )
     proof = value.get("provenance")
+    if parent.is_automatic:
+        if selected.digest != parent.digest or proof is not None:
+            raise RunConflict(
+                "Automatic validation must use the frozen worker profiles."
+            )
+        validate_automatic_binding(run, value, workspace, ctx)
+        return None
     if selected.digest == parent.digest:
         if proof is not None:
             raise RunConflict(
@@ -947,6 +968,103 @@ def validation_profile_binding(run, value, workspace, ctx):
             "Derived validation provenance differs from its owned source/runtime."
         )
     return proof["build_id"]
+
+
+def validate_automatic_binding(run, value, workspace, ctx):
+    from viberr_runner.automatic import baseline_digest
+    from viberr_runner.native_automatic import automatic_binding
+
+    from .factory_native import automatic_baseline
+
+    candidate = workspace["workspace"]
+    binding = automatic_binding(value.get("automatic"), candidate["tree_sha"])
+    proposal = automatic_baseline(run, ctx)
+    expected = {
+        "commit_sha": candidate["commit_sha"],
+        "baseline_digest": baseline_digest(proposal),
+        "checks_digest": contract.digest(proposal["checks"]),
+        "input_paths_digest": contract.digest(
+            sorted(entry["path"] for entry in proposal["inputs"])
+        ),
+    }
+    if (
+        any(binding[key] != entry for key, entry in expected.items())
+        or binding["execution_identity"]["binding_digest"]
+        != ctx.document["runtime_binding_digest"]
+    ):
+        raise RunConflict(
+            "Automatic validation differs from its accepted baseline, committed candidate or worker."
+        )
+    report = value.get("automatic_checks")
+    if report is None:
+        return
+    checks = report["checks"]
+    required = proposal["checks"]
+    if len(checks) > len(required) or (
+        report["state"] == "passed" and len(checks) != len(required)
+    ):
+        raise RunConflict("Automatic evidence must cover the accepted baseline checks.")
+    for actual, expected_check in zip(checks, required):
+        if any(actual[key] != expected_check[key] for key in ("cwd", "argv")):
+            raise RunConflict("Automatic evidence changed an accepted command.")
+        outputs, expected_outputs = actual["evidence"], expected_check["evidence"]
+        if len(outputs) > len(expected_outputs) or (
+            actual["state"] == "passed" and len(outputs) != len(expected_outputs)
+        ):
+            raise RunConflict(
+                "Automatic evidence is missing an accepted command output."
+            )
+        for output, required_output in zip(outputs, expected_outputs):
+            if any(
+                output.get(key) != required_output.get(key)
+                for key in ("kind", "path", "required_entries")
+            ):
+                raise RunConflict(
+                    "Automatic evidence changed an accepted command output."
+                )
+
+
+def validate_automatic_dispatch(run, value):
+    data = value["data"]
+    purpose = data.get("purpose")
+    latest = run.evidence.filter(kind="native_workspace").last()
+    if latest is None or str(latest.operation_id) != data["workspace_id"]:
+        raise RunConflict("Automatic validation must inspect the current candidate.")
+    prior = run.evidence.filter(
+        kind="native_intent",
+        payload__kind="validation",
+        payload__data__workspace_id=data["workspace_id"],
+    ).last()
+    if run.configuration_snapshot.get("followup"):
+        if purpose != "independent" or prior is not None:
+            raise RunConflict("Follow-up permits one independent validation.")
+        return
+    if purpose == "builder":
+        if prior is not None:
+            raise RunConflict("Reconcile the registered Automatic builder checks.")
+        return
+    if purpose != "independent" or prior is None:
+        raise RunConflict(
+            "Independent Automatic validation requires passing builder checks."
+        )
+    previous = prior.payload
+    result = run.evidence.filter(
+        kind="native_validation", payload__intent_id=str(prior.operation_id)
+    ).last()
+    if (
+        result is None
+        or result.payload["state"] != "passed"
+        or result.payload.get("purpose") != "builder"
+        or previous["data"].get("purpose") != "builder"
+        or previous["attempt"] != value["attempt"]
+        or any(previous[key] != value[key] for key in ("context_id", "context_digest"))
+        or any(
+            previous["data"][key] != data[key] for key in ("automatic", "source_digest")
+        )
+    ):
+        raise RunConflict(
+            "Independent Automatic validation requires the same passing builder checkpoint."
+        )
 
 
 def validate_intent_binding(run, value, operation_id=None):
@@ -1054,7 +1172,12 @@ def validate_intent_binding(run, value, operation_id=None):
                     "Native repair must use the preceding inspected workspace."
                 )
             expected_source = previous["source_digest"]
-            if run.evidence.filter(kind="native_delivery").exists():
+            if (
+                contract.profile_from_reference(
+                    ctx.document["validation_profile"]
+                ).is_automatic
+                or run.evidence.filter(kind="native_delivery").exists()
+            ):
                 published = run.evidence.filter(
                     kind="native_delivery", payload__workspace_id=data["workspace_id"]
                 ).exists()
@@ -1062,7 +1185,9 @@ def validate_intent_binding(run, value, operation_id=None):
                     raise RunConflict(
                         "Published work requires an explicit new attempt."
                     )
-                if not published and not failed_local_validation(
+                if not previous.get(
+                    "missing_automatic_inputs"
+                ) and not failed_local_validation(
                     run, data["workspace_id"], previous["attempt"]
                 ):
                     raise RunConflict(
@@ -1099,6 +1224,11 @@ def validate_intent_binding(run, value, operation_id=None):
                 )
             ready_build = validation_profile_binding(run, data, workspace, ctx)
             profile = contract.profile_from_reference(data["profile"])
+            if profile.is_automatic:
+                from viberr_runner.native_automatic import authorize_automatic_profiles
+
+                authorize_automatic_profiles(policy, profile.executor_profiles())
+                validate_automatic_dispatch(run, value)
             for operation, fixed in zip(
                 data["operations"], profile.executor_profiles()
             ):
@@ -1255,6 +1385,29 @@ def validate_workspace_binding(run, value):
         raise RunConflict("Native workspace differs from the verified agent export.")
     check_workspace(run, value["workspace"], ctx)
     profile = contract.profile_from_reference(ctx.document["validation_profile"])
+    missing_inputs = value.get("missing_automatic_inputs")
+    if missing_inputs:
+        from viberr_runner.automatic import verification_inputs
+        from .factory_native import automatic_baseline
+
+        if (
+            not profile.is_automatic
+            or run.configuration_snapshot.get("followup")
+            or not set(missing_inputs)
+            <= verification_inputs(automatic_baseline(run, ctx))
+        ):
+            raise RunConflict(
+                "Missing inputs are outside the accepted Automatic verification files."
+            )
+    if (
+        profile.is_automatic
+        and run.evidence.filter(
+            kind="native_workspace", payload__agent_intent_id=value["agent_intent_id"]
+        ).exists()
+    ):
+        raise RunConflict(
+            "Reconcile the inspected workspace for this Automatic builder export."
+        )
     if (
         not profile.requires_dependencies
         and value["requirements_digest"] != profile.dependency_digest
@@ -1279,8 +1432,16 @@ def validate_validation_binding(run, value):
     if intent["kind"] != "validation":
         raise RunConflict("Validation result does not reference a validation intent.")
     data = intent["data"]
-    for key in ("run_id", "tree_sha", "source_digest", "profile", "provenance"):
-        if value[key] != data[key]:
+    for key in (
+        "run_id",
+        "tree_sha",
+        "source_digest",
+        "profile",
+        "provenance",
+        "automatic",
+        "purpose",
+    ):
+        if value.get(key) != data.get(key):
             raise RunConflict("Validation result differs from its immutable intent.")
     ctx = context(run, intent["context_id"], intent["context_digest"])
     workspace = workspace_fact(run, data["workspace_id"], ctx).payload
@@ -1499,6 +1660,13 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
         authorize_fork(run, document)
         validate_workspace_binding(run, value)
     elif kind == "native_validation":
+        if (
+            value.get("purpose")
+            and run.evidence.filter(
+                kind="native_validation", payload__intent_id=value["intent_id"]
+            ).exists()
+        ):
+            raise RunConflict("Reconcile the recorded Automatic validation result.")
         validate_validation_binding(run, value)
     elif kind == "native_private_fix":
         from .private_fix_evidence import bind_private_fix
