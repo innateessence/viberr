@@ -22,6 +22,11 @@ coordinated pins together.
 The **Four-container checks** workflow starts with **Check Python locks**.
 Inspect its build output for dependency conflicts before retrying any job.
 Reproduce it with `docker build --progress=plain --target tools-wheels .`.
+For tool upgrades, check both the repository and worker configurations. Keep
+the Ruff rule selection aligned in `pyproject.toml` and
+`viberr_executor/validation_ruff.toml`. Review formatter changes with the
+proposed Black release before merging a major upgrade.
+
 Require
 **Run test.sh**, **Validate candidate**, **Qualify OCI executor**, and
 **Check native Codex image** on the exact proposed revision before human approval
