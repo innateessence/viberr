@@ -119,7 +119,7 @@ class QualificationTargetHTTPTests(unittest.TestCase):
 
 
 class QualificationTargetCLITests(unittest.TestCase):
-    def invoke(self, action, raw_targets):
+    def invoke(self, action, raw_targets, origin=""):
         client = Mock()
         client.request.return_value = {"received": True}
         with (
@@ -129,22 +129,33 @@ class QualificationTargetCLITests(unittest.TestCase):
                 "viberr_executor.compact_worker.read_control_token",
                 return_value="x" * 48,
             ),
-            patch("viberr_executor.compact_worker.Client", return_value=client),
+            patch(
+                "viberr_executor.compact_worker.Client", return_value=client
+            ) as create,
             patch.dict(
                 "os.environ",
                 {
                     "VIBERR_QUALIFICATION_TARGETS": raw_targets,
+                    "VIBERR_EXECUTOR_URL": origin,
                     "VIBERR_EXECUTOR_TOKEN_FILE": "/tmp/qualification-test-token",
                 },
             ),
             patch("sys.stdout", new_callable=io.StringIO),
         ):
             main()
+        expected = origin if action == "qualify" and origin else "http://127.0.0.1:8791"
+        self.assertEqual(create.call_args.args[0], expected)
         return client
 
     def test_qualify_cli_sends_the_inspected_target_map(self):
         client = self.invoke("qualify", json.dumps(TARGETS))
         client.request.assert_called_once_with("/v4/qualify", {"targets": TARGETS})
+
+    def test_runner_qualifies_only_the_registered_worker(self):
+        client = self.invoke("qualify", json.dumps(TARGETS), "http://worker:8791")
+        client.request.assert_called_once_with("/v4/qualify", {"targets": TARGETS})
+        with self.assertRaises(Rejected):
+            self.invoke("qualify", json.dumps(TARGETS), "http://other:8791")
 
     def test_qualify_cli_rejects_missing_targets(self):
         with self.assertRaises(Rejected):

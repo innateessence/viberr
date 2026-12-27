@@ -42,7 +42,7 @@ class DistributionArtifactTests(unittest.TestCase):
         )
         return next(wheels.glob("*.whl"))
 
-    def run_command(self, arguments, directory):
+    def run_command(self, arguments, directory, *, timeout=120):
         environment = dict(os.environ)
         environment.pop("PYTHONPATH", None)
         result = subprocess.run(
@@ -51,7 +51,7 @@ class DistributionArtifactTests(unittest.TestCase):
             env=environment,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=timeout,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
@@ -151,7 +151,9 @@ result = runtime_diagnostics(default_execution_policy())
 assert result['runtime_ready'] is False and 'viberr-executor' in result['reason']
 """
         self.run_command([str(executable), "-I", "-c", missing], root)
-        self.run_command([str(executable), "-I", "-m", "viberr_runner.verify"], root)
+        # Each invocation runs the entire installed portable suite, including Git acceptance.
+        verify = [str(executable), "-I", "-m", "viberr_runner.verify"]
+        self.run_command(verify, root, timeout=300)
         wheel = self.executor_wheel(root)
         self.run_command(
             [
@@ -179,9 +181,7 @@ assert 'Set VIBERR_EXECUTOR_URL and VIBERR_EXECUTOR_TOKEN_FILE' in result['reaso
 assert 'django' not in sys.modules
 """
         self.run_command([str(executable), "-I", "-c", configured], root)
-        self.run_command(
-            [str(executable), "-I", "-m", "viberr_runner.verify", "--parallel"], root
-        )
+        self.run_command([*verify, "--parallel"], root, timeout=300)
 
     def test_executor_sdist_installs_client_and_required_resources(self):
         with tempfile.TemporaryDirectory() as temporary:

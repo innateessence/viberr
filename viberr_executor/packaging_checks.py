@@ -52,8 +52,8 @@ def main():
     commands, wheels = [], {}
     original = module.DistributionArtifactTests.run_command
 
-    def recorded_command(case, arguments, directory):
-        output = original(case, arguments, directory)
+    def recorded_command(case, arguments, directory, **options):
+        output = original(case, arguments, directory, **options)
         arguments = list(map(str, arguments))
         commands.append(
             {

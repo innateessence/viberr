@@ -18,7 +18,14 @@ while (($#)); do
     *) break ;;
   esac
 done
-case "$mode" in full|unit|boundary|candidate|operations) ;; *) echo 'Choose full, unit, boundary, candidate, or operations.' >&2; exit 2 ;; esac
+case "$mode" in full|unit|integration|boundary|candidate|operations) ;; *) echo 'Choose full, unit, integration, boundary, candidate, or operations.' >&2; exit 2 ;; esac
+# CI runs the unit suite in its own required job on the same SHA.
+run_unit=false
+if [[ $mode == full || $mode == unit ]]; then run_unit=true; fi
+if [[ $mode == integration ]]; then
+  [[ -n $candidate && -n $commit ]] || { echo 'Integration checks require an exact candidate.' >&2; exit 2; }
+  mode=full
+fi
 [[ -z $candidate || -n $commit ]] || { echo 'Exact candidate input requires --commit.' >&2; exit 2; }
 project=${VIBERR_CHECK_PROJECT:-viberr-check-${GITHUB_RUN_ID:-local}-${RANDOM}-${RANDOM}}
 [[ $project =~ ^viberr-check-[a-z0-9-]+$ && ${#project} -le 50 ]] || { echo 'Choose a disposable viberr-check-* project of at most 50 characters.' >&2; exit 2; }
@@ -116,7 +123,8 @@ if set(targets) != set(networks) or len(projects) != 1:
 print(json.dumps(targets,sort_keys=True))
 ') || { status=$?; printf 'Qualification stage=inspect-targets status=%s\n' "$status" >&2; return "$status"; }
   printf 'Qualification stage=qualify-cli orchestrator=%s\n' "$orchestrate" >&2
-  "$orchestrate" exec -T -e "VIBERR_QUALIFICATION_TARGETS=$targets" worker python -I -m viberr_executor.compact_worker qualify || status=$?
+  # The memory probe deliberately exhausts the worker cgroup. Keep its caller outside it.
+  "$orchestrate" exec -T -e "VIBERR_QUALIFICATION_TARGETS=$targets" runner python -I -m viberr_executor.compact_worker qualify || status=$?
   printf 'Qualification stage=qualify-cli status=%s\n' "$status" >&2
   return "$status"
 }
@@ -149,6 +157,7 @@ cleanup() {
   local result=$original_status cleanup_status=0
   trap - EXIT
   if ((original_status != 0)); then
+    echo "Docker checks failed during ${stage:-setup} (exit $original_status). See the Docker evidence artifact." >&2
     failure_state compose > "$output/failure-compose-state.jsonl" 2> "$output/failure-compose-state.log" || true
     failure_state restored > "$output/failure-restored-state.jsonl" 2> "$output/failure-restored-state.log" || true
   fi
@@ -179,7 +188,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "Building disposable four-container checks for $project"
+stage='tools build (tools-build.log)'
 docker build --target tools --tag "$VIBERR_TOOLS_IMAGE" . > "$output/tools-build.log" 2>&1
+stage='candidate export (source.json)'
 source_image=$project-source:checks
 if [[ -n $candidate ]]; then
   candidate=$(realpath "$candidate")
@@ -212,6 +223,7 @@ mkdir "$scratch/source"
 tar -xf "$scratch/source.tar" -C "$scratch/source"
 # Runtime, tooling and recipes all come from the exported candidate.
 for target in tools application runner worker-base; do
+  stage="$target build ($target-build.log)"
   image=$VIBERR_APP_IMAGE
   if [[ $target == tools ]]; then image=$VIBERR_TOOLS_IMAGE; fi
   if [[ $target == runner ]]; then image=$VIBERR_RUNNER_IMAGE; fi
@@ -219,6 +231,7 @@ for target in tools application runner worker-base; do
   docker build --file "$scratch/source/Dockerfile" --target "$target" --tag "$image" "$scratch/source" > "$output/$target-build.log" 2>&1
 done
 VIBERR_WORKER_BASE_IMAGE_ID=$(docker image inspect "$VIBERR_WORKER_BASE_IMAGE" --format '{{.Id}}')
+stage='worker build (worker-build.log)'
 export VIBERR_WORKER_BASE_IMAGE_ID
 docker build --file "$scratch/source/viberr_executor/Worker.Dockerfile" --build-arg "RUNTIME_IMAGE=$VIBERR_WORKER_BASE_IMAGE" --build-arg "RUNTIME_IMAGE_ID=$VIBERR_WORKER_BASE_IMAGE_ID" --tag "$VIBERR_WORKER_IMAGE" "$scratch/source" > "$output/worker-build.log" 2>&1
 worker_base_after=$(docker image inspect "$VIBERR_WORKER_BASE_IMAGE" --format '{{.Id}}') || exit $?
@@ -228,6 +241,7 @@ VIBERR_WORKER_IMAGE_ID=$(docker image inspect "$VIBERR_WORKER_IMAGE" --format '{
 export VIBERR_RUNNER_IMAGE_ID VIBERR_WORKER_IMAGE_ID
 recipe=$scratch/source
 cd "$recipe"
+stage='Compose audit and startup (compose-audit.log, start.log)'
 check_worker_memory default "$((8 * 1024**3))"
 VIBERR_WORKER_MEMORY_LIMIT=32g check_worker_memory override "$((32 * 1024**3))"
 if VIBERR_WORKER_MEMORY_LIMIT='' audit_compose > "$output/worker-memory-empty-compose.log" 2>&1; then
@@ -247,17 +261,21 @@ mapfile -t ids <<< "$id_listing"
 docker inspect "${ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -m deploy.docker.audit --inspect > "$output/runtime-inspection.json"
 docker stats --no-stream --no-trunc --format '{{json .}}' "${ids[@]}" > "$output/idle-resources.jsonl"
 observe_phase startup
-if [[ $mode == full || $mode == unit ]]; then
+if [[ $run_unit == true ]]; then
+  stage='Django checks (application-tests.log)'
   docker run --rm --network "${project}_database" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 2g --pids-limit 128 --cpus 2 --tmpfs /tmp:rw,nosuid,nodev,exec,size=2048m --volume "${project}_application-secrets:/run/viberr/application:ro" --volume "${project}_database-secrets:/run/viberr/database:ro" -e DJANGO_DEBUG=True -e VIBERR_POSTGRES_HOST=postgres -e "VIBERR_POSTGRES_DB=$VIBERR_POSTGRES_DB" -e "VIBERR_POSTGRES_USER=$VIBERR_POSTGRES_USER" --entrypoint sh "$VIBERR_TOOLS_IMAGE" -c 'cp -R /app /tmp/test-source && cd /tmp/test-source && if [ "$#" -gt 0 ]; then set -- "$@" deploy.docker; fi; python -m deploy.docker.entrypoint python manage.py test "$@" --noinput && python -m deploy.docker.entrypoint python manage.py makemigrations --check --dry-run && python -m deploy.docker.entrypoint python manage.py check' sh "$@" > "$output/application-tests.log" 2>&1
+  stage='lint, typing and portable tests (tools-tests.log)'
   docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 2g --pids-limit 128 --cpus 2 --tmpfs /tmp:rw,nosuid,nodev,exec,size=2048m --entrypoint sh "$VIBERR_TOOLS_IMAGE" -c 'black --check . && ruff check . && mypy . --config-file mypy.ini && shellcheck test.sh run.sh deploy/docker/*.sh && actionlint -config-file .github/actionlint.yaml .github/workflows/*.yml && python -m unittest discover -s viberr_executor -t . && cp -R /app /tmp/portable-source && cd /tmp/portable-source && python -m viberr_runner.verify' > "$output/tools-tests.log" 2>&1
 fi
 if [[ $mode == full || $mode == unit || $mode == candidate ]]; then
+  stage='distribution packaging (packaging.log)'
   package_image=$project-packaging:checks
   docker build --file "$recipe/deploy/docker/Packaging.Dockerfile" --build-arg "SOURCE_IMAGE=$source_image" --build-arg "WORKER_IMAGE=$VIBERR_WORKER_IMAGE" --build-arg "TOOLS_IMAGE=$VIBERR_TOOLS_IMAGE" --tag "$package_image" "$recipe" > "$output/packaging-build.log" 2>&1
   package_id=$(docker image inspect "$package_image" --format '{{.Id}}')
   docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --security-opt no-new-privileges:true --memory 2g --memory-swap 2g --pids-limit 128 --cpus 2 --tmpfs /work:rw,nosuid,nodev,exec,size=1024m,uid=1000,gid=1000,mode=0700 --tmpfs /home/task:rw,nosuid,nodev,exec,size=32m,uid=1000,gid=1000,mode=0700 --tmpfs /tmp:rw,nosuid,nodev,exec,size=128m --tmpfs /input:rw,nosuid,nodev,noexec,size=40m,mode=0711 --tmpfs /secrets:rw,nosuid,nodev,noexec,size=64k,mode=0711 --tmpfs /control:rw,nosuid,nodev,noexec,size=128m,mode=0700 --tmpfs /opt/candidate:rw,nosuid,nodev,exec,size=4m,mode=0755 -e "VIBERR_CHECK_IMAGE_ID=$package_id" -e "VIBERR_CHECK_COMMIT=$commit" -e "VIBERR_CHECK_BASE=$base" -e "VIBERR_CHECK_INTRODUCTION=$introduction" "$package_image" > "$output/packaging.log" 2>&1
 fi
 if [[ $mode == full || $mode == boundary || $mode == candidate || $mode == operations ]]; then
+  stage='worker restart and qualification (qualification-stages.log, restart.log)'
   compose exec -T worker python -I -m viberr_executor.compact_worker restart-witness > "$output/restart-witness.json" 2>&1
   compose kill -s SIGKILL worker > "$output/restart.log" 2>&1
   start_runtime >> "$output/restart.log" 2>&1
@@ -269,6 +287,7 @@ if [[ $mode == full || $mode == boundary || $mode == candidate || $mode == opera
   qualify_worker > "$output/requalified.json" 2>> "$output/qualification-stages.log"
   compose exec -T worker python -I -m viberr_executor.compact_worker qualify-roles > "$output/role-qualification.json" 2>&1
   observe_phase boundary
+  stage='dependency validation and runner restart (dependency-smoke.json, runner-restart.log)'
   compose exec -T worker python -I < deploy/docker/stdlib_validation_smoke.py > "$output/stdlib-validation-smoke.json" 2>&1
   compose exec -T worker python -I < deploy/docker/dependency_smoke.py > "$output/dependency-smoke.json" 2>&1
   worker_container=$(compose ps -q worker) || exit $?
@@ -284,6 +303,7 @@ if [[ $mode == full || $mode == boundary || $mode == candidate || $mode == opera
   compose exec -T -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - < deploy/docker/controller_witness.py > "$output/controller-after.json" 2>&1
 fi
 if [[ $mode == full || $mode == candidate ]]; then
+  stage='candidate checks (candidate.log and candidate/ logs)'
   binding_listing=$(docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -c 'import json,sys; v=json.load(sys.stdin); print(v["commit_sha"]); print(v["tree_sha"]); print(v["source_digest"])' < "$output/source.json") || exit $?
   mapfile -t binding <<< "$binding_listing"
   candidate_result=0
@@ -292,6 +312,7 @@ if [[ $mode == full || $mode == candidate ]]; then
   docker cp "$container:/control/candidate-check" "$output/candidate" > "$output/candidate-export.log" 2>&1
   ((candidate_result == 0)) || exit "$candidate_result"
   observe_phase candidate
+  stage='candidate browser (candidate-browser.log)'
   browser_result=0
   compose exec -T worker python -I -m viberr_executor.compact_browser_qualify --commit "${binding[0]}" --tree "${binding[1]}" --source-digest "${binding[2]}" < "$scratch/source.tar" > "$output/candidate-browser.log" 2>&1 || browser_result=$?
   docker cp "$container:/control/candidate-browser" "$output/candidate-browser" > "$output/candidate-browser-export.log" 2>&1
@@ -301,6 +322,7 @@ if [[ $mode == full || $mode == candidate ]]; then
   docker cp "$container:/control/engineering-proofs" "$output/engineering-proofs" > "$output/proof-copy.log" 2>&1
 fi
 if [[ $mode == full || $mode == operations ]]; then
+  stage='browser acceptance (browser-build.log, browser.log)'
   if [[ -n $commit ]]; then
     docker build --file deploy/docker/Browser.Dockerfile --tag "$VIBERR_BROWSER_IMAGE" . > "$output/browser-build.log" 2>&1
     application_image=$(docker image inspect "$VIBERR_APP_IMAGE" --format '{{.Id}}')
@@ -309,6 +331,7 @@ if [[ $mode == full || $mode == operations ]]; then
     export VIBERR_BROWSER_SOURCE_BINDING
   fi
   VIBERR_DISPOSABLE_ACCEPTANCE=1 bash deploy/docker/operations.sh browser > "$output/browser.log" 2>&1
+  stage='backup and recovery (backup.log and restore logs)'
   compose exec -T -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - seed-state < deploy/docker/restore_check.py > "$output/recovery-private-seed.json" 2>&1
   compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 app python -m deploy.docker.entrypoint python -m deploy.docker.recovery_fixture seed > "$output/recovery-seed.json" 2>&1
   compose exec -T --user 10001:10001 runner python -I -m viberr_runner.drain on > "$output/drain-request.json" 2>&1
@@ -328,6 +351,7 @@ if [[ $mode == full || $mode == operations ]]; then
   restored exec -T worker python -I -m viberr_executor.compact_worker restart-witness > "$output/restored-restart-witness.json" 2>&1
   restored kill -s SIGKILL worker > "$output/restored-restart.log" 2>&1
   start_runtime restored >> "$output/restored-restart.log" 2>&1
+  stage='restored worker qualification (qualification-stages.log)'
   qualify_worker restored > "$output/restored-qualification.json" 2>> "$output/qualification-stages.log"
   restored exec -T worker python -I -m viberr_executor.compact_worker qualify-roles > "$output/restored-role-qualification.json" 2>&1
   restored exec -T -e VIBERR_DISPOSABLE_ACCEPTANCE=1 worker python -I - "$backup_id" --worker < deploy/docker/restore_check.py > "$output/restored-worker-authority.json" 2>&1
@@ -335,6 +359,7 @@ if [[ $mode == full || $mode == operations ]]; then
   restored exec -T worker python -I -c 'import json,os; from pathlib import Path; from viberr_executor.client import Client; c=Client("http://127.0.0.1:8791",Path(os.environ["VIBERR_EXECUTOR_TOKEN_FILE"]).read_text().strip()); print(json.dumps(c.request("/v4/qualification"),sort_keys=True))' > "$output/restored-boundary.json"
 fi
 if [[ $mode == full && -n $commit ]]; then
+  stage='engineering report (engineering-report-validation.log)'
   report_image=$project-reports:checks
   docker build --file "$recipe/deploy/docker/Reports.Dockerfile" --build-arg "TOOLS_IMAGE=$VIBERR_TOOLS_IMAGE" --tag "$report_image" "$output" > "$scratch/reports-build.log" 2>&1
   mv "$scratch/reports-build.log" "$output/reports-build.log"
