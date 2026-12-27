@@ -22,6 +22,7 @@ CHECK_IDS = (
 TASK_ARGV = (
     "/usr/local/bin/python3.12",
     "-I",
+    "-B",
     "-m",
     "viberr_executor.validation_task",
 )
@@ -39,6 +40,10 @@ BUILD_ARGV = (
     "viberr_executor.dependency_task",
 )
 PACKAGE_HOSTS = ("pypi.org", "files.pythonhosted.org")
+
+
+def uses_validation_copy(argv: tuple[str, ...]) -> bool:
+    return argv == STDLIB_ARGV or (argv[:-1] == TASK_ARGV and argv[-1] in CHECK_IDS)
 
 
 def recipe_digest(profile_id: str = PROFILE_ID) -> str:

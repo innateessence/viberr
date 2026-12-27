@@ -28,7 +28,14 @@ def clean_environment() -> dict[str, str]:
     }
 
 
-def git(arguments: list[str], cwd: Path | None = None, local: bool = False) -> str:
+def git(
+    arguments: list[str],
+    cwd: Path | None = None,
+    local: bool = False,
+    *,
+    input: bytes | None = None,
+    success_codes: tuple[int, ...] = (0,),
+) -> str:
     command = [
         "/usr/bin/git",
         "-c",
@@ -50,10 +57,11 @@ def git(arguments: list[str], cwd: Path | None = None, local: bool = False) -> s
         command + arguments,
         cwd=cwd,
         env=clean_environment(),
+        input=input,
         capture_output=True,
         timeout=120,
     )
-    if result.returncode:
+    if result.returncode not in success_codes:
         raise WorkspaceError(
             "Supervisor Git operation failed; repository content was not executed."
         )

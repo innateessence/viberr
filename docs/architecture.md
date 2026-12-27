@@ -63,6 +63,18 @@ persistent logins, production networks, trusted tools or worker control state.
 Only scoped phase mediation is reachable; direct network and metadata access are
 denied. Repository content and issue text cannot add permissions.
 
+The worker exposes editable source at `/work` and gives each operation separate
+dependency, build and validation directories on the same bounded tmpfs. It
+recreates task storage after process termination and on worker startup. The
+worker exports the source tree with its existing 32 MiB limit and rejects links
+and special files. The trusted runner stages the verified files and executable
+bits directly into Git. New source ignored by the base or candidate rules
+blocks the import. Tracked changes and their exact bytes remain visible to
+review. Each fixed command-line validation check runs in a disposable copy of
+the exact commit. The original source remains read-only. The worker verifies
+the original files and their executable bits in the copy after the check, so
+relative build outputs and subprocess caches stay outside the source export.
+
 Account login is explicit operator activity. The app binds browser login requests
 to one saved connection, version, browser session and the enrolled runner. The
 runner's existing internal mediation listener authenticates those requests with

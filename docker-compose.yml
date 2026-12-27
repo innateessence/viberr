@@ -133,7 +133,7 @@ services:
     memswap_limit: "${VIBERR_WORKER_MEMORY_LIMIT-8g}"
     cpus: 2
     tmpfs:
-      - "/work:rw,nosuid,nodev,exec,size=2048m,uid=1000,gid=1000,mode=0700"
+      - "/workspace:rw,nosuid,nodev,exec,size=2048m,mode=0711"
       - "/home/task:rw,nosuid,nodev,exec,size=32m,uid=1000,gid=1000,mode=0700"
       - "/tmp:rw,nosuid,nodev,exec,size=128m,mode=1777"
       - "/input:rw,nosuid,nodev,noexec,size=40m,mode=0711"

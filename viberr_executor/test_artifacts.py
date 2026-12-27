@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from .artifacts import pack, snapshot, unpack
+from .artifacts import extract, pack, require_original_files, snapshot, unpack
 from .contracts import Rejected
 
 
@@ -79,3 +79,15 @@ class ArchiveTests(unittest.TestCase):
             os.link(root / "first", root / "second")
             with self.assertRaises(Rejected):
                 snapshot(root)
+
+    def test_disposable_copy_permits_outputs_and_rejects_linked_original_parent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = pack({"src/file": (0o644, b"original")})
+            extract(source, root)
+            (root / "output").symlink_to("/unrelated")
+            require_original_files(root, source)
+            (root / "src").rename(root / "moved")
+            (root / "src").symlink_to(root / "moved", target_is_directory=True)
+            with self.assertRaises(Rejected):
+                require_original_files(root, source)

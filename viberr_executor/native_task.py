@@ -59,7 +59,8 @@ def codex_configuration(home, private_review):
         "skills.include_instructions": False,
         "web_search": "disabled",
     }
-    arguments = ["-c", 'projects={"/work"={trust_level="untrusted"}}']
+    project = json.dumps(str(Path("/work").resolve()))
+    arguments = ["-c", f'projects={{{project}={{trust_level="untrusted"}}}}']
     for key, value in overrides.items():
         arguments.extend(["-c", key + "=" + json.dumps(value, separators=(",", ":"))])
     disabled = (

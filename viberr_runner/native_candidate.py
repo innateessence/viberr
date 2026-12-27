@@ -39,9 +39,14 @@ def import_candidate(host):
         operation_id=operation,
         journal=host.journal,
         state=host.state,
+        source=result,
         expected_parent=followup["workspace"]["commit_sha"] if followup else None,
     )
     source = CandidateSource.from_git(workspace.checkout, commit)
+    if source.archive != result:
+        raise NativeFailure(
+            "Committed candidate differs from the verified source export."
+        )
     requirements_digest = candidate_dependency_digest(source, host.selected_profile)
     repository = host.native["repository"]
     frozen_repository = host.native["context"]["document"]["repository"]

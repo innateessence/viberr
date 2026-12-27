@@ -337,6 +337,24 @@ Task UID 1000 and candidate app UID 10003 can reach only scoped mediation ports
 The agent can access its own selected subscription credentials. See the
 [runtime contract](architecture.md).
 
+### Keep generated files out of source exports
+
+Run tools that accept output paths with `VIBERR_DEPENDENCY_DIR`,
+`VIBERR_BUILD_DIR` or `VIBERR_VALIDATION_DIR`, as appropriate. The fixed
+command-line validation checks run offline in disposable copies of the exact
+committed source. Tests can run a local build that writes files relative to
+its copy. The worker keeps `/work` read-only and fails validation if the copy
+loses an original file or changes its contents or executable mode.
+
+Make intended source edits in `/work`, including changes to lockfiles or
+executable modes. New files there must be visible under both the base and
+candidate Git ignore rules. An ignored addition rejects the candidate, and
+edits and deletions of tracked files remain visible. Keep generated files,
+local secret files and caches in disposable storage. Source archives retain
+their 32 MiB limit. Source and disposable paths share the workspace ceiling,
+and review tasks retain their smaller per-file limit. The worker discards
+task directories after success, failure, cancellation and restart.
+
 ### Change the worker memory ceiling
 
 `VIBERR_WORKER_MEMORY_LIMIT` sets the worker container memory ceiling. An unset

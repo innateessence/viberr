@@ -14,6 +14,7 @@ REQUIRED_BOUNDARY_CHECKS = {
     "direct-egress-denial",
     "descendant-termination",
     "cross-phase-reset",
+    "source-build-isolation",
     "pause-resume-deadline",
     "cancel-and-retry-reconciliation",
     "restart-reconciliation",

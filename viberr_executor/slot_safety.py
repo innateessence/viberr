@@ -31,7 +31,10 @@ def binding(runtime):
     limits = next(iter(runtime.profiles.values())).limits
     resources = resource_ceilings(limits)
     filesystem = os.statvfs(runtime.work)
-    if filesystem.f_blocks * filesystem.f_frsize != limits.workspace_mb * MIB:
+    if (
+        filesystem.f_blocks * filesystem.f_frsize != limits.workspace_mb * MIB
+        or runtime.work.stat().st_dev != runtime.scratch.stat().st_dev
+    ):
         raise RuntimeError("Workspace tmpfs capacity differs from the registered slot.")
     if not os.statvfs("/").f_flag & os.ST_RDONLY:
         raise RuntimeError("Worker image root must be read-only.")

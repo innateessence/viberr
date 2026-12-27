@@ -15,7 +15,13 @@ import time
 from datetime import datetime
 from uuid import uuid4
 
-from .artifacts import extract, result_manifest, snapshot, unpack
+from .artifacts import (
+    extract,
+    require_original_files,
+    result_manifest,
+    snapshot,
+    unpack,
+)
 from .contracts import (
     MAX_ARCHIVE,
     MAX_CONTEXT,
@@ -32,8 +38,9 @@ from .contracts import (
 )
 from .runtime import durable
 from .secret_material import contains_secret, protection_material, redact
-from .validation_profile import STDLIB_ARGV
+from .validation_profile import BUILD_ARGV, STDLIB_ARGV, uses_validation_copy
 from .worker import terminate_children
+from .worker_resources import MIB
 
 
 PROTOCOL_VERSION = 2
@@ -59,7 +66,8 @@ class SlotRuntime:
         directory,
         profiles,
         *,
-        work=Path("/work"),
+        work=Path("/workspace/source"),
+        scratch=Path("/workspace/scratch"),
         home=Path("/home/task"),
         inputs=Path("/input"),
         secrets=Path("/secrets"),
@@ -86,6 +94,7 @@ class SlotRuntime:
         self.instance = identifier(instance.read_text())
         self.boot = str(uuid4())
         self.work, self.home, self.inputs, self.secrets = work, home, inputs, secrets
+        self.scratch = scratch
         self.configure_network = configure_network or (lambda profile: [])
         self.database = database
         self.thread = None
@@ -136,8 +145,12 @@ class SlotRuntime:
 
     def reset(self):
         terminate_children()
+        self.work.mkdir(mode=0o700, exist_ok=True)
+        self.scratch.mkdir(mode=0o711, exist_ok=True)
+        self.scratch.chmod(0o711)
         for path in (
             self.work,
+            self.scratch,
             self.home,
             self.inputs,
             self.secrets,
@@ -160,6 +173,10 @@ class SlotRuntime:
         )
         for path in (self.work, self.home):
             path.chmod(0o700)
+            os.chown(path, 1000, 1000)
+        for name in ("dependencies", "build", "validation"):
+            path = self.scratch / name
+            path.mkdir(mode=0o700)
             os.chown(path, 1000, 1000)
         self.inputs.chmod(0o711)
         self.secrets.chmod(0o711)
@@ -428,7 +445,8 @@ class SlotRuntime:
             raise Rejected("This profile requires an isolated test database slot.")
         self.check_preparation(record)
         data = record["manifest"]
-        extract((self.artifacts / data["source_digest"]).read_bytes(), self.work)
+        source = (self.artifacts / data["source_digest"]).read_bytes()
+        extract(source, self.work)
         dependency = None
         if profile.phase == "validation" and profile.argv != STDLIB_ARGV:
             requirements = self.work / "requirements.txt"
@@ -441,15 +459,18 @@ class SlotRuntime:
                 dependency = self.dependency_artifacts.install(
                     data["run_id"], digest(requirements.read_bytes())
                 )
-        for parent, directories, names in os.walk(self.work):
-            for name in directories + names:
-                os.chown(Path(parent) / name, 1000, 1000)
+        trees = [self.work]
+        if uses_validation_copy(profile.argv):
+            disposable = self.scratch / "validation" / "source"
+            extract(source, disposable)
+            os.chown(disposable, 1000, 1000)
+            trees.append(disposable)
+        for tree in trees:
+            for parent, directories, names in os.walk(tree):
+                for name in directories + names:
+                    os.chown(Path(parent) / name, 1000, 1000)
         context = self.inputs / "context"
-        durable(
-            self.inputs / "source.tar",
-            (self.artifacts / data["source_digest"]).read_bytes(),
-            0o444,
-        )
+        durable(self.inputs / "source.tar", source, 0o444)
         context.write_bytes((self.artifacts / data["context_digest"]).read_bytes())
         context.chmod(0o444)
         self.prepare_source(profile, record)
@@ -466,8 +487,15 @@ class SlotRuntime:
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "VIBERR_CONTEXT": str(context),
             "VIBERR_PHASE": profile.phase,
+            "VIBERR_DEPENDENCY_DIR": str(self.scratch / "dependencies"),
+            "VIBERR_BUILD_DIR": str(self.scratch / "build"),
+            "VIBERR_VALIDATION_DIR": str(self.scratch / "validation"),
             "TMPDIR": "/tmp",
         }
+        if profile.phase == "setup":
+            environment["TMPDIR"] = environment["VIBERR_BUILD_DIR"]
+        elif profile.phase == "validation":
+            environment["TMPDIR"] = environment["VIBERR_VALIDATION_DIR"]
         if destinations:
             proxy = f"http://{destinations[0][0]}:{destinations[0][1]}"
             environment.update(
@@ -529,11 +557,30 @@ class SlotRuntime:
             if environment is None:
                 environment, secret = self.prepare_phase(operation_id, profile, record)
             protected = self.protected_material(secret, record)
+            from .compact_profiles import source_access
+
+            file_limit = MAX_ARCHIVE
+            editable_agent = (
+                profile.phase == "agent"
+                and source_access(profile.profile_id) == "read_write"
+            )
+            if (
+                editable_agent
+                or profile.phase == "setup"
+                or profile.argv == STDLIB_ARGV
+            ):
+                file_limit = profile.limits.workspace_mb * MIB
+            validation_copy = uses_validation_copy(profile.argv)
+            directory = (
+                self.scratch / "validation" / "source" if validation_copy else self.work
+            )
             command = [
                 "/usr/local/bin/python",
                 "-I",
                 "-m",
                 "viberr_executor.slot_child",
+                str(file_limit),
+                str(directory),
                 *profile.argv,
             ]
             with self.lock:
@@ -575,32 +622,12 @@ class SlotRuntime:
             result["exit_code"] = self.process.wait(timeout=10)
             terminate_children()
             result["terminated"] = True
-            from .validation_profile import BUILD_ARGV
-
-            if (
-                profile.phase == "setup"
-                and profile.argv == BUILD_ARGV
-                and result["exit_code"] == 0
-                and not self.cancel.is_set()
-                and not result["timed_out"]
-            ):
-                from .dependency_artifacts import capture, manifest
-
-                original = (
-                    self.artifacts / record["manifest"]["source_digest"]
-                ).read_bytes()
-                requirements = unpack(original)["requirements.txt"][1]
-                content = capture(self.work / ".viberr-dependencies", requirements)
-                durable(self.path(operation_id) / "dependencies.tar", content)
-                result["dependency_artifact"] = manifest(content)
-                for name in (".viberr-dependencies", ".viberr-build-tmp"):
-                    shutil.rmtree(self.work / name)
             if record.get("dependency_artifact"):
                 result["dependency_artifact"] = record["dependency_artifact"]
             if not self.cancel.is_set() and not result["timed_out"]:
                 protected = self.protected_material(secret, record)
                 self.finish_source(profile, record)
-                source = snapshot(self.work)
+                source = snapshot(self.work, exclude_git=False)
                 if contains_secret(source, protected):
                     raise Rejected(
                         "Candidate export contains selected credential material."
@@ -608,6 +635,24 @@ class SlotRuntime:
                 original = (
                     self.artifacts / record["manifest"]["source_digest"]
                 ).read_bytes()
+                dependency_build = (
+                    profile.phase == "setup" and profile.argv == BUILD_ARGV
+                )
+                if (
+                    profile.phase == "validation" or dependency_build
+                ) and source != original:
+                    raise Rejected(
+                        "Setup or validation modified its exact source input."
+                    )
+                if validation_copy:
+                    require_original_files(directory, original)
+                if dependency_build and result["exit_code"] == 0:
+                    from .dependency_artifacts import capture, manifest
+
+                    requirements = unpack(original)["requirements.txt"][1]
+                    content = capture(self.scratch / "dependencies", requirements)
+                    durable(self.path(operation_id) / "dependencies.tar", content)
+                    result["dependency_artifact"] = manifest(content)
                 result["artifact"] = result_manifest(original, source)
                 durable(self.path(operation_id) / "source.tar", source)
         except Exception:

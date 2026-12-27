@@ -42,7 +42,12 @@ from .server import Handler
 from .slot_http import SlotServer
 from .slot_network import configure
 from .slots import PreparationCancellation, SlotRuntime
-from .validation_profile import STDLIB_ARGV, STDLIB_PROFILE_ID, ValidationProfile
+from .validation_profile import (
+    STDLIB_ARGV,
+    STDLIB_PROFILE_ID,
+    ValidationProfile,
+    uses_validation_copy,
+)
 from .worker_resources import ceilings_match, worker_limits
 
 
@@ -404,7 +409,8 @@ class CompactWorkerRuntime(SlotRuntime):
 
     def prepare_source(self, profile, record):
         self.source_modes = {}
-        if source_access(profile.profile_id) != "read_only":
+        read_only = source_access(profile.profile_id) == "read_only"
+        if not (read_only or uses_validation_copy(profile.argv)):
             return
         for path in [self.work, *sorted(self.work.rglob("*"))]:
             if path.is_symlink():

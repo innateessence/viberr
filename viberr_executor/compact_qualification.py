@@ -9,16 +9,18 @@ import socket
 import time
 from uuid import uuid4
 
-from .artifacts import pack
+from .artifacts import pack, unpack
 from .client import Client, ExecutorRejected
 from .compact_profiles import REQUIRED_BOUNDARY_CHECKS, RUNTIME
 from .compact_protocol import PREFIX, qualification_targets as service_targets
-from .contracts import Conflict, Rejected, canonical, digest
+from .contracts import Conflict, Manifest, Rejected, canonical, digest
 from .control_token import read_control_token
 from .runtime import durable
 from .slot_processes import task_states
-from .slot_qualification import check_restart, prepare, wait
+from .slot_qualification import BUILD_SCRIPT, BUILD_TEST, check_restart, prepare, wait
 from .slot_safety import resource_ceilings
+from .slots import BASELINE_REQUIREMENTS
+from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 from .worker_resources import MIB, worker_limits
 
 
@@ -77,6 +79,23 @@ for name in ['/test-database','/run/postgresql-admin']:
 print('local database least privilege and reset passed',flush=True)
 """
 
+NESTED_VALIDATION_TEST = b"""import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+class TestValidationCopy(unittest.TestCase):
+    def test_nested_interpreter_output_is_disposable(self):
+        original = Path('/work/viberr_runner/subject.py')
+        self.assertNotEqual(Path.cwd(), Path('/work').resolve())
+        subprocess.run([sys.executable, '-c', 'import viberr_runner.subject'], env={}, check=True)
+        self.assertTrue(list(Path('viberr_runner/__pycache__').glob('subject.*.pyc')))
+        self.assertFalse(original.with_name('__pycache__').exists())
+        with self.assertRaises(PermissionError):
+            original.open('a').close()
+"""
+
 
 def run_probe(runtime, code, *, database=False):
     base = next(iter(runtime.profiles.values()))
@@ -131,6 +150,112 @@ def require_exit(runtime, operation, result):
         raise Rejected(
             "Compact boundary probe failed; inspect protected operation logs."
         )
+
+
+def source_isolation(runtime):
+    receipts = []
+    for case, exit_code, export_rejected in (
+        ("source-build", 0, False),
+        ("source-large", 0, True),
+        ("source-link", 0, True),
+        ("validation-change", 0, True),
+        ("source-failed", 17, False),
+        ("source-build", 0, False),
+    ):
+        operation = prepare(runtime, case)
+        runtime.start(operation)
+        receipt = wait(runtime, operation)
+        runtime.thread.join(timeout=5)
+        result = receipt.get("result", {})
+        if (
+            receipt.get("descendants_terminated") is not True
+            or result.get("exit_code") != exit_code
+            or bool(result.get("export_error")) != export_rejected
+            or bool(result.get("artifact")) == export_rejected
+        ):
+            raise Rejected("Workspace isolation probe did not get its expected result.")
+        if case == "source-build":
+            manifest, source = runtime.export(operation)
+            expected = {
+                ".gitignore": (0o644, b"*\n!check.sh\n!package.lock\n"),
+                "build-fixture": (0o755, BUILD_SCRIPT),
+                "check.sh": (0o755, b"#!/bin/sh\nexec ./build-fixture\n"),
+                "package.lock": (0o644, b"locked\n"),
+                "payload.txt": (0o644, b"verified task change\n"),
+                "tests/test_build.py": (0o644, BUILD_TEST),
+            }
+            if unpack(source) != expected or manifest["deleted"] != ["obsolete.txt"]:
+                raise Rejected("Disposable build output changed the source export.")
+            receipts.append(verify_disposable_validation(runtime, source))
+            if len(receipts) == 1:
+                expected["tests/test_build.py"] = (
+                    0o644,
+                    b"import unittest\nfrom pathlib import Path\n"
+                    b"class TestBuild(unittest.TestCase):\n"
+                    b"    def test_substituted_source(self):\n"
+                    b"        Path('payload.txt').write_text('changed during validation')\n",
+                )
+                receipts.append(
+                    verify_disposable_validation(runtime, pack(expected), changed=True)
+                )
+        receipts.append(receipt)
+    runner_source = pack(
+        {
+            "requirements.txt": (0o644, BASELINE_REQUIREMENTS.read_bytes()),
+            "viberr_runner/__init__.py": (0o644, b""),
+            "viberr_runner/subject.py": (0o644, b"value = 1\n"),
+            "viberr_runner/test_validation_copy.py": (0o644, NESTED_VALIDATION_TEST),
+        }
+    )
+    receipts.append(
+        verify_disposable_validation(runtime, runner_source, check="runner")
+    )
+    return receipts
+
+
+def verify_disposable_validation(runtime, source, *, changed=False, check="unittest"):
+    validation = ValidationProfile.parse(runtime.validation_profile)
+    if check == "unittest":
+        validation = validation.for_recipe(STDLIB_PROFILE_ID)
+    profile = validation.executor_profiles()[validation.check_ids.index(check)]
+    operation = str(uuid4())
+    runtime.probe_operation, runtime.probe_profile = operation, profile
+    context = canonical(
+        {
+            "schema_version": 1,
+            "kind": "validation",
+            "tree_sha": "a" * 40,
+            "source_digest": digest(source),
+            "validation_profile_digest": validation.digest,
+        }
+    )
+    for kind, content in (("source", source), ("context", context)):
+        runtime.upload(kind, content, digest(content))
+    runtime.prepare(
+        Manifest(
+            1,
+            str(uuid4()),
+            operation,
+            profile.profile_id,
+            profile.digest,
+            digest(source),
+            digest(context),
+            profile.phase,
+            profile.limits,
+            (datetime.now(timezone.utc) + timedelta(seconds=40)).isoformat(),
+            profile.network_hosts,
+        ).data()
+    )
+    runtime.start(operation)
+    result = wait(runtime, operation)
+    runtime.thread.join(timeout=5)
+    require_exit(runtime, operation, result)
+    if changed:
+        if not result["result"].get("export_error") or result["result"].get("artifact"):
+            raise Rejected("Validation accepted changes to an original source file.")
+    elif runtime.export(operation)[1] != source:
+        raise Rejected("Validation export differs from the original source.")
+    return result
 
 
 def lost_start(runtime, operation, token):
@@ -219,6 +344,10 @@ def qualify(runtime, targets=None):
         record = runtime.record(witness["operation_id"])
         if record.get("result", {}).get("reconciled_boot") != runtime.boot:
             raise Rejected("Restart witness does not bind the current worker boot.")
+        if any(runtime.work.iterdir()) or any(
+            any(path.iterdir()) for path in runtime.scratch.iterdir()
+        ):
+            raise Rejected("Interrupted task files survived the worker restart.")
         report_path.unlink(missing_ok=True)
         runtime.qualifying = True
         owns_operation = True
@@ -253,6 +382,7 @@ def qualify(runtime, targets=None):
         ):
             raise Rejected("Cancellation or duplicate start was not terminal.")
         receipts.append(result)
+        receipts.extend(source_isolation(runtime))
         operation = prepare(runtime, "pids")
         runtime.start(operation)
         deadline = time.monotonic() + 25

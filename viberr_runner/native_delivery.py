@@ -20,7 +20,7 @@ from .native_sessions import NativeSession
 from .native_workspace import verify_candidate_history
 from .processes import current_execution
 from .recovery import ReconciliationRequired
-from .workspaces import git
+from .workspaces import WorkspaceError, git
 from .factory_delivery import (
     PublicationBaseChanged,
     factory_delivery_barrier,
@@ -166,6 +166,9 @@ class NativeDelivery:
         return workspace, replace(checkout, repository_url=remote_url)
 
     def verify(self):
+        from viberr_executor.artifacts import snapshot
+        from viberr_executor.contracts import Rejected
+
         from .native_validation import CandidateSource
 
         workspace = self.host.workspace()
@@ -181,7 +184,14 @@ class NativeDelivery:
             or exact.tree_sha != self.native["validation"]["evidence"]["tree_sha"]
         ):
             raise DeliveryError("Publication tree differs from independent validation.")
-        if git(["status", "--porcelain", "--untracked-files=all"], workspace.checkout):
+        try:
+            clean = (
+                snapshot(workspace.checkout) == exact.archive
+                and git(["write-tree"], workspace.checkout) == exact.tree_sha
+            )
+        except (OSError, Rejected, WorkspaceError):
+            clean = False
+        if not clean:
             raise DeliveryError("Publication checkout contains uncommitted changes.")
         followup = self.followup
         start = candidate["workspace"]["base_revision"]

@@ -460,7 +460,7 @@ class ValidationRunner:
         }
 
     def verify_export(self, job: dict, protected: dict):
-        from viberr_executor.artifacts import inventory, safe_path
+        from viberr_executor.artifacts import inventory
         from viberr_executor.contracts import (
             MAX_ARCHIVE,
             Rejected,
@@ -481,6 +481,8 @@ class ValidationRunner:
             or type(protected["schema_version"]) is not int
             or protected["schema_version"] != 1
             or protected["source_digest"] != job["source_digest"]
+            or protected["result_digest"] != job["source_digest"]
+            or protected["deleted"] != []
         ):
             raise Rejected(
                 "Protected validation export is missing or bound to another source."
@@ -499,13 +501,6 @@ class ValidationRunner:
                 and digest(content) == protected["result_digest"]
                 and inventory(content) == protected["files"]
             )
-            deleted = protected["deleted"]
-            valid = (
-                valid and isinstance(deleted, list) and deleted == sorted(set(deleted))
-            )
-            if valid:
-                for name in deleted:
-                    safe_path(name)
         except (KeyError, ValueError, TypeError):
             valid = False
         if not valid:

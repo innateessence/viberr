@@ -6,6 +6,7 @@ import json
 
 from .native_contract import NativeContractError, canonical, digest, plan_document
 from .native_sessions import NativeSessionError
+from .native_workspace import BUILD_STORAGE_INSTRUCTIONS
 
 
 BASE_ROLES = ("intake", "specification", "build", "reviewer-code", "decision")
@@ -140,6 +141,8 @@ def prompt(
         "For UI/UX review, inspect the authenticated screenshot bundle under /input/browser when supplied; missing visual evidence is blocked, not a pass.",
         "Required result schema: " + json.dumps(expected, ensure_ascii=False),
     ]
+    if role == "build":
+        text.append(BUILD_STORAGE_INSTRUCTIONS)
     if role == "intake" and issue_fix and pull_request_feedback is None:
         text.append(
             "Accept only a clear, actionable issue with a bounded implementation and testable outcome. "
