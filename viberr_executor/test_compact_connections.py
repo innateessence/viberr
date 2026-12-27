@@ -28,6 +28,7 @@ from . import SLOT_PROTOCOL_VERSION, SLOT_QUALIFICATION_VERSION
 from .client import ExecutorNotFound
 from .compact_connections import WorkerConnections
 from .contracts import Conflict, Rejected, canonical, digest
+from .dynamic_build import SETUP_PROFILE_ID
 from .managed_login import account_fingerprint, install_login, write_login_record
 from .secret_material import redact
 from .test_browser_login import CODEX_TEST_ID
@@ -124,6 +125,7 @@ class Worker:
         self.qualified = True
         self.run_id = str(uuid4())
         self.manifest_digest = "d" * 64
+        self.build_setup = None
 
     def capabilities(self):
         return {
@@ -148,7 +150,7 @@ class Worker:
             return self.proof
         if path != f"/v4/operations/{self.scope['operation_id']}/connection-binding":
             raise Rejected("Unknown operation.")
-        return {
+        result = {
             "scope": dict(self.scope),
             "provider": self.provider,
             "model": self.model,
@@ -159,6 +161,9 @@ class Worker:
             "run_id": self.run_id,
             "manifest_digest": self.manifest_digest,
         }
+        if self.build_setup is not None:
+            result["build_setup"] = self.build_setup
+        return result
 
     def recover(self):
         self.boot = str(uuid4())
@@ -498,8 +503,35 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(
             self.manager.grant(token, host="pypi.org")["provider"], "setup"
         )
+        for host in ("chatgpt.com", "repo.maven.apache.org"):
+            with self.assertRaises(Rejected):
+                self.manager.grant(token, host=host)
+
+    def test_dynamic_build_grants_are_limited_to_the_bound_plan_and_active_task(self):
+        self.worker.scope["phase"] = "setup"
+        self.worker.build_setup = {
+            "profile_id": SETUP_PROFILE_ID,
+            "hosts": ["repo.maven.apache.org"],
+        }
+        token = self.manager.activate(self.worker.scope)["token"]
+        self.assertEqual(
+            self.manager.grant(token, host="repo.maven.apache.org")["provider"], "setup"
+        )
+        for host in ("pypi.org", "nodejs.org", "example.org"):
+            with self.assertRaises(Rejected):
+                self.manager.grant(token, host=host)
+        self.manager.revoke(self.worker.scope, token)
         with self.assertRaises(Rejected):
-            self.manager.grant(token, host="chatgpt.com")
+            self.manager.grant(token, host="repo.maven.apache.org")
+
+    def test_dynamic_build_grant_rejects_invalid_worker_host_binding(self):
+        self.worker.scope["phase"] = "setup"
+        self.worker.build_setup = {
+            "profile_id": SETUP_PROFILE_ID,
+            "hosts": ["example.org"],
+        }
+        with self.assertRaisesRegex(Rejected, "registered profile"):
+            self.manager.activate(self.worker.scope)
 
     def test_validation_cannot_receive_public_egress(self):
         self.worker.scope["phase"] = "validation"

@@ -6,6 +6,13 @@ import os
 import resource
 import sys
 
+from .dynamic_build import VALIDATION_ARGV
+
+
+def descriptor_limit(argv):
+    # Gradle's offline Android build needs more files than the other fixed recipes.
+    return 512 if tuple(argv) == VALIDATION_ARGV else 128
+
 
 def main():
     if os.getuid() != 0:
@@ -22,7 +29,8 @@ def main():
     if libc.prctl(38, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "Cannot prohibit task privilege escalation.")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+    descriptors = descriptor_limit(sys.argv[3:])
+    resource.setrlimit(resource.RLIMIT_NOFILE, (descriptors, descriptors))
     file_limit = int(sys.argv[1])
     resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
     os.setgroups([])

@@ -138,6 +138,90 @@ failure_state() { echo '{"oom_killed":false}'; }
             self.assertFalse((Path(directory) / "phase-counts.jsonl").exists())
         self.assertEqual(result.returncode, 24, result.stderr)
 
+    def trial_builds(
+        self,
+        *,
+        qualification_status=0,
+        archive_status=0,
+        transfer_status=0,
+        driver_status=0,
+    ):
+        function = self.section(
+            "checks.sh", "run_trial_builds() {", "export_volume() {"
+        )
+        stub = """
+VIBERR_TOOLS_IMAGE=exported-tools
+docker() {
+  [[ $* == *'--network none --read-only --cap-drop ALL'* ]]
+  [[ $* == *'--entrypoint tar exported-tools -C /app/deploy/docker/trial_builds -cf - .' ]]
+  tar -C "$scratch/source/deploy/docker/trial_builds" -cf - .
+  return "$ARCHIVE_STATUS"
+}
+compose() {
+  if [[ $* == *'tar --no-same-owner -xf - -C /tmp/trial-builds' ]]; then
+    printf '%s\n' "$*" >> "$output/trace"
+    tar -tf -
+    return "$TRANSFER_STATUS"
+  fi
+  if [[ $* == *'python -I - /tmp/trial-builds' ]]; then
+    [[ $* == *'--user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner'* ]]
+    cat >/dev/null
+    echo 'driver diagnostics' >&2
+    if ((DRIVER_STATUS == 0)); then echo '{"passed":true}'; fi
+    return "$DRIVER_STATUS"
+  fi
+  printf '%s\n' "$*" >> "$output/trace"
+}
+start_runtime() { :; }
+qualify_worker() { return "$QUALIFICATION_STATUS"; }
+observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
+"""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "source/deploy/docker/trial_builds"
+            fixture.mkdir(parents=True)
+            (fixture / "acceptance.py").write_text("trusted acceptance input")
+            result = self.run_shell(
+                f"scratch={shlex.quote(directory)}\noutput=$scratch\n"
+                f"QUALIFICATION_STATUS={qualification_status}\nARCHIVE_STATUS={archive_status}\n"
+                f"TRANSFER_STATUS={transfer_status}\nDRIVER_STATUS={driver_status}\n"
+                + stub
+                + function
+                + "\nrun_trial_builds\n"
+            )
+            evidence = {
+                path.name: path.read_text() for path in root.iterdir() if path.is_file()
+            }
+        return result, evidence
+
+    def test_trial_builds_require_worker_qualification_before_copying_fixtures(self):
+        result, evidence = self.trial_builds(qualification_status=41)
+        self.assertEqual(result.returncode, 41, result.stderr)
+        self.assertNotIn("/tmp/trial-builds", evidence["trace"])
+        self.assertNotIn("trial-builds.json", evidence)
+
+    def test_trial_builds_stop_before_driver_when_fixture_transfer_fails(self):
+        for command in ("archive_status", "transfer_status"):
+            with self.subTest(command=command):
+                result, evidence = self.trial_builds(**{command: 43})
+                self.assertEqual(result.returncode, 43, result.stderr)
+                self.assertNotIn("trial-builds.json", evidence)
+
+    def test_trial_builds_preserve_driver_failure_and_keep_diagnostics_separate(self):
+        result, evidence = self.trial_builds(driver_status=42)
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertEqual(evidence["trial-builds.json"], "")
+        self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
+        self.assertNotIn("\ntrial-builds\n", evidence["trace"])
+
+    def test_trial_builds_report_clean_json_and_the_exported_fixture_stream(self):
+        result, evidence = self.trial_builds()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
+        self.assertIn("./acceptance.py\n", evidence["trial-builds-input.log"])
+        self.assertIn("exec -T --user 10001:10001 runner sh -ec", evidence["trace"])
+        self.assertIn("\ntrial-builds\n", evidence["trace"])
+
     def test_failed_initial_listing_stops_before_audit(self):
         section = self.section("checks.sh", "id_listing=", "((${#ids[@]}")
         stub = "compose() { printf '%064d\\n' 1 2 3 4; return 25; };\n"

@@ -36,11 +36,12 @@ from .contracts import (
     identifier,
     sha256,
 )
+from .dynamic_build import SETUP_ARGV, VALIDATION_ARGV, BuildWaiting
 from .runtime import durable
 from .secret_material import contains_secret, protection_material, redact
 from .validation_profile import BUILD_ARGV, STDLIB_ARGV, uses_validation_copy
 from .worker import terminate_children
-from .worker_resources import MIB
+from .worker_resources import BuildResourceSamples, MIB
 
 
 PROTOCOL_VERSION = 2
@@ -319,6 +320,7 @@ class SlotRuntime:
                 path = self.artifacts / data[key]
                 if not path.is_file() or digest(path.read_bytes()) != data[key]:
                     raise Rejected("Upload the bound artifacts before preparing a job.")
+            metadata = self.operation_metadata(manifest, profile)
             retained = sum(
                 not self.record(path.name).get("tombstone")
                 for path in self.operations.iterdir()
@@ -333,9 +335,13 @@ class SlotRuntime:
                 "worker_boot": self.boot,
                 "execution_identity": self.execution_identity(),
                 "task_launch_intent": False,
+                **metadata,
             }
             self.save(record)
             return self.public(record)
+
+    def operation_metadata(self, manifest, profile):
+        return {}
 
     def supply_secret(self, operation_id, secret):
         with self.lock:
@@ -448,7 +454,10 @@ class SlotRuntime:
         source = (self.artifacts / data["source_digest"]).read_bytes()
         extract(source, self.work)
         dependency = None
-        if profile.phase == "validation" and profile.argv != STDLIB_ARGV:
+        if profile.phase == "validation" and profile.argv not in {
+            STDLIB_ARGV,
+            VALIDATION_ARGV,
+        }:
             requirements = self.work / "requirements.txt"
             if (
                 requirements.exists()
@@ -533,6 +542,12 @@ class SlotRuntime:
     def end_phase(self, operation_id):
         pass
 
+    def complete_phase(self, operation_id, profile, record, result):
+        pass
+
+    def finalize_phase(self, operation_id, record, result):
+        pass
+
     def run(self, operation_id, profile, environment=None, secret=b""):
         record = self.record(operation_id)
         protected = protection_material(secret, record.get("database_url", ""))
@@ -550,12 +565,19 @@ class SlotRuntime:
             "started_at": time.time(),
         }
         deadline = float("inf")
+        samples = (
+            BuildResourceSamples(self.scratch)
+            if profile.argv in {SETUP_ARGV, VALIDATION_ARGV}
+            else None
+        )
         try:
             deadline = datetime.fromisoformat(
                 record["manifest"]["deadline"]
             ).timestamp()
             if environment is None:
                 environment, secret = self.prepare_phase(operation_id, profile, record)
+            if samples is not None:
+                samples.observe()
             protected = self.protected_material(secret, record)
             from .compact_profiles import source_access
 
@@ -567,7 +589,7 @@ class SlotRuntime:
             if (
                 editable_agent
                 or profile.phase == "setup"
-                or profile.argv == STDLIB_ARGV
+                or profile.argv in {STDLIB_ARGV, VALIDATION_ARGV}
             ):
                 file_limit = profile.limits.workspace_mb * MIB
             validation_copy = uses_validation_copy(profile.argv)
@@ -599,6 +621,8 @@ class SlotRuntime:
                 self.save(record)
             assert self.process.stdout is not None
             while True:
+                if samples is not None:
+                    samples.observe()
                 if self.cancel.is_set() or time.time() >= deadline:
                     result["timed_out"] = time.time() >= deadline
                     self.process.kill()
@@ -639,7 +663,9 @@ class SlotRuntime:
                     profile.phase == "setup" and profile.argv == BUILD_ARGV
                 )
                 if (
-                    profile.phase == "validation" or dependency_build
+                    profile.phase == "validation"
+                    or dependency_build
+                    or profile.argv == SETUP_ARGV
                 ) and source != original:
                     raise Rejected(
                         "Setup or validation modified its exact source input."
@@ -655,6 +681,13 @@ class SlotRuntime:
                     result["dependency_artifact"] = manifest(content)
                 result["artifact"] = result_manifest(original, source)
                 durable(self.path(operation_id) / "source.tar", source)
+                self.complete_phase(operation_id, profile, record, result)
+        except BuildWaiting as error:
+            result["timed_out"] = time.time() >= deadline
+            result["wait_reason"] = str(error)
+            result["export_error"] = "The verified build environment is unavailable."
+            result.pop("artifact", None)
+            (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
         except Exception:
             if record.get("task_launch_intent") is not True:
                 result["timed_out"] = time.time() >= deadline
@@ -662,6 +695,9 @@ class SlotRuntime:
                 "Worker task failed; inspect bounded redacted diagnostics."
             )
         finally:
+            if samples is not None:
+                samples.observe(force=True)
+                result["build_resources"] = samples.data()
             try:
                 try:
                     if self.process is not None and self.process.poll() is None:
@@ -697,6 +733,14 @@ class SlotRuntime:
             )
             (self.path(operation_id) / "backend-secret").unlink(missing_ok=True)
             with self.lock:
+                result["canceled"] = self.cancel.is_set()
+                try:
+                    self.finalize_phase(operation_id, record, result)
+                except OSError:
+                    self.fenced = (
+                        "Phase storage cleanup is unknown; worker remains fenced."
+                    )
+                    result["terminated"] = False
                 record.pop("database_url", None)
                 record.update(
                     state="exited" if result["terminated"] else "unknown",
@@ -704,7 +748,11 @@ class SlotRuntime:
                     descendants_terminated=result["terminated"],
                     paused=False,
                 )
-                self.seal(record)
+                try:
+                    self.seal(record)
+                except Exception:
+                    self.fenced = "Terminal operation receipt could not be sealed; worker remains fenced."
+                    raise
                 self.process = None
                 self.active = ""
 

@@ -137,6 +137,90 @@ extra or incompatible pins. The Docker images also install those wheels with
 network access disabled. The boundary checks exercise exact baseline binding,
 credential-free dependency setup and rejection of candidate tool overrides.
 
+## Supplied build plans
+
+The compact worker can prepare and run a supplied build plan through its
+authenticated operation API. This path is for controlled acceptance and
+runner integration. Project check selection and automatic discovery are
+separate work. Use a qualified disposable worker with matching runner and
+worker images. A plan is a versioned JSON object with the following fields.
+
+| Field | Contents |
+| --- | --- |
+| `schema_version` | `1` |
+| `locks` | Source-relative `path` and SHA-256 `sha256` for each required lock or manifest |
+| `packages` | `name`, resolved `version`, approved HTTPS `url`, `sha256` and byte `size`, `format`, installation `target` and `strip_components` |
+| `checks` | Ordered commands with source-relative `cwd` and an `argv` list. `${SOURCE}`, `${TOOLS}` and `${SCRATCH}` resolve to the disposable source, tools and scratch directories. |
+
+Use `viberr_runner.dynamic_build.DynamicBuild` with the existing executor
+client. Supply the exact worker source archive and a unique operation ID for
+each phase. `deadline` is the same timezone-aware ISO string accepted by the
+worker manifest. Submit a new setup when the source, locks, package pins or
+check plan change.
+
+```python
+build = DynamicBuild(client)
+build.prepare_setup(run_id, source, plan, operation_id=setup_id, deadline=deadline)
+client.start(setup_id)
+# Poll client.status(setup_id) for a completed, successful setup before validation.
+build.prepare_validation(
+    run_id, source, plan, setup_operation_id=setup_id,
+    operation_id=validation_id, deadline=deadline,
+)
+client.start(validation_id)
+```
+
+Both phases use the normal `status`, `logs`, `stop` and termination receipt
+operations. A successful setup has a clean terminal exit and
+`result.dynamic_build` with the plan digest and newly downloaded package bytes.
+A waiting result carries a bounded `result.wait_reason`. A failed offline
+command produces exit status `1`. The worker confirms cleanup and source
+integrity independently of command output. Keep the setup record until its
+validation has finished. A new worker boot requires a new setup operation.
+
+Setup runs the image's downloader as the task UID. The runner permits only the
+approved artifact hosts referenced by that plan during its active setup grant.
+The downloader checks the approved paths and verifies the declared bytes.
+Validation stages read-only verified inputs and expands writable tools and
+scratch in the 2 GiB worker workspace. It receives no connection, database or
+provider credential. Reusing downloads leaves the existing source archive,
+command and slot limits in force. Dynamic build outputs are discarded when
+the operation ends.
+
+Downloads pass through the runner's HTTPS tunnel. The worker keeps the cache
+under `/control/build-cache` and never serializes its blobs through the app or
+operation API. It retains up to 2 GiB and 1,024 immutable blobs, rehashes each
+reused blob and reclaims the oldest entries outside the current plan as needed.
+Root confirms all newly downloaded blobs and task cleanup before publishing
+them. Startup discards pending files and published generations whose setup
+receipt was never sealed successfully. Verified downloads from earlier boots
+can seed a fresh setup. The existing quiesced worker-control backup includes
+the cache. Restoring the stack retires that worker's control state and its
+cache with the prior authority.
+
+Offline validation allows 512 file descriptors per process. Gradle's Android
+build could not start at 128 descriptors and AAPT2 could not start at 256.
+At 384 the fixture completed the standalone signed build. The 512 ceiling leaves
+headroom for the remaining offline tools. Other fixed recipes still use 128.
+
+Run the Android and JavaScript fixture and the independent Go fixture in a
+fresh check project. The acceptance driver uses the qualified worker and only
+these supplied plans.
+
+```sh
+bash deploy/docker/checks.sh trial-builds
+bash deploy/docker/checks.sh trial-builds --candidate /path/to/checkout --commit FULL_COMMIT_SHA
+```
+
+The first command uses the current worktree. The exact candidate form builds
+its images and reads its fixtures from the exported commit. The check output
+directory contains `source.json`, `qualification.json`, `trial-builds.json`
+and `trial-builds.log`. The build record measures time, downloaded package
+bytes, and sampled peaks for worker cgroup memory and workspace tmpfs usage
+during each phase. Memory includes the worker process and its cgroup file
+cache. Resource peaks are samples taken about every 250 ms while the task
+is running, with a final sample before cleanup.
+
 ## Troubleshooting
 
 | Symptom | Where to check |

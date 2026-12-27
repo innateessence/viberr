@@ -1,0 +1,183 @@
+"""Run the image-owned package setup or offline build phase."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+from typing import Mapping
+
+from .build_downloads import (
+    CHUNK,
+    STORAGE_ERRORS,
+    PackageError,
+    download_packages,
+    read_package,
+)
+from .build_plan import (
+    MAX_PLAN_BYTES,
+    PATH_VARIABLE,
+    BuildPlan,
+    BuildPlanError,
+    parse_build_plan,
+)
+from .contracts import MAX_ARCHIVE
+
+DOWNLOAD_WAIT = 20
+VALIDATION_WAIT = 21
+PHASES = {"download": "setup", "validate": "validation"}
+
+
+def _plan(path: Path) -> BuildPlan:
+    with read_package(path) as stream:
+        content = stream.read(MAX_PLAN_BYTES + 1)
+    if len(content) > MAX_PLAN_BYTES:
+        raise BuildPlanError("Build plan exceeds its byte limit.")
+    try:
+        data = json.loads(content)
+    except (ValueError, UnicodeError, RecursionError):
+        raise BuildPlanError("Build plan is not valid JSON.") from None
+    return parse_build_plan(data)
+
+
+def _verify_locks(plan: BuildPlan, source: Path) -> None:
+    source = source.resolve(strict=True)
+    for lock in plan.locks:
+        path = source / lock.path
+        hasher = hashlib.sha256()
+        try:
+            if any(
+                not stat.S_ISDIR(parent.lstat().st_mode)
+                for parent in path.parents
+                if parent.is_relative_to(source)
+            ):
+                raise OSError("Linked lock directory")
+            with read_package(path) as stream:
+                remaining = MAX_ARCHIVE
+                while content := stream.read(min(CHUNK, remaining + 1)):
+                    remaining -= len(content)
+                    if remaining < 0:
+                        raise OSError("Lock file size")
+                    hasher.update(content)
+        except (OSError, PackageError):
+            raise BuildPlanError(
+                f"Build lock is missing or unreadable: {lock.path}"
+            ) from None
+        if hasher.hexdigest() != lock.sha256:
+            raise BuildPlanError(f"Build lock has changed: {lock.path}")
+
+
+def _run_checks(plan: BuildPlan, source: Path, tools: Path, scratch: Path) -> int:
+    for part in (scratch, scratch / "home", scratch / "tmp"):
+        part.mkdir(mode=0o700)
+    paths = {"SOURCE": str(source), "TOOLS": str(tools), "SCRATCH": str(scratch)}
+    environment = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(scratch / "home"),
+        "TMPDIR": str(scratch / "tmp"),
+        "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "VIBERR_PHASE": "validation",
+        "VIBERR_BUILD_DIR": str(scratch),
+        "VIBERR_DEPENDENCY_DIR": str(tools),
+        "VIBERR_VALIDATION_DIR": str(source.parent),
+    }
+    for number, check in enumerate(plan.checks, start=1):
+        try:
+            cwd = (source / check.cwd).resolve(strict=True)
+            if not cwd.is_relative_to(source) or not cwd.is_dir():
+                raise BuildPlanError(
+                    f"Build check {number} requires a source directory."
+                )
+            argv = [
+                PATH_VARIABLE.sub(lambda match: paths[match[1]], item)
+                for item in check.argv
+            ]
+            print(f"Running offline build check {number}.", flush=True)
+            result = subprocess.run(
+                argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL, check=False
+            )
+        except FileNotFoundError:
+            raise BuildPlanError(
+                f"Build check {number} requires an unavailable executable or source directory."
+            ) from None
+        except OSError as exc:
+            if exc.errno in STORAGE_ERRORS:
+                raise BuildPlanError(
+                    "Offline validation exhausted the bounded workspace."
+                ) from None
+            raise BuildPlanError(f"Build check {number} could not start.") from None
+        if result.returncode == -signal.SIGXFSZ:
+            raise BuildPlanError("Offline validation exceeded its file size limit.")
+        if result.returncode:
+            print(
+                f"Offline build check {number} failed (exit {result.returncode}).",
+                flush=True,
+            )
+            return 1
+    return 0
+
+
+def run(mode: str, environment: Mapping[str, str]) -> int:
+    reason_code = DOWNLOAD_WAIT if mode == "download" else VALIDATION_WAIT
+    try:
+        if (
+            environment.get("VIBERR_PHASE") != PHASES[mode]
+            or os.getuid() != 1000
+            or environment.get("VIBERR_BACKEND_SECRET_FILE")
+            or environment.get("DATABASE_URL")
+            or environment.get("VIBERR_DISPOSABLE_DATABASE_URL")
+        ):
+            raise BuildPlanError(
+                "Build task requires its credential-free nonroot phase."
+            )
+        if mode == "validate" and any(
+            environment.get(key)
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+        ):
+            raise BuildPlanError("Build validation requires an offline phase.")
+        plan = _plan(Path(environment["VIBERR_BUILD_PLAN"]))
+        packages = Path(environment["VIBERR_BUILD_PACKAGES"])
+        if mode == "download":
+            _verify_locks(plan, Path("/work"))
+            download_packages(plan, packages, environment.get("HTTPS_PROXY", ""))
+            print("Locked package bytes verified.", flush=True)
+            return 0
+
+        from .build_packages import materialize_packages
+
+        validation = Path(environment["VIBERR_VALIDATION_DIR"]).resolve(strict=True)
+        source = validation / "source"
+        tools = validation / "tools"
+        _verify_locks(plan, source)
+        materialize_packages(plan, packages, tools)
+        return _run_checks(plan, source, tools, validation / "scratch")
+    except (BuildPlanError, PackageError) as exc:
+        print(f"Build environment waiting. {exc}", flush=True)
+    except OSError as exc:
+        reason = (
+            "The build workspace is exhausted."
+            if exc.errno in STORAGE_ERRORS
+            else "Required build state is unreadable."
+        )
+        print(f"Build environment waiting. {reason}", flush=True)
+    except KeyError:
+        print(
+            "Build environment waiting. Required worker paths are unavailable.",
+            flush=True,
+        )
+    return reason_code
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] not in PHASES:
+        raise SystemExit("Supply one fixed build task mode.")
+    return run(sys.argv[1], os.environ)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

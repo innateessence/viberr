@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -10,7 +11,11 @@ import re
 import signal
 import stat
 import threading
+import time
 
+from .artifacts import unpack
+from .build_cache import BuildCache, cache_key
+from .build_plan import validate_locks
 from .client import Client
 from .compact_profiles import (
     REQUIRED_BOUNDARY_CHECKS,
@@ -30,6 +35,15 @@ from .contracts import (
 )
 from .control_token import read_control_token
 from .dependency_gateway import DependencyGateway
+from .dynamic_build import (
+    SETUP_ARGV,
+    SETUP_PROFILE_ID,
+    VALIDATION_ARGV,
+    WAITING_EXITS,
+    BuildWaiting,
+    check_context,
+    plan_hosts,
+)
 from .local_database import LocalDatabase
 from .private_review_task import (
     ROLE,
@@ -41,6 +55,7 @@ from .runtime import durable
 from .server import Handler
 from .slot_http import SlotServer
 from .slot_network import configure
+from .slot_safety import ImageFacts
 from .slots import PreparationCancellation, SlotRuntime
 from .validation_profile import (
     STDLIB_ARGV,
@@ -73,6 +88,7 @@ class CompactWorkerRuntime(SlotRuntime):
         self.pending_operation = ""
         self.source_modes = {}
         self.validation_profile = validation_profile
+        self.image_facts = ImageFacts()
         if connections is not None:
             connections.bind(self)
         if services is not None and hasattr(services, "bind"):
@@ -81,6 +97,11 @@ class CompactWorkerRuntime(SlotRuntime):
         from .slot_builds import DependencyBuilds
 
         self.dependency_builds = DependencyBuilds(DependencyGateway(self))
+        self.build_cache = BuildCache(self.directory / "build-cache")
+        self.build_cache.prune_unsealed(self.successful_build_setup)
+        self.build_missing = {}
+        self.build_keys = set()
+        self.build_download_bytes = 0
         if self.validation_profile is not None:
             durable(
                 self.directory / "validation-profile.json",
@@ -93,10 +114,8 @@ class CompactWorkerRuntime(SlotRuntime):
         limits = worker_limits()
         if any(profile.limits != limits for profile in self.profiles.values()):
             raise Rejected("Worker profiles differ from the configured slot ceilings.")
-        value = binding(self)
+        value = binding(self, image_facts=self.image_facts)
         value["runtime"] = RUNTIME
-        if self.database is not None and hasattr(self.database, "provenance"):
-            value["local_database"] = self.database.provenance()
         return value
 
     def execution_identity(self, *, boundary=None):
@@ -211,6 +230,70 @@ class CompactWorkerRuntime(SlotRuntime):
                         ) from None
             return super().prepare(data)
 
+    def operation_metadata(self, manifest, profile):
+        if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
+            return super().operation_metadata(manifest, profile)
+        document = self.context({"manifest": manifest.data()})
+        identity = self.execution_identity()
+        plan, plan_digest = check_context(document, profile, identity["binding_digest"])
+        validate_locks(
+            plan, unpack((self.artifacts / manifest.source_digest).read_bytes())
+        )
+        if profile.argv == VALIDATION_ARGV:
+            self.require_build_setup(
+                document["setup_operation_id"], manifest.data(), plan_digest, identity
+            )
+        return {"build_plan_digest": plan_digest, "build_hosts": plan_hosts(plan)}
+
+    def successful_build_setup(self, operation_id):
+        setup = self.record(operation_id)
+        original = setup.get("manifest", {})
+        result = setup.get("result", {})
+        identity = setup.get("execution_identity", {})
+        receipt = setup.get("receipt_digest", "")
+        plan_digest = setup.get("build_plan_digest", "")
+        if (
+            setup["state"] != "exited"
+            or setup.get("descendants_terminated") is not True
+            or original.get("profile_id") != SETUP_PROFILE_ID
+            or original.get("phase") != "setup"
+            or original.get("operation_id") != operation_id
+            or result.get("operation_id") != operation_id
+            or result.get("run_id") != original.get("run_id")
+            or result.get("execution_identity") != identity
+            or identity.get("instance_id") != self.instance
+            or identity.get("worker_boot") != setup.get("worker_boot")
+            or result.get("exit_code") != 0
+            or result.get("terminated") is not True
+            or result.get("timed_out") is not False
+            or result.get("canceled") is not False
+            or result.get("export_error")
+            or not re.fullmatch(r"[a-f0-9]{64}", plan_digest)
+            or result.get("dynamic_build", {}).get("plan_digest") != plan_digest
+            or not re.fullmatch(r"[a-f0-9]{64}", receipt)
+        ):
+            return None
+        expected = (
+            setup.get("verified_termination_digest")
+            if "source" in setup.get("resources_removed", ())
+            else self.receipt_digest(setup)
+        )
+        return setup if receipt == expected else None
+
+    def require_build_setup(self, operation_id, manifest, plan_digest, identity):
+        setup = self.successful_build_setup(operation_id)
+        if (
+            setup is None
+            or "source" in setup.get("resources_removed", ())
+            or setup["execution_identity"] != identity
+            or setup["manifest"]["run_id"] != manifest["run_id"]
+            or setup["manifest"]["source_digest"] != manifest["source_digest"]
+            or setup["build_plan_digest"] != plan_digest
+        ):
+            raise Conflict(
+                "Offline build validation requires a verified setup for the same run, source and plan."
+            )
+
     def check_stdlib_context(self, manifest, profile):
         selected = ValidationProfile.parse(self.validation_profile).for_recipe(
             STDLIB_PROFILE_ID
@@ -263,8 +346,9 @@ class CompactWorkerRuntime(SlotRuntime):
         identity = self.execution_identity()
         if profile is None or record.get("execution_identity") != identity:
             raise Conflict("Connection profile or boundary changed.")
-        context = self.context(record)
-        return {
+        build_setup = profile.argv == SETUP_ARGV
+        context = {} if build_setup else self.context(record)
+        binding = {
             "scope": {
                 "operation_id": operation_id,
                 "phase": profile.phase,
@@ -283,6 +367,12 @@ class CompactWorkerRuntime(SlotRuntime):
             "state": self.public(record)["state"],
             "descendants_terminated": record.get("descendants_terminated", False),
         }
+        if build_setup:
+            binding["build_setup"] = {
+                "profile_id": profile.profile_id,
+                "hosts": record["build_hosts"],
+            }
+        return binding
 
     def connection_termination(self, operation_id):
         with self.lock:
@@ -336,8 +426,17 @@ class CompactWorkerRuntime(SlotRuntime):
             configure([], blocked_ports="8791,8792,9001", task_uids=TASK_UIDS)
             return []
         if self.connections is None:
+            if profile.argv == SETUP_ARGV:
+                raise BuildWaiting("Runner package mediation is unavailable.")
             raise Rejected("Runner connection mediation is not configured.")
-        destinations = self.connections.network(self.pending_operation, profile)
+        try:
+            destinations = self.connections.network(self.pending_operation, profile)
+        except Rejected:
+            if profile.argv == SETUP_ARGV:
+                raise BuildWaiting(
+                    "The runner could not activate the build package grant."
+                ) from None
+            raise
         configure(destinations, blocked_ports="8791,8792,9001", task_uids=TASK_UIDS)
         return destinations
 
@@ -440,6 +539,8 @@ class CompactWorkerRuntime(SlotRuntime):
             environment = self.connections.environment(
                 operation_id, profile, environment
             )
+        if profile.argv in {SETUP_ARGV, VALIDATION_ARGV}:
+            self.prepare_build_environment(operation_id, profile, environment)
         if self.services is not None:
             record = self.record(operation_id)
             self.services.before_phase(
@@ -453,6 +554,101 @@ class CompactWorkerRuntime(SlotRuntime):
                 },
             )
         return environment
+
+    def prepare_build_environment(self, operation_id, profile, environment):
+        record = self.record(operation_id)
+        manifest = record["manifest"]
+        document = self.context(record)
+        identity = self.execution_identity()
+        plan, plan_digest = check_context(document, profile, identity["binding_digest"])
+        if plan_digest != record["build_plan_digest"]:
+            raise Rejected("The prepared build plan changed before launch.")
+        download = profile.argv == SETUP_ARGV
+        if not download:
+            self.require_build_setup(
+                document["setup_operation_id"], manifest, plan_digest, identity
+            )
+        directory = self.scratch / "verified-packages"
+        directory.mkdir(mode=0o700)
+        cancel = PreparationCancellation(
+            self.cancel, datetime.fromisoformat(manifest["deadline"]).timestamp()
+        )
+        missing, seeded = self.build_cache.seed(
+            directory, plan.packages, cancel, download=download
+        )
+        if download:
+            self.build_missing = missing
+            self.build_keys = {cache_key(package) for package in plan.packages}
+            unique_misses = {
+                package.sha256: package.size for package in missing.values()
+            }
+            self.build_download_bytes = sum(
+                size for sha, size in unique_misses.items() if sha not in seeded
+            )
+            os.chown(directory, 1000, 1000)
+        else:
+            directory.chmod(0o555)
+        path = self.inputs / "build-plan.json"
+        durable(path, canonical(document["plan"]), 0o444)
+        environment.update(
+            VIBERR_BUILD_PLAN=str(path), VIBERR_BUILD_PACKAGES=str(directory)
+        )
+
+    def complete_phase(self, operation_id, profile, record, result):
+        if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
+            return
+        if result["exit_code"] in WAITING_EXITS:
+            raise BuildWaiting(WAITING_EXITS[result["exit_code"]])
+        if profile.argv == SETUP_ARGV and result["exit_code"] == 0:
+            deadline = datetime.fromisoformat(
+                record["manifest"]["deadline"]
+            ).timestamp()
+            cancel = PreparationCancellation(self.cancel, deadline)
+            self.build_cache.stage(
+                self.scratch / "verified-packages",
+                self.build_missing,
+                self.build_keys,
+                cancel,
+            )
+            result["dynamic_build"] = {
+                "plan_digest": record["build_plan_digest"],
+                "downloaded_bytes": self.build_download_bytes,
+            }
+
+    def finalize_phase(self, operation_id, record, result):
+        if record["manifest"]["profile_id"] != SETUP_PROFILE_ID:
+            return
+        try:
+            if "dynamic_build" in result:
+                deadline = datetime.fromisoformat(
+                    record["manifest"]["deadline"]
+                ).timestamp()
+                result["timed_out"] = result["timed_out"] or time.time() >= deadline
+                if result["terminated"] and not (
+                    result["canceled"]
+                    or result["timed_out"]
+                    or result.get("export_error")
+                ):
+                    try:
+                        self.build_cache.publish(operation_id)
+                        return
+                    except OSError:
+                        if (self.build_cache.directory / operation_id).exists():
+                            raise
+                        result["wait_reason"] = (
+                            "The worker could not publish its verified build cache."
+                        )
+                        result["export_error"] = (
+                            "The verified build environment is unavailable."
+                        )
+                result.pop("dynamic_build")
+                result.pop("artifact", None)
+                (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
+        finally:
+            self.build_cache.discard()
+            self.build_missing = {}
+            self.build_keys = set()
+            self.build_download_bytes = 0
 
     def end_phase(self, operation_id):
         try:

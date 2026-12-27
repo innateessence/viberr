@@ -130,6 +130,7 @@ class Client:
                     raise ExecutorUnavailable("Invalid executor response.")
                 return value
         except urllib.error.HTTPError as exc:
+            exc.close()
             if exc.code == 404:
                 raise ExecutorNotFound(
                     "Executor identity was never prepared in this state.",

@@ -18,7 +18,7 @@ while (($#)); do
     *) break ;;
   esac
 done
-case "$mode" in full|unit|integration|boundary|candidate|operations) ;; *) echo 'Choose full, unit, integration, boundary, candidate, or operations.' >&2; exit 2 ;; esac
+case "$mode" in full|unit|integration|boundary|candidate|operations|trial-builds) ;; *) echo 'Choose full, unit, integration, boundary, candidate, operations, or trial-builds.' >&2; exit 2 ;; esac
 # CI runs the unit suite in its own required job on the same SHA.
 run_unit=false
 if [[ $mode == full || $mode == unit ]]; then run_unit=true; fi
@@ -136,6 +136,20 @@ observe_phase() {
   mapfile -t phase_ids <<< "$phase_listing"
   ((${#phase_ids[@]} == 4)) || { echo "Expected four running services after $phase." >&2; return 1; }
   printf '%s\n' "${phase_ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -I -c 'import json,re,sys; ids=sys.stdin.read().splitlines(); assert len(set(ids)) == 4 and all(re.fullmatch("[a-f0-9]{64}", value) for value in ids); print(json.dumps({"phase":sys.argv[1],"containers":ids},sort_keys=True))' "$phase" >> "$output/phase-counts.jsonl"
+}
+run_trial_builds() {
+  local fixture=$scratch/source/deploy/docker/trial_builds
+  compose exec -T worker python -I -m viberr_executor.compact_worker restart-witness > "$output/restart-witness.json" 2>&1
+  compose kill -s SIGKILL worker > "$output/restart.log" 2>&1
+  start_runtime >> "$output/restart.log" 2>&1
+  qualify_worker > "$output/qualification.json" 2>> "$output/qualification-stages.log"
+  observe_phase trial-build-boundary
+  {
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint tar "$VIBERR_TOOLS_IMAGE" -C /app/deploy/docker/trial_builds -cf - . |
+      compose exec -T --user 10001:10001 runner sh -ec 'mkdir /tmp/trial-builds && tar --no-same-owner -xf - -C /tmp/trial-builds'
+  } > "$output/trial-builds-input.log" 2>&1
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds < "$fixture/acceptance.py" > "$output/trial-builds.json" 2> "$output/trial-builds.log"
+  observe_phase trial-builds
 }
 export_volume() {
   local volume=$1 destination=$2
@@ -261,6 +275,10 @@ mapfile -t ids <<< "$id_listing"
 docker inspect "${ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -m deploy.docker.audit --inspect > "$output/runtime-inspection.json"
 docker stats --no-stream --no-trunc --format '{{json .}}' "${ids[@]}" > "$output/idle-resources.jsonl"
 observe_phase startup
+if [[ $mode == trial-builds ]]; then
+  stage='trial builds (qualification-stages.log, trial-builds-input.log, trial-builds.log)'
+  run_trial_builds
+fi
 if [[ $run_unit == true ]]; then
   stage='Django checks (application-tests.log)'
   docker run --rm --network "${project}_database" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 2g --pids-limit 128 --cpus 2 --tmpfs /tmp:rw,nosuid,nodev,exec,size=2048m --volume "${project}_application-secrets:/run/viberr/application:ro" --volume "${project}_database-secrets:/run/viberr/database:ro" -e DJANGO_DEBUG=True -e VIBERR_POSTGRES_HOST=postgres -e "VIBERR_POSTGRES_DB=$VIBERR_POSTGRES_DB" -e "VIBERR_POSTGRES_USER=$VIBERR_POSTGRES_USER" --entrypoint sh "$VIBERR_TOOLS_IMAGE" -c 'cp -R /app /tmp/test-source && cd /tmp/test-source && if [ "$#" -gt 0 ]; then set -- "$@" deploy.docker; fi; python -m deploy.docker.entrypoint python manage.py test "$@" --noinput && python -m deploy.docker.entrypoint python manage.py makemigrations --check --dry-run && python -m deploy.docker.entrypoint python manage.py check' sh "$@" > "$output/application-tests.log" 2>&1

@@ -75,6 +75,15 @@ the exact commit. The original source remains read-only. The worker verifies
 the original files and their executable bits in the copy after the check, so
 relative build outputs and subprocess caches stay outside the source export.
 
+Supplied build plans use two image-owned profiles in the same worker slot.
+Setup reads the source locks and downloads only pinned files from approved
+origins through runner mediation. The downloader has no repository commands.
+The worker rechecks regular file types, sizes and digests before publishing a
+bounded private cache generation. Validation requires the successful setup
+receipt for the same run, source and plan on the current worker boot. It stages
+verified cache bytes afresh and builds offline in the disposable candidate
+copy. See [Supplied build plans](docker-operations.md#supplied-build-plans).
+
 Account login is explicit operator activity. The app binds browser login requests
 to one saved connection, version, browser session and the enrolled runner. The
 runner's existing internal mediation listener authenticates those requests with

@@ -1,0 +1,54 @@
+"""Image-owned operation contracts for supplied build plans."""
+
+from .build_plan import PACKAGE_HOSTS, package_host, parse_build_plan
+from .contracts import Profile, Rejected, canonical, digest, identifier
+
+
+SETUP_PROFILE_ID = "dynamic-build-setup"
+VALIDATION_PROFILE_ID = "dynamic-build-validation"
+TASK_ARGV = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.build_task")
+SETUP_ARGV = (*TASK_ARGV, "download")
+VALIDATION_ARGV = (*TASK_ARGV, "validate")
+WAITING_EXITS = {
+    20: "A pinned build package was unavailable or failed download verification.",
+    21: "The pinned build environment could not be materialized within the slot limits.",
+}
+
+
+class BuildWaiting(Rejected):
+    """A bounded environment failure that candidate commands cannot report."""
+
+
+def profiles(image, limits):
+    return (
+        Profile(SETUP_PROFILE_ID, 1, image, "setup", SETUP_ARGV, limits, PACKAGE_HOSTS),
+        Profile(VALIDATION_PROFILE_ID, 1, image, "validation", VALIDATION_ARGV, limits),
+    )
+
+
+def context_document(plan, worker_binding, setup_operation_id=None):
+    result = {
+        "schema_version": 1,
+        "kind": "dynamic-build",
+        "worker_binding": worker_binding,
+        "plan": plan,
+    }
+    if setup_operation_id is not None:
+        result["setup_operation_id"] = identifier(setup_operation_id)
+    return result
+
+
+def check_context(document, profile, worker_binding):
+    plan = document.get("plan")
+    setup = document.get("setup_operation_id")
+    if (profile.argv == VALIDATION_ARGV) != (setup is not None) or canonical(
+        document
+    ) != canonical(context_document(plan, worker_binding, setup)):
+        raise Rejected(
+            "Build context differs from the registered phase or worker policy."
+        )
+    return parse_build_plan(plan), digest(canonical(plan))
+
+
+def plan_hosts(plan):
+    return sorted({package_host(package) for package in plan.packages})

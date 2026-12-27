@@ -1,0 +1,159 @@
+plugins {
+    id 'base'
+}
+
+repositories {
+    maven { url = uri(System.getenv('TRIAL_MAVEN_REPOSITORY')) }
+}
+
+configurations {
+    kotlinCompiler
+    appRuntime
+    unitRuntime
+    androidLint
+}
+
+dependencies {
+    kotlinCompiler 'org.jetbrains.kotlin:kotlin-compiler-embeddable:1.4.32'
+    appRuntime 'org.jetbrains.kotlin:kotlin-stdlib:1.4.32'
+    unitRuntime 'junit:junit:4.13.2'
+    androidLint 'com.android.tools.lint:lint:27.1.3'
+}
+
+def tools = file(System.getenv('TRIAL_TOOLS'))
+def androidJar = file("${System.getenv('ANDROID_HOME')}/platforms/android-23/android.jar")
+def aapt2 = new File(tools, 'aapt2/aapt2')
+def main = file('src/main')
+def testSource = file('src/test/kotlin')
+def generated = file("$buildDir/generated")
+def mainClasses = file("$buildDir/classes/main")
+def testClasses = file("$buildDir/classes/test")
+def resourceApk = file("$buildDir/intermediates/resources.apk")
+def dex = file("$buildDir/intermediates/dex")
+def apk = file("$buildDir/outputs/app-debug.apk")
+def debugKey = file("$buildDir/intermediates/debug.p12")
+def javaBin = new File(System.getProperty('java.home'), 'bin')
+def javaClasspath = files(androidJar) + configurations.appRuntime
+def testClasspath = javaClasspath + files(mainClasses) + configurations.unitRuntime
+def signer = files("$tools/sdk/usr/share/java/apksigner.jar", "$tools/sdk/usr/share/java/apksig.jar")
+
+tasks.register('processDebugResources') {
+    doLast {
+        generated.mkdirs()
+        mainClasses.mkdirs()
+        resourceApk.parentFile.mkdirs()
+        def resources = file("$buildDir/intermediates/resources.zip")
+        exec {
+            commandLine aapt2, 'compile', '--dir', new File(main, 'res'), '-o', resources
+        }
+        exec {
+            commandLine aapt2, 'link', '--debug-mode', '--min-sdk-version', '21',
+                '--target-sdk-version', '23', '-I', androidJar, '--manifest',
+                new File(main, 'AndroidManifest.xml'), '--java', generated, '-o', resourceApk, resources
+        }
+        exec {
+            commandLine new File(javaBin, 'javac'), '--release', '8', '-d', mainClasses,
+                new File(generated, 'viberr/trial/frame/R.java')
+        }
+    }
+}
+
+tasks.register('compileDebugKotlin', JavaExec) {
+    dependsOn 'processDebugResources'
+    classpath = configurations.kotlinCompiler
+    mainClass = 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'
+    doFirst {
+        args '-no-stdlib', '-no-reflect', '-jvm-target', '1.8', '-classpath',
+            (javaClasspath + files(mainClasses)).asPath, '-d', mainClasses, new File(main, 'kotlin')
+    }
+}
+
+tasks.register('compileDebugUnitKotlin', JavaExec) {
+    dependsOn 'compileDebugKotlin'
+    classpath = configurations.kotlinCompiler
+    mainClass = 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'
+    doFirst {
+        testClasses.mkdirs()
+        args '-no-stdlib', '-no-reflect', '-jvm-target', '1.8', '-classpath',
+            testClasspath.asPath, '-d', testClasses, testSource
+    }
+}
+
+tasks.register('testDebugUnitTest', Test) {
+    dependsOn 'compileDebugUnitKotlin'
+    testClassesDirs = files(testClasses)
+    classpath = testClasspath + testClassesDirs
+    binaryResultsDirectory = file("$buildDir/test-results/binary")
+    reports.junitXml.outputLocation = file("$buildDir/test-results")
+    reports.html.required = false
+    useJUnit()
+    testLogging.events 'passed', 'failed', 'skipped'
+}
+
+tasks.register('lintDebug', JavaExec) {
+    dependsOn 'compileDebugKotlin'
+    classpath = configurations.androidLint
+    mainClass = 'com.android.tools.lint.Main'
+    doFirst {
+        def input = file(System.getenv('TRIAL_LINT_INPUT'))
+        project.sync { spec ->
+            spec.from(main)
+            spec.into(input)
+        }
+        args '--exitcode', '-Werror', '--check', 'HardcodedText,NewApi',
+            '--compile-sdk-version', '23', '--text', 'stdout',
+            '--xml', file("$buildDir/lint-results-debug.xml"), '--classpath', mainClasses,
+            '--sources', new File(input, 'kotlin'), input
+    }
+}
+
+tasks.register('jarDebugClasses', Jar) {
+    dependsOn 'compileDebugKotlin'
+    from mainClasses
+}
+
+tasks.register('dexDebug', JavaExec) {
+    def classes = tasks.named('jarDebugClasses', Jar)
+    dependsOn classes
+    classpath = files("$tools/r8/r8.jar")
+    mainClass = 'com.android.tools.r8.D8'
+    doFirst {
+        dex.mkdirs()
+        args '--debug', '--min-api', '21', '--lib', androidJar, '--output', dex,
+            classes.get().archiveFile.get().asFile
+        args configurations.appRuntime.files
+    }
+}
+
+tasks.register('zipDebugApk', Zip) {
+    dependsOn 'dexDebug'
+    archiveFileName = 'app-unsigned.apk'
+    destinationDirectory = file("$buildDir/intermediates")
+    from { zipTree(resourceApk) }
+    from dex
+}
+
+tasks.register('assembleDebug') {
+    dependsOn 'zipDebugApk'
+    doLast {
+        apk.parentFile.mkdirs()
+        if (!debugKey.exists()) {
+            exec {
+                commandLine new File(javaBin, 'keytool'), '-genkeypair', '-keystore', debugKey,
+                    '-storetype', 'PKCS12', '-storepass', 'android', '-alias', 'androiddebugkey',
+                    '-dname', 'CN=Viberr Trial', '-keyalg', 'RSA', '-validity', '365', '-noprompt'
+            }
+        }
+        javaexec {
+            classpath = signer
+            mainClass = 'com.android.apksigner.ApkSignerTool'
+            args 'sign', '--ks', debugKey, '--ks-pass', 'pass:android', '--out', apk,
+                tasks.named('zipDebugApk', Zip).get().archiveFile.get().asFile
+        }
+        javaexec {
+            classpath = signer
+            mainClass = 'com.android.apksigner.ApkSignerTool'
+            args 'verify', '--verbose', apk
+        }
+    }
+}

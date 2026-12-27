@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .contracts import Profile, Rejected, canonical, digest
+from .dynamic_build import VALIDATION_ARGV
 from .worker_resources import worker_limits
 
 PROFILE_ID = "viberr-python312-v1"
@@ -43,7 +44,9 @@ PACKAGE_HOSTS = ("pypi.org", "files.pythonhosted.org")
 
 
 def uses_validation_copy(argv: tuple[str, ...]) -> bool:
-    return argv == STDLIB_ARGV or (argv[:-1] == TASK_ARGV and argv[-1] in CHECK_IDS)
+    return argv in {STDLIB_ARGV, VALIDATION_ARGV} or (
+        argv[:-1] == TASK_ARGV and argv[-1] in CHECK_IDS
+    )
 
 
 def recipe_digest(profile_id: str = PROFILE_ID) -> str:
