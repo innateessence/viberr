@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c AS python
-FROM postgres:17@sha256:31ba9c94a03ada9988f2bb493a22a75eef3a185884533e5cdbcd498ea835b08f
+FROM python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS python
+FROM postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
 COPY --from=python /usr/local /usr/local
 RUN ldconfig && python3.12 -I -c 'import hashlib, json, ssl, tarfile, tempfile'
 COPY deploy /usr/local/lib/python3.12/site-packages/deploy
