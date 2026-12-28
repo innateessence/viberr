@@ -28,10 +28,15 @@ unqualified.
 ## Freeze two actual source tasks
 
 Choose two small unmet source changes with testable acceptance criteria. B must
-explicitly contain `Depends on: #<actual A issue number>`. Publish those issues and
-authorize any paid controller execution separately. Save the scenario as JSON
-with owner `10001:10001` and mode `0600` in a private directory in the runner's
-`/var/lib/viberr` volume.
+contain the explicit `Depends on: #<actual A issue number>` directive on its own
+issue-body line. A pre-existing trusted workflow on the inspected base supplies
+the pinned required CI. The bootstrap trial can use worker checks for a first
+PR that introduces CI. For the formal observer, choose a later eligible pair or
+a separately authorized acceptance project. Publish the formal acceptance issues
+and authorize any paid controller execution separately. Save the scenario as
+JSON with owner `10001:10001` and mode `0600` in a private directory in the
+runner's `/var/lib/viberr` volume.
+[Bootstrap trial](docker-operations.md#two-issue-trial).
 
 ```json
 {

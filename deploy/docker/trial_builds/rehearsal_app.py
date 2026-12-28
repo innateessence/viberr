@@ -1,0 +1,658 @@
+"""Serve actual app routes against isolated trial data and controlled GitHub reads."""
+
+from datetime import timedelta
+from ipaddress import ip_address
+import json
+import os
+import re
+import sys
+from time import monotonic
+from unittest.mock import patch
+from urllib.parse import urlsplit
+from uuid import uuid4
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+from django.http import JsonResponse
+from django.utils.crypto import constant_time_compare
+
+
+RUNNER_TOKEN = "trial-rehearsal-runner"
+TRIAL_SCOPE = "99:1001,1002"
+REPOSITORY = "example/project"
+REPOSITORY_API = f"/repos/{REPOSITORY}"
+REPOSITORY_URL = f"https://github.com/{REPOSITORY}"
+REPOSITORY_ID = 99
+OWNER_ID = 42
+IMPORT_TOKEN = "trial-rehearsal-import"
+READ_TOKEN = "trial-rehearsal-source"
+WRITE_TOKEN = "trial-rehearsal-writer"
+ISSUES = {
+    1: (
+        "Bootstrap paired frame readers",
+        "Establish tested JVM Kotlin handset and Node watch scaffolds starting from PLAN.md. Verify both suites.",
+    ),
+    2: (
+        "Implement the shared frame protocol",
+        "Prerequisites #1. Build on the paired frame readers and implement one versioned frame codec. "
+        "Both protocol suites must read the same checked-in TSV vectors.",
+    ),
+    17: (
+        "Unrelated issue arriving during the trial",
+        "Check a separate issue outside the selected scope.",
+    ),
+}
+BACKLOG_PREREQUISITES = {
+    3: "#2",
+    4: "#2",
+    5: "#2",
+    6: "#4",
+    7: "#5",
+    8: "#6 and #7",
+    9: "#3 and #8",
+    10: "#9",
+    11: "#9",
+    12: "#10 and #11",
+    13: "#10",
+    14: "#12",
+    15: "#13 and #14",
+    16: "#15",
+}
+PUBLICATION_STATES = {
+    "open": "awaiting_review",
+    "closed": "closed_unmerged",
+    "missing-ancestry": "blocked",
+    "merged": "merged",
+}
+
+
+def issue_data(number, created):
+    title, body = (
+        ISSUES[number]
+        if number in ISSUES
+        else (
+            f"Backlog issue {number}",
+            f"Prerequisites {BACKLOG_PREREQUISITES[number]}. Leave this future work untouched.",
+        )
+    )
+    return {
+        "number": number,
+        "id": 1000 + number,
+        "title": title,
+        "body": body,
+        "state": "open",
+        "user": {"id": OWNER_ID, "login": "fixture-owner"},
+        "labels": [],
+        "assignees": [],
+        "created_at": created,
+        "updated_at": created,
+    }
+
+
+def git_sha(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise ValueError("A fixture Git commit is required.")
+    return value
+
+
+class Trial:
+    def __init__(self, application):
+        self.application = application
+        self.issues = {}
+        self.base_sha = ""
+        self.pull = {}
+        self.original_base = ""
+        self.merge_is_ancestor = False
+        self.publication_base_is_ancestor = False
+        self.captures_ready = False
+        self.captures_complete = False
+        self.stop_requested = False
+        self.issue_list_revision = 0
+        self.issue_list_deliveries = []
+        self.imports = []
+        self.publication_observations = []
+        self.private_reset = False
+
+    def github(self, url, token, etag="", **kwargs):
+        from work_queue.github import GitHubAPIError
+
+        path = urlsplit(url).path
+        if token not in {IMPORT_TOKEN, READ_TOKEN}:
+            raise GitHubAPIError("Unrecognized disposable import or source credential.")
+        if path == f"{REPOSITORY_API}/issues":
+            revision = f'"trial-{len(self.issues)}-{self.issue_list_revision}"'
+            if etag == revision:
+                return None, {"not_modified": "true"}
+            issues = list(self.issues.values())
+            self.issue_list_deliveries.append([issue["id"] for issue in issues])
+            return issues, {"etag": revision}
+        if path.startswith(f"{REPOSITORY_API}/issues/"):
+            number, _, suffix = path.removeprefix(
+                f"{REPOSITORY_API}/issues/"
+            ).partition("/")
+            if number.isdecimal() and int(number) in self.issues:
+                return ([] if suffix == "comments" else self.issues[int(number)]), {}
+        return self.provider_payload(path), {}
+
+    def provider_payload(self, path):
+        from viberr_runner.delivery import DeliveryError
+
+        if path in {REPOSITORY_API, f"/repositories/{REPOSITORY_ID}"}:
+            return {
+                "id": REPOSITORY_ID,
+                "owner": {"id": OWNER_ID},
+                "full_name": REPOSITORY,
+                "default_branch": "main",
+                "html_url": REPOSITORY_URL,
+                "archived": False,
+                "disabled": False,
+                "permissions": {"push": True},
+            }
+        if path == f"{REPOSITORY_API}/pulls":
+            return [self.pull] if self.pull.get("state") == "open" else []
+        if path == f"{REPOSITORY_API}/git/ref/heads/main":
+            return {
+                "ref": "refs/heads/main",
+                "object": {"type": "commit", "sha": self.base_sha},
+            }
+        if path == f"{REPOSITORY_API}/branches/main":
+            return {"name": "main", "commit": {"sha": self.base_sha}}
+        if path == f"{REPOSITORY_API}/actions/runs":
+            return {"total_count": 0, "workflow_runs": []}
+        if self.pull:
+            pull_path = f"{REPOSITORY_API}/pulls/{self.pull['number']}"
+            if path == pull_path:
+                return self.pull
+            if path in {
+                f"{pull_path}/reviews",
+                f"{pull_path}/comments",
+                f"{REPOSITORY_API}/issues/{self.pull['number']}/comments",
+            }:
+                return []
+            compare_path = f"{REPOSITORY_API}/compare/"
+            if path.startswith(compare_path):
+                base, _, head = path.removeprefix(compare_path).partition("...")
+                merge = self.pull.get("merge_commit_sha")
+                if (base, head) == (self.original_base, merge):
+                    contained = self.publication_base_is_ancestor
+                elif (base, head) == (merge, self.base_sha):
+                    contained = self.merge_is_ancestor
+                else:
+                    raise DeliveryError(
+                        "Unexpected comparison in the disposable trial."
+                    )
+                status = (
+                    ("identical" if base == head else "ahead")
+                    if contained
+                    else "diverged"
+                )
+                return {
+                    "status": status,
+                    "base_commit": {"sha": base},
+                    "merge_base_commit": {"sha": base},
+                }
+        raise DeliveryError("Unexpected GitHub read in the disposable trial.")
+
+    def provider_request(self, client, method, url, payload=None, **kwargs):
+        from viberr_runner.delivery import DeliveryError
+
+        if method != "GET" or client.token != WRITE_TOKEN:
+            raise DeliveryError(
+                "Only the selected disposable publication reader may observe the provider."
+            )
+        return self.provider_payload(urlsplit(url).path)
+
+    def project(self):
+        from projects.models import Project
+
+        return Project.objects.get(repository_url=REPOSITORY_URL + ".git")
+
+    def seed(self, data):
+        from credentials.models import APISettings, Credential, RunnerPreflightGrant
+        from django.db import transaction
+        from django.utils import timezone
+        from projects.models import Project, ValidationChecks
+        from runner_control.auth import token_digest
+        from runner_control.models import RunnerIdentity
+        from runner_control.settings_models import RunnerSettings, TokenBudget
+        from runner_control.test_support import verify_fixture_subscription
+        from work_queue.models import QueueItem
+
+        if self.issues:
+            raise ValueError("The trial is already seeded.")
+        self.original_base = self.base_sha = git_sha(data.get("base_sha"))
+
+        def credential(name, provider, kind, value):
+            result = Credential(name=name, provider=provider, kind=kind)
+            result.set_secret(value)
+            result.save()
+            return result
+
+        with transaction.atomic():
+            runner = RunnerIdentity.objects.create(
+                name="trial-rehearsal", token_digest=token_digest(RUNNER_TOKEN)
+            )
+            account = credential(
+                "Trial fixes and review", "codex", "login", "managed-subscription-login"
+            )
+            account.token_budget = TokenBudget.objects.create(
+                name="Trial weekly reserve", five_hour_remaining_percent=0
+            )
+            account.save(update_fields=["token_budget"])
+            verify_fixture_subscription(account)
+            issue_credential = credential("Trial source", "github", "token", READ_TOKEN)
+            import_credential = credential(
+                "Trial issue import", "github", "token", IMPORT_TOKEN
+            )
+            writer = credential("Trial PR writer", "github", "token", WRITE_TOKEN)
+            APISettings.objects.update_or_create(
+                pk=1, defaults={"github_credential": import_credential}
+            )
+            for entry in (account, issue_credential, writer):
+                RunnerPreflightGrant.objects.create(runner=runner, credential=entry)
+            profile = RunnerSettings.objects.get(pk=1)
+            profile.name = "Rehearsal"
+            profile.identity = runner
+            profile.enabled = True
+            profile.implementation_backend = "codex"
+            profile.implementation_model = "gpt-6.2-sol"
+            profile.implementation_credential = account
+            profile.review_mode = RunnerSettings.RouteMode.INHERIT
+            profile.issue_credential = issue_credential
+            profile.repository_credential = writer
+            profile.save()
+            now = timezone.now()
+            Project.objects.create(
+                name="Paired frame readers",
+                repository_url=REPOSITORY_URL + ".git",
+                monitored=True,
+                fix_issues=True,
+                require_independent_review=True,
+                validation_profile=ValidationChecks.AUTOMATIC,
+                base_branch="main",
+                enabled_at=now,
+                documentation_urls=["https://docs.example.net/watch/frame-format"],
+            )
+        created = (now - timedelta(days=30)).isoformat()
+        self.issues = {number: issue_data(number, created) for number in range(1, 17)}
+        expected_ids = list(range(1001, 1017))
+        for expected in (16, 0):
+            self.issue_list_revision += 1
+            previous_deliveries = len(self.issue_list_deliveries)
+            result = self.sync(expected)
+            delivered = self.issue_list_deliveries[previous_deliveries:]
+            rows = QueueItem.objects.filter(project=self.project())
+            imported_ids = sorted(rows.values_list("github_issue_id", flat=True))
+            if delivered != [expected_ids] or imported_ids != expected_ids:
+                raise RuntimeError(
+                    "Each discovery must deliver and retain the same 16 unique GitHub issue IDs."
+                )
+            self.imports.append(
+                {
+                    **result,
+                    "unique_issues": len(imported_ids),
+                    "delivered_issue_ids": delivered[0],
+                }
+            )
+
+    def sync(self, created):
+        from work_queue.tasks import import_auto_issues
+
+        result = import_auto_issues()
+        if result != {"projects": 1, "created": created, "failed": 0, "skipped": False}:
+            raise RuntimeError(f"Unexpected disposable issue sync result: {result}")
+        return result
+
+    def enter_private(self):
+        from django.db import transaction
+        from projects.access import approved_recipients, runner_choices
+        from projects.models import ProjectMode
+        from runner_control.settings_models import RunnerSettings
+        from work_queue.models import QueueItem
+        from work_queue.services import change_issue_readiness
+
+        project = self.project()
+        if project.mode != ProjectMode.OBSERVE or project.backfill_issues:
+            raise ValueError(
+                "The backlog must be ignored before enabling trial backfill."
+            )
+        with transaction.atomic():
+            for item in QueueItem.objects.filter(
+                project=project, issue_number__range=(3, 16)
+            ):
+                if not change_issue_readiness(
+                    item_id=item.pk,
+                    project_id=project.pk,
+                    version=item.assessment_version,
+                    action="ignore",
+                ):
+                    raise RuntimeError(
+                        "Could not ignore a backlog issue through the queue service."
+                    )
+            profile = RunnerSettings.objects.get(pk=1)
+            project.mode = ProjectMode.PRIVATE
+            project.runner_approvals = approved_recipients(
+                runner_choices(project), [profile.pk]
+            )
+            project.backfill_issues = True
+            project.save()
+
+    def enter_contribute(self):
+        from django.db import transaction
+        from projects.models import ProjectMode
+        from runner_control.models import Run
+        from viberr_runner.private_fix import OUTCOME
+        from work_queue.decisions import issue_readiness
+        from work_queue.models import MergeEvidence, QueueItem
+
+        project = self.project()
+        with transaction.atomic():
+            bootstrap = QueueItem.objects.select_for_update().get(
+                project=project, issue_number=1
+            )
+            dependent = QueueItem.objects.get(project=project, issue_number=2)
+            if (
+                project.mode != ProjectMode.PRIVATE
+                or bootstrap.status != QueueItem.Status.SUCCEEDED
+                or issue_readiness(dependent)[0] != "waiting"
+                or MergeEvidence.objects.filter(repository_id=REPOSITORY_ID).exists()
+                or not bootstrap.runs.filter(
+                    state=Run.State.COMPLETED,
+                    native_outcome=OUTCOME,
+                    result_url="",
+                ).exists()
+            ):
+                raise ValueError(
+                    "A private success must retain its history and leave #2 waiting."
+                )
+            # Give the Contribute proof a fresh attempt. The private run and its evidence stay immutable.
+            QueueItem.objects.filter(pk=bootstrap.pk).update(
+                status=QueueItem.Status.QUEUED,
+                claim_token=None,
+                started_at=None,
+                finished_at=None,
+                branch_name="",
+                base_branch="",
+            )
+            project.mode = ProjectMode.CONTRIBUTE
+            project.publish_prs = True
+            project.save()
+        self.private_reset = True
+
+    def observe(self, step, data):
+        from runner_control.models import Run
+        from runner_control.publication_observations import observe_run
+        from work_queue.decisions import issue_readiness
+        from work_queue.models import MergeEvidence, QueueItem
+
+        run = Run.objects.get(
+            item__project=self.project(),
+            item__issue_number=1,
+            native_outcome="delivered",
+        )
+        pull = data.get("pull")
+        expected = PUBLICATION_STATES[step]
+        if (
+            not isinstance(pull, dict)
+            or type(data.get("head_is_ancestor")) is not bool
+            or type(data.get("publication_base_is_ancestor")) is not bool
+        ):
+            raise ValueError("Controlled PR state and local Git ancestry are required.")
+        if (pull.get("state"), pull.get("merged"), data["head_is_ancestor"]) != {
+            "open": ("open", False, False),
+            "closed": ("closed", False, False),
+            "missing-ancestry": ("closed", True, False),
+            "merged": ("closed", True, True),
+        }[step]:
+            raise ValueError(
+                "Controlled PR evidence does not match the requested phase."
+            )
+        self.pull = pull
+        self.base_sha = git_sha(data.get("base_sha"))
+        self.merge_is_ancestor = data["head_is_ancestor"]
+        self.publication_base_is_ancestor = data["publication_base_is_ancestor"]
+        if self.publication_base_is_ancestor != pull["merged"]:
+            raise ValueError(
+                "The local merge commit must include the original publication base."
+            )
+        self.sync(0)
+        cursor = run.native_status.get("publication_observation", {})
+        # Rehearse provider transitions without waiting out the real observer's polling interval.
+        if cursor.pop("next_attempt_at", None):
+            Run.objects.filter(pk=run.pk).update(
+                native_status={**run.native_status, "publication_observation": cursor}
+            )
+        observe_run(run.pk)
+        run.refresh_from_db()
+        status = run.native_status.get("publication_observation", {}).get("status")
+        following = QueueItem.objects.get(project=self.project(), issue_number=2)
+        readiness = issue_readiness(following)[0]
+        merges = MergeEvidence.objects.filter(
+            repository_id=REPOSITORY_ID, issue_number=1
+        )
+        if (
+            status != expected
+            or readiness != ("ready" if step == "merged" else "waiting")
+            or merges.count() != int(step == "merged")
+        ):
+            raise RuntimeError(
+                f"Unexpected publication observation at {step}: {status}, issue #2 {readiness}."
+            )
+        self.publication_observations.append(
+            {
+                "phase": step,
+                "status": status,
+                "issue_2_readiness": readiness,
+                "base_sha": self.base_sha,
+                "merge_sha": pull.get("merge_commit_sha") or "",
+                "merge_is_ancestor": self.merge_is_ancestor,
+                "publication_base_is_ancestor": self.publication_base_is_ancestor,
+            }
+        )
+        self.captures_ready |= step == "open"
+
+    def proof(self):
+        from runner_control.models import Run
+        from work_queue.decisions import current_assessment, issue_readiness
+        from work_queue.models import MergeEvidence, QueueItem
+
+        project = self.project()
+        issues = {}
+        for item in (
+            QueueItem.objects.filter(project=project)
+            .select_related("project")
+            .order_by("issue_number")
+        ):
+            readiness, reason = issue_readiness(item)
+            issues[str(item.issue_number)] = {
+                "item_id": item.pk,
+                "issue_id": item.github_issue_id,
+                "readiness": readiness,
+                "reason": reason,
+                "status": item.status,
+                "prerequisites": (current_assessment(item) or {}).get(
+                    "prerequisites", []
+                ),
+                "explicit_dependencies": item.dependencies,
+                "assessment_version": item.assessment_version,
+            }
+        runs = []
+        for run in (
+            Run.objects.filter(item__project=project)
+            .select_related("item", "retention")
+            .order_by("created_at")
+        ):
+            runs.append(
+                {
+                    "id": str(run.pk),
+                    "number": run.item.issue_number,
+                    "workflow": run.configuration_snapshot.get("workflow"),
+                    "state": run.state,
+                    "outcome": run.native_outcome,
+                    "result_url": run.result_url,
+                    "retention_acknowledged": bool(
+                        getattr(
+                            getattr(run, "retention", None),
+                            "reporting_acknowledged_at",
+                            None,
+                        )
+                    ),
+                    "evidence": list(run.evidence.values_list("kind", flat=True)),
+                    "artifacts": list(
+                        run.factory_artifacts.values_list("role", flat=True)
+                    ),
+                }
+            )
+        return {
+            "schema_version": 1,
+            "project_id": project.pk,
+            "mode": project.mode,
+            "backfill_issues": project.backfill_issues,
+            "issues": issues,
+            "runs": runs,
+            "imports": self.imports,
+            "publication_observations": self.publication_observations,
+            "merge_evidence": list(
+                MergeEvidence.objects.filter(repository_id=REPOSITORY_ID).values(
+                    "issue_number", "pull_number", "merge_sha", "provenance"
+                )
+            ),
+            "fixture_requeued_private_success": self.private_reset,
+        }
+
+    def control(self, action, data):
+        from django.utils import timezone
+
+        if action == "wait-captures":
+            return {"ready": self.captures_ready, "captured": self.captures_complete}
+        if action == "captures-complete" and self.captures_ready:
+            self.captures_complete = True
+            return {"captured": True}
+        if action == "stop":
+            self.stop_requested = True
+            return {"stopped": True}
+        if action == "seed":
+            self.seed(data)
+        elif action == "private":
+            self.enter_private()
+        elif action == "contribute":
+            self.enter_contribute()
+        elif action == "arrive" and 17 not in self.issues:
+            self.issues[17] = issue_data(17, timezone.now().isoformat())
+            self.sync(1)
+        elif action in PUBLICATION_STATES:
+            self.observe(action, data)
+        elif action != "proof":
+            raise ValueError("Unknown trial step or duplicate issue arrival.")
+        return self.proof()
+
+    def __call__(self, environ, start_response):
+        path = environ["PATH_INFO"]
+        if not path.startswith("/rehearsal/"):
+            return self.application(environ, start_response)
+        if not constant_time_compare(
+            environ.get("HTTP_AUTHORIZATION", ""), f"Bearer {RUNNER_TOKEN}"
+        ):
+            response = JsonResponse(
+                {"error": "Disposable rehearsal authentication required."}, status=403
+            )
+        elif environ["REQUEST_METHOD"] != "POST":
+            response = JsonResponse(
+                {"error": "Use POST for a rehearsal step."}, status=405
+            )
+        else:
+            try:
+                size = int(environ.get("CONTENT_LENGTH") or 0)
+                if not 0 <= size <= 32768:
+                    raise ValueError("Rehearsal control body is too large.")
+                data = json.loads(environ["wsgi.input"].read(size)) if size else {}
+                if not isinstance(data, dict):
+                    raise ValueError("Rehearsal control body must be an object.")
+                response = JsonResponse(
+                    self.control(path.removeprefix("/rehearsal/").rstrip("/"), data)
+                )
+            except ValueError as exc:
+                response = JsonResponse({"error": str(exc)}, status=400)
+        start_response(
+            f"{response.status_code} {response.reason_phrase}", list(response.items())
+        )
+        return response
+
+
+class TrialRequestHandler(WSGIRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+class TrialServer(WSGIServer):
+    def get_request(self):
+        request, address = super().get_request()
+        request.settimeout(10)
+        return request, address
+
+
+def main():
+    if (
+        os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1"
+        or os.environ.get("VIBERR_TRIAL_SCOPE") != TRIAL_SCOPE
+        or os.environ.get("VIBERR_POSTGRES_DB") != "viberr_checks"
+        or os.environ.get("VIBERR_POSTGRES_USER") != "viberr_checks"
+        or os.environ.get("VIBERR_POSTGRES_HOST") != "postgres"
+    ):
+        raise RuntimeError(
+            "The trial app requires the disposable rehearsal database and exact scope."
+        )
+    address = ip_address(sys.argv[1])
+    if (
+        address.version != 4
+        or not address.is_private
+        or address.is_loopback
+        or address.is_unspecified
+    ):
+        raise RuntimeError(
+            "The trial app must bind to its private runner network address."
+        )
+
+    from django.db import connection
+    from viberr_app.wsgi import application
+
+    # The ordinary web process and its schedulers remain connected to viberr_checks.
+    connection.settings_dict["TEST"]["NAME"] = f"rehearsal_{uuid4().hex}"
+    connection.creation.create_test_db(verbosity=0, autoclobber=False)
+    trial = Trial(application)
+    try:
+        with (
+            patch("work_queue.github.github_read", side_effect=trial.github),
+            patch(
+                "runner_control.analysis_source.github_read", side_effect=trial.github
+            ),
+            patch("runner_control.review_source.github_read", side_effect=trial.github),
+            patch(
+                "viberr_runner.delivery.GitHubDeliveryClient.request",
+                autospec=True,
+                side_effect=trial.provider_request,
+            ),
+            patch(
+                "socket.create_connection",
+                side_effect=RuntimeError(
+                    "External HTTP is disabled in the disposable app."
+                ),
+            ),
+            make_server(
+                str(address),
+                8796,
+                trial,
+                server_class=TrialServer,
+                handler_class=TrialRequestHandler,
+            ) as server,
+        ):
+            server.timeout = 1
+            print("Disposable rehearsal app ready.", flush=True)
+            deadline = monotonic() + 1800
+            while not trial.stop_requested and monotonic() < deadline:
+                server.handle_request()
+    finally:
+        connection.creation.destroy_test_db("viberr_checks", verbosity=0)
+
+
+if __name__ == "__main__":
+    main()

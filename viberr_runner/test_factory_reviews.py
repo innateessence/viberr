@@ -2091,17 +2091,15 @@ class NativeFactoryEngineTests(unittest.TestCase):
                 },
             }
 
-        def request(method, path, payload=None):
+        def request(method, path, payload=None, *, query=None):
             if method == "GET" and path == run_path:
                 return {
                     "run": {"plan_reference": fixture.state["native"]["plan"]["id"]}
                 }
             if method == "GET" and path.startswith(run_path + "plans/"):
                 return {"plan": fixture.state["native"]["plan"]}
-            if method == "GET" and path.startswith(
-                run_path + "factory/artifacts/?after="
-            ):
-                after = int(path.rsplit("=", 1)[-1])
+            if method == "GET" and path == run_path + "factory/artifacts/":
+                after = query["after"]
                 entries = [
                     detail(entry)
                     for entry in queue.factory_artifacts[after : after + 10]

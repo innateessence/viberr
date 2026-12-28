@@ -13,6 +13,7 @@ from projects.access import github_read_references
 from viberr_app.api import read_body, string_field
 from viberr_runner.factory_routing import AGENT_ROLES, factory_role_stage
 from work_queue.models import QueueItem
+from work_queue.trial_scope import current_trial_scope
 
 from .api import run_response
 from .auth import runner_api_view
@@ -98,6 +99,11 @@ def preflight_configuration(data, runner):
         elif (backend, reference) != (selected_backend, selected_reference):
             unavailable("The preflight account does not match the selected task.")
         return {**profile, "projects": [project]}
+    scope = current_trial_scope()
+    if scope is not None and (
+        not scope or data.get("backend") not in {"codex", "claude"}
+    ):
+        unavailable("Trial task preflight requires an exact scoped candidate.")
     profiles = [
         profile
         for profile in configuration["profiles"]
@@ -514,8 +520,10 @@ def secret_document(data, runner):
             elif data["purpose"] in {
                 "implementation",
                 "review",
-            } and "review" in workflow_stages(
-                run.configuration_snapshot["effective"], "native"
+            } and (
+                "trial_scope" in run.configuration_snapshot
+                or "review"
+                in workflow_stages(run.configuration_snapshot["effective"], "native")
             ):
                 run, document = lock_scope(run, uuid_field(data, "claim_token"))
                 authorize(run, document)

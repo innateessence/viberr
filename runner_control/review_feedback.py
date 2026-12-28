@@ -21,6 +21,7 @@ from viberr_runner.gates import schedule
 from viberr_runner.review_contract import ReviewContractError
 from work_queue.models import QueueItem
 from work_queue.services import review_wait_reason
+from work_queue.trial_scope import trial_claim_allowed
 
 from .api import run_response
 from .auth import runner_api_view, token_digest
@@ -353,6 +354,10 @@ def _feedback(runner, run_id, claim, data, request_secrets):
         prior is None
         or prior.payload.get("actor_id") != data["actor_id"]
         or prior.payload.get("digest") != data["digest"]
+    ):
+        return _done()
+    if (prior is None or action == "confirm") and not trial_claim_allowed(
+        run.item, snapshot.get("trial_scope")
     ):
         return _done()
 

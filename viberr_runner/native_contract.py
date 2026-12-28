@@ -192,6 +192,13 @@ def branch(value):
     return value
 
 
+def checkout_branch(value):
+    name = branch(value)
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", name) is None:
+        raise NativeContractError("Invalid checkout branch.")
+    return name
+
+
 def repository(value):
     text(value, 201)
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value) is None:

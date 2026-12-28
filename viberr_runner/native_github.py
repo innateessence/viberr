@@ -4,8 +4,13 @@ from urllib.parse import quote
 
 from .context import repository_path
 from .delivery import DeliveryError, DeliveryUnknown, GitHubDeliveryClient
-from .native_contract import NativeContractError, positive, sha, validate_fork
-from .workspaces import WorkspaceError, validate_branch
+from .native_contract import (
+    NativeContractError,
+    checkout_branch,
+    positive,
+    sha,
+    validate_fork,
+)
 
 
 def repository_identity(value, *, expected_id=None):
@@ -21,10 +26,8 @@ def repository_identity(value, *, expected_id=None):
         url = f"https://github.com/{repository}"
         if value["html_url"] != url or repository_path(url).lstrip("/") != repository:
             raise ValueError
-        validate_branch(branch)
-        if not branch:
-            raise ValueError
-    except (KeyError, TypeError, ValueError, WorkspaceError):
+        checkout_branch(branch)
+    except (KeyError, TypeError, ValueError):
         raise DeliveryError(
             "GitHub repository identity does not match the selected project."
         ) from None

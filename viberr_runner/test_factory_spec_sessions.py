@@ -19,7 +19,7 @@ from viberr_runner.native_contract import (
     validate_factory_paths,
     workspace_record,
 )
-from viberr_runner.native_lifecycle import NativeLifecycle
+from viberr_runner.native_lifecycle import NativeFailure, NativeLifecycle
 from viberr_runner.native_sessions import NativeSessionError
 from viberr_runner.native_workspace import save_artifact
 from viberr_runner.recovery import ReconciliationRequired
@@ -1531,6 +1531,65 @@ class FactorySpecSessionTests(unittest.TestCase):
             "summary": "Add the first working build.",
             "criteria": [entry["id"] for entry in CRITERIA],
         }
+
+    def test_running_automatic_setup_can_refresh_source_after_restart(self):
+        self.prepare_automatic_first_build(factory=True)
+        self.advance(lambda: self.state["native"].get("validation", {}).get("session"))
+        session = self.state["native"]["validation"]["session"]
+        setup, verification = [
+            entry["manifest"]["operation_id"] for entry in session["operations"]
+        ]
+        self.assertIn(setup, self.executor.started)
+        self.assertNotIn(verification, self.executor.started)
+        native_fixture.NativeLifecycleTests.occupied_worker(self, setup)
+        self.state["native"]["source_checked_at"] = 0
+        self.journal.save(self.state)
+        self.state = self.journal.load()
+        started = list(self.executor.started)
+
+        self.assertEqual(self.step(), "running")
+        self.assertGreater(self.state["native"]["source_checked_at"], 0)
+        self.assertEqual(self.executor.started, started)
+
+        engine = self.engine()
+        engine.state = self.state
+        qualified = self.executor.capabilities()
+        for options in ({"force_source": True}, {"publication_intent": str(uuid4())}):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(NativeFailure, "capacity blocks validation"),
+            ):
+                engine.checkpoint(**options)
+        with self.assertRaisesRegex(ReconciliationRequired, "before resume"):
+            engine.require_runtime(qualified, resuming=True)
+        engine.native["paused"] = True
+        with self.assertRaisesRegex(NativeFailure, "capacity blocks validation"):
+            engine.require_runtime(qualified, supervising=True)
+        engine.native.pop("paused")
+        for fields in (
+            {"active_operation_id": verification},
+            {"active_operation_id": str(uuid4())},
+            {"qualified": False},
+            {"fenced": True},
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(NativeFailure, "capacity blocks validation"),
+            ):
+                engine.require_runtime({**qualified, **fields}, supervising=True)
+        with self.assertRaisesRegex(
+            ReconciliationRequired, "different worker instance, boot"
+        ):
+            engine.require_runtime(
+                {**qualified, "worker_boot": str(uuid4())}, supervising=True
+            )
+
+        resources = engine.resources.load(self.run_id)
+        resources["operations"][setup]["manifest"]["source_digest"] = "f" * 64
+        engine.resources.save(resources)
+        with self.assertRaisesRegex(NativeFailure, "capacity blocks validation"):
+            engine.require_runtime(qualified, supervising=True)
+        self.assertEqual(self.executor.started, started)
 
     def assert_automatic_first_build_feedback(self, *, factory):
         self.prepare_automatic_first_build(factory=factory)

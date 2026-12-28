@@ -121,6 +121,72 @@ binary or unavailable. Use the code area's scrollbars to inspect long lines.
 See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
 and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 
+## Two-issue trial
+
+Run the bootstrap rehearsal against a fresh disposable four-container
+installation. The controlled GitHub API and synthetic provider responses use a
+fixture repository beginning with only `PLAN.md`.
+
+```sh
+bash deploy/docker/checks.sh trial-rehearsal
+```
+
+The check output directory contains `trial-rehearsal.json` and a `browser/`
+directory with Queue and History screenshots. Set `VIBERR_CHECK_OUTPUT` to
+choose a fresh directory.
+
+The rehearsal checks repeated discovery, backfill, triage, scoped execution,
+Automatic checks, independent review and publication recovery. It tests that
+opening or closing an unmerged PR and saving a private fix leave the second
+issue waiting. A simulated human merge into the base releases it. The first
+candidate's checks run without existing GitHub CI. Any workflow it adds can
+serve later changes once a human merges it and it has been approved on the base.
+
+Both protocol suites read the same tab-separated `protocol/vectors.txt` file.
+During a real trial, an unclassified file format can block review even after
+Automatic checks pass. Inspect the changed paths and configure the affected
+paths for the appropriate web or native review in the project factory settings,
+with matching visual evidence for those requirements.
+
+The following procedure applies to a real project only with separate
+authorization for the installation, provider execution and GitHub writes.
+
+1. Keep processing disabled. Request maintenance drain and wait for confirmed
+   idle using the [drain procedure](#drain-backup-and-upgrade). Verify the
+   current worker boot and get acceptance for the selected provider, account
+   and models. Confirm source access, schedule and subscription reserves.
+   [Qualification and readiness](#qualification-and-readiness).
+2. Keep the drain in place. Set `VIBERR_TRIAL_SCOPE=99:1001,1002` in the
+   installation's `.env` or equivalent Compose environment and recreate the
+   app service using that environment. Substitute the verified repository ID
+   and the two distinct GitHub issue IDs. Run discovery twice and confirm the
+   expected issues appear once each. Use **Ignore** for preexisting #3 through #16 before
+   enabling **Backfill issues**. Select **Automatic** checks, enable **Fix
+   issues** and **Require independent review**, and approve only the intended
+   Code Runner. Confirm that only the selected pair can enter triage and that
+   unrelated work, including new arrivals and manual tasks, is outside
+   execution scope.
+   [Scope and eligibility rules](github-work-selection.md#two-issue-trial-scope).
+3. With publication separately authorized, use **Contribute** and a distinct
+   GitHub publication credential. Allow only **Open and maintain Viberr pull
+   requests** and set **Open pull request limit** to one. Keep review posting
+   and issue filing off. After confirming scope and readiness, enable the
+   authorized runner and release the drain. Inspect #1's source changes,
+   check results, independent review and PR description. For a first PR
+   with no trusted CI on the base, record that CI is absent along with the
+   worker check results. Humans decide whether to merge each PR. Verify #2
+   waits for #1's merge into the configured base and then builds from that base.
+4. When the trial ends, disable processing and restore the drain. Record
+   commits, checks, usage, waits, screenshots and any uncertain writes. Use
+   the original attempt for recovery before any retry. Keep other work on hold
+   until authorized to expand scope. Clear the setting and recreate the app
+   only after reconciling the trial and while processing is still disabled.
+   [Runner recovery](runner-recovery.md).
+
+Use a later eligible pair with trusted CI already on its base and the explicit
+dependency directive, or a separately authorized acceptance project, for the
+[formal release observer](factory-acceptance.md#freeze-two-actual-source-tasks).
+
 ## Python dependency pins
 
 The application installs the exact Python 3.12 runtime closure in

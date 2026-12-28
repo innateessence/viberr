@@ -23,6 +23,12 @@ from viberr_runner.reference_docs import ReferenceError, validate_catalog
 
 from work_queue.models import QueueItem
 from work_queue.services import claim_item, finish_item, reserve_triage
+from work_queue.trial_scope import (
+    TRIAL_SCOPE_CONFLICT,
+    current_trial_scope,
+    trial_claim_allowed,
+    trial_claim_binding,
+)
 
 from .auth import token_digest
 from .configuration import locked_configuration_snapshot
@@ -99,6 +105,13 @@ def verify_active(run, claim_token, *, allow_cancellation=False, allow_triage=Fa
         raise RunConflict("Run no longer owns active work.")
     if not constant_time_compare(str(item.claim_token), str(claim_token)):
         raise RunConflict("Item is not running under this claim.")
+    if not allow_cancellation:
+        authorize_trial_claim(run)
+
+
+def authorize_trial_claim(run):
+    if not trial_claim_allowed(run.item, run.configuration_snapshot.get("trial_scope")):
+        raise RunConflict(TRIAL_SCOPE_CONFLICT)
 
 
 def is_review_run(run):
@@ -168,6 +181,8 @@ def claim_run(
         run = owned_run(runner, run_id)
         if settle_empty or run.state == Run.State.EMPTY:
             return run
+        if run.state == Run.State.ACTIVE:
+            authorize_trial_claim(run)
         if exact:
             if (
                 run.item_id != item_id
@@ -289,6 +304,9 @@ def claim_run(
         )
     if item is None:
         raise RunConflict("Candidate work changed; fetch candidates again.")
+    trial_scope = current_trial_scope()
+    if trial_scope:
+        snapshot["trial_scope"] = trial_claim_binding(item, trial_scope)
     if schedule(profile["global"], timezone.now())[0] is None:
         raise RunConflict(
             "The selected profile's processing window closed before claim."

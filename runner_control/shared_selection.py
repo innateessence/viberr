@@ -7,6 +7,7 @@ from viberr_runner.automatic import automatic_project
 from viberr_runner.reference_docs import ReferenceError, validate_catalog
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
+from work_queue.trial_scope import current_trial_scope
 
 from .configuration import shared_configuration
 from .configuration_order import turn_order
@@ -125,6 +126,8 @@ def item_binding(item):
             item.priority,
             item.issue_revision,
             item.assessment_version,
+            item.github_repository_id,
+            item.github_issue_id,
             item.repository_url,
             item.base_branch,
             item.requested_branch,
@@ -236,11 +239,13 @@ def selections(runner, configuration, *, manual_only):
 
 
 def selection_token(configuration, choices, manual_only):
+    scope = current_trial_scope()
     return json_digest(
         [
             configuration["revision"],
             manual_only,
             [(row, binding) for _, row, binding in choices],
+            *([scope] if scope is not None else []),
         ]
     )
 
@@ -293,6 +298,7 @@ def candidates(runner, *, manual_only=False, after=None):
         result["automatic_intake_blocked"] = True
     if (
         not choices
+        and current_trial_scope() != ()
         and not Run.objects.filter(state=Run.State.ACTIVE).exists()
         and not SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists()
     ):

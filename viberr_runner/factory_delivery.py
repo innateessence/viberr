@@ -101,7 +101,9 @@ def artifact_summaries(host):
     records, after = [], 0
     for _ in range(101):
         page = host.client.request(
-            "GET", f"/api/v1/runner/runs/{host.run_id}/factory/artifacts/?after={after}"
+            "GET",
+            f"/api/v1/runner/runs/{host.run_id}/factory/artifacts/",
+            query={"after": after},
         )
         entries = page.get("artifacts")
         if not isinstance(entries, list) or len(entries) > 10:

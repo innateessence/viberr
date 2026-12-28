@@ -29,6 +29,7 @@ from viberr_runner.triage import MAX_PREREQUISITES, triage_context
 
 from .github import pull_revision
 from .models import MergeEvidence, QueueItem
+from .trial_scope import current_trial_scope, restrict_trial_items
 
 
 ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
@@ -821,6 +822,7 @@ def claimable_items(
     queued = QueueItem.objects.filter(
         selection, status=QueueItem.Status.QUEUED
     ).select_related("project")
+    queued = restrict_trial_items(queued, current_trial_scope())
     if source is not None:
         queued = queued.filter(source=source)
     if item_ids is not None:

@@ -768,7 +768,7 @@ class NativeLifecycle:
                 self.require_factory_role_registration(factory_role, capabilities)
             self.require_runtime(
                 capabilities,
-                supervising=active_prompt
+                supervising=(active_prompt or self.native["phase"] == "validation")
                 and not force_source
                 and publication_intent is None,
             )
@@ -888,15 +888,37 @@ class NativeLifecycle:
             not idle and not isinstance(active_operation_id, str)
         ):
             return None
-        if self.native["phase"] == "agent":
+        phase = self.native["phase"]
+        kind = "agent"
+        if phase == "agent":
             agent = self.native.get("agent", {})
             if agent.get("start_intent") is not True:
                 return None
             frozen_operation_id = agent.get("request", {}).get("operation_id")
             session = agent.get("session") or {}
-        elif self.native["phase"] == "factory":
+        elif phase == "factory":
             frozen_operation_id, operation = self.active_factory_operation()
             session = operation.get("session") or {}
+        elif phase == "validation" and not (allow_exited or self.native.get("paused")):
+            validation = self.native.get("validation", {}).get("session", {})
+            if "automatic" not in validation:
+                return None
+            manifest = next(
+                (
+                    entry["manifest"]
+                    for entry in self.validator.checked(validation)
+                    if entry["manifest"]["operation_id"] == active_operation_id
+                ),
+                None,
+            )
+            if manifest is None:
+                return None
+            kind = "validation"
+            frozen_operation_id = manifest["operation_id"]
+            session = {
+                "manifest": manifest,
+                "execution_identity": validation["automatic"]["execution_identity"],
+            }
         else:
             return None
         operation_id = frozen_operation_id if idle else active_operation_id
@@ -907,7 +929,7 @@ class NativeLifecycle:
         manifest = session.get("manifest", {})
         if (
             frozen_operation_id != operation_id
-            or record["kind"] != "agent"
+            or record["kind"] != kind
             or record["manifest"] != manifest
             or manifest.get("operation_id") != operation_id
             or manifest.get("run_id") != self.run_id

@@ -61,6 +61,12 @@ from .decisions import (
 )
 from .github import issue_revision
 from .models import IssueDecision, MergeEvidence, QueueItem
+from .trial_scope import (
+    TRIAL_SCOPE_CONFLICT,
+    current_trial_scope,
+    trial_claim_allowed,
+    trial_item_allowed,
+)
 
 
 ISSUE_CLOSED_CANCELLATION = "GitHub issue was closed."
@@ -962,7 +968,8 @@ def reserve_triage(item, *, run_id):
         return None
     current.project = project
     if (
-        Run.objects.filter(Q(pk=run_id) | Q(state=Run.State.ACTIVE)).exists()
+        not trial_item_allowed(current, current_trial_scope())
+        or Run.objects.filter(Q(pk=run_id) | Q(state=Run.State.ACTIVE)).exists()
         or triage_wait_reason(current)
         or item_capacity_wait_reason(current)
     ):
@@ -1001,6 +1008,7 @@ def finish_triage(
     )
     if (
         (canceled or not discard or bool(error))
+        and trial_claim_allowed(current, run.configuration_snapshot.get("trial_scope"))
         and run.source_snapshot == triage_identity(current)
         and run.configuration_snapshot.get("access_version") == project.access_version
         and not triage_wait_reason(
@@ -1082,7 +1090,8 @@ def claim_item(
         return None
     item.project = project
     if (
-        review != (item.source == QueueItem.Source.PULL)
+        not trial_item_allowed(item, current_trial_scope())
+        or review != (item.source == QueueItem.Source.PULL)
         or analysis != (item.source == QueueItem.Source.ANALYSIS)
         or (review or analysis)
         and not native
@@ -1824,6 +1833,8 @@ def verify_source_claim(item, claim_token):
         claim_token
     ):
         raise ValidationError("Item is not running under this claim.")
+    if not trial_item_allowed(item, current_trial_scope()):
+        raise ValidationError(TRIAL_SCOPE_CONFLICT)
 
 
 @sensitive_variables()
