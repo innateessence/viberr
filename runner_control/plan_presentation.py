@@ -105,6 +105,7 @@ GATE_BUDGET_FIELDS = {
     "five_hour_remaining_percent",
 }
 GATE_DRAIN_FIELDS = {"drain_at_hours", "drain_remaining_percent"}
+WEEKLY_ONLY_RESERVE_WAIT = "Weekly-only coverage requires a 0% 5-hour reserve."
 GATE_WAIT_REASONS = (
     (("release_disabled",), "Execution is disabled pending release qualification."),
     (("paused",), "Processing is paused."),
@@ -384,22 +385,41 @@ def _reports_account_blocker(reading, profile_accounts):
     )
 
 
+def weekly_only_reserve_conflict(reading):
+    return (
+        reading.get("backend") == "codex"
+        and reading.get("status") == "conflict"
+        and reading.get("window_capability") == "weekly_only"
+    )
+
+
 def queued_profile_account_wait(report, profile_accounts, workflow_accounts):
     legacy = report["schema_version"] == 1
+    readings = report.get("readings") or []
+    participating = [
+        reading
+        for reading in readings
+        if isinstance(reading, dict)
+        and gate_account_key(reading) in workflow_accounts
+        and (legacy or _reports_account_blocker(reading, profile_accounts))
+    ]
     for codes, label in GATE_WAIT_REASONS:
         matches = [code for code in codes if code in report["reasons"]]
         if not matches:
             continue
         if not matches[0].startswith("usage_"):
             return label
-        readings = report.get("readings") or []
+        if (
+            not legacy
+            and "usage_reserve" in matches
+            and any(weekly_only_reserve_conflict(reading) for reading in participating)
+        ):
+            return WEEKLY_ONLY_RESERVE_WAIT
         statuses = [code.removeprefix("usage_") for code in matches]
         if any(
-            isinstance(reading, dict)
-            and reading.get("status") in statuses
-            and gate_account_key(reading) in workflow_accounts
-            and (legacy or _reports_account_blocker(reading, profile_accounts))
-            for reading in readings
+            reading.get("status") in statuses
+            and (legacy or not weekly_only_reserve_conflict(reading))
+            for reading in participating
         ):
             return label
         if (
@@ -1715,9 +1735,68 @@ def usage_entry_current(entry, revisions, latest_checked, now):
     )
 
 
+def incomplete_codex_ready(reading):
+    if (
+        reading["backend"] != "codex"
+        or reading["status"] != "ready"
+        or reading.get("token_budget") is None
+        or reading.get("window_capability") == "weekly_only"
+    ):
+        return False
+    windows = reading["windows"]
+    return (
+        len(windows) != 2
+        or {row["window_id"] for row in windows} != {"weekly", "five_hour"}
+        or any(
+            row["status"] != "ready"
+            or row["remaining_percent"] is None
+            or row["reset_at"] is None
+            for row in windows
+        )
+    )
+
+
+def subscription_window_note(reading, now):
+    if reading["backend"] != "codex":
+        return ""
+    windows = reading["windows"]
+    if reading.get("window_capability") == "weekly_only":
+        [weekly] = windows
+        observed = gate_timestamp(weekly.get("observed_at"))
+        reset = gate_timestamp(weekly.get("reset_at"))
+        if (
+            observed is None
+            or observed > now
+            or reset is None
+            or usage_observation_expired(observed, now, reset)
+        ):
+            return ""
+        if weekly_only_reserve_conflict(reading):
+            return WEEKLY_ONLY_RESERVE_WAIT
+        return "Weekly-only coverage confirmed."
+    if (
+        reading.get("token_budget")
+        and reading["status"] == "missing"
+        and not any(
+            window["window_id"] == "five_hour"
+            and window["status"] in {"ready", "reserve"}
+            and window["remaining_percent"] is not None
+            and window["reset_at"] is not None
+            for window in windows
+        )
+    ):
+        return "A 5-hour reading or Codex confirmation of weekly-only coverage is required."
+    return ""
+
+
 def activity_usage_fresh(reading, checked, now):
     windows = {window["window_id"]: window for window in reading["windows"]}
-    if set(windows) != {"weekly", "five_hour"}:
+    required = (
+        {"weekly"}
+        if reading.get("window_capability") == "weekly_only"
+        else {"weekly", "five_hour"}
+    )
+    if set(windows) != required:
         return False
     for window in windows.values():
         observed = gate_timestamp(window.get("observed_at"))
@@ -1842,13 +1921,23 @@ def present_gates(
             safe.activity_readings if for_activity else safe.report.get("readings", [])
         )
         for reading in readings:
+            if entry.report.get("schema_version") == 2 and incomplete_codex_ready(
+                reading
+            ):
+                reading["status"] = "missing"
             if "token_budget" not in reading:
                 reading["token_budget"] = safe.report.get("token_budget")
             reading["connection_name"] = data[2].get(
                 str(reading.get("credential_id")), "Subscription connection"
             )
+            if not safe.stale and not safe.configuration_changed:
+                reading["window_note"] = subscription_window_note(reading, now)
             drain = reading.get("weekly_drain")
             if drain:
+                checked = reading.get("activity_checked_at", entry.checked_at)
+                reading["weekly_drain_stale"] = not activity_usage_fresh(
+                    reading, checked, now
+                )
                 reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))
         result.append(safe)
     seen = set()

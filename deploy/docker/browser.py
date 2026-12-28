@@ -850,6 +850,27 @@ async def capture_documentation_approval(page, name, folder):
 
 async def capture_diagnostics(page, name, folder):
     captures = []
+
+    async def capture_subscription_details(region_name, filename):
+        region = page.get_by_role("region", name=region_name, exact=True)
+        for message in (
+            "Weekly-only coverage confirmed.",
+            "A 5-hour reading or Codex confirmation of weekly-only coverage is required.",
+            "Weekly-only coverage requires a 0% 5-hour reserve.",
+        ):
+            await expect(region.get_by_text(message, exact=True)).to_be_visible()
+        assert await region.evaluate(
+            "element => element.scrollWidth <= element.clientWidth"
+        )
+        await page.evaluate("window.scrollTo(0, 0)")
+        clip = await region.bounding_box()
+        assert clip is not None
+        path = folder / f"{filename}-{name}.png"
+        await page.screenshot(path=str(path), full_page=True, clip=clip)
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
     for route, heading in [("/system/", "Health"), ("/activity/", "Activity")]:
         await page.goto(BASE + route, wait_until="networkidle")
         await expect(
@@ -880,6 +901,9 @@ async def capture_diagnostics(page, name, folder):
                 assert worker["x"] == scheduler["x"] and worker["y"] > scheduler["y"]
             else:
                 assert worker["x"] > scheduler["x"] and worker["y"] < scheduler["y"]
+            await capture_subscription_details(
+                "Schedule and processing diagnostics", "subscription-windows"
+            )
         assert await page.evaluate(
             "document.documentElement.scrollWidth <= window.innerWidth"
         )
@@ -888,6 +912,21 @@ async def capture_diagnostics(page, name, folder):
         captures.append(
             {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
         )
+    await page.goto(BASE + "/", wait_until="networkidle")
+    assert await page.evaluate(
+        "document.documentElement.scrollWidth <= window.innerWidth"
+    )
+    badges = page.get_by_role("region", name="Account capacity").locator(
+        ".dashboard-badge"
+    )
+    assert await badges.evaluate_all(
+        """badges => badges.length >= 3 && badges.every(badge => {
+            const text = document.createRange();
+            text.selectNodeContents(badge);
+            return text.getClientRects().length === 1 && badge.scrollWidth <= badge.clientWidth;
+        })"""
+    )
+    await capture_subscription_details("Account capacity", "subscription-capacity")
     return captures
 
 

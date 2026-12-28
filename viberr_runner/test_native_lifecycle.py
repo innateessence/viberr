@@ -26,6 +26,7 @@ from viberr_runner.client import (
 from viberr_runner.controller import Controller
 from viberr_runner.backend_registry import BackendRegistry
 from viberr_runner.gates import (
+    CodexWeeklyOnly,
     GateEvaluator,
     UsageReading,
     UsageWindow,
@@ -314,10 +315,15 @@ class Queue:
 
 
 class SubscriptionGate:
-    def __init__(self, fixture, *, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(
+        self, fixture, *, clock=lambda: datetime.now(timezone.utc), weekly_only=False
+    ):
         from .test_runtime import shared_configuration
 
         self.weekly, self.five_hour = 90, 90
+        self.weekly_only = weekly_only
+        if weekly_only:
+            self.five_hour = None
         self.configuration = deepcopy(CONFIG)
         self.configuration.update(
             schema_version=2, runner_configuration_id=1, credentials=[]
@@ -336,7 +342,7 @@ class SubscriptionGate:
             "id": 1,
             "name": "Fixture budget",
             "weekly_remaining_percent": 40,
-            "five_hour_remaining_percent": 30,
+            "five_hour_remaining_percent": 0 if weekly_only else 30,
         }
         queue = fixture.queue
         queue.configuration = lambda: shared_configuration(deepcopy(self.configuration))
@@ -379,6 +385,7 @@ class SubscriptionGate:
                 )
                 if remaining is not None
             ),
+            CodexWeeklyOnly(binding.key, now) if self.weekly_only else None,
         )
 
 
@@ -601,6 +608,44 @@ class NativeLifecycleTests(unittest.TestCase):
         self.executor.active = None
         self.assertEqual(self.engine().step(self.state), "continue")
         self.assertEqual(self.state["native"]["phase"], "import_candidate")
+        self.assertEqual(self.executor.started, [operation])
+
+    def test_weekly_only_reserve_edit_lets_active_prompt_continue(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self, weekly_only=True)
+        [account] = usage.configuration["accounts"]
+        budget = account["token_budget"]
+        budget["five_hour_remaining_percent"] = 30
+        usage.configuration["revision"] = "nonzero-reserve"
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+        )
+
+        budget["five_hour_remaining_percent"] = 0
+        usage.configuration["revision"] = "zero-reserve"
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        self.occupied_worker(operation)
+        self.executor.pause = Mock()
+
+        budget["five_hour_remaining_percent"] = 30
+        usage.configuration["revision"] = "edited-reserve"
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.executor.pause.assert_not_called()
+        checkpoint = self.state["gates"]["checkpoint"]
+        self.assertEqual(checkpoint["checkpoint"], "periodic")
+        self.assertEqual(checkpoint["reasons"], ["usage_reserve"])
+        self.assertEqual(checkpoint["readings"][0]["status"], "conflict")
+
+        account["budget_conflict"] = True
+        usage.configuration["revision"] = "conflicting-assignment"
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_conflict"]
+        )
         self.assertEqual(self.executor.started, [operation])
 
     def occupied_worker(self, operation):

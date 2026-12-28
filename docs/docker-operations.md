@@ -458,8 +458,12 @@ GitHub issue/read and repository/delivery grants remain separate. Saving login
 metadata is not live authentication proof. Login expiry and subscription limits
 block further prompts. Select each optional policy under **Connections → Manage →
 Subscription budget**. The trusted runner reads Codex and Claude subscription usage
-before budgeted work. Both weekly and 5-hour readings must be available and fresh.
-Weekly draining uses each subscription’s provider-reported reset time. An Ollama-only
+before budgeted work. Both weekly and 5-hour readings must be available and fresh
+unless Codex explicitly confirms weekly-only coverage for the selected
+subscription and its 5-hour reserve is 0%. The current Codex integration has no
+such signal, so a missing 5-hour reading still blocks budgeted work. Health
+shows missing confirmation and incompatible reserves. Weekly draining uses each
+subscription’s provider-reported reset time. An Ollama-only
 task uses no subscription budget. Existing budgets retain their reserves after
 upgrading. If a connection has conflicting old assignments, save an explicit
 selection on that connection. Set reserve and drain values in [Token Budgets](runner-settings.md#token-budgets).
@@ -840,6 +844,8 @@ budget selection and runner forms. Their Queue readiness check uses synthetic
 issues to exercise keyboard disclosure, project-scoped bulk confirmation and
 individual actions. Look for `queue-readiness-*.png` and
 `queue-reset-scope-*.png` among the desktop and mobile operations screenshots.
+The `subscription-windows-*.png` pair shows Health with synthetic confirmation,
+missing coverage, and an incompatible 5-hour reserve.
 The ordinary browser smoke previews forms without saving them.
 Export selected captures with explicit operator Docker copy and retain them with
 release evidence. The worker's model-free `qualify-roles` step separately runs the

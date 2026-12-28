@@ -49,9 +49,18 @@ class UsageWindow:
 
 
 @dataclass(frozen=True)
+class CodexWeeklyOnly:
+    """Authenticated capability from the same account allowance reading."""
+
+    account: str
+    observed_at: datetime
+
+
+@dataclass(frozen=True)
 class UsageReading:
     supported: bool
     windows: tuple[UsageWindow, ...] = ()
+    codex_weekly_only: CodexWeeklyOnly | None = None
 
 
 @dataclass(frozen=True)
@@ -535,8 +544,9 @@ class GateEvaluator:
             report["status"] = "unverified"
             return "usage_unverified"
         budget = report["token_budget"]
-        weekly_only = account["backend"] == "geminicli"
-        if weekly_only and budget is not None:
+        gemini = account["backend"] == "geminicli"
+        is_codex = account["backend"] == "codex"
+        if gemini and budget is not None:
             weekly_reserve = budget.get("weekly_remaining_percent")
             five_hour_reserve = budget.get("five_hour_remaining_percent")
             configured_drain = budget.get("drain_at_hours", 0)
@@ -569,32 +579,58 @@ class GateEvaluator:
             return "usage_selection_changed"
         previous = (
             None
-            if weekly_only
+            if gemini
             else self._fold_drain_history(history, history_key, account, binding)
         )
-        hours = 0 if weekly_only else drain_hours(budget)
+        hours = 0 if gemini else drain_hours(budget)
         target = budget.get("drain_remaining_percent", 0) if budget else 0
-        required_windows = ("weekly",) if weekly_only else ("weekly", "five_hour")
-        thresholds = {
-            window: budget[f"{window}_remaining_percent"] if budget else 0
-            for window in required_windows
-        }
         try:
             if history_key not in usage:
                 usage[history_key] = adapter.read_usage(account, now, binding=binding)
             reading = usage[history_key]
-            if weekly_only and reading.supported and len(reading.windows) > 1:
+            if gemini and reading.supported and len(reading.windows) > 1:
                 report["status"] = "invalid"
                 return "usage_invalid"
+            checked_at = utc(self.clock())
+            capability = reading.codex_weekly_only if is_codex else None
+            if capability is not None:
+                status = self._codex_capability_error(
+                    reading, capability, binding, checked_at
+                )
+                if status:
+                    report["status"] = status
+                    return f"usage_{status}"
+            required_windows = (
+                ("weekly",) if gemini or capability else ("weekly", "five_hour")
+            )
+            thresholds = {
+                window: budget[f"{window}_remaining_percent"] if budget else 0
+                for window in required_windows
+            }
             valid = self._reading(
                 report,
                 reading,
-                utc(self.clock()),
+                checked_at,
                 0,
                 thresholds,
-                drain_enabled=bool(hours),
+                prioritize_unusable=is_codex or bool(hours),
                 require_reset=True,
             )
+            if capability is not None and valid:
+                five_hour_reserve = (
+                    budget.get("five_hour_remaining_percent") if budget else 0
+                )
+                if (
+                    reading.windows[0].observed_at != capability.observed_at
+                    or type(five_hour_reserve) is not int
+                    or not 0 <= five_hour_reserve <= 100
+                ):
+                    report["status"] = "invalid"
+                    return "usage_invalid"
+                report["window_capability"] = "weekly_only"
+                if five_hour_reserve > 0:
+                    report["status"] = "conflict"
+                    valid = False
         except Exception:
             report["status"] = "unavailable"
             report["windows"] = []
@@ -605,11 +641,36 @@ class GateEvaluator:
                 )
                 if current:
                     history[history_key] = current
+        if (
+            report["status"] == "conflict"
+            and report.get("window_capability") == "weekly_only"
+        ):
+            # A reserve edit blocks new prompts while the running prompt may finish.
+            return "usage_reserve"
         return (
             f"usage_{report['status']}"
-            if (weekly_only or budget is not None) and report["status"] != "ready"
+            if (gemini or budget is not None) and report["status"] != "ready"
             else None
         )
+
+    def _codex_capability_error(self, reading, capability, binding, now):
+        if (
+            capability.account != binding.key
+            or not reading.supported
+            or len(reading.windows) != 1
+            or reading.windows[0].window_id != "weekly"
+        ):
+            return "invalid"
+        try:
+            observed = utc(capability.observed_at)
+        except (AttributeError, ValueError):
+            return "invalid"
+        if (
+            observed > now
+            or (now - observed).total_seconds() >= self.max_usage_age_seconds
+        ):
+            return "stale"
+        return None
 
     def _fold_drain_history(self, history, history_key, account, binding):
         previous = history.get(history_key)
@@ -696,7 +757,7 @@ class GateEvaluator:
                     utc(self.clock()),
                     reserve,
                     thresholds,
-                    drain_enabled=bool(drain_hours),
+                    prioritize_unusable=bool(drain_hours),
                 )
             except Exception:
                 # Provider errors never become an unlimited allowance or leak provider text.
@@ -727,7 +788,7 @@ class GateEvaluator:
         reserve: float,
         thresholds=None,
         *,
-        drain_enabled=False,
+        prioritize_unusable=False,
         require_reset=False,
     ) -> bool:
         if not reading.supported:
@@ -815,7 +876,7 @@ class GateEvaluator:
         )
         report["status"] = (
             unusable
-            if drain_enabled and unusable
+            if prioritize_unusable and unusable
             else next((status for status in statuses if status != "ready"), "ready")
         )
         return unusable is None

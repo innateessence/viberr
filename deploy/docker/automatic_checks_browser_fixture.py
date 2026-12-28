@@ -546,6 +546,111 @@ def add_queue_readiness():
         )
 
 
+def add_subscription_windows():
+    from datetime import timedelta
+
+    from credentials.models import Credential
+    from django.utils import timezone
+    from projects.models import Project
+    from runner_control.configuration import shared_configuration
+    from runner_control.gate_api import validate_report
+    from runner_control.gate_models import RunnerGateEvidence
+    from runner_control.models import RunnerIdentity
+    from runner_control.settings_models import RunnerSettings, TokenBudget
+    from runner_control.test_support import (
+        approve_test_project,
+        verify_fixture_subscription,
+    )
+
+    runner, _ = RunnerIdentity.objects.get_or_create(
+        name="Subscription coverage fixture", defaults={"token_digest": "e" * 64}
+    )
+    if RunnerGateEvidence.objects.filter(runner=runner).exists():
+        return
+
+    source = Credential(
+        name="Subscription fixture source", provider="github", kind="token"
+    )
+    source.set_secret("disposable-subscription-source-fixture")
+    source.save()
+    scenarios = {}
+    for label, status, reserve in (
+        ("Weekly subscription", "ready", 0),
+        ("Incomplete usage", "missing", 0),
+        ("Incompatible reserve", "conflict", 15),
+    ):
+        budget = TokenBudget.objects.create(
+            name=label, five_hour_remaining_percent=reserve
+        )
+        account = Credential(
+            name=label, provider="codex", kind="login", token_budget=budget
+        )
+        account.set_secret("managed-subscription-login")
+        account.save()
+        verify_fixture_subscription(account)
+        profile = RunnerSettings.objects.create(
+            name=label,
+            identity=runner,
+            enabled=True,
+            paused=True,
+            implementation_backend="codex",
+            implementation_model="gpt-6.2-sol",
+            implementation_credential=account,
+            issue_credential=source,
+        )
+        project = Project.objects.create(
+            name=label,
+            repository_url=f"https://github.com/example/usage-{account.pk}",
+            fix_issues=True,
+        )
+        approve_test_project(project, profile)
+        scenarios[account.pk] = status
+
+    configuration = shared_configuration(runner)
+    now = timezone.now()
+    reset = now + timedelta(days=2)
+    readings = []
+    for account in configuration["accounts"]:
+        status = scenarios[account["credential_id"]]
+        readings.append(
+            {
+                "backend": "codex",
+                "credential_id": account["credential_id"],
+                "status": status,
+                "token_budget": account["token_budget"],
+                "windows": [
+                    {
+                        "window_id": "weekly",
+                        "remaining_percent": 64,
+                        "observed_at": now.isoformat(),
+                        "reset_at": reset.isoformat(),
+                        "unit": "percent",
+                        "status": "ready",
+                    }
+                ],
+                **({"window_capability": "weekly_only"} if status != "missing" else {}),
+            }
+        )
+    report = {
+        "schema_version": 2,
+        "allowed": False,
+        "reasons": ["release_disabled", "usage_missing", "usage_reserve"],
+        "checked_at": now.isoformat(),
+        "checkpoint": "idle",
+        "run_id": None,
+        "configuration_revision": configuration["revision"],
+        "interval": None,
+        "next_boundary": None,
+        "next_check_at": (now + timedelta(minutes=5)).isoformat(),
+        "reserve_enabled": True,
+        "minimum_remaining_usage_percent": 0,
+        "tasks_started": 0,
+        "readings": readings,
+    }
+    validate_report(report)
+    RunnerGateEvidence.objects.create(runner=runner, checked_at=now, report=report)
+
+
 def main():
     if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1":
         raise RuntimeError("Automatic checks fixtures require disposable acceptance.")
@@ -604,6 +709,7 @@ def main():
     with transaction.atomic():
         add_issue_assessments()
         add_queue_readiness()
+        add_subscription_windows()
         project, created = Project.objects.get_or_create(
             name="Automatic checks example",
             repository_url="https://github.com/example/automatic-checks.git",
