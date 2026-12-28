@@ -5,6 +5,8 @@ from uuid import uuid4
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
+from django.utils import timezone
 
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
@@ -13,6 +15,8 @@ from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, import_issue, source_wait_reason
 from work_queue.test_selection import source_issue
 
+from .configuration import shared_configuration
+from .gate_models import RunnerGateEvidence
 from .models import Run
 from .services import RunConflict, claim_run, finish_run
 from .shared_selection import candidates
@@ -167,6 +171,31 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
         original_profile_id = self.run.configuration_snapshot["runner_configuration_id"]
         self.assertEqual(candidate["item_id"], self.item.pk)
         self.assertEqual(candidate["profile_ids"], [original_profile_id])
+        configuration = next(
+            row
+            for row in shared_configuration(self.runner)["profiles"]
+            if row["runner_configuration_id"] == original_profile_id
+        )
+        checked = timezone.now()
+        RunnerGateEvidence.objects.create(
+            runner=self.runner,
+            checked_at=checked,
+            report={
+                "schema_version": 1,
+                "allowed": False,
+                "reasons": ["outside_window"],
+                "checkpoint": "claim",
+                "run_id": None,
+                "configuration_revision": configuration["revision"],
+                "checked_at": checked.isoformat(),
+                "next_check_at": (checked + timedelta(seconds=60)).isoformat(),
+            },
+        )
+        queue = self.client.get(reverse("index"))
+        repair = next(
+            item for item in queue.context["items"] if item.pk == self.item.pk
+        )
+        self.assertEqual(repair.runner_wait_reason, "Outside the processing schedule.")
         hints = {
             **claim_hints(self.runner, item_id=self.item.pk),
             "profile_id": alternate.pk,

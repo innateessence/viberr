@@ -88,7 +88,7 @@ class UnifiedQueueTests(TestCase):
         def assert_wait(reason):
             queue = self.client.get(reverse("index"), {"status": "queued"})
             self.assertContains(queue, "0 eligible · 2 queued total")
-            self.assertContains(queue, reason, count=2)
+            self.assertContains(queue, reason, count=1)
             self.assertNotContains(queue, "Runner wait ·")
             dashboard = self.client.get(reverse("home"))
             self.assertEqual(dashboard.context["queued"], 2)

@@ -40,7 +40,7 @@ from viberr_runner.analysis_contract import (
     validate_analysis_path,
     validate_analysis_report,
 )
-from viberr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS
+from viberr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS, SUBSCRIPTION_BACKENDS
 from viberr_runner.native_contract import (
     NativeContractError,
     canonical,
@@ -159,6 +159,7 @@ def queue_project_access(
         "native": set(),
         "review": set(),
         "analysis": set(),
+        "triage": set(),
     }
     if documents is None:
         if not QueueItem.objects.filter(status=QueueItem.Status.QUEUED).exists():
@@ -185,6 +186,8 @@ def queue_project_access(
                 project_ids["review"].add(project_id)
             if project["analysis_dispatch_available"]:
                 project_ids["analysis"].add(project_id)
+            if project["triage_dispatch_available"]:
+                project_ids["triage"].add(project_id)
     return project_ids
 
 
@@ -201,7 +204,11 @@ def queue_profile_documents():
 
 
 def eligible_queue_items(
-    project_access=None, *, followup_configurations=None, item_ids=None
+    project_access=None,
+    *,
+    followup_configurations=None,
+    item_ids=None,
+    include_triage=False,
 ):
     if project_access is None:
         followup_configurations = {}
@@ -213,6 +220,8 @@ def eligible_queue_items(
         project_ids=project_access["native"],
         review_project_ids=project_access["review"],
         analysis_project_ids=project_access["analysis"],
+        triage_project_ids=project_access["triage"] if include_triage else None,
+        include_triage=include_triage,
         followup_configurations=followup_configurations,
         item_ids=item_ids,
     )
@@ -235,10 +244,9 @@ def usage_observation_expired(observed, now, reset=None):
     ) or (reset is not None and now >= reset)
 
 
-def gate_wait_reason(runner, *, run_id=None):
-    evidence = getattr(runner, "gate_evidence", None)
-    if not runner.enabled or evidence is None:
-        return ""
+def _current_gate_report(evidence, run_id=None):
+    if evidence is None:
+        return None
     report = evidence.report
     if (
         not isinstance(report, dict)
@@ -246,18 +254,38 @@ def gate_wait_reason(runner, *, run_id=None):
         or report.get("allowed") is not False
         or report.get("run_id") != run_id
     ):
-        return ""
+        return None
     checkpoints = ("claim",) if run_id is None else ("stage", "model", "periodic")
     reasons = report.get("reasons")
     if report.get("checkpoint") not in checkpoints or not isinstance(reasons, list):
-        return ""
+        return None
     checked = gate_timestamp(report.get("checked_at"))
     recheck = gate_timestamp(report.get("next_check_at"))
     if not checked or not recheck or checked != evidence.checked_at:
-        return ""
+        return None
     if not checked <= timezone.now() < recheck:
-        return ""
+        return None
+    return report, checked, recheck
 
+
+def _report_matches_profile(report, checked, recheck, profile):
+    controls = profile["global"]
+    return (
+        controls["enabled"]
+        and report.get("configuration_revision") == profile["revision"]
+        and timezone.now()
+        < min(
+            recheck, checked + timedelta(seconds=controls["polling_interval_seconds"])
+        )
+    )
+
+
+def gate_wait_reason(runner, *, run_id=None):
+    evidence = getattr(runner, "gate_evidence", None)
+    gate = _current_gate_report(evidence, run_id) if runner.enabled else None
+    if gate is None:
+        return ""
+    report, checked, recheck = gate
     try:
         current = shared_configuration(runner, read_only=True)
     except PolicyError:
@@ -276,26 +304,102 @@ def gate_wait_reason(runner, *, run_id=None):
         ]
     if len(profiles) != 1:
         return ""
-    current = profiles[0]
-    controls = current["global"]
-    if (
-        not controls["enabled"]
-        or report.get("configuration_revision") != current["revision"]
-    ):
-        return ""
-    expires = min(
-        recheck, checked + timedelta(seconds=controls["polling_interval_seconds"])
-    )
-    if timezone.now() >= expires:
+    if not _report_matches_profile(report, checked, recheck, profiles[0]):
         return ""
     return next(
         (
             label
             for codes, label in GATE_WAIT_REASONS
-            if any(code in reasons for code in codes)
+            if any(code in report["reasons"] for code in codes)
         ),
         "",
     )
+
+
+def queued_profile_gate_reports(profile_ids):
+    if not profile_ids:
+        return {}
+    runners = (
+        RunnerIdentity.objects.filter(configuration__pk__in=profile_ids, enabled=True)
+        .select_related("gate_evidence")
+        .distinct()
+    )
+    reports = {}
+    for runner in runners:
+        gate = _current_gate_report(getattr(runner, "gate_evidence", None))
+        if gate is None:
+            continue
+        report, checked, recheck = gate
+        if not any(
+            code in report["reasons"]
+            for codes, _ in GATE_WAIT_REASONS
+            for code in codes
+        ):
+            continue
+        try:
+            current = shared_configuration(runner, read_only=True)
+        except PolicyError:
+            continue
+        for profile in current["profiles"]:
+            profile_id = profile["runner_configuration_id"]
+            if profile_id in profile_ids and _report_matches_profile(
+                report, checked, recheck, profile
+            ):
+                reports[profile_id] = (report, profile["accounts"])
+    return reports
+
+
+def _reports_account_blocker(reading, profile_accounts):
+    if reading.get("backend") not in SUBSCRIPTION_BACKENDS:
+        return False
+    account = next(
+        (
+            entry
+            for entry in profile_accounts
+            if gate_account_key(entry) == gate_account_key(reading)
+        ),
+        None,
+    )
+    if account is None:
+        return False
+    if reading.get("status") in ("conflict", "disconnected", "unverified"):
+        return True
+    # Usability readings without a budget can be informational.
+    configured_budget = account.get("token_budget")
+    reported_budget = reading.get("token_budget")
+    return (
+        isinstance(configured_budget, dict)
+        and isinstance(reported_budget, dict)
+        and configured_budget["id"] == reported_budget.get("id")
+    )
+
+
+def queued_profile_account_wait(report, profile_accounts, workflow_accounts):
+    legacy = report["schema_version"] == 1
+    for codes, label in GATE_WAIT_REASONS:
+        matches = [code for code in codes if code in report["reasons"]]
+        if not matches:
+            continue
+        if not matches[0].startswith("usage_"):
+            return label
+        readings = report.get("readings") or []
+        statuses = [code.removeprefix("usage_") for code in matches]
+        if any(
+            isinstance(reading, dict)
+            and reading.get("status") in statuses
+            and gate_account_key(reading) in workflow_accounts
+            and (legacy or _reports_account_blocker(reading, profile_accounts))
+            for reading in readings
+        ):
+            return label
+        if (
+            legacy
+            and not readings
+            and len(profile_accounts) == 1
+            and gate_account_key(profile_accounts[0]) in workflow_accounts
+        ):
+            return label
+    return ""
 
 
 def queued_gate_wait_reason(*, no_runners=""):

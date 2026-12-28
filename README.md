@@ -75,9 +75,12 @@ choose processing hours and **Token Budgets** to set subscription reserves
 and an optional lower weekly reserve before reset. Fixes require supported
 checks. Analysis requires **Python 3.12 unittest**.
 Eligible GitHub issues need a private assessment before they can enter fix intake.
-An upgrade leaves existing queued issues awaiting assessment and preserves active
-and completed work. [Code runner setup](docs/runner-settings.md#models-and-schedules),
-[issue assessment](docs/runner-settings.md#issue-assessment).
+Open **Readiness details** in Queue to see saved reasons, prerequisite links,
+and private questions. Reset stale issues for another assessment or use Ignore
+to exclude them locally. An upgrade preserves active and completed work.
+[Code runner setup](docs/runner-settings.md#models-and-schedules),
+[issue assessment](docs/runner-settings.md#issue-assessment),
+[Queue readiness](docs/docker-operations.md#queue-readiness).
 
 **Keep processing disabled until the current worker boot and the selected
 provider, account and model pass acceptance.** Check **Activity** and **Health**

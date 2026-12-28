@@ -21,6 +21,7 @@ from viberr_runner.analysis_contract import (
 from viberr_runner.triage import TriageError
 
 from .decisions import (
+    HISTORY_LIMIT,
     ISSUE_AUTHOR_NOT_PERMITTED as ISSUE_AUTHOR_NOT_PERMITTED,
     ISSUE_HOLD_LABELS as ISSUE_HOLD_LABELS,
     ISSUE_LABEL_REASONS as ISSUE_LABEL_REASONS,
@@ -34,6 +35,8 @@ from .decisions import (
     analysis_revision_matches,
     analysis_wait_reason as analysis_wait_reason,
     assessment_input_digest,
+    assessment_matches_issue,
+    assessment_state,
     branch_wait_reason as branch_wait_reason,
     claimable_items as claimable_items,
     coding_source_wait_reason,
@@ -46,9 +49,13 @@ from .decisions import (
     item_capacity_wait_reason as item_capacity_wait_reason,
     native_delivery_exists as native_delivery_exists,
     owned_review_pulls as _owned_review_pulls,
+    readiness_actions,
+    readiness_history,
+    terminal_assessment_event,
     review_wait_reason as review_wait_reason,
     triage_identity,
     triage_wait_reason,
+    valid_assessment,
     valid_recommendation,
     work_branch as work_branch,
 )
@@ -383,6 +390,13 @@ def import_issue(
         or item.issue_state != state
     ):
         values["assessment_version"] = item.assessment_version + 1
+        assessment, _ = assessment_state(item)
+        if assessment not in ("stale", "ignored") and (
+            item.assessment
+            or item.claim_token
+            and item.status == QueueItem.Status.QUEUED
+        ):
+            values["assessment_history"] = _record_readiness(item, "stale", observed_at)
         if (
             item.status == QueueItem.Status.QUEUED
             and item.claim_token
@@ -463,6 +477,93 @@ def source_wait_reason(
 def save_issue_decision(item, reason):
     IssueDecision.objects.get_or_create(
         item=item, revision=item.issue_revision, reason=reason
+    )
+
+
+def _record_readiness(item, event, at=None):
+    history = readiness_history(item)
+    if not history:
+        receipt = item.assessment
+        previous = terminal_assessment_event(item, receipt)
+        if valid_assessment(receipt) and assessment_matches_issue(item, receipt):
+            previous = receipt["recommendation"]
+        if previous:
+            history = [{"event": previous, "at": receipt["assessed_at"]}]
+    return [
+        {"event": event, "at": (at or timezone.now()).isoformat()},
+        *history[: HISTORY_LIMIT - 1],
+    ]
+
+
+def _owns_triage_reservation(item):
+    from runner_control.auth import token_digest
+    from runner_control.models import Run
+
+    return Run.objects.filter(
+        item=item,
+        state=Run.State.ACTIVE,
+        active_slot=1,
+        configuration_snapshot__workflow="triage",
+        claim_digest=token_digest(str(item.claim_token)),
+    ).exists()
+
+
+def _apply_readiness_action(item, action, version):
+    if item.assessment_version != version or action not in readiness_actions(item):
+        return False
+    if item.claim_token and not _owns_triage_reservation(item):
+        return False
+    assessment = {}
+    if action == "ignore":
+        assessment = {
+            **(item.assessment if isinstance(item.assessment, dict) else {}),
+            "ignored": True,
+        }
+    event = {"ignore": "ignored", "restore": "restored", "reset": "reset"}[action]
+    QueueItem.objects.filter(pk=item.pk).update(
+        assessment=assessment,
+        assessment_version=version + 1,
+        assessment_history=_record_readiness(item, event),
+    )
+    return True
+
+
+@transaction.atomic
+def change_issue_readiness(*, item_id, project_id, version, action):
+    project = Project.objects.select_for_update().filter(pk=project_id).first()
+    if project is None:
+        return False
+    item = (
+        QueueItem.objects.select_for_update()
+        .filter(pk=item_id, project_id=project_id)
+        .first()
+    )
+    return item is not None and _apply_readiness_action(item, action, version)
+
+
+@transaction.atomic
+def _reset_project_stale_issues(project_id, versions):
+    if not Project.objects.select_for_update().filter(pk=project_id).first():
+        return 0
+    items = (
+        QueueItem.objects.select_for_update()
+        .filter(project_id=project_id, pk__in=versions)
+        .order_by("pk")
+    )
+    return sum(
+        _apply_readiness_action(item, "reset", versions[item.pk]) for item in items
+    )
+
+
+def reset_stale_issues(snapshot, *, project_id=None):
+    """Apply only the shown versions, under the same locks as sync and claiming."""
+    projects = {}
+    for item_id, owner_id, version in snapshot:
+        if project_id is None or project_id == owner_id:
+            projects.setdefault(owner_id, {})[item_id] = version
+    return sum(
+        _reset_project_stale_issues(owner_id, versions)
+        for owner_id, versions in projects.items()
     )
 
 
@@ -910,13 +1011,16 @@ def finish_triage(
         payload = {"error": TRIAGE_STOPPED_REASON if canceled else TRIAGE_FAILED_REASON}
         if has_recommendation:
             payload = _issue_assessment_receipt(current, assessment, context) or payload
+        assessed_at = timezone.now()
+        event = payload.get("recommendation", "stopped" if canceled else "failed")
         values.update(
             assessment={
                 **payload,
                 "identity": triage_identity(current),
-                "assessed_at": timezone.now().isoformat(),
+                "assessed_at": assessed_at.isoformat(),
             },
             assessment_version=current.assessment_version,
+            assessment_history=_record_readiness(current, event, assessed_at),
         )
     return QueueItem.all_objects.filter(pk=current.pk).update(**values) == 1
 
@@ -1898,7 +2002,8 @@ def _apply_source_refresh(
                     matches = False
                 if not matches:
                     QueueItem.objects.filter(pk=item.pk).update(
-                        assessment_version=item.assessment_version + 1
+                        assessment_version=item.assessment_version + 1,
+                        assessment_history=_record_readiness(item, "stale"),
                     )
                     reason = "Issue or discussion changed since assessment."
         if competing_pulls is not None and (publication or check_competing_work(owner)):

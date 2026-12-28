@@ -81,6 +81,29 @@ discovery independently of [Code Runners](runner-settings.md). **Sync GitHub
 now** queues a durable import and shows its result in **Queue** at `/queue/`.
 [Sync intervals and retry rules](github-work-selection.md#synchronization).
 
+### Queue readiness
+
+Use the **Readiness** filter to find Awaiting triage, Waiting, Needs input,
+Skipped, Stale, Ignored or Ready items. A row shows its current reason.
+Open **Readiness details** for current blockers, linked prerequisites from
+the saved assessment, questions and recent decisions. **Waiting** can indicate
+a prerequisite that still needs a verified merge. A **Ready** issue can face a temporary
+runner wait. The **Project setup** notice links to Projects when setup needs
+attention.
+
+Edits make a prior assessment **Stale**. Open the row’s details and choose
+**Reset** to return that issue to Awaiting triage. **Reset stale issues (N)**
+shows the count and lets you confirm the scope. The scope is the selected
+project or **All projects**. It includes stale queued issues across pages,
+even when search or other filters hide some of those rows. Issues that changed
+after the page loaded are skipped. The next authorized triage pass uses the
+latest GitHub text. Reset leaves existing holds, eligibility rules and backfill
+settings in effect.
+
+**Ignore** locally excludes an issue across GitHub edits, closure and reopening.
+**Restore** puts an open issue back in Awaiting triage. Questions and decisions
+stay private to Viberr.
+
 Open an attempt from Queue, Activity, Findings or History to review its saved
 evidence. The return link keeps the source view's filters and page. Queue return links
 omit unusually long searches and restart at page 1. From
@@ -812,8 +835,11 @@ preferences. The report records the requested `color_preference` and the
 observed dark `theme`. With source binding, the four PNGs and `browser.json`
 share one `capture-*` directory. Form screenshots from the configuration
 checks use the corresponding `operations-*` directory.
-Only disposable CI runs submit the schedule, token budget, subscription budget
-selection and runner forms.
+Disposable operations checks submit the schedule, token budget, subscription
+budget selection and runner forms. Their Queue readiness check uses synthetic
+issues to exercise keyboard disclosure, project-scoped bulk confirmation and
+individual actions. Look for `queue-readiness-*.png` and
+`queue-reset-scope-*.png` among the desktop and mobile operations screenshots.
 The ordinary browser smoke previews forms without saving them.
 Export selected captures with explicit operator Docker copy and retain them with
 release evidence. The worker's model-free `qualify-roles` step separately runs the

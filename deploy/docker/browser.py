@@ -223,6 +223,7 @@ async def capture_queue(context, page, *, path, binding, viewport, preference):
             "Released static styles are missing from the application image."
         )
     theme = await assert_dark_rendering(page, preference)
+    await page.evaluate("window.scrollTo(0, 0)")
     await page.screenshot(path=str(path), full_page=True)
     if binding is None:
         return {
@@ -337,6 +338,210 @@ async def check_configuration(page, name, folder, *, disposable):
     captures.extend(await capture_diagnostics(page, name, folder))
     captures.extend(await capture_automatic_checks(page, name, folder))
     captures.extend(await capture_issue_assessment(page, name, folder))
+    captures.extend(await capture_queue_readiness(page, name, folder))
+    return captures
+
+
+async def capture_queue_readiness(page, name, folder):
+    project_name, slug = (
+        ("Harbor Web", "harbor-web")
+        if name == "mobile"
+        else ("Harbor API", "harbor-api")
+    )
+    await page.goto(BASE + "/queue/", wait_until="networkidle")
+    table = page.get_by_role("table")
+    filters = page.get_by_role("search", name="Search work items")
+    projects = filters.get_by_label("Filter by project")
+    readiness = filters.get_by_label("Filter by readiness")
+    search = filters.get_by_label("Search title and instructions")
+    filter_button = filters.get_by_role("button", name="Filter", exact=True)
+    await projects.select_option(label=project_name)
+    await filter_button.click()
+
+    def row(title):
+        return table.get_by_role("row").filter(has=page.get_by_text(title, exact=True))
+
+    def summary(title):
+        return row(title).locator(".readiness-details > summary")
+
+    def badge(title):
+        return row(title).locator(".queue-readiness .status-pill")
+
+    await expect(
+        table.get_by_role("columnheader", name="Readiness", exact=True)
+    ).to_have_count(1)
+    await expect(readiness.locator("option")).to_have_count(8)
+    for title, state in (
+        ("Publish registry metadata", "Ready"),
+        ("Load registry snapshots", "Waiting"),
+        ("Resolve cache precedence", "Needs input"),
+        ("Track legacy fallback", "Skipped"),
+        ("Refresh retry timeout", "Stale"),
+        ("Remove experimental logging", "Ignored"),
+        ("Validate header parsing", "Awaiting triage"),
+        ("Check the runbook", "Waiting"),
+    ):
+        await expect(badge(title)).to_have_text(state)
+    await expect(
+        row("Set up the registry").locator(".readiness-unavailable")
+    ).to_have_count(1)
+    await expect(row("Check the runbook").locator(".readiness-actions")).to_have_count(
+        0
+    )
+    await expect(
+        row("Publish registry metadata").get_by_text("Queued", exact=True)
+    ).to_be_visible()
+
+    setup = page.get_by_role("region", name="Project setup", exact=True)
+    await expect(setup.get_by_role("link")).to_have_count(1)
+    await expect(
+        setup.get_by_role("link", name=project_name, exact=True)
+    ).to_have_attribute("href", "/projects/")
+    await expect(
+        page.get_by_text("No supported checks selected for this project.", exact=False)
+    ).to_have_count(1)
+
+    waiting = row("Load registry snapshots")
+    await summary("Load registry snapshots").focus()
+    await page.keyboard.press("Enter")
+    await expect(summary("Load registry snapshots").locator("..")).to_have_attribute(
+        "open", ""
+    )
+    await page.keyboard.press("Tab")
+    blocker = waiting.get_by_role(
+        "link", name="Issue #1 · blocking prerequisite", exact=True
+    )
+    await expect(blocker).to_be_focused()
+    repository = f"https://github.com/example/queue-readiness-{slug}"
+    await expect(blocker).to_have_attribute("href", repository + "/issues/1")
+    await expect(
+        waiting.get_by_role("link", name="Issue #2 · blocking prerequisite", exact=True)
+    ).to_have_attribute("href", repository + "/issues/2")
+    await expect(
+        waiting.get_by_text(
+            "Prerequisites #2. Keep <registry> as literal text.", exact=True
+        )
+    ).to_be_visible()
+    await expect(waiting.locator("registry")).to_have_count(0)
+    await expect(
+        waiting.get_by_text("Assessment text withheld.", exact=True)
+    ).to_be_visible()
+    assert "queue_browser_fixture_placeholder" not in await page.content()
+
+    await summary("Resolve cache precedence").press("Space")
+    clarification = row("Resolve cache precedence")
+    await expect(clarification.locator(".readiness-reason")).to_contain_text("…")
+    details = clarification.locator(".readiness-detail-body")
+    await expect(details.get_by_text("Question", exact=True)).to_be_visible()
+    question = details.locator("p").filter(
+        has_text="Should the client prefer the fresh response"
+    )
+    await expect(question).to_have_count(1)
+    await expect(question).to_have_text(
+        "Should the client prefer the fresh response when the cached response declares "
+        "CacheControlWithoutExplicitRevalidationForRegistryMetadata?"
+    )
+    await summary("Refresh retry timeout").press("Enter")
+    stale = row("Refresh retry timeout")
+    await expect(stale.get_by_text("Previous assessment", exact=True)).to_be_visible()
+    await expect(stale.locator(".readiness-blockers")).to_have_count(0)
+    previous_prerequisite = stale.get_by_role(
+        "link", name="Issue #2 · previous assessment evidence", exact=True
+    )
+    await expect(previous_prerequisite).to_have_attribute(
+        "href", repository + "/issues/2"
+    )
+    await page.keyboard.press("Tab")
+    await expect(previous_prerequisite).to_be_focused()
+    await expect(
+        stale.get_by_text("The original acceptance criteria were ready.", exact=True)
+    ).to_be_visible()
+    await expect(
+        stale.get_by_text("Assessment became stale", exact=False)
+    ).to_be_visible()
+
+    async def screenshot(prefix):
+        await page.evaluate("window.scrollTo(0, 0)")
+        assert await page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+        path = folder / f"{prefix}-{name}.png"
+        await page.screenshot(path=str(path), full_page=True)
+        return {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+
+    captures = [await screenshot("queue-readiness")]
+    await summary("Fix casing in the index").press("Enter")
+    await row("Fix casing in the index").get_by_role(
+        "button", name="Reset", exact=True
+    ).press("Enter")
+    await expect(badge("Fix casing in the index")).to_have_text("Awaiting triage")
+
+    await summary("Publish registry metadata").press("Enter")
+    await row("Publish registry metadata").get_by_role(
+        "button", name="Ignore", exact=True
+    ).click()
+    await expect(badge("Publish registry metadata")).to_have_text("Ignored")
+    await summary("Publish registry metadata").press("Enter")
+    await row("Publish registry metadata").get_by_role(
+        "button", name="Restore", exact=True
+    ).click()
+    await expect(badge("Publish registry metadata")).to_have_text("Awaiting triage")
+    await summary("Publish registry metadata").press("Enter")
+    await expect(
+        row("Publish registry metadata").get_by_text(
+            "Restored by operator", exact=False
+        )
+    ).to_be_visible()
+
+    await search.fill("Refresh retry timeout")
+    await filters.get_by_label("Filter by status").select_option("queued")
+    await filters.get_by_label("Filter by priority").select_option("normal")
+    await readiness.select_option("stale")
+    await filter_button.click()
+    await expect(table.locator("tbody tr")).to_have_count(1)
+    bulk = page.locator("#queue-stale-reset")
+    disclosure = bulk.locator("summary")
+    confirm = bulk.get_by_role("button", name="Reset 3 stale issues", exact=True)
+    await expect(disclosure).to_have_text("Reset stale issues (3)")
+    await expect(confirm).to_be_hidden()
+    await disclosure.press("Enter")
+    await expect(bulk.locator("#stale-reset-scope")).to_contain_text(
+        project_name + " · 3"
+    )
+    cancel = bulk.get_by_role("button", name="Cancel", exact=True)
+    await cancel.press("Enter")
+    await expect(disclosure).to_be_focused()
+    await expect(confirm).to_be_hidden()
+    await expect(badge("Refresh retry timeout")).to_have_text("Stale")
+    await disclosure.press("Space")
+    captures.append(await screenshot("queue-reset-scope"))
+    await confirm.press("Enter")
+    await expect(
+        page.get_by_text("Reset 3 stale issues for assessment.", exact=True)
+    ).to_be_visible()
+    await expect(
+        page.get_by_text("No matching work items.", exact=True)
+    ).to_be_visible()
+    await expect(search).to_have_value("Refresh retry timeout")
+    await expect(readiness).to_have_value("stale")
+    await expect(filters.get_by_label("Filter by status")).to_have_value("queued")
+    await expect(filters.get_by_label("Filter by priority")).to_have_value("normal")
+    await expect(projects.locator("option:checked")).to_have_text(project_name)
+
+    await search.fill("")
+    await readiness.select_option("awaiting_triage")
+    await filter_button.click()
+    for title in (
+        "Refresh retry timeout",
+        "Review duplicate handling",
+        "Update cache acceptance criteria",
+    ):
+        await expect(badge(title)).to_have_text("Awaiting triage")
+
+    await projects.select_option(label="Tide CLI")
+    await readiness.select_option("stale")
+    await filter_button.click()
+    await expect(badge("Update argument parsing")).to_have_text("Stale")
     return captures
 
 

@@ -248,8 +248,9 @@ Viberr keeps explicit `Depends on: #123` directives binding and verifies merges
 for all prerequisites. A valid current assessment and satisfied prerequisites
 allow ordinary fix intake to check scope and acceptance against the source.
 Failed or malformed assessments block implementation. Edits make a prior
-assessment stale. A later merge can release an unchanged issue without another
-assessment.
+assessment stale until an operator resets the issue in Queue. A later merge can
+release an unchanged issue without another assessment.
+[Queue readiness and operator actions](docker-operations.md#queue-readiness).
 
 The app migration leaves queued GitHub issues awaiting assessment and preserves
 active runs and completed work. Keep processing disabled until the current worker

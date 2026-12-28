@@ -5,14 +5,23 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
 from work_queue.models import QueueItem
+from work_queue.services import import_issue
+from work_queue.test_review_queue import pull
+from work_queue.test_selection import source_issue
 
 from .configuration import shared_configuration
 from .gate_models import RunnerGateEvidence
 from .models import Run, RunnerIdentity, RunnerSettings
-from .test_support import approve_test_project, provision_test_profile
+from .settings_models import TokenBudget
+from .test_support import (
+    approve_test_project,
+    provision_test_profile,
+    verify_fixture_subscription,
+)
 
 
 SCHEDULE_WAIT = "Outside the processing schedule."
@@ -107,11 +116,152 @@ class WaitReasonsUITests(TestCase):
                 self.assertEqual(queue.context["items"][0].runner_wait_reason, label)
                 self.assertContains(self.activity(), f"Runner wait · {label}")
 
+    def test_triage_only_backlog_shows_runner_wait_without_marking_issues_ready(self):
+        self.item.delete()
+        self.project.base_branch = "main"
+        self.project.save(update_fields=["base_branch"])
+        import_issue(project=self.project, **source_issue(author_id=72))
+        import_issue(
+            project=self.project,
+            **source_issue(2, author_id=72, labels=["viberr:hold"]),
+        )
+        self.report(["outside_window"])
+        queue = self.queue()
+        self.assertEqual(queue.context["queue_count"], 0)
+        self.assertEqual(queue.context["triage_count"], 1)
+        pending, held = queue.context["items"]
+        self.assertEqual(pending.readiness["state"], "awaiting_triage")
+        self.assertEqual(pending.runner_wait_reason, SCHEDULE_WAIT)
+        self.assertEqual(held.readiness["state"], "waiting")
+        self.assertEqual(held.runner_wait_reason, "")
+        self.assertContains(queue, "1 eligible for triage")
+        self.assertContains(queue, f"Runner wait · {SCHEDULE_WAIT}", count=1)
+
+    def test_budget_wait_follows_workflow_account_and_alternate_profiles(self):
+        account = Credential(name="Independent account", provider="codex", kind="login")
+        account.set_secret("managed-subscription-login")
+        account.save()
+        verify_fixture_subscription(account)
+        self.project.base_branch = "main"
+        self.project.review_prs = True
+        self.settings.review_mode = RunnerSettings.RouteMode.EXPLICIT
+        self.settings.review_credential = account
+        self.settings.review_model = "fixture-review"
+        self.settings.save()
+        approve_test_project(self.project, self.settings, publish_prs=True)
+        import_issue(project=self.project, **source_issue(author_id=72))
+        review = QueueItem.objects.create(
+            project=self.project,
+            source=QueueItem.Source.PULL,
+            title="Independent review",
+            pull_number=42,
+            github_repository_id=71,
+            source_metadata=pull(42, repository_id=71, repository_owner_id=72),
+        )
+        self.report(
+            ["usage_reserve"],
+            readings=[
+                {"backend": "codex", "credential_id": account.pk, "status": "reserve"}
+            ],
+        )
+        queue = self.queue()
+        rows = {item.pk: item for item in queue.context["items"]}
+        self.assertEqual(rows[review.pk].runner_wait_reason, RESERVE_WAIT)
+        self.assertEqual(rows[self.item.pk].runner_wait_reason, "")
+        pending = next(item for item in rows.values() if item.issue_number == 1)
+        self.assertEqual(pending.readiness["state"], "awaiting_triage")
+        self.assertEqual(pending.runner_wait_reason, "")
+        self.assertContains(queue, "See runner waits in Health")
+
+        alternate = RunnerSettings.objects.create(
+            name="Alternate profile",
+            identity=self.runner,
+            enabled=True,
+            implementation_backend="codex",
+            implementation_model="fixture-model",
+            implementation_credential=account,
+            issue_credential=self.settings.issue_credential,
+            repository_credential=self.settings.repository_credential,
+        )
+        approve_test_project(self.project, alternate, publish_prs=True)
+        self.report(
+            ["usage_reserve"],
+            readings=[
+                {
+                    "backend": "codex",
+                    "credential_id": self.settings.implementation_credential_id,
+                    "status": "reserve",
+                }
+            ],
+        )
+        queue = self.queue()
+        self.assertNotContains(queue, f"Runner wait · {RESERVE_WAIT}")
+        self.assertContains(queue, "See runner waits in Health")
+
     def test_historical_window_limit_does_not_hold_queued_work(self):
         self.report(["window_limit"])
         queue = self.queue()
         self.assertContains(queue, "1 eligible · 1 queued total")
         self.assertEqual(queue.context["items"][0].runner_wait_reason, "")
+
+    def test_schema_two_factory_wait_excludes_informational_opencode_usage(self):
+        review_account = self.settings.implementation_credential
+        review_account.token_budget = TokenBudget.objects.create(name="Review budget")
+        review_account.save(update_fields=["token_budget"])
+        implementation = Credential(
+            name="OpenCode", provider="opencode", kind="connection"
+        )
+        implementation.set_secret(
+            '{"provider":"ollama","base_url":"http://ollama.example:11434"}'
+        )
+        implementation.save()
+        self.settings.implementation_backend = "opencode"
+        self.settings.implementation_model = "qwen3-coder:30b"
+        self.settings.implementation_credential = implementation
+        self.settings.review_mode = RunnerSettings.RouteMode.EXPLICIT
+        self.settings.review_credential = review_account
+        self.settings.review_model = "fixture-review"
+        self.settings.save()
+        self.project.base_branch = "main"
+        self.project.review_prs = True
+        approve_test_project(
+            self.project,
+            self.settings,
+            publish_prs=True,
+            require_independent_review=True,
+        )
+        import_issue(project=self.project, **source_issue(author_id=72))
+        review = QueueItem.objects.create(
+            project=self.project,
+            source=QueueItem.Source.PULL,
+            title="Review needs Codex",
+            pull_number=42,
+            github_repository_id=71,
+            source_metadata=pull(42, repository_id=71, repository_owner_id=72),
+        )
+        [profile] = shared_configuration(self.runner)["profiles"]
+        readings = [
+            {
+                "backend": account["backend"],
+                "credential_id": account["credential_id"],
+                "token_budget": account["token_budget"],
+                "status": "unsupported",
+                "windows": [],
+            }
+            for account in profile["accounts"]
+        ]
+        self.assertEqual(
+            {reading["backend"] for reading in readings}, {"opencode", "codex"}
+        )
+        self.report(["usage_unsupported"], schema_version=2, readings=readings)
+        queue = self.queue()
+        rows = {item.pk: item for item in queue.context["items"]}
+        pending = next(item for item in rows.values() if item.issue_number == 1)
+        self.assertEqual(pending.readiness["state"], "awaiting_triage")
+        self.assertEqual(pending.runner_wait_reason, "")
+        self.assertEqual(rows[review.pk].runner_wait_reason, USAGE_WAIT)
+        self.assertEqual(rows[self.item.pk].runner_wait_reason, USAGE_WAIT)
+        self.assertContains(queue, "See runner waits in Health")
 
     def test_a_fresh_allowed_report_clears_the_wait(self):
         self.report(["usage_reserve"])

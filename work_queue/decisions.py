@@ -75,6 +75,28 @@ ASSESSMENT_FIELDS = {
     "question",
     "prerequisites",
 }
+READINESS_CHOICES = (
+    ("awaiting_triage", "Awaiting triage"),
+    ("waiting", "Waiting"),
+    ("needs_input", "Needs input"),
+    ("skipped", "Skipped"),
+    ("stale", "Stale"),
+    ("ignored", "Ignored"),
+    ("ready", "Ready"),
+)
+READINESS_LABELS = dict(READINESS_CHOICES)
+HISTORY_LABELS = {
+    "ready": "Recommended ready",
+    "needs_input": "Requested input",
+    "skipped": "Recommended skipping",
+    "failed": "Assessment failed",
+    "stopped": "Assessment stopped",
+    "stale": "Assessment became stale",
+    "reset": "Reset for assessment",
+    "ignored": "Ignored by operator",
+    "restored": "Restored by operator",
+}
+HISTORY_LIMIT = 5
 
 
 def triage_identity(item):
@@ -144,24 +166,70 @@ def assessment_timestamp(value):
         return False
 
 
+def readiness_history(item):
+    history = item.assessment_history
+    if not isinstance(history, list):
+        return []
+    return [
+        {"event": row["event"], "at": row["at"]}
+        for row in history[:HISTORY_LIMIT]
+        if isinstance(row, dict)
+        and isinstance(row.get("event"), str)
+        and row["event"] in HISTORY_LABELS
+        and assessment_timestamp(row.get("at"))
+    ]
+
+
+def valid_assessment(value):
+    return (
+        isinstance(value, dict)
+        and set(value) == ASSESSMENT_FIELDS
+        and isinstance(value["identity"], dict)
+        and assessment_timestamp(value["assessed_at"])
+        and isinstance(value["input_digest"], str)
+        and re.fullmatch(r"[0-9a-f]{64}", value["input_digest"]) is not None
+        and valid_recommendation(value)
+    )
+
+
 def current_assessment(item):
     value = item.assessment
     expected = triage_identity(item)
     return (
         value
-        if isinstance(value, dict)
-        and set(value) == ASSESSMENT_FIELDS
+        if valid_assessment(value)
         and value["identity"] == expected
         and all(
             type(value["identity"][key]) is type(field)
             for key, field in expected.items()
         )
-        and assessment_timestamp(value["assessed_at"])
-        and isinstance(value["input_digest"], str)
-        and re.fullmatch(r"[0-9a-f]{64}", value["input_digest"])
-        and valid_recommendation(value)
         else None
     )
+
+
+def assessment_matches_issue(item, receipt):
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("identity"), dict):
+        return False
+    identity = receipt["identity"]
+    expected = triage_identity(item)
+    return identity.keys() == expected.keys() and all(
+        type(identity[key]) is type(value)
+        and (identity[key] == value or key in ("revision", "assessment_version"))
+        for key, value in expected.items()
+    )
+
+
+def terminal_assessment_event(item, receipt):
+    if (
+        assessment_matches_issue(item, receipt)
+        and set(receipt) == {"identity", "assessed_at", "error"}
+        and assessment_timestamp(receipt["assessed_at"])
+    ):
+        if receipt["error"] == TRIAGE_FAILED_REASON:
+            return "failed"
+        if receipt["error"] == TRIAGE_STOPPED_REASON:
+            return "stopped"
+    return ""
 
 
 def assessment_state(item):
@@ -191,6 +259,28 @@ def issue_dependencies(item):
             *(row["number"] for row in assessment["prerequisites"]),
         )
     return tuple(dict.fromkeys(dependencies))
+
+
+def readiness_issue(item):
+    return item.source == QueueItem.Source.GITHUB and not item.followup
+
+
+def readiness_actions(item):
+    if not readiness_issue(item):
+        return ()
+    state, _ = assessment_state(item)
+    if state == "ignored" and (
+        item.status == QueueItem.Status.QUEUED or item.status == QueueItem.Status.CLOSED
+    ):
+        return ("restore",)
+    if (
+        item.status != QueueItem.Status.QUEUED
+        or item.issue_state != QueueItem.IssueState.OPEN
+    ):
+        return ()
+    if state == "stale" and not item.claim_token:
+        return ("reset", "ignore")
+    return ("ignore",)
 
 
 def issue_priority(labels):

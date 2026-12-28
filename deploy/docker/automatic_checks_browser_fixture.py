@@ -264,6 +264,188 @@ def add_issue_assessments():
         )
 
 
+def add_queue_readiness():
+    from datetime import UTC, datetime
+
+    from projects.models import Project, ProjectMode, ValidationChecks
+    from work_queue.decisions import assessment_input_digest, triage_identity
+    from work_queue.github import issue_revision
+    from work_queue.models import QueueItem
+    from work_queue.services import change_issue_readiness, import_issue
+
+    def save_issue(project, number, title, body, *, edited=False, state="open"):
+        data = {
+            "number": number,
+            "title": title,
+            "body": body,
+            "state": state,
+            "issue_id": project.github_repository_id * 100 + number,
+            "author_id": project.github_owner_id,
+            "created_at": "2026-01-05T12:00:00+00:00",
+            "updated_at": (
+                "2026-01-07T12:00:00+00:00" if edited else "2026-01-05T12:00:00+00:00"
+            ),
+            "labels": [],
+        }
+        import_issue(
+            project=project, **data, revision=issue_revision(data), revision_version=2
+        )
+        return QueueItem.objects.get(project=project, issue_number=number)
+
+    def assess(
+        item,
+        *,
+        recommendation="ready",
+        reason="The issue has clear acceptance criteria.",
+        question="",
+        prerequisites=(),
+    ):
+        item.assessment_version += 1
+        assessment = {
+            "identity": triage_identity(item),
+            "assessed_at": "2026-01-06T12:00:00+00:00",
+            "input_digest": assessment_input_digest(
+                {
+                    "number": item.issue_number,
+                    "title": item.title,
+                    "body": item.instructions,
+                },
+                [],
+            ),
+            "recommendation": recommendation,
+            "reason": reason,
+            "question": question,
+            "prerequisites": list(prerequisites),
+        }
+        QueueItem.objects.filter(pk=item.pk).update(
+            assessment=assessment, assessment_version=item.assessment_version
+        )
+
+    def save_stale(project, number, title, *, prerequisites=()):
+        paragraphs = ["Cover the documented edge case."]
+        paragraphs.extend(prerequisite["evidence"] for prerequisite in prerequisites)
+        item = save_issue(project, number, title, "\n\n".join(paragraphs))
+        assess(
+            item,
+            reason="The original acceptance criteria were ready.",
+            prerequisites=prerequisites,
+        )
+        save_issue(
+            project, number, title, "Expand the acceptance criteria.", edited=True
+        )
+
+    for repository_id, name, slug in (
+        (982_241, "Harbor API", "harbor-api"),
+        (982_242, "Harbor Web", "harbor-web"),
+        (982_243, "Tide CLI", "tide-cli"),
+    ):
+        project, created = Project.objects.get_or_create(
+            name=name,
+            repository_url=f"https://github.com/example/queue-readiness-{slug}.git",
+            defaults={
+                "mode": ProjectMode.PRIVATE,
+                "monitored": True,
+                "fix_issues": True,
+                "base_branch": "main",
+                "github_repository_id": repository_id,
+                "github_owner_id": 982_240,
+                "enabled_at": datetime(2026, 1, 1, tzinfo=UTC),
+                "sync_not_before": datetime(2099, 1, 1, tzinfo=UTC),
+                "validation_profile": (
+                    ValidationChecks.STDLIB
+                    if slug == "tide-cli"
+                    else ValidationChecks.UNSUPPORTED
+                ),
+            },
+        )
+        if not created:
+            continue
+        if slug == "tide-cli":
+            save_stale(project, 1, "Update argument parsing")
+            continue
+        save_issue(
+            project,
+            1,
+            "Set up the registry",
+            "Initialize the registry.",
+            state="closed",
+        )
+        assess(
+            save_issue(project, 2, "Publish registry metadata", "Define the metadata.")
+        )
+        evidence = "Prerequisites #2. Keep <registry> as literal text."
+        pending = save_issue(
+            project, 3, "Load registry snapshots", f"Depends on: #1\n\n{evidence}"
+        )
+        assess(
+            pending,
+            prerequisites=[
+                {"number": 1, "evidence": "token: queue_browser_fixture_placeholder"},
+                {"number": 2, "evidence": evidence},
+            ],
+        )
+        assess(
+            save_issue(
+                project,
+                4,
+                "Resolve cache precedence",
+                "Specify which response takes precedence.",
+            ),
+            recommendation="needs_input",
+            reason="The issue specifies two different cache policies for the same response.",
+            question="Should the client prefer the fresh response when the cached response declares "
+            "CacheControlWithoutExplicitRevalidationForRegistryMetadata?",
+        )
+        assess(
+            save_issue(
+                project,
+                5,
+                "Track legacy fallback",
+                "The legacy fallback is covered elsewhere.",
+            ),
+            recommendation="skipped",
+            reason="This duplicates work tracked elsewhere.",
+        )
+        ignored = save_issue(
+            project, 6, "Remove experimental logging", "Retire unused logging."
+        )
+        if not change_issue_readiness(
+            item_id=ignored.pk,
+            project_id=project.pk,
+            version=ignored.assessment_version,
+            action="ignore",
+        ):
+            raise RuntimeError("Could not ignore the disposable issue.")
+        save_issue(
+            project, 7, "Validate header parsing", "Reject malformed registry headers."
+        )
+        save_stale(
+            project,
+            8,
+            "Refresh retry timeout",
+            prerequisites=[
+                {
+                    "number": 2,
+                    "evidence": "Prerequisites #2. Use the registry metadata.",
+                }
+            ],
+        )
+        for number, title in enumerate(
+            (
+                "Review duplicate handling",
+                "Update cache acceptance criteria",
+                "Fix casing in the index",
+            ),
+            start=9,
+        ):
+            save_stale(project, number, title)
+        QueueItem.objects.create(
+            project=project,
+            title="Check the runbook",
+            instructions="Read the updated registry runbook.",
+        )
+
+
 def main():
     if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1":
         raise RuntimeError("Automatic checks fixtures require disposable acceptance.")
@@ -321,6 +503,7 @@ def main():
     }
     with transaction.atomic():
         add_issue_assessments()
+        add_queue_readiness()
         project, created = Project.objects.get_or_create(
             name="Automatic checks example",
             repository_url="https://github.com/example/automatic-checks.git",
