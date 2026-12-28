@@ -336,7 +336,113 @@ async def check_configuration(page, name, folder, *, disposable):
     await check_schedule_ranges(page, name)
     captures.extend(await capture_diagnostics(page, name, folder))
     captures.extend(await capture_automatic_checks(page, name, folder))
+    captures.extend(await capture_issue_assessment(page, name, folder))
     return captures
+
+
+async def capture_issue_assessment(page, name, folder):
+    await page.goto(
+        BASE + "/projects/?search=Assessment+example", wait_until="networkidle"
+    )
+    for label, outcome, wait in (
+        ("failed", "failed", "A queued issue needs selection review. See Queue."),
+        (
+            "waiting",
+            "completed",
+            "A queued issue is waiting on dependencies. See Queue.",
+        ),
+        ("stale", "completed", "A queued issue changed since assessment. See Queue."),
+    ):
+        project = page.get_by_role("row").filter(has_text=f"Assessment example {label}")
+        await expect(
+            project.get_by_role(
+                "link", name=f"Issue #2 assessment {outcome}", exact=True
+            )
+        ).to_be_visible()
+        await expect(project.get_by_text(wait, exact=True)).to_be_visible()
+    content = await page.content()
+    assert "Private issue assessment sample" not in content
+    assert "Prerequisites #1" not in content
+    assert await page.evaluate(
+        "document.documentElement.scrollWidth <= window.innerWidth"
+    )
+    path = folder / f"projects-issue-assessment-{name}.png"
+    await page.screenshot(path=str(path), full_page=True)
+
+    failed = page.get_by_role("link", name="Issue #2 assessment failed", exact=True)
+    href = await failed.get_attribute("href")
+    assert href and href.startswith("/runner/runs/")
+    await failed.click()
+    await expect(page).to_have_url(BASE + href)
+    await expect(
+        page.get_by_role("heading", name="Private issue assessment sample", exact=True)
+    ).to_be_visible()
+    await expect(
+        page.get_by_role("heading", name="Issue assessment", exact=True)
+    ).to_be_visible()
+    await expect(page.get_by_text("Assessment failed", exact=True)).to_be_visible()
+    await expect(
+        page.get_by_text("Assessment fixture profile", exact=True)
+    ).to_be_visible()
+    routes = page.locator("details.stage-routes").get_by_role("listitem")
+    await expect(routes).to_have_text(
+        ["Issue assessment · Assessment fixture connection · Codex / gpt-6.2-sol"]
+    )
+    await expect(
+        page.get_by_text(
+            "Read-only assessments leave issues in the queue for a separate readiness decision.",
+            exact=True,
+        )
+    ).to_be_visible()
+    await expect(
+        page.get_by_role("heading", name="Run evidence", exact=True)
+    ).to_be_visible()
+    await expect(
+        page.get_by_role("button", name="Retry task", exact=True)
+    ).to_have_count(0)
+    await expect(page.locator('form[action*="/retry/"]')).to_have_count(0)
+    content = await page.content()
+    for hidden in (
+        "Verify the scoped change.",
+        "Assess whether the supplied GitHub issue can be worked on.",
+        "triage_input",
+        "Execution and delivery",
+        "Validation not started",
+        "Repairs 0 / 2",
+        "Factory rounds and evidence",
+        "Frozen task and validation",
+        "No plan saved",
+        'href="#role-evidence-heading"',
+        'href="#frozen-task"',
+    ):
+        assert hidden not in content
+    assert await page.evaluate(
+        "document.documentElement.scrollWidth <= window.innerWidth"
+    )
+    detail = folder / f"history-issue-assessment-{name}.png"
+    await page.screenshot(path=str(detail), full_page=True)
+
+    await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
+    run_path = href.split("?", 1)[0]
+    history_row = page.get_by_role("row").filter(
+        has=page.locator(f'a[href^="{run_path}"]')
+    )
+    await expect(
+        history_row.get_by_text("Issue assessment", exact=True).first
+    ).to_be_visible()
+    await expect(
+        history_row.get_by_role("link", name="Automatic checks")
+    ).to_have_count(0)
+    await expect(history_row).not_to_contain_text("Repairs:")
+    assert await page.evaluate(
+        "document.documentElement.scrollWidth <= window.innerWidth"
+    )
+    history = folder / f"history-issue-assessment-list-{name}.png"
+    await page.screenshot(path=str(history), full_page=True)
+    return [
+        {"path": str(capture.relative_to(ROOT)), "bytes": len(png_bytes(capture))}
+        for capture in (path, detail, history)
+    ]
 
 
 async def capture_automatic_checks(page, name, folder):

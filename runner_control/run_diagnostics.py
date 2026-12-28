@@ -51,6 +51,12 @@ def stage_routes(run):
         return []
     primary = stage_model(snapshot, "implementation")
     workflow = workflow_of_snapshot(snapshot)
+    if workflow == "triage":
+        return (
+            [{"role": "triage", "label": "Issue assessment", **primary}]
+            if primary
+            else []
+        )
     if workflow == "review" or run.item and run.item.source == QueueItem.Source.PULL:
         return (
             [{"role": "incoming", "label": "Incoming PR review", **primary}]
@@ -108,7 +114,7 @@ def current_stage_models(stage, routes, factory_role):
         "planning": {"implementation"},
         "specification": {"specification"},
         "build": {"build"},
-        "review": {"analysis", "incoming"}
+        "review": {"analysis", "incoming", "triage"}
         | {role for role in AGENT_ROLES if role.startswith("reviewer-")},
         "decision": {"decision"},
         "implementation": {"implementation"},

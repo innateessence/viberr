@@ -12,8 +12,8 @@ credentials, subscription logins and scoped network mediation. One worker sequen
 setup, coding and reviewer roles, validation and disposable test database,
 application and browser processes.
 
-Issue fixes, incoming PR reviews and project analysis share the same queue and
-single active task slot. The app builds Dashboard and Projects from saved
+Issue assessments, fixes, incoming PR reviews and project analysis share the same
+queue and active task slot. The app builds Dashboard and Projects from saved
 discovery, queue and run records. Private PR reviews and analysis use pinned,
 read-only source. The trusted runner handles eligible GitHub posts when the
 project authorizes them, using publication credentials selected separately from
@@ -41,6 +41,17 @@ active slot until the runner can verify
 its disposition. The runner rechecks the exact item, profile, grant and
 schedule before starting or resuming an authentication probe. The app checks
 the pinned source recipient before protected actions.
+
+Issue assessment reserves the slot while the issue remains queued. It uses the
+fixes connection and intake model, charges model usage and leaves the ordinary
+claim turn available. The app pins repository and issue identity, source revision
+and assessment version. The runner journals the read-only operation and recovers
+its result on restart. The worker receives bounded issue data without a work
+branch. Before saving the result, the app verifies current authority and ownership.
+The queue combines validated inferred prerequisites with explicit directives and
+uses verified merge records to decide readiness. Candidate selection, locked fix
+claims and source refresh all check readiness before implementation.
+
 GitHub publication requires a separate approved credential and explicit
 permission for the particular write. Read-only reconciliation retains the
 original registered effect and author.

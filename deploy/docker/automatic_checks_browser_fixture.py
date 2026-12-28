@@ -1,4 +1,4 @@
-"""Save synthetic Automatic check results for disposable browser checks."""
+"""Save synthetic work for disposable browser checks."""
 
 import os
 from uuid import uuid4
@@ -148,6 +148,122 @@ def add_missing_inputs(project, identity):
     )
 
 
+def add_issue_assessments():
+    from credentials.models import Credential
+    from django.utils import timezone
+    from projects.models import Project, ProjectMode, ValidationChecks
+    from runner_control.models import Run, RunnerIdentity
+    from work_queue.decisions import TRIAGE_FAILED_REASON, triage_identity
+    from work_queue.github import issue_revision
+    from work_queue.models import QueueItem
+    from work_queue.services import import_issue
+    from work_queue.test_fixtures import assess_issue
+
+    def issue(project, number, body, state="open"):
+        now = timezone.now().isoformat()
+        data = {
+            "number": number,
+            "title": "Private issue assessment sample",
+            "body": body,
+            "state": state,
+            "issue_id": project.github_repository_id * 10 + number,
+            "author_id": project.github_owner_id,
+            "created_at": now,
+            "updated_at": now,
+            "labels": [],
+        }
+        import_issue(
+            project=project, **data, revision=issue_revision(data), revision_version=2
+        )
+        return QueueItem.objects.get(project=project, issue_number=number)
+
+    identity, _ = RunnerIdentity.objects.get_or_create(
+        name="issue-assessment-browser-fixture",
+        defaults={"enabled": False, "token_digest": "e" * 64},
+    )
+    account = Credential(
+        name="Assessment fixture connection",
+        provider=Credential.Provider.CODEX,
+        kind=Credential.Kind.LOGIN,
+        deleted_at=timezone.now(),
+    )
+    for index, label in enumerate(("failed", "waiting", "stale"), start=1):
+        project, created = Project.objects.get_or_create(
+            name=f"Assessment example {label}",
+            repository_url=f"https://github.com/example/assessment-{label}.git",
+            defaults={
+                "mode": ProjectMode.PRIVATE,
+                "monitored": True,
+                "fix_issues": True,
+                "base_branch": "main",
+                "github_repository_id": 982_210 + index,
+                "github_owner_id": 982_210,
+                "validation_profile": ValidationChecks.STDLIB,
+            },
+        )
+        if not created:
+            continue
+        if account.pk is None:
+            account.set_secret("managed-subscription-login")
+            account.save()
+        snapshot = {
+            "execution_kind": "native",
+            "workflow": "triage",
+            "runner_configuration_id": 982_210,
+            "turn": "ordinary",
+            "selection": {
+                "profile_name": "Assessment fixture profile",
+                "candidate_position": 1,
+                "priority_position": 1,
+            },
+            "effective": {
+                "implementation_backend": account.provider,
+                "implementation_credential_id": account.pk,
+                "implementation_model": "gpt-6.2-sol",
+            },
+            "credential_references": [
+                {
+                    "id": account.pk,
+                    "name": account.name,
+                    "provider": account.provider,
+                    "kind": account.kind,
+                    "secret_version": account.secret_version,
+                }
+            ],
+        }
+        failed = label == "failed"
+        if failed:
+            item = issue(project, 2, "Verify the scoped change.")
+            item.assessment_version += 1
+            QueueItem.objects.filter(pk=item.pk).update(
+                assessment_version=item.assessment_version,
+                assessment={
+                    "identity": triage_identity(item),
+                    "assessed_at": timezone.now().isoformat(),
+                    "error": TRIAGE_FAILED_REASON,
+                },
+            )
+        else:
+            body = "Prerequisites #1"
+            issue(project, 1, "Supply the initial project setup.", state="closed")
+            item = issue(project, 2, body)
+            assess_issue(item, prerequisites=[{"number": 1, "evidence": body}])
+            if label == "stale":
+                issue(project, 2, body + "\n\nUpdated acceptance criteria.")
+        Run.objects.create(
+            runner=identity,
+            item=item,
+            state=Run.State.COMPLETED,
+            stage=Run.Stage.FINISHED,
+            finished_at=timezone.now(),
+            result_status=(
+                QueueItem.Status.FAILED if failed else QueueItem.Status.SUCCEEDED
+            ),
+            native_outcome="failed" if failed else "triaged",
+            configuration_snapshot=snapshot,
+        )
+
+
 def main():
     if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1":
         raise RuntimeError("Automatic checks fixtures require disposable acceptance.")
@@ -204,6 +320,7 @@ def main():
         ],
     }
     with transaction.atomic():
+        add_issue_assessments()
         project, created = Project.objects.get_or_create(
             name="Automatic checks example",
             repository_url="https://github.com/example/automatic-checks.git",

@@ -74,7 +74,9 @@ def bind_intent(run, document, value):
     bind_reviewer_session(run, value, review_input(run), policy, REVIEW_PROMPT)
 
 
-def bind_reviewer_session(run, value, source, policy, prompt, *, analysis=False):
+def bind_reviewer_session(
+    run, value, source, policy, prompt, *, analysis=False, triage=False
+):
     session = NativeSession.from_data(value["data"]["session"])
     manifest = session.manifest
     account = selected_account(run)
@@ -93,7 +95,9 @@ def bind_reviewer_session(run, value, source, policy, prompt, *, analysis=False)
         runtime_binding_digest=session.runtime_binding_digest,
         execution_identity=session.execution_identity,
     )
-    if analysis:
+    if triage:
+        require_private_review(profile, triage=True)
+    elif analysis:
         require_private_review(profile, analysis=True)
     if (
         session.account != account

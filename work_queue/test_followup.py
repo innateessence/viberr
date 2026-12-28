@@ -29,6 +29,7 @@ from .services import (
     requeue_items,
     sync_followup,
 )
+from .test_fixtures import assess_issue
 from .test_selection import selected_project, source_issue, source_repository
 
 
@@ -45,7 +46,7 @@ class FollowupQueueTests(TestCase):
     def delivered(self, issue=None):
         if issue:
             import_issue(project=self.project, **issue)
-            item = self.project.items.get(issue_number=issue["number"])
+            item = assess_issue(self.project.items.get(issue_number=issue["number"]))
         else:
             item = enqueue_item(project=self.project, title="Fix export")
         item = claim_item(item)

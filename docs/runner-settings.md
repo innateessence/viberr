@@ -227,6 +227,35 @@ They share the runner's schedule, reserves, turns and claim slot with coding
 work. The runner verifies the current revision before the prompt and before it
 saves a private report in History.
 
+## Issue assessment
+
+In **Private** and **Contribute**, eligible GitHub issues receive a read-only
+assessment before fix intake. The runner uses the approved fixes account and
+intake model, GitHub read access, and the same processing slot, schedule,
+preflight and token budget. Assessment uses model allowance and leaves fix turns
+available for implementation. **Observe** continues to discover issues without
+model calls.
+
+The worker receives a bounded copy of the issue body, recent comments, and
+related issue numbers and titles. It recommends readiness, clarification or
+skipping. Tools are disabled and the assessment stays private. Viberr checks
+quoted prerequisites against the supplied text. Local `#123` references in clear
+prerequisite statements or under a **Prerequisites** heading can qualify. Related
+titles, links and suggested order supply context. If the issue body or an included
+comment is clipped, a proposed Ready result needs clarification.
+
+Viberr keeps explicit `Depends on: #123` directives binding and verifies merges
+for all prerequisites. A valid current assessment and satisfied prerequisites
+allow ordinary fix intake to check scope and acceptance against the source.
+Failed or malformed assessments block implementation. Edits make a prior
+assessment stale. A later merge can release an unchanged issue without another
+assessment.
+
+The app migration leaves queued GitHub issues awaiting assessment and preserves
+active runs and completed work. Keep processing disabled until the current worker
+boot and the selected provider, account and model pass acceptance.
+[Upgrade procedure](docker-operations.md#drain-backup-and-upgrade).
+
 ## Optional GitHub review feedback
 
 Turn on **Post reviews on GitHub** in **Projects** for a monitored project with

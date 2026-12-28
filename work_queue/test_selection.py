@@ -36,6 +36,7 @@ from .services import (
     requeue_items,
     source_wait_reason,
 )
+from .test_fixtures import assess_issue
 
 
 def source_issue(number=1, **changes):
@@ -97,7 +98,12 @@ class WorkSelectionTests(TestCase):
 
     def issue(self, number=1, **changes):
         import_issue(project=self.project, **source_issue(number, **changes))
-        return QueueItem.objects.get(project=self.project, issue_number=number)
+        item = QueueItem.objects.get(project=self.project, issue_number=number)
+        return item if item.assessment else assess_issue(item)
+
+    def ready_issue(self, issue):
+        import_issue(project=self.project, **issue)
+        return assess_issue(self.project.items.get(issue_number=issue["number"]))
 
     def merge(self, number):
         return record_verified_merge(
@@ -110,7 +116,7 @@ class WorkSelectionTests(TestCase):
             operation_id=f"merge-{number}",
         )
 
-    def test_owner_issue_is_claimed_without_ready_label(self):
+    def test_reviewed_owner_issue_is_claimed_without_ready_label(self):
         item = self.issue()
         self.assertEqual(claim_next().pk, item.pk)
 
@@ -220,6 +226,8 @@ class WorkSelectionTests(TestCase):
         self.assertIsNone(claim_next())
         fixed = self.issue(2, labels=["bug"], revision="f" * 64)
         self.reconcile_selection()
+        self.assertIn("changed since assessment", source_wait_reason(fixed))
+        assess_issue(fixed)
         self.assertEqual(claim_next().pk, fixed.pk)
         self.assertEqual(IssueDecision.objects.count(), 3)
 
@@ -252,9 +260,12 @@ class WorkSelectionTests(TestCase):
         for number in (1, 2, 3, 4):
             self.issue(number, body="New reproduction", revision="e" * 64)
         self.reconcile_selection({2: {9}})
+        self.assertIsNone(claim_next())
+        assess_issue(self.project.items.get(pk=earlier.item_id))
         self.assertEqual(claim_next().pk, earlier.item_id)
         self.assertIsNone(claim_next())
         self.reconcile_selection()
+        assess_issue(self.project.items.get(pk=rejected.item_id))
         self.assertEqual(claim_next().pk, rejected.item_id)
         self.assertIsNone(claim_next())
         earlier.refresh_from_db()
@@ -277,6 +288,7 @@ class WorkSelectionTests(TestCase):
         self.assertIsNone(claim_next())
         self.issue(1, body="Clarified", revision="d" * 64, revision_version=2)
         self.reconcile_selection()
+        assess_issue(self.project.items.get(pk=run.item_id))
         self.assertEqual(claim_next().pk, run.item_id)
 
     def test_branch_template_is_frozen_and_retained_on_retry(self):
@@ -285,6 +297,7 @@ class WorkSelectionTests(TestCase):
         self.assertEqual(claimed.branch_name, "feat/example")
         self.issue(body="Branch: feat/changed")
         requeue_items(QueueItem.objects.filter(pk=item.pk))
+        assess_issue(self.project.items.get(pk=item.pk))
         self.assertEqual(claim_next().branch_name, "feat/example")
 
     def test_invalid_branch_is_not_claimed(self):
@@ -331,7 +344,7 @@ class WorkSelectionTests(TestCase):
 
     def test_fresh_competition_is_discarded_when_repository_namespace_changes(self):
         fresh = source_issue()
-        import_issue(project=self.project, **fresh)
+        self.ready_issue(fresh)
         claimed = claim_next()
         runner = RunnerIdentity.objects.create(name="rename-check")
         run = Run.objects.create(
@@ -421,6 +434,114 @@ class WorkSelectionTests(TestCase):
                 )
         item.refresh_from_db()
         self.assertNotEqual(item.source_snapshot["revision"], "f" * 64)
+
+    def test_unchanged_discussion_matches_assessment_and_is_frozen_for_intake(self):
+        original = source_issue()
+        issue = self.ready_issue(original)
+        comments = [{"id": 1, "body": "Check the existing integration."}]
+        assess_issue(issue, comments=comments)
+        item = claim_next()
+        with (
+            patch("work_queue.github.read_issue", return_value=original),
+            patch("work_queue.github.issue_comments", return_value=comments),
+        ):
+            snapshot = refresh_issue_for_launch(
+                item_id=item.pk, claim_token=item.claim_token, token="test"
+            )
+        self.assertEqual(snapshot["comments"], comments)
+        self.assertEqual(snapshot["assessment"], issue.assessment)
+
+    def test_new_discussion_prerequisite_invalidates_current_assessment(self):
+        original = source_issue()
+        issue = self.ready_issue(original)
+        item = claim_next()
+        with (
+            patch("work_queue.github.read_issue", return_value=original),
+            patch(
+                "work_queue.github.issue_comments",
+                return_value=[{"body": "Prerequisites #9"}],
+            ),
+        ):
+            with self.assertRaisesMessage(
+                ValidationError, "discussion changed since assessment"
+            ):
+                refresh_issue_for_launch(
+                    item_id=item.pk, claim_token=item.claim_token, token="test"
+                )
+        item.refresh_from_db()
+        self.assertEqual(item.issue_revision, issue.issue_revision)
+        self.assertEqual(item.assessment, issue.assessment)
+        self.assertGreater(item.assessment_version, issue.assessment_version)
+        self.assertNotIn("comments", item.source_snapshot)
+        requeue_items(QueueItem.objects.filter(pk=item.pk))
+        self.assertIsNone(claim_next())
+
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+    def test_new_discussion_prerequisite_blocks_registered_ordinary_implementation(
+        self,
+    ):
+        self.assert_discussion_blocks_continuation({})
+
+    @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+    def test_new_discussion_prerequisite_blocks_registered_factory_build(self):
+        self.assert_discussion_blocks_continuation({"factory": {"role": "build"}})
+
+    def assert_discussion_blocks_continuation(self, implementation):
+        fresh = source_issue()
+        item = self.ready_issue(fresh)
+        runner = RunnerIdentity.objects.create(name="assessed-intake")
+        self.project.validation_profile = ValidationChecks.STDLIB
+        approve_test_project(
+            self.project, provision_test_profile(runner), publish_prs=True
+        )
+        run = claim_run(runner=runner, run_id=uuid4(), **claim_hints(runner))
+        claim_token = run.item.claim_token
+        selected = issue_source_credential(runner, run.pk, claim_token)
+        source = {
+            "runner": runner,
+            "run_id": run.pk,
+            "item_id": item.pk,
+            "claim_token": claim_token,
+            "token": selected["material"]["secret"],
+            "credential": selected["credential"],
+        }
+        with (
+            patch("work_queue.github.read_issue", return_value=fresh),
+            patch("work_queue.github.open_pull_references", return_value={}),
+            patch("work_queue.github.issue_comments", return_value=[]) as comments,
+        ):
+            frozen = refresh_issue_for_launch(**source, mode="initial")
+            RunEvidence.objects.create(
+                run=run,
+                operation_id=uuid4(),
+                kind="native_intent",
+                payload={"kind": "agent", "data": {"factory": {"role": "intake"}}},
+            )
+            self.assertEqual(
+                refresh_issue_for_launch(**source, mode="continuation"), frozen
+            )
+            RunEvidence.objects.create(
+                run=run,
+                operation_id=uuid4(),
+                kind="native_intent",
+                payload={"kind": "agent", "data": implementation},
+            )
+            comments.return_value = [{"body": "Prerequisites #9"}]
+            with self.assertRaisesMessage(
+                ValidationError, "discussion changed since assessment"
+            ):
+                refresh_issue_for_launch(**source, mode="continuation")
+            self.assertEqual(comments.call_count, 3)
+        item.refresh_from_db()
+        run.refresh_from_db()
+        self.assertEqual(item.issue_revision, fresh["revision"])
+        self.assertEqual(item.assessment, frozen["assessment"])
+        self.assertGreater(
+            item.assessment_version,
+            frozen["assessment"]["identity"]["assessment_version"],
+        )
+        self.assertEqual(item.source_snapshot, frozen)
+        self.assertEqual(run.source_snapshot, frozen)
 
     def test_merge_operation_is_idempotent_and_conflicts_are_rejected(self):
         now = timezone.now()
@@ -518,7 +639,7 @@ class WorkSelectionTests(TestCase):
 
     def test_stale_provider_reply_cannot_authorize_saved_newer_revision(self):
         original = source_issue()
-        import_issue(project=self.project, **original)
+        self.ready_issue(original)
         claimed = claim_next()
         updated = {
             **original,
@@ -563,7 +684,7 @@ class WorkSelectionTests(TestCase):
         self.project.base_branch = "release"
         self.project.save()
         original = source_issue(body="Branch: feat/candidate")
-        import_issue(project=self.project, **original)
+        self.ready_issue(original)
         claimed = claim_next()
         with (
             patch(
@@ -585,7 +706,7 @@ class WorkSelectionTests(TestCase):
 
     def test_fresh_owner_transfer_revokes_default_former_owner(self):
         original = source_issue()
-        import_issue(project=self.project, **original)
+        self.ready_issue(original)
         claimed = claim_next()
         with (
             patch(
@@ -615,7 +736,7 @@ class WorkSelectionTests(TestCase):
         self.project.permitted_author_ids = [42]
         self.project.save()
         original = source_issue()
-        import_issue(project=self.project, **original)
+        self.ready_issue(original)
         claimed = claim_next()
         with (
             patch(
@@ -670,7 +791,7 @@ class WorkSelectionTests(TestCase):
 
     def test_source_refresh_fences_project_reassignment_during_fetch(self):
         original = source_issue()
-        import_issue(project=self.project, **original)
+        self.ready_issue(original)
         claimed = claim_next()
         replacement = selected_project(name="Replacement")
         expected = {}
@@ -689,7 +810,7 @@ class WorkSelectionTests(TestCase):
 
     def assert_stale_repository_reply_preserves_newer_authority(self, newer):
         original = source_issue()
-        import_issue(project=self.project, **original)
+        self.ready_issue(original)
         claimed = claim_next()
         expected = QueueItem.objects.values().get(pk=claimed.pk)
         requests = []
@@ -734,7 +855,7 @@ class WorkSelectionTests(TestCase):
         from .services import accept_repository_observation, repository_authority_state
 
         original = source_issue()
-        import_issue(project=self.project, **original)
+        self.ready_issue(original)
         claimed = claim_next()
         requests = []
 
@@ -803,6 +924,7 @@ class FreshRepositoryAuthorityTests(TestCase):
             updated_at=now,
         )
         import_issue(project=project, **issue_data(raw))
+        assess_issue(project.items.get())
         claimed = claim_next()
         repository = dict(
             id=99,

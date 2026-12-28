@@ -17,6 +17,7 @@ from .recovery_services import (
 from .services import (
     RunConflict,
     is_private_run,
+    is_triage_run,
     lock_controller,
     owned_run,
     uuid_field,
@@ -71,7 +72,7 @@ def cancellation(request, run_id):
         with transaction.atomic():
             lock_controller(request.runner_identity)
             run = owned_run(request.runner_identity, run_id)
-            verify_active(run, token, allow_cancellation=True)
+            verify_active(run, token, allow_cancellation=True, allow_triage=True)
             if not confirmed and run.cancellation_requested_at is None:
                 safe_reason = (
                     redact_run_payload(run, reason) if is_private_run(run) else reason
@@ -116,8 +117,8 @@ def operation_detail(request, run_id, operation_id):
         run = owned_run(request.runner_identity, run_id)
         if (
             run.configuration_snapshot.get("fix_intent") == "private"
-            and run.active_slot
-        ):
+            or is_triage_run(run)
+        ) and run.active_slot:
             # Serialize a missing result with any in-flight intent write.
             RunnerController.objects.select_for_update().get(pk=1)
         context = run.contexts.filter(operation_id=operation_id).first()

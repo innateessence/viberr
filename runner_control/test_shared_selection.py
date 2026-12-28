@@ -28,6 +28,7 @@ from work_queue.services import (
     import_issue,
     source_wait_reason,
 )
+from work_queue.test_fixtures import assess_issue
 from work_queue.test_selection import source_issue
 
 from .auth import token_digest
@@ -154,6 +155,7 @@ class SharedSelectionTests(SelectionFixture, TestCase):
 
         self.assertTrue(import_issue(project=self.project, **source_issue(2)))
         issue = QueueItem.objects.get(project=self.project, issue_number=2)
+        assess_issue(issue)
         self.assertEqual(source_wait_reason(issue), "")
         [item] = self.page()["items"]
         self.assertEqual(item["item_id"], issue.pk)

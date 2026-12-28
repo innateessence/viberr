@@ -139,7 +139,11 @@ class ReviewLifecycle:
             ROLE,
             self.executor.capabilities(),
         )
-        require_private_review(adapter.profile, analysis=self.workflow == "analysis")
+        require_private_review(
+            adapter.profile,
+            analysis=self.workflow == "analysis",
+            triage=self.workflow == "triage",
+        )
         if self.data.get("role_profile", adapter.profile) != adapter.profile:
             raise NativeFailure(
                 f"Qualified {self.workflow} worker changed during this claim."
@@ -177,13 +181,19 @@ class ReviewLifecycle:
                 f"GitHub {self.workflow} source is unavailable after three attempts. Sync and retry the current revision."
             ) from None
         if (
-            self.workflow == "analysis"
+            self.workflow in {"analysis", "triage"}
             and response.get("eligible") is False
-            and response.get("code") == "analysis_paused"
+            and response.get("code") == f"{self.workflow}_paused"
         ):
             self.pause()
             raise NativeReadWait("Waiting for native execution to resume.")
         if response.get("eligible") is not True:
+            if (
+                self.workflow == "triage"
+                and response.get("code") == "triage_source_superseded"
+            ):
+                self.pause()
+                raise NativeReadWait("Waiting for a fresh issue source observation.")
             reason = response.get("reason")
             if not isinstance(reason, str) or not 0 < len(reason) <= 500:
                 reason = (
@@ -225,6 +235,8 @@ class ReviewLifecycle:
 
     def session(self, adapter, source, deadline):
         operation = self.data["operation_id"]
+        if "session" in self.data and not self.resources.path(self.run_id).exists():
+            raise ReconciliationRequired(f"{self.label} resource inventory is missing.")
         self.resources.bind(self.run_id, self.executor)
         if "session" not in self.data:
             account = self.data.get("account")

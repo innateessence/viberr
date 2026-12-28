@@ -94,8 +94,8 @@ def validate_review_identity(pull):
     return dict(pull)
 
 
-def validate_review_profile(profile, *, analysis=False):
-    workflow = "Analysis" if analysis else "Review"
+def validate_review_profile(profile, *, analysis=False, triage=False):
+    workflow = "Triage" if triage else "Analysis" if analysis else "Review"
     message = f"{workflow} requires a qualified read-only reviewer-code worker profile."
     if (
         not isinstance(profile, dict)
@@ -106,7 +106,9 @@ def validate_review_profile(profile, *, analysis=False):
     proof = profile["qualification"]
     if not isinstance(proof, dict) or set(proof) != PROOF_FIELDS:
         raise ReviewContractError(message)
-    if not private_isolation_qualified(proof["checks"], analysis=analysis):
+    if not private_isolation_qualified(
+        proof["checks"], analysis=analysis, triage=triage
+    ):
         raise ReviewContractError(message)
     try:
         selected = validate_role_binding(

@@ -26,10 +26,12 @@ from runner_control.plan_presentation import (
     gate_account_revisions,
     gate_timestamp,
     present_configuration_payload,
+    run_stage_label,
     usage_entry_current,
     usage_observation_expired,
 )
 from runner_control.run_diagnostics import execution_diagnostics
+from runner_control.services import is_triage_run
 from viberr_runner.gates import (
     WAIT_FOR_PROCESSING_CONTROLS,
     WAIT_FOR_SUBSCRIPTION_RESERVES,
@@ -101,6 +103,8 @@ def _run_title(run):
     if item.source == QueueItem.Source.ANALYSIS:
         return "Analyzing project"
     if item.source == QueueItem.Source.GITHUB and item.issue_number:
+        if is_triage_run(run):
+            return f"Assessing issue #{item.issue_number}"
         return f"Working on issue #{item.issue_number}"
     return run.source_snapshot.get("title") or item.title
 
@@ -149,7 +153,7 @@ def _current_work(run, settings, reports, dispatch, queued, now):
                 if run.item
                 and run.item.source == QueueItem.Source.ANALYSIS
                 and run.stage == Run.Stage.REVIEW
-                else run.get_stage_display()
+                else run_stage_label(run)
             ),
             "title": _run_title(run),
             "reason": reason,

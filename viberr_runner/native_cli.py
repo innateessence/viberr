@@ -237,11 +237,14 @@ class NativeCLIAdapter:
                 ANALYSIS_PROMPT,
                 REVIEW_PROMPT,
             )
+            from .triage import TRIAGE_PROMPT
 
             if prompt == REVIEW_PROMPT:
                 value["private_review"] = True
             elif prompt == ANALYSIS_PROMPT:
                 value["private_analysis"] = True
+            elif prompt == TRIAGE_PROMPT:
+                value["private_triage"] = True
         if browser_capture is not None:
             from .native_conformance import validate_browser_capture
 
@@ -352,20 +355,43 @@ class NativeCLIAdapter:
         self.client.prepare(session.manifest)
         return session.manifest["operation_id"]
 
-    def read_events(self, session):
+    def read_log(self, session):
         operation = self.bound(session)
         content = bytearray()
         while len(content) <= MAX_OUTPUT:
             chunk = self.client.logs(operation, len(content), 65536)
             if not chunk:
-                logs = bytes(content)
-                if self.provider == "geminicli":
-                    return GeminiEvents(session.account["model"], logs), logs
-                parser = NativeEvents(self.provider)
-                parser.feed(logs, final=True)
-                return parser, logs
+                return bytes(content)
             content.extend(chunk)
         raise NativeSessionError("Native CLI output exceeds its bound.")
+
+    def read_events(self, session):
+        logs = self.read_log(session)
+        if self.provider == "geminicli":
+            return GeminiEvents(session.account["model"], logs), logs
+        parser = NativeEvents(self.provider)
+        parser.feed(logs, final=True)
+        return parser, logs
+
+    def failed_usage(self, session, log_digest):
+        if not log_digest:
+            return {}
+        try:
+            logs = self.read_log(session)
+        except NativeSessionError:
+            return {}
+        if digest(logs) != log_digest:
+            return {}
+        parser = NativeEvents(self.provider)
+        usage = {}
+        for line in logs.split(b"\n"):
+            try:
+                parser.line(line)
+            except (TypeError, ValueError, RecursionError):
+                break
+            # Keep counters only from complete, validated events.
+            usage = dict(parser.usage)
+        return usage
 
     def outcome(self, session: NativeSession, source: bytes) -> dict:
         if hashlib.sha256(source).hexdigest() != session.manifest["source_digest"]:

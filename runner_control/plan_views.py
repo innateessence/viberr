@@ -40,6 +40,7 @@ from .plan_presentation import (
     review_report_evidence,
 )
 from .private_fix_evidence import private_fix_summary
+from .services import is_triage_run
 from .factory_presentation import (
     ARTIFACT_PAGE_SIZE,
     artifact_data,
@@ -330,6 +331,9 @@ def detail(request, run_id):
     ]
     plans.object_list = [document_data(entry, redaction=redaction) for entry in plans]
     evidence_entries = run.evidence.exclude(kind=PRIVATE_FIX_EVIDENCE)
+    triage_run = is_triage_run(run)
+    if triage_run:
+        evidence_entries = evidence_entries.exclude(kind="triage_input")
     if safe_run.private_fix_attempt:
         evidence_entries = evidence_entries.exclude(
             kind__in=("delivery", "verified_delivery", "native_delivery")
@@ -370,6 +374,7 @@ def detail(request, run_id):
             "factory_artifacts": factory,
             "factory_error": factory_error,
             "native_run": native_run,
+            "triage_run": triage_run,
             "contexts": contexts,
             "plans": plans,
             "retention": RunRetention.objects.filter(run=run).first(),

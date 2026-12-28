@@ -79,12 +79,12 @@ def verify_fix_review(project, credentials, snapshot, account):
 
 
 def verify_project_access(configuration, snapshot):
-    if "access_version" not in snapshot:
+    workflow = workflow_of_snapshot(snapshot)
+    if "access_version" not in snapshot and workflow != "triage":
         return
     from .native_lifecycle import NativeFailure
 
     project = task_project(configuration, snapshot["project_id"])
-    workflow = workflow_of_snapshot(snapshot)
     account = pinned_account(
         task_route(snapshot["effective"], "native"), snapshot["credential_references"]
     )
@@ -109,7 +109,7 @@ def verify_project_access(configuration, snapshot):
             or (project["review_prs"] or project["analyze_project"])
             and not project["fix_issues"]
         )
-        or project["access_version"] != snapshot["access_version"]
+        or snapshot.get("access_version") != project["access_version"]
         or configuration["runner_configuration_id"]
         != snapshot["runner_configuration_id"]
         or (
@@ -725,9 +725,11 @@ class Controller:
             return "preflight_pending"
         if local:
             if local["run"]["state"] == "completed":
-                self.publish_review_feedback(local, configuration)
-                if not self.publish_issue_filing(local, configuration):
-                    return "publication_pending"
+                snapshot = local["run"].get("configuration_snapshot", {})
+                if workflow_of_snapshot(snapshot) != "triage":
+                    self.publish_review_feedback(local, configuration)
+                    if not self.publish_issue_filing(local, configuration):
+                        return "publication_pending"
                 if self.completed:
                     self.completed(
                         state,

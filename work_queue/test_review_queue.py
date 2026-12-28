@@ -38,6 +38,7 @@ from .services import (
     source_wait_reason,
     sync_followup,
 )
+from .test_fixtures import assess_issue
 from .test_selection import source_issue
 
 
@@ -396,7 +397,9 @@ class ReviewQueueTests(TestCase):
         self.project.base_branch = "main"
         self.project.save(update_fields=["fix_issues", "base_branch"])
         import_issue(project=self.project, **source_issue())
-        issue = QueueItem.objects.get(project=self.project, issue_number=1)
+        issue = assess_issue(
+            QueueItem.objects.get(project=self.project, issue_number=1)
+        )
 
         Project.objects.filter(pk=self.project.pk).update(
             sync_error="GitHub source is unavailable.", sync_review_failed=True

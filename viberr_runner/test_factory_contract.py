@@ -1,4 +1,5 @@
 import copy
+import json
 import unittest
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from viberr_runner.factory_contract import (
     validate_artifact,
     validate_role_intent,
 )
+from viberr_runner.factory_roles import prompt
 
 
 def artifact(role="intake"):
@@ -101,6 +103,17 @@ def artifact(role="intake"):
 
 
 class FactoryContractTests(unittest.TestCase):
+    def test_existing_issue_intake_reviews_triage_as_untrusted_context(self):
+        assessment = {"recommendation": "suitable", "reason": "Clear issue scope."}
+        context = {"source": {"assessment": assessment}}
+        configuration = {"roles": {"intake": {}}}
+        instructions, _, _ = prompt("intake", context, configuration, issue_fix=True)
+        self.assertIn("Independently verify the requested scope", instructions)
+        _, task_data = instructions.split("Quoted task data: ")
+        self.assertEqual(
+            json.loads(task_data)["context"]["source"]["assessment"], assessment
+        )
+
     def test_role_payloads_preserve_actual_nonpassing_outcomes(self):
         for role in (
             "intake",

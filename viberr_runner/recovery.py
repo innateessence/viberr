@@ -299,6 +299,11 @@ class RecoveryCoordinator:
                     or snapshot.get("revision") != selection.profile_revision
                     or workflow_of_snapshot(snapshot) != selection.workflow
                     or actual != selection.account
+                    or selection.workflow == "triage"
+                    and (
+                        not isinstance(snapshot.get("triage"), dict)
+                        or type(snapshot.get("access_version")) is not int
+                    )
                     or routed_fix(snapshot) != (selection.review_account is not None)
                     or review != selection.review_account
                     or routed_fix(snapshot)

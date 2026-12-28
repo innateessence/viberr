@@ -37,6 +37,7 @@ from .services import (
     RunConflict,
     is_analysis_run,
     is_review_run,
+    is_triage_run,
     lock_controller,
     owned_run,
     verify_active,
@@ -121,10 +122,14 @@ def selected_account(run, stage="implementation"):
     }
 
 
-def lock_scope(run, claim_token, *, reporting=False, require_configuration=True):
+def lock_scope(
+    run, claim_token, *, reporting=False, require_configuration=True, allow_triage=False
+):
+    if run.item_id is None:
+        raise RunConflict("Run no longer owns active work.")
     analysis = is_analysis_run(run)
     document = None
-    if analysis or not require_configuration:
+    if analysis or allow_triage or not require_configuration:
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
     else:
@@ -154,7 +159,9 @@ def lock_scope(run, claim_token, *, reporting=False, require_configuration=True)
         raise RunConflict("Project changed during native authorization.")
     item.project = projects[item.project_id]
     current.item = item
-    verify_active(current, claim_token, allow_cancellation=reporting)
+    verify_active(
+        current, claim_token, allow_cancellation=reporting, allow_triage=allow_triage
+    )
     native_policy(current)
     if document is None and require_configuration:
         document = configuration_for_run(current)
@@ -282,6 +289,8 @@ def authorize(run, document=None):
         raise RunConflict("Private reviews cannot start coding or publication.")
     if is_analysis_run(run):
         raise RunConflict("Private analysis cannot start coding or publication.")
+    if is_triage_run(run):
+        raise RunConflict("Private triage cannot start coding or publication.")
     policy = native_policy(run)
     document = document or configuration_for_run(run)
     if run.configuration_snapshot.get("runner_configuration_id", 1) != document.get(
@@ -392,7 +401,8 @@ def authorize(run, document=None):
 def update_status(*, runner, run_id, claim_token, data):
     lock_controller(runner)
     run = owned_run(runner, run_id)
-    verify_active(run, claim_token, allow_cancellation=True)
+    triage = is_triage_run(run)
+    verify_active(run, claim_token, allow_cancellation=True, allow_triage=triage)
     native_policy(run)
     value = contract.status_document(**data)
     role = value.pop("factory_role", "")
@@ -402,6 +412,7 @@ def update_status(*, runner, run_id, claim_token, data):
         if (
             is_review_run(run)
             or is_analysis_run(run)
+            or triage
             or role not in factory.get("roles", {})
             or (
                 factory.get("enabled") is not True
@@ -412,13 +423,13 @@ def update_status(*, runner, run_id, claim_token, data):
             )
         ):
             raise RunConflict("Native status role is unavailable for this attempt.")
-    if is_review_run(run) and (
+    if (is_review_run(run) or triage) and (
         value["stage"] not in {"claimed", "review", "waiting"}
         or value["repair_count"] != 0
         or value["validation_status"] != "not_started"
     ):
         raise RunConflict(
-            "Private reviews cannot enter coding stages or count repair attempts."
+            "Read-only reviewer operations cannot enter coding stages or count repair attempts."
         )
     if is_analysis_run(run):
         from .analysis_evidence import validate_status
@@ -840,6 +851,8 @@ def pending_publication(run, operation_id):
 
 
 def require_publication_intent(run):
+    if is_triage_run(run):
+        raise RunConflict("Private triage cannot publish or reconcile publication.")
     if run.configuration_snapshot.get("fix_intent") == "private":
         raise RunConflict("Private fixes cannot publish or reconcile publication.")
 
@@ -1320,7 +1333,7 @@ def receipt_binding(run, receipt, manifest, *, passed):
         raise RunConflict("Native passing receipt exceeds its original deadline.")
 
 
-def validate_agent_binding(run, value):
+def validate_agent_binding(run, value, *, allow_empty_source=False):
     intent = saved(run, value["intent_id"], "native_intent").payload
     if intent["kind"] != "agent":
         raise RunConflict("Agent result does not reference an agent intent.")
@@ -1332,8 +1345,11 @@ def validate_agent_binding(run, value):
         or receipt["operation_id"] != session["manifest"]["operation_id"]
     ):
         raise RunConflict("Agent receipt belongs to another invocation.")
+    sources = {session["manifest"]["source_digest"]}
+    if allow_empty_source and not value["successful"] and not receipt["export_digest"]:
+        sources.add("")
     if (
-        receipt["source_digest"] != session["manifest"]["source_digest"]
+        receipt["source_digest"] not in sources
         or value["agent_version"] != session["agent_version"]
     ):
         raise RunConflict("Agent result differs from its prepared source/version.")
@@ -1611,14 +1627,21 @@ def require_termination(run):
 @checked
 def bind_artifact(run, claim_token, kind, value, operation_id=None):
     contract.validate_native_artifact(kind, value)
+    triage = is_triage_run(run)
     # These records settle existing bindings even when the current profile is invalid.
     run, document = lock_scope(
         run,
         claim_token,
         reporting=kind != "native_intent",
-        require_configuration=kind not in {"native_delivery", "native_termination"},
+        require_configuration=kind not in {"native_delivery", "native_termination"}
+        and (not triage or kind == "native_intent"),
+        allow_triage=triage,
     )
-    if is_analysis_run(run):
+    if triage:
+        from .triage_evidence import bind_artifact as bind_triage_artifact
+
+        bind_triage_artifact(run, document, kind, value)
+    elif is_analysis_run(run):
         from .analysis_evidence import bind_artifact as bind_analysis_artifact
 
         bind_analysis_artifact(run, document, kind, value)

@@ -18,12 +18,14 @@ from .services import (
     RunNotFound,
     claim_run,
     finish_run,
+    is_triage_run,
     owned_run,
     record_evidence,
     recover_claim,
     redact_payload,
     uuid_field,
 )
+from .triage_authority import TriagePaused, TriageSourceSuperseded
 
 
 def evidence_data(evidence):
@@ -36,6 +38,8 @@ def evidence_data(evidence):
             for key in BINDING_FIELDS | {"diff_status"}
             if key in payload
         }
+    if evidence.kind == "triage_input":
+        payload = {key: payload[key] for key in ("source_digest", "role_profile")}
     return {
         "id": evidence.pk,
         "operation_id": str(evidence.operation_id),
@@ -96,6 +100,15 @@ def response_data(run, *, include_claim=False):
         item = item_data(run.item, include_claim=include_claim)
         item["repository_url"] = run.item.repository_url
         item["base_branch"] = run.item.base_branch
+        if is_triage_run(run):
+            item.update(
+                title=f"Issue #{run.item.issue_number}",
+                instructions="",
+                issue_labels=[],
+                error_summary="",
+            )
+            if include_claim:
+                item["source_snapshot"] = run.source_snapshot
     return {"run": run_data(run), "item": item}
 
 
@@ -106,7 +119,7 @@ def run_response(
         return operation()
     except RunNotFound:
         return JsonResponse({"error": "Run not found."}, status=404)
-    except AnalysisPaused as exc:
+    except (AnalysisPaused, TriagePaused, TriageSourceSuperseded) as exc:
         return JsonResponse({"error": str(exc), "code": exc.code}, status=503)
     except RunConflict as exc:
         return JsonResponse({"error": str(exc)}, status=409)
@@ -278,6 +291,16 @@ def bounded_data(request, fields):
             raise ValidationError(
                 {field: f"Send a {label} report object free of runner credentials."}
             )
+    if "triage_report" in data:
+        report = data["triage_report"]
+        try:
+            safe = (
+                isinstance(report, dict) and redact_payload(report, secrets) == report
+            )
+        except ValidationError:
+            safe = False
+        if not safe:
+            data["triage_report"] = {}
     data = redact_payload(data, secrets)
     data["claim_token"] = token
     return data
@@ -357,6 +380,7 @@ def finish(request, run_id):
             "outcome",
             "review_report",
             "analysis_report",
+            "triage_report",
         ],
     )
     token = uuid_field(data, "claim_token")
@@ -367,6 +391,7 @@ def finish(request, run_id):
         "outcome": string_field(data, "outcome", max_length=20),
         "review_report": data.get("review_report"),
         "analysis_report": data.get("analysis_report"),
+        "triage_report": data.get("triage_report"),
     }
 
     @sensitive_variables()
@@ -379,5 +404,9 @@ def finish(request, run_id):
     if "analysis_report" in data:
         return run_response(
             operation, github_error="Fresh GitHub analysis source is unavailable."
+        )
+    if "triage_report" in data:
+        return run_response(
+            operation, github_error="Fresh GitHub issue context is unavailable."
         )
     return run_response(operation)

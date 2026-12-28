@@ -32,6 +32,7 @@ from work_queue.github import issue_data
 from work_queue.models import QueueItem
 from work_queue.services import delete_queue_item, import_issue, requeue_items
 from work_queue.test_auto_import import issue
+from work_queue.test_fixtures import assess_issue
 
 from .configuration import configuration_document, shared_configuration
 from .models import Run
@@ -59,7 +60,9 @@ class PrivateFixFixture(NativeSupervisionFixture):
         self.project.save()
         self.fresh = issue_data(issue(12, user={"id": 456, "login": "owner"}))
         import_issue(project=self.project, repository_id=123, **self.fresh)
-        return QueueItem.objects.get(project=self.project, issue_number=12)
+        return assess_issue(
+            QueueItem.objects.get(project=self.project, issue_number=12)
+        )
 
     def setUp(self):
         super().setUp()

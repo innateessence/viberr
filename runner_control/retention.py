@@ -35,6 +35,8 @@ PRESERVED_EVIDENCE = {
     "publication_observation",
     "review_input",
     "review_report",
+    "triage_report",
+    "triage_discard",
 }
 PRESERVED_EVIDENCE.update(ARTIFACT_KINDS | ANALYSIS_EVIDENCE | PUBLICATION_RECEIPTS)
 
@@ -282,13 +284,15 @@ def purge_run(run_id, now=None):
             plans = PlanVersion.objects.filter(run=run)
             contexts = ContextSnapshot.objects.filter(run=run)
             artifacts = run.factory_artifacts.all()
-            private_fixes = run.evidence.filter(kind=PRIVATE_FIX)
+            private_documents = run.evidence.filter(
+                kind__in=[PRIVATE_FIX, "triage_input"]
+            )
             summaries = list(artifacts.values("sequence", "role", "round", "digest"))
             count = (
                 plans.count()
                 + contexts.count()
                 + len(summaries)
-                + private_fixes.count()
+                + private_documents.count()
             )
             if summaries:
                 run.evidence.create(
@@ -302,7 +306,7 @@ def purge_run(run_id, now=None):
                 )
             # Reverse version references are removed together; external references still PROTECT.
             models.QuerySet.delete(artifacts)
-            private_fixes.delete()
+            private_documents.delete()
             models.QuerySet.update(plans, supersedes=None)
             models.QuerySet.delete(plans)
             models.QuerySet.delete(contexts)

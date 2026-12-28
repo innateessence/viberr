@@ -82,11 +82,13 @@ class NativeLifecycle:
             *preflight.get("projects", {}).values(),
             *preflight.get("reviews", {}).values(),
             *preflight.get("analyses", {}).values(),
+            *preflight.get("triages", {}).values(),
         ]
         ready = bool(
             self.ready_projects
             or self.preflight.review_projects
             or self.preflight.analysis_projects
+            or self.preflight.triage_projects
         )
         reasons = [value["reason"] for value in reports if not value.get("ready")]
         if not reasons and not ready:
@@ -139,8 +141,22 @@ class NativeLifecycle:
         return "analysis" in self.snapshot or self.run["item"].get("source") == "scan"
 
     @property
+    def is_triage(self):
+        return self.snapshot.get("workflow") == "triage"
+
+    @property
+    def read_only_workflow(self):
+        if self.is_triage:
+            return "triage"
+        if self.is_analysis:
+            return "analysis"
+        if self.is_review:
+            return "review"
+        return None
+
+    @property
     def read_only(self):
-        return self.is_review or self.is_analysis
+        return self.read_only_workflow is not None
 
     @property
     def private_fix(self):
@@ -204,6 +220,10 @@ class NativeLifecycle:
             raise NativeFailure(
                 "Project analysis grants only the selected implementation credential."
             )
+        if self.is_triage and (
+            purpose != "implementation" or reconciliation or completion or role
+        ):
+            raise NativeFailure("Issue triage grants only its selected fixes account.")
         try:
             grant = self.client.request(
                 "POST",
@@ -236,6 +256,8 @@ class NativeLifecycle:
                 raise NativeFailure(
                     "The current grant differs from the frozen task connection."
                 )
+        if self.is_triage and grant.get("access_mode") != "triage-read-only":
+            raise NativeFailure("The selected account is not scoped to issue triage.")
         if purpose == "review" and (
             role is None
             or grant.get("access_mode") != "review-read-only"
@@ -561,10 +583,7 @@ class NativeLifecycle:
 
     def implementation_grant(self, account):
         grant = self.secret("implementation")
-        if (
-            grant["credential"]["id"] != account["credential_id"]
-            or grant["credential"]["version"] != account["credential_version"]
-        ):
+        if not grant_matches(grant, account):
             raise NativeFailure(
                 "Selected native credential changed; terminate and retry with a fresh context."
             )
@@ -843,9 +862,7 @@ class NativeLifecycle:
         if "native" not in state:
             controls = self.snapshot["global"]
             claimed_at = datetime.fromisoformat(self.run["run"]["created_at"])
-            phase = "context"
-            if self.read_only:
-                phase = "analysis" if self.is_analysis else "review"
+            phase = self.read_only_workflow or "context"
             state["native"] = {
                 "schema_version": 1,
                 "run_id": self.run_id,
@@ -894,9 +911,10 @@ class NativeLifecycle:
                     )
                 )
             if self.read_only:
-                identity = "analysis" if self.is_analysis else "review"
-                if identity not in self.snapshot or (
-                    self.is_analysis and self.is_review
+                identity = self.read_only_workflow
+                if (
+                    identity not in self.snapshot
+                    or sum((self.is_review, self.is_analysis, self.is_triage)) != 1
                 ):
                     raise NativeFailure(
                         "Read-only claim has an invalid pinned identity."
@@ -911,7 +929,11 @@ class NativeLifecycle:
                     or utcnow() >= datetime.fromisoformat(self.native["deadline"])
                 ):
                     self.stop_resources()
-                if self.is_analysis:
+                if self.is_triage:
+                    from .native_triage import TriageLifecycle
+
+                    private_workflow = TriageLifecycle(self)
+                elif self.is_analysis:
                     from .native_analysis import AnalysisLifecycle
 
                     private_workflow = AnalysisLifecycle(self)
@@ -1908,6 +1930,10 @@ class NativeLifecycle:
             for value in observations["operations"]
             if value["operation_id"] in expected
         ]
+        if self.is_triage and self.native.get("failure"):
+            from .native_triage import TriageLifecycle
+
+            TriageLifecycle(self).record_failed_agent(operations)
         publications = []
         if not (self.read_only or self.private_fix):
             from .native_delivery import NativeDelivery

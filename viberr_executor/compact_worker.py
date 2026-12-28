@@ -50,6 +50,7 @@ from .dynamic_build import (
 from .local_database import LocalDatabase
 from .private_review_task import (
     ROLE,
+    TRIAGE_PROVIDERS,
     private_isolation_qualified,
     private_stdin,
     private_workflow,
@@ -224,6 +225,13 @@ class CompactWorkerRuntime(SlotRuntime):
                 ):
                     raise Rejected("Factory role differs from its registered profile.")
                 workflow = private_workflow(document, role)
+                if workflow == "triage" and (
+                    not isinstance(document.get("adapter"), str)
+                    or document["adapter"] not in TRIAGE_PROVIDERS
+                ):
+                    raise Rejected(
+                        "Private triage requires a qualified tool-free provider."
+                    )
                 if workflow is not None:
                     try:
                         private_stdin(self.artifacts / data["source_digest"], workflow)
@@ -502,7 +510,9 @@ class CompactWorkerRuntime(SlotRuntime):
                         roles.get(ROLE, {}).get("qualification", {}).get("checks", {})
                     )
                     if not private_isolation_qualified(
-                        checks, analysis=workflow == "analysis"
+                        checks,
+                        analysis=workflow == "analysis",
+                        triage=workflow == "triage",
                     ):
                         raise Rejected(
                             f"Qualify private {workflow} isolation on this worker boot."

@@ -19,6 +19,8 @@ WORKFLOWS = {QueueItem.Source.PULL: "review", QueueItem.Source.ANALYSIS: "analys
 
 
 def item_workflow(item):
+    if getattr(item, "needs_triage", False):
+        return "triage"
     return WORKFLOWS.get(item.source, "native")
 
 
@@ -34,7 +36,7 @@ def eligible_account(account):
 
 
 def eligible_pairs(documents):
-    choices = {workflow: {} for workflow in ("native", "review", "analysis")}
+    choices = {workflow: {} for workflow in ("native", "review", "analysis", "triage")}
     for document in documents:
         controls = document["global"]
         if not controls["enabled"] or controls["paused"]:
@@ -48,7 +50,7 @@ def eligible_pairs(documents):
         for project in document["projects"]:
             for workflow, projects in choices.items():
                 errors = "errors" if workflow == "native" else f"{workflow}_errors"
-                if not project[f"{workflow}_dispatch_available"] or project[errors]:
+                if not project.get(f"{workflow}_dispatch_available") or project[errors]:
                     continue
                 effective = project["effective"]
                 required = []
@@ -86,6 +88,7 @@ def item_binding(item):
             item.source,
             item.priority,
             item.issue_revision,
+            item.assessment_version,
             item.repository_url,
             item.base_branch,
             item.requested_branch,
@@ -131,6 +134,8 @@ def selections(runner, configuration, *, manual_only):
         project_ids=choices["native"],
         review_project_ids=choices["review"],
         analysis_project_ids=choices["analysis"],
+        include_triage=True,
+        triage_project_ids=choices["triage"],
         followup_configurations={
             project_id: configs.values()
             for project_id, configs in followup_configurations.items()

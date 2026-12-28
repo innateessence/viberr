@@ -3,7 +3,7 @@
 import copy
 import json
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError
@@ -28,6 +28,7 @@ from work_queue.github import issue_revision
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, import_issue, refresh_issue_for_launch
 from work_queue.tasks import import_auto_issues
+from work_queue.test_fixtures import assess_issue
 from work_queue.test_selection import source_issue
 
 from . import test_native_protocol as native_fixture
@@ -836,6 +837,9 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         )
 
     def claim_issue(self, *, full_factory=False):
+        assess_issue(
+            QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
+        )
         ProjectRunnerSettings.objects.update_or_create(
             project=self.project,
             defaults={
@@ -906,6 +910,9 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         return plan
 
     def test_manual_only_candidates_and_claims_exclude_github_issues(self):
+        assess_issue(
+            QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
+        )
         url = reverse("runner_candidates")
         self.assertEqual(
             [row["project_id"] for row in self.client.get(url).json()["items"]],
@@ -1025,6 +1032,7 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
                 "work_queue.github.repository_metadata", return_value=self.observation
             ),
             patch("work_queue.github.read_issue", return_value=self.fresh_issue),
+            patch("work_queue.github.issue_comments", return_value=[]) as discussion,
             patch(
                 "work_queue.github.open_pull_references",
                 return_value={self.item.issue_number: {14}},
@@ -1034,6 +1042,9 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
                 "runner_refresh_source",
                 {"claim_token": str(self.claim), "mode": "continuation"},
             )
+        discussion.assert_called_once_with(
+            self.project, self.item.issue_number, ANY, repository=self.observation
+        )
         self.assertEqual(response.status_code, 400, response.content)
         self.assertIn("#14", str(response.json()))
         with self.assertRaisesMessage(RunConflict, "#14"):

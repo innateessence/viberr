@@ -65,6 +65,7 @@ from .services import (
     ISSUE_FILING_RESULT,
     REVIEW_FEEDBACK_DISPATCH,
     REVIEW_FEEDBACK_RESULT,
+    is_triage_run,
     redact_payload,
 )
 from .factory_native import intake_only
@@ -964,6 +965,12 @@ def present_review_run(run, redaction):
     return safe
 
 
+def run_stage_label(run):
+    if run.stage == Run.Stage.REVIEW and is_triage_run(run):
+        return "Issue assessment"
+    return run.get_stage_display()
+
+
 def present_run(run, *, redaction=None):
     if redaction is None:
         redaction = WorkspaceRedaction()
@@ -972,9 +979,12 @@ def present_run(run, *, redaction=None):
     if is_analysis_run(run):
         return present_analysis_run(run, redaction)
     safe = copy(run)
+    safe.triage_run = is_triage_run(run)
+    safe.stage_label = run_stage_label(run)
     policy = run.configuration_snapshot.get("execution_policy")
     safe.automatic_checks = (
-        isinstance(policy, dict)
+        not safe.triage_run
+        and isinstance(policy, dict)
         and policy.get("validation_profile") == AUTOMATIC_PROFILE_ID
     )
     safe.automatic_outcome = (

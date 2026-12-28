@@ -74,7 +74,10 @@ accounts and models for fixes, reviews and analysis. Use **Schedules** to
 choose processing hours and **Token Budgets** to set subscription reserves
 and an optional lower weekly reserve before reset. Fixes require supported
 checks. Analysis requires **Python 3.12 unittest**.
-[Code runner setup](docs/runner-settings.md#models-and-schedules).
+Eligible GitHub issues need a private assessment before they can enter fix intake.
+An upgrade leaves existing queued issues awaiting assessment and preserves active
+and completed work. [Code runner setup](docs/runner-settings.md#models-and-schedules),
+[issue assessment](docs/runner-settings.md#issue-assessment).
 
 **Keep processing disabled until the current worker boot and the selected
 provider, account and model pass acceptance.** Check **Activity** and **Health**

@@ -22,6 +22,7 @@ from .services import (
 )
 from .tasks import import_auto_issues
 from .test_auto_import import issue
+from .test_fixtures import assess_issue
 from .test_selection import source_repository
 
 
@@ -325,15 +326,17 @@ class ReviewSyncTests(TestCase):
         self.project.fix_issues = True
         self.project.validation_profile = ValidationChecks.VIBERR
         self.project.save(update_fields=["fix_issues", "validation_profile"])
+        raw_issue = issue()
         competition = issue(17, pull_request={}, title="Closes #1")
-        read.side_effect = [([issue(), competition], {}), ([raw_pull()], {})]
+        read.side_effect = [([raw_issue, competition], {}), ([raw_pull()], {})]
         self.assertEqual(import_auto_issues()["created"], 2)
+        assess_issue(self.project.items.get(issue_number=1))
         self.assertFalse(claimable_items(native=True).exists())
         self.project.refresh_from_db()
         success = self.project.sync_success_at
         retry = timezone.now() + timedelta(minutes=2)
         read.side_effect = [
-            ([issue()], {"etag": '"issues-complete"'}),
+            ([raw_issue], {"etag": '"issues-complete"'}),
             ([raw_pull(19)], NEXT_PAGE),
             GitHubAPIError("provider unavailable", retry),
         ]
@@ -363,14 +366,16 @@ class ReviewSyncTests(TestCase):
     ):
         self.project.fix_issues = True
         self.project.save(update_fields=["fix_issues"])
+        raw_issue = issue()
         read.side_effect = [
-            ([issue()], NEXT_PAGE),
+            ([raw_issue], NEXT_PAGE),
             GitHubAPIError("issue scan incomplete"),
             ([raw_pull()], {}),
         ]
         with self.assertLogs("work_queue.tasks", level="WARNING"):
             self.assertEqual(import_auto_issues()["failed"], 1)
         self.assertTrue(QueueItem.objects.filter(issue_number=1).exists())
+        assess_issue(self.project.items.get(issue_number=1))
         self.project.refresh_from_db()
         issue_error = self.project.sync_error
         self.assertTrue(issue_error)
@@ -397,7 +402,7 @@ class ReviewSyncTests(TestCase):
         self.project.fix_issues = True
         self.project.save(update_fields=["fix_issues"])
         self.assertFalse(claimable_items(native=True).exists())
-        read.side_effect = [([issue()], {}), ([raw_pull()], {})]
+        read.side_effect = [([raw_issue], {}), ([raw_pull()], {})]
         self.assertEqual(import_auto_issues()["projects"], 1)
         self.assertEqual(claimable_items(native=True).get().issue_number, 1)
         self.project.refresh_from_db()
@@ -413,6 +418,7 @@ class ReviewSyncTests(TestCase):
             BytesIO(b"[]"),
         ]
         self.assertEqual(import_auto_issues()["created"], 1)
+        assess_issue(self.project.items.get(issue_number=1))
         self.assertEqual(claimable_items(native=True).get().issue_number, 1)
         self.project.refresh_from_db()
         success = self.project.sync_success_at

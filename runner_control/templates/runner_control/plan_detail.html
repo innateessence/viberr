@@ -4,39 +4,51 @@
 {% block history_current %} aria-current="page"{% endblock %}
 {% block heading %}<section class="page-heading"><div><h1>{{ run.item.title|default:"Runner attempt" }}</h1><p class="subtitle">{{ run.runner.name }} · {{ run.get_state_display }} · {{ run.get_stage_display }}</p></div><a class="button-filter" href="{{ back_url }}">Back to {{ back_label }}</a></section>{% endblock %}
 {% block content %}
-<nav class="inline-actions attempt-sections" aria-label="Run sections">{% if run.private_fix_attempt %}<a href="#private-fix">Private fix</a>{% endif %}{% if run.automatic_checks %}<a href="#automatic-checks">Automatic checks</a>{% endif %}<a href="#execution">Execution</a><a href="#role-evidence-heading">Role evidence</a><a href="#run-evidence">Run evidence</a><a href="#recovery">Recovery</a><a href="#frozen-task">Frozen task</a><a href="{% url 'runner_system' %}">Health diagnostics</a></nav>
+<nav class="inline-actions attempt-sections" aria-label="Run sections">
+{% if triage_run %}<a href="#execution">Issue assessment</a>{% else %}
+{% if run.private_fix_attempt %}<a href="#private-fix">Private fix</a>{% endif %}{% if run.automatic_checks %}<a href="#automatic-checks">Automatic checks</a>{% endif %}<a href="#execution">Execution</a><a href="#role-evidence-heading">Role evidence</a>
+{% endif %}
+<a href="#run-evidence">Run evidence</a><a href="#recovery">Recovery</a>{% if not triage_run %}<a href="#frozen-task">Frozen task</a>{% endif %}<a href="{% url 'runner_system' %}">Health diagnostics</a></nav>
+{% if not triage_run %}
 {% if run.private_fix_attempt %}{% include "runner_control/_private_fix_result.html" %}{% endif %}
 {% if run.automatic_checks %}{% include "runner_control/_automatic_checks.html" %}{% endif %}
-<section class="panel plan-section"><h2 id="execution">Execution{% if not run.private_fix_attempt %} and delivery{% endif %}</h2>
+{% endif %}
+<section class="panel plan-section"><h2 id="execution">{% if triage_run %}Issue assessment{% else %}Execution{% if not run.private_fix_attempt %} and delivery{% endif %}{% endif %}</h2>
+{% if triage_run %}
+<p role="status">{% if run.state == "active" %}Assessment in progress{% elif run.native_outcome == "canceled" %}Assessment canceled{% elif run.result_status == "failed" %}Assessment failed{% else %}{{ run.get_state_display }}{% endif %}</p>
+<p>Read-only assessments leave issues in the queue for a separate readiness decision.</p>
+{% endif %}
 <p>Started {{ run.created_at }}{% if run.finished_at %} · Finished {{ run.finished_at }}{% endif %}</p>
 {% if run.item %}<p>{{ run.execution_diagnostics.profile|default:"Pinned profile unknown" }}</p>{% include "runner_control/_execution_diagnostics.html" with diagnostics=run.execution_diagnostics expand_routes=True %}{% endif %}
-{% if not run.private_fix_attempt and not run.automatic_outcome %}<p>{{ run.result_status|default:"In progress" }}</p>{% endif %}
+{% if not triage_run and not run.private_fix_attempt and not run.automatic_outcome %}<p>{{ run.result_status|default:"In progress" }}</p>{% endif %}
 {% if run.wait_reason %}<p role="status">Waiting: {{ run.wait_reason }}</p>{% endif %}
 {% if native_run %}
+{% if not triage_run %}
 <p>Native session · {% if not run.private_fix_attempt and not run.automatic_outcome %}{{ run.native_outcome|default:"In progress" }} · Validation {{ run.native_status.validation_status|default:"not started" }} · {% endif %}Repairs {{ run.native_status.repair_count|default:0 }} / 2</p>
+{% endif %}
 {% if run.heartbeat_at %}<p>Last heartbeat <time datetime="{{ run.heartbeat_at|date:'c' }}">{{ run.heartbeat_at }}</time></p>{% endif %}
 {% if run.native_status.session_id %}<p>Session <code>{{ run.native_status.session_id }}</code></p>{% endif %}
 {% if run.native_status.detail %}<details><summary>Latest reported activity</summary><pre>{{ run.native_status.detail }}</pre></details>{% endif %}
-{% if run.retry_requested_at %}<p role="status">Retry requested {{ run.retry_requested_at }}. The current claim remains owned until {% if run.private_fix_attempt %}the runner resolves the active work{% else %}native work and publication outcomes are reconciled{% endif %}.</p>{% endif %}
+{% if not triage_run and run.retry_requested_at %}<p role="status">Retry requested {{ run.retry_requested_at }}. The current claim remains owned until {% if run.private_fix_attempt %}the runner resolves the active work{% else %}native work and publication outcomes are reconciled{% endif %}.</p>{% endif %}
 {% endif %}
 {% if run.error_summary and not run.automatic_outcome %}<pre role="status">{{ run.error_summary }}</pre>{% endif %}
-{% if delivery %}
+{% if delivery and not triage_run %}
 {% if run.state == "active" %}
 <p><strong>{% if delivery.kind == "verified_delivery" and delivery.pull_request_url %}Completion reporting pending. Keep this run and its volume.{% else %}Delivery is still in progress. Keep this run and its volume.{% endif %}</strong></p>
 {% endif %}
 <details id="delivery-receipt"><summary>{{ delivery.label }}</summary><pre>{{ delivery.payload|pretty_json }}</pre></details>
 {% endif %}
-{% if run.result_url %}<p><a href="{{ run.result_url }}" rel="noreferrer">{% if delivery.pull_request_url == run.result_url %}Delivered pull request{% else %}View result{% endif %}</a> · {{ run.publication.label }}{% if run.publication.observed_at %} · Observed {{ run.publication.observed_at }}{% endif %}</p>{% if run.publication.merge_sha %}<p>Verified human merge <code>{{ run.publication.merge_sha }}</code></p>{% endif %}{% if run.state == 'completed' %}<p>Execution is complete and worker capacity is released. Independent work can proceed; dependent work waits for verified merge evidence.</p>{% endif %}{% endif %}
+{% if run.result_url and not triage_run %}<p><a href="{{ run.result_url }}" rel="noreferrer">{% if delivery.pull_request_url == run.result_url %}Delivered pull request{% else %}View result{% endif %}</a> · {{ run.publication.label }}{% if run.publication.observed_at %} · Observed {{ run.publication.observed_at }}{% endif %}</p>{% if run.publication.merge_sha %}<p>Verified human merge <code>{{ run.publication.merge_sha }}</code></p>{% endif %}{% if run.state == 'completed' %}<p>Execution is complete and worker capacity is released. Independent work can proceed; dependent work waits for verified merge evidence.</p>{% endif %}{% endif %}
 {% if run.state == "active" %}
 {% if run.cancellation_requested_at %}<p>Cancellation requested {{ run.cancellation_requested_at }}. {% if run.cancellation_confirmed_at %}Process termination confirmed.{% else %}Awaiting confirmed backend and process termination. The claim remains owned.{% endif %}</p>{% else %}
 <form method="post" class="operator-action" action="{% url 'runner_operator_cancel' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<label for="cancel-reason">Cancellation reason</label><input id="cancel-reason" name="reason" maxlength="2000" required value="Operator requested cancellation"><button class="button-filter" type="submit">Request cancellation</button></form>{% endif %}
 <p>Recovery: stop the owning runner before inspecting its private journal and volume. Resume with that same volume and controller identity. A missing volume or uncertain external outcome requires reconciliation; elapsed time grants no ownership.</p>{% endif %}
-{% if run.item.deleted_at %}<p class="field-hint">This work item was deleted. Its history is retained; it cannot be retried.</p>{% elif native_run and run.state != "empty" and run.state != "obsolete" %}
+{% if run.item.deleted_at %}<p class="field-hint">This work item was deleted. Its history is retained; it cannot be retried.</p>{% elif native_run and not triage_run and run.state != "empty" and run.state != "obsolete" %}
 <form method="post" class="operator-action" action="{% url 'runner_operator_retry' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<button class="button-filter" type="submit">{% if run.state == "active" %}Stop and retry{% else %}Retry task{% endif %}</button></form>
 {% endif %}
 <details><summary>Effective configuration at claim · {{ run.configuration_revision }}</summary><pre>{{ configuration_json }}</pre></details>
 </section>
-{% include "runner_control/_factory_artifacts.html" %}
+{% if not triage_run %}{% include "runner_control/_factory_artifacts.html" %}{% endif %}
 <section class="panel plan-section"><h2 id="run-evidence">Run evidence</h2>
 {% for entry in evidence_page %}<details><summary>{{ entry.kind }} · {{ entry.created_at }}</summary><pre>{{ entry.payload|pretty_json }}</pre></details>{% empty %}<p>No uploaded execution evidence.</p>{% endfor %}
 {% if evidence_page.has_other_pages %}<nav class="pagination" aria-label="Run evidence pages">
@@ -45,10 +57,11 @@
 </section>
 <section class="panel plan-section"><h2 id="recovery">Retention and recovery data</h2>
 {% if retention.reporting_acknowledged_at %}<p>Completion reporting acknowledged {{ retention.reporting_acknowledged_at }}.</p>{% else %}<p>Protected: reporting acknowledgement is still pending. Cleanup cannot remove recoverable data.</p>{% endif %}
-{% if retention.workspace_removed_at %}<p>Workspace {{ retention.local_status }} under retention {{ retention.workspace_removed_at }}. History and commit/PR evidence remain available; this run cannot resume from that workspace.</p>{% endif %}
-{% if retention.documents_removed_at %}<p>Context and plan contents expired {{ retention.documents_removed_at }} ({{ retention.documents_removed }} documents). Run references remain as history tombstones.</p>{% endif %}
-{% if retention.logs_removed_at %}<p>Logs and uploaded artifacts expired {{ retention.logs_removed_at }} ({{ retention.artifacts_removed }} entries). Delivery, validation, stage and recovery evidence are preserved.</p>{% endif %}
+{% if retention.workspace_removed_at %}<p>Workspace {{ retention.local_status }} under retention {{ retention.workspace_removed_at }}. {% if triage_run %}Run history remains available.{% else %}History and commit/PR evidence remain available; this run cannot resume from that workspace.{% endif %}</p>{% endif %}
+{% if not triage_run and retention.documents_removed_at %}<p>Context and plan contents expired {{ retention.documents_removed_at }} ({{ retention.documents_removed }} documents). Run references remain as history tombstones.</p>{% endif %}
+{% if retention.logs_removed_at %}<p>Logs and uploaded artifacts expired {{ retention.logs_removed_at }} ({{ retention.artifacts_removed }} entries). {% if triage_run %}Stage and recovery evidence are preserved.{% else %}Delivery, validation, stage and recovery evidence are preserved.{% endif %}</p>{% endif %}
 </section>
+{% if not triage_run %}
 <h2 id="frozen-task">Frozen task and validation</h2>
 {% if plans.has_other_pages %}<nav class="pagination" aria-label="Plan versions">{% if plans.has_previous %}<a href="?plan_page={{ plans.previous_page_number }}&amp;context_page={{ contexts.number }}&amp;factory_page={{ factory_artifacts.number }}&amp;page={{ evidence_page.number }}{% if back_query %}&amp;{{ back_query }}{% endif %}#saved-plan">Newer plan</a>{% endif %} <span>Plan page {{ plans.number }} of {{ plans.paginator.num_pages }}</span> {% if plans.has_next %}<a href="?plan_page={{ plans.next_page_number }}&amp;context_page={{ contexts.number }}&amp;factory_page={{ factory_artifacts.number }}&amp;page={{ evidence_page.number }}{% if back_query %}&amp;{{ back_query }}{% endif %}#saved-plan">Older plan</a>{% endif %}</nav>{% endif %}
 {% for plan in plans %}
@@ -62,4 +75,5 @@
 {% endif %}{% empty %}<section class="panel plan-section"><h2>No plan saved</h2><p>No plan artifact was saved for this attempt.</p></section>{% endfor %}
 {% if contexts.has_other_pages %}<nav class="pagination" aria-label="Context snapshots">{% if contexts.has_previous %}<a href="?context_page={{ contexts.previous_page_number }}&amp;plan_page={{ plans.number }}&amp;factory_page={{ factory_artifacts.number }}&amp;page={{ evidence_page.number }}{% if back_query %}&amp;{{ back_query }}{% endif %}#saved-context">Newer context</a>{% endif %} <span>Context page {{ contexts.number }} of {{ contexts.paginator.num_pages }}</span> {% if contexts.has_next %}<a href="?context_page={{ contexts.next_page_number }}&amp;plan_page={{ plans.number }}&amp;factory_page={{ factory_artifacts.number }}&amp;page={{ evidence_page.number }}{% if back_query %}&amp;{{ back_query }}{% endif %}#saved-context">Older context</a>{% endif %}</nav>{% endif %}
 {% for context in contexts %}<div id="saved-context">{% include "runner_control/_native_context.html" %}</div>{% endfor %}
+{% endif %}
 {% endblock %}

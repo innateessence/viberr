@@ -16,12 +16,18 @@ from .client import Client, ExecutorUnavailable
 from .compact_profiles import REQUIRED_BOUNDARY_CHECKS, RUNTIME, profiles
 from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .contracts import Conflict, PhaseEvidenceRejected, Rejected, canonical, digest
-from .private_review_qualification import analysis_fixture_source, probe_source
+from .private_review_qualification import (
+    analysis_fixture_source,
+    probe_source,
+    triage_fixture_source,
+)
 from .private_review_task import (
     ANALYSIS_ISOLATION_CHECK,
     ANALYSIS_PROMPT,
     REVIEW_ISOLATION_CHECKS,
     REVIEW_PROMPT,
+    TRIAGE_ISOLATION_CHECK,
+    TRIAGE_PROMPT,
 )
 from .runtime import durable
 from .slot_http import SlotServer
@@ -460,6 +466,61 @@ class CompactWorkerTests(unittest.TestCase):
                     self.runtime.status(manifest["operation_id"])["state"],
                     "not-started",
                 )
+
+    def test_triage_rejects_unqualified_provider_role_or_source(self):
+        context = NativeCLIAdapter(None, "codex").context(
+            {"credential_id": 1, "model": "fixture"},
+            TRIAGE_PROMPT,
+            "login",
+            factory_role="reviewer-code",
+        )
+        self.assertIs(context["private_triage"], True)
+        source = triage_fixture_source()
+        invalid = (
+            (source, {**context, "adapter": "geminicli"}, "reviewer-code"),
+            (source, {**context, "prompt": REVIEW_PROMPT}, "reviewer-code"),
+            (source, {**context, "private_triage": False}, "reviewer-code"),
+            (source, {**context, "private_review": True}, "reviewer-code"),
+            (source, {**context, "factory_role": "build"}, "build"),
+            (probe_source(), context, "reviewer-code"),
+            (source + bytes(512), context, "reviewer-code"),
+            (pack({"triage.json": (0o755, b"{}")}), context, "reviewer-code"),
+        )
+        for archive, document, role in invalid:
+            with self.subTest(size=len(archive), role=role, context=document):
+                manifest = self.private_review_manifest(archive, document, role)
+                with self.assertRaisesRegex(Rejected, "Private"):
+                    self.runtime.prepare(manifest)
+
+    def test_triage_start_requires_current_tool_free_qualification(self):
+        manifest = self.private_review_manifest(
+            triage_fixture_source(),
+            {
+                "adapter": "codex",
+                "factory_role": "reviewer-code",
+                "prompt": TRIAGE_PROMPT,
+                "private_triage": True,
+            },
+        )
+        self.runtime.prepare(manifest)
+        self.report()
+        checks = dict.fromkeys(
+            REVIEW_ISOLATION_CHECKS | {ANALYSIS_ISOLATION_CHECK}, True
+        )
+        roles = {"reviewer-code": {"qualification": {"checks": checks}}}
+        with (
+            patch(
+                "viberr_executor.compact_role_qualification.qualified_roles",
+                return_value=roles,
+            ),
+            patch.object(SlotRuntime, "start") as start,
+        ):
+            with self.assertRaisesRegex(Rejected, "Qualify private triage isolation"):
+                self.runtime.start(manifest["operation_id"])
+            start.assert_not_called()
+            checks[TRIAGE_ISOLATION_CHECK] = True
+            self.runtime.start(manifest["operation_id"])
+            start.assert_called_once_with(manifest["operation_id"])
 
     def test_browser_result_rejects_a_nonzero_phase_even_with_output(self):
         self.runtime.prepare(self.manifest)

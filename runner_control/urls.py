@@ -18,6 +18,7 @@ from . import (
     review_feedback,
     review_source,
     source_api,
+    triage_source,
 )
 
 urlpatterns = [
@@ -51,6 +52,11 @@ urlpatterns = [
         "runs/<uuid:run_id>/analysis/source/",
         analysis_source.analysis_source_view,
         name="runner_analysis_source",
+    ),
+    path(
+        "runs/<uuid:run_id>/triage/source/",
+        triage_source.triage_source_view,
+        name="runner_triage_source",
     ),
     path(
         "runs/<uuid:run_id>/analysis/filing/",

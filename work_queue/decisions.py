@@ -1,17 +1,31 @@
 """Queue eligibility and ordering without queue mutations."""
 
-from datetime import UTC
+import re
+from collections import defaultdict
+from datetime import UTC, datetime
 
 from django.core.exceptions import ValidationError
-from django.db.models import Case, F, IntegerField, OuterRef, Q, Subquery, When
+from django.db.models import (
+    BooleanField,
+    Case,
+    F,
+    IntegerField,
+    OuterRef,
+    Q,
+    Subquery,
+    Value,
+    When,
+)
 from django.utils import timezone
 
-from projects.models import ValidationChecks
+from projects.models import ProjectMode, ValidationChecks
 from projects.validators import validate_branch
 from viberr_runner.analysis_contract import (
     AnalysisContractError,
     validate_analysis_identity,
 )
+from viberr_runner.native_contract import digest
+from viberr_runner.triage import MAX_PREREQUISITES, triage_context
 
 from .github import pull_revision
 from .models import MergeEvidence, QueueItem
@@ -48,6 +62,135 @@ ISSUE_LABEL_REASONS = (
     ({"question"}, "Issue is labeled as a question."),
     ({"design", "needs design", "needs-design"}, "Issue needs a design decision."),
 )
+TRIAGE_FAILED_REASON = "Issue assessment failed. Review the issue before retrying."
+TRIAGE_STOPPED_REASON = (
+    "Issue assessment was stopped. Review the issue before retrying."
+)
+ASSESSMENT_FIELDS = {
+    "identity",
+    "assessed_at",
+    "input_digest",
+    "recommendation",
+    "reason",
+    "question",
+    "prerequisites",
+}
+
+
+def triage_identity(item):
+    return {
+        "repository_id": item.github_repository_id,
+        "issue_id": item.github_issue_id,
+        "number": item.issue_number,
+        "revision": item.issue_revision,
+        "assessment_version": item.assessment_version,
+    }
+
+
+def assessment_input_digest(issue, comments):
+    source = triage_context(
+        number=issue["number"],
+        title=issue["title"],
+        body=issue["body"],
+        comments=comments,
+        related=[],
+    )
+    del source["related"]
+    return digest(source)
+
+
+def valid_recommendation(value):
+    if not isinstance(value, dict):
+        return False
+    recommendation = value.get("recommendation")
+    reason = value.get("reason")
+    question = value.get("question")
+    prerequisites = value.get("prerequisites")
+    if (
+        recommendation not in ("ready", "needs_input", "skipped")
+        or not isinstance(reason, str)
+        or not reason.strip()
+        or len(reason) > 320
+        or not isinstance(question, str)
+        or len(question) > 320
+        or not isinstance(prerequisites, list)
+        or len(prerequisites) > MAX_PREREQUISITES
+    ):
+        return False
+    seen = set()
+    for claim in prerequisites:
+        if not isinstance(claim, dict) or set(claim) != {"number", "evidence"}:
+            return False
+        number, evidence = claim["number"], claim["evidence"]
+        if (
+            type(number) is not int
+            or not 0 < number < 2**63
+            or number in seen
+            or not isinstance(evidence, str)
+            or not evidence.strip()
+            or len(evidence) > 512
+        ):
+            return False
+        seen.add(number)
+    return bool(question.strip()) == (recommendation == "needs_input")
+
+
+def assessment_timestamp(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def current_assessment(item):
+    value = item.assessment
+    expected = triage_identity(item)
+    return (
+        value
+        if isinstance(value, dict)
+        and set(value) == ASSESSMENT_FIELDS
+        and value["identity"] == expected
+        and all(
+            type(value["identity"][key]) is type(field)
+            for key, field in expected.items()
+        )
+        and assessment_timestamp(value["assessed_at"])
+        and isinstance(value["input_digest"], str)
+        and re.fullmatch(r"[0-9a-f]{64}", value["input_digest"])
+        and valid_recommendation(value)
+        else None
+    )
+
+
+def assessment_state(item):
+    value = item.assessment
+    if value == {}:
+        if item.claim_token and item.status == QueueItem.Status.QUEUED:
+            return "awaiting_triage", "Issue assessment is in progress."
+        return "awaiting_triage", "Awaiting issue assessment."
+    if isinstance(value, dict):
+        if value.get("ignored") is True:
+            return "ignored", "Issue was ignored by an operator."
+        if "identity" in value and value["identity"] != triage_identity(item):
+            return "stale", "Issue changed since assessment."
+        if current_assessment(item):
+            return value["recommendation"], value["reason"]
+        if value.get("error") == TRIAGE_STOPPED_REASON:
+            return "needs_input", TRIAGE_STOPPED_REASON
+    return "needs_input", TRIAGE_FAILED_REASON
+
+
+def issue_dependencies(item):
+    dependencies = item.dependencies
+    assessment = current_assessment(item)
+    if assessment:
+        dependencies = (
+            *dependencies,
+            *(row["number"] for row in assessment["prerequisites"]),
+        )
+    return tuple(dict.fromkeys(dependencies))
 
 
 def issue_priority(labels):
@@ -59,7 +202,8 @@ def issue_priority(labels):
 
 
 def dependency_wait_reason(item, *, evidence=None, issues=None):
-    if not item.dependencies:
+    direct = issue_dependencies(item)
+    if not direct:
         return ""
     if evidence is None:
         evidence = set(
@@ -68,12 +212,12 @@ def dependency_wait_reason(item, *, evidence=None, issues=None):
             ).values_list("issue_number", flat=True)
         )
     if issues is None:
-        issues = {
-            number: (error, dependencies)
-            for number, error, dependencies in QueueItem.objects.filter(
-                project=item.project, github_repository_id=item.github_repository_id
-            ).values_list("issue_number", "selection_error", "dependencies")
-        }
+        issues = issue_dependency_rows(
+            QueueItem.objects.filter(
+                project_id=item.project_id,
+                github_repository_id=item.github_repository_id,
+            )
+        )[(item.project_id, item.github_repository_id)]
     visited = set()
     pending = [(item.issue_number, ())]
     while pending:
@@ -83,9 +227,12 @@ def dependency_wait_reason(item, *, evidence=None, issues=None):
         if number in visited:
             continue
         visited.add(number)
-        if number not in issues:
+        if number == item.issue_number:
+            error, dependencies = item.selection_error, direct
+        elif number in issues:
+            error, dependencies = issues[number]
+        else:
             return f"Missing dependency #{number}."
-        error, dependencies = issues[number]
         if error:
             return error
         for dependency in dependencies:
@@ -93,8 +240,115 @@ def dependency_wait_reason(item, *, evidence=None, issues=None):
                 return f"Missing dependency #{dependency}."
             if dependency not in evidence:
                 pending.append((dependency, (*ancestors, number)))
-    unmet = [number for number in item.dependencies if number not in evidence]
+    unmet = [number for number in direct if number not in evidence]
     return f"Waiting for verified merge of #{unmet[0]}." if unmet else ""
+
+
+def issue_dependency_rows(query):
+    issues = defaultdict(dict)
+    for item in (
+        query.filter(source=QueueItem.Source.GITHUB)
+        .only(
+            "project_id",
+            "github_repository_id",
+            "github_issue_id",
+            "issue_number",
+            "issue_revision",
+            "assessment_version",
+            "assessment",
+            "selection_error",
+            "dependencies",
+        )
+        .iterator()
+    ):
+        issues[item.project_id, item.github_repository_id][item.issue_number] = (
+            item.selection_error,
+            issue_dependencies(item),
+        )
+    return issues
+
+
+def issue_readiness(item, *, facts=None):
+    state, reason = assessment_state(item)
+    if state in ("stale", "ignored"):
+        return state, reason
+    if item.selection_error:
+        return "needs_input", item.selection_error
+    if state != "ready":
+        return state, reason
+    reason = dependency_wait_reason(item, **dependency_facts(item, facts))
+    if reason:
+        state = (
+            "waiting"
+            if reason.startswith("Waiting for verified merge")
+            else "needs_input"
+        )
+        return state, reason
+    return "ready", ""
+
+
+class ClaimFacts:
+    def __init__(self, items):
+        from runner_control.models import RunEvidence
+
+        projects = {item.project_id for item in items}
+        repositories = {
+            item.github_repository_id
+            for item in items
+            if item.source == QueueItem.Source.GITHUB
+        }
+        related = [
+            item
+            for item in items
+            if item.source == QueueItem.Source.GITHUB and issue_dependencies(item)
+        ]
+        self.issues = issue_dependency_rows(
+            QueueItem.objects.filter(
+                project_id__in={item.project_id for item in related},
+                github_repository_id__in={
+                    item.github_repository_id for item in related
+                },
+            )
+        )
+        self.merges = defaultdict(set)
+        for repository, number in MergeEvidence.objects.filter(
+            repository_id__in=repositories
+        ).values_list("repository_id", "issue_number"):
+            self.merges[repository].add(number)
+        self.active = set(
+            QueueItem.objects.filter(
+                source=QueueItem.Source.GITHUB,
+                github_repository_id__in=repositories,
+                status=QueueItem.Status.RUNNING,
+            ).values_list("github_repository_id", "issue_number")
+        )
+        self.branches = {
+            (project, branch): pk
+            for project, branch, pk in QueueItem.all_objects.filter(
+                project_id__in=projects
+            )
+            .exclude(branch_name="")
+            .values_list("project_id", "branch_name", "pk")
+        }
+        self.verified = set()
+        self.native = set()
+        for item_id, kind, execution_kind in RunEvidence.objects.filter(
+            run__item_id__in=[item.pk for item in items],
+            kind__in=["verified_delivery", "native_delivery"],
+        ).values_list("run__item_id", "kind", "payload__execution_kind"):
+            if kind == "verified_delivery":
+                self.verified.add(item_id)
+            if kind == "native_delivery" or execution_kind == "native":
+                self.native.add(item_id)
+
+
+def dependency_facts(item, facts):
+    if facts is None:
+        return {}
+    return {
+        "evidence": facts.merges[item.github_repository_id],
+        "issues": facts.issues[item.project_id, item.github_repository_id],
+    }
 
 
 def work_branch(item):
@@ -109,7 +363,7 @@ def work_branch(item):
     )
 
 
-def branch_wait_reason(item):
+def branch_wait_reason(item, *, facts=None):
     branch = work_branch(item)
     if not branch:
         return ""
@@ -124,17 +378,20 @@ def branch_wait_reason(item):
         ("viberr/manual-", "vibearr/manual-")
     ):
         return "Requested branch collides with the reserved manual work namespace."
-    others = (
-        QueueItem.all_objects.filter(project=project)
-        .exclude(pk=item.pk)
-        .exclude(branch_name="")
-    )
-    if others.filter(branch_name=branch).exists():
+    if facts is None:
+        clash = (
+            QueueItem.all_objects.filter(project=project, branch_name=branch)
+            .exclude(pk=item.pk)
+            .exists()
+        )
+    else:
+        clash = facts.branches.get((project.pk, branch)) not in (None, item.pk)
+    if clash:
         return "Requested branch collides with another work item."
     return ""
 
 
-def issue_source_wait_reason(item):
+def issue_source_wait_reason(item, *, check_reconciliation=True):
     project = item.project
     if not project.issue_monitoring_enabled:
         return ISSUE_MONITORING_DISABLED
@@ -155,7 +412,11 @@ def issue_source_wait_reason(item):
     )
     if not complete or item.github_repository_id != project.github_repository_id:
         return "Waiting for complete GitHub source context."
-    if project.sync_error and item.status != QueueItem.Status.RUNNING:
+    if (
+        check_reconciliation
+        and project.sync_error
+        and item.status != QueueItem.Status.RUNNING
+    ):
         return "Waiting for successful GitHub reconciliation."
     permitted = project.permitted_author_ids or [project.github_owner_id]
     if item.author_id not in permitted:
@@ -165,50 +426,120 @@ def issue_source_wait_reason(item):
     return ""
 
 
-def coding_source_wait_reason(item, *, followup, check_issue_work):
-    project = item.project
-    if item.source == QueueItem.Source.MANUAL:
-        if followup and not project.issue_monitoring_enabled:
-            return ISSUE_MONITORING_DISABLED
-        return branch_wait_reason(item)
-    reason = issue_source_wait_reason(item)
+def issue_coding_wait_reason(item, *, followup, facts=None, check_reconciliation=True):
+    reason = issue_source_wait_reason(item, check_reconciliation=check_reconciliation)
     if reason:
         return reason
-    if (item.result_url and not followup) or MergeEvidence.objects.filter(
-        repository_id=item.github_repository_id, issue_number=item.issue_number
-    ).exists():
+    if (item.result_url and not followup) or (
+        item.issue_number in facts.merges[item.github_repository_id]
+        if facts is not None
+        else MergeEvidence.objects.filter(
+            repository_id=item.github_repository_id, issue_number=item.issue_number
+        ).exists()
+    ):
         return "Issue already has delivery or merge evidence."
     if item.status == QueueItem.Status.QUEUED and not followup:
         from runner_control.models import RunEvidence
 
-        if RunEvidence.objects.filter(
-            run__item=item, kind="verified_delivery"
-        ).exists():
+        verified = (
+            item.pk in facts.verified
+            if facts is not None
+            else RunEvidence.objects.filter(
+                run__item=item, kind="verified_delivery"
+            ).exists()
+        )
+        if verified:
             return "Prior delivery requires reconciliation before another execution."
     if item.selection_error:
         return item.selection_error
-    reason = branch_wait_reason(item) or dependency_wait_reason(item)
+    return branch_wait_reason(item, facts=facts)
+
+
+def triage_wait_reason(
+    item, *, claim_token=None, facts=None, check_reconciliation=True
+):
+    if (
+        item.source != QueueItem.Source.GITHUB
+        or item.status != QueueItem.Status.QUEUED
+        or item.followup
+    ):
+        return "Issue is ineligible for assessment."
+    if item.deleted_at or item.project.deleted_at:
+        return "This work item or project was deleted."
+    if item.project.mode not in (ProjectMode.PRIVATE, ProjectMode.CONTRIBUTE):
+        return "Project mode does not allow issue assessment."
+    if item.assessment != {}:
+        return assessment_state(item)[1] or "Issue has already been assessed."
+    if item.claim_token and str(item.claim_token) != str(claim_token):
+        return "Issue assessment is in progress."
+    if native_delivery_exists(item, facts=facts):
+        return "Prior native delivery requires reconciliation before another execution."
+    return issue_coding_wait_reason(
+        item, followup=None, facts=facts, check_reconciliation=check_reconciliation
+    ) or issue_work_wait_reason(item, facts=facts)
+
+
+def coding_source_wait_reason(
+    item, *, followup, check_issue_work, check_assessment, facts=None
+):
+    if item.source == QueueItem.Source.MANUAL:
+        if followup and not item.project.issue_monitoring_enabled:
+            return ISSUE_MONITORING_DISABLED
+        return branch_wait_reason(item, facts=facts)
+    reason = issue_coding_wait_reason(item, followup=followup, facts=facts)
     if reason:
         return reason
+    if (
+        check_assessment
+        and not followup
+        and (
+            item.status == QueueItem.Status.QUEUED
+            or "assessment" in item.source_snapshot
+        )
+    ):
+        if item.status == QueueItem.Status.QUEUED and item.claim_token:
+            return "Issue assessment is in progress."
+        if item.status == QueueItem.Status.RUNNING:
+            if item.issue_revision != item.source_snapshot.get("revision"):
+                return "Issue instructions changed after claim; retry explicitly with refreshed context."
+            if item.source_snapshot["assessment"] != current_assessment(item):
+                return "Issue assessment changed after claim."
+        state, reason = issue_readiness(item, facts=facts)
+        if reason and state != "awaiting_triage":
+            return reason
+    else:
+        reason = dependency_wait_reason(item, **dependency_facts(item, facts))
+        if reason:
+            return reason
     if check_issue_work is None:
         check_issue_work = item.status == QueueItem.Status.QUEUED
-    if not check_issue_work:
-        return ""
-    return issue_work_wait_reason(
-        item, owned_pull=followup["pull_number"] if followup else None
-    )
-
-
-def issue_work_wait_reason(item, *, competing_pulls=None, owned_pull=None):
-    if (
-        QueueItem.objects.filter(
-            github_repository_id=item.github_repository_id,
-            issue_number=item.issue_number,
-            status=QueueItem.Status.RUNNING,
+    if check_issue_work:
+        return (
+            issue_work_wait_reason(
+                item,
+                owned_pull=followup["pull_number"] if followup else None,
+                facts=facts,
+            )
+            or reason
         )
-        .exclude(pk=item.pk)
-        .exists()
-    ):
+    return reason
+
+
+def issue_work_wait_reason(item, *, competing_pulls=None, owned_pull=None, facts=None):
+    active = (
+        (item.github_repository_id, item.issue_number) in facts.active
+        if facts is not None
+        else (
+            QueueItem.objects.filter(
+                github_repository_id=item.github_repository_id,
+                issue_number=item.issue_number,
+                status=QueueItem.Status.RUNNING,
+            )
+            .exclude(pk=item.pk)
+            .exists()
+        )
+    )
+    if active:
         return "This issue already has active work in Viberr."
     return issue_selection_wait_reason(
         item, competing_pulls=competing_pulls, owned_pull=owned_pull
@@ -366,6 +697,8 @@ def claimable_items(
     analysis_project_ids=None,
     followup_configurations=None,
     item_ids=None,
+    include_triage=False,
+    triage_project_ids=None,
 ):
     # Preview uses the same checks without the claim-only follow-up lock.
     from .services import source_wait_reason
@@ -389,6 +722,12 @@ def claimable_items(
         selection |= Q(
             source=QueueItem.Source.ANALYSIS, project_id__in=analysis_project_ids
         )
+    if include_triage and not manual_only:
+        triage = Q(source=QueueItem.Source.GITHUB, followup={})
+        ids = triage_project_ids if triage_project_ids is not None else project_ids
+        if ids is not None:
+            triage &= Q(project_id__in=ids)
+        selection |= triage
     queued = QueueItem.objects.filter(
         selection, status=QueueItem.Status.QUEUED
     ).select_related("project")
@@ -400,6 +739,7 @@ def claimable_items(
     reviews = [item for item in items if item.source == QueueItem.Source.PULL]
     scans = [item for item in items if item.source == QueueItem.Source.ANALYSIS]
     items = [item for item in items if item.source not in READ_ONLY_SOURCES]
+    facts = ClaimFacts(items)
     outstanding = None
     if native:
         from runner_control.publication_services import outstanding_project_counts
@@ -408,7 +748,21 @@ def claimable_items(
             item.project for item in items if item.followup or item.project.publish_prs
         )
     eligible_ids = []
+    triage_ids = []
     for item in items:
+        if (
+            include_triage
+            and not manual_only
+            and (triage_project_ids is None or item.project_id in triage_project_ids)
+            and item.source == QueueItem.Source.GITHUB
+            and item.assessment == {}
+            and not triage_wait_reason(item, facts=facts)
+            and not item_capacity_wait_reason(item, outstanding)
+        ):
+            triage_ids.append(item.pk)
+            continue
+        if project_ids is not None and item.project_id not in project_ids:
+            continue
         configurations = (
             followup_configurations.get(item.project_id, ())
             if item.followup and followup_configurations is not None
@@ -421,7 +775,9 @@ def claimable_items(
                     item, outstanding, followup_configuration=configuration
                 )
             )
-            and not source_wait_reason(item, followup_configuration=configuration)
+            and not source_wait_reason(
+                item, followup_configuration=configuration, facts=facts
+            )
             for configuration in configurations
         ):
             eligible_ids.append(item.pk)
@@ -440,29 +796,47 @@ def claimable_items(
         for item in reviews
         if not review_wait_reason(item, owned=owned[item.github_repository_id])
     )
-    return _order_candidates(queued.filter(pk__in=eligible_ids), native=native)
+    needs_triage = (
+        Case(
+            When(pk__in=triage_ids, then=True),
+            default=False,
+            output_field=BooleanField(),
+        )
+        if triage_ids
+        else Value(False)
+    )
+    eligible = queued.filter(pk__in=eligible_ids + triage_ids).annotate(
+        needs_triage=needs_triage
+    )
+    return _order_candidates(eligible, native=native, has_triage=bool(triage_ids))
 
 
-def _order_candidates(eligible, *, native):
+def _order_candidates(eligible, *, native, has_triage=False):
     priority = Case(
         When(priority=QueueItem.Priority.HIGH, then=0),
         When(priority=QueueItem.Priority.NORMAL, then=1),
         default=2,
         output_field=IntegerField(),
     )
+    triage_order = ("needs_triage",) if has_triage else ()
     if not native:
-        return eligible.order_by(priority, "created_at", "pk")
+        return eligible.order_by(*triage_order, priority, "created_at", "pk")
 
     from runner_control.models import Run
 
     last_claim = (
         Run.objects.filter(item__project_id=OuterRef("project_id"))
         .exclude(state=Run.State.EMPTY)
+        .filter(
+            Q(configuration_snapshot__workflow__isnull=True)
+            | ~Q(configuration_snapshot__workflow="triage")
+        )
         .order_by("-created_at")
         .values("created_at")[:1]
     )
     followup = Case(When(followup={}, then=1), default=0, output_field=IntegerField())
     return eligible.alias(last_project_claim=Subquery(last_claim)).order_by(
+        *triage_order,
         priority,
         followup,
         F("last_project_claim").asc(nulls_first=True),
@@ -471,9 +845,11 @@ def _order_candidates(eligible, *, native):
     )
 
 
-def native_delivery_exists(item):
+def native_delivery_exists(item, *, facts=None):
     from runner_control.models import RunEvidence
 
+    if facts is not None:
+        return item.pk in facts.native
     return (
         RunEvidence.objects.filter(run__item_id=item.pk)
         .filter(

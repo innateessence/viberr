@@ -140,6 +140,10 @@ class SharedQueue(Queue):
                     f"implementation_{field}": project["effective"][f"{stage}_{field}"]
                     for field in ("backend", "credential_id", "model")
                 }
+                if workflow == "triage":
+                    effective["implementation_model"] = project["effective"][
+                        "triage_model"
+                    ]
                 factory = (
                     workflow == "native"
                     and project["effective"].get("factory", {}).get("enabled") is True
@@ -165,6 +169,8 @@ class SharedQueue(Queue):
                 }
                 if workflow != "native":
                     snapshot[workflow] = {}
+                if workflow == "triage":
+                    snapshot["workflow"] = "triage"
                 if factory:
                     snapshot["fix_review_routing"] = True
                 self.claim_response = {
@@ -412,6 +418,66 @@ class SharedDispatchTests(TestCase):
         self.assertIsNone(self.lifecycle.selected)
         self.assertEqual(self.queue.claims, [])
         self.assertEqual(usage.calls, [])
+
+    def test_triage_uses_only_the_fixes_account_and_intake_model(self):
+        review_usage = self.allowance(five_hour=10)
+        self.configure_mixed_profile()
+        project = self.primary["projects"][0]
+        project.update(mode="private", triage_dispatch_available=True)
+        project["effective"].update(
+            triage_model="fixture-intake", factory={"enabled": True}
+        )
+        self.wire([candidate(71, 1, [1], workflow="triage")])
+        self.assertEqual(self.cycle(), "claimed")
+        selected = self.lifecycle.selected
+        self.assertEqual(selected.account["model"], "fixture-intake")
+        self.assertEqual(selected.account["credential_id"], 11)
+        self.assertIsNone(selected.review_account)
+        self.assertEqual(review_usage.calls, [])
+        self.assertTrue(self.controller.checkpoint(checkpoint="model"))
+        project["mode"] = "observe"
+        from .native_lifecycle import NativeFailure
+
+        with self.assertRaisesRegex(NativeFailure, "Project access changed"):
+            self.controller.checkpoint(checkpoint="model")
+
+    def test_observe_cannot_start_triage_or_read_allowance(self):
+        usage = self.allowance()
+        project = self.backup["projects"][0]
+        project.update(mode="observe", triage_dispatch_available=True)
+        project["effective"]["triage_model"] = "fixture-intake"
+        self.wire([candidate(71, 1, [2], workflow="triage")])
+
+        self.assertEqual(self.cycle(), "wait")
+        self.assertIsNone(self.lifecycle.selected)
+        self.assertEqual(self.queue.claims, [])
+        self.assertEqual(usage.calls, [])
+
+    def test_lost_triage_claim_retains_the_account_model_and_single_slot(self):
+        project = self.primary["projects"][0]
+        project.update(mode="contribute", triage_dispatch_available=True)
+        project["effective"]["triage_model"] = "fixture-intake"
+        self.wire([candidate(71, 1, [1], workflow="triage")])
+        request = self.queue.request
+
+        def lose_claim(method, path, payload=None, **kwargs):
+            response = request(method, path, payload, **kwargs)
+            if path.endswith("/runs/claim/"):
+                raise AmbiguousRequest()
+            return response
+
+        with patch.object(self.queue, "request", side_effect=lose_claim):
+            with self.assertRaises(AmbiguousRequest):
+                self.cycle()
+        self.state = self.journal.load()
+        self.assertEqual(self.cycle(), "owned")
+        run = self.state["run"]["run"]
+        self.assertEqual(
+            run["configuration_snapshot"]["effective"]["implementation_model"],
+            "fixture-intake",
+        )
+        self.assertEqual(self.state["gates"]["owned_run_id"], run["id"])
+        self.assertEqual(len(self.queue.claims), 1)
 
     def test_fix_reviewer_reserve_skips_to_the_next_unrelated_task(self):
         self.allowance(five_hour=10)
