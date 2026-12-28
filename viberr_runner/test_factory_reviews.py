@@ -1280,6 +1280,115 @@ class NativeFactoryEngineTests(unittest.TestCase):
         native = self.fixture.state["native"]
         return native["factory"]["roles"].get("reviewer-code:1:batch:1", {})
 
+    def test_documented_intake_and_batched_review_survive_restart(self):
+        from viberr_runner.test_factory_spec_sessions import (
+            DEVICE_DOC_TEXT,
+            DEVICE_DOC_URL,
+        )
+
+        self.enable_complete_review()
+        fetch, receipt = self.fixture.documented_device_issue()
+        self.fixture.executor.results["build"]["criteria"] = self.criterion_ids
+        self.advance(lambda: bool(self.fixture.queue.factory_artifacts))
+        self.fixture.state = self.fixture.journal.load()
+        intake = self.fixture.state["native"]["factory"]["artifacts"]["intake"]
+        self.assertEqual(intake["document"]["payload"]["documentation"], [receipt])
+
+        self.advance(lambda: self.roles().count("reviewer-code") == 2)
+        first = self.first_batch()
+        operation = first["request"]["operation_id"]
+        self.assertTrue(first["successful"])
+        self.assertEqual(first["request"]["review_stage"]["kind"], "batch")
+        self.assertNotIn("prompt", first["request"])
+        self.assertNotIn("role_result", first)
+        self.fixture.state = self.fixture.journal.load()
+        self.advance(lambda: self.fixture.state["native"]["phase"] == "delivery")
+
+        fetch.assert_called_once_with(DEVICE_DOC_URL)
+        self.assertEqual(self.roles().count("intake"), 1)
+        self.assertEqual(self.fixture.executor.started.count(operation), 1)
+        self.assertEqual(self.roles().count("reviewer-code"), 3)
+        factory = self.fixture.state["native"]["factory"]
+        self.assertEqual(factory["artifacts"]["intake"], intake)
+        coverage = factory["artifacts"]["reviewer-code:1"]["document"]["payload"][
+            "review_coverage"
+        ]
+        self.assertEqual(coverage["batches"][0]["operation_id"], operation)
+        for role in ("specification", "build", "reviewer-code"):
+            prefix = "factory-" + role
+            index = next(
+                index
+                for index, identity in enumerate(self.fixture.executor.started)
+                if self.fixture.executor.manifests[identity]["profile_id"] == prefix
+            )
+            _, _, quoted = self.fixture.started_prompt(index).partition(
+                "Quoted task data: "
+            )
+            references = json.loads(quoted).get("documentation")
+            if role == "reviewer-code":
+                self.assertIsNone(references)
+            else:
+                self.assertEqual(
+                    references, [{"url": DEVICE_DOC_URL, "text": DEVICE_DOC_TEXT}]
+                )
+
+    def test_factory_finish_recovers_when_catalog_becomes_withheld_at_report_time(self):
+        from viberr_runner.delivery import DeliveryError
+        from viberr_runner.native_delivery import NativeDelivery
+
+        fixture = self.fixture
+        self.enable_complete_review(large=False)
+        fetch, receipt = fixture.documented_device_issue(factory=True)
+        fixture.executor.results["build"]["criteria"] = self.criterion_ids
+        github, transport = fixture.publication_provider()
+        with patch("viberr_runner.native_delivery.factory_delivery_barrier") as barrier:
+            self.advance(lambda: fixture.state["native"]["phase"] == "delivery")
+            self.advance(
+                lambda: fixture.state["native"]["metadata"]
+                .get("termination", {})
+                .get("acknowledged")
+            )
+            self.assertTrue(barrier.called)
+            barrier.reset_mock()
+            barrier.side_effect = DeliveryError(
+                "Factory review evidence became unavailable."
+            )
+            run = fixture.state["run"]["run"]
+            visible = {**run, "state": "active"}
+            withheld = fixture.withheld_run()
+            fixture.host.checkpoint = lambda **_: False
+            with (
+                patch.object(
+                    NativeDelivery,
+                    "clients",
+                    side_effect=AssertionError("Contacted GitHub"),
+                ),
+                patch.object(
+                    fixture.queue,
+                    "reconcile",
+                    side_effect=[
+                        {"run": visible},
+                        APIError("Unavailable"),
+                        {"run": withheld},
+                    ],
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    ReconciliationRequired, "completion is unavailable"
+                ):
+                    fixture.step()
+                self.assertEqual(fixture.queue.finishes, [])
+                self.assertNotIn("failure", fixture.state["native"])
+                self.assertEqual(fixture.step(), "reporting_pending")
+            barrier.assert_called_once()
+        self.assertEqual(fixture.queue.finishes[0]["outcome"], "delivered")
+        self.assertEqual(
+            fixture.queue.finishes[0]["result_url"], github.pull_request["url"]
+        )
+        self.assertEqual(fixture.journal.load()["run"]["run"], withheld)
+        fetch.assert_called_once_with(receipt["url"])
+        self.assertEqual((transport.pushes, github.creates), (1, 1))
+
     def test_large_candidate_checks_cross_batch_contract_and_preserves_local_findings(
         self,
     ):

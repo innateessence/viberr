@@ -1,8 +1,10 @@
 from django.db import transaction
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import RunnerPreflightGrant, SubscriptionLogin
 from viberr_runner.automatic import automatic_project
+from viberr_runner.reference_docs import ReferenceError, validate_catalog
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 
@@ -10,6 +12,12 @@ from .configuration import shared_configuration
 from .configuration_order import turn_order
 from .followup_services import followup_wait_reason
 from .models import Run
+from .plan_presentation import (
+    DOCUMENTATION_CATALOG_INVALID,
+    DOCUMENTATION_CATALOG_UNAVAILABLE,
+    WorkspaceRedaction,
+    documentation_catalog_is_safe,
+)
 from .services import RunConflict, json_digest, lock_controller
 from .task_routes import route, workflow_stages
 
@@ -22,6 +30,34 @@ def item_workflow(item):
     if getattr(item, "needs_triage", False):
         return "triage"
     return WORKFLOWS.get(item.source, "native")
+
+
+class DocumentationCatalogChecks:
+    def __init__(self):
+        self.reasons: dict[int, str] = {}
+        self.redaction = WorkspaceRedaction()
+
+    def wait_reason(self, item, workflow):
+        if (
+            workflow != "native"
+            or item.source != QueueItem.Source.GITHUB
+            or item.followup
+            or not item.project.documentation_urls
+        ):
+            return ""
+        if item.project_id not in self.reasons:
+            self.reasons[item.project_id] = self._check(item.project.documentation_urls)
+        return self.reasons[item.project_id]
+
+    @sensitive_variables()
+    def _check(self, urls):
+        try:
+            validated = validate_catalog(urls)
+        except ReferenceError:
+            return DOCUMENTATION_CATALOG_INVALID
+        if not documentation_catalog_is_safe(validated, redaction=self.redaction):
+            return DOCUMENTATION_CATALOG_UNAVAILABLE
+        return ""
 
 
 def eligible_account(account):
@@ -143,8 +179,11 @@ def selections(runner, configuration, *, manual_only):
     )
     result = []
     automatic_intake_blocked = False
+    documentation = DocumentationCatalogChecks()
     for item in items.iterator():
         workflow = item_workflow(item)
+        if documentation.wait_reason(item, workflow):
+            continue
         eligible = choices[workflow][item.project_id]
         if item.followup:
             eligible = {

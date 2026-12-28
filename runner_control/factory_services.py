@@ -469,6 +469,13 @@ def save_artifact(*, runner, run_id, claim_token, operation_id, document, reason
     if document["role"] == "decision":
         bind_references(run, document, context, workspace)
     if document["role"] == "intake":
+        try:
+            contract.validate_reference_receipts(
+                run.configuration_snapshot.get("documentation_urls", []),
+                document["payload"],
+            )
+        except contract.FactoryContractError as exc:
+            raise ValidationError({"document": str(exc)}) from None
         bind_automatic_intake(run, context, document["payload"])
     if (
         document["role"] == "intake"

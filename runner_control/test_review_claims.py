@@ -167,7 +167,12 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         self.project.save(update_fields=["validation_profile"])
         return repository
 
+    @override_settings(VIBERR_API_TOKEN="fixture-review-catalog-token")
     def test_explicit_candidate_claim_pins_the_fork_review(self):
+        self.project.documentation_urls = [
+            "https://docs.example.com/fixture-review-catalog-token"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
         document = configuration_document(self.runner)
         [project] = document["projects"]
         self.assertEqual(project["errors"][0]["code"], "unsupported_checks")
@@ -186,6 +191,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
 
         run = self.claim_review()
         snapshot = run.configuration_snapshot
+        self.assertNotIn("documentation_urls", snapshot)
         self.assertEqual(snapshot["review"], pull())
         self.assertEqual(run.source_snapshot, pull())
         self.assertEqual(run.item.source_snapshot, pull())

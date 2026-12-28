@@ -362,6 +362,10 @@ class FollowupTests(PublicationObservationMixin, TestCase):
     def test_late_competing_pull_blocks_followup_repository_grant_with_own_pull_exempt(
         self,
     ):
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
         self.issue_source()
         Project.objects.filter(pk=self.project.pk).update(
             enabled_at=timezone.now() - timedelta(days=1)
@@ -384,6 +388,8 @@ class FollowupTests(PublicationObservationMixin, TestCase):
         Run.objects.filter(pk=self.run.pk).update(source_snapshot=source)
         self.observe_events(self.event)
         repair = self.claim_followup()
+        self.assertEqual(repair.item.source, QueueItem.Source.GITHUB)
+        self.assertNotIn("documentation_urls", repair.configuration_snapshot)
         grant = {
             "scope": "run",
             "run_id": str(repair.pk),

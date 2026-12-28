@@ -828,3 +828,72 @@ class FactoryUITests(TestCase):
         self.client.get(reverse("runner_plan_history"))
         self.assertEqual(before, list(Run.objects.values()))
         self.assertEqual(artifacts, list(FactoryArtifact.objects.values()))
+
+    def test_unsafe_catalog_withholds_echoes_from_history_and_activity(self):
+        token = "w7zznKHPdjPb5kUuQx"
+        url = f"https://docs.python.org/3/{token}"
+        configuration = {
+            **self.run.configuration_snapshot,
+            "documentation_urls": [url],
+            "documentation_access_version": 1,
+        }
+        copy = {
+            **self.intake.document["payload"],
+            "verdict": "needs_info",
+            "scope": f"Read {url}",
+            "rationale": f"Intake requires {url}",
+            "questions": [f"Is {url} current?"],
+        }
+        self.context = ContextSnapshot.objects.create(
+            run=self.run,
+            operation_id=uuid4(),
+            sequence=2,
+            digest="3" * 64,
+            reason="Refreshed fixture context",
+            document={"execution_kind": "native", "title": self.item.title},
+            inspected_base_commit="a" * 40,
+            resolved_base_branch="main",
+            discussion_digest="2" * 64,
+        )
+        self.plan = None
+        Run.objects.filter(pk=self.run.pk).update(
+            configuration_snapshot=configuration,
+            context_reference=str(self.context.pk),
+            plan_reference="",
+            native_outcome="needs_info",
+            error_summary=f"Intake requires {url} and the identifier {token}.",
+        )
+        self.artifact("intake", copy)
+        initial = self.detail()
+        self.assertEqual(initial.context["run"].factory["scope"], copy["scope"])
+        self.assertContains(initial, copy["scope"])
+        self.assertContains(initial, copy["rationale"])
+        self.assertContains(initial, copy["questions"][0])
+        history_url = reverse("runner_plan_history")
+        self.assertContains(self.client.get(history_url), token)
+
+        with self.settings(VIBERR_API_TOKEN=token):
+            details = self.detail()
+            history = self.client.get(history_url)
+            activity = self.client.get(reverse("runner_activity"))
+            for response in (details, history, activity):
+                self.assertNotContains(response, token)
+            self.assertEqual(details.context["run"].factory["intake_report"], {})
+            self.assertEqual(history.context["runs"][0].factory["intake_report"], {})
+            self.assertContains(details, "Artifact content is unavailable")
+
+    def test_unsafe_catalog_redacts_copied_error_and_wait_in_queue_and_dashboard(self):
+        token = "NR7wYRkK8Ztz42mzV3"
+        url = f"https://docs.python.org/3/{token}"
+        configuration = {**self.run.configuration_snapshot, "documentation_urls": [url]}
+        reason = f"Intake needs {url} and identifier {token}."
+        Run.objects.filter(pk=self.run.pk).update(
+            configuration_snapshot=configuration, wait_reason=reason
+        )
+        QueueItem.objects.filter(pk=self.item.pk).update(error_summary=reason)
+        for view_name in ("index", "home"):
+            self.assertContains(self.client.get(reverse(view_name)), token)
+            with self.settings(VIBERR_API_TOKEN=token):
+                response = self.client.get(reverse(view_name))
+                self.assertNotContains(response, token)
+                self.assertContains(response, "[redacted]")

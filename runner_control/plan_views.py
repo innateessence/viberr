@@ -13,6 +13,7 @@ from viberr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
 from work_queue.models import IssueDecision
 from work_queue.services import review_retry_available
 
+from .configuration import without_documentation_catalog
 from .models import Run, RunRetention
 from .health_presentation import diagnostics
 from .dispatch_presentation import (
@@ -38,6 +39,7 @@ from .plan_presentation import (
     present_project_names,
     review_feedback,
     review_report_evidence,
+    visible_factory_documents,
 )
 from .private_fix_evidence import private_fix_summary
 from .services import is_triage_run
@@ -303,9 +305,10 @@ def detail(request, run_id):
     factory = Paginator(
         run.factory_artifacts.order_by("-sequence"), ARTIFACT_PAGE_SIZE
     ).get_page(request.GET.get("factory_page"))
-    documents, factory_error = redaction.present(
-        [artifact_data(entry) for entry in factory], run=run
+    artifact_rows = visible_factory_documents(
+        run, [artifact_data(entry) for entry in factory], redaction=redaction
     )
+    documents, factory_error = redaction.present(artifact_rows, run=run)
     factory.object_list = (
         [
             present_artifact(
@@ -345,7 +348,7 @@ def detail(request, run_id):
         present_evidence(entry, redaction=redaction) for entry in evidence
     ]
     configuration, error = redaction.present(
-        run.configuration_snapshot,
+        without_documentation_catalog(run.configuration_snapshot),
         run=run,
         preserve_secret_versions=True,
     )

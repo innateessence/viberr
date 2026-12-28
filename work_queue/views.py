@@ -20,8 +20,8 @@ from projects.validators import normalize_repository_url
 from runner_control.models import Run
 from runner_control.plan_presentation import (
     AUTOMATIC_OUTCOME_LABELS,
+    WorkspaceRedaction,
     eligible_queue_items,
-    present_workspace_payload,
     queue_profile_documents,
     queue_project_access,
 )
@@ -86,7 +86,12 @@ def queue_display(items, projects, query, latest_import, form):
     errors = [
         f"{field.label}: {error}" for field in form for error in field.errors
     ] + list(form.non_field_errors())
-    data, error = present_workspace_payload(
+    redaction = WorkspaceRedaction()
+    for item in items:
+        item.error_summary = redaction.redact_catalog_echoes(
+            item.latest_documentation_urls, item.error_summary
+        )
+    data, error = redaction.present(
         [
             query,
             [[project.name, project.repository_url] for project in projects],
@@ -240,6 +245,9 @@ class Index(ListView):
             ),
             latest_followup=Subquery(
                 latest_run.values("configuration_snapshot__followup")[:1]
+            ),
+            latest_documentation_urls=Subquery(
+                latest_run.values("configuration_snapshot__documentation_urls")[:1]
             ),
         )
         page = Paginator(items, 25).get_page(request.GET.get("page"))

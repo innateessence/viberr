@@ -83,6 +83,24 @@ be a valid branch ref, differ from the base branch, and avoid other work-item
 branches. Claim freezes branch identity; retry retains it. Fallbacks are
 `viberr/issue-N` and `viberr/manual-ID`.
 
+## Approved documentation for issue fixes
+
+In **Projects**, open the project editor and expand **Advanced settings**.
+In **Approved documentation URLs**, enter up to six exact public HTTPS pages,
+one per line. Use the final URL with its full path. The runner uses anonymous
+requests, so choose pages that require no sign-in, credentials, query string or
+redirect. Choose uncompressed UTF-8 or ASCII plain text or HTML, up to 256 KiB
+per response and 24 KiB of extracted text per page. The runner reads static text
+without rendering PDFs or running scripts. The field is empty by default. Saving the list approves those exact
+pages for future initial GitHub issue fixes, including private fixes and fixes
+that go through the factory. Intake may request up to three entries from that
+list. If a requested page cannot be retrieved, the attempt records why it needs
+attention before implementation starts.
+
+Clear the field or remove entries and save to revoke approval. Editing the list
+invalidates its use by a run that claimed the earlier approval. Issue assessment,
+incoming PR review, analysis, manual tasks and PR follow-ups do not use the list.
+
 ## Synchronization
 
 New settings default to a 900-second (15-minute) GitHub sync interval. Upgrades

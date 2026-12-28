@@ -20,6 +20,15 @@ from .factory_contract import (
     validate_payload,
     validate_review_report,
 )
+from .factory_references import (
+    approved_urls,
+    check_reference_authority,
+    freeze_intake_references,
+    freeze_prompt,
+    prepared_prompt,
+    reject_reference_echo,
+    saved_references,
+)
 from .factory_roles import prompt, retain_criteria, validate_issue_intake
 from .factory_routing import factory_progress_stage
 from .factory_visual import expected_visual_inputs
@@ -364,6 +373,12 @@ class FactoryLifecycle:
                 )
             return previous
         data = self.state["roles"].setdefault(key, {})
+        urls = approved_urls(self.host) if role == "intake" else []
+        references = (
+            saved_references(self.host, self.state)
+            if role in {"specification", "build"}
+            else []
+        )
         automatic_baseline = None
         if automatic and role == "intake":
             automatic_baseline = self.automatic_intake(source)
@@ -392,6 +407,8 @@ class FactoryLifecycle:
                 append_visual=append_visual,
                 review_stage=review_stage,
                 stable_inputs=bind_review_inputs,
+                documentation_urls=urls,
+                references=references,
             )
 
         frozen_prompt = make_prompt() if bind_review_inputs else None
@@ -408,7 +425,7 @@ class FactoryLifecycle:
                 **(
                     {"review_stage": deepcopy(review_stage)}
                     if review_stage is not None
-                    else {"prompt": text}
+                    else {}
                 ),
                 "prompt_digest": prompt_digest,
                 "input_digest": input_digest,
@@ -422,6 +439,12 @@ class FactoryLifecycle:
                 ),
             }
             if review_stage is None:
+                freeze_prompt(
+                    self.host.workspace(),
+                    data["request"],
+                    text,
+                    private=bool(references),
+                )
                 save_artifact(
                     self.host.workspace(),
                     data["request"]["operation_id"],
@@ -460,7 +483,13 @@ class FactoryLifecycle:
                 return self.staged_review_result(data, role, review_stage)
             original = source.archive
         else:
-            text = request["prompt"]
+            text = prepared_prompt(
+                self.host.workspace(), request, private=bool(references)
+            )
+            if hashlib.sha256(text.encode()).hexdigest() != request["prompt_digest"]:
+                raise ReconciliationRequired(
+                    "Saved factory role prompt differs from its original digest."
+                )
             original = artifact_file(
                 self.host.workspace(), request["operation_id"], "input.tar"
             ).read_bytes()
@@ -493,6 +522,8 @@ class FactoryLifecycle:
         self.host.save()
         if not data.get("session"):
             self.host.require_human_dispatch()
+            if (urls or references) and not check_reference_authority(self.host):
+                return None
             grant = self.host.factory_role_grant(role)
             self.host.resources.reserve(self.host.run_id, request["operation_id"])
             options = (
@@ -576,7 +607,9 @@ class FactoryLifecycle:
             return None
         if observed["state"] == "running":
             events = (
-                adapter.events(session) if "followup" not in self.host.snapshot else []
+                adapter.events(session)
+                if not (urls or references) and "followup" not in self.host.snapshot
+                else []
             )
             self.host.status(
                 factory_progress_stage(role),
@@ -604,6 +637,9 @@ class FactoryLifecycle:
                 "Factory role reused another native session identity."
             )
         payload = outcome["role_result"]
+        if role == "intake" and "documentation" in payload:
+            raise NativeSessionError("Only the runner records documentation receipts.")
+        reject_reference_echo(payload, references, catalog=urls)
         try:
             if review_stage is not None:
                 validate_review_report(payload, review_stage["kind"])
@@ -658,6 +694,9 @@ class FactoryLifecycle:
             previous = self.state.get("previous_specification")
             if previous and payload["verdict"] == "accept":
                 retain_criteria(previous["document"]["payload"], payload)
+            payload = freeze_intake_references(self.host, data, payload, urls)
+            if payload is None:
+                return None
         if review_stage is None:
             save_artifact(
                 self.host.workspace(),

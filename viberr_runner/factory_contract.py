@@ -10,6 +10,7 @@ from . import native_contract as native
 from .automatic import AutomaticChecksError, validate_automatic_checks
 from .browser_receipts import validate_binding, validate_worker_binding
 from .factory_routing import SURFACES, SURFACE_REVIEWERS, visual_requirements
+from .reference_docs import ReferenceError, validate_selection
 
 MAX_ARTIFACT_BYTES = 256 * 1024
 MAX_DEPTH = 20
@@ -417,9 +418,45 @@ def validate_review_coverage(value, *, plan=None, routing=None, final_execution=
         )
 
 
+def validate_reference_receipts(urls, payload):
+    try:
+        selected = validate_selection(urls, payload.get("required_references", []))
+    except ReferenceError:
+        raise FactoryContractError(
+            "Intake must select up to three distinct approved documentation reference IDs."
+        ) from None
+    receipts = payload.get("documentation")
+    if not selected and "documentation" not in payload:
+        return
+    if (
+        payload.get("verdict") != "accept"
+        or not selected
+        or not isinstance(receipts, list)
+        or len(receipts) != len(selected)
+    ):
+        raise FactoryContractError(
+            "Accepted intake requires every selected documentation receipt."
+        )
+    for url, receipt in zip(selected, receipts, strict=True):
+        if (
+            not isinstance(receipt, dict)
+            or set(receipt) != {"url", "sha256", "text_sha256"}
+            or receipt["url"] != url
+        ):
+            raise FactoryContractError(
+                "Intake documentation receipts must match the approved references."
+            )
+        sha(receipt["sha256"])
+        sha(receipt["text_sha256"])
+
+
 def validate_payload(role, payload):
     if not isinstance(payload, dict):
         raise FactoryContractError("Factory role payload must be an object.")
+    if role != "intake" and {"required_references", "documentation"} & payload.keys():
+        raise FactoryContractError(
+            "Only intake can select and record documentation references."
+        )
     if role == "intake":
         if payload.get("verdict") not in {"accept", "needs_info", "reject"}:
             raise FactoryContractError("Unknown intake verdict.")
@@ -438,6 +475,12 @@ def validate_payload(role, payload):
         ):
             raise FactoryContractError(
                 "Automatic checks questions require a needs-information verdict."
+            )
+        if payload["verdict"] != "accept" and (
+            payload.get("required_references", []) != [] or "documentation" in payload
+        ):
+            raise FactoryContractError(
+                "Only accepted intake can select documentation references."
             )
     elif role == "specification":
         criteria(payload.get("criteria"))

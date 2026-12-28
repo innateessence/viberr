@@ -21,6 +21,7 @@ from runner_control.findings import active_findings
 from runner_control.models import Run, RunnerGateEvidence
 from runner_control.plan_presentation import (
     GATE_WAIT_REASONS,
+    WorkspaceRedaction,
     activity_usage_entries,
     gate_account_key,
     gate_account_revisions,
@@ -538,6 +539,10 @@ def _redact(projects, credentials, work, records):
             names.setdefault(run.item.project_id, run.item.project.name)
     account_names = {credential.pk: credential.name for credential in credentials}
     details = [work.get(field, "") for field in ("title", "diagnostics", "reason")]
+    if active_run:
+        details[-1] = WorkspaceRedaction().redact_documentation_echoes(
+            active_run, details[-1]
+        )
     labels = [
         [
             record.evidence.run.source_snapshot.get("title")

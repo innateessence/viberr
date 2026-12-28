@@ -12,8 +12,16 @@ from .client import AmbiguousRequest, NotFoundError
 from .controller import Controller
 from .gates import GateEvaluator, UsageReading
 from .journal import ControllerLocked, Journal
+from .native_contract import digest
 from .processes import ProcessTracker, current_tracker, popen, reaped, group_alive
-from .recovery import DurableClient, RecoveryCoordinator, ReconciliationRequired
+from .recovery import (
+    DurableClient,
+    RecoveryCoordinator,
+    ReconciliationRequired,
+    check_native_acknowledgement,
+    verify_claim_identity,
+)
+from .reference_docs import withheld_catalog_snapshot
 from .test_gates import CONFIG, NOW
 from .backend_registry import BackendRegistry
 from .gates import UsageWindow
@@ -108,6 +116,305 @@ class RecoveryFixture:
 class RecoveryTests(RecoveryFixture, unittest.TestCase):
     def setUp(self):
         self.create_recovery()
+
+    def test_withheld_catalog_fences_checkpoint_and_never_rehydrates_on_reconcile(self):
+        owned = self.owned()
+        approved_url = "https://reference.example.com/guide"
+        frozen = {
+            "execution_kind": "native",
+            "issue_intake_required": True,
+            "documentation_access_version": 1,
+            "project_id": 2,
+            "documentation_urls": [approved_url],
+            "effective": {
+                "implementation_instructions": f"Read {approved_url}",
+                "factory": {
+                    "roles": {
+                        "intake": {
+                            "instructions": f"Inspect {approved_url}",
+                            "model": "fixture",
+                        }
+                    }
+                },
+            },
+        }
+        visible = withheld_catalog_snapshot(frozen)
+        owned["run"]["configuration_snapshot"] = frozen
+        original = copy.deepcopy(owned["run"])
+        withheld = {
+            **original,
+            "configuration_snapshot": visible,
+            "documentation_catalog_withheld": digest(frozen),
+        }
+        self.client.remote["run"] = withheld
+        controller = Controller(self.client, self.journal, gates=self.gates)
+        controller.state = self.state
+        self.assertFalse(
+            controller.checkpoint(
+                verify_authority=lambda: self.fail("Unexpected stage authorization")
+            )
+        )
+        self.assertEqual(self.journal.load()["run"]["run"], withheld)
+        self.assertEqual(original["configuration_snapshot"], frozen)
+
+        self.client.remote["run"] = {**original, "state": "completed"}
+        self.recovery.reconcile(self.state)
+        self.assertEqual(self.state["run"]["run"], {**withheld, "state": "completed"})
+        self.assertNotIn(approved_url, self.journal.path.read_text())
+
+        for altered in (
+            {**withheld, "documentation_catalog_withheld": "0" * 64},
+            {**withheld, "configuration_snapshot": {**visible, "project_id": 3}},
+            {
+                **withheld,
+                "configuration_snapshot": {**visible, "effective": frozen["effective"]},
+            },
+            {**withheld, "configuration_snapshot": frozen},
+            {**original, "configuration_snapshot": visible},
+        ):
+            with (
+                self.subTest(altered=altered),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                verify_claim_identity(original, altered)
+
+    def test_withheld_evidence_requires_exact_digest_and_owned_operation_scope(
+        self,
+    ):
+        claim_token, operation = str(uuid4()), str(uuid4())
+        payload = {"state": "exited"}
+        record = {
+            "operation_id": operation,
+            "kind": "native_termination",
+            "payload": payload,
+        }
+        snapshot = {
+            "execution_kind": "native",
+            "issue_intake_required": True,
+            "documentation_access_version": 1,
+            "documentation_urls": ["https://docs.example.net/exited"],
+        }
+        state = {
+            "run": {
+                "run": {"id": self.run_id, "configuration_snapshot": snapshot},
+                "item": {"source": "github", "claim_token": claim_token},
+            },
+            "request": {
+                "path": f"/api/v1/runner/runs/{self.run_id}/artifacts/",
+                "payload": {
+                    "operation_id": operation,
+                    "kind": "native_termination",
+                    "claim_token": claim_token,
+                    "data": payload,
+                },
+            },
+        }
+        masked = {
+            "operation_id": operation,
+            "kind": "native_termination",
+            "data": None,
+            "withheld_digest": digest(payload),
+        }
+        self.assertIs(
+            check_native_acknowledgement(
+                state, self.run_id, claim_token, record, {"evidence": masked}
+            ),
+            state["request"],
+        )
+        for change in (
+            {"operation_id": str(uuid4())},
+            {"kind": "native_agent"},
+            {"withheld_digest": "0" * 64},
+            {"withheld_digest": None},
+            {"data": payload},
+        ):
+            with self.subTest(change=change), self.assertRaises(ReconciliationRequired):
+                check_native_acknowledgement(
+                    state,
+                    self.run_id,
+                    claim_token,
+                    record,
+                    {"evidence": {**masked, **change}},
+                )
+        with self.assertRaises(ReconciliationRequired):
+            check_native_acknowledgement(
+                state, self.run_id, str(uuid4()), record, {"evidence": masked}
+            )
+        del snapshot["documentation_urls"]
+        with self.assertRaises(ReconciliationRequired):
+            check_native_acknowledgement(
+                state, self.run_id, claim_token, record, {"evidence": masked}
+            )
+        private = {
+            "execution_kind": "native",
+            "fix_intent": "private",
+            "effective": {"implementation_instructions": "Read the guide."},
+        }
+        for source in ("manual", "github"):
+            frozen = (
+                {**private, "issue_intake_required": True}
+                if source == "github"
+                else private
+            )
+            state["run"]["item"].update(id=41, source=source)
+            state["run"]["run"].update(
+                item_id=41,
+                configuration_snapshot=withheld_catalog_snapshot(frozen),
+                documentation_catalog_withheld=digest(frozen),
+            )
+            with self.subTest(source=source):
+                check_native_acknowledgement(
+                    state, self.run_id, claim_token, record, {"evidence": masked}
+                )
+                state["request"]["payload"]["kind"] = "verified_delivery"
+                with self.assertRaises(ReconciliationRequired):
+                    check_native_acknowledgement(
+                        state,
+                        self.run_id,
+                        claim_token,
+                        {**record, "kind": "verified_delivery"},
+                        {"evidence": {**masked, "kind": "verified_delivery"}},
+                    )
+                state["request"]["payload"]["kind"] = record["kind"]
+        state["run"]["run"]["documentation_catalog_withheld"] = "invalid"
+        with self.assertRaises(ReconciliationRequired):
+            check_native_acknowledgement(
+                state, self.run_id, claim_token, record, {"evidence": masked}
+            )
+
+    def test_private_manual_instruction_hold_fences_and_retains_the_exact_projection(
+        self,
+    ):
+        owned = self.owned()
+        owned["item"].update(id=41, source="manual")
+        unsafe_instruction = "Use https://docs.example.net/fixture-control-token."
+        frozen = {
+            "execution_kind": "native",
+            "fix_intent": "private",
+            "project_id": 2,
+            "effective": {"implementation_instructions": unsafe_instruction},
+        }
+        owned["run"].update(item_id=41, configuration_snapshot=frozen)
+        original, item = copy.deepcopy(owned["run"]), copy.deepcopy(owned["item"])
+        visible = withheld_catalog_snapshot(frozen)
+        withheld = {
+            **original,
+            "configuration_snapshot": visible,
+            "documentation_catalog_withheld": digest(frozen),
+        }
+        self.client.remote = {"run": withheld, "item": {"id": 41, "source": "manual"}}
+        controller = Controller(self.client, self.journal, gates=self.gates)
+        controller.state = self.state
+        self.assertFalse(
+            controller.checkpoint(
+                checkpoint="periodic",
+                resume=True,
+                verify_authority=lambda: self.fail("Unexpected resume authorization"),
+            )
+        )
+        self.assertEqual(self.journal.load()["run"]["run"], withheld)
+        self.assertNotIn(unsafe_instruction, self.journal.path.read_text())
+        refreshed = self.journal.load()
+        self.client.remote["run"] = original
+        self.recovery.reconcile(refreshed)
+        self.assertEqual(refreshed["run"]["run"], withheld)
+        self.assertEqual(refreshed["run"]["item"]["claim_token"], item["claim_token"])
+        self.assertNotIn(unsafe_instruction, self.journal.path.read_text())
+
+        for changed_run, changed_item in (
+            ({**withheld, "documentation_catalog_withheld": "0" * 64}, item),
+            ({**withheld, "configuration_snapshot": frozen}, item),
+            (
+                {**withheld, "configuration_snapshot": {**visible, "project_id": 3}},
+                item,
+            ),
+            (withheld, {**item, "source": "github"}),
+            (withheld, {**item, "id": 42}),
+        ):
+            with (
+                self.subTest(changed_run=changed_run, changed_item=changed_item),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                verify_claim_identity(
+                    original, changed_run, saved_item=item, current_item=changed_item
+                )
+
+    def test_instruction_hold_requires_original_private_manual_claim_with_instructions(
+        self,
+    ):
+        item = {"id": 41, "source": "manual"}
+        base = {"execution_kind": "native", "fix_intent": "private"}
+        for snapshot in (
+            base,
+            {
+                **base,
+                "fix_intent": "publish",
+                "effective": {"implementation_instructions": "Read the guide."},
+            },
+        ):
+            run = {"id": self.run_id, "item_id": 41, "configuration_snapshot": snapshot}
+            withheld = {
+                **run,
+                "configuration_snapshot": withheld_catalog_snapshot(snapshot),
+                "documentation_catalog_withheld": digest(snapshot),
+            }
+            with (
+                self.subTest(snapshot=snapshot),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                verify_claim_identity(run, withheld, saved_item=item, current_item=item)
+        snapshot = {
+            **base,
+            "effective": {"implementation_instructions": "Read the guide."},
+        }
+        withheld = {
+            "id": self.run_id,
+            "item_id": 41,
+            "configuration_snapshot": withheld_catalog_snapshot(snapshot),
+            "documentation_catalog_withheld": digest(snapshot),
+        }
+        with self.assertRaises(ReconciliationRequired):
+            verify_claim_identity(withheld, withheld, current_item=item)
+
+    def test_initial_private_github_instruction_hold_requires_unchanged_item_source(
+        self,
+    ):
+        item = {"id": 41, "source": "github"}
+        snapshot = {
+            "execution_kind": "native",
+            "fix_intent": "private",
+            "issue_intake_required": True,
+            "effective": {"implementation_instructions": "Read the guide."},
+        }
+        run = {"id": self.run_id, "item_id": 41, "configuration_snapshot": snapshot}
+        withheld = {
+            **run,
+            "configuration_snapshot": withheld_catalog_snapshot(snapshot),
+            "documentation_catalog_withheld": digest(snapshot),
+        }
+        self.assertEqual(
+            verify_claim_identity(run, withheld, saved_item=item, current_item=item),
+            withheld,
+        )
+        with self.assertRaises(ReconciliationRequired):
+            verify_claim_identity(
+                run,
+                withheld,
+                saved_item=item,
+                current_item={**item, "source": "manual"},
+            )
+        followup = {**snapshot, "followup": {}}
+        with self.assertRaises(ReconciliationRequired):
+            verify_claim_identity(
+                {**run, "configuration_snapshot": followup},
+                {
+                    **withheld,
+                    "configuration_snapshot": withheld_catalog_snapshot(followup),
+                    "documentation_catalog_withheld": digest(followup),
+                },
+                saved_item=item,
+                current_item=item,
+            )
 
     def scoped_pending_claim(self):
         account = {"backend": "opencode", "credential_id": 7}

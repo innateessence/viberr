@@ -91,6 +91,10 @@ class TriageSelectionTests(TriageSelectionFixture, TestCase):
         )
 
     def test_claim_pins_intake_route_and_recovers_without_advancing_turn(self):
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
         self.profile.review_mode = RunnerSettings.RouteMode.DISABLED
         self.profile.save()
         approve_test_project(
@@ -122,6 +126,7 @@ class TriageSelectionTests(TriageSelectionFixture, TestCase):
         self.assertEqual(self.issue.source_snapshot, {})
         run = Run.objects.get(pk=data["run_id"])
         snapshot = run.configuration_snapshot
+        self.assertNotIn("documentation_urls", snapshot)
         self.assertEqual(run.source_snapshot, triage_identity(self.issue))
         self.assertEqual(snapshot["triage"], run.source_snapshot)
         self.assertEqual(

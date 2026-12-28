@@ -140,6 +140,15 @@ class IssueFilingAPITests(FilingFixture, TestCase):
     def dispatch(self, prepared):
         return self.filing("dispatch", digest=prepared["digest"], actor_id=155)
 
+    def test_documentation_edit_does_not_invalidate_prepared_filing(self):
+        self.complete()
+        prepared = self.ready()
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
+        self.assertEqual(self.dispatch(prepared).json()["status"], "send")
+
     def test_verified_run_keeps_private_result_and_records_one_dispatch(self):
         snapshot = self.run.configuration_snapshot
         self.assertEqual(

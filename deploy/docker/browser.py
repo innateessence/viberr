@@ -337,6 +337,7 @@ async def check_configuration(page, name, folder, *, disposable):
     await check_schedule_ranges(page, name)
     captures.extend(await capture_diagnostics(page, name, folder))
     captures.extend(await capture_automatic_checks(page, name, folder))
+    captures.extend(await capture_documentation_approval(page, name, folder))
     captures.extend(await capture_issue_assessment(page, name, folder))
     captures.extend(await capture_queue_readiness(page, name, folder))
     captures.extend(await capture_visual_review(page, name, folder))
@@ -774,6 +775,76 @@ async def capture_automatic_checks(page, name, folder):
     ).to_be_visible()
     assert "fixture-redaction-segment" not in await page.content()
     await screenshot("history-automatic-pre-check", evidence)
+    return captures
+
+
+async def capture_documentation_approval(page, name, folder):
+    captures = []
+
+    async def screenshot(label, advanced):
+        assert await page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+        await page.evaluate("window.scrollTo(0, 0)")
+        region = advanced.locator("..")
+        clip = await region.bounding_box()
+        assert clip is not None
+        path = folder / f"project-documentation-{label}-{name}.png"
+        await page.screenshot(path=str(path), full_page=True, clip=clip)
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
+    await page.goto(BASE + "/projects/", wait_until="networkidle")
+    await page.get_by_role("link", name="Add project", exact=True).click()
+    add_project = page.get_by_role("region", name="Add a project", exact=True)
+    suffix = uuid4().hex[:8]
+    project_name = f"Documentation example {suffix}"
+    await add_project.locator("#id_name").fill(project_name)
+    await add_project.get_by_label("Upstream GitHub repository URL").fill(
+        f"https://github.com/example/documentation-{suffix}"
+    )
+    label = "Approved documentation URLs"
+    field = add_project.get_by_label(label)
+    await expect(field).to_be_hidden()
+    await add_project.get_by_text("Advanced settings", exact=True).click()
+    await expect(field).to_have_value("")
+    urls = "https://developer.android.com/reference/android/os/Parcel\nhttps://docs.python.org/3/library/pathlib.html"
+    await field.fill(urls)
+    await add_project.get_by_role("button", name="Create project", exact=True).click()
+    await expect(
+        page.get_by_role("status").filter(has_text="Project created.")
+    ).to_be_visible()
+
+    async def open_editor():
+        await page.get_by_role("link", name=project_name, exact=True).click()
+        await page.get_by_text("Advanced settings", exact=True).click()
+
+    await open_editor()
+    advanced = page.locator("summary").filter(has_text="Advanced settings")
+    field = page.get_by_label(label)
+    await expect(field).to_have_value(urls)
+    await screenshot("approved", advanced)
+
+    await field.fill(
+        "https://hidden-fixture-password@docs.python.org/3/library/pathlib.html"
+    )
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    await expect(
+        page.get_by_role("alert").filter(has_text="Please check your project details.")
+    ).to_be_visible()
+    await expect(field).to_be_visible()
+    await expect(field).to_have_value("Invalid documentation URLs")
+    assert "hidden-fixture-password" not in await page.content()
+    await screenshot("invalid", advanced)
+
+    await field.fill("")
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    await expect(
+        page.get_by_role("status").filter(has_text="Project updated.")
+    ).to_be_visible()
+    await open_editor()
+    await expect(field).to_have_value("")
     return captures
 
 

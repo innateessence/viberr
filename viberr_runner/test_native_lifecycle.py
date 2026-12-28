@@ -1546,6 +1546,292 @@ class StdlibLifecycleTests(unittest.TestCase):
             [entry["outcome"] for entry in self.queue.finishes], ["fixed_privately"]
         )
 
+    def test_withheld_private_manual_instructions_stop_paused_worker_after_restart(
+        self,
+    ):
+        from viberr_runner.native_contract import digest as native_digest
+        from viberr_runner.recovery import verify_claim_identity
+        from viberr_runner.reference_docs import withheld_catalog_snapshot
+
+        run, item = self.state["run"]["run"], self.state["run"]["item"]
+        run["item_id"] = item["id"] = 41
+        snapshot = run["configuration_snapshot"]
+        snapshot["fix_intent"] = "private"
+        snapshot["effective"].update(
+            issue_credential_id=2,
+            implementation_instructions="Consult https://docs.example.net/fixture-control-token.",
+        )
+        snapshot["credential_references"] = [{"id": 2, "secret_version": 1}]
+        self.queue.private_source_reader = True
+        self.advance("agent")
+        self.assertEqual(self.engine().step(self.state), "running")
+        (operation,) = self.executor.started
+        terminal = deepcopy(self.executor.states[operation])
+        NativeLifecycleTests.occupied_worker(self, operation)
+        self.executor.pause = Mock()
+        self.executor.resume = Mock()
+        self.host.checkpoint = lambda **_: False
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+        self.assertTrue(self.state["native"]["paused"])
+
+        incoming = {
+            **run,
+            "configuration_snapshot": withheld_catalog_snapshot(snapshot),
+            "documentation_catalog_withheld": native_digest(snapshot),
+        }
+        self.state["run"]["run"] = verify_claim_identity(
+            run, incoming, saved_item=item, current_item=item
+        )
+        self.journal.save(self.state)
+        self.state = self.journal.load()
+
+        def stop(identity):
+            self.assertEqual(identity, operation)
+            self.executor.states[identity] = terminal
+            self.executor.active = None
+            return self.executor.status(identity)
+
+        with patch.object(self.executor, "stop", side_effect=stop) as stop_worker:
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        stop_worker.assert_called_once_with(operation)
+        self.executor.resume.assert_not_called()
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertEqual(self.queue.finishes[0]["result_url"], "")
+        self.assertIn(
+            "Frozen project instructions are unavailable",
+            self.queue.finishes[0]["error_summary"],
+        )
+        termination = self.state["native"]["metadata"]["termination"]
+        self.assertTrue(termination["acknowledged"])
+        self.assertEqual(
+            [
+                receipt["operation_id"]
+                for receipt in termination["payload"]["operations"]
+            ],
+            [operation],
+        )
+
+    def test_lost_private_claim_reply_and_instruction_rotation_release_without_worker(
+        self,
+    ):
+        from viberr_runner.native_contract import digest as native_digest
+        from viberr_runner.recovery import RecoveryCoordinator
+        from viberr_runner.reference_docs import withheld_catalog_snapshot
+        from viberr_runner.shared_dispatch import TaskSelection
+
+        owned = self.state.pop("run")
+        run, item = owned["run"], owned["item"]
+        run.update(state="active", runner_id=1, item_id=41)
+        item.update(
+            id=41,
+            status="running",
+            execution_ref=f"runner:{self.run_id}",
+            project={"id": 2},
+        )
+        frozen = run["configuration_snapshot"]
+        account = {
+            "backend": "codex",
+            "credential_id": 1,
+            "credential_version": 2,
+            "model": "gpt-6.1-sol",
+        }
+        selection = TaskSelection(
+            41,
+            2,
+            "native",
+            7,
+            run["configuration_revision"],
+            "c" * 64,
+            "d" * 64,
+            True,
+            None,
+            account,
+        )
+        frozen.update(
+            fix_intent="private",
+            project_id=2,
+            runner_configuration_id=7,
+            revision=selection.profile_revision,
+            turn="ordinary",
+            credential_references=[{"id": 1, "provider": "codex", "secret_version": 2}],
+        )
+        frozen["effective"].update(
+            implementation_credential_id=1,
+            implementation_instructions="Read the retired credential guide.",
+        )
+        self.state.update(
+            runner_id=1, controller_secret="a" * 64, remote_active_run_id=self.run_id
+        )
+        self.state["gates"] = {
+            "attempts": {},
+            "counts": {},
+            "waits": {},
+            "pending_claim": {
+                "run_id": self.run_id,
+                "interval_id": "fixture",
+                "configuration_revision": selection.profile_revision,
+                "accounts": [{"backend": "codex", "credential_id": 1}],
+                "selection": selection.data(),
+            },
+        }
+        self.journal.prepare(
+            self.state,
+            self.run_id,
+            "claim",
+            {"run_id": self.run_id, **selection.claim_data(), "drain": False},
+        )
+        masked = {
+            **run,
+            "configuration_snapshot": withheld_catalog_snapshot(frozen),
+            "documentation_catalog_withheld": native_digest(frozen),
+        }
+        readback = {
+            "run": masked,
+            "item": {key: value for key, value in item.items() if key != "claim_token"},
+        }
+        reconciler = RecoveryCoordinator(
+            self.queue, self.journal, GateEvaluator(self.journal)
+        )
+        self.state = self.journal.load()
+        for changed in (
+            {**masked, "runner_id": 9},
+            {**masked, "documentation_catalog_withheld": "invalid"},
+            {
+                **masked,
+                "configuration_snapshot": {
+                    **masked["configuration_snapshot"],
+                    "runner_configuration_id": 8,
+                },
+            },
+        ):
+            with (
+                self.subTest(changed=changed),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                reconciler.accept_claim(self.state, {**readback, "run": changed})
+        self.assertNotIn("run", self.state)
+        changed_marker = {**masked, "documentation_catalog_withheld": "0" * 64}
+        with (
+            patch.object(
+                self.queue,
+                "request",
+                return_value={"run": changed_marker, "item": item},
+            ),
+            self.assertRaises(ReconciliationRequired),
+        ):
+            reconciler.accept_claim(self.state, readback)
+        self.assertNotIn("run", self.state)
+        self.assertEqual(self.state["gates"]["counts"], {})
+
+        send = self.queue.request
+
+        def request(method, path, payload=None):
+            if path.endswith(f"/{self.run_id}/claim/"):
+                self.assertEqual(method, "POST")
+                return {"run": masked, "item": item}
+            return send(method, path, payload)
+
+        with (
+            patch.object(self.queue, "request", side_effect=request) as recover_claim,
+            patch.object(self.queue, "reconcile", create=True, return_value=readback),
+            patch.object(
+                self.executor,
+                "capabilities",
+                side_effect=AssertionError("Contacted worker"),
+            ),
+            patch.object(
+                self.executor, "prepare", side_effect=AssertionError("Prepared worker")
+            ),
+        ):
+            reconciler.reconcile(self.state)
+            self.assertIsNone(self.state["operation"])
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(
+            sum(
+                call.args[1].endswith("/claim/")
+                for call in recover_claim.call_args_list
+            ),
+            1,
+        )
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertEqual(self.queue.finishes[0]["result_url"], "")
+        self.assertEqual(self.state["gates"]["counts"], {"fixture": 1})
+        finished = {**readback, "run": {**masked, "state": "completed"}}
+        with patch.object(self.queue, "reconcile", create=True, return_value=finished):
+            reconciler.reconcile(self.state)
+        self.assertIsNone(self.state["gates"]["owned_run_id"])
+        self.assertIsNone(self.state["remote_active_run_id"])
+
+    def test_private_agent_acknowledgement_racing_rotation_stays_fenced(self):
+        from viberr_runner.native_contract import digest as native_digest
+        from viberr_runner.reference_docs import withheld_catalog_snapshot
+
+        run, item = self.state["run"]["run"], self.state["run"]["item"]
+        run.update(state="active", item_id=41)
+        item["id"] = 41
+        snapshot = run["configuration_snapshot"]
+        snapshot["fix_intent"] = "private"
+        snapshot["effective"].update(
+            issue_credential_id=2,
+            implementation_instructions="Read the exited state guide.",
+        )
+        snapshot["credential_references"] = [{"id": 2, "secret_version": 1}]
+        self.queue.private_source_reader = True
+        self.advance("agent")
+        self.assertEqual(self.engine().step(self.state), "running")
+        (operation,) = self.executor.started
+        visible = withheld_catalog_snapshot(snapshot)
+        remote = {
+            "run": {
+                **run,
+                "configuration_snapshot": visible,
+                "documentation_catalog_withheld": native_digest(snapshot),
+            },
+            "item": item,
+        }
+        send = self.queue.request
+
+        def acknowledge_during_rotation(method, path, payload=None):
+            response = send(method, path, payload)
+            if (payload or {}).get("kind") == "native_agent":
+                evidence = response["evidence"]
+                return {
+                    "evidence": {
+                        **evidence,
+                        "data": None,
+                        "withheld_digest": native_digest(evidence["data"]),
+                    }
+                }
+            return response
+
+        with (
+            patch.object(
+                self.queue, "request", side_effect=acknowledge_during_rotation
+            ),
+            patch.object(
+                self.queue, "reconcile", create=True, return_value=remote
+            ) as refresh,
+            self.assertRaisesRegex(
+                ReconciliationRequired, "Frozen project instructions became unavailable"
+            ),
+        ):
+            self.engine().step(self.state)
+        refresh.assert_called_once_with(self.run_id)
+        self.state = self.journal.load()
+        self.assertEqual(self.state["run"]["run"]["configuration_snapshot"], visible)
+        self.assertTrue(
+            self.state["native"]["metadata"][f"agent-result:{operation}"][
+                "acknowledged"
+            ]
+        )
+        self.assertNotIn("candidate", self.state["native"])
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+
     def test_missing_checks_in_saved_session_block_delivery(self):
         self.advance("validation")
         self.engine().step(self.state)

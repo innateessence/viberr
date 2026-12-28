@@ -6,6 +6,7 @@ import time
 from uuid import uuid4
 
 from .backends import BackendInterrupted
+from .client import APIError, AuthenticationError, NotFoundError
 from .delivery import (
     DeliveryError,
     DeliveryReadUnavailable,
@@ -19,7 +20,12 @@ from .native_github import fork_url
 from .native_sessions import NativeSession
 from .native_workspace import verify_candidate_history
 from .processes import current_execution
-from .recovery import ReconciliationRequired
+from .recovery import (
+    ReconciliationRequired,
+    check_native_acknowledgement,
+    documentation_claim,
+    verify_claim_identity,
+)
 from .workspaces import WorkspaceError, git
 from .factory_delivery import (
     PublicationBaseChanged,
@@ -647,10 +653,133 @@ class NativeDelivery:
                 "Task branch no longer points to the independently validated commit."
             )
 
-    def report(self):
+    def _confirmed_record(self, record, kind):
+        if record["kind"] != kind:
+            raise ReconciliationRequired(
+                "Saved completion has a different artifact kind."
+            )
+        if record.get("acknowledged") is True:
+            return True
+        operation = record["operation_id"]
+        prefix = f"/api/v1/runner/runs/{self.host.run_id}/"
+        try:
+            response = self.host.client.request(
+                "GET", f"{prefix}operations/{operation}/"
+            ).get("response")
+        except NotFoundError:
+            return False
+        except AuthenticationError:
+            raise
+        except APIError:
+            raise ReconciliationRequired(
+                "Publication completion acknowledgement is unavailable."
+            ) from None
+        pending = check_native_acknowledgement(
+            self.host.state, self.host.run_id, self.host.token, record, response
+        )
+        if pending is not None:
+            pending.update(status="received", response=response)
+        record["acknowledged"] = True
+        self.host.save()
+        return True
+
+    def _confirmed_delivery(self):
+        metadata = self.native.get("metadata", {})
+        verified = metadata.get("verified-delivery")
+        termination = metadata.get("termination")
+        if not verified or not termination:
+            return False
+        if not self._confirmed_record(
+            verified, "verified_delivery"
+        ) or not self._confirmed_record(termination, "native_termination"):
+            return False
+        evidence = verified["payload"]
+        pull = self.data.get("pull_request")
+        if (
+            not pull
+            or evidence["run_id"] != self.host.run_id
+            or evidence["configuration_revision"]
+            != self.host.run["run"]["configuration_revision"]
+            or evidence["operation_id"] != verified["operation_id"]
+            or evidence["delivery"]["pull_request"] != pull
+            or not any(
+                entry["intent_id"] == self.data.get("intents", {}).get("create_pr")
+                and entry["stage"] == "create_pr"
+                and entry["state"] == "known_pr"
+                and entry["publication_id"] == self.data.get("publication_id")
+                and entry["pull_request"] == pull
+                and entry["pushed_sha"] == evidence["delivery"]["pushed_sha"]
+                for entry in termination["payload"]["publications"]
+            )
+        ):
+            raise ReconciliationRequired(
+                "Saved termination differs from the verified pull request."
+            )
+        return True
+
+    def report_confirmed_delivery(self):
+        if self._confirmed_delivery():
+            return self.report(already_verified=True)
+        return None
+
+    def _completion_state(self, *, already_verified):
+        try:
+            return self.host.client.reconcile(self.host.run_id)["run"]
+        except AuthenticationError:
+            raise
+        except APIError:
+            if already_verified:
+                raise ReconciliationRequired(
+                    "Verified publication completion is unavailable."
+                ) from None
+            raise
+
+    def _withheld_completion(self, remote, *, already_verified):
+        if "documentation_catalog_withheld" not in remote:
+            return False
+        self.host.run["run"] = verify_claim_identity(self.host.run["run"], remote)
+        self.host.save()
+        if not documentation_claim(self.host.run):
+            raise ReconciliationRequired(
+                "Withheld documentation is outside the owned issue scope."
+            )
+        if remote["state"] == "active" and not (
+            already_verified or self._confirmed_delivery()
+        ):
+            raise ReconciliationRequired(
+                "Withheld documentation prevents confirming this publication."
+            )
+        return True
+
+    def report(self, *, already_verified=False):
         require_human_delivery(self.host.policy)
         pull = self.data["pull_request"]
-        remote = self.host.client.reconcile(self.host.run_id)["run"]
+        remote = self._completion_state(already_verified=already_verified)
+        withheld = self._withheld_completion(remote, already_verified=already_verified)
+        if remote["state"] == "active" and not (already_verified or withheld):
+            try:
+                factory_delivery_barrier(self.host)
+            except AuthenticationError:
+                raise
+            except (DeliveryError, APIError):
+                if (
+                    not documentation_claim(self.host.run)
+                    or not self._confirmed_delivery()
+                ):
+                    raise
+                current = self._completion_state(already_verified=True)
+                if not self._withheld_completion(current, already_verified=True):
+                    verify_claim_identity(self.host.run["run"], current)
+                    if current["state"] != "completed":
+                        raise
+                remote = current
+            else:
+                self.host.status(
+                    "delivery",
+                    detail=pull["url"],
+                    validation_status="passed",
+                    force=True,
+                )
         if remote["state"] == "completed":
             if (
                 remote["result_status"] != "succeeded"
@@ -665,10 +794,6 @@ class NativeDelivery:
             raise ReconciliationRequired(
                 "Native publication no longer owns its completion record."
             )
-        factory_delivery_barrier(self.host)
-        self.host.status(
-            "delivery", detail=pull["url"], validation_status="passed", force=True
-        )
         self.host.client.request(
             "POST",
             f"/api/v1/runner/runs/{self.host.run_id}/finish/",

@@ -24,6 +24,36 @@ issue claims. When factory mode is off, intake uses the selected implementation
 model and instructions. Run the model-free `compact_worker qualify-roles`
 step after worker boundary qualification on each boot.
 
+When a project approves documentation URLs, qualified intake for an initial
+GitHub issue fix sees the approved list. Intake can select up to three entries
+by number. The trusted runner rechecks approval and anonymously fetches the
+exact HTTPS pages before it records accepted intake or creates a work branch.
+The runner rejects entries containing a known control credential.
+When an essential page lacks approval, intake asks which page to approve.
+Intake uses reference IDs in its result. The runner rejects copies of approved
+URLs in the intake result before saving it.
+If a selected page is unavailable, History identifies the reference number and
+the run stops before implementation. Restore access to that page and queue the
+issue again.
+
+The specification and builder receive the retrieved text as quoted task data.
+Ordinary issue fixes supply it directly to the builder. Page instructions have
+no authority over commands, credentials, network access, package downloads or
+publication. The intake record holds the URL and the SHA-256 digests of the
+response and extracted text. The private runner workspace holds the extracted
+text and protected prompts for replay. The runner verifies text against the
+receipt and checks frozen prompts against their digests. Missing or changed
+private text requires reconciliation before another role starts. The runner
+rejects direct repetition of the approved URL or of a complete page of at least
+128 characters in the structured specification or build result. Reviewers
+still assess source changes and model paraphrases. Progress reports for roles
+that see approved references use fixed status messages. Triage, incoming PR
+review, analysis and PR follow-up skip documentation consultation.
+When a catalog is withheld, the runner can still finish reporting an already
+published PR after confirming its existing delivery and termination records.
+The app may acknowledge an owned record by digest when its contents are withheld.
+The runner checks that digest against the original journaled payload.
+
 Contexts, plans, role outputs, routing records and round decisions are immutable
 and bound to the owning run, selected connections, configuration, specification,
 candidate and protected worker identity. A model's narrative, `passed` boolean or

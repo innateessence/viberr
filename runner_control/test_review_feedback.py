@@ -128,6 +128,15 @@ class FeedbackFixture(ReviewClaimFixture):
 
 
 class ReviewFeedbackTests(FeedbackFixture, TestCase):
+    def test_documentation_edit_does_not_invalidate_prepared_feedback(self):
+        run = self.review(finding(), revision=pull())
+        prepared = self.ready(run)
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save()
+        self.assertEqual(self.dispatch(run, prepared).json()["status"], "send")
+
     def test_dispatch_once_records_receipt_and_result_surviving_retention(self):
         removed = finding(
             path="src/moved.py", line=9, impact="Removing this lookup skips the retry."

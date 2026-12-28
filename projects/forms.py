@@ -1,5 +1,12 @@
 from django import forms
 
+from viberr_runner.reference_docs import (
+    MAX_CATALOG_URLS,
+    MAX_URL_LENGTH,
+    ReferenceError,
+    validate_catalog,
+)
+
 from .models import MAX_OPEN_PRS, Project, ProjectMode, ValidationChecks
 from .validators import display_fork_url
 
@@ -17,6 +24,35 @@ class ForkURLField(forms.CharField):
             return ""
         # Keep an invalid input invalid without echoing possible embedded credentials.
         return display_fork_url(value) or "Invalid fork URL"
+
+
+class DocumentationURLsField(forms.CharField):
+    withheld = False
+
+    def bound_data(self, data, initial):
+        return initial if data is None else super().bound_data(data, initial)
+
+    def prepare_value(self, value):
+        if not self.withheld:
+            try:
+                return "\n".join(
+                    validate_catalog(value)
+                    if isinstance(value, list)
+                    else self.clean(value)
+                )
+            except (forms.ValidationError, ReferenceError):
+                pass
+        # Keep a rejected value from being echoed or accidentally submitted as a removal.
+        return "Invalid documentation URLs"
+
+    def clean(self, value):
+        value = super().clean(value)
+        try:
+            return validate_catalog(
+                [line.strip() for line in value.splitlines() if line.strip()]
+            )
+        except ReferenceError as exc:
+            raise forms.ValidationError(str(exc)) from None
 
 
 class ProjectForm(forms.ModelForm):
@@ -51,6 +87,18 @@ class ProjectForm(forms.ModelForm):
         help_text=(
             "With publication access, push branches to this existing fork and open pull requests upstream. "
             "Leave blank to use the upstream repository for branches."
+        ),
+    )
+    documentation_urls = DocumentationURLsField(
+        label="Approved documentation URLs",
+        required=False,
+        max_length=MAX_CATALOG_URLS * (MAX_URL_LENGTH + 2),
+        widget=forms.Textarea(
+            attrs={"rows": 4, "spellcheck": "false", "autocomplete": "off"}
+        ),
+        help_text=(
+            "Enter up to six exact public HTTPS pages, one per line, for initial GitHub issue fixes. "
+            "Use full paths without query strings or fragments. Clear the list to revoke approval."
         ),
     )
     validation_profile = forms.ChoiceField(
@@ -166,6 +214,23 @@ class ProjectForm(forms.ModelForm):
             return self.instance.fork_url
         return self.cleaned_data["fork_url"]
 
+    def clean_documentation_urls(self):
+        name = self.add_prefix("documentation_urls")
+        if name not in self.data:
+            return self.instance.documentation_urls
+        if hasattr(self.data, "getlist") and len(self.data.getlist(name)) != 1:
+            self.fields["documentation_urls"].withheld = True
+            raise forms.ValidationError("Submit a single documentation list.")
+        return self.cleaned_data["documentation_urls"]
+
+    def withhold_documentation_urls(self, error=None):
+        field = self.fields["documentation_urls"]
+        field.withheld = True
+        if error:
+            self.add_error("documentation_urls", error)
+        else:
+            field.help_text = "The saved URLs are unavailable. Enter approved public URLs or clear the field."
+
     def withhold_fork_url(self, error=None):
         field = self.fields["fork_url"]
         field.withheld = True
@@ -198,6 +263,7 @@ class ProjectForm(forms.ModelForm):
             "credential",
             "validation_profile",
             "max_open_prs",
+            "documentation_urls",
             "permitted_author_ids",
             "backfill_issues",
         ]

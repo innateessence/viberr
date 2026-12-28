@@ -18,6 +18,7 @@ from runner_control.plan_presentation import (
     queued_profile_gate_reports,
 )
 from runner_control.publication_services import outstanding_project_counts
+from runner_control.shared_selection import DocumentationCatalogChecks
 from runner_control.task_routes import route, workflow_stages
 from viberr_runner.finding_metadata import CREDENTIAL, SOURCE_CREDENTIAL, UNSAFE_DISPLAY
 
@@ -90,7 +91,7 @@ def stale_reset_snapshot(project):
     }
 
 
-def project_setup_reason(item, workflow, access):
+def project_setup_reason(item, workflow, access, documentation=None):
     project = item.project
     if workflow == "native":
         if project.analyze_project and not project.fix_issues:
@@ -104,7 +105,7 @@ def project_setup_reason(item, workflow, access):
         ):
             return "Pull request repairs require GitHub pull request publication."
     if item.project_id in access[workflow]:
-        return ""
+        return documentation.wait_reason(item, workflow) if documentation else ""
     if project.mode == ProjectMode.OBSERVE:
         return "Project is in Observe mode."
     if item.project_id not in access["approved"]:
@@ -145,7 +146,9 @@ def _issue_state(item, facts):
     return state, reason
 
 
-def queue_readiness_rows(items, access, followup_configurations):
+def queue_readiness_rows(
+    items, access, followup_configurations, *, include_documentation_setup=True
+):
     queued = [item for item in items if item.status == QueueItem.Status.QUEUED]
     facts = ClaimFacts(queued)
     outstanding = outstanding_project_counts(
@@ -159,6 +162,9 @@ def queue_readiness_rows(items, access, followup_configurations):
         repository: owned_review_pulls(repository, numbers)
         for repository, numbers in review_numbers.items()
     }
+    documentation = (
+        DocumentationCatalogChecks() if include_documentation_setup else None
+    )
     rows = {}
     for item in items:
         issue = readiness_issue(item)
@@ -199,7 +205,11 @@ def queue_readiness_rows(items, access, followup_configurations):
             )
             eligible = not reason
             state = "ready" if eligible else "waiting"
-        setup = project_setup_reason(item, workflow, access) if eligible else ""
+        setup = (
+            project_setup_reason(item, workflow, access, documentation)
+            if eligible
+            else ""
+        )
         if reason == ISSUE_MONITORING_DISABLED:
             setup = reason
             reason = "Project setup is required."
@@ -343,7 +353,10 @@ def matching_readiness_ids(items, readiness, access, followup_configurations):
     for item in rows:
         item.source_metadata = item.readiness_source
         item.source_snapshot = item.readiness_snapshot
-    decisions, _ = queue_readiness_rows(rows, access, followup_configurations)
+    # Project setup notices do not change the readiness state of assessed issues.
+    decisions, _ = queue_readiness_rows(
+        rows, access, followup_configurations, include_documentation_setup=False
+    )
     return [pk for pk, row in decisions.items() if row[0] == readiness]
 
 

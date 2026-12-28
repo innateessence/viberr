@@ -713,6 +713,43 @@ def configuration_revision(document):
     return hashlib.sha256(encoded).hexdigest()
 
 
+@sensitive_variables()
+def withhold_unsafe_configuration_instructions(defaults, projects):
+    from .plan_presentation import (
+        IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE,
+        WorkspaceRedaction,
+    )
+
+    redaction = WorkspaceRedaction()
+    message = IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE
+
+    def withhold(values, key):
+        if redaction.unsafe_instruction_urls(values.get(key)):
+            values[key] = ""
+            return True
+        return False
+
+    withhold(defaults, "implementation_instructions")
+    for project in projects:
+        effective = project["effective"]
+        affected = withhold(effective, "implementation_instructions")
+        factory = effective["factory"]
+        for role in factory["roles"].values():
+            affected_role = withhold(role, "instructions")
+            affected |= factory["enabled"] and affected_role
+        if affected:
+            project["native_dispatch_available"] = False
+            project["structurally_valid"] = False
+            project["access_wait_reason"] = message
+            project["errors"].append(
+                {
+                    "field": "implementation_instructions",
+                    "code": "unsafe_documentation_instructions",
+                    "message": message,
+                }
+            )
+
+
 @sensitive_variables("projects")
 def _configuration_document(
     saved,
@@ -756,6 +793,8 @@ def _configuration_document(
         )
         if not scoped or configuration["access_approved"]:
             projects.append(configuration)
+    if scoped:
+        withhold_unsafe_configuration_instructions(defaults, projects)
     exclude_unsafe_forks(projects, lock=lock_credentials)
     selected = set()
     accounts = {}
@@ -974,6 +1013,14 @@ def private_fix_errors(project):
     ]
 
 
+def without_documentation_catalog(snapshot):
+    return {
+        key: value
+        for key, value in snapshot.items()
+        if key not in {"documentation_urls", "documentation_access_version"}
+    }
+
+
 def authorize_project_access(run, document, workflow):
     from .services import RunConflict
 
@@ -1012,6 +1059,40 @@ def authorize_project_access(run, document, workflow):
         raise RunConflict(
             "Project access changed or is unavailable; confirm access and retry explicitly."
         )
+    if workflow == "native":
+        from .plan_presentation import (
+            IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE,
+            WorkspaceRedaction,
+        )
+
+        redaction = WorkspaceRedaction()
+        if redaction.unsafe_frozen_instruction_urls(run):
+            raise RunConflict(IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE)
+    if "documentation_urls" in snapshot:
+        from .plan_presentation import (
+            DOCUMENTATION_CATALOG_UNAVAILABLE,
+            documentation_catalog_is_safe,
+        )
+
+        current = run.item.project
+        if (
+            workflow != "native"
+            or snapshot.get("project_id") != current.pk
+            or snapshot.get("issue_intake_required") is not True
+            or run.item.source != "github"
+            or snapshot.get("followup")
+            or run.item.followup
+            or snapshot["documentation_urls"] != current.documentation_urls
+            or snapshot.get("documentation_access_version")
+            != current.documentation_access_version
+        ):
+            raise RunConflict(
+                "Project documentation approval changed; retry explicitly."
+            )
+        if not documentation_catalog_is_safe(
+            snapshot["documentation_urls"], redaction=redaction
+        ):
+            raise RunConflict(DOCUMENTATION_CATALOG_UNAVAILABLE)
     if route(
         project["effective"], "triage" if workflow == "triage" else stage
     ) != route(snapshot["effective"], "implementation"):
