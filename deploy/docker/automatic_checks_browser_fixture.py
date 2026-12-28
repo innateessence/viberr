@@ -148,6 +148,106 @@ def add_missing_inputs(project, identity):
     )
 
 
+def add_visual_review(project, identity):
+    from django.utils import timezone
+    from runner_control.factory_models import FactoryArtifact
+    from runner_control.models import ContextSnapshot, PlanVersion, Run, RunEvidence
+    from viberr_runner.factory_contract import artifact_document
+    from viberr_runner.native_contract import digest
+    from work_queue.models import QueueItem
+
+    finished = timezone.now()
+    item = QueueItem.objects.create(
+        project=project,
+        title="Review the native screen",
+        status=QueueItem.Status.FAILED,
+        finished_at=finished,
+    )
+    context_id, plan_id = uuid4(), uuid4()
+    snapshot = {
+        "execution_kind": "native",
+        "fix_intent": "private",
+        "execution_policy": {"validation_profile": project.validation_profile},
+    }
+    run = Run.objects.create(
+        runner=identity,
+        item=item,
+        state=Run.State.COMPLETED,
+        stage=Run.Stage.FINISHED,
+        finished_at=finished,
+        result_status=QueueItem.Status.FAILED,
+        native_outcome="failed",
+        error_summary=(
+            "Required review blocked: The captured window does not render the Watch preferences screen."
+        ),
+        configuration_snapshot=snapshot,
+        context_reference=str(context_id),
+        plan_reference=str(plan_id),
+    )
+    context_document = {"execution_kind": "native"}
+    context = ContextSnapshot.objects.create(
+        id=context_id,
+        run=run,
+        operation_id=uuid4(),
+        sequence=1,
+        digest=digest(context_document),
+        document=context_document,
+        inspected_base_commit="1" * 40,
+        resolved_base_branch="main",
+        discussion_digest="2" * 64,
+    )
+    specification_document = {"scope": "Verify the Watch preferences screen."}
+    plan = PlanVersion.objects.create(
+        id=plan_id,
+        run=run,
+        context=context,
+        operation_id=uuid4(),
+        version=1,
+        document=specification_document,
+        digest=digest(specification_document),
+    )
+    source_digest = "3" * 64
+    workspace = {
+        "tree_sha": "4" * 40,
+        "base_revision": context.inspected_base_commit,
+        "commit_sha": "5" * 40,
+    }
+    RunEvidence.objects.create(
+        run=run,
+        operation_id=uuid4(),
+        kind="native_workspace",
+        payload={"source_digest": source_digest, "workspace": workspace},
+    )
+    operation = uuid4()
+    visual = artifact_document(
+        run_id=str(run.pk),
+        operation_id=str(operation),
+        role="visual",
+        round=1,
+        context_id=str(context.pk),
+        context_digest=context.digest,
+        specification_id=str(plan.pk),
+        specification_digest=plan.digest,
+        source_digest=source_digest,
+        tree_sha=workspace["tree_sha"],
+        base_sha=workspace["base_revision"],
+        head_sha=workspace["commit_sha"],
+        configuration_digest=digest(snapshot),
+        payload={"native": {"operation_id": str(uuid4()), "artifact_digest": "a" * 64}},
+    )
+    FactoryArtifact.objects.create(
+        run=run,
+        context=context,
+        specification=plan,
+        operation_id=operation,
+        sequence=1,
+        round=1,
+        role="visual",
+        document=visual,
+        digest=digest(visual),
+    )
+
+
 def add_issue_assessments():
     from credentials.models import Credential
     from django.utils import timezone
@@ -547,6 +647,7 @@ def main():
             },
         )
         add_missing_inputs(project, identity)
+        add_visual_review(project, identity)
 
 
 if __name__ == "__main__":

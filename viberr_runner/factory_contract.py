@@ -8,6 +8,8 @@ from uuid import UUID
 
 from . import native_contract as native
 from .automatic import AutomaticChecksError, validate_automatic_checks
+from .browser_receipts import validate_binding, validate_worker_binding
+from .factory_routing import SURFACES, SURFACE_REVIEWERS, visual_requirements
 
 MAX_ARTIFACT_BYTES = 256 * 1024
 MAX_DEPTH = 20
@@ -15,7 +17,7 @@ MAX_ROUND = 100
 MAX_EXECUTION_TIMESTAMP = 253402300799
 REVIEWERS = {"reviewer-code", "reviewer-security", "reviewer-ux", "reviewer-ui"}
 AGENT_ROLES = {"intake", "specification", "build", "decision"} | REVIEWERS
-ROLES = AGENT_ROLES | {"checks", "routing"}
+ROLES = AGENT_ROLES | {"checks", "routing", "visual"}
 FIELDS = {
     "schema_version",
     "run_id",
@@ -251,6 +253,39 @@ def validate_payload(role, payload):
         for field in ("paths_digest", "settings_digest"):
             if field in payload:
                 sha(payload[field])
+        if "visual_requirements" in payload:
+            visual_requirements(payload)
+    elif role == "visual":
+        if not payload or set(payload) - {"web", "native"}:
+            raise FactoryContractError("Record the required candidate visual evidence.")
+        if "web" in payload:
+            record = payload["web"]
+            if not isinstance(record, dict) or set(record) != {
+                "receipt",
+                "archive_digest",
+                "report_digest",
+                "source_binding",
+                "worker_binding",
+            }:
+                raise FactoryContractError(
+                    "Record the protected browser capture receipt."
+                )
+            sha(record["archive_digest"])
+            sha(record["report_digest"])
+            native.validate_receipt(record["receipt"])
+            validate_binding(record["source_binding"])
+            validate_worker_binding(record["worker_binding"])
+        if "native" in payload:
+            record = payload["native"]
+            if not isinstance(record, dict) or set(record) != {
+                "operation_id",
+                "artifact_digest",
+            }:
+                raise FactoryContractError(
+                    "Record the protected native capture reference."
+                )
+            identifier(record["operation_id"])
+            sha(record["artifact_digest"])
     elif role == "checks":
         if "workspace_id" in payload:
             identifier(payload["workspace_id"])
@@ -291,10 +326,9 @@ def validate_payload(role, payload):
     if role in {"intake", "routing"}:
         if payload.get("risk") not in {"low", "medium", "high"}:
             raise FactoryContractError("Record a known risk level.")
-        surfaces = text_list(payload.get("surfaces"), limit=2)
-        if not set(surfaces) <= {"ui", "security"} or len(set(surfaces)) != len(
-            surfaces
-        ):
+        allowed = SURFACES if role == "intake" else SURFACE_REVIEWERS
+        surfaces = text_list(payload.get("surfaces"), limit=len(allowed))
+        if not set(surfaces) <= set(allowed) or len(set(surfaces)) != len(surfaces):
             raise FactoryContractError("Unknown or duplicate affected surface.")
 
 

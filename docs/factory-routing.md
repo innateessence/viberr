@@ -40,12 +40,21 @@ credential versions and role models. Each worker session receives only the
 credential for its role. An authority change can hold or stop the active attempt
 under its original deadline.
 
-Code review always runs. Trusted changed paths and intake surfaces add security
-or both UX/UI reviewers. Renames inspect both old and new paths; deletions retain
-their affected path. Unknown changes require every registered reviewer at high
-risk. Path rules may add reviews but cannot remove the built-in safety routes or
-protected validation paths. A prior round's requirements remain when routing a
-changed candidate under the same frozen settings.
+Code review always runs. The supervisor routes from the committed Git change and
+the accepted intake assessment. JavaScript unit tests and Kotlin logic can use
+the ordinary check and code-review path. Dependency manifests, Gradle build
+files and JavaScript build configuration also get security review.
+
+Web and native UI require both UX and UI reviewers. The supervisor inspects both
+versions of affected source files for UI markers, including Compose and native
+view imports. Renames account for the source and destination. Deletions account
+for the removed source. Accepted intake can add `web-ui`, `native-ui` or
+`security`. The older `ui` surface uses the visual requirements identified by
+the inspected change. A project can add a `web-ui` or `native-ui` rule for its
+own path conventions. Unknown changes require every reviewer at high risk and
+stop delivery until the project can establish the affected surface. A repair
+retains the prior reviewer and visual requirements and gathers fresh proof for
+its new candidate.
 
 Built-in security routes cover root and nested authentication, credential,
 security and middleware modules; trusted runner/control/app code; queue authority;
@@ -62,9 +71,34 @@ source path; the router cannot reconstruct a path the caller discarded.
 Routing records contain rule, path-inventory and factory-settings digests. The
 factory lifecycle persists them as immutable role artifacts bound to the current
 run, specification and candidate; the settings digest does not replace the full
-configuration-snapshot digest. New candidates need fresh validation and reviews.
-Missing qualified role/browser capability prevents the corresponding dispatch;
-model claims and advertised booleans do not substitute for worker-boundary proof.
+configuration-snapshot digest. The app checks the route against the saved Git
+inventory and accepted intake before reviewers can start. The decision references
+the required evidence for its candidate and round.
+
+Web visual proof uses qualified Chromium and a registered browser harness. The
+production harness captures the Viberr application's root page. Web reviewers
+check that the captured page covers the affected surface and block when it is
+irrelevant. An unsupported web project
+reports that its browser harness is missing. Native visual proof uses an
+independent Automatic `native-x11` check. The worker runs the exact committed
+Python render entrypoint with `python -I "${SOURCE}/path/to/render.py"`. It
+captures the live X11 window twice and seals a reproducible image. Use a scratch
+PNG destination and keep the project's separate JUnit evidence. The worker
+provides reviewers with the sealed pixels. Reviewers verify that the entrypoint
+renders the affected screen and reject unrelated render output. Device-specific
+behavior requires its own verification. Platforms without a supported renderer,
+including Android emulator tasks, have an explicit visual-evidence blocker.
+A mixed change requires both types of proof.
+Each UX and UI review invocation binds the exact capture references in its
+worker manifest. The app checks those references before approving dispatch.
+
+Native capture requires the worker's Linux Docker image on x86-64 or ARM64 with
+Xvfb, libX11 and Landlock ABI 3 or later. The renderer uses a separate worker
+identity, read-only source and private scratch storage. During initial intake
+for a new issue, a cached Automatic baseline can gain one native capture check
+and its committed entrypoint. The previously verified commands and inputs stay
+part of the frozen checks. Repairs and base refreshes use that accepted
+verification plan.
 
 Protected-path changes remain subject to the trusted validation-profile and
 separate qualification policy. Routing marks them for security review; it cannot

@@ -4,11 +4,24 @@ from django.db import transaction
 from credentials.redaction import redact_run_payload
 from viberr_runner import factory_contract as contract
 from viberr_runner import native_contract as native
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.factory_delivery import expected_routing
 from viberr_runner.factory_roles import validate_issue_intake
+from viberr_runner.factory_visual import (
+    VisualEvidenceError,
+    native_reference,
+    require_visual_record,
+)
 from viberr_runner.native_sessions import NativeSessionError
 
 from .factory_models import FactoryArtifact
-from .factory_native import bind_automatic_intake, intake_only
+from .factory_native import (
+    bind_automatic_intake,
+    intake_only,
+    latest_artifact,
+    require_artifact_binding,
+    required_visual_artifact,
+)
 from .plan_models import ContextSnapshot, PlanVersion
 from .plan_services import locked_run, previous_operation, require_safe_document
 from .services import RunConflict, redact_payload
@@ -26,16 +39,7 @@ def evidence(run, operation_id, kind):
     if entry is None:
         raise RunConflict("Factory artifact requires its saved native evidence.")
     try:
-        value = entry.payload
-        if kind == "native_intent" and "factory" in value.get("data", {}):
-            contract.validate_role_intent(value["data"]["factory"])
-            value = {
-                **value,
-                "data": {
-                    key: item for key, item in value["data"].items() if key != "factory"
-                },
-            }
-        native.validate_native_artifact(kind, value)
+        native.validate_native_artifact(kind, entry.payload)
     except (native.NativeContractError, contract.FactoryContractError) as exc:
         raise RunConflict(str(exc)) from None
     return entry.payload
@@ -215,7 +219,113 @@ def bind_checks(run, document):
         raise RunConflict("Factory checks differ from their saved outcome/context.")
 
 
-def bind_references(run, document):
+def bind_routing(run, document, context, workspace):
+    if (
+        run.configuration_snapshot.get("factory_review_evidence_version") != 2
+        and "factory_visual_paths" not in workspace
+        and "visual_requirements" not in document["payload"]
+    ):
+        return
+    checks = latest_artifact(run, context, "checks", round=document["round"])
+    if checks.document["payload"]["state"] != "passed":
+        raise RunConflict(
+            "Factory routing requires the current passing independent checks."
+        )
+    require_artifact_binding(
+        [checks],
+        {
+            key: document[key]
+            for key in ("specification_id", "source_digest", "tree_sha", "head_sha")
+        },
+    )
+    intake = latest_artifact(run, context, "intake").document["payload"]
+    previous = run.factory_artifacts.filter(
+        role="routing", round__lt=document["round"]
+    ).last()
+    try:
+        expected = expected_routing(
+            run.configuration_snapshot,
+            intake,
+            workspace,
+            previous.document["payload"] if previous is not None else None,
+        )
+    except DeliveryError as exc:
+        raise RunConflict(str(exc)) from None
+    if expected != document["payload"] or expected["protected_paths"]:
+        raise RunConflict(
+            "Factory routing differs from the inspected paths and accepted intake."
+        )
+
+
+def bind_visual(run, document, context):
+    routing = latest_artifact(run, context, "routing", round=document["round"])
+    checks = latest_artifact(run, context, "checks", round=document["round"])
+    require_artifact_binding(
+        [routing, checks],
+        {
+            key: document[key]
+            for key in ("specification_id", "source_digest", "tree_sha", "head_sha")
+        },
+    )
+    if (
+        checks.document["payload"]["state"] != "passed"
+        or "visual_requirements" not in routing.document["payload"]
+    ):
+        raise RunConflict("Visual evidence requires current routed independent checks.")
+    payload = document["payload"]
+    try:
+        require_visual_record(routing.document["payload"], payload, document)
+        if "native" in payload:
+            validation = evidence(
+                run, checks.document["payload"]["validation_id"], "native_validation"
+            )
+            if native_reference(validation, document) != payload["native"]:
+                raise VisualEvidenceError(
+                    "Native visual proof differs from the protected validation result."
+                )
+    except VisualEvidenceError as exc:
+        raise RunConflict(str(exc)) from None
+    if "web" in payload:
+        from viberr_executor.contracts import Limits
+        from viberr_executor.local_services import browser_profile
+
+        identity = payload["web"]["receipt"]["execution_identity"]
+        role = context.document["factory"]["profiles"].get("reviewer-ui")
+        if role is None:
+            raise RunConflict(
+                "Browser capture requires the frozen qualified visual reviewer."
+            )
+        qualification = role["qualification"]
+        image = qualification["image_digest"]
+        registered = browser_profile(
+            image, Limits.parse(role["registration"]["limits"])
+        )
+        if (
+            identity["binding_digest"] != context.document["runtime_binding_digest"]
+            or any(
+                identity[key] != qualification[key]
+                for key in ("instance_id", "worker_boot")
+            )
+            or payload["web"]["source_binding"]["browser_image"] != image
+            or payload["web"]["worker_binding"]["profile_digest"] != registered.digest
+        ):
+            raise RunConflict(
+                "Browser capture belongs to another worker boot, context or registered browser profile."
+            )
+        validation = evidence(
+            run, checks.document["payload"]["validation_id"], "native_validation"
+        )
+        if any(
+            check["receipt"]["operation_id"]
+            == payload["web"]["receipt"]["operation_id"]
+            for check in validation["checks"]
+        ):
+            raise RunConflict(
+                "Browser proof requires an independent browser-ui operation."
+            )
+
+
+def bind_references(run, document, context):
     identities = document["payload"]["artifact_ids"]
     if len(set(identities)) != len(identities):
         raise RunConflict("Decision artifact references must be unique.")
@@ -238,6 +348,25 @@ def bind_references(run, document):
         raise RunConflict(
             "Decision references must match its current specification, candidate and round."
         )
+    routing = run.factory_artifacts.filter(
+        role="routing", context=context, round=document["round"]
+    ).last()
+    if routing is not None and "visual_requirements" in routing.document["payload"]:
+        expected = {key: document[key] for key in keys}
+        visual = required_visual_artifact(
+            run, context, routing, expected, document["round"]
+        )
+        roles = {
+            "checks",
+            "routing",
+            *routing.document["payload"]["required_reviewers"],
+        }
+        if visual is not None:
+            roles.add("visual")
+        if {entry.role for entry in entries} != roles:
+            raise RunConflict(
+                "Decision must reference the complete routed review and visual evidence."
+            )
 
 
 @transaction.atomic
@@ -303,8 +432,12 @@ def save_artifact(*, runner, run_id, claim_token, operation_id, document, reason
         bind_execution(run, document, context, workspace)
     elif document["role"] == "checks":
         bind_checks(run, document)
+    elif document["role"] == "routing":
+        bind_routing(run, document, context, workspace)
+    elif document["role"] == "visual":
+        bind_visual(run, document, context)
     if document["role"] == "decision":
-        bind_references(run, document)
+        bind_references(run, document, context)
     if document["role"] == "intake":
         bind_automatic_intake(run, context, document["payload"])
     if (

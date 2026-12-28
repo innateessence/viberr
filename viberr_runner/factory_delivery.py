@@ -4,6 +4,11 @@ from .delivery import DeliveryError
 from .factory_generation import PublicationBaseChanged as PublicationBaseChanged
 from .native_contract import digest, independent_validation
 from .factory_routing import FactoryRoutingError, changed_paths, route
+from .factory_visual import (
+    native_reference,
+    require_supported_visuals,
+    require_visual_record,
+)
 
 
 def factory_enabled(snapshot):
@@ -166,6 +171,16 @@ def checked_review_chain(records, binding, criterion_ids):
         raise ValueError
     if checks["document"]["payload"]["state"] != "passed":
         raise ValueError
+    current_routing = routing["document"]["payload"]
+    required_visuals = require_supported_visuals(current_routing)
+    if required_visuals and not {"reviewer-ux", "reviewer-ui"} <= set(required):
+        raise ValueError
+    if "visual_requirements" in current_routing and required_visuals:
+        visual = current["visual"]
+        require_visual_record(current_routing, visual["document"]["payload"], binding)
+        if visual["sequence"] <= routing["sequence"]:
+            raise ValueError
+        selected.append(visual)
     mapping = build["document"]["payload"]["criteria"]
     if set(mapping) != set(criterion_ids) or len(mapping) != len(set(mapping)):
         raise ValueError
@@ -181,7 +196,9 @@ def checked_review_chain(records, binding, criterion_ids):
         coverage = payload["coverage"]
         if set(criterion_ids) != set(coverage) or len(coverage) != len(set(coverage)):
             raise ValueError
-        if reviewer["sequence"] <= routing["sequence"]:
+        if reviewer["sequence"] <= max(
+            routing["sequence"], current.get("visual", routing)["sequence"]
+        ):
             raise ValueError
         selected.append(reviewer)
     for entry in selected:
@@ -279,21 +296,46 @@ def factory_delivery_barrier(host):
     return require_review_chain(records, binding, criterion_ids)
 
 
+def expected_routing(snapshot, intake, workspace, previous):
+    if intake.get("verdict") != "accept":
+        raise DeliveryError("Factory publication requires its saved accepted intake.")
+    try:
+        paths = workspace.get("factory_paths")
+        if changed_paths(paths) != paths:
+            raise FactoryRoutingError("Factory paths must be canonical and sorted.")
+        if (
+            snapshot.get("factory_review_evidence_version") == 2
+            and "factory_visual_paths" not in workspace
+        ):
+            raise FactoryRoutingError(
+                "Factory routing lacks its inspected visual path inventory."
+            )
+        return route(
+            snapshot["effective"]["factory"],
+            intake,
+            paths,
+            previous=previous,
+            visual_paths=workspace.get("factory_visual_paths"),
+            legacy="factory_visual_paths" not in workspace,
+        )
+    except FactoryRoutingError as exc:
+        raise DeliveryError(str(exc)) from None
+
+
 def validate_routing(snapshot, records, round_number, context_id, evidence):
-    intakes = [
-        entry["document"]
+    intakes = {
+        entry["document"]["context_id"]: entry["document"]["payload"]
         for entry in records
         if entry["document"]["role"] == "intake"
-        and entry["document"].get("context_id") == context_id
-    ]
-    if not intakes or intakes[-1]["payload"].get("verdict") != "accept":
-        raise DeliveryError("Factory publication requires its saved accepted intake.")
+    }
     previous = None
+    previous_context = None
+    found_current = False
     routes = [
         entry["document"] for entry in records if entry["document"]["role"] == "routing"
     ]
     for document in routes:
-        if document["round"] > round_number or document["context_id"] != context_id:
+        if document["round"] > round_number:
             continue
         attestations = [
             entry["payload"]
@@ -313,24 +355,27 @@ def validate_routing(snapshot, records, round_number, context_id, evidence):
             raise DeliveryError(
                 "Factory routing lacks its attested changed-path inventory."
             )
-        try:
-            paths = attestations[-1]["factory_paths"]
-            if changed_paths(paths) != paths:
-                raise FactoryRoutingError("Factory paths must be canonical and sorted.")
-            expected = route(
-                snapshot["effective"]["factory"],
-                intakes[-1]["payload"],
-                paths,
-                previous=previous,
-            )
-        except FactoryRoutingError as exc:
-            raise DeliveryError(str(exc)) from None
+        expected = expected_routing(
+            snapshot,
+            intakes.get(document["context_id"], {}),
+            attestations[-1],
+            (
+                previous
+                if previous_context == document["context_id"]
+                or "factory_visual_paths" in attestations[-1]
+                else None
+            ),
+        )
         if expected != document["payload"] or expected["protected_paths"]:
             raise DeliveryError(
                 "Factory routing differs from its trusted configuration and inspected paths."
             )
         previous = expected
-    if previous is None:
+        previous_context = document["context_id"]
+        found_current |= (
+            document["context_id"] == context_id and document["round"] == round_number
+        )
+    if not found_current:
         raise DeliveryError("Factory publication requires its current trusted routing.")
 
 
@@ -423,4 +468,22 @@ def checked_factory_workspace(
         raise DeliveryError(
             "Factory checks lack their current independent validation receipt."
         )
+    visual = next(
+        (
+            entry["document"]["payload"]
+            for entry in records
+            if entry["document"]["role"] == "visual"
+            and entry["document"]["round"] == result["round"]
+            and entry["document"]["context_id"] == context["id"]
+        ),
+        {},
+    )
+    if "native" in visual:
+        try:
+            if visual["native"] != native_reference(receipts[-1]["payload"], binding):
+                raise ValueError(
+                    "Native visual proof differs from the protected validation result."
+                )
+        except ValueError as exc:
+            raise DeliveryError(str(exc)) from None
     return result

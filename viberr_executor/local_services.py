@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta, timezone
 import json
-import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -14,11 +13,12 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
-from .artifacts import extract, pack, snapshot, unpack
+from .artifacts import extract, pack, snapshot, source_tree
 from .contracts import (
     PhaseEvidenceRejected,
     Profile,
     Rejected,
+    VISUAL_REVIEW_PROFILES,
     canonical,
     digest,
     identifier,
@@ -41,40 +41,6 @@ ARGV = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.local_browser_task
 
 class BrowserEvidenceError(PhaseEvidenceRejected):
     pass
-
-
-def source_tree(content, object_length):
-    algorithm = "sha1" if object_length == 40 else "sha256"
-
-    def object_id(kind, body):
-        header = kind + b" " + str(len(body)).encode() + b"\0"
-        return hashlib.new(algorithm, header + body).digest()
-
-    root = {}
-    for name, (mode, data) in unpack(content).items():
-        directory = root
-        parts = name.split("/")
-        for part in parts[:-1]:
-            directory = directory.setdefault(part, {})
-        directory[parts[-1]] = (mode, data)
-
-    def tree_id(directory):
-        def order(entry):
-            name, value = entry
-            return (name + ("/" if isinstance(value, dict) else "")).encode()
-
-        entries = []
-        for name, value in sorted(directory.items(), key=order):
-            if isinstance(value, dict):
-                mode, identity = b"40000", tree_id(value)
-            else:
-                permissions, data = value
-                mode = b"100755" if permissions & 0o111 else b"100644"
-                identity = object_id(b"blob", data)
-            entries.append(mode + b" " + name.encode() + b"\0" + identity)
-        return object_id(b"tree", b"".join(entries))
-
-    return tree_id(root).hex()
 
 
 def read_report(path):
@@ -181,6 +147,13 @@ class LocalServices:
         if profile.profile_id != PROFILE_ID:
             reference = context["document"].get("browser_capture")
             if reference is not None:
+                if (
+                    profile.phase != "agent"
+                    or profile.profile_id not in VISUAL_REVIEW_PROFILES
+                ):
+                    raise Rejected(
+                        "Only registered visual reviewers may receive browser evidence."
+                    )
                 self._review_inputs(context, reference)
             return
         if self.active or service_processes():

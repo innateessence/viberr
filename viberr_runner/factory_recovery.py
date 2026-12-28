@@ -420,9 +420,24 @@ class FactoryRecovery:
                 "Factory repair requires actual failed checks."
             )
         if reason == "reviews":
+            from .factory_visual import (
+                VisualEvidenceError,
+                require_supported_visuals,
+                require_visual_record,
+            )
+
             if checks.get("state") != "passed":
                 raise ReconciliationRequired("Review repair requires passing checks.")
-            required = evidence("routing").get("required_reviewers")
+            routing = evidence("routing")
+            try:
+                visual = require_supported_visuals(routing)
+                if visual and "visual_requirements" in routing:
+                    require_visual_record(
+                        routing, evidence("visual"), expected_document
+                    )
+            except VisualEvidenceError as exc:
+                raise ReconciliationRequired(str(exc)) from None
+            required = routing.get("required_reviewers")
             reviewers = {
                 "reviewer-code",
                 "reviewer-security",

@@ -155,7 +155,9 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
         if not hasattr(self, "workspace_entry"):
             super().complete_agent()
 
-    def role_intent(self, role="intake", *, specification=None, workspace=None):
+    def role_intent(
+        self, role="intake", *, specification=None, workspace=None, visual_digest=None
+    ):
         profile = self.executor.role_profiles[role]
         manifest = {
             "schema_version": 1,
@@ -174,6 +176,8 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
             "deadline": self.deadline,
             "network_hosts": list(profile.network_hosts),
         }
+        if visual_digest is not None:
+            manifest["visual_inputs_digest"] = visual_digest
         account = {
             **selected_account(self.run),
             "model": self.configuration["roles"][role]["model"],
@@ -252,14 +256,22 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 export_digest=digest(self.changed),
                 requirements_digest=self.profile.dependency_digest,
                 factory_paths=["file.py"],
+                factory_visual_paths={},
             ),
         )
         return self.workspace_entry
 
-    def record_role(self, role, *, specification=None, workspace=None):
+    def record_role(
+        self, role, *, specification=None, workspace=None, visual_digest=None
+    ):
         intent = self.write(
             "native_intent",
-            self.role_intent(role, specification=specification, workspace=workspace),
+            self.role_intent(
+                role,
+                specification=specification,
+                workspace=workspace,
+                visual_digest=visual_digest,
+            ),
         )
         self.intent_ids.append(str(intent.operation_id))
         session = NativeSession.from_data(intent.payload["data"]["session"])
@@ -284,9 +296,14 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
         )
         return intent, result
 
-    def complete_role(self, role, payload, *, specification=None, workspace=None):
+    def complete_role(
+        self, role, payload, *, specification=None, workspace=None, visual_digest=None
+    ):
         intent, result = self.record_role(
-            role, specification=specification, workspace=workspace
+            role,
+            specification=specification,
+            workspace=workspace,
+            visual_digest=visual_digest,
         )
         if workspace:
             return self.save_candidate_artifact(
@@ -710,6 +727,7 @@ class FactoryNativeTests(FactoryNativeFixture, TestCase):
             export_digest=digest(self.original),
             requirements_digest=self.profile.dependency_digest,
             factory_paths=["file.py"],
+            factory_visual_paths={},
         )
         with self.assertRaisesMessage(RunConflict, "Only a factory builder"):
             self.write("native_workspace", document)
@@ -1345,6 +1363,155 @@ class FactoryGenerationTests(FactoryNativeFixture, TestCase):
                 "file.py": (0o644, b"new base\n"),
             }
         )
+
+    def test_owned_routing_cannot_waive_inspected_native_visual_evidence(self):
+        native_fixture.NativeProtocolMixin.complete_validation(self)
+        self.save_candidate_artifact(
+            "checks",
+            {"state": "passed", "validation_id": str(self.validation.operation_id)},
+        )
+        self.workspace_entry.payload["factory_visual_paths"] = {"native": ["file.py"]}
+        self.workspace_entry.save(update_fields=["payload"])
+        route_without_native = route(self.configuration, self.intake, ["file.py"])
+        with self.assertRaisesMessage(
+            RunConflict, "inspected paths and accepted intake"
+        ):
+            self.save_candidate_artifact("routing", route_without_native)
+        routed = route(
+            self.configuration,
+            self.intake,
+            ["file.py"],
+            visual_paths=self.workspace_entry.payload["factory_visual_paths"],
+        )
+        self.save_candidate_artifact("routing", routed)
+        with self.assertRaisesMessage(RunConflict, "visual artifact"):
+            self.write(
+                "native_intent",
+                self.role_intent(
+                    "reviewer-code",
+                    specification=self.previous_plan,
+                    workspace=self.workspace_entry,
+                ),
+            )
+        with self.assertRaisesMessage(
+            RunConflict, "Required native visual proof is missing"
+        ):
+            self.save_candidate_artifact(
+                "visual",
+                {"native": {"operation_id": str(uuid4()), "artifact_digest": "a" * 64}},
+            )
+
+    def test_web_visual_proof_binds_reviewers_to_the_registered_browser(self):
+        from viberr_executor.contracts import Limits
+        from viberr_executor.local_services import browser_profile
+        from viberr_runner.factory_visual import expected_visual_inputs
+
+        native_fixture.NativeProtocolMixin.complete_validation(self)
+        checks = self.save_candidate_artifact(
+            "checks",
+            {"state": "passed", "validation_id": str(self.validation.operation_id)},
+        )
+        self.workspace_entry.payload["factory_paths"] = ["static/screen.js"]
+        self.workspace_entry.save(update_fields=["payload"])
+        routed = route(
+            self.configuration, self.intake, ["static/screen.js"], visual_paths={}
+        )
+        routing = self.save_candidate_artifact("routing", routed)
+        role = self.context.document["factory"]["profiles"]["reviewer-ui"]
+        image = role["qualification"]["image_digest"]
+        profile = browser_profile(image, Limits.parse(role["registration"]["limits"]))
+        operation = str(uuid4())
+        receipt = contract.receipt_summary(
+            self.observed(operation, self.changed, self.changed)
+        )
+        payload = {
+            "web": {
+                "archive_digest": "a" * 64,
+                "report_digest": "b" * 64,
+                "receipt": receipt,
+                "source_binding": {
+                    "schema_version": 1,
+                    "revision": self.workspace["commit_sha"],
+                    "tree_sha": self.workspace["tree_sha"],
+                    "source_digest": self.workspace_entry.payload["source_digest"],
+                    "browser_image": image,
+                    "application_image": image,
+                },
+                "worker_binding": {
+                    **{
+                        key: receipt[key]
+                        for key in ("operation_id", "run_id", "execution_identity")
+                    },
+                    "profile_id": "browser-ui",
+                    "profile_digest": profile.digest,
+                },
+            }
+        }
+        reused = copy.deepcopy(payload)
+        validation_receipt = self.validation.payload["checks"][0]["receipt"]
+        reused["web"]["receipt"] = validation_receipt
+        reused["web"]["worker_binding"]["operation_id"] = validation_receipt[
+            "operation_id"
+        ]
+        with self.assertRaisesMessage(RunConflict, "independent browser-ui operation"):
+            self.save_candidate_artifact("visual", reused)
+        stale = copy.deepcopy(payload)
+        stale["web"]["source_binding"]["tree_sha"] = "6" * 40
+        with self.assertRaisesMessage(
+            RunConflict, "current successful candidate capture"
+        ):
+            self.save_candidate_artifact("visual", stale)
+        visual = self.save_candidate_artifact("visual", payload)
+        criteria = [entry["id"] for entry in self.specification["criteria"]]
+        for role in ("reviewer-ux", "reviewer-ui"):
+            for incorrect in (None, "f" * 64):
+                with (
+                    self.subTest(role=role, digest=incorrect),
+                    self.assertRaisesMessage(
+                        RunConflict, "exact required capture inputs"
+                    ),
+                ):
+                    self.write(
+                        "native_intent",
+                        self.role_intent(
+                            role,
+                            specification=self.previous_plan,
+                            workspace=self.workspace_entry,
+                            visual_digest=incorrect,
+                        ),
+                    )
+        with self.assertRaisesMessage(
+            contract.NativeContractError, "Only factory visual reviewer"
+        ):
+            self.role_intent(
+                "reviewer-code",
+                specification=self.previous_plan,
+                workspace=self.workspace_entry,
+                visual_digest="a" * 64,
+            )
+        reviewers = [
+            self.complete_role(
+                role,
+                {"verdict": "pass", "findings": [], "coverage": criteria},
+                specification=self.previous_plan,
+                workspace=self.workspace_entry,
+                visual_digest=expected_visual_inputs(role, payload),
+            )
+            for role in routed["required_reviewers"]
+        ]
+        decision = self.complete_role(
+            "decision",
+            {
+                "verdict": "ready",
+                "rationale": "The exact browser capture and every required review passed.",
+                "artifact_ids": [
+                    str(entry.pk) for entry in [checks, routing, visual, *reviewers]
+                ],
+            },
+            specification=self.previous_plan,
+            workspace=self.workspace_entry,
+        )
+        self.assertIn(str(visual.pk), decision.document["payload"]["artifact_ids"])
 
     def complete_validation(self):
         super().complete_validation()

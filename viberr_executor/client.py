@@ -1,4 +1,5 @@
 import base64
+from binascii import Error as Base64Error
 import ipaddress
 import json
 import os
@@ -250,6 +251,33 @@ class Client:
         if result.get("operation_id") != operation_id:
             raise ExecutorUnavailable("Browser output belongs to another operation.")
         return result["report"], content
+
+    def native_result(self, operation_id):
+        from .automatic_evidence import verify_native_png
+        from .build_plan import MAX_NATIVE_BYTES, NATIVE_EVIDENCE
+
+        identifier(operation_id)
+        result = self.request(f"/v4/native-render/{operation_id}/result")
+        self.require_current_boundary(result)
+        if result.get("operation_id") != operation_id:
+            raise ExecutorUnavailable("Native output belongs to another operation.")
+        encoded = result.pop("content", None)
+        try:
+            if (
+                not isinstance(encoded, str)
+                or len(encoded) > (MAX_NATIVE_BYTES + 2) // 3 * 4
+            ):
+                raise Rejected("Native render output exceeds its transfer bounds.")
+            content = base64.b64decode(encoded, validate=True)
+            evidence = result["evidence"]
+            if evidence["kind"] != NATIVE_EVIDENCE:
+                raise Rejected("Native render output requires a protected X11 capture.")
+            verify_native_png(content, evidence)
+        except (Base64Error, KeyError, TypeError, Rejected) as exc:
+            raise ExecutorUnavailable(
+                "Native output digest, type or size differs."
+            ) from exc
+        return result, content
 
     def status(self, operation_id: str) -> dict:
         return self.operation(operation_id, "status")

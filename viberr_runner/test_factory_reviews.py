@@ -381,6 +381,94 @@ class FactoryReviewTests(unittest.TestCase):
             else:
                 self.assertIsNone(payload["browser_capture"])
 
+    def test_kotlin_logic_and_js_unit_tests_dispatch_only_code_review(self):
+        self.factory.host.native["candidate"].update(
+            factory_paths=["lib/Codec.kt", "tests/codec.test.js"],
+            factory_visual_paths={},
+        )
+        with patch.object(FactoryBrowserCapture, "step") as browser:
+            self.assertEqual(self.loop.step(), "continue")
+        browser.assert_not_called()
+        self.assertEqual([entry[0] for entry in self.factory.calls], ["reviewer-code"])
+
+    def test_missing_native_proof_blocks_before_any_reviewer_or_browser(self):
+        self.factory.host.native["candidate"].update(
+            factory_paths=["lib/MainScreen.kt", "static/ui.js"], factory_visual_paths={}
+        )
+        with patch.object(FactoryBrowserCapture, "step") as browser:
+            with self.assertRaisesRegex(
+                FactoryReviewError, "Required native visual proof is missing"
+            ):
+                self.loop.step()
+        browser.assert_not_called()
+        self.assertEqual(self.factory.calls, [])
+
+    @unittest.skipUnless(
+        SDK_AVAILABLE, "Install native-runtime extras for candidate archives"
+    )
+    def test_native_proof_cannot_substitute_for_an_unsupported_web_capture(self):
+        from viberr_executor.artifacts import pack
+
+        self.factory.host.native["candidate"].update(
+            factory_paths=["lib/MainScreen.kt", "static/ui.js"], factory_visual_paths={}
+        )
+        source = CandidateSource(
+            self.factory.source.commit_sha,
+            self.factory.source.tree_sha,
+            pack({"static/ui.js": (0o644, b"document.body.hidden = true;")}),
+        )
+        with patch("viberr_runner.factory_reviews.native_reference") as native:
+            with patch.object(FactoryBrowserCapture, "step") as browser:
+                routing = self.loop.routing()
+                self.assertEqual(routing["visual_requirements"], ["native", "web"])
+                with self.assertRaisesRegex(ValueError, "no supported browser harness"):
+                    self.loop.capture_visual(routing, source)
+        native.assert_called_once()
+        browser.assert_not_called()
+
+    def test_native_proof_is_required_by_review_decision_and_sent_to_ui_roles(self):
+        self.factory.host.native["candidate"].update(
+            factory_paths=["lib/MainScreen.kt"], factory_visual_paths={}
+        )
+        self.factory.results.update(
+            {"reviewer-ux": reviewer(), "reviewer-ui": reviewer()}
+        )
+        self.factory.results["decision"] = self.decision
+        reference = {"operation_id": str(uuid4()), "artifact_digest": "f" * 64}
+        with patch(
+            "viberr_runner.factory_reviews.native_reference", return_value=reference
+        ):
+            with patch.object(FactoryBrowserCapture, "step") as browser:
+                self.assertEqual(self.loop.step(), "continue")
+        browser.assert_not_called()
+        self.assertEqual(
+            [payload.get("native_capture") for _, _, payload in self.factory.calls],
+            [None, reference, reference],
+        )
+        self.assertEqual(self.loop.step(), "continue")
+        self.assertIn(
+            self.factory.state["artifacts"]["visual:1"]["id"],
+            [entry["id"] for entry in self.factory.calls[-1][2]["required_artifacts"]],
+        )
+
+    def test_resumed_review_cannot_replace_its_recorded_native_capture(self):
+        self.factory.host.native["candidate"].update(
+            factory_paths=["lib/MainScreen.kt"], factory_visual_paths={}
+        )
+        self.factory.results["reviewer-code"] = None
+        first = {"operation_id": str(uuid4()), "artifact_digest": "f" * 64}
+        replacement = {**first, "artifact_digest": "5" * 64}
+        with patch(
+            "viberr_runner.factory_reviews.native_reference",
+            side_effect=[first, replacement],
+        ):
+            self.assertEqual(self.loop.step(), "running")
+            with self.assertRaisesRegex(
+                FactoryReviewError, "original candidate capture"
+            ):
+                self.loop.step()
+        self.assertEqual(len(self.factory.calls), 1)
+
     def test_decision_cannot_skip_a_required_reviewer(self):
         self.loop.step()
         self.factory.state["artifacts"].pop("reviewer-code:1")
@@ -815,6 +903,34 @@ class NativeFactoryTransitionTests(unittest.TestCase):
             self.fixture.state["native"]["candidate"]["workspace"]["commit_sha"],
         )
 
+    def test_interrupted_legacy_workspace_import_keeps_its_original_payload(self):
+        from viberr_runner.native_candidate import import_candidate
+
+        self.fixture.advance("import_candidate")
+        self.enable_factory()
+        host = self.fixture.engine()
+        host.state = self.fixture.state
+        original = host.metadata_request
+
+        def interrupt(path, data):
+            if data.get("kind") == "native_workspace":
+                raise TimeoutError("Workspace acknowledgement was interrupted.")
+            return original(path, data)
+
+        with patch.object(host, "metadata_request", side_effect=interrupt):
+            with self.assertRaises(TimeoutError):
+                import_candidate(host)
+        request = next(
+            value
+            for value in host.native["metadata"].values()
+            if value["kind"] == "native_workspace"
+        )
+        self.assertNotIn("factory_visual_paths", request["payload"])
+        with patch.object(FactoryReviewLoop, "candidate_imported"):
+            self.assertEqual(import_candidate(host), "continue")
+        self.assertTrue(request["acknowledged"])
+        self.assertNotIn("factory_visual_paths", host.native["candidate"])
+
 
 @unittest.skipUnless(
     SDK_AVAILABLE, "Install the native-runtime extra for native executor tests"
@@ -1014,6 +1130,9 @@ class NativeFactoryEngineTests(unittest.TestCase):
         self.assertEqual(self.fixture.queue.finishes[0]["outcome"], "failed")
 
     def test_actual_role_engine_imports_checks_reviews_then_decides(self):
+        self.fixture.state["run"]["run"]["configuration_snapshot"][
+            "factory_review_evidence_version"
+        ] = 2
         self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")
         self.assertEqual(
             self.roles(),

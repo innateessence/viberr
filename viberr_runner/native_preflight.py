@@ -5,6 +5,7 @@ import hashlib
 import json
 from uuid import uuid4
 
+from .automatic import automatic_project
 from .client import APIError, ConflictError
 from .delivery import DeliveryError
 from .factory_roles import BASE_ROLES
@@ -99,10 +100,15 @@ def selected_roles(project, capabilities):
             "Enabled factory requires a resolved model for each role."
         )
     selected = list(BASE_ROLES)
-    for reviewers in SURFACE_REVIEWERS.values():
+    visual_kind = "native" if automatic_project(project) else "web"
+    for surface, reviewers in SURFACE_REVIEWERS.items():
         try:
             require_route_capabilities(
-                {"required_reviewers": ["reviewer-code", *reviewers]}, capabilities
+                {
+                    "required_reviewers": ["reviewer-code", *reviewers],
+                    "visual_requirements": [visual_kind] if surface == "ui" else [],
+                },
+                capabilities,
             )
         except NativeSessionError:
             continue

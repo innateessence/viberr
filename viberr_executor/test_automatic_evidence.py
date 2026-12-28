@@ -5,16 +5,21 @@ import json
 import os
 from pathlib import Path
 import resource
+import signal
+from struct import unpack_from
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
+from zlib import decompress
 
 from .artifacts import extract, pack
 from .automatic_evidence import (
     MAX_ARTIFACT_BYTES,
+    NATIVE_ARTIFACT,
     EvidenceError,
     inspect_output,
     parse_report,
@@ -22,10 +27,13 @@ from .automatic_evidence import (
     require_absent,
     require_passing,
     validate_report,
+    verify_native_png,
 )
 from .automatic_task import AUTOMATIC_ARGV
 from .build_plan import BuildPlanError, Evidence, parse_build_plan
 from .contracts import Rejected, canonical, digest
+from .slot_processes import task_states
+from .worker import NATIVE_RENDER_UID, kill_task_group, task_pids, terminate_children
 
 
 GRADLE_JUNIT = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -46,6 +54,11 @@ SOURCE_DIGEST = "a" * 64
 LOCK = b"pinned fixture"
 JUNIT = {"kind": "junit", "path": "scratch/fresh.xml"}
 TEST_ARGV = ["${TOOLS}/fixture/test-runtime", "-I", "${TOOLS}/fixture/run_tests.py"]
+NATIVE_CHECK = {
+    "cwd": "src",
+    "argv": ["python", "-I", "${SOURCE}/src/screen.py"],
+    "evidence": [{"kind": "native-x11", "path": "scratch/screen.png"}],
+}
 
 
 def raw_plan():
@@ -125,6 +138,30 @@ class EvidenceTests(unittest.TestCase):
             raw["checks"][1]["argv"] = command
             with self.subTest(command=command), self.assertRaises(BuildPlanError):
                 parse_build_plan(raw)
+
+    def test_native_check_uses_a_fixed_read_only_source_entrypoint(self):
+        raw = raw_plan()
+        raw["checks"].append(deepcopy(NATIVE_CHECK))
+        self.assertEqual(
+            parse_build_plan(raw).checks[-1].evidence[0].kind, "native-x11"
+        )
+        for field, value in (
+            ("argv", ["${SCRATCH}/renderer"]),
+            ("argv", ["python", "-c", "print('screenshot')"]),
+            ("argv", ["python", "-I", "${SOURCE}/../screen.py"]),
+            ("evidence", [{"kind": "native-x11", "path": "source/committed.png"}]),
+            (
+                "evidence",
+                [*NATIVE_CHECK["evidence"], {"kind": "file", "path": "scratch/other"}],
+            ),
+        ):
+            with self.subTest(value=value), self.assertRaises(BuildPlanError):
+                raw["checks"][-1] = {**NATIVE_CHECK, field: value}
+                parse_build_plan(raw)
+        raw["checks"][-1] = NATIVE_CHECK
+        self.write(Evidence("native-x11", "scratch/screen.png"), b"copied frame")
+        with self.assertRaisesRegex(EvidenceError, "worker capture"):
+            inspect_output(self.root, parse_build_plan(raw).checks[-1].evidence[0])
 
     def test_junit_accepts_native_suite_names_test_mode_and_pinned_launchers(self):
         for args in (
@@ -354,6 +391,41 @@ class Checks(unittest.TestCase):
         self.assertEqual(sum([2, 3]), 5)
 """
 
+NATIVE_SCREEN = b"""
+import ctypes as c
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+assert os.getuid() == 10005
+assert 'HTTP_PROXY' not in os.environ and 'DATABASE_URL' not in os.environ
+assert not os.access(Path(os.environ["VIBERR_VALIDATION_DIR"]).parent.parent / "private", os.R_OK)
+x11 = c.CDLL('libX11.so.6')
+
+def call(name, result, *arguments):
+    fn = getattr(x11, name)
+    fn.restype, fn.argtypes = result, arguments
+    return fn
+
+p, u, i = c.c_void_p, c.c_ulong, c.c_int
+display = call('XOpenDisplay', p, c.c_char_p)(None)
+assert display
+root = call('XDefaultRootWindow', u, p)(display)
+window = call('XCreateSimpleWindow', u, p, u, i, i, c.c_uint, c.c_uint,
+              c.c_uint, u, u)(display, root, 30, 30, 580, 420, 0, 0, 0x285C90)
+call('XMapWindow', i, p, u)(display, window)
+call('XSync', i, p, i)(display, 0)
+gc = call('XDefaultGC', p, p, i)(display, 0)
+call('XSetForeground', i, p, p, u)(display, gc, 0xFFFFFF)
+title = b'Native review fixture'
+call('XDrawString', i, p, u, p, i, i, c.c_char_p, i)(display, window, gc, 40, 65, title, len(title))
+call('XSync', i, p, i)(display, 0)
+subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)
+time.sleep(30)
+"""
+
 
 @unittest.skipUnless(
     os.getuid() == 0 and os.getenv("VIBERR_TEST_AUTOMATIC_SUBPROCESS") == "1",
@@ -368,7 +440,9 @@ class AutomaticSubprocessTests(unittest.TestCase):
         extra=None,
         argv=None,
         before=(),
+        after=(),
         tool=None,
+        interrupt="",
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -396,6 +470,7 @@ class AutomaticSubprocessTests(unittest.TestCase):
             if argv:
                 raw["checks"][0]["argv"] = argv
             raw["checks"][:0] = before
+            raw["checks"].extend(after)
             tool_package = pack(
                 {
                     "test-runtime": (
@@ -425,25 +500,44 @@ class AutomaticSubprocessTests(unittest.TestCase):
             packages.mkdir()
             (packages / tool_digest).write_bytes(tool_package)
             receipt = private / "result.json"
-            process = subprocess.run(
-                [
-                    *AUTOMATIC_ARGV,
-                    str(64 * 1024 * 1024),
-                    str(receipt),
-                    digest(archive),
-                    digest(plan.read_bytes()),
-                ],
-                env={
-                    "VIBERR_PHASE": "validation",
-                    "VIBERR_VALIDATION_DIR": str(validation),
-                    "VIBERR_BUILD_PLAN": str(plan),
-                    "VIBERR_BUILD_PACKAGES": str(packages),
-                },
-                check=False,
-                timeout=15,
-            )
+            arguments = [
+                *AUTOMATIC_ARGV,
+                str(64 * 1024 * 1024),
+                str(receipt),
+                digest(archive),
+                digest(plan.read_bytes()),
+            ]
+            environment = {
+                "VIBERR_PHASE": "validation",
+                "VIBERR_VALIDATION_DIR": str(validation),
+                "VIBERR_BUILD_PLAN": str(plan),
+                "VIBERR_BUILD_PACKAGES": str(packages),
+            }
+            if interrupt:
+                with subprocess.Popen(
+                    arguments, env=environment, start_new_session=True
+                ) as process:
+                    try:
+                        if interrupt == "render":
+                            deadline = time.monotonic() + 10
+                            while not list(validation.glob("native-*/scratch/ready")):
+                                self.assertIsNone(process.poll())
+                                self.assertLess(time.monotonic(), deadline)
+                                time.sleep(0.01)
+                            self.assertTrue(task_states((NATIVE_RENDER_UID,)))
+                    finally:
+                        kill_task_group(process.pid)
+                        process.wait(timeout=10)
+                        terminate_children()
+                status = process.returncode
+            else:
+                status = subprocess.run(
+                    arguments, env=environment, check=False, timeout=30
+                ).returncode
+            capture = private / NATIVE_ARTIFACT
+            self.captured_png = capture.read_bytes() if capture.is_file() else None
             return (
-                process.returncode,
+                status,
                 json.loads(receipt.read_bytes()) if receipt.is_file() else None,
             )
 
@@ -466,6 +560,107 @@ class AutomaticSubprocessTests(unittest.TestCase):
         )
         self.assertEqual(status, 0)
         self.assertEqual(report["checks"][0]["evidence"][0]["tests"], 2)
+
+    def test_real_native_screen_is_captured_twice_from_fresh_worker_source(self):
+        status, report = self.execute(
+            extra={"src/screen.py": (0o644, NATIVE_SCREEN)}, after=(NATIVE_CHECK,)
+        )
+        self.assertEqual(status, 0, report)
+        (output,) = report["checks"][-1]["evidence"]
+        self.assertEqual(output["repetitions"], 2)
+        self.assertEqual((output["width"], output["height"]), (640, 480))
+        captured = self.captured_png
+        self.assertIsNotNone(captured)
+        verify_native_png(captured, output)
+        length, kind = unpack_from(">I4s", captured, 33)
+        self.assertEqual(kind, b"IDAT")
+        pixels = decompress(captured[41 : 41 + length])
+        offset = 40 * (640 * 3 + 1) + 1 + 40 * 3
+        self.assertEqual(pixels[offset : offset + 3], bytes.fromhex("285c90"))
+        self.assertEqual(task_pids(), [])
+
+    def test_native_png_copied_by_candidate_cannot_replace_a_visible_window(self):
+        from .native_render_task import _png
+
+        saved = _png(bytes.fromhex("285c9000") * (640 * 480))
+        status, report = self.execute(
+            extra={
+                "src/screen.py": (
+                    0o644,
+                    b"""
+import os
+from pathlib import Path
+import time
+
+(Path(os.environ["VIBERR_BUILD_DIR"]) / "screen.png").write_bytes(Path("saved.png").read_bytes())
+time.sleep(30)
+""",
+                ),
+                "src/saved.png": (0o644, saved),
+            },
+            after=(NATIVE_CHECK,),
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("no stable, visible window", report["reason"])
+        self.assertIsNone(self.captured_png)
+        self.assertEqual(task_pids(), [])
+
+    def test_native_screen_must_match_across_independent_launches(self):
+        toggled = NATIVE_SCREEN.replace(b"0x285C90)", b"os.getpid())")
+        status, report = self.execute(
+            extra={"src/screen.py": (0o644, toggled)}, after=(NATIVE_CHECK,)
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("differed between isolated runs", report["reason"])
+        self.assertIsNone(self.captured_png)
+        self.assertEqual(task_pids(), [])
+
+    def test_native_screen_cannot_read_or_write_shared_files(self):
+        with tempfile.NamedTemporaryFile() as shared:
+            shared.write(b"shared")
+            shared.flush()
+            os.fchmod(shared.fileno(), 0o666)
+            proof = (
+                f"shared = Path({shared.name!r})\n"
+                "for operation in (shared.read_bytes, lambda: shared.write_bytes(b'changed')):\n"
+                "    try:\n"
+                "        operation()\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        raise AssertionError('shared task state is reachable')\n"
+                "local = Path(os.environ['VIBERR_BUILD_DIR']) / 'local'\n"
+                "assert not local.exists()\n"
+                "local.write_text('private')\n"
+            ).encode()
+            screen = NATIVE_SCREEN.replace(b"x11 = c.CDLL", proof + b"x11 = c.CDLL")
+            status, report = self.execute(
+                extra={"src/screen.py": (0o644, screen)}, after=(NATIVE_CHECK,)
+            )
+            self.assertEqual(status, 0, report)
+            shared.seek(0)
+            self.assertEqual(shared.read(), b"shared")
+        self.assertEqual(task_pids(), [])
+
+    def test_native_interruption_reaps_candidate_and_renderer_without_a_receipt(self):
+        screen = (
+            NATIVE_SCREEN.removesuffix(b"time.sleep(30)\n")
+            + b"""
+(Path(os.environ["VIBERR_BUILD_DIR"]) / "ready").touch()
+time.sleep(30)
+"""
+        )
+        for stage in ("early", "render"):
+            with self.subTest(stage=stage):
+                status, report = self.execute(
+                    extra={"src/screen.py": (0o644, screen)},
+                    after=(NATIVE_CHECK,),
+                    interrupt=stage,
+                )
+                self.assertEqual(status, -signal.SIGKILL)
+                self.assertIsNone(report)
+                self.assertIsNone(self.captured_png)
+                self.assertEqual(task_pids(), [])
 
     def shell_step(self, script):
         files = {"check.sh": (0o755, b"#!/bin/sh\nset -eu\n" + script)}

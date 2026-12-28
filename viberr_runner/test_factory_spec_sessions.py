@@ -668,6 +668,30 @@ class FactorySpecSessionTests(unittest.TestCase):
         session = self.state["native"]["factory"]["roles"]["intake"]["session"]
         self.assertEqual(session["account"]["model"], "factory-intake-model")
 
+    def test_automatic_preflight_selects_native_visual_models_without_a_browser(self):
+        from viberr_runner.native_preflight import selected_roles
+
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        capabilities = self.executor.capabilities()
+        self.assertNotIn("factory_browser", capabilities)
+        fixed_roles = selected_roles(snapshot, capabilities)
+        self.assertNotIn("reviewer-ux", fixed_roles)
+        self.assertNotIn("reviewer-ui", fixed_roles)
+        automatic = {
+            **snapshot,
+            "execution_policy": {
+                **snapshot["execution_policy"],
+                "validation_profile": AUTOMATIC_PROFILE_ID,
+            },
+        }
+        native_roles = selected_roles(automatic, capabilities)
+        for role in ("reviewer-ux", "reviewer-ui"):
+            with self.subTest(role=role):
+                self.assertEqual(
+                    native_roles[role],
+                    snapshot["effective"]["factory"]["roles"][role]["model"],
+                )
+
     def test_intake_waits_when_a_usage_window_disappears_during_source_read(self):
         self.automated_issue()
         self.assertEqual(self.step(), "continue")

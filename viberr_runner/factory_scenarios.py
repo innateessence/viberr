@@ -9,6 +9,12 @@ import time
 
 from .bootstrap_files import private_json
 from .factory_contract import repair_limit
+from .factory_visual import (
+    expected_visual_inputs,
+    native_reference,
+    require_supported_visuals,
+    require_visual_record,
+)
 from .native_contract import (
     canonical,
     digest,
@@ -606,6 +612,14 @@ class History:
                 "Scenario dispatch extended the frozen overall deadline.",
             )
             role = intent["data"].get("factory", {}).get("role")
+            visual = self.rounds.get(intent["attempt"] + 1, {}).get("visual")
+            require(
+                session["manifest"].get("visual_inputs_digest")
+                == expected_visual_inputs(
+                    role, visual["document"]["payload"] if visual else None
+                ),
+                "Scenario visual reviewer did not receive the exact required capture inputs.",
+            )
             expected_account = {**self.context["document"]["account"]}
             if role:
                 expected_account["model"] = self.run["configuration_snapshot"][
@@ -681,7 +695,11 @@ class History:
             all(checks["document"][key] == build["document"][key] for key in BINDING),
             "Failed checks inspected another candidate.",
         )
-        reference = checks["document"]["payload"]["validation_id"]
+        reference = checks["document"]["payload"].get("validation_id")
+        need(
+            reference is not None,
+            "Scenario repair lacks an actual worker validation result.",
+        )
         validations = [
             entry
             for entry in self.facts.get("native_validation", [])
@@ -755,13 +773,53 @@ class History:
             )
         except DeliveryError as error:
             raise ValueError(str(error)) from None
-        required = roles["routing"]["document"]["payload"]["required_reviewers"]
+        routing = roles["routing"]["document"]["payload"]
+        required = routing["required_reviewers"]
         require(
             validation["state"] == "passed",
             "Review repair requires passing protected checks.",
         )
+        visual_requirements = require_supported_visuals(routing)
+        visual_required = visual_requirements and "visual_requirements" in routing
+        if visual_required:
+            need(
+                "visual" in roles, "Scenario review repair lacks required visual proof."
+            )
         need(set(required) <= set(roles), "Scenario lacks completed required reviews.")
         reviews = [roles[role] for role in required]
+        if visual_required:
+            from .factory_acceptance import authenticate_browser_capture
+
+            visual = roles["visual"]
+            current = visual["document"]
+            require(
+                all(current[key] == document[key] for key in BINDING)
+                and checks["sequence"]
+                < roles["routing"]["sequence"]
+                < visual["sequence"]
+                and all(visual["sequence"] < review["sequence"] for review in reviews),
+                "Scenario visual evidence differs from the candidate or review dispatch order.",
+            )
+            proof = current["payload"]
+            require_visual_record(routing, proof, document)
+            if "native" in proof:
+                require(
+                    proof["native"]
+                    == native_reference(validation, document, client=self.worker),
+                    "Scenario native render differs from the proof used during review.",
+                )
+            if "web" in proof:
+                web = proof["web"]
+                receipt = receipt_summary(
+                    self.worker.status(web["worker_binding"]["operation_id"])
+                )
+                authenticate_browser_capture(
+                    self.worker,
+                    receipt,
+                    web["source_binding"],
+                    web["worker_binding"],
+                    saved=web,
+                )
         for review in reviews:
             require(
                 all(review["document"][key] == document[key] for key in BINDING),
@@ -1210,6 +1268,8 @@ def verify_case(name, history, *, queue, github, records, operation_id):
             history.run["configuration_snapshot"]["effective"]["factory"],
             intake,
             source["factory_paths"],
+            visual_paths=source.get("factory_visual_paths"),
+            legacy="factory_visual_paths" not in source,
         )
         require(
             not routing["protected_paths"],

@@ -65,11 +65,18 @@ def import_candidate(host):
     }
     additional_facts = {}
     if host.factory_enabled:
-        from .factory_reviews import collect_factory_paths
+        from .factory_reviews import collect_factory_paths, collect_visual_paths
 
         additional_facts["factory_paths"] = collect_factory_paths(
             workspace.checkout, identity["base_revision"], source.commit_sha
         )
+        if host.snapshot.get("factory_review_evidence_version") == 2:
+            additional_facts["factory_visual_paths"] = collect_visual_paths(
+                workspace.checkout,
+                identity["base_revision"],
+                source,
+                additional_facts["factory_paths"],
+            )
     if host.selected_profile.is_automatic and not followup:
         from .automatic import (
             AutomaticChecksError,
@@ -348,6 +355,8 @@ def validate_candidate(host):
             return "continue"
         data["evidence"] = observed["validation"]
         if selected.is_automatic:
+            if host.factory_enabled:
+                data["automatic_result"] = payload
             host.remember_automatic_baseline()
     if observed["state"] == "waiting":
         from .automatic import AutomaticChecksError

@@ -13,12 +13,19 @@ import stat
 import threading
 import time
 
-from .artifacts import unpack
-from .automatic_evidence import MAX_REPORT_BYTES, parse_report, require_plan_report
+from .artifacts import source_tree, unpack
+from .automatic_evidence import (
+    MAX_REPORT_BYTES,
+    NATIVE_ARTIFACT,
+    native_output,
+    parse_report,
+    require_plan_report,
+    verify_native_png,
+)
 from .automatic_task import AUTOMATIC_EXITS
 from .build_cache import BuildCache, cache_key
 from .build_downloads import SETUP_WAIT_REASONS
-from .build_plan import validate_locks
+from .build_plan import MAX_NATIVE_BYTES, NATIVE_EVIDENCE, validate_locks
 from .client import Client
 from .compact_profiles import (
     REQUIRED_BOUNDARY_CHECKS,
@@ -31,10 +38,12 @@ from .contracts import (
     Conflict,
     Manifest,
     Rejected,
+    VISUAL_REVIEW_PROFILES,
     canonical,
     digest,
     identifier,
     sha256,
+    visual_inputs_digest,
 )
 from .control_token import read_control_token
 from .dependency_gateway import DependencyGateway
@@ -42,6 +51,7 @@ from .dynamic_build import (
     SETUP_ARGV,
     SETUP_PROFILE_ID,
     VALIDATION_ARGV,
+    VALIDATION_PROFILE_ID,
     WAITING_EXITS,
     BuildWaiting,
     check_context,
@@ -68,10 +78,11 @@ from .validation_profile import (
     uses_validation_copy,
 )
 from .worker_resources import ceilings_match, worker_limits
+from .worker import NATIVE_APP_UID, NATIVE_RENDER_UID
 
 
 MAX_BROWSER = 16 * 1024 * 1024
-TASK_UIDS = (1000, 10003)
+TASK_UIDS = (1000, 10003, NATIVE_RENDER_UID, NATIVE_APP_UID)
 
 
 class CompactWorkerRuntime(SlotRuntime):
@@ -187,9 +198,11 @@ class CompactWorkerRuntime(SlotRuntime):
         }
 
     def context(self, record):
-        document = json.loads(
-            (self.artifacts / record["manifest"]["context_digest"]).read_bytes()
-        )
+        checksum = record["manifest"]["context_digest"]
+        content = (self.artifacts / checksum).read_bytes()
+        if digest(content) != checksum:
+            raise Rejected("Worker context bytes differ from the prepared manifest.")
+        document = json.loads(content)
         if not isinstance(document, dict):
             raise Rejected("Worker context must be an object.")
         return document
@@ -225,6 +238,7 @@ class CompactWorkerRuntime(SlotRuntime):
                 ):
                     raise Rejected("Factory role differs from its registered profile.")
                 workflow = private_workflow(document, role)
+                self.check_visual_inputs(data, profile, document)
                 if workflow == "triage" and (
                     not isinstance(document.get("adapter"), str)
                     or document["adapter"] not in TRIAGE_PROVIDERS
@@ -241,16 +255,47 @@ class CompactWorkerRuntime(SlotRuntime):
                         ) from None
             return super().prepare(data)
 
+    @staticmethod
+    def check_visual_inputs(manifest, profile, document):
+        selected = visual_inputs_digest(document)
+        expected = manifest.get("visual_inputs_digest")
+        if selected is not None and (
+            profile.phase != "agent" or profile.profile_id not in VISUAL_REVIEW_PROFILES
+        ):
+            raise Rejected(
+                "Only registered visual reviewers may receive visual evidence."
+            )
+        if expected is not None and selected != expected:
+            raise Rejected(
+                "Visual evidence references differ from the authorized job manifest."
+            )
+        if expected is None and "native_capture" in document:
+            raise Rejected(
+                "Native visual evidence requires authorized job manifest references."
+            )
+
     def operation_metadata(self, manifest, profile):
         if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
             return super().operation_metadata(manifest, profile)
         document = self.context({"manifest": manifest.data()})
         identity = self.execution_identity()
         plan, plan_digest = check_context(document, profile, identity["binding_digest"])
-        validate_locks(
-            plan, unpack((self.artifacts / manifest.source_digest).read_bytes())
-        )
+        source = (self.artifacts / manifest.source_digest).read_bytes()
+        validate_locks(plan, unpack(source))
         native_binding = document.get("native_binding")
+        if any(
+            entry.kind == NATIVE_EVIDENCE
+            for check in plan.checks
+            for entry in check.evidence
+        ):
+            if (
+                native_binding is None
+                or source_tree(source, len(native_binding["tree_sha"]))
+                != native_binding["tree_sha"]
+            ):
+                raise Rejected(
+                    "Native X11 validation requires the exact committed Git tree."
+                )
         metadata = {"build_plan_digest": plan_digest, "build_hosts": plan_hosts(plan)}
         if plan.version == 2:
             metadata.update(build_plan_version=2, native_build_binding=native_binding)
@@ -581,6 +626,20 @@ class CompactWorkerRuntime(SlotRuntime):
 
     def task_environment(self, operation_id, profile, environment):
         environment = dict(environment)
+        record = self.record(operation_id)
+        document = self.context(record)
+        self.check_visual_inputs(record["manifest"], profile, document)
+        if "browser_capture" in document and self.services is None:
+            raise Rejected("The registered browser evidence mount is unavailable.")
+        visual_mounts = (
+            {kind + "_capture": self.inputs / kind for kind in ("browser", "native")}
+            if profile.phase == "agent"
+            else {}
+        )
+        if any(path.exists() or path.is_symlink() for path in visual_mounts.values()):
+            raise Rejected(
+                "Visual input mounts already exist before reviewer preparation."
+            )
         if profile.profile_id.startswith("factory-"):
             role = profile.profile_id.removeprefix("factory-")
             if role not in ROLES:
@@ -594,18 +653,33 @@ class CompactWorkerRuntime(SlotRuntime):
             )
         if profile.argv in {SETUP_ARGV, VALIDATION_ARGV}:
             self.prepare_build_environment(operation_id, profile, environment)
+        if "native_capture" in document:
+            self.native_review_inputs(record, document["native_capture"])
         if self.services is not None:
-            record = self.record(operation_id)
             self.services.before_phase(
                 operation_id,
                 profile,
                 {
-                    "document": self.context(record),
+                    "document": document,
                     "environment": environment,
                     "manifest": record["manifest"],
                     "execution_identity": self.execution_identity(),
                 },
             )
+        for name, target in visual_mounts.items():
+            if name in document:
+                if (
+                    target.is_symlink()
+                    or not target.is_dir()
+                    or stat.S_IMODE(target.stat().st_mode) != 0o555
+                ):
+                    raise Rejected(
+                        "An authorized visual input could not be mounted read-only."
+                    )
+            elif target.exists() or target.is_symlink():
+                raise Rejected(
+                    "A visual input mount lacks an authorized capture reference."
+                )
         return environment
 
     def prepare_build_environment(self, operation_id, profile, environment):
@@ -663,10 +737,9 @@ class CompactWorkerRuntime(SlotRuntime):
         report = parse_report(
             json.loads(content), source_digest=source_digest, plan_digest=plan_digest
         )
+        context = self.context(record)
         plan, bound_digest = check_context(
-            self.context(record),
-            profile,
-            record["execution_identity"]["binding_digest"],
+            context, profile, record["execution_identity"]["binding_digest"]
         )
         require_plan_report(report, plan)
         if (
@@ -676,6 +749,15 @@ class CompactWorkerRuntime(SlotRuntime):
             raise Rejected(
                 "Automatic validation receipt differs from the protected operation."
             )
+        output = native_output(report)
+        if output is not None and report["state"] == "passed":
+            binding = context.get("native_binding")
+            if binding is None or binding != record.get("native_build_binding"):
+                raise Rejected(
+                    "Native render source differs from its prepared Git binding."
+                )
+            self.read_native_png(operation_id, output)
+            result["native_render_binding"] = binding
         result["automatic_checks"] = report
 
     def complete_phase(self, operation_id, profile, record, result):
@@ -722,6 +804,15 @@ class CompactWorkerRuntime(SlotRuntime):
             result["ended_at"] = time.time()
             result["timed_out"] = result["timed_out"] or result["ended_at"] >= deadline
             report = result.get("automatic_checks", {})
+            if (
+                report.get("state") != "passed"
+                or result["timed_out"]
+                or result["canceled"]
+                or result.get("export_error")
+                or not result["terminated"]
+            ):
+                (path / NATIVE_ARTIFACT).unlink(missing_ok=True)
+                (path / NATIVE_ARTIFACT).with_suffix(".pending").unlink(missing_ok=True)
             if result["timed_out"]:
                 result.pop("automatic_checks", None)
             elif report.get("state") == "passed" and (
@@ -867,6 +958,117 @@ class CompactWorkerRuntime(SlotRuntime):
             "content": base64.b64encode(content).decode(),
         }
 
+    def read_native_png(self, operation_id, output):
+        path = self.path(operation_id) / NATIVE_ARTIFACT
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise Rejected("Native render output is not private worker evidence.")
+            content = stream.read(MAX_NATIVE_BYTES + 1)
+        verify_native_png(content, output)
+        return content
+
+    def native_capture(self, operation_id):
+        from .retention import require_available
+
+        record = self.record(identifier(operation_id))
+        require_available(record, "source")
+        manifest = record.get("manifest", {})
+        result = record.get("result", {})
+        identity = self.execution_identity()
+        binding = result.get("native_render_binding")
+        if (
+            manifest.get("phase") != "validation"
+            or manifest.get("profile_id") != VALIDATION_PROFILE_ID
+            or manifest.get("operation_id") != operation_id
+            or record.get("build_plan_version") != 2
+            or not binding
+            or binding != record.get("native_build_binding")
+            or record.get("state") != "exited"
+            or record.get("descendants_terminated") is not True
+            or result.get("exit_code") != 0
+            or result.get("terminated") is not True
+            or result.get("timed_out") is not False
+            or result.get("canceled") is not False
+            or result.get("log_truncated") is not False
+            or result.get("error")
+            or result.get("export_error")
+            or result.get("run_id") != manifest.get("run_id")
+            or result.get("operation_id") != operation_id
+            or result.get("execution_identity") != identity
+            or record.get("execution_identity") != identity
+            or record.get("receipt_digest") != self.receipt_digest(record)
+        ):
+            raise Conflict(
+                "Native render output requires a successful sealed validation on this worker boot."
+            )
+        source_digest = manifest["source_digest"]
+        plan_digest = record["build_plan_digest"]
+        report = parse_report(
+            result.get("automatic_checks"),
+            source_digest=source_digest,
+            plan_digest=plan_digest,
+        )
+        artifact = result.get("artifact", {})
+        if (
+            report["state"] != "passed"
+            or artifact.get("source_digest") != source_digest
+            or artifact.get("result_digest") != source_digest
+        ):
+            raise Conflict("Native render output lacks a verified exact-source export.")
+        output = native_output(report)
+        if output is None:
+            raise Conflict("Validation has no protected native X11 capture.")
+        try:
+            content = self.read_native_png(operation_id, output)
+        except OSError:
+            raise Conflict("Protected native render PNG is unavailable.") from None
+        return {
+            "operation_id": operation_id,
+            "run_id": manifest["run_id"],
+            "source_digest": source_digest,
+            "commit_sha": binding["commit_sha"],
+            "tree_sha": binding["tree_sha"],
+            "execution_identity": identity,
+            "evidence": output,
+            "receipt_digest": record["receipt_digest"],
+            "result_digest": digest(canonical(result)),
+        }, content
+
+    def native_result(self, operation_id):
+        with self.lock:
+            report, content = self.native_capture(operation_id)
+        return {**report, "content": base64.b64encode(content).decode()}
+
+    def native_review_inputs(self, record, reference):
+        if not isinstance(reference, dict) or set(reference) != {
+            "operation_id",
+            "artifact_digest",
+        }:
+            raise Rejected("Select one protected native render for visual review.")
+        with self.lock:
+            report, content = self.native_capture(reference["operation_id"])
+        if (
+            report["source_digest"] != record["manifest"]["source_digest"]
+            or report["run_id"] != record["manifest"]["run_id"]
+            or report["execution_identity"] != record["execution_identity"]
+            or report["evidence"]["sha256"] != reference["artifact_digest"]
+        ):
+            raise Rejected(
+                "Native render output differs from this visual review's source or run."
+            )
+        target = self.inputs / "native"
+        target.mkdir(mode=0o755)
+        durable(target / "render.png", content, 0o444)
+        durable(target / "render.json", canonical(report), 0o444)
+        target.chmod(0o555)
+
 
 class CompactHandler(Handler):
     def route(self, data):
@@ -888,6 +1090,12 @@ class CompactHandler(Handler):
             return {"report": report, "sha256": digest(canonical(report))}
         if self.command == "GET" and not data:
             parts = self.path.split("/")
+            if (
+                len(parts) == 5
+                and parts[:3] == ["", "v4", "native-render"]
+                and parts[4] == "result"
+            ):
+                return runtime.native_result(parts[3])
             if len(parts) == 5 and parts[:3] == ["", "v4", "operations"]:
                 if parts[4] == "connection-binding":
                     return runtime.connection_binding(parts[3])

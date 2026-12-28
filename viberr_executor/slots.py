@@ -22,6 +22,7 @@ from .artifacts import (
     snapshot,
     unpack,
 )
+from .automatic_evidence import NATIVE_ARTIFACT
 from .contracts import (
     MAX_ARCHIVE,
     MAX_CONTEXT,
@@ -39,8 +40,9 @@ from .contracts import (
 from .dynamic_build import SETUP_ARGV, VALIDATION_ARGV, BuildWaiting
 from .runtime import durable
 from .secret_material import contains_secret, protection_material, redact
+from .slot_ipc_cleanup import cleanup as cleanup_task_ipc
 from .validation_profile import BUILD_ARGV, STDLIB_ARGV, uses_validation_copy
-from .worker import terminate_children
+from .worker import JOB_UIDS, kill_task_group, terminate_children
 from .worker_resources import BuildResourceSamples, MIB
 
 
@@ -117,6 +119,8 @@ class SlotRuntime:
             if record.get("state") in {"launching", "running", "stopping", "unknown"}:
                 (path / "automatic-checks.json").unlink(missing_ok=True)
                 (path / "automatic-checks.pending").unlink(missing_ok=True)
+                (path / NATIVE_ARTIFACT).unlink(missing_ok=True)
+                (path / NATIVE_ARTIFACT).with_suffix(".pending").unlink(missing_ok=True)
                 record.update(
                     state="exited",
                     descendants_terminated=True,
@@ -167,13 +171,8 @@ class SlotRuntime:
                     child.unlink()
                 else:
                     shutil.rmtree(child)
-        subprocess.run(
-            ["/usr/local/bin/python", "-I", "-m", "viberr_executor.slot_ipc_cleanup"],
-            cwd="/opt/executor",
-            env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
-            check=True,
-            timeout=10,
-        )
+        for uid in JOB_UIDS:
+            cleanup_task_ipc(uid)
         for path in (self.work, self.home):
             path.chmod(0o700)
             os.chown(path, 1000, 1000)
@@ -570,6 +569,9 @@ class SlotRuntime:
             "started_at": time.time(),
         }
         deadline = float("inf")
+        automatic = (
+            profile.argv == VALIDATION_ARGV and record.get("build_plan_version") == 2
+        )
         samples = (
             BuildResourceSamples(self.scratch)
             if profile.argv in {SETUP_ARGV, VALIDATION_ARGV}
@@ -610,10 +612,7 @@ class SlotRuntime:
                 str(directory),
                 *profile.argv,
             ]
-            if (
-                profile.argv == VALIDATION_ARGV
-                and record.get("build_plan_version") == 2
-            ):
+            if automatic:
                 from .automatic_task import AUTOMATIC_ARGV
 
                 command = [
@@ -643,7 +642,10 @@ class SlotRuntime:
                     samples.observe()
                 if self.cancel.is_set() or time.time() >= deadline:
                     result["timed_out"] = time.time() >= deadline
-                    self.process.kill()
+                    if automatic:
+                        kill_task_group(self.process.pid)
+                    else:
+                        self.process.kill()
                     result["exit_code"] = self.process.wait(timeout=10)
                     terminate_children()
                 ready, _, _ = select.select([self.process.stdout], [], [], 0.1)
@@ -719,9 +721,20 @@ class SlotRuntime:
                 result["build_resources"] = samples.data()
             try:
                 try:
-                    if self.process is not None and self.process.poll() is None:
-                        self.process.kill()
-                        result["exit_code"] = self.process.wait(timeout=10)
+                    if self.process is not None:
+                        running = self.process.poll() is None
+                        exit_code = result["exit_code"]
+                        if automatic and (
+                            running
+                            or self.cancel.is_set()
+                            or exit_code is None
+                            or exit_code < 0
+                        ):
+                            kill_task_group(self.process.pid)
+                        elif running:
+                            self.process.kill()
+                        if running:
+                            result["exit_code"] = self.process.wait(timeout=10)
                     terminate_children()
                     try:
                         self.end_phase(operation_id)
@@ -932,6 +945,7 @@ class SlotRuntime:
             if "source" in selected:
                 (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
                 (self.path(operation_id) / "dependencies.tar").unlink(missing_ok=True)
+                (self.path(operation_id) / NATIVE_ARTIFACT).unlink(missing_ok=True)
                 compact_result(record)
             if "logs" in selected:
                 (self.path(operation_id) / "logs.bin").unlink(missing_ok=True)

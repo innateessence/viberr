@@ -1369,6 +1369,14 @@ def validate_workspace_binding(run, value):
         raise RunConflict(
             "Factory candidate import requires its trusted changed-path inventory."
         )
+    if (
+        factory_enabled
+        and run.configuration_snapshot.get("factory_review_evidence_version") == 2
+        and "factory_visual_paths" not in value
+    ):
+        raise RunConflict(
+            "Factory candidate import requires its inspected visual path inventory."
+        )
     role = intent["data"].get("factory", {}).get("role")
     if (factory_enabled or role is not None) and role != "build":
         raise RunConflict("Only a factory builder may import candidate changes.")

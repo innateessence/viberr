@@ -10,6 +10,7 @@ from unittest import TestCase, skipUnless
 from .automatic import (
     AutomaticChecksError,
     MissingAutomaticVerificationInputs,
+    append_native_visual_check,
     cache_binding,
     freeze_automatic_checks,
     load_baseline,
@@ -126,6 +127,29 @@ def npm_fixture(version="1.0.0"):
     "Install the native-runtime extra for Automatic checks",
 )
 class AutomaticChecksTests(TestCase):
+    def test_native_visual_check_can_extend_only_an_unchanged_cached_baseline(self):
+        baseline = freeze_automatic_checks(
+            proposed_checks(), source({"requirements.txt": b""})
+        )
+        proposed = deepcopy(baseline)
+        proposed["inputs"].append(
+            {"path": "render.py", "sha256": "", "dependency": False}
+        )
+        proposed["checks"].append(
+            {
+                "cwd": ".",
+                "argv": ["python", "-I", "${SOURCE}/render.py"],
+                "evidence": [{"kind": "native-x11", "path": "scratch/render.png"}],
+            }
+        )
+        self.assertEqual(append_native_visual_check(baseline, proposed), proposed)
+        self.assertEqual(append_native_visual_check(baseline, None), baseline)
+        proposed["checks"][0]["argv"].append("--skip")
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "Keep the verified Automatic baseline"
+        ):
+            append_native_visual_check(baseline, proposed)
+
     def test_only_missing_nondependency_verification_inputs_get_candidate_feedback(
         self,
     ):

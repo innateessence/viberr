@@ -14,16 +14,23 @@ from zlib import error as CompressionError
 from .build_downloads import CHUNK
 from .build_plan import (
     MAX_AUTOMATIC_EVIDENCE,
+    MAX_NATIVE_BYTES,
     MIB,
+    NATIVE_EVIDENCE,
+    NATIVE_HEIGHT,
+    NATIVE_REPETITIONS,
+    NATIVE_WIDTH,
     BuildPlan,
     BuildPlanError,
     Evidence,
     check_command,
     evidence_path,
     junit_tool_path,
+    native_entrypoint,
+    native_evidence_path,
     relative_path,
 )
-from .contracts import Rejected, canonical, sha256
+from .contracts import Rejected, canonical, digest, sha256
 
 MAX_REPORT_BYTES = 24 * 1024
 MAX_TOOLS = 16
@@ -33,6 +40,10 @@ MAX_ZIP_EXPANDED_BYTES = 256 * MIB
 MAX_ZIP_ENTRIES = 4096
 MAX_CASES = 10000
 ZIP_END = Struct("<4s4H2IH")
+NATIVE_ARTIFACT = "native-render.png"
+NATIVE_PNG_HEADER = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + Struct(">II").pack(
+    NATIVE_WIDTH, NATIVE_HEIGHT
+)
 
 
 class EvidenceError(Rejected):
@@ -256,6 +267,8 @@ def _artifact_zip(stream: BinaryIO, size: int, entry: Evidence) -> None:
 
 
 def inspect_output(root: Path, entry: Evidence) -> dict[str, Any]:
+    if entry.kind == NATIVE_EVIDENCE:
+        raise EvidenceError("Native X11 proof must come from the worker capture.")
     info = inspect_path(root, entry.path)
     if info is None:
         raise EvidenceError(f"Required output was not produced. {entry.path}")
@@ -305,6 +318,28 @@ def require_passing(output: dict[str, Any]) -> None:
             raise EvidenceError(f"JUnit reported no tests executed. {output['path']}")
     if output["kind"] == "lint" and output["issues"]:
         raise EvidenceError(f"Lint reported issues. {output['path']}")
+
+
+def native_output(report: dict[str, Any]) -> dict[str, Any] | None:
+    return next(
+        (
+            output
+            for row in report["checks"]
+            for output in row["evidence"]
+            if output["kind"] == NATIVE_EVIDENCE
+        ),
+        None,
+    )
+
+
+def verify_native_png(content: bytes, output: dict[str, Any]) -> None:
+    if (
+        len(content) > MAX_NATIVE_BYTES
+        or not content.startswith(NATIVE_PNG_HEADER)
+        or len(content) != output["bytes"]
+        or digest(content) != output["sha256"]
+    ):
+        raise EvidenceError("Native render PNG differs from its protected receipt.")
 
 
 def report_for(plan: BuildPlan, source_digest: str, plan_digest: str) -> dict[str, Any]:
@@ -379,6 +414,9 @@ def _output(value: Any) -> dict[str, Any]:
             "errors",
             "issues",
             "required_entries",
+            "width",
+            "height",
+            "repetitions",
         },
     )
     kind = output["kind"]
@@ -407,6 +445,13 @@ def _output(value: Any) -> dict[str, Any]:
         if entries and len(entries) == len(set(entries)):
             return output
     if kind == "file" and not fields:
+        return output
+    if kind == NATIVE_EVIDENCE and fields == {"width", "height", "repetitions"}:
+        native_evidence_path(output["path"])
+        _integer(output["bytes"], len(NATIVE_PNG_HEADER) + 1, MAX_NATIVE_BYTES)
+        _integer(output["width"], NATIVE_WIDTH, NATIVE_WIDTH)
+        _integer(output["height"], NATIVE_HEIGHT, NATIVE_HEIGHT)
+        _integer(output["repetitions"], NATIVE_REPETITIONS, NATIVE_REPETITIONS)
         return output
     raise Rejected("Invalid automatic check receipt evidence.")
 
@@ -442,6 +487,7 @@ def parse_report(
         raise Rejected("Duplicate automatic check receipt package.")
     paths = set()
     suite = False
+    captured = False
     incomplete = False
     for value in _list(data["checks"], 32):
         row = _keys(
@@ -470,6 +516,11 @@ def parse_report(
             if output["kind"] == "junit":
                 junit_tool_path(command.argv[0])
                 suite |= output["tests"] > 0
+            if output["kind"] == NATIVE_EVIDENCE:
+                native_entrypoint(command.argv)
+                if captured or len(outputs) != 1:
+                    raise Rejected("Native X11 proof requires one dedicated check.")
+                captured = True
             if check_state == "passed":
                 require_passing(output)
     if (

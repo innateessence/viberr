@@ -172,7 +172,7 @@ def chain(allowance=100):
         },
     }
     paths = ["work_queue/models.py"]
-    payloads["routing"] = route(configuration, payloads["intake"], paths)
+    payloads["routing"] = route(configuration, payloads["intake"], paths, legacy=True)
     plan = {
         "id": identity(3),
         "context_id": identity(2),
@@ -475,6 +475,21 @@ class FactoryChainTests(unittest.TestCase):
         result = self.check()
         self.assertEqual(result["required_reviewers"], ["reviewer-code"])
         self.assertEqual(result["rounds"], 1)
+
+    def test_visual_inputs_on_a_code_reviewer_cannot_qualify(self):
+        reviewer = next(
+            entry["document"]
+            for entry in self.entries
+            if entry["role"] == "reviewer-code"
+        )
+        intent = next(
+            entry["data"]
+            for entry in self.native
+            if entry["operation_id"] == reviewer["execution"]["intent_id"]
+        )
+        intent["data"]["session"]["manifest"]["visual_inputs_digest"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "exact required capture inputs"):
+            self.check()
 
     def test_missing_reviewer_does_not_become_a_pass(self):
         self.entries = [
@@ -1268,9 +1283,25 @@ class BrowserProofTests(unittest.TestCase):
         }
 
     def verify(self):
+        archive = self.capture.archive()
         return factory.verify_browser(
             self.collected,
-            {"source_digest": self.capture.binding["source_digest"]},
+            {
+                "source_digest": self.capture.binding["source_digest"],
+                "visual_evidence": {
+                    "web": {
+                        "receipt": factory.receipt_summary(self.status),
+                        "archive_digest": getattr(
+                            self,
+                            "archive_digest",
+                            factory.hashlib.sha256(archive).hexdigest(),
+                        ),
+                        "report_digest": digest(self.capture.report),
+                        "source_binding": self.capture.binding,
+                        "worker_binding": self.capture.worker,
+                    }
+                },
+            },
             {"report": self.capture.report, "storage_root": str(self.capture.root)},
             self.client,
             self.capabilities,
@@ -1296,6 +1327,13 @@ class BrowserProofTests(unittest.TestCase):
     def test_supplied_report_cannot_replace_the_authenticated_original_export(self):
         self.client.browser_result.return_value = ({}, self.capture.archive())
         with self.assertRaisesRegex(ValueError, "authenticated original export"):
+            self.verify()
+
+    def test_browser_archive_must_match_the_evidence_used_by_the_decision(self):
+        self.archive_digest = "0" * 64
+        with self.assertRaisesRegex(
+            ValueError, "visual evidence used by the factory decision"
+        ):
             self.verify()
 
     def test_screenshot_profile_must_match_the_registered_browser_profile(self):

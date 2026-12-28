@@ -16,6 +16,8 @@ from .bootstrap_files import private_json
 from .client import APIError
 from .delivery import DeliveryError
 from .factory_contract import repair_limit
+from .factory_routing import SURFACES, visual_requirements
+from .factory_visual import expected_visual_inputs, native_reference
 from .native_contract import (
     digest,
     receipt_passed,
@@ -116,7 +118,7 @@ def scenario_document(value):
         )
         surfaces = task.get("surfaces", [])
         require(
-            isinstance(surfaces, list) and set(surfaces) <= {"ui", "security"},
+            isinstance(surfaces, list) and set(surfaces) <= SURFACES,
             "Use known acceptance surfaces.",
         )
     require(
@@ -264,6 +266,9 @@ class ReadOnlyWorker:
 
     def browser_result(self, operation_id):
         return self._client.browser_result(operation_id)
+
+    def native_result(self, operation_id):
+        return self._client.native_result(operation_id)
 
 
 def read_only_worker():
@@ -577,15 +582,28 @@ def verify_task_requirements(
         and entry["document"]["round"] == authority["round"]
     )
     surfaces = set(task.get("surfaces", []))
+    intake_surfaces = set(intakes[-1]["payload"].get("surfaces", []))
+    if "web-ui" in intake_surfaces:
+        intake_surfaces.add("ui")
+    routed_surfaces = set(routing.get("surfaces", []))
+    required_visuals = visual_requirements(routing)
+    if "web" in required_visuals:
+        routed_surfaces.add("web-ui")
+    if "native" in required_visuals:
+        routed_surfaces.add("native-ui")
     require(
-        surfaces <= set(intakes[-1]["payload"].get("surfaces", []))
-        and surfaces <= set(routing.get("surfaces", [])),
+        surfaces <= intake_surfaces and surfaces <= routed_surfaces,
         "Current intake or routing dropped a frozen acceptance surface.",
     )
+    if "ui" in surfaces:
+        require(
+            "web" in required_visuals,
+            "The frozen browser surface lacks routed web evidence.",
+        )
     required = {"reviewer-code"}
     if "security" in surfaces:
         required.add("reviewer-security")
-    if "ui" in surfaces:
+    if surfaces & {"ui", "web-ui", "native-ui"}:
         required.update({"reviewer-ux", "reviewer-ui"})
     require(
         required <= set(authority["required_reviewers"]),
@@ -658,6 +676,11 @@ def check_factory_chain(entries, native_entries, run, collected, scenario, docum
     )
     native_by_id = {str(entry["id"]): entry for entry in native_entries}
     native_operations = {entry["operation_id"]: entry for entry in native_entries}
+    visuals = {
+        (artifact["context_id"], artifact["round"]): artifact["payload"]
+        for artifact in artifacts
+        if artifact["role"] == "visual"
+    }
     agent_operations = set()
     agent_receipts = {}
     intervals = []
@@ -696,6 +719,13 @@ def check_factory_chain(entries, native_entries, run, collected, scenario, docum
             "Role execution differs from the genuine native result.",
         )
         session = intent["data"]["data"]["session"]
+        required_inputs = expected_visual_inputs(
+            document["role"], visuals.get((document["context_id"], document["round"]))
+        )
+        require(
+            session["manifest"].get("visual_inputs_digest") == required_inputs,
+            "Visual reviewer did not receive the exact required capture inputs.",
+        )
         deadline = timestamp(session["manifest"]["deadline"]).timestamp()
         require(
             0 < deadline <= task_deadline and execution["ended_at"] <= task_deadline,
@@ -856,12 +886,21 @@ def check_factory_chain(entries, native_entries, run, collected, scenario, docum
                 entry["data"]["kind"] != "merge", "Runner attempted an automatic merge."
             )
     build = [document for document in artifacts if document["role"] == "build"][-1]
+    current = {
+        document["role"]: document["payload"]
+        for document in artifacts
+        if document["round"] == authority["round"]
+        and document["context_id"] == context["id"]
+    }
     return {
         **authority,
         "rounds": max(rounds),
         "source_digest": build["source_digest"],
         "artifact_ids": [entry["id"] for entry in entries],
         "operation_ids": sorted(agent_operations),
+        "visual_requirements": visual_requirements(current["routing"]),
+        "visual_evidence": current.get("visual", {}),
+        "validation_id": current["checks"]["validation_id"],
     }
 
 
@@ -943,6 +982,107 @@ def verify_stack(report, capabilities, source_revision):
     return validate_compact_report(report, capabilities)
 
 
+def verify_automatic_receipt_binding(
+    intent_entry, entry, current_workspace, *, run, contexts
+):
+    intent = intent_entry["data"]
+    session = intent["data"]
+    validation = entry["data"]
+    workspace_id = session["workspace_id"]
+    require(
+        current_workspace is not None
+        and current_workspace["operation_id"] == workspace_id
+        and current_workspace["id"] < intent_entry["id"] < entry["id"]
+        and all(
+            session[key] == validation[key]
+            for key in ("automatic", "purpose", "provenance")
+        ),
+        "Automatic validation differs from its original dispatch or current workspace.",
+    )
+    workspace = current_workspace["data"]
+    context = contexts.get(intent["context_id"])
+    require(
+        context is not None
+        and intent["context_digest"] == context["digest"]
+        and intent["policy_digest"] == context["document"]["policy_digest"]
+        and all(
+            intent[key] == workspace[key]
+            for key in ("context_id", "context_digest", "attempt")
+        )
+        and validation["run_id"] == run["id"]
+        and validation["source_digest"] == workspace["source_digest"]
+        and validation["tree_sha"] == workspace["workspace"]["tree_sha"]
+        and validation["automatic"]["commit_sha"]
+        == workspace["workspace"]["commit_sha"]
+        and validation["automatic"]["execution_identity"]["binding_digest"]
+        == context["document"]["runtime_binding_digest"],
+        "Automatic validation belongs to another context, policy, repair attempt or committed candidate.",
+    )
+    return workspace_id
+
+
+def verify_automatic_receipt_chain(results, *, followup):
+    first_intent, first_result = results[0]
+    first = first_result["data"]
+    if followup or first["state"] != "passed":
+        require(
+            len(results) == 1
+            and first["purpose"] == ("independent" if followup else "builder"),
+            "Automatic validation has an unexpected dispatch for this workspace.",
+        )
+        return
+    require(
+        len(results) == 2 and first["purpose"] == "builder",
+        "Automatic validation requires a passing builder checkpoint followed by independent checks.",
+    )
+    second_intent, second_result = results[1]
+    second = second_result["data"]
+    builder = first_intent["data"]["data"]
+    independent = second_intent["data"]["data"]
+    builder_finished = max(check["receipt"]["ended_at"] for check in first["checks"])
+    require(
+        second["purpose"] == "independent"
+        and first_result["id"] < second_intent["id"]
+        and builder["attempt_id"] != independent["attempt_id"]
+        and all(
+            builder[key] == independent[key]
+            for key in ("automatic", "profile", "provenance")
+        )
+        and all(
+            check["receipt"]["started_at"] is None
+            or builder_finished <= check["receipt"]["started_at"]
+            for check in second["checks"]
+        ),
+        "Independent Automatic checks differ from their preceding builder checkpoint.",
+    )
+
+
+def verify_workspace_check(document, workspace_entry, *, run_id, contexts):
+    payload = document["payload"]
+    context = contexts.get(document["context_id"])
+    require(
+        workspace_entry is not None
+        and workspace_entry["operation_id"] == payload.get("workspace_id")
+        and payload["state"] == "failed"
+        and context is not None
+        and document["run_id"] == context["document"]["run_id"] == run_id,
+        "Workspace checks must record missing verification inputs from the inspected workspace.",
+    )
+    workspace = workspace_entry["data"]
+    candidate = workspace["workspace"]
+    require(
+        bool(workspace.get("missing_automatic_inputs"))
+        and workspace["context_digest"]
+        == document["context_digest"]
+        == context["digest"]
+        and workspace["source_digest"] == document["source_digest"]
+        and candidate["tree_sha"] == document["tree_sha"]
+        and candidate["commit_sha"] == document["head_sha"]
+        and candidate["base_revision"] == document["base_sha"],
+        "Workspace checks must record missing verification inputs from the inspected workspace.",
+    )
+
+
 def verify_native_receipts(entries, worker, *, run, documents, artifacts):
     from .factory_scenarios import (
         validate_validation_binding,
@@ -974,17 +1114,21 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
             "Saved termination differs from the authenticated original worker receipt.",
         )
     intents = {
-        entry["operation_id"]: entry["data"]
+        entry["operation_id"]: entry
         for entry in entries
         if entry["kind"] == "native_intent"
     }
-    for intent in intents.values():
+    automatic_intents = set()
+    for operation_id, intent_entry in intents.items():
+        intent = intent_entry["data"]
         if intent["kind"] == "agent":
             manifests = [intent["data"]["session"]["manifest"]]
         elif intent["kind"] == "validation":
             manifests = [
                 operation["manifest"] for operation in intent["data"]["operations"]
             ]
+            if "automatic" in intent["data"]:
+                automatic_intents.add(operation_id)
         else:
             continue
         for manifest in manifests:
@@ -998,6 +1142,32 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
             verify_operation_deadline(
                 manifest, receipts[manifest["operation_id"]], task_deadline
             )
+    workspaces_by_attempt = {
+        (entry["data"]["context_id"], entry["data"]["attempt"]): entry
+        for entry in entries
+        if entry["kind"] == "native_workspace"
+    }
+    checks_by_validation = {}
+    for artifact in artifacts:
+        document = artifact["document"]
+        if document["role"] != "checks":
+            continue
+        payload = document["payload"]
+        validation_id = payload.get("validation_id")
+        if validation_id is None:
+            workspace_entry = workspaces_by_attempt.get(
+                (document["context_id"], document["round"] - 1)
+            )
+            verify_workspace_check(
+                document,
+                workspace_entry,
+                run_id=run["id"],
+                contexts=documents["contexts"],
+            )
+            continue
+        checks_by_validation.setdefault(validation_id, []).append(document)
+    automatic_results = {}
+    current_workspace = None
     for entry in entries:
         if entry["kind"] == "native_agent":
             receipt = entry["data"]["receipt"]
@@ -1005,27 +1175,44 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
                 receipts.get(receipt["operation_id"]) == receipt,
                 "Native agent result lacks its authenticated original termination receipt.",
             )
+        if entry["kind"] == "native_workspace":
+            current_workspace = entry
         if entry["kind"] != "native_validation":
             continue
         validation = entry["data"]
-        intent = intents.get(validation["intent_id"])
+        intent_entry = intents.get(validation["intent_id"])
         require(
-            intent is not None and intent["kind"] == "validation",
+            intent_entry is not None and intent_entry["data"]["kind"] == "validation",
             "Validation lacks its original immutable dispatch.",
         )
+        intent = intent_entry["data"]
         validate_validation_binding(intent, validation, receipts, worker=worker)
         for operation in intent["data"]["operations"]:
             manifest = operation["manifest"]
             verify_operation_deadline(
                 manifest, receipts[manifest["operation_id"]], task_deadline
             )
-        checks = [
-            artifact["document"]
-            for artifact in artifacts
-            if artifact["document"]["role"] == "checks"
-            and artifact["document"]["payload"]["validation_id"]
-            == entry["operation_id"]
-        ]
+        checks = checks_by_validation.pop(entry["operation_id"], [])
+        if "automatic" in validation:
+            require(
+                validation["intent_id"] in automatic_intents,
+                "Automatic validation must record one result per dispatch.",
+            )
+            automatic_intents.remove(validation["intent_id"])
+            workspace_id = verify_automatic_receipt_binding(
+                intent_entry,
+                entry,
+                current_workspace,
+                run=run,
+                contexts=documents["contexts"],
+            )
+            automatic_results.setdefault(workspace_id, []).append((intent_entry, entry))
+            if validation["purpose"] == "builder" and validation["state"] == "passed":
+                require(
+                    not checks,
+                    "Passing Automatic builder checks cannot authorize a factory check.",
+                )
+                continue
         require(
             len(checks) == 1,
             "Native validation lacks its exact saved factory checks artifact.",
@@ -1034,12 +1221,36 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
         context = documents["contexts"][document["context_id"]]
         require(
             intent["context_id"] == context["id"]
-            and intent["context_digest"] == context["digest"]
+            and intent["context_digest"]
+            == context["digest"]
+            == document["context_digest"]
             and intent["policy_digest"] == context["document"]["policy_digest"]
             and intent["attempt"] == document["round"] - 1
+            and validation["run_id"] == document["run_id"] == run["id"]
             and validation["source_digest"] == document["source_digest"]
-            and validation["tree_sha"] == document["tree_sha"],
+            and validation["tree_sha"] == document["tree_sha"]
+            and validation["state"] == document["payload"]["state"]
+            and (
+                "automatic" not in validation
+                or (
+                    document["head_sha"] == validation["automatic"]["commit_sha"]
+                    and document["base_sha"]
+                    == current_workspace["data"]["workspace"]["base_revision"]
+                )
+            ),
             "Validation dispatch belongs to another context, policy, repair attempt or candidate.",
+        )
+    require(
+        not checks_by_validation,
+        "Factory checks lack their original native validation.",
+    )
+    require(
+        not automatic_intents,
+        "Automatic validation dispatch lacks its original result.",
+    )
+    for results in automatic_results.values():
+        verify_automatic_receipt_chain(
+            results, followup=run["configuration_snapshot"].get("followup")
         )
     return sorted(receipts)
 
@@ -1070,7 +1281,7 @@ def verify_checks(github, collected, scenario):
 
 
 def verify_browser(collected, chain, supplied, worker, capabilities):
-    from .browser_receipts import import_worker_capture, validate_worker_report
+    from .browser_receipts import validate_worker_report
 
     require(
         isinstance(supplied, dict) and worker is not None,
@@ -1115,24 +1326,81 @@ def verify_browser(collected, chain, supplied, worker, capabilities):
         binding.get("run_id") == collected["run_id"],
         "Browser capture belongs to another run.",
     )
-    authenticated_report, archive = worker.browser_result(binding["operation_id"])
-    require(
-        authenticated_report == report,
-        "Supplied browser report differs from the authenticated original export.",
+    authenticate_browser_capture(
+        worker,
+        receipt,
+        expected,
+        binding,
+        saved=chain.get("visual_evidence", {}).get("web"),
+        report=report,
     )
-    with tempfile.TemporaryDirectory(prefix="factory-browser-") as temporary:
-        import_worker_capture(
-            authenticated_report,
-            archive,
-            binding=expected,
-            worker_binding=binding,
-            artifact_root=Path(temporary),
-        )
     return validate_worker_report(
         report,
         binding=expected,
         worker_binding=binding,
         storage_root=Path(supplied["storage_root"]),
+    )
+
+
+def authenticate_browser_capture(
+    worker, receipt, source, binding, *, saved=None, report=None
+):
+    from .browser_receipts import import_worker_capture
+
+    authenticated_report, archive = worker.browser_result(binding["operation_id"])
+    if report is not None:
+        require(
+            authenticated_report == report,
+            "Supplied browser report differs from the authenticated original export.",
+        )
+    if saved is not None:
+        require(
+            saved["receipt"] == receipt
+            and saved["archive_digest"] == hashlib.sha256(archive).hexdigest()
+            and saved["report_digest"] == digest(authenticated_report)
+            and saved["source_binding"] == source
+            and saved["worker_binding"] == binding,
+            "Browser export differs from the visual evidence used by the factory decision or repair.",
+        )
+    with tempfile.TemporaryDirectory(prefix="factory-browser-") as temporary:
+        import_worker_capture(
+            authenticated_report,
+            archive,
+            binding=source,
+            worker_binding=binding,
+            artifact_root=Path(temporary),
+        )
+
+
+def verify_native_visual(collected, chain, entries, worker):
+    require(
+        worker is not None, "Missing authenticated worker for native visual evidence."
+    )
+    validations = [
+        entry["data"]
+        for entry in entries
+        if entry["kind"] == "native_validation"
+        and entry["operation_id"] == chain["validation_id"]
+    ]
+    require(
+        len(validations) == 1,
+        "Missing protected native validation tied to the factory decision.",
+    )
+    workspace = collected["delivery"]["workspace"]
+    saved = chain["visual_evidence"]["native"]
+    current = native_reference(
+        validations[0],
+        {
+            "run_id": collected["run_id"],
+            "source_digest": chain["source_digest"],
+            "tree_sha": workspace["tree_sha"],
+            "head_sha": workspace["commit_sha"],
+        },
+        client=worker,
+    )
+    require(
+        saved == current,
+        "Native visual export differs from the factory decision evidence.",
     )
 
 
@@ -1318,7 +1586,7 @@ def collect(
         merged = observe_human_merge(github, observed)
         checks = verify_checks(github, observed, scenario)
         frames = []
-        if "ui" in task.get("surfaces", []):
+        if "web" in chain["visual_requirements"]:
             frames = verify_browser(
                 observed,
                 chain,
@@ -1326,6 +1594,8 @@ def collect(
                 worker,
                 capabilities,
             )
+        if "native" in chain["visual_requirements"]:
+            verify_native_visual(observed, chain, entries, worker)
         record = {
             **observed,
             "factory": chain,

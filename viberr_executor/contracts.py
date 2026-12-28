@@ -5,7 +5,7 @@ import math
 import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
 from uuid import UUID
 
 MAX_ARCHIVE = 32 * 1024 * 1024
@@ -13,6 +13,7 @@ MAX_CONTEXT = 1024 * 1024
 MAX_FILES = 10000
 MAX_LOG = 1024 * 1024
 MAX_RESULT = 20 * 1024 * 1024
+VISUAL_REVIEW_PROFILES = frozenset({"factory-reviewer-ux", "factory-reviewer-ui"})
 
 
 class Rejected(ValueError):
@@ -53,6 +54,33 @@ def sha256(value: Any) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
         raise Rejected("Expected a SHA-256 digest.")
     return value
+
+
+def visual_inputs_digest(document: Mapping[str, Any]) -> str | None:
+    inputs = {}
+    for name, digest_key in (
+        ("browser_capture", "archive_digest"),
+        ("native_capture", "artifact_digest"),
+    ):
+        if name not in document:
+            continue
+        reference = document[name]
+        if not isinstance(reference, dict) or set(reference) != {
+            "operation_id",
+            digest_key,
+        }:
+            raise Rejected(
+                "Visual evidence requires an exact operation and artifact reference."
+            )
+        try:
+            identifier(reference["operation_id"])
+            sha256(reference[digest_key])
+        except ValueError:
+            raise Rejected(
+                "Visual evidence has an invalid operation ID or artifact digest."
+            ) from None
+        inputs[name] = reference
+    return digest(canonical(inputs)) if inputs else None
 
 
 def public_host(host: str) -> bool:
@@ -180,6 +208,7 @@ class Manifest:
     limits: Limits
     deadline: str
     network_hosts: tuple[str, ...]
+    visual_inputs_digest: str | None = None
 
     @classmethod
     def parse(cls, data: Any, profile: Profile) -> "Manifest":
@@ -216,7 +245,11 @@ class Manifest:
 
     @classmethod
     def _parse(cls, data: Any, profile: Profile, admitted: datetime) -> "Manifest":
-        if not isinstance(data, dict) or set(data) != set(cls.__dataclass_fields__):
+        expected = set(cls.__dataclass_fields__) - {"visual_inputs_digest"}
+        if (
+            not isinstance(data, dict)
+            or set(data) - {"visual_inputs_digest"} != expected
+        ):
             raise Rejected(
                 "Supply the complete versioned job manifest; commands and mounts are forbidden."
             )
@@ -232,6 +265,15 @@ class Manifest:
             profile.phase,
         ):
             raise Rejected("Job does not match its registered immutable profile.")
+        if "visual_inputs_digest" in data:
+            if (
+                profile.phase != "agent"
+                or profile.profile_id not in VISUAL_REVIEW_PROFILES
+            ):
+                raise Rejected(
+                    "Only registered visual reviewer jobs may bind visual inputs."
+                )
+            sha256(data["visual_inputs_digest"])
         limits = Limits.parse(data["limits"])
         if any(
             value > asdict(profile.limits)[key] for key, value in asdict(limits).items()
@@ -252,4 +294,6 @@ class Manifest:
     def data(self) -> dict:
         result = asdict(self)
         result["network_hosts"] = list(self.network_hosts)
+        if self.visual_inputs_digest is None:
+            result.pop("visual_inputs_digest")
         return result

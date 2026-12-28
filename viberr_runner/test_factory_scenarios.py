@@ -455,6 +455,7 @@ class Fixture:
                     self.run["configuration_snapshot"]["effective"]["factory"],
                     templates[0]["document"]["payload"],
                     ["work_queue/models.py"],
+                    legacy=True,
                 )
             if role == "decision":
                 document["payload"]["artifact_ids"] = [
@@ -746,9 +747,51 @@ class FactoryScenarioTests(unittest.TestCase):
         fixture = Fixture(rounds=2)
         self.assert_case_passes(fixture, "failed-check-repair")
 
+    def test_workspace_precheck_does_not_qualify_as_a_failed_worker_check(self):
+        history = Fixture(rounds=2).history()
+        history.rounds[1]["checks"]["document"]["payload"] = {
+            "workspace_id": identity(60000),
+            "state": "failed",
+        }
+        with self.assertRaisesRegex(
+            ValueError, "lacks an actual worker validation result"
+        ):
+            history.failure(1, "checks")
+
     def test_review_requested_changes_then_repair_has_positive_complete_proof(self):
         fixture = Fixture(rounds=2, failure="reviews")
         self.assert_case_passes(fixture, "review-request-repair")
+
+    def test_previous_review_round_requires_its_visual_proof_before_repair(self):
+        fixture = Fixture(rounds=2, failure="reviews")
+        history = fixture.history()
+        roles = history.rounds[1]
+        chosen = roles["routing"]["document"]
+        intake = roles["intake"]["document"]["payload"]
+        configuration = history.run["configuration_snapshot"]["effective"]["factory"]
+        workspaces = [
+            entry["data"]
+            for entry in history.facts["native_workspace"]
+            if entry["data"]["source_digest"] == chosen["source_digest"]
+        ]
+        for workspace in workspaces:
+            workspace["factory_paths"] = ["static/queue.js"]
+            workspace["factory_visual_paths"] = {}
+        chosen["payload"] = route(
+            configuration, intake, ["static/queue.js"], visual_paths={}
+        )
+        with self.assertRaisesRegex(
+            ValueError, "review repair lacks required visual proof"
+        ):
+            history.failure(1, "reviews")
+        for role in ("reviewer-ui", "reviewer-ux"):
+            roles[role] = roles["reviewer-code"]
+        roles["visual"] = {
+            "document": {**chosen, "role": "visual"},
+            "sequence": roles["reviewer-code"]["sequence"],
+        }
+        with self.assertRaisesRegex(ValueError, "review dispatch order"):
+            history.failure(1, "reviews")
 
     def test_truthful_exhaustion_has_positive_complete_proof(self):
         fixture = Fixture(rounds=2, terminal=True)

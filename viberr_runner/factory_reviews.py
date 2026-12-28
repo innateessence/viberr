@@ -10,10 +10,20 @@ from .factory_contract import FactoryContractError, criteria, validate_payload
 from .factory_routing import (
     FactoryRoutingError,
     changed_paths,
+    content_visual_kinds,
+    inspectable_visual_path,
     require_route_capabilities,
     route,
+    visual_requirements,
+)
+from .factory_visual import (
+    VisualEvidenceError,
+    native_reference,
+    require_supported_visuals,
+    require_visual_record,
 )
 from .native_contract import (
+    digest,
     independent_validation,
     receipt_summary,
     validate_execution_identity,
@@ -53,6 +63,15 @@ def collect_factory_paths(checkout, base_sha, head_sha):
         return changed_paths(fields[1::2])
     except FactoryRoutingError as exc:
         raise FactoryReviewError(str(exc)) from None
+
+
+def collect_visual_paths(checkout, base_sha, source, paths):
+    from viberr_executor.artifacts import unpack
+
+    if not any(map(inspectable_visual_path, paths)):
+        return {}
+    base = CandidateSource.from_git(checkout, base_sha)
+    return content_visual_kinds(paths, unpack(base.archive), unpack(source.archive))
 
 
 class FactoryReviewLoop:
@@ -229,9 +248,13 @@ class FactoryReviewLoop:
                 )
             records = [saved]
         elif reason == "reviews":
+            routing = self.routing()
             records = [self.require_gate(), self.artifact("routing")]
+            visual = self.saved_visual(routing)
+            if visual is not None:
+                records.append(visual)
             verdicts = []
-            for role in self.routing()["required_reviewers"]:
+            for role in routing["required_reviewers"]:
                 saved = self.artifact(role)
                 if saved is None:
                     raise FactoryReviewError(
@@ -310,10 +333,17 @@ class FactoryReviewLoop:
         saved = self.artifact("routing")
         if saved is not None:
             routing = saved["document"]["payload"]
-            require_route_capabilities(routing, self.host.executor.capabilities())
+            if "unknown" not in visual_requirements(routing):
+                require_route_capabilities(routing, self.host.executor.capabilities())
             return routing
         source = self.source()
-        paths = self.host.native["candidate"].get("factory_paths")
+        candidate = self.host.native["candidate"]
+        paths = candidate.get("factory_paths")
+        legacy = "factory_visual_paths" not in candidate
+        if legacy and self.host.snapshot.get("factory_review_evidence_version") == 2:
+            raise FactoryReviewError(
+                "Factory routing lacks its inspected visual path inventory."
+            )
         try:
             if paths != changed_paths(paths):
                 raise FactoryRoutingError("Factory path attestation must be canonical.")
@@ -330,24 +360,32 @@ class FactoryReviewLoop:
                 "Review routing requires the saved accepted intake."
             )
         configuration = self.host.snapshot["effective"]["factory"]
-        previous = None
+        previous = self.state.get("previous_routing")
         for number in range(self.round - 1, 0, -1):
             saved = self.state.get("artifacts", {}).get(f"routing:{number}")
             if saved is not None:
                 previous = saved["document"]["payload"]
                 break
         try:
-            routing = route(configuration, intake, paths, previous=previous)
+            routing = route(
+                configuration,
+                intake,
+                paths,
+                previous=previous,
+                visual_paths=candidate.get("factory_visual_paths"),
+                legacy=legacy,
+            )
         except FactoryRoutingError as exc:
             raise FactoryReviewError(str(exc)) from None
         if routing["protected_paths"]:
             raise FactoryReviewError(
                 "Candidate changes protected validation or runtime policy paths."
             )
-        require_route_capabilities(routing, self.host.executor.capabilities())
         self.factory.save_artifact(
             "routing", routing, key=self.key("routing"), source=source
         )
+        if "unknown" not in visual_requirements(routing):
+            require_route_capabilities(routing, self.host.executor.capabilities())
         return routing
 
     def require_gate(self):
@@ -413,22 +451,89 @@ class FactoryReviewLoop:
         except FactoryContractError as exc:
             raise FactoryReviewError(str(exc)) from None
 
+    def capture_visual(self, routing, source):
+        required = require_supported_visuals(routing)
+        candidate = self.artifact("routing")["document"]
+        capture = {}
+        if "native" in required:
+            capture["native"] = native_reference(
+                self.host.native["validation"].get("automatic_result"),
+                candidate,
+                client=self.host.executor,
+            )
+        if "web" in required:
+            if "visual_requirements" in routing:
+                from viberr_executor.artifacts import unpack
+
+                if "viberr_app/settings.py" not in unpack(source.archive):
+                    raise VisualEvidenceError(
+                        "Required web visual proof is unavailable because the worker has no "
+                        "supported browser harness for this project."
+                    )
+            browser = FactoryBrowserCapture(self.host, self.state).step(source)
+            if browser is None:
+                return None
+            capture["web"] = browser
+        return capture
+
+    def saved_visual(self, routing, *, capture=None, source=None):
+        required = require_supported_visuals(routing)
+        if not required or "visual_requirements" not in routing:
+            return None
+        record = self.artifact("visual")
+        if capture is not None:
+            payload = {}
+            if "web" in capture:
+                payload["web"] = {
+                    name: capture["web"][name]
+                    for name in (
+                        "receipt",
+                        "archive_digest",
+                        "report_digest",
+                        "source_binding",
+                        "worker_binding",
+                    )
+                }
+            if "native" in capture:
+                payload["native"] = capture["native"]
+            require_visual_record(
+                routing, payload, self.artifact("routing")["document"]
+            )
+            if record is None:
+                return self.factory.save_artifact(
+                    "visual", payload, key=self.key("visual"), source=source
+                )
+            if record["document"]["payload"] != payload:
+                raise VisualEvidenceError(
+                    "Current visual proof differs from the original candidate capture."
+                )
+        if record is not None:
+            require_visual_record(
+                routing, record["document"]["payload"], record["document"]
+            )
+            return record
+        raise VisualEvidenceError(
+            "Required visual proof is missing for the current candidate."
+        )
+
     def review(self):
         checks = self.require_gate()
         routing = self.routing()
         difference = self.candidate_diff()
-        browser = None
-        if any(
-            role in routing["required_reviewers"]
-            for role in ("reviewer-ux", "reviewer-ui")
-        ):
-            browser = FactoryBrowserCapture(self.host, self.state).step(self.source())
-            if browser is None:
+        source = self.source()
+        try:
+            capture = self.capture_visual(routing, source)
+            if capture is None:
                 return "running"
+            visual = self.saved_visual(routing, capture=capture, source=source)
+        except VisualEvidenceError as exc:
+            raise FactoryReviewError(str(exc)) from None
+        browser = capture.get("web")
         reviewed = []
         for role in routing["required_reviewers"]:
             saved = self.artifact(role)
             if saved is None:
+                inspect_visual = role in {"reviewer-ux", "reviewer-ui"}
                 saved = self.factory.run_role(
                     role,
                     key=self.key(role),
@@ -442,17 +547,23 @@ class FactoryReviewLoop:
                         "build": self.artifact("build"),
                         "checks": checks,
                         "routing": routing,
+                        **({"visual": visual} if visual is not None else {}),
                         "browser_capture": (
                             {
                                 name: browser[name]
                                 for name in ("operation_id", "archive_digest")
                             }
-                            if browser and role in {"reviewer-ux", "reviewer-ui"}
+                            if browser and inspect_visual
                             else None
                         ),
                         "browser_receipts": browser["receipts"] if browser else [],
+                        **(
+                            {"native_capture": capture["native"]}
+                            if inspect_visual and "native" in capture
+                            else {}
+                        ),
                     },
-                    source=self.source(),
+                    source=source,
                 )
                 if saved is None:
                     return "running"
@@ -508,6 +619,12 @@ class FactoryReviewLoop:
                 "Decision requires the current imported builder artifact."
             )
         records = [checks, self.artifact("routing")]
+        try:
+            visual = self.saved_visual(routing)
+        except VisualEvidenceError as exc:
+            raise FactoryReviewError(str(exc)) from None
+        if visual is not None:
+            records.append(visual)
         for role in routing["required_reviewers"]:
             saved = self.artifact(role)
             if saved is None or self.checked_review(saved, role)["verdict"] != "pass":
@@ -723,4 +840,8 @@ class FactoryBrowserCapture:
             "operation_id": operation,
             "archive_digest": data["archive_digest"],
             "receipts": frames,
+            "receipt": receipt,
+            "report_digest": digest(report),
+            "source_binding": binding,
+            "worker_binding": worker_binding,
         }

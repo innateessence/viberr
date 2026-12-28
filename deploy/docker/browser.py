@@ -339,6 +339,7 @@ async def check_configuration(page, name, folder, *, disposable):
     captures.extend(await capture_automatic_checks(page, name, folder))
     captures.extend(await capture_issue_assessment(page, name, folder))
     captures.extend(await capture_queue_readiness(page, name, folder))
+    captures.extend(await capture_visual_review(page, name, folder))
     return captures
 
 
@@ -543,6 +544,52 @@ async def capture_queue_readiness(page, name, folder):
     await filter_button.click()
     await expect(badge("Update argument parsing")).to_have_text("Stale")
     return captures
+
+
+async def capture_visual_review(page, name, folder):
+    title = "Review the native screen"
+    reason = "Required review blocked: The captured window does not render the Watch preferences screen."
+    history_url = BASE + "/runner/runs/"
+    await page.goto(history_url, wait_until="networkidle")
+    row = page.get_by_role("row").filter(has_text=title)
+    await expect(row.get_by_text("Failed", exact=True)).to_be_visible()
+    await expect(row.get_by_text("Private fix", exact=True)).to_be_visible()
+    await expect(row.get_by_text(reason, exact=True)).to_be_visible()
+    await expect(row.get_by_role("link", name="View pull request")).to_have_count(0)
+    attempt = row.get_by_role("link", name=title, exact=True)
+    href = await attempt.get_attribute("href")
+    assert href and href.startswith("/runner/runs/")
+    await attempt.click()
+    await expect(page).to_have_url(BASE + href)
+    await expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
+    await expect(page.get_by_role("status").filter(has_text=reason)).to_be_visible()
+    await expect(page.get_by_role("link", name="Delivered pull request")).to_have_count(
+        0
+    )
+
+    sections = page.get_by_role("navigation", name="Run sections")
+    await sections.get_by_role("link", name="Role evidence", exact=True).click()
+    await expect(page).to_have_url(BASE + href + "#role-evidence-heading")
+    evidence = page.get_by_role("region", name="Factory rounds and evidence")
+    await expect(evidence.get_by_text("Current evidence incomplete")).to_be_visible()
+    visual = evidence.locator("summary").filter(has_text="Round 1 · Visual evidence ·")
+    await visual.click()
+    artifact = visual.locator("..")
+    await artifact.get_by_text("Saved role payload", exact=True).click()
+    payload = json.loads(await artifact.locator("pre").inner_text())
+    assert set(payload) == {"native"}
+    assert set(payload["native"]) == {"operation_id", "artifact_digest"}
+    assert payload["native"]["artifact_digest"] == "a" * 64
+    await expect(artifact.locator("a, img")).to_have_count(0)
+    assert await page.evaluate(
+        "document.documentElement.scrollWidth <= window.innerWidth"
+    )
+    path = folder / f"history-visual-evidence-{name}.png"
+    await page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
+    await page.screenshot(path=str(path), full_page=True)
+    await page.get_by_role("link", name="Back to History", exact=True).click()
+    await expect(page).to_have_url(history_url)
+    return [{"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}]
 
 
 async def capture_issue_assessment(page, name, folder):

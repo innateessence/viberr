@@ -318,6 +318,11 @@ def claim_run(
             }
             snapshot["effective"] = effective
     snapshot["turn"] = "drain" if drain else "ordinary"
+    if (
+        not (triage or review or analysis)
+        and snapshot.get("effective", {}).get("factory", {}).get("enabled") is True
+    ):
+        snapshot["factory_review_evidence_version"] = 2
     snapshot["selection"] = claim_selection(
         runner,
         document["profiles"],

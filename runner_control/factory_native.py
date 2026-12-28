@@ -10,6 +10,11 @@ from viberr_runner.automatic import (
 from viberr_runner.factory_contract import repair_limit, validate_role_intent
 from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.factory_routing import factory_role_stage
+from viberr_runner.factory_visual import (
+    VisualEvidenceError,
+    expected_visual_inputs,
+    require_supported_visuals,
+)
 from viberr_runner.factory_roles import (
     retain_criteria,
     retain_requested_criteria,
@@ -220,11 +225,27 @@ def require_artifact_binding(entries, expected):
         )
 
 
+def required_visual_artifact(run, ctx, routing, expected, round):
+    payload = routing.document["payload"]
+    try:
+        required = require_supported_visuals(payload)
+    except VisualEvidenceError as exc:
+        raise RunConflict(str(exc)) from None
+    if required and "visual_requirements" in payload:
+        visual = latest_artifact(run, ctx, "visual", round=round)
+        require_artifact_binding([visual], expected)
+        return visual
+    return None
+
+
 def repair_trigger(run, ctx, expected, round):
     checks = latest_artifact(run, ctx, "checks", round=round)
     entries = [checks]
     if checks.document["payload"]["state"] == "passed":
         routing = latest_artifact(run, ctx, "routing", round=round)
+        visual = required_visual_artifact(run, ctx, routing, expected, round)
+        if visual is not None:
+            entries.append(visual)
         reviews = [
             latest_artifact(run, ctx, role, round=round)
             for role in routing.document["payload"]["required_reviewers"]
@@ -369,6 +390,7 @@ def dispatch_binding(run, value, ctx, policy):
                 "Reconcile the original factory role operation; do not replace it."
             )
     expected_source = ctx.document["source_digest"]
+    visual_inputs = None
     generation_attempt = ctx.document.get("factory_generation", {}).get("attempt", 0)
     if value["attempt"] < generation_attempt:
         raise RunConflict("Factory role precedes its current base generation.")
@@ -434,6 +456,11 @@ def dispatch_binding(run, value, ctx, policy):
             if checks.document["payload"].get("state") != "passed":
                 raise RunConflict("Review requires actual passing independent checks.")
             require_artifact_binding([routing, checks], expected_candidate)
+            visual = required_visual_artifact(
+                run, ctx, routing, expected_candidate, round
+            )
+            if visual is not None:
+                visual_inputs = expected_visual_inputs(role, visual.document["payload"])
             required = routing.document["payload"]["required_reviewers"]
             if role.startswith("reviewer-") and role not in required:
                 raise RunConflict("Factory reviewer is not in the trusted routed set.")
@@ -445,6 +472,10 @@ def dispatch_binding(run, value, ctx, policy):
                         raise RunConflict(
                             "Decision requires every current required review to pass."
                         )
+    if session.manifest.get("visual_inputs_digest") != visual_inputs:
+        raise RunConflict(
+            "Factory visual reviewer dispatch differs from the exact required capture inputs."
+        )
     if session.manifest["source_digest"] != expected_source:
         raise RunConflict("Factory role source differs from its inspected candidate.")
     ceiling = {

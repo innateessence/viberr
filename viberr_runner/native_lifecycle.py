@@ -1354,6 +1354,9 @@ class NativeLifecycle:
         if self.followup:
             return
         proposal = self.automatic_checks
+        cached = self.native["factory"].get("automatic_baseline")
+        if cached is not None and cached != proposal:
+            return
         if all(entry["sha256"] for entry in proposal["inputs"]):
             save_baseline(
                 self.journal.directory,

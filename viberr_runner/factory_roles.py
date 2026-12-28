@@ -18,7 +18,7 @@ ROLE_OUTPUTS = {
         "criteria": [{"id": "criterion-1", "description": "testable criterion"}],
         "rationale": "specific reason",
         "risk": "low | medium | high",
-        "surfaces": ["ui", "security"],
+        "surfaces": ["web-ui", "native-ui", "security"],
         "questions": [],
     },
     "specification": {
@@ -123,6 +123,7 @@ def prompt(
     issue_fix=False,
     pull_request_feedback=None,
     automatic_baseline=None,
+    append_visual=False,
 ):
     expected = ROLE_OUTPUTS.get(
         role, REVIEW_OUTPUT if role.startswith("reviewer-") else None
@@ -134,7 +135,7 @@ def prompt(
     automatic = is_automatic_profile(
         context.get("validation_profile", {}).get("profile_id")
     )
-    if role == "intake" and automatic and automatic_baseline is None:
+    if role == "intake" and automatic and (automatic_baseline is None or append_visual):
         expected = {
             **expected,
             "automatic_checks": PROMPT_SCHEMA,
@@ -149,7 +150,12 @@ def prompt(
         "When a previous specification accompanies a base refresh, retain every prior criterion ID and description; the changed base does not narrow accepted work.",
         "For specification, retain every accepted intake criterion ID and description, and add concrete verification steps. Scope exclusions cannot remove accepted work.",
         "For build, map every saved criterion ID to its concrete implemented change; do not use criterion descriptions as IDs or omit accepted criteria.",
-        "For UI/UX review, inspect the authenticated screenshot bundle under /input/browser when supplied; missing visual evidence is blocked, not a pass.",
+        "For UI/UX review, inspect the authenticated screenshot bundle under /input/browser when supplied. "
+        "Verify that it covers the affected page or interaction and block when the root-page capture is missing or irrelevant.",
+        "For native UI/UX review, inspect the authenticated capture under /input/native when supplied. "
+        "Verify it renders the affected screen by inspecting the committed capture entrypoint and its "
+        "relationship to the changed screen code and assets. Block when any required capture is missing "
+        "or irrelevant. Device-specific behavior needs its own verification.",
         "Required result schema: " + json.dumps(expected, ensure_ascii=False),
     ]
     if role == "build":
@@ -158,7 +164,16 @@ def prompt(
         data["automatic_checks"] = automatic_baseline
     if automatic and role == "intake":
         if automatic_baseline is not None:
-            if pull_request_feedback is None:
+            if append_visual:
+                text.append(
+                    "Keep every verified baseline check and input. If the requested native screen needs "
+                    "visual verification and the baseline has no native-x11 check, supply the full automatic_checks "
+                    "with one appended native-x11 check. "
+                    'Use argv ["python", "-I", "${SOURCE}/path/to/render.py"] with one scratch PNG output. '
+                    "Append the render entrypoint input with an empty hash and dependency false if it is "
+                    "absent from the baseline. Otherwise reuse the baseline unchanged."
+                )
+            elif pull_request_feedback is None:
                 text.append(
                     "A project check baseline already matches this source and worker policy. Keep it unchanged. "
                     "Record the issue-specific scope and criteria in the intake fields."
@@ -207,7 +222,10 @@ def prompt(
                 "JUnit starts with the exact committed source tree. Write generated dependencies, caches "
                 "and evidence that precede any JUnit check under ${SCRATCH}. Repository scripts can produce "
                 "lint or artifact evidence in separate checks. "
-                "ZIP evidence needs expected entry names. "
+                "ZIP evidence needs expected entry names. For native UI, a supported native-x11 check runs an "
+                "image-owned Python launcher against the committed candidate and captures its live X11 window twice. "
+                'Use argv ["python", "-I", "${SOURCE}/path/to/render.py"], one scratch PNG destination, '
+                "and a separate JUnit check. Discuss unsupported native platforms explicitly. "
                 "Lint evidence is XML with an issues root. "
                 "Prefer direct tool commands, never a no-op or a broad script whose success proves nothing. "
                 "Checks can refer to ${TOOLS}, ${SOURCE} or ${SCRATCH}. Repository code runs only in isolated "

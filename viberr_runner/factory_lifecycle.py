@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .automatic import (
     AutomaticChecksError,
+    append_native_visual_check,
     automatic_project,
     cache_binding,
     freeze_automatic_checks,
@@ -15,6 +16,7 @@ from .automatic import (
 from .factory_contract import FactoryContractError, artifact_document, validate_payload
 from .factory_roles import prompt, retain_criteria, validate_issue_intake
 from .factory_routing import factory_progress_stage
+from .factory_visual import expected_visual_inputs
 from .native_contract import agent_intent, agent_result, digest, plan_document
 from .native_sessions import NativeSession, NativeSessionError
 from .native_validation import CandidateSource
@@ -317,6 +319,14 @@ class FactoryLifecycle:
             automatic_baseline = self.automatic_intake(source)
         elif automatic and role == "build":
             automatic_baseline = self.host.automatic_checks
+        append_visual = (
+            role == "intake"
+            and automatic_baseline is not None
+            and self.host.factory_enabled
+            and self.host.snapshot.get("factory_review_evidence_version") == 2
+            and not self.host.followup
+            and not self.host.native["context"]["document"].get("factory_generation")
+        )
         capabilities = self.host.executor.capabilities()
         selected = require_factory_capabilities(capabilities, [role])[role]
         frozen = self.host.native["context"]["document"]["factory"]["profiles"].get(
@@ -342,6 +352,7 @@ class FactoryLifecycle:
                 and self.host.run["item"].get("source") == "github",
                 pull_request_feedback=self.host.native.get("followup_feedback"),
                 automatic_baseline=automatic_baseline,
+                append_visual=append_visual,
             )
             deadline = self.state.setdefault(
                 "agent_deadline",
@@ -357,6 +368,7 @@ class FactoryLifecycle:
                 "source_digest": source.digest,
                 "round": self.state["round"],
                 "browser_capture": deepcopy((payload or {}).get("browser_capture")),
+                "native_capture": deepcopy((payload or {}).get("native_capture")),
                 "specification_id": self.host.native.get("plan", {}).get("id"),
                 "specification_digest": self.host.native.get("plan", {}).get(
                     "digest", ""
@@ -370,6 +382,10 @@ class FactoryLifecycle:
             )
             self.host.save()
         request = data["request"]
+        visual = (payload or {}).get("visual")
+        visual_digest = expected_visual_inputs(
+            role, visual["document"]["payload"] if visual is not None else None
+        )
         if request["source_digest"] != source.digest:
             raise ReconciliationRequired(
                 "Factory role source changed while its original operation was pending."
@@ -407,6 +423,10 @@ class FactoryLifecycle:
                 if request["browser_capture"] is not None
                 else {}
             )
+            if request.get("native_capture") is not None:
+                options["native_capture"] = request["native_capture"]
+            if visual_digest is not None:
+                options["expected_visual_inputs_digest"] = visual_digest
             session = adapter.prepare(
                 run_id=self.host.run_id,
                 operation_id=request["operation_id"],
@@ -431,6 +451,10 @@ class FactoryLifecycle:
             )
         if request.get("native_input_digest") != session.manifest["context_digest"]:
             raise ReconciliationRequired("Frozen factory native input binding changed.")
+        if session.manifest.get("visual_inputs_digest") != visual_digest:
+            raise ReconciliationRequired(
+                "Prepared visual review differs from the required capture inputs."
+            )
         descriptor = {
             "role": role,
             "round": request["round"],
@@ -517,6 +541,10 @@ class FactoryLifecycle:
                         if automatic_baseline is not None
                         else proposed
                     )
+                    if append_visual:
+                        baseline = append_native_visual_check(
+                            automatic_baseline, proposed
+                        )
                     payload["automatic_checks"] = (
                         baseline
                         if self.host.followup

@@ -9,6 +9,7 @@ from viberr_runner.native_contract import (
     agent_result,
     context_document,
     digest,
+    manifest,
     profile_from_reference,
     profile_reference,
     receipt_passed,
@@ -97,6 +98,10 @@ def observed_operation():
     SDK_AVAILABLE, "Install the native-runtime extra for executor-backed contract tests"
 )
 class NativeExecutorContractTests(unittest.TestCase):
+    def test_manifest_rejects_non_object_payload(self):
+        with self.assertRaisesRegex(NativeContractError, "missing or unknown fields"):
+            manifest([])
+
     def test_safe_profile_round_trip_has_no_secret_selector(self):
         value = native_context()["validation_profile"]
         self.assertEqual(profile_reference(profile_from_reference(value)), value)
