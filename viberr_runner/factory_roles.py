@@ -124,6 +124,8 @@ def prompt(
     pull_request_feedback=None,
     automatic_baseline=None,
     append_visual=False,
+    review_stage=None,
+    stable_inputs=False,
 ):
     expected = ROLE_OUTPUTS.get(
         role, REVIEW_OUTPUT if role.startswith("reviewer-") else None
@@ -132,6 +134,14 @@ def prompt(
         raise NativeSessionError("Choose a registered factory role.")
     selected = configuration["roles"][role]
     data = {"context": context, "previous_artifacts": payload or {}}
+    if review_stage is not None:
+        data["review_stage"] = review_stage
+        if review_stage["kind"] == "batch":
+            expected = {
+                **expected,
+                "summary": "behavior reviewed and cross-file dependencies, up to 2000 characters",
+                "references": ["repository/relative/path"],
+            }
     automatic = is_automatic_profile(
         context.get("validation_profile", {}).get("profile_id")
     )
@@ -277,7 +287,33 @@ def prompt(
             )
     if selected.get("instructions"):
         text.append("Configured role instructions: " + selected["instructions"])
-    text.append("Quoted task data: " + json.dumps(data, ensure_ascii=False))
+    if review_stage is not None and review_stage["kind"] == "batch":
+        text.append(
+            "Review every verified file and section in the assigned candidate batch. Inspect the exact read-only "
+            "candidate under /work for context and check related source when needed. Include concrete findings "
+            "now and use coverage for criterion IDs assessed by this batch. Summarize the changed behavior, "
+            "interfaces, assumptions and unresolved interactions. Give up to 24 exact repository-relative "
+            "paths that another review should inspect across batches. Use only paths in the exact candidate "
+            "or old paths in the candidate batch. Include any paths whose previous behavior is needed."
+        )
+    if review_stage is not None and review_stage["kind"] == "synthesis":
+        text.append(
+            "Perform the final cross-batch review. Read every batch report and review the related files from "
+            "different batches together in the exact read-only candidate under /work. Follow referenced "
+            "interfaces, callers, validation paths, migrations, tests and shared assumptions. Inspect the "
+            "exact patch sections for deleted or altered behavior. Use the read-only candidate tree for "
+            "current source when a patch section is absent. Return any additional cross-batch "
+            "findings and assess every acceptance criterion. Prior findings are carried forward by the runner. "
+            "Block with a concrete finding if an interaction cannot be verified from the available evidence."
+        )
+    text.append(
+        "Quoted task data: "
+        + json.dumps(
+            data,
+            ensure_ascii=False,
+            sort_keys=stable_inputs or review_stage is not None,
+        )
+    )
     result = "\n\n".join(text)
     if len(result.encode()) > 512 * 1024:
         raise NativeSessionError("Factory role prompt exceeds its byte limit.")

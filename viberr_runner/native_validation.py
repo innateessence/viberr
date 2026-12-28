@@ -37,7 +37,9 @@ def load_validation_profile(path: Path | None = None):
         return ValidationProfile.parse(json.loads(stream.read()))
 
 
-def validation_diagnostics(policy, client=None, profile=None, *, capabilities=None):
+def validation_diagnostics(
+    policy, client=None, profile=None, *, capabilities=None, supervised_operation=None
+):
     try:
         from viberr_executor.client import Client, ExecutorUnavailable
         from viberr_executor.contracts import Rejected
@@ -50,7 +52,11 @@ def validation_diagnostics(policy, client=None, profile=None, *, capabilities=No
         )
         installed_profile = profile or load_validation_profile()
         profile = installed_profile.for_recipe(selected.validation_profile)
-        observed = capabilities or (client or Client.from_environment()).capabilities()
+        observed = (
+            capabilities
+            if capabilities is not None
+            else (client or Client.from_environment()).capabilities()
+        )
         if (
             observed.get("schema_version") != 1
             or observed.get("protocol_version") != SLOT_PROTOCOL_VERSION
@@ -60,10 +66,18 @@ def validation_diagnostics(policy, client=None, profile=None, *, capabilities=No
             raise Rejected(
                 "The installed executor validation protocol or qualification version is unsupported."
             )
-        if (
-            observed.get("qualified") is not True
-            or observed.get("accepting_work") is not True
-        ):
+        supervising = (
+            supervised_operation is not None
+            and observed.get("active_operation_id") == supervised_operation
+            and observed.get("accepting_work") is False
+            and observed.get("fenced") is False
+        )
+        admitting = (
+            observed.get("accepting_work") is True
+            and observed.get("active_operation_id") is None
+            and observed.get("fenced", False) is False
+        )
+        if observed.get("qualified") is not True or not (admitting or supervising):
             raise Rejected("Executor qualification or capacity blocks validation.")
         installed = {
             entry["profile_id"]: entry for entry in observed.get("profiles", [])

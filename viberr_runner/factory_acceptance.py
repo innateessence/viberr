@@ -16,6 +16,7 @@ from .bootstrap_files import private_json
 from .client import APIError
 from .delivery import DeliveryError
 from .factory_contract import repair_limit
+from .factory_coverage import require_unique_provider_sessions, verify_review_coverage
 from .factory_routing import SURFACES, visual_requirements
 from .factory_visual import expected_visual_inputs, native_reference
 from .native_contract import (
@@ -269,6 +270,9 @@ class ReadOnlyWorker:
 
     def native_result(self, operation_id):
         return self._client.native_result(operation_id)
+
+    def logs(self, operation_id, offset, limit):
+        return self._client.logs(operation_id, offset, limit)
 
 
 def read_only_worker():
@@ -611,6 +615,140 @@ def verify_task_requirements(
     )
 
 
+def observed_review_stages(document, artifacts, entries, snapshot, load_plan):
+    from .factory_delivery import specification_criteria
+
+    if document["role"] not in REVIEWERS:
+        return []
+    plan_required = snapshot.get("factory_review_coverage_version") == 1
+    workspaces = [
+        entry
+        for entry in entries
+        if entry["kind"] == "native_workspace"
+        and entry["data"].get("context_id") == document["context_id"]
+        and entry["data"].get("attempt") == document["round"] - 1
+    ]
+    if (
+        not plan_required
+        and "review_coverage" not in document["payload"]
+        and not any("review_plan" in entry["data"] for entry in workspaces)
+    ):
+        return []
+    require(
+        len(workspaces) == 1, "Review coverage requires its exact inspected workspace."
+    )
+    workspace = workspaces[0]
+    plan = load_plan(document["specification_id"])
+    require(
+        plan["id"] == document["specification_id"]
+        and plan["digest"] == document["specification_digest"]
+        and plan["context_id"] == document["context_id"],
+        "Review coverage differs from its immutable specification plan.",
+    )
+    specification_id = plan["document"]["factory_specification_id"]
+    specification = next(
+        (entry for entry in artifacts if entry["id"] == specification_id), {}
+    )
+    criterion_ids = specification_criteria(plan, specification, document["context_id"])
+    roles = {}
+    for entry in artifacts:
+        record = entry["document"]
+        role = record["role"]
+        if (
+            role not in {"routing", "checks", "visual"}
+            or record["context_id"] != document["context_id"]
+            or record["round"] != document["round"]
+        ):
+            continue
+        require(role not in roles, "Review coverage cannot replace its prerequisites.")
+        roles[role] = entry
+    require(
+        "routing" in roles and "checks" in roles,
+        "Review coverage lacks routing or checks.",
+    )
+    return verify_review_coverage(
+        document,
+        workspace=workspace["data"],
+        workspace_id=workspace["operation_id"],
+        routing=roles["routing"],
+        checks=roles["checks"],
+        visual=roles.get("visual"),
+        evidence=[{**entry, "payload": entry["data"]} for entry in entries],
+        criterion_ids=criterion_ids,
+        coverage_required=plan_required,
+    )
+
+
+def observed_stage_binding(
+    stage, final_session, frozen_context, scenario, task_deadline
+):
+    intent = stage["intent"]
+    session = intent["data"]["session"]
+    manifest = session["manifest"]
+    receipt = stage["result"]["receipt"]
+    require(
+        all(
+            session[key] == final_session[key]
+            for key in (
+                "account",
+                "adapter",
+                "agent_version",
+                "image_digest",
+                "execution_identity",
+                "runtime_binding_digest",
+            )
+        )
+        and all(
+            manifest[key] == final_session["manifest"][key]
+            for key in ("profile_id", "profile_digest")
+        )
+        and intent["policy_digest"] == frozen_context["policy_digest"]
+        and session["adapter"] == scenario["provider"]
+        and session["agent_version"] == scenario["agent_version"],
+        "Review batch differs from its frozen role account, worker, CLI or policy.",
+    )
+    verify_operation_deadline(manifest, receipt, task_deadline)
+    return receipt
+
+
+def verify_stage_transcript(worker, status, intent, result):
+    from .factory_contract import validate_review_report
+    from .native_conformance import MAX_TRANSCRIPT, parse_role_result
+
+    descriptor = intent["data"].get("factory", {})
+    stage = descriptor.get("review_stage")
+    if stage is None or not result["successful"]:
+        require(
+            "review_report" not in result,
+            "Factory review reports require successful original review stages.",
+        )
+        return
+    operation = result["receipt"]["operation_id"]
+    size = status["result"].get("log_bytes")
+    require(
+        type(size) is int and 0 < size <= MAX_TRANSCRIPT,
+        "Original factory review stage transcript is unavailable.",
+    )
+    content = bytearray()
+    while len(content) < size:
+        limit = min(65536, size - len(content))
+        chunk = worker.logs(operation, len(content), limit)
+        require(
+            isinstance(chunk, bytes) and 0 < len(chunk) <= limit,
+            "Original factory review stage transcript is incomplete.",
+        )
+        content.extend(chunk)
+    parsed = parse_role_result(intent["data"]["session"]["adapter"], bytes(content))
+    report = validate_review_report(parsed["payload"], stage["kind"])
+    require(
+        parsed["log_digest"] == result["receipt"]["log_digest"]
+        and parsed["session_id"] == result["session_id"]
+        and result.get("review_report") == report
+        and result.get("report_digest") == digest(report),
+        "Factory review stage report differs from its authenticated worker transcript.",
+    )
+
+
 def check_factory_chain(entries, native_entries, run, collected, scenario, documents):
     from .factory_delivery import checked_factory_workspace
 
@@ -628,6 +766,16 @@ def check_factory_chain(entries, native_entries, run, collected, scenario, docum
     task_deadline = frozen_task_deadline(run)
     artifacts = [entry["document"] for entry in entries]
     require(bool(artifacts), "No factory artifacts were saved.")
+    require(
+        len(
+            {
+                (entry["context_id"], entry["round"], entry["role"])
+                for entry in artifacts
+            }
+        )
+        == len(artifacts),
+        "Factory role has more than one result in the same context and round.",
+    )
     rounds = sorted({document["round"] for document in artifacts})
     require(
         rounds == list(range(1, max(rounds) + 1))
@@ -812,13 +960,36 @@ def check_factory_chain(entries, native_entries, run, collected, scenario, docum
         expected_dispatch.update(
             {key: execution[key] for key in ("prompt_digest", "input_digest")}
         )
+        stages = observed_review_stages(
+            document,
+            entries,
+            native_entries,
+            run["configuration_snapshot"],
+            documents["plans"].__getitem__,
+        )
+        if stages:
+            expected_dispatch["review_stage"] = stages[-1]["intent"]["data"]["factory"][
+                "review_stage"
+            ]
+        for stage in stages[:-1]:
+            batch_receipt = observed_stage_binding(
+                stage, session, frozen_context, scenario, task_deadline
+            )
+            batch_operation = batch_receipt["operation_id"]
+            require(
+                batch_operation not in agent_operations,
+                "Two review stages reused one model operation.",
+            )
+            agent_operations.add(batch_operation)
+            agent_receipts[batch_operation] = batch_receipt
+            intervals.append((batch_receipt["started_at"], batch_receipt["ended_at"]))
         require(
             descriptor == expected_dispatch
             and intent["data"]["context_id"] == document["context_id"]
             and intent["data"]["context_digest"] == document["context_digest"]
             and intent["data"]["policy_digest"] == frozen_context["policy_digest"]
             and intent["data"]["attempt"] == document["round"] - 1,
-            "Role lacks the exact six-field dispatch, context or shared repair attempt.",
+            "Role lacks the exact six-field dispatch, staged extension, context or shared repair attempt.",
         )
         require(
             execution["execution_identity"]["runtime"] == RUNTIME,
@@ -831,16 +1002,8 @@ def check_factory_chain(entries, native_entries, run, collected, scenario, docum
         agent_operations.add(execution["operation_id"])
         agent_receipts[execution["operation_id"]] = result["data"]["receipt"]
         intervals.append((execution["started_at"], execution["ended_at"]))
-    controls = run["configuration_snapshot"].get("global", {})
-    allowance = controls.get("implementation_timeout_seconds")
-    require(
-        type(allowance) in {int, float} and math.isfinite(allowance) and allowance > 0,
-        "Missing frozen aggregate role deadline.",
-    )
-    require(
-        sum(end - start for start, end in intervals) <= allowance,
-        "Aggregate role time exceeded the frozen agent budget.",
-    )
+    if run["configuration_snapshot"].get("factory_review_coverage_version") != 1:
+        verify_agent_budget(run, intervals)
     started, ended = timestamp(run["created_at"]), timestamp(run["finished_at"])
     require(
         all(
@@ -1083,6 +1246,22 @@ def verify_workspace_check(document, workspace_entry, *, run_id, contexts):
     )
 
 
+def verify_agent_budget(run, intervals):
+    allowance = (
+        run["configuration_snapshot"]
+        .get("global", {})
+        .get("implementation_timeout_seconds")
+    )
+    require(
+        type(allowance) in {int, float} and math.isfinite(allowance) and allowance > 0,
+        "Missing frozen aggregate role deadline.",
+    )
+    require(
+        sum(end - start for start, end in intervals) <= allowance,
+        "Aggregate role time exceeded the frozen agent budget.",
+    )
+
+
 def verify_native_receipts(entries, worker, *, run, documents, artifacts):
     from .factory_scenarios import (
         validate_validation_binding,
@@ -1119,10 +1298,21 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
         if entry["kind"] == "native_intent"
     }
     automatic_intents = set()
+    agent_operations = set()
+    planned_reviews = (
+        run["configuration_snapshot"].get("factory_review_coverage_version") == 1
+    )
     for operation_id, intent_entry in intents.items():
         intent = intent_entry["data"]
         if intent["kind"] == "agent":
             manifests = [intent["data"]["session"]["manifest"]]
+            agent_operation = manifests[0]["operation_id"]
+            if planned_reviews:
+                require(
+                    agent_operation not in agent_operations,
+                    "Two native intents reused one agent operation.",
+                )
+            agent_operations.add(agent_operation)
         elif intent["kind"] == "validation":
             manifests = [
                 operation["manifest"] for operation in intent["data"]["operations"]
@@ -1142,6 +1332,27 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
             verify_operation_deadline(
                 manifest, receipts[manifest["operation_id"]], task_deadline
             )
+    if planned_reviews:
+        intervals = []
+        begun = timestamp(run["created_at"]).timestamp()
+        finished = timestamp(run["finished_at"]).timestamp()
+        for operation in agent_operations:
+            receipt = receipts[operation]
+            start, end = receipt["started_at"], receipt["ended_at"]
+            require(
+                receipt["run_id"] == run["id"], "Agent receipt belongs to another run."
+            )
+            if start is None:
+                continue
+            require(
+                end is not None and begun <= start <= end <= finished,
+                "Role execution time lies outside the actual run.",
+            )
+            intervals.append((start, end))
+        verify_agent_budget(run, intervals)
+        require_unique_provider_sessions(
+            entry["data"] for entry in entries if entry["kind"] == "native_agent"
+        )
     workspaces_by_attempt = {
         (entry["data"]["context_id"], entry["data"]["attempt"]): entry
         for entry in entries
@@ -1170,11 +1381,25 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
     current_workspace = None
     for entry in entries:
         if entry["kind"] == "native_agent":
-            receipt = entry["data"]["receipt"]
+            result = entry["data"]
+            receipt = result["receipt"]
             require(
                 receipts.get(receipt["operation_id"]) == receipt,
                 "Native agent result lacks its authenticated original termination receipt.",
             )
+            if (
+                "review_report" in result
+                or run["configuration_snapshot"].get("factory_review_coverage_version")
+                == 1
+            ):
+                original = intents.get(result["intent_id"])
+                require(
+                    original is not None and original["data"]["kind"] == "agent",
+                    "Review result lacks its original native intent.",
+                )
+                verify_stage_transcript(
+                    worker, statuses[receipt["operation_id"]], original["data"], result
+                )
         if entry["kind"] == "native_workspace":
             current_workspace = entry
         if entry["kind"] != "native_validation":

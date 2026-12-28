@@ -1,10 +1,13 @@
 import importlib.util
 from copy import deepcopy
+from dataclasses import asdict, replace
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -14,13 +17,21 @@ from viberr_runner.factory_reviews import (
     FactoryReviewError,
     FactoryReviewLoop,
     collect_factory_paths,
+    synthesis_sections,
 )
 from viberr_runner.factory_routing import default_configuration
-from viberr_runner.client import ConflictError
+from viberr_runner.client import APIError, ConflictError
 from viberr_runner.native_contract import digest
+from viberr_runner.native_sessions import NativeSessionError
 from viberr_runner.native_validation import CandidateSource
+from viberr_runner.native_workspace import (
+    artifact_file,
+    read_review_manifest,
+    save_review_manifest,
+)
 from viberr_runner.recovery import ReconciliationRequired
-from viberr_runner.workspaces import git
+from viberr_runner.review_batches import Change, Hunk, ReviewFile, partition_review
+from viberr_runner.workspaces import WorkspaceError, git
 
 
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
@@ -168,6 +179,96 @@ class Factory:
 
 
 class FactoryReviewTests(unittest.TestCase):
+    def test_uncited_removed_code_over_synthesis_limit_blocks_completion(self):
+        old = (b"-value = 'Original value retained in API expectations.'\n",) * 2300
+        new = (b"+value = 'Replacement value used by the candidate API.'\n",) * 2300
+        files = [
+            ReviewFile(
+                Change(path, path, "100644", "100644", "a" * 40, "b" * 40, "M"),
+                (Hunk(0, 0, old + new),),
+            )
+            for path in ("first.py", "second.py")
+        ]
+        plan = partition_review(
+            base_sha="c" * 40,
+            head_sha="d" * 40,
+            tree_sha="e" * 40,
+            files=files,
+        )
+        self.assertGreater(len(plan.batches), 1)
+        with self.assertRaisesRegex(
+            FactoryReviewError, "Required prior source sections exceed"
+        ):
+            synthesis_sections(plan, [{"references": []} for _ in plan.batches], None)
+
+    def test_review_manifest_store_rejects_links_and_fifos_with_bounded_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = SimpleNamespace(directory=Path(directory))
+            intent = str(uuid4())
+            path = artifact_file(workspace, intent, "review-manifest.json")
+            pending = path.with_suffix(".json.pending")
+            os.mkfifo(pending, mode=0o600)
+            save_review_manifest(workspace, intent, b"manifest", 16)
+            save_review_manifest(workspace, intent, b"manifest", 16)
+            self.assertTrue(pending.is_fifo())
+            self.assertEqual(read_review_manifest(workspace, intent, 16), b"manifest")
+            with self.assertRaises(WorkspaceError):
+                read_review_manifest(workspace, intent, 4)
+            path.unlink()
+            os.mkfifo(path, mode=0o600)
+            with self.assertRaises(WorkspaceError):
+                save_review_manifest(workspace, intent, b"manifest", 16)
+            path.unlink()
+            target = Path(directory) / "target"
+            target.write_bytes(b"protected")
+            path.symlink_to(target)
+            with self.assertRaises(OSError):
+                save_review_manifest(workspace, intent, b"manifest", 16)
+            self.assertEqual(target.read_bytes(), b"protected")
+
+    def test_review_manifest_recovers_after_interruption_at_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = SimpleNamespace(directory=Path(directory))
+            intent = str(uuid4())
+            path = artifact_file(workspace, intent, "review-manifest.json")
+            replace_file = os.replace
+
+            def publish_then_interrupt(saved, destination):
+                replace_file(saved, destination)
+                raise InterruptedError("Fixture stopped at manifest publication.")
+
+            with patch(
+                "viberr_runner.native_workspace.os.replace", publish_then_interrupt
+            ):
+                with self.assertRaises(InterruptedError):
+                    save_review_manifest(workspace, intent, b"manifest", 16)
+            self.assertEqual(path.stat().st_nlink, 1)
+            save_review_manifest(workspace, intent, b"manifest", 16)
+            self.assertEqual(read_review_manifest(workspace, intent, 16), b"manifest")
+            with self.assertRaisesRegex(WorkspaceError, "immutable"):
+                save_review_manifest(workspace, intent, b"different", 16)
+
+    def test_synthesis_fallback_retains_uncited_prior_executable_mode(self):
+        mode_change = Change(
+            "execute.py", "execute.py", "100644", "100755", "a" * 40, "a" * 40, "M"
+        )
+        addition = Change(None, "new.py", None, "100644", None, "b" * 40, "A")
+        plan = partition_review(
+            base_sha="c" * 40,
+            head_sha="d" * 40,
+            tree_sha="e" * 40,
+            files=[
+                ReviewFile(mode_change, ()),
+                ReviewFile(addition, (Hunk(0, 0, (b"+print('new')\n",) * 100),)),
+            ],
+        )
+        with patch("viberr_runner.factory_reviews.MAX_SYNTHESIS_PATCH_BYTES", 1024):
+            (mode,) = synthesis_sections(
+                plan, [{"references": []} for _ in plan.batches], None
+            )
+        self.assertEqual(mode["old_path"], "execute.py")
+        self.assertIn("old mode 100644\nnew mode 100755", mode["patch"])
+
     def setUp(self):
         self.factory = Factory()
         self.loop = FactoryReviewLoop(self.factory)
@@ -956,6 +1057,99 @@ class NativeFactoryEngineTests(unittest.TestCase):
             mutate_reviewer = False
             changes_once = False
             malformed_reviewer = False
+            large_review = False
+            cross_batch_defect = False
+            batch_finding = False
+
+            def staged_reply(self, work, review, manifest):
+                stage = work["review_stage"]
+                data = work["previous_artifacts"]
+                if stage["kind"] == "batch":
+                    review.update(
+                        summary=f"Check the exported and consumed row count in {data['review_batch']['paths']}.",
+                        references=["cross_reader.py", "cross_schema.py"],
+                    )
+                    if self.batch_finding and stage["number"] == 1:
+                        finding = reviewer("changes", coverage=[])["findings"][0]
+                        finding.update(
+                            id="local-finding",
+                            criterion_ids=["answer-test"],
+                            evidence=["answer.py:1"],
+                        )
+                        review.update(verdict="changes", findings=[finding])
+                elif stage["kind"] == "synthesis":
+                    reports = data["review_batches"]
+                    paths = {path for batch in reports for path in batch["paths"]}
+                    assert {"cross_reader.py", "cross_schema.py"} <= paths and len(
+                        reports
+                    ) > 1
+                    assert any(
+                        "cross_reader.py" in batch["report"]["references"]
+                        for batch in reports
+                    )
+                    sections = data["cross_batch_sections"]
+                    old_reader = next(
+                        section["patch"]
+                        for section in sections
+                        if section["old_path"] == "cross_reader.py"
+                    )
+                    removed = next(
+                        line
+                        for line in old_reader.splitlines()
+                        if line.startswith("-    return row[")
+                    )
+                    assert old_reader.index(removed) > 2048
+                    new_schema = next(
+                        (
+                            section["patch"]
+                            for section in sections
+                            if section["new_path"] == "cross_schema.py"
+                        ),
+                        None,
+                    )
+                    if new_schema is None:
+                        files = unpack(self.artifacts[manifest["source_digest"]])
+                        new_schema = files["cross_schema.py"][1].decode()
+                    produced = next(
+                        line
+                        for line in new_schema.splitlines()
+                        if line.lstrip("+").startswith("    return {'")
+                    )
+                    expected, actual = removed.split("'")[1], produced.split("'")[1]
+                    if expected != actual:
+                        review.update(
+                            verdict="changes",
+                            findings=[
+                                {
+                                    "id": "row-count-contract",
+                                    "summary": f"The prior reader expects {expected} while the producer emits {actual}.",
+                                    "evidence": [
+                                        "cross_reader.py:852 (base)",
+                                        "cross_schema.py:2",
+                                    ],
+                                    "criterion_ids": ["answer-test"],
+                                }
+                            ],
+                        )
+
+            def add_large_change(self, files):
+                padding = (
+                    b"# Includes realistic context for a large candidate review.\n"
+                    * 1350
+                )
+                files["cross_reader.py"] = (
+                    0o644,
+                    b"# Revised caller for the shared row contract.\n" * 850
+                    + b"def read(row):\n    return next(iter(row.values()))\n",
+                )
+                key = b"count" if self.cross_batch_defect else b"total"
+                files["cross_schema.py"] = (
+                    0o644,
+                    b"def produce(value):\n    return {'"
+                    + key
+                    + b"': value}\n"
+                    + padding,
+                )
 
             def start(self, operation):
                 manifest = self.manifests[operation]
@@ -964,6 +1158,12 @@ class NativeFactoryEngineTests(unittest.TestCase):
                 role = manifest["profile_id"].removeprefix("factory-")
                 if role.startswith("reviewer-"):
                     self.results[role] = reviewer(coverage=criterion_ids)
+                    context = json.loads(self.artifacts[manifest["context_digest"]])
+                    work = json.loads(
+                        context["prompt"].split("Quoted task data: ", 1)[1]
+                    )
+                    if "review_stage" in work:
+                        self.staged_reply(work, self.results[role], manifest)
                     if self.malformed_reviewer:
                         self.results[role].pop("coverage")
                     if self.changes_once:
@@ -998,6 +1198,8 @@ class NativeFactoryEngineTests(unittest.TestCase):
                         0o644,
                         f"answer = {len(self.started)}\n".encode(),
                     )
+                    if self.large_review:
+                        self.add_large_change(files)
                     self.outputs[operation] = pack(files)
                     self.states[operation]["result"]["artifact"] = result_manifest(
                         source, self.outputs[operation]
@@ -1039,6 +1241,599 @@ class NativeFactoryEngineTests(unittest.TestCase):
                 "factory-"
             )
         ]
+
+    def enable_complete_review(self, *, large=True):
+        snapshot = self.fixture.state["run"]["run"]["configuration_snapshot"]
+        snapshot["factory_review_evidence_version"] = 2
+        snapshot["factory_review_coverage_version"] = 1
+        self.fixture.executor.large_review = large
+        if large:
+            workspace = self.fixture.workspace
+            checkout = workspace.checkout
+            (checkout / "cross_reader.py").write_bytes(
+                b"# Original caller for the shared row contract.\n" * 850
+                + b"def read(row):\n    return row['total']\n"
+            )
+            git(["add", "cross_reader.py"], checkout)
+            git(
+                [
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "commit",
+                    "-m",
+                    "Original reader",
+                ],
+                checkout,
+            )
+            revision = git(["rev-parse", "HEAD"], checkout)
+            for ref in ("refs/heads/main", "refs/remotes/origin/main"):
+                git(["update-ref", ref, revision], checkout)
+            workspace = replace(workspace, base_revision=revision)
+            self.fixture.workspace = workspace
+            (workspace.directory / "workspace.json").write_text(
+                json.dumps({**asdict(workspace), "directory": str(workspace.directory)})
+            )
+
+    def first_batch(self):
+        native = self.fixture.state["native"]
+        return native["factory"]["roles"].get("reviewer-code:1:batch:1", {})
+
+    def test_large_candidate_checks_cross_batch_contract_and_preserves_local_findings(
+        self,
+    ):
+        self.enable_complete_review()
+        self.fixture.executor.cross_batch_defect = True
+        self.fixture.executor.batch_finding = True
+        self.advance(
+            lambda: self.fixture.state["native"].get("factory", {}).get("round") == 2
+        )
+        native = self.fixture.state["native"]
+        review = native["factory"]["artifacts"]["reviewer-code:1"]["document"]
+        self.assertEqual(review["payload"]["verdict"], "changes")
+        self.assertEqual(
+            [finding["id"] for finding in review["payload"]["findings"]],
+            ["batch-1:local-finding", "synthesis:row-count-contract"],
+        )
+        self.assertEqual(self.roles().count("reviewer-code"), 3)
+        self.assertNotIn("decision", self.roles())
+        self.assertEqual(len(review["payload"]["review_coverage"]["batches"]), 2)
+        self.assertIn("row-count-contract", native["repair_diagnostic"])
+
+    def test_large_candidate_batch_crosses_source_refreshes_while_worker_is_busy(self):
+        self.enable_complete_review()
+        self.advance(lambda: self.roles().count("reviewer-code") == 1)
+        executor, queue = self.fixture.executor, self.fixture.queue
+        operation = self.first_batch()["request"]["operation_id"]
+        terminal = executor.states[operation]
+        starts = list(executor.started)
+        executor.active = operation
+        executor.states[operation] = {
+            "operation_id": operation,
+            "state": "running",
+            "execution_identity": terminal["execution_identity"],
+        }
+        now = time.time()
+        clock = SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+        with (
+            patch("viberr_runner.native_lifecycle.time", clock),
+            patch.object(queue, "request", wraps=queue.request) as requests,
+        ):
+            for _ in range(2):
+                now += 31
+                self.fixture.state = self.fixture.journal.load()
+                self.assertEqual(self.fixture.step(), "running")
+                recovery = self.fixture.state["native"]["factory"]["recovery"]
+                record = recovery["operations"][operation]
+                self.assertEqual(record["state"], "running")
+                self.assertEqual(executor.started, starts)
+            refreshes = [
+                call
+                for call in requests.call_args_list
+                if call.args[1].endswith("/source/refresh/")
+            ]
+        self.assertEqual(len(refreshes), 2)
+
+        executor.states[operation] = terminal
+        executor.active = None
+        self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")
+        self.assertEqual(executor.started.count(operation), 1)
+        self.assertEqual(self.roles().count("reviewer-code"), 3)
+
+    def test_running_single_review_and_decision_recheck_exact_role_registration(self):
+        from viberr_runner.factory_lifecycle import FactoryLifecycle
+
+        self.enable_complete_review(large=False)
+        executor = self.fixture.executor
+        for role in ("reviewer-code", "decision"):
+            self.advance(lambda: self.roles()[-1:] == [role])
+            operation = executor.started[-1]
+            terminal = executor.states[operation]
+            executor.active = operation
+            executor.states[operation] = {
+                "operation_id": operation,
+                "state": "running",
+                "execution_identity": terminal["execution_identity"],
+            }
+            engine = self.fixture.engine()
+            engine.state = self.fixture.journal.load()
+            review = FactoryReviewLoop(FactoryLifecycle(engine))
+            method = review.decision if role == "decision" else review.review
+            self.assertEqual(method(), "running")
+            capabilities = executor.capabilities()
+            entry = capabilities["factory_roles"].pop(role)
+            with (
+                self.subTest(role=role, change="missing"),
+                patch.object(executor, "capabilities", return_value=capabilities),
+                self.assertRaisesRegex(NativeSessionError, role),
+            ):
+                method()
+            entry["qualification"]["proof_digest"] = "a" * 64
+            capabilities["factory_roles"][role] = entry
+            with (
+                self.subTest(role=role, change="different proof"),
+                patch.object(executor, "capabilities", return_value=capabilities),
+                self.assertRaisesRegex(ReconciliationRequired, "registration changed"),
+            ):
+                method()
+            self.assertEqual(executor.started.count(operation), 1)
+            executor.states[operation] = terminal
+            executor.active = None
+            self.fixture.state = self.fixture.journal.load()
+
+    def test_paused_review_requires_current_role_before_source_refresh_and_resume(self):
+        from viberr_runner.test_native_lifecycle import SubscriptionGate
+
+        self.enable_complete_review(large=False)
+        self.advance(lambda: self.roles()[-1:] == ["reviewer-code"])
+        executor, host = self.fixture.executor, self.fixture.host
+        operation = executor.started[-1]
+        executor.active = operation
+        executor.states[operation] = {
+            "operation_id": operation,
+            "state": "running",
+            "execution_identity": executor.identity(),
+        }
+        executor.pause = Mock()
+        executor.resume = Mock()
+        usage = SubscriptionGate(self.fixture)
+        usage.configuration["global"]["paused"] = True
+        self.assertEqual(self.fixture.step(), "wait")
+        executor.pause.assert_called_once_with(operation)
+        usage.configuration["global"]["paused"] = False
+
+        engine = self.fixture.engine()
+        engine.state = self.fixture.journal.load()
+        self.fixture.state = engine.state
+        engine.native["source_checked_at"] = 0
+        capabilities = executor.capabilities()
+        missing = deepcopy(capabilities)
+        missing["factory_roles"].pop("reviewer-code")
+        with (
+            patch.object(executor, "capabilities", return_value=missing),
+            patch.object(host.client, "request", wraps=host.client.request) as requests,
+            self.assertRaisesRegex(NativeSessionError, "reviewer-code"),
+        ):
+            engine.checkpoint(active_prompt=True)
+        self.assertFalse(
+            any(
+                call.args[1].endswith("/source/refresh/")
+                for call in requests.call_args_list
+            )
+        )
+        executor.resume.assert_not_called()
+
+        current = capabilities
+        changed = deepcopy(capabilities)
+        changed["factory_roles"]["reviewer-code"]["qualification"]["proof_digest"] = (
+            "a" * 64
+        )
+        checkpoint = host.checkpoint
+
+        def revoke_after_gate(**kwargs):
+            nonlocal current
+            allowed = checkpoint(**kwargs)
+            if allowed and kwargs.get("resume"):
+                current = changed
+            return allowed
+
+        engine.native["source_checked_at"] = time.time()
+        with (
+            patch.object(host, "checkpoint", side_effect=revoke_after_gate),
+            patch.object(executor, "capabilities", side_effect=lambda: current),
+            self.assertRaisesRegex(ReconciliationRequired, "registration changed"),
+        ):
+            engine.checkpoint(active_prompt=True)
+        self.assertIs(current, changed)
+        self.assertTrue(engine.native["paused"])
+        executor.resume.assert_not_called()
+
+        self.assertTrue(engine.checkpoint(active_prompt=True))
+        executor.resume.assert_called_once_with(operation)
+        self.assertFalse(engine.native["paused"])
+        self.assertEqual(executor.started.count(operation), 1)
+
+    def test_large_candidate_resumes_distinct_batches_for_every_required_reviewer(self):
+        from viberr_runner.factory_coverage import MAX_BATCHED_RUN_OPERATIONS
+
+        self.enable_complete_review()
+        self.fixture.executor.results["intake"]["surfaces"] = ["security"]
+        self.advance(lambda: self.roles().count("reviewer-code") == 2)
+        first_operation = self.first_batch()["request"]["operation_id"]
+        self.assertTrue(self.first_batch()["successful"])
+        self.fixture.state = json.loads(json.dumps(self.fixture.state, sort_keys=True))
+        engine = self.fixture.engine()
+        self.fixture.step = lambda: engine.step(self.fixture.state)
+        with patch(
+            "viberr_runner.factory_reviews.MAX_SYNTHESIS_PATCH_BYTES", 128 * 1024
+        ):
+            self.advance(
+                lambda: self.fixture.state["native"].get("phase") == "delivery"
+            )
+        self.assertEqual(self.fixture.executor.started.count(first_operation), 1)
+        native = self.fixture.state["native"]
+        roles = ["reviewer-code", "reviewer-security"]
+        for role in roles:
+            self.assertEqual(self.roles().count(role), 3)
+            review = native["factory"]["artifacts"][f"{role}:1"]["document"]
+            manifest = review["payload"]["review_coverage"]
+            self.assertEqual(
+                manifest["plan_digest"],
+                native["candidate"]["review_plan"]["manifest_digest"],
+            )
+            self.assertEqual(
+                review["execution"]["operation_id"],
+                manifest["synthesis"]["operation_id"],
+            )
+        reviews = [
+            entry
+            for entry in self.fixture.queue.artifacts
+            if entry["kind"] == "native_agent" and "review_report" in entry["data"]
+        ]
+        self.assertEqual(len(reviews), 6)
+        self.assertEqual(len({entry["data"]["session_id"] for entry in reviews}), 6)
+        self.assertEqual(
+            {entry["data"]["receipt"]["source_digest"] for entry in reviews},
+            {native["candidate"]["source_digest"]},
+        )
+        engine.terminate()
+        stored_termination = native["metadata"]["termination"]
+        termination = stored_termination["payload"]
+        self.assertTrue(
+            {entry["data"]["receipt"]["operation_id"] for entry in reviews}
+            <= {entry["operation_id"] for entry in termination["operations"]}
+        )
+        envelope = {
+            "operation_id": stored_termination["operation_id"],
+            "claim_token": self.fixture.state["run"]["item"]["claim_token"],
+            "kind": "native_termination",
+        }
+        self.assertLess(
+            len(json.dumps({**envelope, "data": termination}).encode()), 65536
+        )
+        at_capacity = deepcopy(termination)
+        largest_receipt = max(
+            termination["operations"], key=lambda item: len(json.dumps(item))
+        )
+        largest_child = max(
+            termination["local_processes"], key=lambda item: len(json.dumps(item))
+        )
+        for _ in range(MAX_BATCHED_RUN_OPERATIONS - len(at_capacity["operations"])):
+            at_capacity["operations"].append(
+                {**largest_receipt, "operation_id": str(uuid4())}
+            )
+            at_capacity["intent_ids"].append(str(uuid4()))
+            at_capacity["local_processes"].append(
+                {**largest_child, "operation_id": str(uuid4())}
+            )
+        self.assertLess(
+            len(json.dumps({**envelope, "data": at_capacity}).encode()) + 4096, 65536
+        )
+
+    def test_small_candidate_still_uses_one_review_session(self):
+        self.enable_complete_review(large=False)
+        self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")
+        native = self.fixture.state["native"]
+        self.assertEqual(self.roles().count("reviewer-code"), 1)
+        self.assertFalse(native["candidate"]["review_plan"]["requires_synthesis"])
+        review = native["factory"]["artifacts"]["reviewer-code:1"]["document"]
+        metadata = native["metadata"][
+            "factory-result:" + review["execution"]["operation_id"]
+        ]["payload"]
+        intent = native["intents"][review["execution"]["intent_id"]]
+        self.assertEqual(intent["data"]["factory"]["review_stage"]["kind"], "single")
+        self.assertEqual(metadata["review_report"], review["payload"])
+        self.assertEqual(metadata["report_digest"], digest(review["payload"]))
+        self.assertNotIn(
+            "review_coverage",
+            native["factory"]["artifacts"]["reviewer-code:1"]["document"]["payload"],
+        )
+
+    def test_tampered_single_batch_report_blocks_decision(self):
+        self.enable_complete_review(large=False)
+        self.advance(
+            lambda: self.fixture.state["native"].get("factory", {}).get("stage")
+            == "decision"
+        )
+        native = self.fixture.state["native"]
+        reviewer = native["factory"]["artifacts"]["reviewer-code:1"]
+        reviewer["document"]["payload"]["coverage"].reverse()
+        reviewer["digest"] = digest(reviewer["document"])
+        self.advance(lambda: bool(self.fixture.queue.finishes))
+        self.assertIn("report", native["failure"].lower())
+        self.assertNotIn("decision", self.roles())
+
+    def test_review_result_lost_response_recovers_after_restart_without_new_session(
+        self,
+    ):
+        self.enable_complete_review()
+        self.advance(lambda: self.roles().count("reviewer-code") == 1)
+        worker_operation = self.first_batch()["request"]["operation_id"]
+        request = self.fixture.queue.request
+        committed = {}
+        lookups = []
+
+        def lose_response(method, path, payload=None):
+            if (
+                method == "GET"
+                and committed
+                and path.endswith(f"/operations/{committed['id']}/")
+            ):
+                lookups.append(path)
+                if len(lookups) == 1:
+                    raise APIError("Fixture interrupted native review result readback.")
+                return {"response": committed["response"]}
+            response = request(method, path, payload)
+            if (
+                payload
+                and payload.get("kind") == "native_agent"
+                and payload["data"]["receipt"]["operation_id"] == worker_operation
+            ):
+                committed.update(id=payload["operation_id"], response=response)
+                raise APIError(
+                    "Fixture lost the committed native review result response."
+                )
+            return response
+
+        self.fixture.queue.request = lose_response
+        with self.assertRaisesRegex(
+            APIError, "interrupted native review result readback"
+        ):
+            self.fixture.step()
+        self.fixture.state = self.fixture.journal.load()
+        self.assertEqual(self.fixture.state["request"]["status"], "pending")
+        self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")
+        self.assertEqual(self.fixture.executor.started.count(worker_operation), 1)
+        self.assertEqual(len(lookups), 2)
+        self.assertEqual(
+            sum(
+                entry["operation_id"] == committed["id"]
+                for entry in self.fixture.queue.artifacts
+            ),
+            1,
+        )
+
+    def test_running_decision_polls_after_restart_without_tracking_git_children(self):
+        self.enable_complete_review()
+        self.advance(lambda: self.roles().count("decision") == 1)
+        decision_operation = self.fixture.executor.started[-1]
+        state = self.fixture.executor.states[decision_operation]
+        self.fixture.executor.states[decision_operation] = {
+            "operation_id": decision_operation,
+            "state": "running",
+        }
+        tracked = deepcopy(self.fixture.state["processes"])
+        for _ in range(4):
+            self.fixture.state = self.fixture.journal.load()
+            self.assertEqual(self.fixture.step(), "running")
+            self.assertEqual(self.fixture.state["processes"], tracked)
+        self.fixture.executor.states[decision_operation] = state
+        self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")
+        self.assertEqual(self.roles().count("decision"), 1)
+
+    def test_missing_or_swapped_batch_receipt_blocks_synthesis(self):
+        self.enable_complete_review()
+        self.advance(lambda: self.roles().count("reviewer-code") == 2)
+        operation = self.first_batch()["request"]["operation_id"]
+        metadata = self.fixture.state["native"]["metadata"]
+        for altered in (None, "wrong-reviewer"):
+            with self.subTest(altered=altered):
+                key = "factory-result:" + operation
+                original = metadata[key]
+                if altered is None:
+                    del metadata[key]
+                else:
+                    metadata[key] = {
+                        **original,
+                        "payload": {**original["payload"], "intent_id": str(uuid4())},
+                    }
+                try:
+                    with self.assertRaises(ReconciliationRequired):
+                        self.fixture.step()
+                finally:
+                    metadata[key] = original
+                self.assertEqual(self.roles().count("reviewer-code"), 2)
+                self.assertNotIn("decision", self.roles())
+
+    def test_changed_checkout_blocks_next_batched_dispatch(self):
+        self.enable_complete_review()
+        self.advance(lambda: self.roles().count("reviewer-code") == 2)
+        git(
+            [
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Different candidate head",
+            ],
+            self.fixture.workspace.checkout,
+        )
+        self.advance(lambda: bool(self.fixture.queue.finishes))
+        self.assertIn("checkout differs", self.fixture.state["native"]["failure"])
+        self.assertEqual(self.roles().count("reviewer-code"), 2)
+        self.assertNotIn("decision", self.roles())
+
+    def test_exhausted_model_budget_stops_before_synthesis(self):
+        self.enable_complete_review()
+        self.advance(lambda: self.roles().count("reviewer-code") == 2)
+        native = self.fixture.state["native"]
+        operation = self.first_batch()["request"]["operation_id"]
+        snapshot = self.fixture.state["run"]["run"]["configuration_snapshot"]
+        native["factory"]["recovery"]["operations"][operation]["elapsed"] = snapshot[
+            "global"
+        ]["implementation_timeout_seconds"]
+        self.advance(lambda: bool(self.fixture.queue.finishes))
+        self.assertEqual(self.roles().count("reviewer-code"), 2)
+        self.assertNotIn("decision", self.roles())
+        self.assertIn("timeout exhausted", native["failure"].lower())
+
+    def test_missing_subscription_window_waits_before_synthesis(self):
+        from viberr_runner.test_native_lifecycle import SubscriptionGate
+
+        self.enable_complete_review()
+        usage = SubscriptionGate(self.fixture)
+        self.advance(lambda: self.roles().count("reviewer-code") == 2)
+        usage.five_hour = None
+        self.fixture.step()
+        native = self.fixture.state["native"]
+        states = native["factory"]["roles"]
+        synthesis = states["reviewer-code:1:synthesis"]["request"]["operation_id"]
+        self.assertEqual(
+            self.fixture.executor.status(synthesis)["state"], "not-started"
+        )
+        self.assertEqual(self.roles().count("reviewer-code"), 2)
+        self.assertNotIn("reviewer-code:1", native["factory"]["artifacts"])
+        self.assertEqual(
+            self.fixture.state["gates"]["checkpoint"]["reasons"], ["usage_missing"]
+        )
+        usage.five_hour = 90
+        self.advance(lambda: native.get("phase") == "delivery")
+        self.assertEqual(self.roles().count("reviewer-code"), 3)
+        self.assertIn(synthesis, self.fixture.executor.started)
+
+    def test_subscription_is_rechecked_after_review_inputs_are_verified(self):
+        from viberr_runner.test_native_lifecycle import SubscriptionGate
+
+        self.enable_complete_review(large=False)
+        usage = SubscriptionGate(self.fixture)
+        self.advance(
+            lambda: self.fixture.state["native"].get("factory", {}).get("stage")
+            == "review"
+        )
+        verify = FactoryReviewLoop.review_dispatch_guard
+
+        def verify_then_close_window(loop, source, plan):
+            verify(loop, source, plan)
+            usage.five_hour = None
+
+        with patch.object(
+            FactoryReviewLoop, "review_dispatch_guard", verify_then_close_window
+        ):
+            self.fixture.step()
+        native = self.fixture.state["native"]
+        reviewer = native["factory"]["roles"]["reviewer-code:1:single:1"]["request"][
+            "operation_id"
+        ]
+        self.assertEqual(self.fixture.executor.status(reviewer)["state"], "not-started")
+        self.assertEqual(
+            self.fixture.state["gates"]["checkpoint"]["reasons"], ["usage_missing"]
+        )
+        usage.five_hour = 90
+        self.advance(lambda: native.get("phase") == "delivery")
+        self.assertEqual(self.fixture.executor.started.count(reviewer), 1)
+
+    def test_prepared_factory_role_polls_do_not_accumulate_children(self):
+        from viberr_runner.test_native_lifecycle import SubscriptionGate
+
+        self.enable_complete_review(large=False)
+        usage = SubscriptionGate(self.fixture)
+        checkpoint = self.fixture.host.checkpoint
+        deny_model = False
+
+        def missing_at_model_checkpoint(**kwargs):
+            if not deny_model or kwargs.get("checkpoint") != "model":
+                return checkpoint(**kwargs)
+            usage.five_hour = None
+            try:
+                return checkpoint(**kwargs)
+            finally:
+                usage.five_hour = 90
+
+        self.fixture.host.checkpoint = missing_at_model_checkpoint
+        for stage, key in (
+            ("build", "build:1"),
+            ("review", "reviewer-code:1:single:1"),
+            ("decision", "decision:1"),
+        ):
+            self.advance(
+                lambda: self.fixture.state["native"].get("factory", {}).get("stage")
+                == stage
+            )
+            deny_model = True
+            self.fixture.step()
+            native = self.fixture.state["native"]
+            operation = native["factory"]["roles"][key]["request"]["operation_id"]
+            tracked = deepcopy(self.fixture.state["processes"])
+            for _ in range(4):
+                self.fixture.state = self.fixture.journal.load()
+                self.fixture.step()
+                self.assertEqual(
+                    self.fixture.state["gates"]["checkpoint"]["reasons"],
+                    ["usage_missing"],
+                )
+                self.assertEqual(
+                    self.fixture.executor.status(operation)["state"], "not-started"
+                )
+                self.assertEqual(self.fixture.state["processes"], tracked)
+            deny_model = False
+            self.advance(lambda: operation in self.fixture.executor.started)
+            self.assertEqual(self.fixture.executor.started.count(operation), 1)
+        self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")
+
+    def test_private_completion_rechecks_authenticated_single_review(self):
+        self.enable_complete_review(large=False)
+        self.fixture.state["run"]["run"]["configuration_snapshot"][
+            "fix_intent"
+        ] = "private"
+        original = self.fixture.queue.request
+
+        def private_source(method, path, payload=None):
+            response = original(method, path, payload)
+            if path.endswith("/secrets/") and payload["purpose"] == "issue":
+                response["access_mode"] = "source-read-only"
+            return response
+
+        self.fixture.queue.request = private_source
+        self.advance(
+            lambda: self.fixture.state["native"].get("phase") == "finish_private_fix"
+        )
+        native = self.fixture.state["native"]
+        reviewer = native["factory"]["artifacts"]["reviewer-code:1"]
+        reviewer["document"]["payload"]["coverage"].reverse()
+        reviewer["digest"] = digest(reviewer["document"])
+        self.advance(lambda: bool(self.fixture.queue.finishes))
+        self.assertIn("report", native["failure"].lower())
+        self.assertFalse(
+            any(
+                entry["kind"] == "native_private_fix"
+                for entry in self.fixture.queue.artifacts
+            )
+        )
+
+    def test_changed_reviewer_requirements_cannot_reuse_a_completed_batch(self):
+        self.enable_complete_review()
+        self.advance(lambda: self.roles().count("reviewer-code") == 2)
+        saved = self.fixture.state["native"]["factory"]["artifacts"]["routing:1"]
+        saved["document"]["payload"]["required_reviewers"].append("reviewer-security")
+        saved["digest"] = digest(saved["document"])
+        with self.assertRaisesRegex(ReconciliationRequired, "inputs changed"):
+            self.fixture.step()
+        self.assertEqual(self.roles().count("reviewer-code"), 2)
+        self.assertNotIn("decision", self.roles())
 
     def enable_followup(self):
         fixture = self.fixture

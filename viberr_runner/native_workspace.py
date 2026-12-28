@@ -4,6 +4,8 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
+import tempfile
 from uuid import UUID
 
 from .workspaces import Workspace, WorkspaceError, git, private_directory
@@ -48,6 +50,7 @@ def artifact_file(workspace: Workspace, operation_id: str, name: str) -> Path:
         "result.json",
         "events.json",
         "logs.bin",
+        "review-manifest.json",
     }:
         raise WorkspaceError("Unknown native artifact name.")
     return directory / name
@@ -60,6 +63,59 @@ def save_artifact(workspace, operation_id, name, content):
     if not path.exists():
         atomic_bytes(path, content)
     return hashlib.sha256(content).hexdigest()
+
+
+def read_review_manifest(workspace, operation_id, limit):
+    path = artifact_file(workspace, operation_id, "review-manifest.json")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        details = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_nlink != 1
+            or details.st_uid != os.getuid()
+            or details.st_mode & 0o077
+            or not 0 < details.st_size <= limit
+        ):
+            raise WorkspaceError(
+                "Factory review manifest must be a bounded private regular file."
+            )
+        content = stream.read(limit + 1)
+        if len(content) != details.st_size:
+            raise WorkspaceError("Factory review manifest changed during read.")
+        return content
+
+
+def save_review_manifest(workspace, operation_id, content, limit):
+    """Persist the immutable plan while the caller holds the workspace lock."""
+    if not 0 < len(content) <= limit:
+        raise WorkspaceError("Factory review manifest exceeds its storage limit.")
+    path = artifact_file(workspace, operation_id, "review-manifest.json")
+    try:
+        original = read_review_manifest(workspace, operation_id, limit)
+    except FileNotFoundError:
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".review-manifest-", dir=path.parent
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                read_review_manifest(workspace, operation_id, limit)
+            except FileNotFoundError:
+                os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        original = read_review_manifest(workspace, operation_id, limit)
+    if original != content:
+        raise WorkspaceError("An immutable factory review manifest changed.")
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def require_visible_additions(checkout: Path, paths: set[str]) -> None:

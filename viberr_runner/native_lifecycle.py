@@ -347,9 +347,11 @@ class NativeLifecycle:
     ):
         from .native_contract import status_document
 
+        pending = self.native.get("status_request")
         previous = self.native.get("last_status")
         if (
             not force
+            and not pending
             and previous
             and time.time() - previous["at"] < 15
             and previous["stage"] == stage
@@ -357,32 +359,36 @@ class NativeLifecycle:
             and not reason
         ):
             return
-        pending = self.native.get("status_request")
-        if not pending:
-            sequence = self.native.get("status_sequence", 0) + 1
-            pending = status_document(
-                sequence=sequence,
-                stage=stage,
-                wait_reason=reason,
-                detail=detail[:2000],
-                repair_count=self.native["attempt"],
-                validation_status=validation_status,
-                session_id=session_id
-                or self.native.get("agent", {}).get("session_id", ""),
-                factory_role=factory_role,
-            )
-            self.native["status_sequence"] = sequence
-            self.native["status_request"] = pending
-            self.save()
+        if pending:
+            self._send_status(pending)
+        sequence = self.native.get("status_sequence", 0) + 1
+        request = status_document(
+            sequence=sequence,
+            stage=stage,
+            wait_reason=reason,
+            detail=detail[:2000],
+            repair_count=self.native["attempt"],
+            validation_status=validation_status,
+            session_id=session_id or self.native.get("agent", {}).get("session_id", ""),
+            factory_role=factory_role,
+        )
+        if pending and pending == {**request, "sequence": pending["sequence"]}:
+            return
+        self.native["status_sequence"] = sequence
+        self.native["status_request"] = request
+        self.save()
+        self._send_status(request)
+
+    def _send_status(self, request):
         self.client.request(
             "POST",
             f"/api/v1/runner/runs/{self.run_id}/native/status/",
-            {"claim_token": self.token, **pending},
+            {"claim_token": self.token, **request},
         )
         self.native["last_status"] = {
             "at": time.time(),
-            "stage": pending["stage"],
-            "factory_role": pending.get("factory_role", ""),
+            "stage": request["stage"],
+            "factory_role": request.get("factory_role", ""),
         }
         self.native.pop("status_request", None)
         self.save()
@@ -634,6 +640,11 @@ class NativeLifecycle:
             reason = WAIT_FOR_PROCESSING_CONTROLS
         self.status("waiting", reason=reason)
 
+    def require_factory_role_registration(self, role, capabilities):
+        from .factory_lifecycle import FactoryLifecycle
+
+        FactoryLifecycle(self).require_role_registration(role, capabilities)
+
     def checkpoint(
         self,
         *,
@@ -660,33 +671,30 @@ class NativeLifecycle:
         if not allowed:
             self.resources.controls(self.run_id, self.executor, pause=True)
             self.native["paused"] = True
+            self.save()
             self.report_control_wait()
             return False
         if self.run["run"].get("cancellation_requested_at"):
             return False
+        factory_role = (
+            self.active_factory_role()
+            if active_prompt and self.native["phase"] == "factory"
+            else None
+        )
         if (
             publication_intent is not None
             or force_source
             or time.time() - self.native.get("source_checked_at", 0) >= 30
         ):
-            from .native_validation import validation_diagnostics
-
-            diagnostic = validation_diagnostics(
-                self.policy, self.executor, self.selected_profile
+            capabilities = self.executor.capabilities()
+            if factory_role is not None:
+                self.require_factory_role_registration(factory_role, capabilities)
+            self.require_runtime(
+                capabilities,
+                supervising=active_prompt
+                and not force_source
+                and publication_intent is None,
             )
-            if diagnostic.get("ready") is not True:
-                raise NativeFailure(
-                    diagnostic.get("reason")
-                    or "Current validation runtime is unavailable."
-                )
-            if self.native.get("context"):
-                if (
-                    self.executor.capabilities().get("binding_digest")
-                    != self.native["context"]["document"]["runtime_binding_digest"]
-                ):
-                    raise NativeFailure(
-                        "Installed runtime changed; stop the original native attempt."
-                    )
             if self.native.get("context"):
                 if role is None:
                     account = self.native["context"]["document"]["account"]
@@ -730,11 +738,17 @@ class NativeLifecycle:
         if self.native.get("paused"):
 
             def before_resume():
-                return (
+                if not (
                     self.local_checkpoint()
                     and self.host.checkpoint(checkpoint="periodic", resume=True)
                     and self.local_checkpoint()
-                )
+                ):
+                    return False
+                capabilities = self.executor.capabilities()
+                self.require_runtime(capabilities, resuming=True)
+                if factory_role is not None:
+                    self.require_factory_role_registration(factory_role, capabilities)
+                return self.local_checkpoint()
 
             resumed = self.resources.controls(
                 self.run_id,
@@ -752,33 +766,131 @@ class NativeLifecycle:
             self.save()
         return True
 
+    def require_runtime(self, capabilities, *, supervising=False, resuming=False):
+        from .native_validation import validation_diagnostics
+
+        supervised_operation = None
+        if resuming or (supervising and capabilities.get("accepting_work") is False):
+            supervised_operation = self.supervised_operation(
+                capabilities, allow_exited=resuming
+            )
+        if resuming and supervised_operation is None:
+            raise ReconciliationRequired(
+                "Worker does not confirm the original operation before resume."
+            )
+        diagnostic = validation_diagnostics(
+            self.policy,
+            self.executor,
+            self.selected_profile,
+            capabilities=capabilities,
+            supervised_operation=supervised_operation,
+        )
+        if diagnostic.get("ready") is not True:
+            raise NativeFailure(
+                diagnostic.get("reason") or "Current validation runtime is unavailable."
+            )
+        if (
+            self.native.get("context")
+            and capabilities.get("binding_digest")
+            != self.native["context"]["document"]["runtime_binding_digest"]
+        ):
+            raise NativeFailure(
+                "Installed runtime changed; stop the original native attempt."
+            )
+
+    def supervised_operation(self, capabilities, *, allow_exited=False):
+        from .native_contract import validate_execution_identity
+
+        active_operation_id = capabilities.get("active_operation_id")
+        idle = (
+            allow_exited
+            and capabilities.get("accepting_work") is True
+            and active_operation_id is None
+        )
+        if capabilities.get("fenced") is not False or (
+            not idle and not isinstance(active_operation_id, str)
+        ):
+            return None
+        if self.native["phase"] == "agent":
+            agent = self.native.get("agent", {})
+            if agent.get("start_intent") is not True:
+                return None
+            frozen_operation_id = agent.get("request", {}).get("operation_id")
+            session = agent.get("session") or {}
+        elif self.native["phase"] == "factory":
+            frozen_operation_id, operation = self.active_factory_operation()
+            session = operation.get("session") or {}
+        else:
+            return None
+        operation_id = frozen_operation_id if idle else active_operation_id
+        resources = self.resources.load(self.run_id)
+        if operation_id not in resources.get("dispatched", {}):
+            return None
+        record = resources["operations"][operation_id]
+        manifest = session.get("manifest", {})
+        if (
+            frozen_operation_id != operation_id
+            or record["kind"] != "agent"
+            or record["manifest"] != manifest
+            or manifest.get("operation_id") != operation_id
+            or manifest.get("run_id") != self.run_id
+        ):
+            return None
+        expected = validate_execution_identity(session.get("execution_identity"))
+        if expected["instance_id"] != resources["instance_id"] or any(
+            capabilities.get(key) != value for key, value in expected.items()
+        ):
+            raise ReconciliationRequired(
+                "Active native operation belongs to a different worker instance, boot or runtime binding."
+            )
+        receipt = self.resources.verify_presence(resources, operation_id, self.executor)
+        status = self.executor.status(operation_id)
+        states = {"exited"} if idle else {"running", "exited"}
+        if (
+            receipt["state"] not in states
+            or (
+                receipt["state"] == "exited"
+                and receipt.get("resources_terminated") is not True
+            )
+            or status.get("state") not in states
+            or status.get("operation_id") != operation_id
+            or status.get("execution_identity") != expected
+            or status.get("worker_boot") != expected["worker_boot"]
+        ):
+            raise ReconciliationRequired(
+                "Active native operation lacks current worker status and presence proof."
+            )
+        return operation_id
+
     def supervising_prompt(self, stage):
         if stage == "agent":
             return self.native.get("agent", {}).get("start_intent") is True
         if stage != "factory":
             return False
+        return bool(self.active_factory_operations())
+
+    def active_factory_operations(self):
         operations = (
             self.native.get("factory", {}).get("recovery", {}).get("operations", {})
         )
-        return any(
-            operation.get("dispatched_at") is not None
-            and operation["state"] in {"dispatching", "running", "unknown"}
-            for operation in operations.values()
-        )
-
-    def active_factory_role(self):
-        operations = self.native["factory"]["recovery"]["operations"]
-        active = [
-            operation["binding"]["role"]
-            for operation in operations.values()
+        return [
+            (operation_id, operation)
+            for operation_id, operation in operations.items()
             if operation.get("dispatched_at") is not None
             and operation["state"] in {"dispatching", "running", "unknown"}
         ]
+
+    def active_factory_operation(self):
+        active = self.active_factory_operations()
         if len(active) != 1:
             raise ReconciliationRequired(
                 "Reconcile the original factory role before resuming."
             )
         return active[0]
+
+    def active_factory_role(self):
+        _, operation = self.active_factory_operation()
+        return operation["binding"]["role"]
 
     @staticmethod
     def check_model_deadline(deadline):
@@ -1692,6 +1804,7 @@ class NativeLifecycle:
         return NativeDelivery(self).step()
 
     def finish_private_fix(self):
+        from .factory_reviews import coverage_enabled
         from .native_contract import independent_validation, sha
         from .private_fix import KIND, OUTCOME, candidate_diff, operation_id, safe_diff
 
@@ -1719,34 +1832,43 @@ class NativeLifecycle:
         base = self.native["context"]["document"]["repository"]["base_revision"]
         sha(base, git=True)
         sha(commit, git=True)
-        try:
-            verified = (
-                base == workspace["base_revision"]
-                and git(
-                    ["--no-replace-objects", "rev-parse", "--verify", "HEAD"], checkout
+        if self.factory_enabled and coverage_enabled(self.snapshot):
+            from .factory_lifecycle import FactoryLifecycle
+            from .factory_reviews import FactoryReviewLoop
+
+            FactoryReviewLoop(FactoryLifecycle(self)).require_saved_decision(base)
+        else:
+            try:
+                verified = (
+                    base == workspace["base_revision"]
+                    and git(
+                        ["--no-replace-objects", "rev-parse", "--verify", "HEAD"],
+                        checkout,
+                    )
+                    == commit
+                    and git(
+                        [
+                            "--no-replace-objects",
+                            "rev-parse",
+                            "--verify",
+                            commit + "^{tree}",
+                        ],
+                        checkout,
+                    )
+                    == workspace["tree_sha"]
+                    and git(
+                        ["--no-replace-objects", "merge-base", base, commit], checkout
+                    )
+                    == base
                 )
-                == commit
-                and git(
-                    [
-                        "--no-replace-objects",
-                        "rev-parse",
-                        "--verify",
-                        commit + "^{tree}",
-                    ],
-                    checkout,
+            except TimeoutExpired:
+                raise NativeFailure(
+                    "Timed out checking the local private candidate."
+                ) from None
+            if not verified:
+                raise NativeFailure(
+                    "Private completion differs from the inspected validated candidate."
                 )
-                == workspace["tree_sha"]
-                and git(["--no-replace-objects", "merge-base", base, commit], checkout)
-                == base
-            )
-        except TimeoutExpired:
-            raise NativeFailure(
-                "Timed out checking the local private candidate."
-            ) from None
-        if not verified:
-            raise NativeFailure(
-                "Private completion differs from the inspected validated candidate."
-            )
         try:
             response = self.client.request("GET", f"{prefix}/operations/{identity}/")[
                 "response"

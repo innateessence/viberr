@@ -19,21 +19,30 @@ from viberr_executor.artifacts import pack, result_manifest
 from viberr_executor.contracts import canonical, digest
 from viberr_executor.validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 from viberr_runner import native_contract as contract
+from viberr_runner.factory_coverage import MAX_BATCHED_RUN_OPERATIONS
 from viberr_executor.compact_profiles import profiles as installed_profiles
 from viberr_executor.integrated_profiles import VERSIONS
 from viberr_runner.native_sessions import NativeSession
+from viberr_runner.test_native_contract import stopped_local_children
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, requeue_items, refresh_issue_for_launch
 
 from .auth import token_digest
-from .models import Run, RunnerIdentity
+from .models import Run, RunEvidence, RunnerIdentity
 from .native_services import selected_account, update_status
 from .shared_selection import candidates
 from .plan_services import save_context, save_plan
 from .recovery_services import request_cancellation
 from .retention import acknowledge, purge_run
 from .secrets import secret_document
-from .services import RunConflict, claim_run, finish_run, record_evidence, recover_claim
+from .services import (
+    MAX_EVIDENCE_BYTES,
+    RunConflict,
+    claim_run,
+    finish_run,
+    record_evidence,
+    recover_claim,
+)
 from .settings_models import RunnerSchedule, RunnerSettings
 from .test_settings import ConfiguredProjectMixin
 from .test_support import (
@@ -1973,6 +1982,199 @@ class UnittestRecipeProtocolTests(NativeProtocolMixin, TestCase):
             self.run.configuration_snapshot["execution_policy"]["validation_profile"],
             STDLIB_PROFILE_ID,
         )
+
+
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+class NativeTerminationHTTPTests(NativeProtocolMixin, TestCase):
+    def termination_artifact(self, children):
+        return {
+            "claim_token": str(self.claim),
+            "operation_id": str(uuid4()),
+            "kind": "native_termination",
+            "data": contract.termination_record(
+                intent_ids=self.intent_ids,
+                operations=self.operations,
+                local_processes=stopped_local_children(children),
+                publications=self.publications,
+            ),
+        }
+
+    def post_artifact_bytes(self, body):
+        return self.client.post(
+            reverse("runner_artifact", args=[self.run.pk]),
+            body,
+            content_type="application/json",
+        )
+
+    def test_large_proof_with_full_worker_operation_capacity_releases_claim(self):
+        self.complete_agent()
+        # Seed the other registered operations so the test exercises settlement
+        # with the full intent inventory without running additional agents.
+        intents = []
+        for _ in range(MAX_BATCHED_RUN_OPERATIONS - 1):
+            value = self.ordinary_intent()
+            intent_id = uuid4()
+            operation_id = value["data"]["session"]["manifest"]["operation_id"]
+            intents.append(
+                RunEvidence(
+                    run=self.run,
+                    operation_id=intent_id,
+                    kind="native_intent",
+                    payload=value,
+                )
+            )
+            self.intent_ids.append(str(intent_id))
+            self.operations.append(
+                self.observed(operation_id, self.original, self.changed)
+            )
+        RunEvidence.objects.bulk_create(intents)
+        upload = self.termination_artifact(240)
+        self.assertEqual(len(upload["data"]["operations"]), 45)
+        self.assertGreater(len(contract.canonical(upload["data"])), MAX_EVIDENCE_BYTES)
+
+        altered = copy.deepcopy(upload)
+        known = contract.intent_operations(self.agent_intent.payload)[0]
+        receipt = next(
+            entry
+            for entry in altered["data"]["operations"]
+            if entry["operation_id"] == known
+        )
+        receipt["receipt_digest"] = "a" * 64
+        response = self.post("runner_artifact", altered)
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn("changed a protected result", response.json()["error"])
+
+        response = self.post("runner_artifact", upload)
+        self.assertEqual(response.status_code, 200, response.content[:256])
+        self.assertEqual(response.json()["evidence"]["data"], upload["data"])
+        compact = contract.canonical(upload)
+        self.assertGreater(len(compact), MAX_EVIDENCE_BYTES)
+        replayed = self.post_artifact_bytes(compact)
+        self.assertEqual(replayed.status_code, 200, replayed.content[:256])
+        self.assertEqual(replayed.json(), response.json())
+        altered = copy.deepcopy(upload)
+        altered["data"]["local_processes"][0]["returncode"] = -15
+        rejected_replay = self.post("runner_artifact", altered)
+        self.assertEqual(
+            rejected_replay.status_code, 409, rejected_replay.content[:256]
+        )
+        self.assertEqual(self.run.evidence.filter(kind="native_termination").count(), 1)
+
+        finished = self.post(
+            "runner_finish",
+            {
+                "claim_token": str(self.claim),
+                "status": "failed",
+                "outcome": "no_change",
+                "error_summary": "No changes needed.",
+            },
+        )
+        self.assertEqual(finished.status_code, 200, finished.content[:256])
+        self.run.refresh_from_db()
+        self.item.refresh_from_db()
+        self.assertEqual(self.run.state, Run.State.COMPLETED)
+        self.assertIsNone(self.run.active_slot)
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+        self.assertEqual(
+            self.client.get(reverse("runner_active")).json(),
+            {"run": None, "item": None},
+        )
+
+    def test_large_proof_rejects_invalid_children(self):
+        baseline = self.termination_artifact(500)
+        duplicate_id = baseline["data"]["local_processes"][1]["operation_id"]
+        for update, expected in (
+            ({"status": "running"}, "unconfirmed"),
+            ({"operation_id": duplicate_id}, "unique"),
+            ({"boot_id": "invalid"}, "UUIDs"),
+            ({"pid": 0}, "positive integers"),
+            ({"returncode": 10**300}, "byte limit"),
+            ({"extra": "x"}, "unknown fields"),
+        ):
+            with self.subTest(expected=expected):
+                upload = copy.deepcopy(baseline)
+                upload["data"]["local_processes"][0].update(update)
+                self.assertGreater(len(contract.canonical(upload)), MAX_EVIDENCE_BYTES)
+                response = self.post("runner_artifact", upload)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(expected, response.json()["errors"]["native"][0])
+        self.assertFalse(self.run.evidence.exists())
+
+    def test_large_proof_rejects_non_list_bytes(self):
+        upload = self.termination_artifact(500)
+        standard = json.dumps(upload).encode()
+        oversized_core = dict(upload, claim_token="x" * MAX_EVIDENCE_BYTES)
+        arbitrary_kind = dict(upload, kind="diagnostic")
+        for body, expected in (
+            (b" " + standard, "standard or compact"),
+            (b'{"kind":"diagnostic",' + standard[1:], "standard or compact"),
+            (
+                contract.canonical(oversized_core),
+                "Termination evidence exceeds its byte limit",
+            ),
+            (contract.canonical(arbitrary_kind), "Use at most 65536 bytes"),
+        ):
+            with self.subTest(expected=expected):
+                response = self.post_artifact_bytes(body)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(expected, response.json()["errors"]["body"][0])
+        self.assertFalse(self.run.evidence.exists())
+
+    def test_small_proof_still_accepts_indented_json(self):
+        upload = self.termination_artifact(1)
+        response = self.post_artifact_bytes(json.dumps(upload, indent=2).encode())
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["evidence"]["data"], upload["data"])
+
+    def test_large_proof_enforces_exact_wire_list_byte_limit(self):
+        upload = self.termination_artifact(contract.MAX_TERMINATION_LOCAL_PROCESSES)
+        children = upload["data"]["local_processes"]
+        limit = contract.MAX_TERMINATION_LOCAL_LIST_BYTES
+        remaining = limit - len(json.dumps(children).encode())
+        for child in children:
+            if not remaining:
+                break
+            available = contract.MAX_TERMINATION_LOCAL_PROCESS_BYTES - len(
+                contract.canonical(child)
+            )
+            digits = min(available, remaining)
+            child["returncode"] = 10**digits
+            remaining -= digits
+        self.assertEqual(len(json.dumps(children).encode()), limit)
+        response = self.post("runner_artifact", upload)
+        self.assertEqual(response.status_code, 200, response.content[:256])
+
+        children[-1]["returncode"] = 10
+        self.assertEqual(len(json.dumps(children).encode()), limit + 1)
+        response = self.post("runner_artifact", dict(upload, operation_id=str(uuid4())))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(
+            "Termination evidence exceeds its byte limit",
+            response.json()["errors"]["body"][0],
+        )
+        self.assertEqual(self.run.evidence.filter(kind="native_termination").count(), 1)
+
+    def test_artifact_above_absolute_limit_is_rejected_before_parse(self):
+        limit = MAX_EVIDENCE_BYTES + contract.MAX_TERMINATION_LOCAL_LIST_BYTES
+        with patch(
+            "runner_control.api.read_body",
+            side_effect=AssertionError("Unexpected JSON parse"),
+        ):
+            response = self.post_artifact_bytes(b" " * (limit + 1))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(), {"errors": {"body": [f"Use at most {limit} bytes."]}}
+        )
+
+    def test_large_proof_cannot_be_saved_under_a_redacted_kind(self):
+        self.github.set_secret("termination")
+        type(self.github).objects.filter(pk=self.github.pk).update(
+            encrypted_payload=self.github.encrypted_payload
+        )
+        response = self.post("runner_artifact", self.termination_artifact(500))
+        self.assertEqual(response.status_code, 409, response.content[:256])
+        self.assertIn("evidence kind conflicts", response.json()["error"])
+        self.assertFalse(self.run.evidence.exists())
 
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)

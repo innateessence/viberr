@@ -5,6 +5,7 @@ from django.http import JsonResponse
 from django.views.decorators.debug import sensitive_variables
 
 from viberr_app.api import read_body, string_field
+from viberr_runner import native_contract
 from viberr_runner.private_fix import KIND as PRIVATE_FIX
 from work_queue.api import item_data
 from work_queue.github import GitHubAPIError
@@ -254,13 +255,53 @@ def recover(request, run_id):
 
 
 @sensitive_variables()
-def bounded_data(request, fields):
-    if len(request.body) > MAX_EVIDENCE_BYTES:
+def validate_large_termination_body(body, data):
+    from .native_services import checked
+
+    if data.get("kind") != "native_termination":
         raise ValidationError({"body": f"Use at most {MAX_EVIDENCE_BYTES} bytes."})
+    payload = data.get("data")
+    checked(native_contract.validate_native_artifact)("native_termination", payload)
+    core = {**data, "data": {**payload, "local_processes": []}}
+    # Matching the serialized request lets us charge exact wire bytes to each
+    # part without letting whitespace or duplicate keys use the list allowance.
+    for separators in ((", ", ": "), (",", ":")):
+        if body != json.dumps(data, separators=separators).encode():
+            continue
+        core_size = len(json.dumps(core, separators=separators).encode())
+        list_size = len(body) - core_size + 2
+        if (
+            core_size <= MAX_EVIDENCE_BYTES
+            and list_size <= native_contract.MAX_TERMINATION_LOCAL_LIST_BYTES
+        ):
+            return
+        raise ValidationError({"body": "Termination evidence exceeds its byte limit."})
+    raise ValidationError(
+        {"body": "Use standard or compact JSON for large termination evidence."}
+    )
+
+
+@sensitive_variables()
+def bounded_data(request, fields, *, termination_artifact=False):
+    limit = MAX_EVIDENCE_BYTES
+    if termination_artifact:
+        limit += native_contract.MAX_TERMINATION_LOCAL_LIST_BYTES
+        try:
+            declared_size = int(request.META.get("CONTENT_LENGTH") or 0)
+        except (TypeError, ValueError):
+            raise ValidationError({"body": "Send a valid Content-Length."}) from None
+        if declared_size > limit:
+            raise ValidationError({"body": f"Use at most {limit} bytes."})
+    body = request.body
+    if len(body) > limit:
+        raise ValidationError({"body": f"Use at most {limit} bytes."})
     try:
         data = read_body(request, fields)
     except RecursionError:
         raise ValidationError({"body": "Reduce JSON nesting."}) from None
+    extended = len(body) > MAX_EVIDENCE_BYTES
+    if extended:
+        validate_large_termination_body(body, data)
     payload = data.get("data", {})
     if not isinstance(payload, dict):
         raise ValidationError({"data": "Send a JSON object."})
@@ -302,6 +343,10 @@ def bounded_data(request, fields):
         if not safe:
             data["triage_report"] = {}
     data = redact_payload(data, secrets)
+    if extended and data.get("kind") != "native_termination":
+        raise ValidationError(
+            {"body": "Large evidence requires a native termination artifact."}
+        )
     data["claim_token"] = token
     return data
 
@@ -337,7 +382,11 @@ def progress(request, run_id):
 @runner_api_view("POST")
 @sensitive_variables()
 def artifact(request, run_id):
-    data = bounded_data(request, ["operation_id", "claim_token", "kind", "data"])
+    data = bounded_data(
+        request,
+        ["operation_id", "claim_token", "kind", "data"],
+        termination_artifact=True,
+    )
     kind = string_field(data, "kind", max_length=80)
     if not kind or kind == "progress":
         raise ValidationError(

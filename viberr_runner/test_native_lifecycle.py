@@ -10,18 +10,29 @@ import subprocess
 from pathlib import Path
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 from uuid import uuid4
 
-from viberr_runner.client import ConflictError, NotFoundError, SupersededSourceError
+from viberr_runner.client import (
+    AmbiguousRequest,
+    ConflictError,
+    NotFoundError,
+    SupersededSourceError,
+)
 from viberr_runner.controller import Controller
 from viberr_runner.backend_registry import BackendRegistry
-from viberr_runner.gates import GateEvaluator, UsageReading, UsageWindow
+from viberr_runner.gates import (
+    GateEvaluator,
+    UsageReading,
+    UsageWindow,
+    WAIT_FOR_PROCESSING_CONTROLS,
+)
 from viberr_runner.journal import Journal
-from viberr_runner.native_lifecycle import NativeLifecycle
+from viberr_runner.native_lifecycle import NativeFailure, NativeLifecycle
 from viberr_runner.native_github import NativeGitHub
 from viberr_runner.policy import ExecutionPolicy
 from viberr_runner.private_fix import KIND as PRIVATE_FIX
@@ -67,6 +78,8 @@ class Executor:
         self.no_change = False
         self.validation_failures = 0
         self.unknown = set()
+        self.active = None
+        self.fenced = False
 
     def capabilities(self):
         return {
@@ -75,7 +88,9 @@ class Executor:
             "protocol_version": PROTOCOL_VERSION,
             "qualification_version": QUALIFICATION_VERSION,
             "qualified": True,
-            "accepting_work": True,
+            "accepting_work": self.active is None and not self.fenced,
+            "active_operation_id": self.active,
+            "fenced": self.fenced,
             "binding_digest": "e" * 64,
             "instance_id": self.instance,
             "worker_boot": self.boot,
@@ -564,10 +579,7 @@ class NativeLifecycleTests(unittest.TestCase):
         self.assertEqual(self.engine().step(self.state), "running")
         [operation] = self.executor.started
         complete = self.executor.status(operation)
-        self.executor.states[operation] = {
-            "operation_id": operation,
-            "state": "running",
-        }
+        self.occupied_worker(operation)
         self.executor.pause = Mock()
         self.executor.resume = Mock()
         self.state = self.journal.load()
@@ -586,8 +598,201 @@ class NativeLifecycleTests(unittest.TestCase):
         self.executor.resume.assert_called_once_with(operation)
 
         self.executor.states[operation] = complete
+        self.executor.active = None
         self.assertEqual(self.engine().step(self.state), "continue")
         self.assertEqual(self.state["native"]["phase"], "import_candidate")
+        self.assertEqual(self.executor.started, [operation])
+
+    def occupied_worker(self, operation):
+        self.executor.active = operation
+        self.executor.states[operation] = {
+            "operation_id": operation,
+            "state": "running",
+            "execution_identity": self.executor.identity(),
+        }
+
+    def test_busy_worker_supervision_cannot_admit_a_new_dispatch(self):
+        self.advance("agent")
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        self.occupied_worker(operation)
+        engine = self.engine()
+        engine.state = self.state
+        engine.native["source_checked_at"] = 0
+        self.assertTrue(engine.checkpoint(active_prompt=True))
+        with self.assertRaisesRegex(NativeFailure, "capacity blocks validation"):
+            engine.model_dispatch_checkpoint(
+                engine.native["agent"]["request"]["deadline"]
+            )
+        self.assertEqual(self.executor.started, [operation])
+
+    def test_busy_worker_checks_owner_qualification_profiles_binding_and_fence(self):
+        self.advance("agent")
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        self.occupied_worker(operation)
+        qualified = self.executor.capabilities()
+        engine = self.engine()
+        engine.state = self.state
+        engine.native["source_checked_at"] = 0
+        other_operation = str(uuid4())
+        manifest = {
+            **self.executor.manifests[operation],
+            "operation_id": other_operation,
+        }
+        self.executor.prepare(manifest)
+        engine.resources.operation(self.run_id, manifest, kind="agent")
+        engine.resources.dispatch(self.run_id, other_operation)
+        self.executor.states[other_operation]["state"] = "running"
+
+        for field, value in (
+            ("active_operation_id", str(uuid4())),
+            ("active_operation_id", other_operation),
+            ("active_operation_id", None),
+            ("fenced", True),
+            ("fenced", None),
+            ("qualified", False),
+            ("profiles", []),
+        ):
+            with (
+                self.subTest(field=field, value=value),
+                patch.object(
+                    self.executor,
+                    "capabilities",
+                    return_value={**qualified, field: value},
+                ),
+                self.assertRaises(NativeFailure),
+            ):
+                engine.checkpoint(active_prompt=True)
+
+        for field, value in (
+            ("instance_id", str(uuid4())),
+            ("instance_id", None),
+            ("worker_boot", str(uuid4())),
+            ("worker_boot", None),
+            ("binding_digest", "a" * 64),
+            ("binding_digest", None),
+        ):
+            with (
+                self.subTest(field=field, value=value),
+                patch.object(
+                    self.executor,
+                    "capabilities",
+                    return_value={**qualified, field: value},
+                ),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                engine.checkpoint(active_prompt=True)
+
+        proof = self.executor.states[operation]["execution_identity"]
+        proof["worker_boot"] = str(uuid4())
+        with self.assertRaisesRegex(
+            ReconciliationRequired, "status and presence proof"
+        ):
+            engine.checkpoint(active_prompt=True)
+        self.assertEqual(self.executor.started, [operation])
+
+    def test_recent_source_refresh_does_not_allow_unqualified_or_replaced_resume(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self)
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        self.occupied_worker(operation)
+        self.executor.pause = Mock()
+        self.executor.resume = Mock()
+        usage.configuration["global"]["paused"] = True
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+
+        usage.configuration["global"]["paused"] = False
+        engine = self.engine()
+        engine.state = self.journal.load()
+        engine.native["source_checked_at"] = time.time()
+        qualified = self.executor.capabilities()
+        for fields, error in (
+            ({"qualified": False}, NativeFailure),
+            ({"worker_boot": str(uuid4())}, ReconciliationRequired),
+        ):
+            with (
+                self.subTest(fields=fields),
+                patch.object(
+                    self.executor,
+                    "capabilities",
+                    return_value={**qualified, **fields},
+                ),
+                self.assertRaises(error),
+            ):
+                engine.checkpoint(active_prompt=True)
+            self.assertTrue(engine.native["paused"])
+        self.executor.resume.assert_not_called()
+
+    def test_resume_gate_can_reconcile_exact_operation_finishing_in_the_same_slot(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self)
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        terminal = self.executor.status(operation)
+        self.occupied_worker(operation)
+        self.executor.pause = Mock()
+        self.executor.resume = Mock(return_value=terminal)
+        usage.configuration["global"]["paused"] = True
+        self.assertEqual(self.engine().step(self.state), "wait")
+        usage.configuration["global"]["paused"] = False
+        checkpoint = self.host.checkpoint
+
+        def complete_after_gate(**kwargs):
+            allowed = checkpoint(**kwargs)
+            if allowed and kwargs.get("resume"):
+                self.executor.states[operation] = terminal
+                self.executor.active = None
+            return allowed
+
+        with patch.object(self.host, "checkpoint", side_effect=complete_after_gate):
+            self.assertEqual(self.engine().step(self.state), "continue")
+        self.executor.resume.assert_called_once_with(operation)
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(self.state["native"]["phase"], "import_candidate")
+
+    def test_waiting_status_survives_lost_implementation_and_wait_responses(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self)
+        original = self.queue.request
+        sent, accepted = [], {}
+
+        def request(method, path, payload=None):
+            if path.endswith("/native/status/"):
+                document = deepcopy(payload)
+                sent.append(document)
+                sequence = document["sequence"]
+                if sequence not in accepted:
+                    accepted[sequence] = document
+                    raise AmbiguousRequest("Fixture lost the accepted native status.")
+                self.assertEqual(accepted[sequence], document)
+            return original(method, path, payload)
+
+        with patch.object(self.queue, "request", side_effect=request):
+            with self.assertRaises(AmbiguousRequest):
+                self.engine().step(self.state)
+            [operation] = self.executor.started
+            self.occupied_worker(operation)
+            self.executor.pause = Mock()
+            usage.configuration["global"]["paused"] = True
+            self.state = self.journal.load()
+            with self.assertRaises(AmbiguousRequest):
+                self.engine().step(self.state)
+            self.state = self.journal.load()
+            self.assertTrue(self.state["native"]["paused"])
+            self.assertEqual(self.state["native"]["status_request"]["stage"], "waiting")
+            self.assertEqual(self.engine().step(self.state), "wait")
+
+        implementation, waiting = accepted.values()
+        self.assertEqual(implementation["stage"], "implementation")
+        self.assertEqual(waiting["stage"], "waiting")
+        self.assertEqual(waiting["wait_reason"], WAIT_FOR_PROCESSING_CONTROLS)
+        self.assertEqual(waiting["sequence"], implementation["sequence"] + 1)
+        self.assertEqual(sent, [implementation, implementation, waiting, waiting])
+        self.assertNotIn("status_request", self.state["native"])
+        self.assertEqual(self.state["native"]["last_status"]["stage"], "waiting")
         self.assertEqual(self.executor.started, [operation])
 
     def test_controls_close_during_worker_prepare_and_the_waiting_prompt_expires(self):
@@ -651,10 +856,7 @@ class NativeLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(self.engine().step(self.state), "running")
         [operation] = self.executor.started
-        self.executor.states[operation] = {
-            "operation_id": operation,
-            "state": "running",
-        }
+        self.occupied_worker(operation)
         self.executor.pause = Mock()
         self.executor.resume = Mock()
         controls["paused"] = True
@@ -701,11 +903,8 @@ class NativeLifecycleTests(unittest.TestCase):
         self.advance("agent")
         self.assertEqual(self.engine().step(self.state), "running")
         operation = self.executor.started[0]
-        self.executor.states[operation] = {
-            "operation_id": operation,
-            "state": "running",
-            "container_id": "same-container",
-        }
+        self.occupied_worker(operation)
+        self.executor.states[operation]["container_id"] = "same-container"
         self.executor.pause = Mock(return_value={"paused": True})
         self.executor.resume = Mock(return_value={"paused": False})
         self.state["native"]["source_checked_at"] = 0
@@ -762,11 +961,7 @@ class NativeLifecycleTests(unittest.TestCase):
         self.advance("agent")
         self.engine().step(self.state)
         operation = self.executor.started[0]
-        self.executor.states[operation] = {
-            "operation_id": operation,
-            "state": "running",
-            "container_id": "same-container",
-        }
+        self.occupied_worker(operation)
         self.executor.pause = Mock(side_effect=ExecutorUnavailable("Lost pause reply"))
         self.executor.resume = Mock(return_value={"paused": False})
         self.state["native"]["source_checked_at"] = 0

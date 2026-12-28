@@ -101,6 +101,8 @@ class CompactWorkerRuntime(SlotRuntime):
         self.connections = connections
         self.services = services
         self.pending_operation = ""
+        self.connection_controls = threading.Lock()
+        self.granted_operation = ""
         self.source_modes = {}
         self.validation_profile = validation_profile
         self.image_facts = ImageFacts()
@@ -172,13 +174,21 @@ class CompactWorkerRuntime(SlotRuntime):
 
             roles = qualified_roles(self, identity)
             browser = roles.pop("browser", None)
+        # Connection mediation must be able to inspect admission during slot startup.
+        with self.admission_lock:
+            active_operation_id = self.active or None
+            fence_reason = self.fenced
         return {
             "schema_version": 1,
             "protocol_version": 2,
             "qualification_version": 1,
             **identity,
             "qualified": qualified,
-            "accepting_work": qualified and not self.active and not self.fenced,
+            "accepting_work": qualified
+            and active_operation_id is None
+            and not fence_reason,
+            "active_operation_id": active_operation_id,
+            "fenced": bool(fence_reason),
             "profiles": [
                 {**profile.data(), "profile_digest": profile.digest}
                 for profile in self.profiles.values()
@@ -189,7 +199,7 @@ class CompactWorkerRuntime(SlotRuntime):
             "image_digest": profile.image,
             "qualification_digest": digest(canonical(report)) if qualified else "",
             "tool_provenance": boundary.get("local_database", {}),
-            "reason": self.fenced
+            "reason": fence_reason
             or (
                 "Compact worker boot qualified."
                 if qualified
@@ -514,7 +524,7 @@ class CompactWorkerRuntime(SlotRuntime):
                 raise BuildWaiting("Runner package mediation is unavailable.")
             raise Rejected("Runner connection mediation is not configured.")
         try:
-            destinations = self.connections.network(self.pending_operation, profile)
+            destinations = self.activate_network(self.pending_operation, profile)
         except Rejected:
             if profile.argv == SETUP_ARGV:
                 raise BuildWaiting(
@@ -523,6 +533,21 @@ class CompactWorkerRuntime(SlotRuntime):
             raise
         configure(destinations, blocked_ports="8791,8792,9001", task_uids=TASK_UIDS)
         return destinations
+
+    def activate_network(self, operation_id, profile):
+        record = self.record(operation_id)
+        deadline = datetime.fromisoformat(record["manifest"]["deadline"]).timestamp()
+        while True:
+            with self.lock:
+                self.wait_for_launch(record, deadline)
+            # Mediation callbacks may inspect the worker while its grant changes.
+            with self.connection_controls:
+                with self.lock:
+                    self.check_preparation(record)
+                    if self.record(operation_id).get("paused"):
+                        continue
+                self.granted_operation = operation_id
+                return self.connections.network(operation_id, profile)
 
     def start(self, operation_id):
         with self.lock:
@@ -871,9 +896,12 @@ class CompactWorkerRuntime(SlotRuntime):
             if self.connections is not None and not (
                 self.qualifying and operation_id == self.probe_operation
             ):
-                self.connections.finish(
-                    operation_id, self.home, self.record(operation_id)
-                )
+                with self.connection_controls:
+                    self.connections.finish(
+                        operation_id, self.home, self.record(operation_id)
+                    )
+                    if self.granted_operation == operation_id:
+                        self.granted_operation = ""
 
     def protected_material(self, secret, record):
         if self.connections is not None and not (
@@ -894,9 +922,11 @@ class CompactWorkerRuntime(SlotRuntime):
             prepared = record["state"] == "prepared"
             if operation_id == self.active:
                 self.cancel.set()
+                self.launch_changed.notify_all()
         if self.connections is not None:
             try:
-                self.connections.revoke(operation_id)
+                with self.connection_controls:
+                    self.connections.revoke(operation_id)
             except Exception:
                 self.fenced = "Connection revocation is unknown; worker remains fenced."
         result = super().stop(operation_id)
@@ -910,23 +940,46 @@ class CompactWorkerRuntime(SlotRuntime):
         return result
 
     def pause(self, operation_id):
-        result = super().pause(operation_id)
-        if self.connections is not None:
-            try:
-                self.connections.suspend(operation_id)
-            except Exception:
-                self.fenced = "Connection suspension is unknown; worker remains fenced."
-                raise
-        return result
+        with self.connection_controls:
+            result = super().pause(operation_id)
+            if (
+                self.connections is not None
+                and result["state"] == "running"
+                and (
+                    self.granted_operation == operation_id
+                    or self.record(operation_id)["state"] == "running"
+                )
+            ):
+                try:
+                    self.connections.suspend(operation_id)
+                except Exception:
+                    self.fenced = (
+                        "Connection suspension is unknown; worker remains fenced."
+                    )
+                    raise
+            return result
 
     def resume(self, operation_id):
-        with self.lock:
-            record = self.record(operation_id)
-            if operation_id != self.active or not record.get("paused") or self.fenced:
-                raise Conflict("Operation cannot resume in this worker boot.")
-        if self.connections is not None:
-            self.connections.resume(operation_id)
-        return super().resume(operation_id)
+        with self.connection_controls:
+            with self.lock:
+                record = self.record(operation_id)
+                if self.controls_complete(record):
+                    return self.public(record)
+                if (
+                    operation_id != self.active
+                    or record.get("worker_boot") != self.boot
+                    or record["state"] not in {"launching", "running"}
+                    or self.fenced
+                    or self.cancel.is_set()
+                ):
+                    raise Conflict("Operation cannot resume in this worker boot.")
+                if not record.get("paused"):
+                    return self.public(record)
+            if self.connections is not None and (
+                self.granted_operation == operation_id or record["state"] == "running"
+            ):
+                self.connections.resume(operation_id)
+            return super().resume(operation_id)
 
     def browser_result(self, operation_id):
         identifier(operation_id)

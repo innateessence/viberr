@@ -323,6 +323,7 @@ def claim_run(
         and snapshot.get("effective", {}).get("factory", {}).get("enabled") is True
     ):
         snapshot["factory_review_evidence_version"] = 2
+        snapshot["factory_review_coverage_version"] = 1
     snapshot["selection"] = claim_selection(
         runner,
         document["profiles"],
@@ -532,6 +533,10 @@ def record_evidence(
     values = [progress[field] for field in progress_fields]
     safe_kind, payload, values = redact_run_payload(run, [kind, payload, values])
     if safe_kind != kind:
+        if kind == "native_termination":
+            raise RunConflict(
+                "Native termination evidence kind conflicts with selected credential material."
+            )
         if is_review_run(run):
             raise RunConflict(
                 "Review evidence kind conflicts with selected credential material."

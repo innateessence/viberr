@@ -207,7 +207,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
             workspace_id=str(workspace.operation_id) if workspace else None,
         )
 
-    def complete_candidate(self, plan):
+    def complete_candidate(self, plan, *, review_plan=None):
         intent = self.write(
             "native_intent", self.role_intent("build", specification=plan)
         )
@@ -257,6 +257,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 requirements_digest=self.profile.dependency_digest,
                 factory_paths=["file.py"],
                 factory_visual_paths={},
+                **({"review_plan": review_plan} if review_plan is not None else {}),
             ),
         )
         return self.workspace_entry

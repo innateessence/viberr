@@ -10,7 +10,8 @@ from django.utils import timezone
 from credentials.redaction import redact_run_payload
 from projects.models import Project
 from viberr_runner import native_contract as contract
-from viberr_runner.factory_contract import repair_limit
+from viberr_runner.factory_contract import repair_limit, validate_review_report
+from viberr_runner.factory_coverage import MAX_BATCHED_RUN_OPERATIONS
 from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.factory_routing import AGENT_ROLES
 from viberr_runner.policy import ExecutionPolicy
@@ -650,13 +651,22 @@ def all_intents(run):
 
 
 def require_unused_operations(run, value):
+    intents = all_intents(run)
     existing = {
         operation
-        for entry in all_intents(run)
+        for entry in intents
         for operation in contract.intent_operations(entry.payload)
     }
-    if set(contract.intent_operations(value)) & existing:
+    proposed = set(contract.intent_operations(value))
+    if proposed & existing:
         raise RunConflict("Native operation identity was already registered.")
+    if len(existing | proposed) > MAX_BATCHED_RUN_OPERATIONS and any(
+        "review_stage" in intent["data"].get("factory", {})
+        for intent in [value, *(entry.payload for entry in intents)]
+    ):
+        raise RunConflict(
+            "Batched review exhausted the run's termination evidence capacity."
+        )
 
 
 def resolved(run):
@@ -1377,6 +1387,14 @@ def validate_workspace_binding(run, value):
         raise RunConflict(
             "Factory candidate import requires its inspected visual path inventory."
         )
+    if (
+        factory_enabled
+        and run.configuration_snapshot.get("factory_review_coverage_version") == 1
+        and "review_plan" not in value
+    ):
+        raise RunConflict("Factory workspace requires its frozen review plan.")
+    if "review_plan" in value and not factory_enabled:
+        raise RunConflict("Only a factory workspace can declare a review plan.")
     role = intent["data"].get("factory", {}).get("role")
     if (factory_enabled or role is not None) and role != "build":
         raise RunConflict("Only a factory builder may import candidate changes.")
@@ -1424,13 +1442,12 @@ def validate_workspace_binding(run, value):
                 "Missing inputs are outside the accepted Automatic verification files."
             )
     if (
-        profile.is_automatic
-        and run.evidence.filter(
-            kind="native_workspace", payload__agent_intent_id=value["agent_intent_id"]
-        ).exists()
-    ):
+        profile.is_automatic or factory_enabled and "review_plan" in value
+    ) and run.evidence.filter(
+        kind="native_workspace", payload__agent_intent_id=value["agent_intent_id"]
+    ).exists():
         raise RunConflict(
-            "Reconcile the inspected workspace for this Automatic builder export."
+            "Reconcile the original inspected workspace for this builder export."
         )
     if (
         not profile.requires_dependencies
@@ -1645,6 +1662,13 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
         and (not triage or kind == "native_intent"),
         allow_triage=triage,
     )
+    if triage or is_analysis_run(run) or is_review_run(run):
+        staged_intent = kind == "native_intent" and "review_stage" in value["data"].get(
+            "factory", {}
+        )
+        staged_result = kind == "native_agent" and "review_report" in value
+        if staged_intent or staged_result:
+            raise RunConflict("Factory review stages require a batched fix reviewer.")
     if triage:
         from .triage_evidence import bind_artifact as bind_triage_artifact
 
@@ -1684,8 +1708,36 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
         authorize(run, document)
         validate_intent_binding(run, value, operation_id)
     elif kind == "native_agent":
-        if "report_digest" in value:
+        intent = saved(run, value["intent_id"], "native_intent").payload
+        factory = intent["data"].get("factory", {})
+        stage = factory.get("review_stage")
+        if stage is not None:
+            if run.evidence.filter(
+                kind="native_agent", payload__intent_id=value["intent_id"]
+            ).exists():
+                raise RunConflict("Reconcile the original factory review stage result.")
+            if "review_report" in value:
+                validate_review_report(value["review_report"], stage["kind"])
+            if value["successful"] and (
+                "review_report" not in value
+                or value.get("report_digest") != contract.digest(value["review_report"])
+                or value["receipt"]["export_digest"]
+                != value["receipt"]["source_digest"]
+            ):
+                raise RunConflict(
+                    "Factory review stage requires its protected read-only report."
+                )
+        elif "report_digest" in value or "review_report" in value:
             raise RunConflict("Only private workflows can bind a report digest.")
+        if (
+            factory
+            and run.configuration_snapshot.get("factory_review_coverage_version") == 1
+            and value["session_id"]
+            and run.evidence.filter(
+                kind="native_agent", payload__session_id=value["session_id"]
+            ).exists()
+        ):
+            raise RunConflict("Factory role cannot reuse a provider session.")
         validate_agent_binding(run, value)
     elif kind == "native_workspace":
         authorize_fork(run, document)

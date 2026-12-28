@@ -5,12 +5,17 @@ import json
 from uuid import uuid4
 
 from .native_lifecycle import NativeFailure
-from .native_workspace import artifact_file, commit_candidate, import_files
+from .native_workspace import (
+    artifact_file,
+    commit_candidate,
+    import_files,
+    save_review_manifest,
+)
 from .recovery import ReconciliationRequired
 
 
 def import_candidate(host):
-    from .native_contract import workspace_record
+    from .native_contract import canonical, workspace_record
     from .native_validation import CandidateSource, candidate_dependency_digest
 
     workspace = host.workspace()
@@ -66,10 +71,44 @@ def import_candidate(host):
     additional_facts = {}
     if host.factory_enabled:
         from .factory_reviews import collect_factory_paths, collect_visual_paths
-
-        additional_facts["factory_paths"] = collect_factory_paths(
-            workspace.checkout, identity["base_revision"], source.commit_sha
+        from .review_batches import (
+            MAX_REVIEW_MANIFEST_BYTES,
+            REVIEW_COVERAGE_VERSION,
+            ReviewBatchError,
+            plan_review,
+            review_plan_summary,
         )
+
+        if (
+            host.snapshot.get("factory_review_coverage_version")
+            == REVIEW_COVERAGE_VERSION
+        ):
+            try:
+                review = plan_review(
+                    workspace.checkout,
+                    identity["base_revision"],
+                    source.commit_sha,
+                    tree_sha=source.tree_sha,
+                )
+            except ReviewBatchError as exc:
+                raise NativeFailure(str(exc)) from None
+            additional_facts["factory_paths"] = list(review.paths)
+            additional_facts["review_plan"] = review_plan_summary(review.manifest)
+            try:
+                save_review_manifest(
+                    workspace,
+                    data["intent_id"],
+                    canonical(review.manifest),
+                    MAX_REVIEW_MANIFEST_BYTES,
+                )
+            except OSError:
+                raise NativeFailure(
+                    "Required factory review manifest cannot be saved safely."
+                ) from None
+        else:
+            additional_facts["factory_paths"] = collect_factory_paths(
+                workspace.checkout, identity["base_revision"], source.commit_sha
+            )
         if host.snapshot.get("factory_review_evidence_version") == 2:
             additional_facts["factory_visual_paths"] = collect_visual_paths(
                 workspace.checkout,

@@ -120,7 +120,6 @@ class LocalServices:
         self.root = root
         self.runtime = None
         self.active = ""
-        self.processes = []
         self.binding = None
         self.worker_binding = None
 
@@ -250,9 +249,9 @@ class LocalServices:
             "VIBERR_BROWSER_APP_ROOT": str(directory),
         }
         try:
-            prepare = self._spawn("prepare", app_environment, directory)
+            prepare = self._spawn("prepare", app_environment, deadline)
             self._wait(prepare, deadline)
-            app = self._spawn("serve", app_environment, directory)
+            app = self._spawn("serve", app_environment, deadline)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             while time.time() < deadline and not runtime.cancel.is_set():
                 if app.poll() is not None:
@@ -274,12 +273,15 @@ class LocalServices:
             self.after_phase(operation_id, capture=False)
             raise
 
-    def _spawn(self, mode, environment, directory):
-        path = self._runtime().path(self.active) / f"app-{mode}-{uuid4().hex}.log"
+    def _spawn(self, mode, environment, deadline):
+        runtime = self._runtime()
+        operation_id = self.active
+        path = runtime.path(operation_id) / f"app-{mode}-{uuid4().hex}.log"
         descriptor = os.open(
             path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
         )
-        with os.fdopen(descriptor, "wb") as log:
+        with os.fdopen(descriptor, "wb") as log, runtime.lock:
+            runtime.wait_for_launch(runtime.record(operation_id), deadline)
             process = subprocess.Popen(
                 [
                     "/usr/local/bin/python",
@@ -294,8 +296,8 @@ class LocalServices:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        self.processes.append(process)
-        return process
+            runtime.auxiliary_processes.append(process)
+            return process
 
     def _wait(self, process, deadline):
         runtime = self._runtime()
@@ -314,7 +316,7 @@ class LocalServices:
         if operation_id != self.active:
             raise Rejected("Browser cleanup cannot stop a different operation.")
         runtime = self._runtime()
-        stop_services(self.processes)
+        stop_services(runtime.auxiliary_processes)
         try:
             if capture and not runtime.cancel.is_set():
                 self._preserve(operation_id)
@@ -324,7 +326,8 @@ class LocalServices:
             ) from error
         finally:
             shutil.rmtree(self.root / operation_id)
-            self.processes = []
+            with runtime.lock:
+                runtime.auxiliary_processes.clear()
             self.active = ""
             self.binding = self.worker_binding = None
 

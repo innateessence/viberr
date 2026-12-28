@@ -39,6 +39,14 @@ contract. Unknown execution retains its fence; lost responses never authorize a
 replacement invocation. Worker termination, source exports, complete bounded
 transcripts and usage evidence remain distinct authorities.
 
+Termination evidence for a batched run can include receipts for up to 45
+worker operations. The `native_termination` artifact can additionally carry up
+to 1,000 stopped local child records, including Git processes. Each child record
+has a 256-byte canonical JSON limit and the list has a 256 KiB budget. The
+remaining termination evidence and its API envelope use the existing 64 KiB
+limit. Uploads above 64 KiB use the runner's standard JSON serialization or its
+compact form so the endpoint can account for the list's exact wire size.
+
 The runtime is the [four-container architecture](architecture.md). New projects
 that fix issues require independent review by default and use this pipeline.
 Existing factory settings continue to require the pipeline. Worker, account,

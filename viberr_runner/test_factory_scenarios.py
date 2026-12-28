@@ -1,5 +1,6 @@
 from copy import deepcopy
 from datetime import timedelta
+from hashlib import sha256
 from importlib.util import find_spec
 from pathlib import Path
 import tempfile
@@ -9,7 +10,10 @@ from unittest.mock import patch
 from uuid import UUID, uuid5
 
 from viberr_runner.test_factory_acceptance import chain, identity, worker_identity
+from viberr_runner import factory_acceptance as acceptance
 from viberr_runner import factory_scenarios as scenarios
+from viberr_runner.factory_contract import combine_review_reports, coverage_receipt
+from viberr_runner.factory_coverage import review_inputs_digest
 from viberr_runner.factory_routing import AGENT_ROLES, route
 from viberr_runner.native_contract import (
     digest,
@@ -20,6 +24,7 @@ from viberr_runner.native_contract import (
     workspace_record,
 )
 from viberr_runner.test_native_evidence import receipt as delivery_receipt
+from viberr_runner.test_native_conformance import transcript
 from viberr_runner.publication_acceptance import timestamp
 
 
@@ -104,7 +109,9 @@ class GitHub:
 
 
 class Fixture:
-    def __init__(self, *, rounds=1, failure="checks", terminal=False):
+    def __init__(
+        self, *, rounds=1, failure="checks", terminal=False, review_batch_count=0
+    ):
         self.selected, self.run, collected, templates, _ = chain()
         self.selected["connection_id"] = 90
         self.selected["repair_limit"] = rounds - 1
@@ -121,6 +128,20 @@ class Fixture:
         )
         snapshot = self.run["configuration_snapshot"]
         snapshot.update(execution_kind="native", autonomous=True)
+        self.review_plan = None
+        if review_batch_count:
+            snapshot["factory_review_coverage_version"] = 1
+            self.review_plan = {
+                "schema_version": 1,
+                "manifest_digest": digest("review manifest"),
+                "inventory_digest": digest("review inventory"),
+                "paths_digest": digest(["work_queue/models.py"]),
+                "batches": [
+                    {"number": number, "digest": digest(f"batch-{number}")}
+                    for number in range(1, review_batch_count + 1)
+                ],
+                "requires_synthesis": review_batch_count > 1,
+            }
         snapshot["execution_policy"]["repair_limit"] = rounds - 1
         snapshot["global"].update(
             task_timeout_seconds=600,
@@ -167,7 +188,7 @@ class Fixture:
         self.run["source_snapshot"].update(context["source"])
         self.plan = collected["_factory_documents"]["plans"][identity(3)]
         self.workspace = collected["delivery"]["workspace"]
-        self.statuses, self.artifacts, self.entries = {}, [], []
+        self.statuses, self.artifacts, self.entries, self.logs = {}, [], [], {}
         self.manifests = {}
         self.next_id = 1000
         self.now = timestamp(self.run["created_at"]).timestamp() + 1
@@ -187,6 +208,7 @@ class Fixture:
             status=lambda key: deepcopy(self.statuses[key]),
             capabilities=lambda: deepcopy(self.capabilities()),
             termination_receipt=self.termination_receipt,
+            logs=lambda key, offset, limit: self.logs[key][offset : offset + limit],
         )
 
     def seal(self, operation, manifest=None):
@@ -255,7 +277,7 @@ class Fixture:
         self.statuses[operation] = status
         return status
 
-    def agent(self, document):
+    def agent(self, document, *, stage=None, report=None, workspace_id=None):
         role = document["role"]
         execution = document["execution"]
         operation = identity(self.number())
@@ -263,6 +285,14 @@ class Fixture:
         status = self.raw_status(
             operation, source=source, export=document["source_digest"]
         )
+        if self.review_plan is not None:
+            execution["session_id"] = identity(self.number())
+        if stage is not None:
+            log = transcript("codex", report, session=execution["session_id"])
+            self.logs[operation] = log
+            status["result"].update(
+                log_digest=sha256(log).hexdigest(), log_bytes=len(log)
+            )
         manifest = {
             "schema_version": 1,
             "run_id": self.run["id"],
@@ -302,6 +332,8 @@ class Fixture:
         descriptor.update(
             {key: execution[key] for key in ("prompt_digest", "input_digest")}
         )
+        if stage is not None:
+            descriptor["review_stage"] = stage
         intent = {
             "schema_version": 1,
             "kind": "agent",
@@ -309,7 +341,11 @@ class Fixture:
             "context_digest": self.context["digest"],
             "policy_digest": "d" * 64,
             "attempt": document["round"] - 1,
-            "data": {"factory": descriptor, "session": session, "workspace_id": None},
+            "data": {
+                "factory": descriptor,
+                "session": session,
+                "workspace_id": workspace_id,
+            },
         }
         saved = self.entry("native_intent", intent)
         result = {
@@ -321,11 +357,92 @@ class Fixture:
             "agent_version": execution["agent_version"],
             "usage": [],
         }
+        if stage is not None:
+            result.update(review_report=report, report_digest=digest(report))
         result = self.entry("native_agent", result)
         execution.update(
             intent_id=saved["operation_id"], result_id=result["operation_id"]
         )
         return saved["operation_id"]
+
+    def add_review_stages(self, document, current):
+        workspace = next(
+            entry
+            for entry in reversed(self.entries)
+            if entry["kind"] == "native_workspace"
+        )
+        workspace_id = workspace["operation_id"]
+        routing, checks = current["routing"], current["checks"]
+        common = {
+            "plan_digest": self.review_plan["manifest_digest"],
+            "routing_id": routing["id"],
+            "routing_digest": routing["digest"],
+            "inputs_digest": review_inputs_digest(
+                document,
+                workspace_id=workspace_id,
+                plan_digest=self.review_plan["manifest_digest"],
+                routing=routing,
+                checks=checks,
+                visual=None,
+            ),
+        }
+        if not self.review_plan["requires_synthesis"]:
+            batch = self.review_plan["batches"][0]
+            stage = {
+                **common,
+                "kind": "single",
+                "number": 1,
+                "batch_digest": batch["digest"],
+            }
+            self.agent(
+                document,
+                stage=stage,
+                report=document["payload"],
+                workspace_id=workspace_id,
+            )
+            return
+        report = {
+            "verdict": "pass",
+            "findings": [],
+            "coverage": ["criterion-1"],
+            "summary": "Checked the changed section against its callers",
+            "references": ["work_queue/models.py"],
+        }
+        batches = []
+        for entry in self.review_plan["batches"]:
+            stage = {
+                **common,
+                "kind": "batch",
+                "number": entry["number"],
+                "batch_digest": entry["digest"],
+            }
+            intent = self.agent(
+                deepcopy(document),
+                stage=stage,
+                report=report,
+                workspace_id=workspace_id,
+            )
+            result = self.entries[-1]
+            batches.append(
+                coverage_receipt(stage, intent, result["operation_id"], result["data"])
+            )
+        stage = {**common, "kind": "synthesis", "batches_digest": digest(batches)}
+        synthesis_report = document["payload"]
+        intent = self.agent(
+            document, stage=stage, report=synthesis_report, workspace_id=workspace_id
+        )
+        result = self.entries[-1]
+        document["payload"] = {
+            **combine_review_reports([report, report], synthesis_report),
+            "review_coverage": {
+                **common,
+                "schema_version": 1,
+                "batches": batches,
+                "synthesis": coverage_receipt(
+                    stage, intent, result["operation_id"], result["data"]
+                ),
+            },
+        }
 
     def add_round(self, templates, number, *, failed, reason):
         roles = templates if number == 1 else templates[2:]
@@ -464,7 +581,9 @@ class Fixture:
                 if failed:
                     document["payload"]["verdict"] = "unresolved"
             agent_intent = None
-            if "execution" in document:
+            if role == "reviewer-code" and self.review_plan is not None:
+                self.add_review_stages(document, current)
+            elif "execution" in document:
                 agent_intent = self.agent(document)
             artifact["digest"] = digest(document)
             if role == "specification":
@@ -486,6 +605,7 @@ class Fixture:
                         export_digest=document["source_digest"],
                         requirements_digest="a" * 64,
                         factory_paths=["work_queue/models.py"],
+                        review_plan=self.review_plan,
                     ),
                 )
             self.artifacts.append(artifact)
@@ -732,6 +852,99 @@ class FactoryScenarioTests(unittest.TestCase):
                 for method, _ in fixture.queue.calls + fixture.github.calls
             )
         )
+
+    def test_batched_review_repair_requires_authenticated_batches_and_synthesis(self):
+        fixture = Fixture(rounds=2, failure="reviews", review_batch_count=2)
+        self.assert_case_passes(fixture, "review-request-repair")
+        operation = next(iter(fixture.logs))
+        fixture.logs[operation] = fixture.logs[operation].replace(
+            b"changed section", b"altered section"
+        )
+        with self.assertRaisesRegex(ValueError, "authenticated worker transcript"):
+            fixture.history()
+
+    def test_missing_batch_cannot_qualify_a_completed_review(self):
+        fixture = Fixture(review_batch_count=2)
+        artifact = next(
+            entry for entry in fixture.artifacts if entry["role"] == "reviewer-code"
+        )
+        reference = artifact["document"]["payload"]["review_coverage"]["batches"][0]
+        fixture.entries = [
+            entry
+            for entry in fixture.entries
+            if entry["operation_id"] != reference["result_id"]
+        ]
+        with self.assertRaisesRegex(ValueError, "one successful native result"):
+            fixture.history()
+
+    def test_single_batch_repair_requires_its_original_worker_report(self):
+        fixture = Fixture(rounds=2, failure="reviews", review_batch_count=1)
+        self.assert_case_passes(fixture, "review-request-repair")
+        original, later = [
+            entry for entry in fixture.artifacts if entry["role"] == "reviewer-code"
+        ]
+        first = next(
+            entry["data"]
+            for entry in fixture.entries
+            if entry["operation_id"] == original["document"]["execution"]["result_id"]
+        )
+        first["review_report"] = deepcopy(later["document"]["payload"])
+        first["report_digest"] = digest(first["review_report"])
+        original["document"]["payload"] = deepcopy(first["review_report"])
+        original["digest"] = digest(original["document"])
+        with self.assertRaisesRegex(ValueError, "authenticated worker transcript"):
+            fixture.history()
+
+    def test_review_provider_session_cannot_be_reused_in_a_later_round(self):
+        fixture = Fixture(rounds=2, failure="reviews", review_batch_count=1)
+        first, later = [
+            entry["document"]["execution"]
+            for entry in fixture.artifacts
+            if entry["role"] == "reviewer-code"
+        ]
+        result = next(
+            entry["data"]
+            for entry in fixture.entries
+            if entry["operation_id"] == later["result_id"]
+        )
+        result["session_id"] = first["session_id"]
+        with self.assertRaisesRegex(ValueError, "reused a provider session"):
+            fixture.history()
+
+    def test_success_observer_budgets_authenticated_agents_without_artifacts(self):
+        fixture = Fixture(review_batch_count=1)
+        run = fixture.run
+        run["configuration_snapshot"]["global"]["implementation_timeout_seconds"] = 5
+        documents = {"contexts": {fixture.context["id"]: fixture.context}}
+        acceptance.verify_native_receipts(
+            fixture.entries,
+            fixture.worker,
+            run=run,
+            documents=documents,
+            artifacts=fixture.artifacts,
+        )
+        document = deepcopy(
+            next(
+                entry["document"]
+                for entry in fixture.artifacts
+                if entry["role"] == "intake"
+            )
+        )
+        fixture.agent(document)
+        operation = document["execution"]["operation_id"]
+        status = fixture.statuses[operation]
+        status["result"]["ended_at"] += 10
+        fixture.seal(operation)
+        fixture.entries[-1]["data"]["receipt"] = receipt_summary(status)
+        fixture.finish_history()
+        with self.assertRaisesRegex(ValueError, "Aggregate role time exceeded"):
+            acceptance.verify_native_receipts(
+                fixture.entries,
+                fixture.worker,
+                run=run,
+                documents=documents,
+                artifacts=fixture.artifacts,
+            )
 
     def test_history_rejects_repairs_above_the_frozen_factory_limit(self):
         fixture = Fixture(rounds=2)

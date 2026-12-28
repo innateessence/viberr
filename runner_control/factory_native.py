@@ -7,7 +7,19 @@ from viberr_runner.automatic import (
     automatic_project,
     validate_automatic_checks,
 )
-from viberr_runner.factory_contract import repair_limit, validate_role_intent
+from viberr_runner.factory_contract import (
+    FactoryContractError,
+    criteria,
+    repair_limit,
+    validate_role_intent,
+)
+from viberr_runner.factory_coverage import (
+    FactoryCoverageError,
+    require_review_operation_capacity,
+    review_stage_progress,
+    staged_plan,
+    verify_review_coverage,
+)
 from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.factory_routing import factory_role_stage
 from viberr_runner.factory_visual import (
@@ -238,7 +250,134 @@ def required_visual_artifact(run, ctx, routing, expected, round):
     return None
 
 
-def repair_trigger(run, ctx, expected, round):
+def artifact_record(entry):
+    if entry is None:
+        return None
+    return {"id": str(entry.pk), "digest": entry.digest, "document": entry.document}
+
+
+def review_evidence(run):
+    return list(
+        run.evidence.filter(kind__in=("native_agent", "native_intent"))
+        .order_by("pk")
+        .values("operation_id", "kind", "payload")
+    )
+
+
+def review_coverage_required(run):
+    return run.configuration_snapshot.get("factory_review_coverage_version") == 1
+
+
+def review_criterion_ids(run, ctx, binding):
+    plan = run.plans.filter(
+        pk=binding["specification_id"],
+        digest=binding["specification_digest"],
+        context=ctx,
+    ).first()
+    if plan is None:
+        raise RunConflict("Factory review requires its owned specification plan.")
+    specification = run.factory_artifacts.filter(
+        pk=plan.document["factory_specification_id"],
+        digest=plan.document["factory_specification_digest"],
+        context=ctx,
+        role="specification",
+    ).first()
+    if specification is None:
+        raise RunConflict(
+            "Factory review requires its immutable specification artifact."
+        )
+    return criteria(specification.document["payload"]["criteria"])
+
+
+def bind_reviewer_stage(run, ctx, descriptor, workspace, *, routing, checks, visual):
+    from .native_services import all_intents
+
+    planned = staged_plan(
+        workspace.payload, coverage_required=review_coverage_required(run)
+    )
+    stage = descriptor.get("review_stage")
+    if bool(planned) != bool(stage):
+        raise RunConflict(
+            "Factory review dispatch must follow its frozen workspace plan."
+        )
+    if not planned:
+        return
+    binding = {**routing.document, "role": descriptor["role"]}
+    try:
+        require_review_operation_capacity(
+            [entry.payload for entry in all_intents(run)],
+            binding,
+            planned,
+            routing.document["payload"]["required_reviewers"],
+        )
+        _, expected, _ = review_stage_progress(
+            binding,
+            workspace=workspace.payload,
+            workspace_id=workspace.operation_id,
+            routing=artifact_record(routing),
+            checks=artifact_record(checks),
+            visual=artifact_record(visual),
+            evidence=review_evidence(run),
+            criterion_ids=review_criterion_ids(run, ctx, binding),
+        )
+    except FactoryCoverageError as exc:
+        raise RunConflict(str(exc)) from None
+    if stage != expected:
+        raise RunConflict("Factory review dispatch must use its next planned stage.")
+
+
+def verified_reviewer(run, ctx, document, workspace):
+    round = document["round"]
+    routing = latest_artifact(run, ctx, "routing", round=round)
+    checks = latest_artifact(run, ctx, "checks", round=round)
+    expected = {
+        key: document[key]
+        for key in (
+            "specification_id",
+            "specification_digest",
+            "source_digest",
+            "tree_sha",
+            "base_sha",
+            "head_sha",
+        )
+    }
+    require_artifact_binding([routing, checks], expected)
+    visual = required_visual_artifact(run, ctx, routing, expected, round)
+    required = routing.document["payload"]["required_reviewers"]
+    if (
+        document["role"] not in required
+        or checks.document["payload"]["state"] != "passed"
+    ):
+        raise RunConflict(
+            "Factory review requires current passing checks and its routed role."
+        )
+    planned = review_coverage_required(run)
+    try:
+        return verify_review_coverage(
+            document,
+            workspace=workspace.payload,
+            workspace_id=workspace.operation_id,
+            routing=artifact_record(routing),
+            checks=artifact_record(checks),
+            visual=artifact_record(visual),
+            evidence=review_evidence(run),
+            criterion_ids=(
+                review_criterion_ids(run, ctx, document)
+                if planned or "review_plan" in workspace.payload
+                else None
+            ),
+            coverage_required=planned,
+        )
+    except (
+        FactoryContractError,
+        FactoryCoverageError,
+        VisualEvidenceError,
+        contract.NativeContractError,
+    ) as exc:
+        raise RunConflict(str(exc)) from None
+
+
+def repair_trigger(run, ctx, expected, round, workspace):
     checks = latest_artifact(run, ctx, "checks", round=round)
     entries = [checks]
     if checks.document["payload"]["state"] == "passed":
@@ -250,6 +389,8 @@ def repair_trigger(run, ctx, expected, round):
             latest_artifact(run, ctx, role, round=round)
             for role in routing.document["payload"]["required_reviewers"]
         ]
+        for entry in reviews:
+            verified_reviewer(run, ctx, entry.document, workspace)
         entries.extend([routing, *reviews])
         verdicts = [entry.document["payload"]["verdict"] for entry in reviews]
         if "changes" not in verdicts or not set(verdicts) <= {"pass", "changes"}:
@@ -377,18 +518,19 @@ def dispatch_binding(run, value, ctx, policy):
         session.manifest["network_hosts"]
     ) <= set(policy.network_hosts):
         raise RunConflict("Factory role authentication or network differs from policy.")
-    for previous in all_intents(run):
-        data = previous.payload.get("data", {})
-        frozen = data.get("factory")
-        if (
-            previous.payload["context_id"] == str(ctx.pk)
-            and frozen
-            and frozen["role"] == role
-            and frozen["round"] == round
-        ):
-            raise RunConflict(
-                "Reconcile the original factory role operation; do not replace it."
-            )
+    review_stage = descriptor.get("review_stage")
+    if review_stage is None:
+        for previous in all_intents(run):
+            frozen = previous.payload.get("data", {}).get("factory")
+            if (
+                previous.payload["context_id"] == str(ctx.pk)
+                and frozen
+                and frozen["role"] == role
+                and frozen["round"] == round
+            ):
+                raise RunConflict(
+                    "Reconcile the original factory role operation; do not replace it."
+                )
     expected_source = ctx.document["source_digest"]
     visual_inputs = None
     generation_attempt = ctx.document.get("factory_generation", {}).get("attempt", 0)
@@ -440,7 +582,16 @@ def dispatch_binding(run, value, ctx, policy):
                     "Initial factory build starts from the inspected base."
                 )
         else:
-            workspace = workspace_fact(run, workspace_id, ctx).payload
+            from .publication_services import latest_workspace
+
+            workspace_entry = workspace_fact(run, workspace_id, ctx)
+            workspace = workspace_entry.payload
+            if (
+                role.startswith("reviewer-") or review_coverage_required(run)
+            ) and workspace_entry != latest_workspace(run):
+                raise RunConflict(
+                    "Factory role requires the latest inspected candidate."
+                )
             expected_attempt = (
                 value["attempt"] - 1 if role == "build" else value["attempt"]
             )
@@ -449,7 +600,7 @@ def dispatch_binding(run, value, ctx, policy):
             expected_source = workspace["source_digest"]
             expected_candidate = candidate_binding(run, plan, workspace)
             if role == "build":
-                repair_trigger(run, ctx, expected_candidate, round - 1)
+                repair_trigger(run, ctx, expected_candidate, round - 1, workspace_entry)
         if role.startswith("reviewer-") or role == "decision":
             routing = latest_artifact(run, ctx, "routing", round=round)
             checks = latest_artifact(run, ctx, "checks", round=round)
@@ -464,10 +615,21 @@ def dispatch_binding(run, value, ctx, policy):
             required = routing.document["payload"]["required_reviewers"]
             if role.startswith("reviewer-") and role not in required:
                 raise RunConflict("Factory reviewer is not in the trusted routed set.")
+            if role.startswith("reviewer-"):
+                bind_reviewer_stage(
+                    run,
+                    ctx,
+                    descriptor,
+                    workspace_entry,
+                    routing=routing,
+                    checks=checks,
+                    visual=visual,
+                )
             if role == "decision":
                 for reviewer in required:
                     artifact = latest_artifact(run, ctx, reviewer, round=round)
                     require_artifact_binding([artifact], expected_candidate)
+                    verified_reviewer(run, ctx, artifact.document, workspace_entry)
                     if artifact.document["payload"].get("verdict") != "pass":
                         raise RunConflict(
                             "Decision requires every current required review to pass."
