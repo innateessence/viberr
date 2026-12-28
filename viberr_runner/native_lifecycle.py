@@ -16,6 +16,7 @@ from .budgets import BudgetExceeded
 from .delivery import DeliveryError, DeliveryReadUnavailable, SupervisorGit
 from .factory_routing import factory_role_stage
 from .gates import WAIT_FOR_PROCESSING_CONTROLS, WAIT_FOR_SUBSCRIPTION_RESERVES
+from .native_contract import NativeContractError, canonical, identifier
 from .native_preflight import NativePreflight
 from .native_resources import NativeResources
 from .native_sessions import NativeBackendRegistry, NativeSession, NativeSessionError
@@ -33,6 +34,8 @@ from .recovery import (
     ReconciliationRequired,
     check_native_acknowledgement,
     documentation_claim,
+    native_artifact_request,
+    operation_response,
     verify_claim_identity,
 )
 from .shared_dispatch import grant_matches, pinned_account, routed_fix, task_route
@@ -422,23 +425,26 @@ class NativeLifecycle:
         acknowledge = not record["acknowledged"]
         already_withheld = "documentation_catalog_withheld" in self.run["run"]
         if acknowledge:
-            response = self.metadata_request(
-                f"/api/v1/runner/runs/{self.run_id}/artifacts/",
-                {
-                    "operation_id": record["operation_id"],
-                    "claim_token": self.token,
-                    "kind": kind,
-                    "data": payload,
-                },
-            )
-            check_native_acknowledgement(
-                self.state,
-                self.run_id,
-                self.token,
-                record,
-                response,
-                refresh_private_claim=self.refresh_private_instruction_hold,
-            )
+            path, body = native_artifact_request(self.run_id, self.token, record)
+            pending = self.state.get("request") or {}
+            cached = pending.get("status") == "received" and (
+                pending.get("path"),
+                pending.get("payload"),
+            ) == (path, body)
+            response = self.metadata_request(path, body)
+            try:
+                self.check_artifact_acknowledgement(record, response)
+            except ReconciliationRequired:
+                if not cached:
+                    self.state["request"]["response"] = None
+                    self.save()
+                    raise
+                try:
+                    self.read_artifact_acknowledgement(record, pending)
+                except NotFoundError:
+                    raise ReconciliationRequired(
+                        "Native metadata acknowledgement has no committed operation."
+                    ) from None
         if kind == "native_intent":
             intents = self.native.setdefault("intents", {})
             identity = record["operation_id"]
@@ -456,6 +462,35 @@ class NativeLifecycle:
                 "Frozen project instructions became unavailable; settle the original claim."
             )
         return record["operation_id"]
+
+    def check_artifact_acknowledgement(self, record, response):
+        check_native_acknowledgement(
+            self.state,
+            self.run_id,
+            self.token,
+            record,
+            response,
+            refresh_private_claim=self.refresh_private_instruction_hold,
+        )
+
+    def read_artifact_acknowledgement(self, record, request):
+        try:
+            operation = identifier(record["operation_id"])
+        except NativeContractError:
+            raise ReconciliationRequired(
+                "Invalid native metadata operation ID."
+            ) from None
+        result = self.client.request(
+            "GET", f"/api/v1/runner/runs/{self.run_id}/operations/{operation}/"
+        ).get("response")
+        confirmed = None
+        try:
+            self.check_artifact_acknowledgement(record, result)
+            confirmed = result
+        finally:
+            # A disagreeing 200 must fence later retries as well as this one.
+            request.update(status="received", response=confirmed)
+            self.save()
 
     def refresh_private_instruction_hold(self):
         remote = self.client.reconcile(self.run_id)
@@ -490,7 +525,9 @@ class NativeLifecycle:
                 raise
             lookup = f"/api/v1/runner/runs/{self.run_id}/operations/{payload['operation_id']}/"
             try:
-                response = self.client.request("GET", lookup)["response"]
+                response = operation_response(
+                    self.client.request("GET", lookup), path, payload
+                )
             except NotFoundError:
                 pending = self.state.get("request")
                 if (
@@ -514,53 +551,65 @@ class NativeLifecycle:
     def intent(self, payload, key):
         return self.artifact("native_intent", payload, key)
 
-    def recover_private_intents(self, *, stopping):
+    def recover_private_metadata(self, *, stopping):
         request = self.state.get("request") or {}
         body = request.get("payload", {})
-        if body.get("kind") != "native_intent":
-            request = {}
-        path = f"/api/v1/runner/runs/{self.run_id}/artifacts/"
-        for key, record in self.native.get("metadata", {}).items():
-            if record["kind"] != "native_intent":
-                continue
+        records = self.native.get("metadata", {})
+        if request and (self.is_review or body.get("kind") == "native_intent"):
+            owned = [
+                (key, record)
+                for key, record in records.items()
+                if record["operation_id"] == body.get("operation_id")
+            ]
+            if len(owned) != 1:
+                raise ReconciliationRequired(
+                    "Pending native metadata has no unique owned journal record."
+                )
+            key, record = owned[0]
+            path, expected = native_artifact_request(self.run_id, self.token, record)
+            kind = record["kind"]
+            try:
+                matches = (
+                    canonical(body) == canonical(expected)
+                    if self.is_review
+                    else body == expected
+                )
+            except NativeContractError:
+                matches = False
+            if (
+                request.get("path") != path
+                or not matches
+                or request.get("status") not in {"pending", "received"}
+                or self.is_review
+                and kind not in {"native_agent", "native_intent", "native_termination"}
+            ):
+                raise ReconciliationRequired(
+                    "Pending native metadata differs from its journal binding."
+                )
             identity = record["operation_id"]
-            matching = request and body.get("operation_id") == identity
-            if matching:
-                if request["path"] != path or body != {
-                    "operation_id": identity,
-                    "claim_token": self.token,
-                    "kind": "native_intent",
-                    "data": record["payload"],
-                }:
-                    raise ReconciliationRequired(
-                        "Pending native intent differs from its journal binding."
-                    )
-                if stopping and request["status"] == "pending":
-                    # Cancellation and deadlines allow recovery of committed facts only.
-                    try:
-                        result = self.client.request(
-                            "GET",
-                            f"/api/v1/runner/runs/{self.run_id}/operations/{identity}/",
-                        )["response"]
-                    except NotFoundError:
-                        if record["acknowledged"] or identity in self.native.get(
-                            "intents", {}
-                        ):
-                            raise ReconciliationRequired(
-                                "Confirmed native intent is missing."
-                            )
-                        self.state["request"] = None
-                        self.save()
-                        request = {}
-                        continue
-                    request.update(status="received", response=result)
-                request = {}
-            if matching or record["acknowledged"]:
+            if (
+                stopping
+                and request["status"] == "pending"
+                and kind != "native_termination"
+            ):
+                try:
+                    self.read_artifact_acknowledgement(record, request)
+                except NotFoundError:
+                    if (
+                        request["status"] == "received"
+                        or record["acknowledged"]
+                        or identity in self.native.get("intents", {})
+                    ):
+                        raise ReconciliationRequired(
+                            "Confirmed native metadata is missing."
+                        ) from None
+                    self.state["request"] = None
+                    self.save()
+            if self.state.get("request"):
+                self.artifact(kind, record["payload"], key)
+        for key, record in records.items():
+            if record["kind"] == "native_intent" and record["acknowledged"]:
                 self.intent(record["payload"], key)
-        if request:
-            raise ReconciliationRequired(
-                "Pending native intent has no owned journal record."
-            )
 
     def context_binding(self):
         context = self.native["context"]
@@ -1068,7 +1117,7 @@ class NativeLifecycle:
                 self.save()
             if self.private_fix:
                 self.resource_inventory_exists()
-                self.recover_private_intents(
+                self.recover_private_metadata(
                     stopping=(
                         configuration_withheld
                         or bool(self.run["run"].get("cancellation_requested_at"))
@@ -1089,7 +1138,9 @@ class NativeLifecycle:
                         "Read-only journal has an invalid lifecycle phase."
                     )
                 pending = state.get("request") or {}
-                if pending.get("status") == "pending" and (
+                if (
+                    self.is_review and pending or pending.get("status") == "pending"
+                ) and (
                     self.run["run"].get("cancellation_requested_at")
                     or utcnow() >= datetime.fromisoformat(self.native["deadline"])
                 ):

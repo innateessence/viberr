@@ -183,9 +183,14 @@ The runner's selected GitHub issue-read credential needs **Contents** and
 private review. Viberr reads the three-dot comparison between the pinned base
 and head commits, checks the changed-file and patch line counts, and verifies
 UTF-8 source text against the Git blob SHA.
-A review accepts up to eight complete text patches, with limits of 96 KiB per
-blob, 128 KiB per patch and 768 KiB for the combined input. Binary, patchless and
-incomplete changes produce a reason in History.
+A review accepts up to 32 complete text patches in groups of up to eight files,
+ordered by path. The limits are 96 KiB per blob, 128 KiB per patch and 768 KiB
+for the combined input. Binary, patchless and incomplete changes produce a
+reason in History.
+
+Viberr reviews each group independently and then combines the findings. The
+existing 11-second deadline for collecting all GitHub source still applies, so
+slow reads can prevent a review even below the file limit.
 
 The qualified reviewer receives the verified input as inert standard input with
 tool execution disabled. It uses the selected review model, which defaults to
@@ -197,7 +202,9 @@ execution slot with coding tasks. A review-only project accepts review work
 through approved managed runner claims.
 
 Viberr checks that the PR is still eligible and at the expected revision before
-launch and before accepting the report. **History** shows each attempt, including
+launching each group and before accepting the combined report. A successful
+review accounts for every group and returns up to ten findings in total.
+**History** shows each attempt, including
 findings, clean reviews, failures and cancellations. The complete report is saved
 privately against its original commits. The **Post reviews on GitHub** switch
 authorizes [eligible feedback from future claims](runner-settings.md#optional-github-review-feedback).

@@ -1126,6 +1126,25 @@ def review_plan_summary(manifest):
     }
 
 
+def ordered_batch_digests(batches):
+    """Read the exact ordered, unique batch digests from a coverage record."""
+    if not isinstance(batches, list) or not 1 <= len(batches) <= MAX_REVIEW_BATCHES:
+        raise ReviewBatchError("Review batch coverage is missing or invalid.")
+    digests = []
+    for number, batch in enumerate(batches, 1):
+        if (
+            not isinstance(batch, dict)
+            or set(batch) != {"number", "digest"}
+            or type(batch["number"]) is not int
+            or batch["number"] != number
+            or not _sha256(batch["digest"])
+            or batch["digest"] in digests
+        ):
+            raise ReviewBatchError("Review batch coverage is missing or invalid.")
+        digests.append(batch["digest"])
+    return digests
+
+
 def validate_review_plan_summary(summary):
     if (
         not isinstance(summary, dict)
@@ -1144,19 +1163,12 @@ def validate_review_plan_summary(summary):
             _sha256(summary[key])
             for key in ("manifest_digest", "inventory_digest", "paths_digest")
         )
-        or not isinstance(summary["batches"], list)
-        or not 1 <= len(summary["batches"]) <= MAX_REVIEW_BATCHES
-        or summary["requires_synthesis"] is not (len(summary["batches"]) > 1)
-        or any(
-            not isinstance(batch, dict)
-            or set(batch) != {"number", "digest"}
-            or type(batch["number"]) is not int
-            or batch["number"] != number
-            or not _sha256(batch["digest"])
-            for number, batch in enumerate(summary["batches"], 1)
-        )
-        or len({batch["digest"] for batch in summary["batches"]})
-        != len(summary["batches"])
     ):
+        raise ReviewBatchError("Review plan summary is missing or invalid.")
+    try:
+        digests = ordered_batch_digests(summary["batches"])
+    except ReviewBatchError:
+        raise ReviewBatchError("Review plan summary is missing or invalid.") from None
+    if summary["requires_synthesis"] is not (len(digests) > 1):
         raise ReviewBatchError("Review plan summary is missing or invalid.")
     return summary

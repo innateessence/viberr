@@ -8,6 +8,7 @@ from .journal import Journal, JournalError
 from .native_contract import (
     ARTIFACT_KINDS,
     NativeContractError,
+    canonical,
     digest,
     identifier,
     sha,
@@ -143,6 +144,24 @@ def documentation_claim(claim):
     return isinstance(urls, list) and bool(urls)
 
 
+def native_artifact_request(run_id, claim_token, record):
+    return f"/api/v1/runner/runs/{run_id}/artifacts/", {
+        "operation_id": record["operation_id"],
+        "claim_token": claim_token,
+        "kind": record["kind"],
+        "data": record["payload"],
+    }
+
+
+def operation_response(response, path, payload):
+    if path.endswith("/artifacts/") and payload.get("kind") in ARTIFACT_KINDS | {
+        "verified_delivery"
+    }:
+        # An incomplete 200 must stay distinguishable from an absent operation.
+        return response.get("response")
+    return response["response"]
+
+
 def check_native_acknowledgement(
     state, run_id, claim_token, record, response, *, refresh_private_claim=None
 ):
@@ -159,14 +178,9 @@ def check_native_acknowledgement(
     pending = state.get("request") or {}
     if pending.get("payload", {}).get("operation_id") != operation:
         pending = None
-    elif pending["path"] != f"/api/v1/runner/runs/{run_id}/artifacts/" or pending[
-        "payload"
-    ] != {
-        "operation_id": operation,
-        "claim_token": claim_token,
-        "kind": kind,
-        "data": payload,
-    }:
+    elif (pending["path"], pending["payload"]) != native_artifact_request(
+        run_id, claim_token, record
+    ):
         raise ReconciliationRequired(error)
     if "withheld_digest" in evidence:
         claim = state.get("run", {})
@@ -205,8 +219,13 @@ def check_native_acknowledgement(
                 raise ReconciliationRequired(error) from None
             if snapshot != withheld_catalog_snapshot(snapshot):
                 raise ReconciliationRequired(error)
-    elif evidence["data"] != payload:
-        raise ReconciliationRequired(error)
+    else:
+        try:
+            matches = canonical(evidence["data"]) == canonical(payload)
+        except NativeContractError:
+            raise ReconciliationRequired(error) from None
+        if not matches:
+            raise ReconciliationRequired(error)
     return pending
 
 
@@ -227,7 +246,9 @@ class DurableClient:
         lookup = f"/api/v1/runner/runs/{run_id}/operations/{body['operation_id']}/"
         try:
             limits = self._limits(deadline, checkpoint)
-            result = self.client.request("GET", lookup, **limits)["response"]
+            result = operation_response(
+                self.client.request("GET", lookup, **limits), operation["path"], body
+            )
         except NotFoundError:
             limits = self._limits(deadline, checkpoint)
             result = self.client.request("POST", operation["path"], body, **limits)

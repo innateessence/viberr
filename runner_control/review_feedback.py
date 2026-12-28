@@ -18,7 +18,6 @@ from credentials.redaction import selected_credential_values
 from projects.models import Project
 from projects.validators import normalize_repository_url
 from viberr_runner.gates import schedule
-from viberr_runner.native_contract import digest as native_digest
 from viberr_runner.review_contract import ReviewContractError
 from work_queue.models import QueueItem
 from work_queue.services import review_wait_reason
@@ -44,6 +43,7 @@ from .publication_requests import (
     valid_digest,
 )
 from .review_authority import authorize_review_configuration
+from .review_evidence import verify_review_results
 from .secrets import publication_token
 from .services import (
     REVIEW_FEEDBACK_DISPATCH,
@@ -167,12 +167,8 @@ def _public_findings(run, request_secrets):
     if active is None or active.pk != run.pk:
         return "stale", [], []
     try:
-        report, lines, preimages = _validated_review(active)
-        agent = run.evidence.filter(
-            kind="native_agent", payload__successful=True
-        ).first()
-        if agent is None or agent.payload.get("report_digest") != native_digest(report):
-            return "unavailable", [], []
+        report, source, preimages = _validated_review(active)
+        verify_review_results(active, report, source)
         if not report["findings"]:
             return "clean", [], []
         preimage_paths = [path for _, path in preimages.values()]
@@ -195,10 +191,12 @@ def _public_findings(run, request_secrets):
         values = selected_credential_values(references) + request_secrets
         if redact_payload([report, preimage_paths], values) != [report, preimage_paths]:
             return "sensitive", [], []
-    except (ReviewContractError, ValidationError):
+    except (ReviewContractError, RunConflict, ValidationError):
         return "unavailable", [], []
     locations = list(
-        _finding_locations(report, lines, preimages, run.source_snapshot["head_sha"])
+        _finding_locations(
+            report, source["lines"], preimages, run.source_snapshot["head_sha"]
+        )
     )
     if not locations:
         return "unavailable", [], []
