@@ -15,11 +15,12 @@ from .delivery import (
     SupervisorGit,
 )
 from .merge_github import MergeGitHub, exact_pull
-from .native_contract import independent_validation, validate_fork
+from .native_contract import validate_fork
 from .native_github import fork_url
 from .native_sessions import NativeSession
 from .native_workspace import verify_candidate_history
 from .processes import current_execution
+from .publication_description import describe_pull, verified_validation
 from .recovery import (
     ReconciliationRequired,
     check_native_acknowledgement,
@@ -179,22 +180,17 @@ class NativeDelivery:
 
         workspace = self.host.workspace()
         candidate = self.native["candidate"]
-        validation = self.native.get("validation", {})
-        if not validation.get("evidence") or not independent_validation(
-            validation.get("session", {})
-        ):
-            raise DeliveryError("Publication requires independent validation.")
         head = git(["rev-parse", "HEAD"], workspace.checkout)
         if head != candidate["workspace"]["commit_sha"]:
             raise DeliveryError(
                 "Publication checkout differs from the validated commit."
             )
         exact = CandidateSource.from_git(workspace.checkout, head)
-        if (
-            exact.digest != candidate["source_digest"]
-            or exact.tree_sha != validation["evidence"]["tree_sha"]
-        ):
+        if exact.digest != candidate["source_digest"] or exact.tree_sha != candidate[
+            "workspace"
+        ].get("tree_sha"):
             raise DeliveryError("Publication tree differs from independent validation.")
+        result = verified_validation(self.host, exact)
         try:
             clean = (
                 snapshot(workspace.checkout) == exact.archive
@@ -226,7 +222,8 @@ class NativeDelivery:
                     "Repair publication requires one changed commit on the validated pull request head."
                 )
         verify_candidate_history(workspace, start, head)
-        factory_delivery_barrier(self.host)
+        decision = factory_delivery_barrier(self.host)
+        return result, (decision or {}).get("pending_verification")
 
     def register(self, stage, workspace):
         from .native_contract import delivery_intent
@@ -607,9 +604,8 @@ class NativeDelivery:
             raise ReconciliationRequired(
                 "Retain the original PR publication and reconcile its outcome before retrying."
             )
+        title, body = self.pull_contents(workspace, *self.verify())
         intent = self.register("create_pr", workspace)
-        self.verify()
-        title, body = self.pull_contents(workspace)
         if not self.host.checkpoint(publication_intent=intent):
             return None
         github, transport = self.clients()
@@ -828,21 +824,15 @@ class NativeDelivery:
     def publication_marker(self):
         return f"<!-- viberr-publication:{self.data['publication_id']} -->"
 
-    def pull_contents(self, workspace):
-        number = self.source_issue_number(workspace)
-        count = len(self.native["validation"]["evidence"]["checks"])
-        checks = "check" if count == 1 else "checks"
-        summary = f"Independent validation passed {count} {checks} for commit `{workspace['commit_sha'][:12]}`."
-        body = f"{summary}\n\n{self.publication_marker()}"
-        if number is None:
-            return "Apply validated changes", body
-        default_branch = self.native.get("repository_at_checkout", {}).get(
-            "default_branch"
+    def pull_contents(self, workspace, result, decision_pending=None):
+        return describe_pull(
+            self.host,
+            workspace,
+            result,
+            self.source_issue_number(workspace),
+            self.publication_marker(),
+            decision_pending,
         )
-        if default_branch and workspace["base_branch"] != default_branch:
-            reference = f"https://github.com/{workspace['repository']}/issues/{number}"
-            body = f"Tracked in {reference}\n\n{body}"
-        return f"Resolve issue {number}", f"Fixes #{number}\n\n{body}"
 
     def evidence(self, workspace, pull):
         session = NativeSession.from_data(self.native["agent"]["session"])

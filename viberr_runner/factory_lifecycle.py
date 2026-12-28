@@ -433,6 +433,12 @@ class FactoryLifecycle:
                 "round": self.state["round"],
                 "browser_capture": deepcopy((payload or {}).get("browser_capture")),
                 "native_capture": deepcopy((payload or {}).get("native_capture")),
+                **(
+                    {"publication_decision": True}
+                    if role == "decision"
+                    and "publication_specification" in (payload or {})
+                    else {}
+                ),
                 "specification_id": self.host.native.get("plan", {}).get("id"),
                 "specification_digest": self.host.native.get("plan", {}).get(
                     "digest", ""
@@ -639,6 +645,14 @@ class FactoryLifecycle:
         payload = outcome["role_result"]
         if role == "intake" and "documentation" in payload:
             raise NativeSessionError("Only the runner records documentation receipts.")
+        if (
+            role == "decision"
+            and "pending_verification" in payload
+            and not request.get("publication_decision")
+        ):
+            raise NativeSessionError(
+                "Decision was not dispatched with the publication verification criteria."
+            )
         reject_reference_echo(payload, references, catalog=urls)
         try:
             if review_stage is not None:

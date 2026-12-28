@@ -1,6 +1,7 @@
 """Current immutable review chains required before publication."""
 
 from .delivery import DeliveryError
+from .factory_contract import validate_payload
 from .factory_coverage import verify_review_coverage
 from .factory_generation import PublicationBaseChanged as PublicationBaseChanged
 from .native_contract import digest, independent_validation
@@ -249,14 +250,14 @@ def checked_review_chain(
         ):
             raise ValueError
     decision_payload = decision["document"]["payload"]
+    validate_payload("decision", decision_payload)
     required_ids = {
         entry["id"]
         for entry in selected
         if entry is not build and entry is not decision
     }
     if (
-        set(decision_payload) != {"verdict", "rationale", "artifact_ids"}
-        or decision_payload["verdict"] != "ready"
+        decision_payload["verdict"] != "ready"
         or set(decision_payload["artifact_ids"]) != required_ids
         or len(decision_payload["artifact_ids"]) != len(required_ids)
         or any(
@@ -270,6 +271,11 @@ def checked_review_chain(
         "decision_id": decision["id"],
         "round": round_number,
         "required_reviewers": required,
+        **(
+            {"pending_verification": decision_payload["pending_verification"]}
+            if "pending_verification" in decision_payload
+            else {}
+        ),
     }
 
 
