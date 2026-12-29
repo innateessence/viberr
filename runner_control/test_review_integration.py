@@ -31,6 +31,7 @@ from viberr_runner.delivery import DeliveryError
 from viberr_runner.journal import Journal
 from viberr_runner.maintenance import Maintenance
 from viberr_runner.native_contract import digest as evidence_digest
+from viberr_runner.recovery import ReconciliationRequired
 from viberr_runner.review_contract import REVIEW_PROMPT
 from viberr_runner.subscription_usage import SubscriptionUsage
 from viberr_runner.test_factory_spec_sessions import RoleExecutor
@@ -80,7 +81,7 @@ MULTIPLE_FINDINGS = {
 
 
 class LostReviewResponse(BaseException):
-    """Interrupt the controller after GitHub stores the review."""
+    """Interrupt the controller after an acknowledged server-side write."""
 
 
 def github_blob(content):
@@ -93,7 +94,7 @@ def github_blob(content):
     }
 
 
-def review_source_response(case, pull, url, *, diff=False):
+def review_source_response(case, pull, url, *, diff=False, paths=(PATH,)):
     repository = f"/repositories/{pull['base']['repo']['id']}"
     blob = github_blob(CONTENT)
     base_sha, head_sha = (pull[side]["sha"] for side in ("base", "head"))
@@ -102,16 +103,20 @@ def review_source_response(case, pull, url, *, diff=False):
     if url == f"{repository}/compare/{base_sha}...{head_sha}?per_page=1":
         if diff:
             return (
-                f"diff --git a/{PATH} b/{PATH}\nindex 1234567..89abcde 100644\n"
-                f"--- a/{PATH}\n+++ b/{PATH}\n{PATCH}\n"
-            ), {}
+                "".join(
+                    f"diff --git a/{path} b/{path}\nindex 1234567..89abcde 100644\n"
+                    f"--- a/{path}\n+++ b/{path}\n{PATCH}\n"
+                    for path in paths
+                ),
+                {},
+            )
         return {
             "base_commit": {"sha": base_sha},
             "merge_base_commit": {"sha": MERGE_BASE_SHA},
             "total_commits": 1,
             "files": [
                 {
-                    "filename": PATH,
+                    "filename": path,
                     "status": "modified",
                     "sha": blob["sha"],
                     "additions": 1,
@@ -119,12 +124,16 @@ def review_source_response(case, pull, url, *, diff=False):
                     "changes": 2,
                     "patch": PATCH,
                 }
+                for path in paths
             ],
         }, {}
     if url == f"{repository}/git/blobs/{blob['sha']}":
         return blob, {}
-    case.assertEqual(url, f"{repository}/contents/{PATH}?ref={MERGE_BASE_SHA}")
-    return {"type": "file", "path": PATH, **github_blob(PREVIOUS_CONTENT)}, {}
+    case.assertIn(
+        url, [f"{repository}/contents/{path}?ref={MERGE_BASE_SHA}" for path in paths]
+    )
+    path = url.split("/contents/", 1)[1].split("?ref=", 1)[0]
+    return {"type": "file", "path": path, **github_blob(PREVIOUS_CONTENT)}, {}
 
 
 class ReviewRunnerClient(Client):
@@ -136,6 +145,7 @@ class ReviewRunnerClient(Client):
         self.requests = requests
         self.before_request = None
         self.after_response = None
+        self.edit_response = None
         self.feedback_preparations = []
 
     def request(
@@ -172,6 +182,8 @@ class ReviewRunnerClient(Client):
             self.feedback_preparations.append(data["status"])
         if self.after_response is not None:
             self.after_response(method, path, payload)
+        if self.edit_response is not None:
+            self.edit_response(method, path, payload, data)
         return data
 
 
@@ -246,6 +258,7 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.requests = []
         self.review_reads = []
         self.review_unavailable = False
+        self.review_paths = (PATH,)
         self.pull = raw_pull(changed_files=1, additions=1, deletions=1)
         temporary = self.enterContext(TemporaryDirectory())
         self.root = Path(temporary) / "runner"
@@ -306,7 +319,9 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
         self.review_reads.append(url)
         if self.review_unavailable:
             raise GitHubAPIError("Fixture GitHub outage.")
-        return review_source_response(self, self.pull, url, diff=limits.get("diff"))
+        return review_source_response(
+            self, self.pull, url, diff=limits.get("diff"), paths=self.review_paths
+        )
 
     def discover(self):
         result = import_auto_issues()
@@ -461,6 +476,353 @@ class ReviewIntegrationTests(ReviewClaimFixture, TestCase):
             for method, path, payload, _ in self.requests
             if method == "POST" and path.endswith("/feedback/")
         ]
+
+    def nine_file_review(self):
+        self.review_paths = tuple(f"scripts/check-{i}.sh" for i in reversed(range(9)))
+        self.pull.update(changed_files=9, additions=9, deletions=9)
+        self.worker.results["reviewer-code"] = {"findings": []}
+        return self.discover()
+
+    def operation_requests(self, entry):
+        lookup = reverse("runner_operation", args=[entry.run_id, entry.operation_id])
+        return [
+            method
+            for method, path, payload, _ in self.requests
+            if path == lookup
+            or (
+                path.endswith("/artifacts/")
+                and payload["operation_id"] == str(entry.operation_id)
+            )
+        ]
+
+    def test_nine_file_review_recovers_empty_batch_and_posts_one_last_file_finding(
+        self,
+    ):
+        item = self.nine_file_review()
+        last_path = max(self.review_paths)
+        report = {"findings": [{**FINDINGS["findings"][0], "path": last_path}]}
+        posted = self.enable_feedback(item)
+
+        def next_report():
+            self.worker.results["reviewer-code"] = report
+
+        def lose_first_result(method, path, payload):
+            if (
+                method == "POST"
+                and path.endswith("/artifacts/")
+                and payload["kind"] == "native_agent"
+            ):
+                raise LostReviewResponse
+
+        self.worker.after_review = next_report
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.after_response = lose_first_result
+            with self.assertRaises(LostReviewResponse):
+                self.advance(controller, state, "completed")
+
+        run = Run.objects.get(item=item)
+        self.assertEqual(run.state, Run.State.ACTIVE)
+        self.assertEqual(
+            run.evidence.get(kind="native_agent").payload["report_digest"],
+            evidence_digest({"findings": []}),
+        )
+        self.assertFalse(run.evidence.filter(kind="review_report").exists())
+
+        with Journal(self.root) as journal:
+            restarted, state = self.controller(journal)
+            self.advance(restarted, state, "completed")
+            self.assertNotIn("run", state)
+
+        run.refresh_from_db()
+        self.assertEqual(run.native_outcome, "reviewed")
+        self.assertEqual(run.evidence.get(kind="review_report").payload, report)
+        source = run.evidence.get(kind="review_input").payload
+        self.assertEqual(set(source["lines"]), set(self.review_paths))
+        self.assertNotIn(CONTENT.decode().strip(), str(source))
+        self.assertEqual(len(self.worker.started), 3)
+        manifests = [
+            self.worker.manifests[operation] for operation in self.worker.started[1:]
+        ]
+        batch_digests = [manifest["source_digest"] for manifest in manifests]
+        self.assertNotIn(source["source_digest"], batch_digests)
+        self.assertEqual(
+            source["batches"],
+            [
+                {"number": number, "digest": value}
+                for number, value in enumerate(batch_digests, 1)
+            ],
+        )
+        self.assertEqual(
+            [
+                entry.payload["context_digest"]
+                for entry in run.evidence.filter(kind="native_intent")
+            ],
+            batch_digests,
+        )
+        reviewed_paths = [
+            [
+                file["path"]
+                for file in json.loads(
+                    unpack(self.worker.artifacts[value])["review.json"][1]
+                )["files"]
+            ]
+            for value in batch_digests
+        ]
+        self.assertEqual(reviewed_paths, [sorted(self.review_paths)[:8], [last_path]])
+        termination = run.evidence.get(kind="native_termination").payload
+        self.assertCountEqual(
+            [receipt["operation_id"] for receipt in termination["operations"]],
+            self.worker.started[1:],
+        )
+        self.assertGreaterEqual(
+            sum(
+                request["mode"] == "check"
+                for _, path, request, _ in self.requests
+                if path.endswith("/review/source/")
+            ),
+            2,
+        )
+        [publication] = posted
+        self.assertIn(f"{last_path}:1", publication["body"])
+        self.assertNotIn(report["findings"][0]["impact"], publication["body"])
+        self.assertEqual(
+            run.evidence.get(kind="review_feedback_result").payload,
+            {"outcome": "posted", "review_id": POSTED_REVIEW_ID},
+        )
+        [group] = active_findings(project_id=self.project.pk)
+        self.assertEqual(
+            [finding["path"] for finding in group["findings"]], [last_path]
+        )
+        self.assertContains(
+            self.client.get(reverse("runner_plan_detail", args=[run.pk])), last_path
+        )
+
+    def test_review_recovers_first_batch_after_repeated_acknowledgement_mismatches(
+        self,
+    ):
+        item = self.nine_file_review()
+        last_path = max(self.review_paths)
+        report = {"findings": [{**FINDINGS["findings"][0], "path": last_path}]}
+        posted = self.enable_feedback(item)
+
+        def next_report():
+            self.worker.results["reviewer-code"] = report
+
+        def partial_result(method, path, payload, response):
+            if path.endswith("/artifacts/") and payload["kind"] == "native_agent":
+                del response["evidence"]["data"]
+
+        self.worker.after_review = next_report
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.edit_response = partial_result
+            with self.assertRaises(ReconciliationRequired):
+                self.advance(controller, state, "completed")
+
+        run = Run.objects.get(item=item, state=Run.State.ACTIVE)
+        first_result = run.evidence.get(kind="native_agent")
+        stale_intent = run.evidence.get(kind="native_intent")
+        lookup = reverse("runner_operation", args=[run.pk, first_result.operation_id])
+
+        def mismatched_lookup(method, path, payload, response):
+            if path == lookup:
+                response["response"]["evidence"].update(mismatch)
+
+        for mismatch in (
+            {"operation_id": str(stale_intent.operation_id)},
+            {"data": {**first_result.payload, "schema_version": True}},
+        ):
+            with self.subTest(mismatch=mismatch), Journal(self.root) as journal:
+                controller, state = self.controller(journal)
+                controller.client.edit_response = mismatched_lookup
+                with self.assertRaises(ReconciliationRequired):
+                    self.advance(controller, state, "completed")
+                self.assertFalse(
+                    state["native"]["metadata"]["review-agent"]["acknowledged"]
+                )
+                self.assertEqual(state["native"]["review"]["batch_index"], 0)
+                self.assertEqual(len(self.worker.started), 2)
+                self.assertFalse(run.evidence.filter(kind="review_report").exists())
+                self.assertEqual(posted, [])
+
+        def missing_lookup(method, path, payload):
+            if path == lookup:
+                raise NotFoundError("Fixture could not find the original result.")
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.before_request = missing_lookup
+            with self.assertRaises(ReconciliationRequired):
+                self.advance(controller, state, "completed")
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            self.advance(controller, state, "completed")
+
+        run.refresh_from_db()
+        self.assertEqual(run.native_outcome, "reviewed")
+        self.assertEqual(run.evidence.get(kind="review_report").payload, report)
+        self.assertEqual(self.operation_requests(first_result), ["POST"] + ["GET"] * 4)
+        self.assertEqual(run.evidence.filter(kind="native_agent").count(), 2)
+        self.assertEqual(len(self.worker.started), 3)
+        [publication] = posted
+        self.assertIn(f"{last_path}:1", publication["body"])
+
+    def test_cancellation_recovers_later_intent_with_a_partial_acknowledgement(self):
+        item = self.nine_file_review()
+        posted = self.enable_feedback(item)
+
+        def partial_intent(method, path, payload, response):
+            if path.endswith("/artifacts/") and payload["kind"] == "native_intent":
+                response["evidence"]["data"] = {}
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            self.advance(controller, state, "continue")
+            controller.client.edit_response = partial_intent
+            with self.assertRaises(ReconciliationRequired):
+                self.advance(controller, state, "completed")
+            run = Run.objects.get(item=item, state=Run.State.ACTIVE)
+            controller.client.request(
+                "POST",
+                reverse("runner_cancellation", args=[run.pk]),
+                {
+                    "claim_token": state["run"]["item"]["claim_token"],
+                    "reason": "Stop review.",
+                },
+            )
+
+        later_intent = run.evidence.get(
+            operation_id=state["native"]["metadata"]["review-intent-2"]["operation_id"]
+        )
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            self.advance(controller, state, "completed")
+
+        run.refresh_from_db()
+        self.assertEqual(run.native_outcome, "canceled")
+        self.assertIsNotNone(run.cancellation_confirmed_at)
+        self.assertEqual(self.operation_requests(later_intent), ["POST", "GET"])
+        termination = run.evidence.get(kind="native_termination").payload
+        self.assertIn(str(later_intent.operation_id), termination["intent_ids"])
+        operation = later_intent.payload["data"]["session"]["manifest"]["operation_id"]
+        self.assertNotIn(operation, self.worker.started)
+        self.assertEqual(len(self.worker.started), 2)
+        self.assertFalse(run.evidence.filter(kind="review_report").exists())
+        self.assertEqual(posted, [])
+
+    def test_lost_result_stays_read_only_after_incomplete_operation_lookup(self):
+        item = self.nine_file_review()
+
+        def lose_result(method, path, payload):
+            if path.endswith("/artifacts/") and payload["kind"] == "native_agent":
+                raise AmbiguousRequest("Fixture lost the committed result response.")
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.after_response = lose_result
+            with self.assertRaises(AmbiguousRequest):
+                self.advance(controller, state, "completed")
+
+        run = Run.objects.get(item=item, state=Run.State.ACTIVE)
+        result = run.evidence.get(kind="native_agent")
+        lookup = reverse("runner_operation", args=[run.pk, result.operation_id])
+
+        def incomplete_lookup(method, path, payload, response):
+            if path == lookup:
+                response.clear()
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.edit_response = incomplete_lookup
+            with self.assertRaises(ReconciliationRequired):
+                self.advance(controller, state, "completed")
+
+        def missing_lookup(method, path, payload):
+            if path == lookup:
+                raise NotFoundError("Fixture could not find the original result.")
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.before_request = missing_lookup
+            with self.assertRaises(ReconciliationRequired):
+                self.advance(controller, state, "completed")
+        self.assertEqual(len(self.worker.started), 2)
+        self.assertFalse(run.evidence.filter(kind="review_report").exists())
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            self.advance(controller, state, "completed")
+
+        self.assertEqual(self.operation_requests(result), ["POST", "GET", "GET", "GET"])
+        self.assertEqual(
+            run.evidence.get(kind="review_report").payload, {"findings": []}
+        )
+        self.assertEqual(run.evidence.filter(kind="native_agent").count(), 2)
+        self.assertEqual(len(self.worker.started), 3)
+
+    def test_nine_file_review_invalidates_first_batch_when_head_changes_before_second(
+        self,
+    ):
+        item = self.nine_file_review()
+        posted = self.enable_feedback(item)
+
+        def replace_head_after_first_result(method, path, payload):
+            if (
+                method == "POST"
+                and path.endswith("/artifacts/")
+                and payload["kind"] == "native_agent"
+            ):
+                self.pull["head"]["sha"] = "d" * 40
+
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.after_response = replace_head_after_first_result
+            self.advance(controller, state, "completed")
+
+        run = Run.objects.get(item=item)
+        self.assert_failed_private_review(run, expected_starts=2)
+        self.assertEqual(run.evidence.filter(kind="native_agent").count(), 1)
+        self.assertEqual(posted, [])
+        self.assertIn("differs from the claimed revision", run.error_summary)
+
+    def test_nine_file_feedback_requires_both_protected_result_hashes(self):
+        item = self.nine_file_review()
+        report = {
+            "findings": [{**FINDINGS["findings"][0], "path": max(self.review_paths)}]
+        }
+        posted = self.enable_feedback(item)
+
+        def next_report():
+            self.worker.results["reviewer-code"] = report
+
+        def corrupt_first_result(method, path, payload):
+            if (
+                method == "POST"
+                and path.endswith("/feedback/")
+                and payload["action"] == "prepare"
+            ):
+                run = Run.objects.get(item=item, state=Run.State.COMPLETED)
+                first = run.evidence.filter(kind="native_agent").first()
+                first.payload["report_digest"] = evidence_digest(report)
+                first.save(update_fields=["payload"])
+
+        self.worker.after_review = next_report
+        with Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            controller.client.before_request = corrupt_first_result
+            self.advance(controller, state, "completed")
+
+        run = Run.objects.get(item=item)
+        self.assertEqual(run.native_outcome, "reviewed")
+        self.assertEqual(run.evidence.get(kind="review_report").payload, report)
+        self.assertEqual(posted, [])
+        self.assertFalse(run.evidence.filter(kind="review_feedback_dispatch").exists())
+        self.assertEqual(
+            run.evidence.get(kind="review_feedback_result").payload,
+            {"outcome": "unavailable"},
+        )
 
     def test_fork_review_recovers_committed_finish_and_shows_private_history(self):
         manual = enqueue_item(

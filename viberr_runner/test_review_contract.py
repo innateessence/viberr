@@ -1,16 +1,21 @@
 from copy import deepcopy
 import importlib.util
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.artifacts import unpack
     from viberr_executor.compact_profiles import profiles
-    from viberr_executor.contracts import canonical
+    from viberr_executor.contracts import Rejected, canonical
+    from viberr_executor.private_review_task import private_stdin
 
     from .review_contract import (
+        MAX_INCOMING_REVIEW_FILES,
         PULL_FIELDS,
         blob_sha,
+        incoming_batches,
         review_lines,
         review_source,
         validate_review_path,
@@ -89,6 +94,49 @@ class ReviewContractTests(unittest.TestCase):
         self.assertEqual(
             review_lines(bundle), {"answer.py": {"side": "right", "ranges": [[1, 1]]}}
         )
+
+    def test_incoming_source_partitions_complete_files_and_preserves_worker_limit(self):
+        bundle = review_bundle()
+        file = bundle["files"][0]
+        self.assertEqual(incoming_batches(bundle), [bundle])
+        expected_paths = [f"src/file-{i:02}.py" for i in range(9)]
+        bundle["files"] = [{**file, "path": path} for path in reversed(expected_paths)]
+        batches = incoming_batches(bundle)
+        self.assertEqual([len(batch["files"]) for batch in batches], [8, 1])
+        self.assertEqual(
+            [file["path"] for batch in batches for file in batch["files"]],
+            expected_paths,
+        )
+        lines = review_lines(bundle, allow_batches=True)
+        self.assertEqual(
+            lines,
+            {
+                path: anchor
+                for batch in batches
+                for path, anchor in review_lines(batch).items()
+            },
+        )
+        directory = self.enterContext(TemporaryDirectory())
+        source = Path(directory) / "review.tar"
+        for batch in batches:
+            self.assertEqual(batch["pull"], bundle["pull"])
+            source.write_bytes(review_source(batch))
+            self.assertTrue(private_stdin(source, "review").endswith(canonical(batch)))
+        source.write_bytes(review_source(bundle))
+        with self.assertRaisesRegex(Rejected, "Private review input is invalid"):
+            private_stdin(source, "review")
+
+        bundle["files"].append(bundle["files"][0])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            incoming_batches(bundle)
+        bundle["files"] = [
+            {**file, "path": f"src/file-{i:02}.py"}
+            for i in range(MAX_INCOMING_REVIEW_FILES + 1)
+        ]
+        with self.assertRaisesRegex(ValueError, "changed-file bounds"):
+            review_lines(bundle, allow_batches=True)
+        with self.assertRaisesRegex(ValueError, "changed-file bounds"):
+            incoming_batches(bundle)
 
     def test_partial_malformed_and_unpinned_patches_are_rejected(self):
         for change in (

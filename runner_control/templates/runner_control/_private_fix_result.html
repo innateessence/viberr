@@ -12,6 +12,33 @@
   {% else %}
   <p>Candidate check evidence is unavailable.</p>
   {% endif %}
+  <h3 id="retained-candidate">Retained candidate</h3>
+  {% if retained_fix.request_closed_reason %}
+  <p>PR request closed. {{ retained_fix.request_closed_reason }} {% if retained_fix.replay_id %}<a href="{% url 'runner_plan_detail' retained_fix.replay_id %}{% if back_query %}?{{ back_query }}{% endif %}">View publication attempt</a>{% endif %}</p>
+  {% elif retained_fix.request_id %}
+  <p>PR requested. {% if retained_fix.replay_id %}<a href="{% url 'runner_plan_detail' retained_fix.replay_id %}{% if back_query %}?{{ back_query }}{% endif %}">View publication attempt</a>{% elif retained_fix.wait_reason %}{{ retained_fix.wait_reason }}{% else %}Waiting for a runner to start fresh checks.{% endif %}</p>
+  {% elif retained_fix.wait_reason %}
+  <p>Waiting to request a PR. {{ retained_fix.wait_reason }}</p>
+  {% elif retained_fix.can_request %}
+  <p>Requesting a PR queues fresh checks and independent review of this exact candidate.</p>
+  {% endif %}
+  {% if retained_fix.can_download %}
+  <div data-private-actions>
+    <form class="operator-action private-action-controls" method="post" autocomplete="off" hidden>
+      <label for="retained-candidate-token">Operator API token</label>
+      <input id="retained-candidate-token" type="password" data-private-token autocomplete="off" autocapitalize="off" spellcheck="false" required disabled>
+      <button class="button-filter" type="submit" data-private-download="{% url 'operator_retained_fix' run.pk %}" data-download-name="viberr-private-fix-{{ run.pk }}.bundle" data-digest-header="X-Viberr-Bundle-Digest">Download bundle</button>
+      {% if retained_fix.can_request %}<button class="button-filter" type="submit" data-private-request="{% url 'operator_retained_fix_request_pr' run.pk %}">Request PR</button>{% endif %}
+    </form>
+    <p class="field-hint" role="status" data-private-action-status>Protected actions require JavaScript and HTTPS or a loopback address.</p>
+  </div>
+  {% elif retained_fix.expired %}
+  {% if retained_fix.expiry_notice %}<p>{{ retained_fix.expiry_notice }}</p>{% endif %}
+  {% elif retained_fix.available %}
+  <p>Protected actions require a configured operator API token.</p>
+  {% else %}
+  <p>A complete bundle is unavailable for this attempt.</p>
+  {% endif %}
   <h3 id="private-fix-diff">Redacted diff</h3>
   {% if run.private_fix.diff_status == 'available' %}
   <pre class="private-fix-diff" role="region" aria-labelledby="private-fix-diff" tabindex="0"><code>{{ run.private_fix.diff }}</code></pre>

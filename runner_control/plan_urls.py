@@ -7,10 +7,21 @@ from . import (
     schedule_views,
     deletion_views,
     finding_views,
+    retained_fix_api,
     token_budget_views,
 )
 
 urlpatterns = [
+    path(
+        "api/v1/operator/runs/<uuid:run_id>/retained-fix/",
+        retained_fix_api.download,
+        name="operator_retained_fix",
+    ),
+    path(
+        "api/v1/operator/runs/<uuid:run_id>/retained-fix/request-pr/",
+        retained_fix_api.request_pr,
+        name="operator_retained_fix_request_pr",
+    ),
     path("findings/", finding_views.index, name="findings"),
     path(
         "findings/<uuid:run_id>/<str:fingerprint>/dismiss/",

@@ -151,6 +151,8 @@ def latest_artifact(run, ctx, role, *, round=None):
 
 
 def bind_automatic_intake(run, ctx, payload):
+    from .retained_selection import is_replay, retained_checks_digest
+
     proposal = payload.get("automatic_checks")
     if not automatic_project(run.configuration_snapshot):
         if proposal is not None or "questions_about" in payload:
@@ -164,6 +166,15 @@ def bind_automatic_intake(run, ctx, payload):
         validate_automatic_checks(proposal)
     except AutomaticChecksError as exc:
         raise RunConflict(str(exc)) from None
+    if is_replay(run) and (
+        run.configuration_snapshot.get("retained_checks_digest")
+        != retained_checks_digest(
+            run.pk, run.configuration_snapshot["retained_fix"], proposal
+        )
+    ):
+        raise RunConflict(
+            "Replay must preserve the original verified Automatic checks."
+        )
     if run.configuration_snapshot.get("followup"):
         from viberr_runner.automatic import baseline_digest
 

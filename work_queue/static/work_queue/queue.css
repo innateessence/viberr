@@ -291,6 +291,9 @@ main details[open]:not(.item-details):not(.add-panel) > summary { margin-bottom:
 .run-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; padding: 16px 0; margin: 0; border-top: 1px solid var(--border); }
 .run-facts dt { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
 .run-facts dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.build-output-digest { grid-column: 1 / -1; }
+.build-output-download { max-width: 100%; }
+.build-output-download span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .run-facts.private-fix-revisions { grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
 .private-fix-checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 176px), 1fr)); gap: 8px; padding: 0; list-style: none; }
 .private-fix-checks li { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 0; padding: 6px 8px; background: var(--raised); border-radius: 3px; }

@@ -20,11 +20,23 @@ from .build_plan import Package, parse_build_plan
 from .compact_profiles import profiles
 from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .client import Client, ExecutorRejected
-from .contracts import canonical, digest
-from .dynamic_build import SETUP_ARGV, SETUP_PROFILE_ID, VALIDATION_ARGV, BuildWaiting
+from .contracts import Rejected, canonical, digest
+from .dynamic_build import (
+    SETUP_ARGV,
+    SETUP_PROFILE_ID,
+    VALIDATION_ARGV,
+    VALIDATION_PROFILE_ID,
+    BuildWaiting,
+    context_document,
+)
 from .server import Server
 from .slot_child import descriptor_limit
 from .slots import SlotRuntime
+from .test_build_outputs import (
+    SELECTION,
+    malformed_utf8_package,
+    package as output_package,
+)
 
 
 def package(name, content):
@@ -287,6 +299,146 @@ class DynamicBuildContractTests(unittest.TestCase):
             evidence=[{"kind": "junit", "path": "scratch/tests.xml"}],
         )
         return plan
+
+    def test_build_output_policy_is_separate_from_the_plan_and_setup(self):
+        binding = self.runtime.execution_identity()["binding_digest"]
+        setup = str(uuid4())
+        plan = self.automatic_plan()
+        self.assertNotIn(
+            "build_outputs", context_document(plan, binding, setup, build_outputs=[])
+        )
+        for raw, operation, selected in (
+            (plan, None, [SELECTION]),
+            (self.plan, setup, [SELECTION]),
+            (plan, setup, ["scratch/.hidden.zip"]),
+        ):
+            with self.assertRaises(Rejected):
+                context_document(raw, binding, operation, build_outputs=selected)
+
+    def test_worker_transfers_only_sealed_selected_package_until_source_purge(self):
+        selected = "scratch/release.jar"
+        unavailable = "scratch/unavailable.zip"
+        unselected = "scratch/unselected.zip"
+        plan = self.automatic_plan()
+        plan["checks"][0]["evidence"].extend(
+            {"kind": "file", "path": path, "prefix": "504b0304"}
+            for path in (selected, unavailable, unselected)
+        )
+        setup = self.setup(plan=plan)
+        self.seal_setup(setup)
+        identity = self.runtime.execution_identity()
+        context = context_document(
+            plan,
+            identity["binding_digest"],
+            setup,
+            build_outputs=[unavailable, selected],
+        )
+        client = self.build.client
+        context_digest = client.upload("context", canonical(context))["handle"]
+        profile = self.runtime.profiles[VALIDATION_PROFILE_ID]
+        operation = str(uuid4())
+        client.prepare(
+            {
+                "schema_version": 1,
+                "run_id": self.run_id,
+                "operation_id": operation,
+                "profile_id": profile.profile_id,
+                "profile_digest": profile.digest,
+                "source_digest": digest(self.source),
+                "context_digest": context_digest,
+                "phase": profile.phase,
+                "deadline": self.deadline,
+                "limits": profile.data()["limits"],
+                "network_hosts": [],
+            }
+        )
+        record = self.runtime.record(operation)
+        validation = self.root / "validation"
+        self.runtime.scratch = self.root
+        (validation / "scratch").mkdir(parents=True)
+        payload = output_package(
+            {
+                "META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\n",
+                "payload.txt": b"release",
+            }
+        )
+        files = {
+            selected: payload,
+            unavailable: malformed_utf8_package(),
+            unselected: payload,
+            "scratch/tests.xml": b'<testsuite><testcase name="fixture"/></testsuite>',
+        }
+        for name, content in files.items():
+            (validation / name).write_bytes(content)
+        parsed = parse_build_plan(plan)
+        report = report_for(parsed, digest(self.source), record["build_plan_digest"])
+        report["checks"].append(
+            {
+                **plan["checks"][0],
+                "state": "passed",
+                "exit_code": 0,
+                "evidence": [
+                    inspect_output(validation, item)
+                    for item in parsed.checks[0].evidence
+                ],
+            }
+        )
+        result = {
+            "operation_id": operation,
+            "run_id": self.run_id,
+            "execution_identity": identity,
+            "exit_code": 0,
+            "terminated": True,
+            "timed_out": False,
+            "canceled": False,
+            "log_truncated": False,
+            "automatic_checks": report,
+            "artifact": {
+                "source_digest": digest(self.source),
+                "result_digest": digest(self.source),
+                "manifest": {},
+            },
+        }
+        self.runtime.complete_phase(operation, profile, record, result)
+        with self.assertRaises(ExecutorRejected) as error:
+            client.build_output_chunk(operation, self.run_id, selected, 0, 10)
+        self.assertEqual(error.exception.http_status, 404)
+        (validation / selected).unlink()
+        self.runtime.finalize_phase(operation, record, result)
+        record.update(state="exited", descendants_terminated=True, result=result)
+        self.runtime.seal(record)
+        self.assertEqual(client.status(operation)["result"]["automatic_checks"], report)
+        self.assertEqual(result["exit_code"], 0)
+        for run, path in (
+            (self.run_id, unavailable),
+            (self.run_id, unselected),
+            (str(uuid4()), selected),
+        ):
+            with self.subTest(path=path), self.assertRaises(ExecutorRejected) as error:
+                client.build_output_chunk(operation, run, path, 0, 10)
+            self.assertEqual(error.exception.http_status, 404)
+        wrong_token = Client(client.url, "x" * 48)
+        with self.assertRaises(ExecutorRejected) as error:
+            wrong_token.build_output_chunk(operation, self.run_id, selected, 0, 10)
+        self.assertEqual(error.exception.http_status, 401)
+        reply = client.build_output_chunk(operation, self.run_id, selected, 10, 25)
+        self.assertEqual(reply["content"], payload[10:35])
+        self.assertEqual(reply["size"], len(payload))
+        self.assertEqual(reply["next_offset"], 35)
+        self.assertEqual(reply["sha256"], digest(payload))
+        self.assertEqual(reply["execution_identity"], identity)
+        self.assertEqual(
+            len(list(self.runtime.build_output_store.directory.glob("*/*"))), 1
+        )
+        client.purge(operation, run_id=self.run_id, resources=("source",))
+        with self.assertRaises(ExecutorRejected) as error:
+            client.build_output_chunk(operation, self.run_id, selected, 0, 10)
+        self.assertEqual(error.exception.http_status, 410)
+        self.assertFalse(
+            self.runtime.build_output_store.operation_path(
+                self.run_id, operation
+            ).exists()
+        )
 
     def test_setup_checks_locks_and_exposes_only_derived_hosts(self):
         source = pack({"fixture.lock": (0o644, b"changed")})

@@ -5,7 +5,7 @@ from work_queue.github import GitHubAPIError
 
 from .configuration import authorize_project_access, review_configuration_snapshot
 from .models import Run
-from .services import RunConflict, is_triage_run
+from .services import RunConflict, authorize_trial_claim, is_triage_run
 
 
 class TriagePaused(RunConflict):
@@ -41,6 +41,7 @@ def authorize_triage(run, document, *, check_reconciliation=True):
         or snapshot.get("execution_kind") != "native"
     ):
         raise RunConflict("An active private triage reservation is required.")
+    authorize_trial_claim(run)
     identity = triage_identity(item)
     if identity != snapshot.get("triage") or identity != run.source_snapshot:
         raise RunConflict("The issue revision or assessment version changed.")

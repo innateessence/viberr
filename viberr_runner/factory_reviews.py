@@ -382,6 +382,10 @@ class FactoryReviewLoop:
                 "Imported factory candidate differs from its builder receipt."
             )
         mapping = data["role_result"]["criteria"]
+        if "retained_fix" in self.host.snapshot and not isinstance(mapping, dict):
+            raise FactoryReviewError(
+                "Retained build attestation requires concrete evidence for every criterion."
+            )
         if not isinstance(mapping, (list, dict)) or any(
             not isinstance(key, str) for key in mapping
         ):
@@ -442,6 +446,10 @@ class FactoryReviewLoop:
         return "continue"
 
     def repair(self, reason, diagnostics):
+        if "retained_fix" in self.host.snapshot:
+            raise FactoryReviewError(
+                "The retained candidate did not pass fresh checks or review."
+            )
         from .factory_recovery import FactoryRecovery
 
         if reason == "checks":

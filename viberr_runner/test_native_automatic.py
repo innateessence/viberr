@@ -220,6 +220,41 @@ class NativeAutomaticTests(unittest.TestCase):
             result=observed,
         )
 
+    def test_build_output_selection_stays_in_the_independent_worker_context(self):
+        paths = ["scratch/package.zip"]
+        for purpose in ("builder", "independent"):
+            with self.subTest(purpose=purpose):
+                session = self.prepare(purpose=purpose, build_outputs=paths)
+                setup, verification = (
+                    self.client.contexts[entry["manifest"]["context_digest"]]
+                    for entry in ValidationRunner.checked(session)
+                )
+                self.assertNotIn("build_outputs", setup)
+                if purpose == "builder":
+                    self.assertNotIn("build_outputs", verification)
+                    self.assertNotIn("build_outputs", session)
+                    continue
+                self.assertEqual(verification["build_outputs"], paths)
+                intent = validation_intent(
+                    context_id=str(uuid4()),
+                    context_digest="1" * 64,
+                    policy_digest=self.policy.digest,
+                    attempt=0,
+                    session=session,
+                    workspace_id=str(uuid4()),
+                )
+                self.assertNotIn("build_outputs", intent["data"])
+                with self.assertRaises(Rejected):
+                    ValidationRunner.checked(
+                        {**session, "build_outputs": ["scratch/other.zip"]}
+                    )
+
+    def test_invalid_optional_selection_does_not_change_verification(self):
+        session = self.prepare(build_outputs=["scratch/.cache/package.zip"])
+        self.assertNotIn("build_outputs", session)
+        self.runner.start(session)
+        self.assertEqual(self.runner.start(session)["state"], "passed")
+
     def test_native_visual_review_reopens_the_exact_protected_validation_capture(self):
         from .factory_visual import VisualEvidenceError, native_reference
 
