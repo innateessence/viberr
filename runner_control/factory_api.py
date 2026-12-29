@@ -9,7 +9,11 @@ from .api import run_response
 from .auth import runner_api_view
 from .factory_services import save_artifact
 from .plan_api import document_body, request_bearer
-from .plan_presentation import present_payload
+from .plan_presentation import (
+    DOCUMENTATION_CATALOG_UNAVAILABLE,
+    documentation_catalog_is_safe,
+    present_payload,
+)
 from .services import owned_run, redact_payload
 
 
@@ -30,7 +34,16 @@ def artifact_data(entry, *, include_document=True, bearer=""):
     }
     if include_document:
         result["document"] = entry.document
-    safe, error = present_payload(entry.run, result, bearer=bearer)
+    if (
+        include_document
+        and entry.role == "intake"
+        and not documentation_catalog_is_safe(
+            entry.run.configuration_snapshot.get("documentation_urls")
+        )
+    ):
+        safe, error = None, DOCUMENTATION_CATALOG_UNAVAILABLE
+    else:
+        safe, error = present_payload(entry.run, result, bearer=bearer)
     if error:
         return {
             "document": None,

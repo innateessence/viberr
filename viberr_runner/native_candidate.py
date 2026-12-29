@@ -5,12 +5,17 @@ import json
 from uuid import uuid4
 
 from .native_lifecycle import NativeFailure
-from .native_workspace import artifact_file, commit_candidate, import_files
+from .native_workspace import (
+    artifact_file,
+    commit_candidate,
+    import_files,
+    save_review_manifest,
+)
 from .recovery import ReconciliationRequired
 
 
 def import_candidate(host):
-    from .native_contract import workspace_record
+    from .native_contract import canonical, workspace_record
     from .native_validation import CandidateSource, candidate_dependency_digest
 
     workspace = host.workspace()
@@ -21,29 +26,54 @@ def import_candidate(host):
     inventory = json.loads(
         artifact_file(workspace, operation, "result.json").read_bytes()
     )
-    if not data.get("imported"):
-        import_files(
-            workspace,
-            original,
-            result,
-            inventory,
-            operation,
-            host.journal,
-            host.state,
-        )
-        data["imported"] = True
-        host.save()
     followup = host.followup
-    commit = commit_candidate(
-        workspace,
-        base_tree=host.native["context"]["document"]["repository"]["base_tree_sha"],
-        operation_id=operation,
-        journal=host.journal,
-        state=host.state,
-        source=result,
-        expected_parent=followup["workspace"]["commit_sha"] if followup else None,
-    )
-    source = CandidateSource.from_git(workspace.checkout, commit)
+    context = host.native["context"]["document"]
+    if "retained_fix" in host.snapshot:
+        from viberr_executor.artifacts import result_manifest
+
+        from .retained_candidate import require_restored_candidate
+
+        retained = host.retained_candidate
+        source = require_restored_candidate(workspace, retained)
+        commit = source.commit_sha
+        if (
+            context["source_digest"] != retained.source_digest
+            or context["repository"]["base_revision"] != retained.base_sha
+            or context["repository"]["base_tree_sha"] != retained.base_tree_sha
+            or data["request"]["source_commit"] != commit
+            or data["request"]["source_digest"] != retained.source_digest
+            or data["execution"]["input_source_digest"] != retained.source_digest
+            or data["export_digest"] != retained.source_digest
+            or original != source.archive
+            or result != original
+            or inventory != result_manifest(original, original)
+        ):
+            raise NativeFailure(
+                "Retained build attestation differs from the original tested candidate."
+            )
+    else:
+        if not data.get("imported"):
+            import_files(
+                workspace,
+                original,
+                result,
+                inventory,
+                operation,
+                host.journal,
+                host.state,
+            )
+            data["imported"] = True
+            host.save()
+        commit = commit_candidate(
+            workspace,
+            base_tree=context["repository"]["base_tree_sha"],
+            operation_id=operation,
+            journal=host.journal,
+            state=host.state,
+            source=result,
+            expected_parent=followup["workspace"]["commit_sha"] if followup else None,
+        )
+        source = CandidateSource.from_git(workspace.checkout, commit)
     if source.archive != result:
         raise NativeFailure(
             "Committed candidate differs from the verified source export."
@@ -66,10 +96,44 @@ def import_candidate(host):
     additional_facts = {}
     if host.factory_enabled:
         from .factory_reviews import collect_factory_paths, collect_visual_paths
-
-        additional_facts["factory_paths"] = collect_factory_paths(
-            workspace.checkout, identity["base_revision"], source.commit_sha
+        from .review_batches import (
+            MAX_REVIEW_MANIFEST_BYTES,
+            REVIEW_COVERAGE_VERSION,
+            ReviewBatchError,
+            plan_review,
+            review_plan_summary,
         )
+
+        if (
+            host.snapshot.get("factory_review_coverage_version")
+            == REVIEW_COVERAGE_VERSION
+        ):
+            try:
+                review = plan_review(
+                    workspace.checkout,
+                    identity["base_revision"],
+                    source.commit_sha,
+                    tree_sha=source.tree_sha,
+                )
+            except ReviewBatchError as exc:
+                raise NativeFailure(str(exc)) from None
+            additional_facts["factory_paths"] = list(review.paths)
+            additional_facts["review_plan"] = review_plan_summary(review.manifest)
+            try:
+                save_review_manifest(
+                    workspace,
+                    data["intent_id"],
+                    canonical(review.manifest),
+                    MAX_REVIEW_MANIFEST_BYTES,
+                )
+            except OSError:
+                raise NativeFailure(
+                    "Required factory review manifest cannot be saved safely."
+                ) from None
+        else:
+            additional_facts["factory_paths"] = collect_factory_paths(
+                workspace.checkout, identity["base_revision"], source.commit_sha
+            )
         if host.snapshot.get("factory_review_evidence_version") == 2:
             additional_facts["factory_visual_paths"] = collect_visual_paths(
                 workspace.checkout,
@@ -139,6 +203,18 @@ def validate_candidate(host):
     )
     if source.digest != candidate["source_digest"]:
         raise NativeFailure("Committed validation source changed.")
+    if "retained_fix" in host.snapshot:
+        from .retained_candidate import require_restored_candidate
+
+        retained = host.retained_candidate
+        if (
+            candidate["workspace"]["base_revision"] != retained.base_sha
+            or candidate["workspace"]["tree_sha"] != retained.tree_sha
+        ):
+            raise NativeFailure(
+                "Validation binding differs from the retained candidate."
+            )
+        require_restored_candidate(workspace, retained, source=source)
     data = host.native.setdefault("validation", {})
     parent = host.selected_profile
     checkpoint = host.native.get("builder_validation")
@@ -248,6 +324,8 @@ def validate_candidate(host):
                 key: data[key] for key in ("automatic_plan", "automatic_baseline")
             }
             options["purpose"] = purpose
+            if purpose == "independent" and host.snapshot.get("build_outputs"):
+                options["build_outputs"] = host.snapshot["build_outputs"]
         if not data.get("attempt_id"):
             data["attempt_id"] = str(uuid4())
             host.save()
@@ -355,6 +433,12 @@ def validate_candidate(host):
             return "continue"
         data["evidence"] = observed["validation"]
         if selected.is_automatic:
+            if "build_outputs" in session:
+                from .build_outputs import retain_build_outputs
+
+                retain_build_outputs(
+                    host, session, payload, data["result_id"], source.commit_sha
+                )
             if host.factory_enabled:
                 data["automatic_result"] = payload
             host.remember_automatic_baseline()

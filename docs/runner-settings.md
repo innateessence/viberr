@@ -103,8 +103,9 @@ The default **Always on** schedule remains available for new runners.
 Open **Configuration → Token Budgets**, below Schedules, to create reusable named
 budgets. Open a subscription under **Connections → Manage** to choose its policy.
 Each budget sets weekly and five-hour usage reserves, defaulting to 40% and 0%
-respectively. Under those reserves, new work requires more than 40% weekly
-and more than 0% five-hour remaining. Equality blocks work. Profiles that use
+respectively. For subscriptions with both windows, new work under the defaults
+requires more than 40% weekly and more than 0% five-hour remaining. Equality
+blocks work. Profiles that use
 the same subscription share its readings and reset history. Separate subscriptions
 using the same policy each keep their own allowance. Editing a budget applies to
 every assigned connection at its next gate. The
@@ -114,8 +115,8 @@ review or pull request repair.
 It checks again after preparing source and reading any pull request feedback.
 An active prompt may finish while usage is blocked, subject to cancellation,
 runner controls and its existing deadlines. A prepared operation on a claimed
-task keeps its identity and can start when fresh readings pass both thresholds
-within its deadline. If an authentication diagnostic loses permission before its
+task keeps its identity and can start when fresh readings pass the required
+thresholds within its deadline. If an authentication diagnostic loses permission before its
 first start and the worker proves it never started, the runner retires it so a
 different eligible task can proceed.
 
@@ -126,8 +127,8 @@ editor start at 24 hours and 5% remaining. Use 1–167 hours to drain or 0 hours
 to turn draining off. The budget list shows each policy’s timing and target. The target can
 be as low as 0% and must be at or below the usual weekly reserve while draining
 is enabled. New prompts wait when usage remaining reaches the target. A prompt
-already running may finish below the target. The 5-hour reserve applies throughout,
-including across a 5-hour reset. Fresh readings after the weekly reset restore
+already running may finish below the target. For subscriptions with a 5-hour
+window, its reserve applies throughout, including across a 5-hour reset. Fresh readings after the weekly reset restore
 the usual weekly reserve. If the weekly allowance increases during an observed
 drain, the runner restores the usual weekly reserve for that account until the
 reset time first observed during that drain passes. An active prompt can finish, and
@@ -146,10 +147,15 @@ connection has missed its freshness window.
 
 The trusted runner reads the selected Codex or Claude subscription's live usage
 endpoint through its private controller API. The runner journals the private
-subscription binding and uses local connection references in reports. Both
-windows must be present and fresh for every budgeted subscription that the task
-requires. Missing, invalid, expired, unsupported or failed readings block new
-prompts on the affected account.
+subscription binding and uses local connection references in reports. Budgeted
+work requires fresh readings for both windows. Codex can use just the weekly
+window when the provider explicitly confirms weekly-only coverage for the
+selected subscription and its 5-hour reserve is 0%. The usual weekly reserve,
+drain target and reset rules still apply. The current Codex integration has no
+affirmative coverage signal, so a missing 5-hour reading still blocks budgeted
+work. Check **Health → Schedule and processing diagnostics** for missing window
+confirmation or a conflicting 5-hour reserve. Missing, invalid, expired,
+unsupported or failed required readings block new prompts on the affected account.
 An Ollama-only task uses no subscription budget. Every participating subscription
 with a budget must meet its own thresholds.
 Provider login expiry requires renewing the selected login. Budget changes do not

@@ -1,8 +1,11 @@
 """Current immutable review chains required before publication."""
 
 from .delivery import DeliveryError
+from .factory_contract import validate_payload
+from .factory_coverage import verify_review_coverage
 from .factory_generation import PublicationBaseChanged as PublicationBaseChanged
 from .native_contract import digest, independent_validation
+from .review_batches import REVIEW_COVERAGE_VERSION
 from .factory_routing import FactoryRoutingError, changed_paths, route
 from .factory_visual import (
     native_reference,
@@ -54,9 +57,9 @@ def specification_criteria(plan, artifact, context_id):
     return identities
 
 
-def require_review_chain(records, binding, criterion_ids=()):
+def require_review_chain(records, binding, criterion_ids=(), **coverage):
     try:
-        return checked_review_chain(records, binding, criterion_ids)
+        return checked_review_chain(records, binding, criterion_ids, **coverage)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DeliveryError(
             "Publication requires a complete current factory review chain."
@@ -98,7 +101,9 @@ def artifact_summaries(host):
     records, after = [], 0
     for _ in range(101):
         page = host.client.request(
-            "GET", f"/api/v1/runner/runs/{host.run_id}/factory/artifacts/?after={after}"
+            "GET",
+            f"/api/v1/runner/runs/{host.run_id}/factory/artifacts/",
+            query={"after": after},
         )
         entries = page.get("artifacts")
         if not isinstance(entries, list) or len(entries) > 10:
@@ -127,7 +132,16 @@ def artifact_summaries(host):
     raise DeliveryError("Factory artifact pagination did not terminate.")
 
 
-def checked_review_chain(records, binding, criterion_ids):
+def checked_review_chain(
+    records,
+    binding,
+    criterion_ids,
+    *,
+    workspace=None,
+    workspace_id=None,
+    evidence=(),
+    coverage_required=False,
+):
     if not isinstance(records, list) or not records or len(records) > 1000:
         raise ValueError
     sequences = [entry["sequence"] for entry in records]
@@ -148,6 +162,8 @@ def checked_review_chain(records, binding, criterion_ids):
     for entry in records:
         value = entry["document"]
         if value["round"] == round_number:
+            if value["role"] in current:
+                raise ValueError
             current[value["role"]] = entry
     selected = [build]
     for role in ("checks", "routing", "decision"):
@@ -184,11 +200,12 @@ def checked_review_chain(records, binding, criterion_ids):
     mapping = build["document"]["payload"]["criteria"]
     if set(mapping) != set(criterion_ids) or len(mapping) != len(set(mapping)):
         raise ValueError
+    batch_executions = []
     for role in required:
         reviewer = current[role]
         payload = reviewer["document"]["payload"]
         if (
-            set(payload) != {"verdict", "findings", "coverage"}
+            set(payload) - {"review_coverage"} != {"verdict", "findings", "coverage"}
             or payload["verdict"] != "pass"
             or payload["findings"]
         ):
@@ -200,6 +217,24 @@ def checked_review_chain(records, binding, criterion_ids):
             routing["sequence"], current.get("visual", routing)["sequence"]
         ):
             raise ValueError
+        if workspace is not None:
+            stages = verify_review_coverage(
+                reviewer["document"],
+                workspace=workspace,
+                workspace_id=workspace_id,
+                routing=routing,
+                checks=checks,
+                visual=current.get("visual"),
+                evidence=evidence,
+                coverage_required=coverage_required,
+                criterion_ids=criterion_ids,
+            )
+            batch_executions.extend(
+                {**stage["reference"], "session_id": stage["result"]["session_id"]}
+                for stage in stages[:-1]
+            )
+        elif coverage_required or "review_coverage" in payload:
+            raise ValueError
         selected.append(reviewer)
     for entry in selected:
         value = entry["document"]
@@ -209,20 +244,22 @@ def checked_review_chain(records, binding, criterion_ids):
             raise ValueError
     agents = [build, decision] + [current[role] for role in required]
     for field in ("session_id", "operation_id", "intent_id", "result_id"):
-        identities = [entry["document"]["execution"][field] for entry in agents]
+        identities = [entry["document"]["execution"][field] for entry in agents] + [
+            execution[field] for execution in batch_executions
+        ]
         if any(not value for value in identities) or len(set(identities)) != len(
             identities
         ):
             raise ValueError
     decision_payload = decision["document"]["payload"]
+    validate_payload("decision", decision_payload)
     required_ids = {
         entry["id"]
         for entry in selected
         if entry is not build and entry is not decision
     }
     if (
-        set(decision_payload) != {"verdict", "rationale", "artifact_ids"}
-        or decision_payload["verdict"] != "ready"
+        decision_payload["verdict"] != "ready"
         or set(decision_payload["artifact_ids"]) != required_ids
         or len(decision_payload["artifact_ids"]) != len(required_ids)
         or any(
@@ -236,6 +273,11 @@ def checked_review_chain(records, binding, criterion_ids):
         "decision_id": decision["id"],
         "round": round_number,
         "required_reviewers": required,
+        **(
+            {"pending_verification": decision_payload["pending_verification"]}
+            if "pending_verification" in decision_payload
+            else {}
+        ),
     }
 
 
@@ -293,7 +335,30 @@ def factory_delivery_barrier(host):
         "head_sha": workspace["commit_sha"],
         "configuration_digest": digest(snapshot),
     }
-    return require_review_chain(records, binding, criterion_ids)
+    coverage_required = (
+        snapshot.get("factory_review_coverage_version") == REVIEW_COVERAGE_VERSION
+    )
+    if not coverage_required:
+        return require_review_chain(records, binding, criterion_ids)
+    from .factory_reviews import (
+        FactoryReviewError,
+        current_review_plan,
+        local_review_evidence,
+    )
+
+    try:
+        current_review_plan(host)
+    except FactoryReviewError as exc:
+        raise DeliveryError(str(exc)) from None
+    return require_review_chain(
+        records,
+        binding,
+        criterion_ids,
+        workspace=host.native["candidate"],
+        workspace_id=host.native["workspace_id"],
+        evidence=local_review_evidence(host),
+        coverage_required=True,
+    )
 
 
 def expected_routing(snapshot, intake, workspace, previous):
@@ -406,19 +471,22 @@ def checked_factory_workspace(
             raise DeliveryError(
                 "Factory publication evidence differs from its immutable document digest."
             )
+    coverage_required = (
+        snapshot.get("factory_review_coverage_version") == REVIEW_COVERAGE_VERSION
+    )
     sources = [
-        entry["payload"]
+        entry
         for entry in evidence
         if entry["kind"] == "native_workspace"
-        and entry["payload"].get("workspace") == workspace
         and entry["payload"].get("context_id") == context["id"]
         and entry["payload"].get("context_digest") == context["digest"]
+        and (coverage_required or entry["payload"].get("workspace") == workspace)
     ]
-    if not sources:
+    if not sources or sources[-1]["payload"].get("workspace") != workspace:
         raise DeliveryError(
             "Factory publication requires its current inspected workspace."
         )
-    source = sources[-1]
+    source = sources[-1]["payload"]
     binding = {
         "run_id": run_id,
         "context_id": context["id"],
@@ -433,7 +501,15 @@ def checked_factory_workspace(
     }
     try:
         criterion_ids = specification_criteria(plan, specification, context["id"])
-        result = require_review_chain(records, binding, criterion_ids)
+        result = require_review_chain(
+            records,
+            binding,
+            criterion_ids,
+            workspace=source,
+            workspace_id=sources[-1].get("operation_id"),
+            evidence=evidence,
+            coverage_required=coverage_required,
+        )
     except DeliveryError as exc:
         raise DeliveryError(str(exc)) from None
     validate_routing(snapshot, records, result["round"], context["id"], evidence)

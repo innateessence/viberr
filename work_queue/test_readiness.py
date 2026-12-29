@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
 from threading import Event
+from unittest.mock import patch
 from uuid import uuid4
 
 from django.db import connection, connections, transaction
@@ -14,6 +15,7 @@ from credentials.test_models import TEST_KEY
 from projects.models import Project, ProjectMode, ValidationChecks
 from runner_control.auth import token_digest
 from runner_control.models import Run, RunnerIdentity, RunnerSettings
+from runner_control.plan_presentation import documentation_catalog_is_safe
 from runner_control.test_support import approve_test_project, provision_test_profile
 from viberr_runner.triage import triage_context
 
@@ -151,6 +153,37 @@ class QueueReadinessTests(TestCase):
         [warning] = response.context["readiness_project_warnings"]
         self.assertIn("Confirm the runner", warning["reason"])
         self.assertEqual(warning["reason"].count("No supported checks"), 1)
+
+    @override_settings(
+        VIBERR_CREDENTIAL_KEY=TEST_KEY,
+        VIBERR_API_TOKEN="fixture-queue-catalog-token",
+    )
+    def test_unsafe_documentation_appears_once_as_project_setup(self):
+        url = "https://docs.example.com/fixture-queue-catalog-token"
+        self.project.documentation_urls = [url]
+        self.project.validation_profile = ValidationChecks.STDLIB
+        runner = RunnerIdentity.objects.create(name="Documentation setup")
+        approve_test_project(self.project, provision_test_profile(runner, writer=False))
+        first = assess_issue(import_test_issue(self.project, 1))
+        second = assess_issue(import_test_issue(self.project, 2))
+        with patch(
+            "runner_control.shared_selection.documentation_catalog_is_safe",
+            wraps=documentation_catalog_is_safe,
+        ) as check:
+            response = self.client.get(self.index, {"readiness": "ready"})
+
+        self.assertEqual(
+            {row.pk for row in response.context["items"]}, {first.pk, second.pk}
+        )
+        check.assert_called_once()
+        [warning] = response.context["readiness_project_warnings"]
+        self.assertEqual(warning["url"], reverse("project_list"))
+        self.assertContains(
+            response,
+            "Project documentation approval is unavailable; review Advanced settings.",
+            count=1,
+        )
+        self.assertNotContains(response, "fixture-queue-catalog-token")
 
     @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
     def test_mixed_project_notice_keeps_analysis_wait_compact(self):

@@ -9,7 +9,7 @@ from viberr_runner.client import Client, ConflictError
 from .auth import token_digest
 from .configuration import shared_configuration
 from .models import RunnerIdentity
-from .settings_models import RunnerSettings
+from .settings_models import ProjectRunnerSettings, RunnerSettings
 from .test_support import approve_test_project, provision_test_profile
 
 
@@ -98,3 +98,81 @@ class ConfigurationPagingTests(LiveServerTestCase):
         self.assertEqual(calls[0], {"limit": 32768})
         self.assertEqual(calls[1]["limit"], 32768)
         self.assertGreater(calls[1]["offset"], 0)
+
+    def test_unsafe_instruction_urls_are_removed_before_shared_paging_and_revision(
+        self,
+    ):
+        token = "qJ15t7Gv39x6fM2nw"
+        url = f"https://docs.python.org/3/{token}"
+        profile = (
+            RunnerSettings.objects.filter(identity=self.runner).order_by("pk").first()
+        )
+        profile.implementation_instructions = f"Use {url}."
+        profile.save(update_fields=["implementation_instructions"])
+        inherited, overridden, healthy = list(
+            Project.objects.filter(name__startswith="Approved project").order_by("pk")[
+                :3
+            ]
+        )
+        safe_instructions = "Consult https://docs.python.org/3/library/pathlib.html."
+        for project, instructions in (
+            (overridden, f"See {url}/specific."),
+            (healthy, safe_instructions),
+        ):
+            ProjectRunnerSettings.objects.create(
+                project=project,
+                overrides={
+                    "implementation_instructions": {
+                        "mode": "replace",
+                        "value": instructions,
+                    }
+                },
+            )
+        before = shared_configuration(self.runner)
+        self.assertIn(token, str(before))
+        self.runner_client.max_bytes = 524288
+        with self.settings(VIBERR_API_TOKEN=token):
+            expected = shared_configuration(self.runner)
+            first = self.runner_client.request(
+                "GET", self.path, query={"limit": 524288}
+            )
+            self.assertEqual(first["offset"], 0)
+            result = self.runner_client.configuration()
+            self.assertEqual(result, expected)
+            self.assertNotEqual(result["revision"], before["revision"])
+            self.assertNotIn(token, str(result))
+            self.assertNotIn("documentation_urls", str(result))
+        before_profiles = {
+            entry["runner_configuration_id"]: entry for entry in before["profiles"]
+        }
+        profiles = {
+            entry["runner_configuration_id"]: entry for entry in result["profiles"]
+        }
+        guarded = profiles[profile.pk]
+        self.assertEqual(guarded["global"]["implementation_instructions"], "")
+        projects = {entry["project_id"]: entry for entry in guarded["projects"]}
+        original = {
+            entry["project_id"]: entry
+            for entry in before_profiles[profile.pk]["projects"]
+        }
+        self.assertEqual(projects[healthy.pk], original[healthy.pk])
+        self.assertEqual(
+            projects[healthy.pk]["effective"]["implementation_instructions"],
+            safe_instructions,
+        )
+        for project in (inherited, overridden):
+            affected = projects[project.pk]
+            self.assertFalse(affected["native_dispatch_available"])
+            self.assertEqual(affected["effective"]["implementation_instructions"], "")
+            self.assertIn(
+                "unsafe_documentation_instructions",
+                {error["code"] for error in affected["errors"]},
+            )
+            for workflow in ("review", "analysis", "triage"):
+                field = f"{workflow}_dispatch_available"
+                self.assertEqual(affected[field], original[project.pk][field])
+        unrelated = next(key for key in profiles if key != profile.pk)
+        self.assertEqual(
+            profiles[unrelated]["global"]["implementation_instructions"],
+            self.instructions,
+        )

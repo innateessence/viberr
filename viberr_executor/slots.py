@@ -83,6 +83,8 @@ class SlotRuntime:
         self.lockfile = (directory / "worker.lock").open("a")
         fcntl.flock(self.lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.lock = threading.RLock()
+        self.launch_changed = threading.Condition(self.lock)
+        self.admission_lock = threading.Lock()
         self.profiles = {value.profile_id: value for value in profiles}
         if not profiles or len(self.profiles) != len(profiles):
             raise Rejected("Register unique image-owned slot profiles.")
@@ -103,8 +105,9 @@ class SlotRuntime:
         self.thread = None
         self.cancel = threading.Event()
         self.process = None
-        self.active = ""
-        self.fenced = ""
+        self.auxiliary_processes = []
+        self._active = ""
+        self._fenced = ""
         self.qualifying = False
         from .slot_artifacts import DependencyArtifacts
 
@@ -149,6 +152,24 @@ class SlotRuntime:
                 # The old boot's prepared operation can never launch on this boot.
                 SlotRuntime.stop(self, record["operation_id"])
         self.sweep_abandoned_uploads()
+
+    @property
+    def active(self):
+        return self._active
+
+    @active.setter
+    def active(self, operation_id):
+        with self.admission_lock:
+            self._active = operation_id
+
+    @property
+    def fenced(self):
+        return self._fenced
+
+    @fenced.setter
+    def fenced(self, reason):
+        with self.admission_lock:
+            self._fenced = reason
 
     def reset(self):
         terminate_children()
@@ -430,6 +451,22 @@ class SlotRuntime:
         if self.cancel.is_set() or time.time() >= deadline:
             raise Rejected("Operation stopped or expired before task launch.")
 
+    def wait_for_launch(self, record, deadline):
+        while True:
+            remaining = deadline - time.time()
+            if self.cancel.is_set() or remaining <= 0:
+                raise Rejected("Operation stopped or expired before task launch.")
+            if self.fenced:
+                raise Conflict("Worker remains fenced before task launch.")
+            if not self.record(record["operation_id"]).get("paused"):
+                return
+            self.launch_changed.wait(timeout=remaining)
+
+    def save_preparation(self, record):
+        with self.lock:
+            record["paused"] = self.record(record["operation_id"]).get("paused", False)
+            self.save(record)
+
     def prepare_database(self, operation_id, deadline):
         return self.database.prepare(operation_id)
 
@@ -446,8 +483,7 @@ class SlotRuntime:
             else ""
         )
         record["database_url"] = database_url
-        with self.lock:
-            self.save(record)
+        self.save_preparation(record)
         if profile.database_image and not database_url:
             raise Rejected("This profile requires an isolated test database slot.")
         self.check_preparation(record)
@@ -524,8 +560,7 @@ class SlotRuntime:
         environment = self.task_environment(operation_id, profile, environment)
         self.check_preparation(record)
         record["dependency_artifact"] = dependency
-        with self.lock:
-            self.save(record)
+        self.save_preparation(record)
         return environment, secret
 
     def protected_material(self, secret, record):
@@ -623,7 +658,8 @@ class SlotRuntime:
                     record["build_plan_digest"],
                 ]
             with self.lock:
-                self.check_preparation(record)
+                self.wait_for_launch(record, deadline)
+                record["paused"] = False
                 record["task_launch_intent"] = True
                 self.save(record)
                 self.process = subprocess.Popen(
@@ -823,6 +859,7 @@ class SlotRuntime:
                 self.seal(record)
             elif operation_id == self.active:
                 self.cancel.set()
+                self.launch_changed.notify_all()
                 thread = self.thread
         if thread is not None:
             thread.join(timeout=20)
@@ -833,37 +870,79 @@ class SlotRuntime:
         return self.status(operation_id)
 
     def pause(self, operation_id):
-        from .slot_processes import signal_tasks
-
-        with self.lock:
-            record = self.record(operation_id)
-            if (
-                operation_id != self.active
-                or self.process is None
-                or record["state"] != "running"
-            ):
-                raise Conflict("Only a running operation can pause.")
-            os.killpg(self.process.pid, signal.SIGSTOP)
-            signal_tasks(signal.SIGSTOP, getattr(self, "task_uids", (1000,)))
-            record["paused"] = True
-            self.save(record)
-            return self.public(record)
+        return self.set_pause(operation_id, paused=True)
 
     def resume(self, operation_id):
+        return self.set_pause(operation_id, paused=False)
+
+    @staticmethod
+    def controls_complete(record):
+        return (
+            record["state"] == "exited" and record.get("descendants_terminated") is True
+        )
+
+    def signal_auxiliary_processes(self, signum):
+        processes = [
+            process for process in self.auxiliary_processes if process.poll() is None
+        ]
+        for process in processes:
+            try:
+                os.killpg(process.pid, signum)
+            except ProcessLookupError:
+                pass
+        if signum != signal.SIGSTOP:
+            return
+        # A trusted launcher can still be root when the task UID sweep runs.
+        deadline = time.monotonic() + 5
+        flags = os.WSTOPPED | os.WEXITED | os.WNOWAIT | os.WNOHANG
+        for process in processes:
+            while True:
+                try:
+                    if os.waitid(os.P_PID, process.pid, flags) is not None:
+                        break
+                except ChildProcessError:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Candidate service launcher could not be paused."
+                    )
+                time.sleep(0.01)
+
+    def set_pause(self, operation_id, *, paused):
         from .slot_processes import signal_tasks
 
         with self.lock:
             record = self.record(operation_id)
+            if self.controls_complete(record):
+                return self.public(record)
             if (
                 operation_id != self.active
-                or self.process is None
-                or not record.get("paused")
+                or record.get("worker_boot") != self.boot
+                or record["state"] not in {"launching", "running"}
+                or (not paused and (self.fenced or self.cancel.is_set()))
             ):
-                raise Conflict("Operation is not paused in this worker boot.")
-            os.killpg(self.process.pid, signal.SIGCONT)
-            signal_tasks(signal.SIGCONT, getattr(self, "task_uids", (1000,)))
-            record["paused"] = False
+                raise Conflict(
+                    "Operation cannot change pause state in this worker boot."
+                )
+            if record.get("paused", False) is paused:
+                return self.public(record)
+            signum = signal.SIGSTOP if paused else signal.SIGCONT
+            if record["state"] == "running":
+                if self.process is None:
+                    raise Conflict("Running operation has no owned process.")
+                try:
+                    os.killpg(self.process.pid, signum)
+                except ProcessLookupError:
+                    if self.process.poll() is None:
+                        raise
+            if self.auxiliary_processes:
+                self.signal_auxiliary_processes(signum)
+            if record["state"] == "running" or self.auxiliary_processes:
+                signal_tasks(signum, getattr(self, "task_uids", (1000,)))
+            record["paused"] = paused
             self.save(record)
+            if not paused:
+                self.launch_changed.notify_all()
             return self.public(record)
 
     def logs(self, operation_id, offset, limit):

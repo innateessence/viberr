@@ -89,6 +89,24 @@ outcomes. [Troubleshooting](docs/docker-operations.md#troubleshooting),
 [worker qualification](docs/docker-operations.md#qualification-and-readiness),
 [release acceptance](docs/plan.md#release-acceptance).
 
+## Rehearse a two-issue trial
+
+Run the bootstrap rehearsal against a disposable four-container stack with a
+controlled GitHub API and synthetic provider responses.
+
+```sh
+bash deploy/docker/checks.sh trial-rehearsal
+```
+
+The fixture starts with only `PLAN.md`. It exercises issue discovery, scoped
+triage, Automatic checks, review, publication recovery and a simulated human
+merge before the second issue can start. The report and Queue and History
+screenshots are fixture evidence. Formal release acceptance uses an eligible
+pair with trusted CI already on the base and an explicit dependency directive.
+Applying the scope to a real project requires separate authorization.
+[Rehearsal and operator procedure](docs/docker-operations.md#two-issue-trial),
+[formal release acceptance](docs/factory-acceptance.md#freeze-two-actual-source-tasks).
+
 ## Operate and develop
 
 - The [project plan](docs/plan.md) tracks the hardening MRs, GeminiCLI

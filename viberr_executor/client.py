@@ -1,5 +1,6 @@
 import base64
 from binascii import Error as Base64Error
+from http.client import HTTPException
 import ipaddress
 import json
 import os
@@ -106,7 +107,14 @@ class Client:
             )
         return client
 
-    def request(self, path: str, data: dict | None = None) -> dict:
+    def request(
+        self,
+        path: str,
+        data: dict | None = None,
+        *,
+        response_limit: int | None = None,
+        timeout: float | None = None,
+    ) -> dict:
         if self.expected_runtime and data is not None:
             from .compact_protocol import PREFIX, recovery_request
 
@@ -121,9 +129,15 @@ class Client:
             data=canonical(data) if data is not None else None,
             headers=headers,
         )
+        limit = (
+            response_limit
+            if response_limit is not None
+            else MAX_ARCHIVE * 4 // 3 + MAX_RESULT + 65536
+        )
+        wait = self.timeout if timeout is None else min(timeout, self.timeout)
         try:
-            with self.opener.open(request, timeout=self.timeout) as response:
-                content = response.read(MAX_ARCHIVE * 4 // 3 + MAX_RESULT + 65536)
+            with self.opener.open(request, timeout=wait) as response:
+                content = response.read(limit)
                 if response.read(1):
                     raise ExecutorUnavailable("Executor response exceeds byte limit.")
                 value = json.loads(content)
@@ -278,6 +292,58 @@ class Client:
                 "Native output digest, type or size differs."
             ) from exc
         return result, content
+
+    def build_output_chunk(
+        self, operation_id, run_id, path, offset, limit, *, timeout: float | None = None
+    ):
+        from .build_outputs import MAX_BUILD_OUTPUT_BYTES
+        from .contracts import sha256
+        from .slot_build_outputs import build_output_range
+
+        identifier(operation_id)
+        identifier(run_id)
+        build_output_range(path, offset, limit)
+        max_encoded = (limit + 2) // 3 * 4
+        try:
+            result = self.request(
+                f"/v2/operations/{operation_id}/build-output",
+                {"run_id": run_id, "path": path, "offset": offset, "limit": limit},
+                response_limit=max_encoded + 4096,
+                timeout=timeout,
+            )
+            self.require_current_boundary(result)
+            encoded, size = result["content"], result["size"]
+            if (
+                result["operation_id"] != operation_id
+                or result["run_id"] != run_id
+                or result["path"] != path
+                or type(result["offset"]) is not int
+                or result["offset"] != offset
+                or type(size) is not int
+                or not offset < size <= MAX_BUILD_OUTPUT_BYTES
+                or not isinstance(encoded, str)
+                or len(encoded) > max_encoded
+            ):
+                raise ValueError
+            sha256(result["sha256"])
+            content = base64.b64decode(encoded, validate=True)
+            if (
+                len(content) != min(limit, size - offset)
+                or type(result["next_offset"]) is not int
+                or result["next_offset"] != offset + len(content)
+            ):
+                raise ValueError
+        except (
+            AttributeError,
+            Base64Error,
+            HTTPException,
+            KeyError,
+            RecursionError,
+            TypeError,
+            ValueError,
+        ):
+            raise ExecutorUnavailable("Invalid build package byte range.") from None
+        return {**result, "content": content}
 
     def status(self, operation_id: str) -> dict:
         return self.operation(operation_id, "status")

@@ -223,6 +223,7 @@ def authenticate_manifest(worker, manifest, receipt):
         "Scenario manifest result differs from protected termination.",
     )
     verify_operation_manifest(worker, manifest, status=status)
+    return status
 
 
 def validate_validation_binding(intent, validation, receipts, *, worker=None):
@@ -265,6 +266,8 @@ class History:
         from .factory_acceptance import factory_artifacts, immutable_document
 
         self.pin, self.worker, self.scenario = pin, worker, scenario
+        self.queue = queue
+        self.plans = {}
         self.run_id = identifier(pin.get("run_id"))
         response = queue.reconcile(self.run_id)
         self.run, self.item = response["run"], response["item"]
@@ -486,7 +489,18 @@ class History:
                 "Successful scenario validation exceeded the frozen overall deadline.",
             )
 
+    def specification_plan(self, plan_id):
+        from .factory_acceptance import immutable_document
+
+        if plan_id not in self.plans:
+            self.plans[plan_id] = immutable_document(
+                self.queue, self.run_id, "plans", plan_id
+            )
+        return self.plans[plan_id]
+
     def execution(self, document):
+        from .factory_acceptance import observed_review_stages, observed_stage_binding
+
         execution = document["execution"]
         intent = self.intents.get(execution["intent_id"])
         results = [
@@ -515,6 +529,17 @@ class History:
         expected.update(
             {key: execution[key] for key in ("input_digest", "prompt_digest")}
         )
+        stages = observed_review_stages(
+            document,
+            self.artifacts,
+            self.entries,
+            self.run["configuration_snapshot"],
+            self.specification_plan,
+        )
+        if stages:
+            expected["review_stage"] = stages[-1]["intent"]["data"]["factory"][
+                "review_stage"
+            ]
         require(
             intent["context_id"] == document["context_id"]
             and intent["context_digest"] == document["context_digest"]
@@ -545,9 +570,13 @@ class History:
         allowance = finite(
             self.run["configuration_snapshot"]["global"]["task_timeout_seconds"]
         )
+        task_deadline = timestamp(self.run["created_at"]).timestamp() + allowance
+        for stage in stages[:-1]:
+            observed_stage_binding(
+                stage, session, self.context["document"], self.scenario, task_deadline
+            )
         require(
-            receipt["ended_at"]
-            <= timestamp(self.run["created_at"]).timestamp() + allowance,
+            receipt["ended_at"] <= task_deadline,
             "Successful scenario role exceeded the frozen overall deadline.",
         )
         require(
@@ -596,15 +625,31 @@ class History:
             )
 
     def accounting(self):
-        agents = [
-            intent for intent in self.intents.values() if intent["kind"] == "agent"
-        ]
+        from .factory_acceptance import verify_stage_transcript
+        from .factory_coverage import require_unique_provider_sessions
+
+        agents = {
+            key: intent
+            for key, intent in self.intents.items()
+            if intent["kind"] == "agent"
+        }
+        results = {}
+        for entry in self.facts.get("native_agent", []):
+            result = entry["data"]
+            results.setdefault(result["intent_id"], []).append(result)
+        if (
+            self.run["configuration_snapshot"].get("factory_review_coverage_version")
+            == 1
+        ):
+            require_unique_provider_sessions(
+                result for group in results.values() for result in group
+            )
         elapsed = 0.0
         controls = self.run["configuration_snapshot"]["global"]
         overall = timestamp(self.run["created_at"]).timestamp() + finite(
             controls["task_timeout_seconds"]
         )
-        for intent in agents:
+        for intent_id, intent in agents.items():
             session = intent["data"]["session"]
             operation = session["manifest"]["operation_id"]
             require(
@@ -638,7 +683,17 @@ class History:
                 receipt is not None,
                 "Original scenario operation termination remains unknown.",
             )
-            authenticate_manifest(self.worker, session["manifest"], receipt)
+            status = authenticate_manifest(self.worker, session["manifest"], receipt)
+            recorded = results.get(intent_id, [])
+            if intent["data"].get("factory", {}).get("review_stage") is not None or any(
+                "review_report" in result for result in recorded
+            ):
+                require(
+                    len(recorded) <= 1,
+                    "Review stage has conflicting native results.",
+                )
+                if recorded:
+                    verify_stage_transcript(self.worker, status, intent, recorded[0])
             require(
                 receipt["execution_identity"] == session["execution_identity"],
                 "Scenario worker identity changed.",

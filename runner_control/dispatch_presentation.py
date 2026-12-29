@@ -12,15 +12,18 @@ from .followup_services import followup_wait_reason
 from .gate_models import RunnerGateEvidence
 from .plan_presentation import (
     GATE_WAIT_REASONS,
+    WEEKLY_ONLY_RESERVE_WAIT,
     activity_usage_entries,
     eligible_queue_items,
     gate_account_key,
     gate_account_revisions,
     gate_timestamp,
+    incomplete_codex_ready,
     present_workspace_payload,
     queue_project_access,
     usage_entry_current,
     usage_observation_expired,
+    weekly_only_reserve_conflict,
 )
 from .settings_models import RunnerSettings
 from .shared_selection import PAGE_SIZE, eligible_pairs, item_workflow
@@ -115,11 +118,16 @@ def account_readings(evidence, configuration, now):
                 or usage_observation_expired(observed, now, reset)
             )
         drain = reading.get("weekly_drain") or {}
+        status = reading.get("status")
+        if report["schema_version"] == 2 and incomplete_codex_ready(reading):
+            status = "missing"
         readings[key] = {
-            "status": "stale" if expired else reading.get("status"),
+            "status": "stale" if expired else status,
             "reset": max(resets, default=None) if not expired else None,
             "checked": checked,
             "drain": not expired and drain.get("active") is True,
+            "weekly_only_reserve_conflict": not expired
+            and weekly_only_reserve_conflict(reading),
         }
     return readings
 
@@ -135,6 +143,11 @@ def _stage_wait(stage, account, readings):
     status = reading.get("status")
     if status == "ready":
         return None
+    if reading.get("weekly_only_reserve_conflict"):
+        return {
+            "kind": "configuration",
+            "text": f"{label} · {WEEKLY_ONLY_RESERVE_WAIT}",
+        }
     if status == "reserve":
         return {
             "kind": "reserve",

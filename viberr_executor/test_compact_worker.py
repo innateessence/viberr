@@ -119,6 +119,30 @@ class CompactWorkerTests(unittest.TestCase):
         self.assertFalse(capabilities["accepting_work"])
         self.assertEqual(capabilities["factory_roles"], {})
 
+    def test_capabilities_distinguish_idle_occupied_and_fenced_slot(self):
+        self.report()
+        capabilities = self.runtime.capabilities()
+        self.assertTrue(capabilities["accepting_work"])
+        self.assertIsNone(capabilities["active_operation_id"])
+        self.assertFalse(capabilities["fenced"])
+
+        operation_id = self.manifest["operation_id"]
+        self.addCleanup(setattr, self.runtime, "active", self.runtime.active)
+        self.addCleanup(setattr, self.runtime, "fenced", self.runtime.fenced)
+        self.runtime.active = operation_id
+        capabilities = self.runtime.capabilities()
+        self.assertTrue(capabilities["qualified"])
+        self.assertFalse(capabilities["accepting_work"])
+        self.assertEqual(capabilities["active_operation_id"], operation_id)
+        self.assertFalse(capabilities["fenced"])
+
+        self.runtime.fenced = "Connection return is uncertain."
+        capabilities = self.runtime.capabilities()
+        self.assertTrue(capabilities["qualified"])
+        self.assertFalse(capabilities["accepting_work"])
+        self.assertEqual(capabilities["active_operation_id"], operation_id)
+        self.assertTrue(capabilities["fenced"])
+
     def test_boot_change_invalidates_compact_qualification(self):
         self.report()
         self.assertTrue(self.runtime.capabilities()["qualified"])

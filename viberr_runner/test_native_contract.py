@@ -7,6 +7,7 @@ from unittest.mock import patch
 from viberr_runner.native_contract import (
     NativeContractError,
     agent_result,
+    canonical,
     context_document,
     digest,
     manifest,
@@ -20,6 +21,7 @@ from viberr_runner.native_contract import (
     validate_native_artifact,
     validate_receipt,
 )
+from viberr_runner.factory_coverage import MAX_BATCHED_RUN_OPERATIONS
 from viberr_runner.native_sessions import NativeSession
 
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
@@ -94,6 +96,21 @@ def observed_operation():
     return original, changed, observed
 
 
+def stopped_local_children(count):
+    boot_id = str(uuid4())
+    return [
+        {
+            "operation_id": str(uuid4()),
+            "boot_id": boot_id,
+            "pid": 10000 + index,
+            "start": 150000000 + index,
+            "status": "stopped",
+            "returncode": 0,
+        }
+        for index in range(count)
+    ]
+
+
 @unittest.skipUnless(
     SDK_AVAILABLE, "Install the native-runtime extra for executor-backed contract tests"
 )
@@ -150,6 +167,25 @@ class NativeExecutorContractTests(unittest.TestCase):
         self.assertTrue(receipt_passed(summary))
         self.assertEqual(summary["receipt_digest"], digest(observed["result"]))
         self.assertNotIn("files", repr(summary))
+
+    def test_local_children_cannot_expand_worker_receipt_budget(self):
+        _, _, template = observed_operation()
+        operations = []
+        for _ in range(MAX_BATCHED_RUN_OPERATIONS):
+            operation_id = str(uuid4())
+            result = dict(
+                template["result"], operation_id=operation_id, exit_code=10**1000
+            )
+            operations.append(dict(template, operation_id=operation_id, result=result))
+        with self.assertRaisesRegex(
+            NativeContractError, "metadata exceeds its byte limit"
+        ):
+            termination_record(
+                intent_ids=[],
+                operations=operations,
+                local_processes=stopped_local_children(240),
+                publications=[],
+            )
 
     def test_docker_slot_receipt_passes_without_inventing_a_container_id(self):
         _, _, observed = observed_operation()
@@ -295,6 +331,22 @@ class NativeContractTests(unittest.TestCase):
         with self.assertRaises(NativeContractError):
             termination_record(
                 intent_ids=[], operations=[], local_processes={}, publications=[value]
+            )
+
+    def test_termination_can_copy_the_full_local_child_inventory(self):
+        children = stopped_local_children(1000)
+        value = termination_record(
+            intent_ids=[], operations=[], local_processes=children, publications=[]
+        )
+        self.assertGreater(len(canonical(value)), 64 * 1024)
+        self.assertEqual(value["local_processes"], children)
+        self.assertIsNot(value["local_processes"][0], children[0])
+        with self.assertRaisesRegex(
+            NativeContractError, "process list must be bounded"
+        ):
+            validate_native_artifact(
+                "native_termination",
+                dict(value, local_processes=stopped_local_children(1001)),
             )
 
     def test_unknown_build_cannot_confirm_termination(self):

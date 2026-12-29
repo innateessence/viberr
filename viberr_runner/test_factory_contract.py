@@ -8,6 +8,7 @@ from viberr_runner.factory_contract import (
     artifact_document,
     repair_limit,
     validate_artifact,
+    validate_reference_receipts,
     validate_role_intent,
 )
 from viberr_runner.factory_roles import prompt
@@ -103,6 +104,82 @@ def artifact(role="intake"):
 
 
 class FactoryContractTests(unittest.TestCase):
+    def test_only_ready_decisions_accept_bounded_pending_verification(self):
+        valid = artifact("decision")
+        valid["payload"].update(verdict="ready", pending_verification=["device", "ci"])
+        self.assertEqual(validate_artifact(valid), valid)
+        for change in (
+            {"pending_verification": ["@private-account"]},
+            {"pending_verification": ["device", "device"]},
+            {"pending_verification": None},
+            {"verdict": "unresolved"},
+            {"new_field": "unexpected"},
+        ):
+            value = copy.deepcopy(valid)
+            value["payload"].update(change)
+            with self.subTest(change=change), self.assertRaises(FactoryContractError):
+                validate_artifact(value)
+
+    def test_publication_scope_accepts_only_bounded_choices_from_accepted_intake(self):
+        publication = {
+            "action": "fix",
+            "area": "protocol",
+            "pending_verification": ["device"],
+        }
+        original = artifact()
+        original["payload"]["publication"] = publication
+        self.assertEqual(validate_artifact(original), original)
+        for change in (
+            {"action": "Fixes #99"},
+            {"area": "@maintainers"},
+            {"pending_verification": ["device", "device"]},
+            {"pending_verification": ["https://example.invalid/private"]},
+            {"title": "Opaque secret"},
+        ):
+            value = copy.deepcopy(original)
+            value["payload"]["publication"].update(change)
+            with self.subTest(change=change), self.assertRaises(FactoryContractError):
+                validate_artifact(value)
+        original["payload"]["verdict"] = "reject"
+        with self.assertRaises(FactoryContractError):
+            validate_artifact(original)
+
+    def test_intake_reference_receipts_bind_ordered_approved_ids(self):
+        urls = ["https://docs.example.net/device", "https://docs.example.net/layout"]
+        first = {"url": urls[0], "sha256": "a" * 64, "text_sha256": "b" * 64}
+        second = {"url": urls[1], "sha256": "c" * 64, "text_sha256": "d" * 64}
+        accepted = {"verdict": "accept", "required_references": [2, 1]}
+        validate_reference_receipts(
+            urls, {**accepted, "documentation": [second, first]}
+        )
+        validate_reference_receipts([], {"verdict": "accept"})
+        validate_reference_receipts(
+            urls, {"verdict": "accept", "required_references": []}
+        )
+        for malformed in (
+            accepted,
+            {**accepted, "documentation": [first, second]},
+            {**accepted, "documentation": [second]},
+            {**accepted, "documentation": [second, {**first, "text": "Raw page text"}]},
+            {**accepted, "documentation": [second, {**first, "sha256": "A" * 64}]},
+            {
+                **accepted,
+                "required_references": [True, 1],
+                "documentation": [first, first],
+            },
+            {
+                **accepted,
+                "required_references": [1, 1],
+                "documentation": [first, first],
+            },
+            {**accepted, "verdict": "reject", "documentation": [second, first]},
+        ):
+            with (
+                self.subTest(malformed=malformed),
+                self.assertRaises(FactoryContractError),
+            ):
+                validate_reference_receipts(urls, malformed)
+
     def test_existing_issue_intake_reviews_triage_as_untrusted_context(self):
         assessment = {"recommendation": "suitable", "reason": "Clear issue scope."}
         context = {"source": {"assessment": assessment}}

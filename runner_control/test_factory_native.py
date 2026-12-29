@@ -21,6 +21,7 @@ from viberr_runner.factory_roles import freeze_context, validate_issue_intake
 from viberr_runner.factory_routing import route
 from viberr_runner.native_codex import CODEX_VERSION
 from viberr_runner.native_sessions import NativeSession
+from viberr_runner.reference_docs import withheld_catalog_snapshot
 from viberr_runner.native_validation import CandidateSource
 from viberr_runner.automatic import freeze_automatic_checks
 from viberr_runner.test_automatic import proposed_checks
@@ -30,19 +31,23 @@ from work_queue.services import enqueue_item, import_issue, refresh_issue_for_la
 from work_queue.tasks import import_auto_issues
 from work_queue.test_fixtures import assess_issue
 from work_queue.test_selection import source_issue
+from work_queue.trial_scope import TRIAL_SCOPE_CONFLICT
 
 from . import test_native_protocol as native_fixture
 from . import test_factory_artifacts as artifact_fixture
+from .auth import token_digest
 from .factory_native import candidate_binding, require_artifact_binding
 from .factory_services import save_artifact
 from .configuration import effective_project_configuration
 from .native_services import selected_account, update_status
+from .plan_presentation import WorkspaceRedaction
+from .models import RunnerIdentity
 from .plan_services import save_context, save_plan
 from .retention import acknowledge, purge_run
 from .services import RunConflict, claim_run, finish_run
 from .shared_selection import candidates
 from .run_diagnostics import execution_diagnostics
-from .test_support import claim_hints
+from .test_support import CONTROLLER_SECRET, claim_hints
 from .settings_models import ProjectRunnerSettings
 
 
@@ -207,7 +212,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
             workspace_id=str(workspace.operation_id) if workspace else None,
         )
 
-    def complete_candidate(self, plan):
+    def complete_candidate(self, plan, *, review_plan=None):
         intent = self.write(
             "native_intent", self.role_intent("build", specification=plan)
         )
@@ -257,6 +262,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 requirements_digest=self.profile.dependency_digest,
                 factory_paths=["file.py"],
                 factory_visual_paths={},
+                **({"review_plan": review_plan} if review_plan is not None else {}),
             ),
         )
         return self.workspace_entry
@@ -737,9 +743,17 @@ class FactoryNativeTests(FactoryNativeFixture, TestCase):
 class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
     project_checks = AUTOMATIC_PROFILE_ID
 
+    def enqueue_native_task(self):
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
+        return super().enqueue_native_task()
+
     def test_manual_claim_requires_intake_even_without_the_factory(self):
         self.assertEqual(self.item.source, QueueItem.Source.MANUAL)
         self.assertTrue(self.run.configuration_snapshot["issue_intake_required"])
+        self.assertNotIn("documentation_urls", self.run.configuration_snapshot)
         self.assertEqual(self.run.configuration_snapshot["fix_intent"], "publish")
         factory = self.run.configuration_snapshot["effective"]["factory"]
         self.assertFalse(factory["enabled"])
@@ -832,6 +846,11 @@ class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class IssueIntakeTests(FactoryNativeFixture, TestCase):
+    reference_urls = [
+        "https://developer.android.com/reference/android/os/Parcel",
+        "https://docs.python.org/3/library/pathlib.html",
+    ]
+
     def setUp(self):
         super().setUp()
         finish_run(
@@ -854,7 +873,12 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
             }
         )
 
-    def claim_issue(self, *, full_factory=False):
+    def claim_issue(
+        self,
+        *,
+        full_factory=False,
+        instructions="Use the configured implementation instructions.",
+    ):
         assess_issue(
             QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
         )
@@ -864,7 +888,7 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
                 "overrides": {
                     "implementation_instructions": {
                         "mode": "replace",
-                        "value": "Use the configured implementation instructions.",
+                        "value": instructions,
                     },
                     "factory": {
                         "mode": "replace",
@@ -928,6 +952,8 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         return plan
 
     def test_manual_only_candidates_and_claims_exclude_github_issues(self):
+        self.project.documentation_urls = self.reference_urls
+        self.project.save(update_fields=["documentation_urls"])
         assess_issue(
             QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
         )
@@ -977,10 +1003,14 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         self.assertNotIn(
             "issue_intake_required", claim.json()["run"]["configuration_snapshot"]
         )
+        self.assertNotIn(
+            "documentation_urls", claim.json()["run"]["configuration_snapshot"]
+        )
 
     def test_ordinary_claim_requires_exact_intake_profile(self):
         self.claim_issue()
         self.assertIs(self.run.configuration_snapshot["issue_intake_required"], True)
+        self.assertNotIn("documentation_urls", self.run.configuration_snapshot)
         replay = claim_run(runner=self.runner, run_id=self.run.pk, manual_only=True)
         self.assertEqual(replay.configuration_snapshot, self.run.configuration_snapshot)
         full_profiles = self.context_document()
@@ -991,6 +1021,366 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
             self.save_context(full_profiles)
         context = self.save_context(self.context_document(intake_only=True))
         self.assertEqual(set(context.document["factory"]["profiles"]), {"intake"})
+
+    def test_catalog_is_scoped_to_the_owned_attempt_and_revocation_fences_source(self):
+        self.project.documentation_urls = self.reference_urls
+        self.project.save(update_fields=["documentation_urls"])
+        self.claim_issue()
+        frozen = self.run.configuration_snapshot
+        self.assertEqual(frozen["documentation_urls"], self.reference_urls)
+        self.assertEqual(
+            frozen["documentation_access_version"],
+            self.project.documentation_access_version,
+        )
+        for endpoint, args in (
+            ("runner_configuration", []),
+            ("runner_candidates", []),
+            ("runner_active", []),
+            ("runner_plan_detail", [self.run.pk]),
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.assertNotContains(
+                    self.client.get(reverse(endpoint, args=args)),
+                    self.reference_urls[0],
+                )
+        detail = reverse("runner_detail", args=[self.run.pk])
+        self.assertEqual(
+            self.client.get(detail).json()["run"]["configuration_snapshot"], frozen
+        )
+
+        other_token = "fixture-other-runner"
+        RunnerIdentity.objects.create(
+            name="Foreign runner",
+            token_digest=token_digest(other_token),
+            controller_digest=token_digest(CONTROLLER_SECRET),
+        )
+        foreign = self.client.get(detail, HTTP_AUTHORIZATION=f"Bearer {other_token}")
+        self.assertEqual(foreign.status_code, 404)
+        self.assertNotIn(self.reference_urls[0].encode(), foreign.content)
+
+        for urls in ([], self.reference_urls):
+            self.project.documentation_urls = urls
+            self.project.save(update_fields=["documentation_urls"])
+            with patch("runner_control.source_api.refresh_issue_for_launch") as refresh:
+                response = self.post(
+                    "runner_refresh_source",
+                    {"claim_token": str(self.claim), "mode": "continuation"},
+                )
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("documentation approval changed", response.json()["error"])
+            refresh.assert_not_called()
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.configuration_snapshot, frozen)
+
+    def test_factory_intake_receipts_match_selected_frozen_urls(self):
+        self.project.documentation_urls = self.reference_urls
+        self.project.save(update_fields=["documentation_urls"])
+        self.claim_issue(full_factory=True)
+        self.assertEqual(
+            self.run.configuration_snapshot["documentation_urls"], self.reference_urls
+        )
+        self.save_context()
+        intent, result = self.record_role("intake")
+        upload = {**self.intake, "required_references": [2]}
+        receipt = {
+            "url": self.reference_urls[1],
+            "sha256": "9" * 64,
+            "text_sha256": "8" * 64,
+        }
+        for receipts in (
+            None,
+            [{**receipt, "url": self.reference_urls[0]}],
+            [{**receipt, "text": "Raw text"}],
+        ):
+            payload = (
+                upload if receipts is None else {**upload, "documentation": receipts}
+            )
+            with self.subTest(receipts=receipts), self.assertRaises(ValidationError):
+                self.save_role_document(
+                    self.bootstrap_artifact("intake", payload, intent, result)
+                )
+        artifact = self.save_role_document(
+            self.bootstrap_artifact(
+                "intake", {**upload, "documentation": [receipt]}, intent, result
+            )
+        )
+        self.assertEqual(artifact.document["payload"]["documentation"], [receipt])
+        detail = reverse("runner_factory_artifact", args=[self.run.pk, artifact.pk])
+        history = reverse("runner_plan_detail", args=[self.run.pk])
+        self.assertContains(self.client.get(detail), receipt["url"])
+        with self.settings(VIBERR_API_TOKEN="docs.python.org"):
+            response = self.client.get(detail)
+            self.assertIsNone(response.json()["artifact"]["document"])
+            self.assertNotContains(response, receipt["url"])
+            self.assertNotContains(self.client.get(history), receipt["url"])
+
+    def test_unsafe_catalog_is_redacted_in_saved_plan_and_owned_run_output(self):
+        token = "xAE2W2nJbXv5eDs"
+        url = f"https://docs.python.org/3/{token}"
+        self.project.documentation_urls = [url]
+        self.project.save(update_fields=["documentation_urls"])
+        self.claim_issue(instructions=f"Consult {url}")
+        self.save_context(self.context_document(intake_only=True))
+        self.intake["scope"] = f"Support the example from {url}"
+        self.complete_role("intake", self.intake)
+        plan = self.save_plan(self.ordinary_plan())
+        self.assertIn(url, plan.document["approach"])
+        self.run.error_summary = f"Follow {url} and check identifier {token}."
+        self.run.result_url = url
+        self.run.save(update_fields=["error_summary", "result_url"])
+        plan_url = reverse("runner_plan_document", args=[self.run.pk, plan.pk])
+        run_url = reverse("runner_detail", args=[self.run.pk])
+        history = reverse("runner_plan_detail", args=[self.run.pk])
+        self.assertContains(self.client.get(plan_url), url)
+        self.assertContains(self.client.get(run_url), self.run.error_summary)
+        self.assertIn(
+            url,
+            self.run.configuration_snapshot["effective"]["implementation_instructions"],
+        )
+        self.assertIn(
+            url,
+            self.run.configuration_snapshot["effective"]["factory"]["roles"]["intake"][
+                "instructions"
+            ],
+        )
+        with self.settings(VIBERR_API_TOKEN=token):
+            response = self.client.get(plan_url)
+            self.assertTrue(response.json()["plan"]["presentation_only"])
+            self.assertEqual(response.json()["plan"]["digest"], plan.digest)
+            owned = self.client.get(run_url).json()["run"]
+            self.assertEqual(
+                owned["documentation_catalog_withheld"],
+                contract.digest(self.run.configuration_snapshot),
+            )
+            self.assertEqual(owned["result_url"], "")
+            effective = owned["configuration_snapshot"]["effective"]
+            self.assertEqual(effective["implementation_instructions"], "")
+            self.assertEqual(
+                effective["factory"]["roles"]["intake"]["instructions"], ""
+            )
+            for result in (
+                response,
+                self.client.get(run_url),
+                self.client.get(reverse("runner_active")),
+                self.client.get(history),
+            ):
+                self.assertNotContains(result, token)
+            plan.refresh_from_db()
+            self.assertIn(url, plan.document["approach"])
+
+    def test_app_token_rotated_into_saved_catalog_fences_claim_and_source(self):
+        token = "26Fnm5KTPBAnY8Xfpq6tNw"
+        self.assert_rotated_app_token_fences_catalog(
+            token, f"https://docs.python.org/3/{token}"
+        )
+
+    def test_short_app_token_rotated_into_hostname_fences_claim_and_source(self):
+        token = "t1k7v6"
+        self.assert_rotated_app_token_fences_catalog(
+            token, f"https://{token}.reference.example.com/guide"
+        )
+
+    def test_owned_item_display_echoes_are_masked_without_altering_protocol_fields(
+        self,
+    ):
+        token = "running"
+        url = f"https://docs.python.org/3/{token}"
+        self.project.documentation_urls = [url]
+        self.project.save(update_fields=["documentation_urls"])
+        self.claim_issue()
+        self.project.name = f"Project {url}"
+        self.project.save(update_fields=["name"])
+        QueueItem.objects.filter(pk=self.item.pk).update(
+            issue_labels=[f"Guide {url}", "Needs reproduction"], title=f"Check {url}"
+        )
+        with self.settings(VIBERR_API_TOKEN=token):
+            response = self.client.post(
+                reverse("runner_recover", args=[self.run.pk]),
+                {},
+                content_type="application/json",
+            )
+            self.assertNotContains(response, url)
+            item = response.json()["item"]
+            self.assertEqual(
+                item["issue_labels"], ["Guide [redacted]", "Needs reproduction"]
+            )
+            self.assertEqual(item["title"], "Check [redacted]")
+            self.assertEqual(item["project"]["name"], "Project [redacted]")
+            self.assertEqual(item["project"]["id"], self.project.pk)
+            self.assertEqual(item["status"], QueueItem.Status.RUNNING)
+            self.assertEqual(item["source"], QueueItem.Source.GITHUB)
+            self.assertEqual(item["claim_token"], str(self.claim))
+
+    def assert_rotated_app_token_fences_catalog(self, token, url):
+        self.project.documentation_urls = [url]
+        self.project.save(update_fields=["documentation_urls"])
+        item = assess_issue(
+            QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
+        )
+        run_id = uuid4()
+        claim = {"run_id": str(run_id), **claim_hints(self.runner, item_id=item.pk)}
+        claim_url = reverse("runner_claim")
+        with self.settings(VIBERR_API_TOKEN=token):
+            refused = self.client.post(
+                claim_url, claim, content_type="application/json"
+            )
+            self.assertEqual(refused.status_code, 409, refused.content)
+            self.assertNotIn(token.encode(), refused.content)
+        item.refresh_from_db()
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
+        self.assertFalse(item.runs.filter(pk=run_id).exists())
+        accepted = self.client.post(claim_url, claim, content_type="application/json")
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+
+        with (
+            self.settings(VIBERR_API_TOKEN=token),
+            patch("runner_control.source_api.refresh_issue_for_launch") as refresh,
+        ):
+            replay = self.client.post(claim_url, claim, content_type="application/json")
+            self.assert_catalog_withheld(replay, accepted, token)
+            self.assert_recovery_is_safe(run_id, accepted, token)
+            refresh.assert_not_called()
+
+    def assert_catalog_withheld(self, response, accepted, secret):
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertNotIn(secret.encode(), response.content)
+        initial = accepted.json()["run"]["configuration_snapshot"]
+        run = response.json()["run"]
+        self.assertEqual(
+            run["documentation_catalog_withheld"], contract.digest(initial)
+        )
+        self.assertEqual(
+            run["configuration_snapshot"],
+            withheld_catalog_snapshot(initial),
+        )
+
+    def test_secret_collision_with_fixed_termination_evidence_keeps_the_owned_digest(
+        self,
+    ):
+        self.project.documentation_urls = ["https://docs.python.org/3/stopped"]
+        self.project.save(update_fields=["documentation_urls"])
+        self.claim_issue()
+        proof = contract.termination_record(
+            intent_ids=[],
+            operations=[],
+            publications=[],
+            local_processes=[
+                {
+                    "operation_id": str(uuid4()),
+                    "boot_id": str(uuid4()),
+                    "pid": 2,
+                    "start": 1,
+                    "status": "stopped",
+                    "returncode": -15,
+                }
+            ],
+        )
+        operation_id = str(uuid4())
+        request = {
+            "operation_id": operation_id,
+            "claim_token": str(self.claim),
+            "kind": "native_termination",
+            "data": proof,
+        }
+        with self.settings(VIBERR_API_TOKEN="stopped"):
+            self.assertEqual(
+                WorkspaceRedaction().redact_documentation_echoes(
+                    self.run,
+                    {"nested": {"stopped": "hidden", "[redacted]": "intact"}},
+                ),
+                {"nested": {"[redacted]": "intact"}},
+            )
+            created = self.post("runner_artifact", request)
+            self.assertEqual(created.status_code, 200, created.content)
+            entry = created.json()["evidence"]
+            self.assertEqual(entry["operation_id"], operation_id)
+            self.assertEqual(entry["kind"], "native_termination")
+            self.assertIsNone(entry["data"])
+            self.assertEqual(entry["withheld_digest"], contract.digest(proof))
+            operation = self.client.get(
+                reverse("runner_operation", args=[self.run.pk, operation_id])
+            )
+            listing = self.client.get(reverse("runner_evidence", args=[self.run.pk]))
+            detail = self.client.get(reverse("runner_detail", args=[self.run.pk]))
+            self.assertEqual(operation.json()["response"]["evidence"], entry)
+            self.assertEqual(listing.json()["evidence"][-1], entry)
+            self.assertEqual(detail.json()["run"]["evidence"][-1], entry)
+            self.assertEqual(
+                self.post("runner_artifact", request).json()["evidence"], entry
+            )
+            ordinary = self.post(
+                "runner_artifact",
+                {
+                    **request,
+                    "operation_id": str(uuid4()),
+                    "kind": "log",
+                    "data": {"message": "Steady state"},
+                },
+            )
+            self.assertEqual(ordinary.status_code, 200, ordinary.content)
+            self.assertEqual(
+                ordinary.json()["evidence"]["data"], {"message": "Steady state"}
+            )
+            self.assertNotIn("withheld_digest", ordinary.json()["evidence"])
+        self.assertEqual(
+            self.run.evidence.get(operation_id=operation_id).payload, proof
+        )
+
+    def assert_recovery_is_safe(self, run_id, accepted, secret):
+        claim_token = accepted.json()["item"]["claim_token"]
+        source = self.client.post(
+            reverse("runner_refresh_source", args=[run_id]),
+            {"mode": "initial", "claim_token": claim_token},
+            content_type="application/json",
+        )
+        self.assertEqual(source.status_code, 409, source.content)
+        self.assertNotIn(secret.encode(), source.content)
+        detail = self.client.get(reverse("runner_detail", args=[run_id]))
+        self.assert_catalog_withheld(detail, accepted, secret)
+        recovered = self.client.post(
+            reverse("runner_recover", args=[run_id]),
+            {},
+            content_type="application/json",
+        )
+        self.assert_catalog_withheld(recovered, accepted, secret)
+        self.assertEqual(recovered.json()["item"]["claim_token"], claim_token)
+        finished = self.client.post(
+            reverse("runner_finish", args=[run_id]),
+            {
+                "status": "failed",
+                "outcome": "failed",
+                "claim_token": claim_token,
+                "error_summary": "Approved documentation is unavailable.",
+            },
+            content_type="application/json",
+        )
+        self.assert_catalog_withheld(finished, accepted, secret)
+        self.assertEqual(finished.json()["run"]["state"], "completed")
+
+    def test_later_unrelated_stored_credential_fences_source_and_owned_responses(self):
+        secret = "j17fZ7Dq62saWZxyT3A9"
+        unrelated = Credential(
+            name="Unrelated account", provider="github", kind="token"
+        )
+        unrelated.set_secret("unrelated-initial-fixture-value")
+        unrelated.save()
+        self.project.documentation_urls = [f"https://docs.python.org/3/{secret}"]
+        self.project.save(update_fields=["documentation_urls"])
+        item = assess_issue(
+            QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
+        )
+        run_id = uuid4()
+        accepted = self.client.post(
+            reverse("runner_claim"),
+            {"run_id": str(run_id), **claim_hints(self.runner, item_id=item.pk)},
+            content_type="application/json",
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        unrelated.set_secret(secret)
+        unrelated.save()
+        with patch("runner_control.source_api.refresh_issue_for_launch") as refresh:
+            self.assert_recovery_is_safe(run_id, accepted, secret)
+            refresh.assert_not_called()
 
     def test_confirmed_intake_allows_only_scoped_ordinary_build(self):
         self.claim_issue()
@@ -1111,6 +1501,41 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         self.assertEqual(response.status_code, 400, response.content)
         self.assertIn("#14", str(response.json()))
         self.assertFalse(self.run.evidence.filter(kind="native_delivery").exists())
+
+    def test_changed_trial_scope_fences_publication_but_retains_reconciliation(self):
+        with override_settings(VIBERR_TRIAL_SCOPE="123:1001,1002"):
+            payload = self.validated_publication_request()
+            grant = {
+                "scope": "run",
+                "purpose": "repository",
+                "run_id": str(self.run.pk),
+                "claim_token": str(self.claim),
+            }
+            url = reverse("runner_selected_secret")
+            response = self.client.post(url, grant, content_type="application/json")
+            self.assertEqual(response.status_code, 200, response.content)
+        for scope in ("", "123:1001,1003"):
+            with (
+                self.subTest(scope=scope),
+                override_settings(VIBERR_TRIAL_SCOPE=scope),
+                patch("work_queue.github.repository_metadata") as read,
+            ):
+                response = self.post("runner_refresh_source", payload)
+                self.assertEqual(response.status_code, 409, response.content)
+                self.assertEqual(response.json(), {"error": TRIAL_SCOPE_CONFLICT})
+                read.assert_not_called()
+                response = self.client.post(url, grant, content_type="application/json")
+                self.assertEqual(response.status_code, 409, response.content)
+                self.assertEqual(response.json(), {"error": TRIAL_SCOPE_CONFLICT})
+                response = self.client.post(
+                    url,
+                    {**grant, "scope": "reconciliation"},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertEqual(
+                    response.json()["access_mode"], "reconciliation-read-only"
+                )
 
     def test_publication_reads_an_issue_held_during_open_pull_pagination(self):
         payload = self.validated_publication_request()

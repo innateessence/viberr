@@ -16,10 +16,12 @@ from credentials.models import Credential, RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
 from projects.models import ProjectMode
 from viberr_executor.artifacts import digest, pack, result_manifest, unpack
+from viberr_executor.client import ExecutorRejected
 from viberr_runner.client import AmbiguousRequest
 from viberr_runner.controller import Controller
 from viberr_runner.delivery import DeliveryError
 from viberr_runner.factory_roles import BASE_ROLES
+from viberr_runner.native_contract import digest as native_digest
 from viberr_runner.native_lifecycle import NativeFailure
 from viberr_runner.native_preflight import NativePreflight
 from viberr_runner.native_sessions import NativeSessionError
@@ -35,7 +37,7 @@ from work_queue.test_auto_import import issue
 from work_queue.test_fixtures import assess_issue
 
 from .configuration import configuration_document, shared_configuration
-from .models import Run
+from .models import Run, RunEvidence
 from .private_fix_evidence import private_fix_summary
 from .publication_services import publication_facts
 from .retention import acknowledge, purge_run
@@ -48,6 +50,156 @@ from .test_support import approve_test_project, verify_fixture_subscription
 class PrivateFixWorker(RoleExecutor):
     def request(self, path, payload=None):
         return super().request(path)
+
+
+class PrivateInstructionRotationMixin:
+    opaque = "zF7a13."
+    instruction_url = f"https://docs.python.org/3/{opaque}"
+
+    def enqueue_native_task(self):
+        RunnerSettings.objects.filter(pk=1).update(
+            implementation_instructions=f"Read [ref]({self.instruction_url})."
+        )
+        return super().enqueue_native_task()
+
+    def assert_instruction_rotation_fences_worker(self, phase, source):
+        self.run_to(phase)
+        frozen = deepcopy(self.run.configuration_snapshot)
+        self.assertNotIn("documentation_urls", frozen)
+        self.assertEqual(self.item.source, source)
+        self.assertIn(
+            self.instruction_url, frozen["effective"]["implementation_instructions"]
+        )
+        self.assertEqual(self.executor.manifests, {})
+
+        with self.settings(VIBERR_API_TOKEN=self.opaque):
+            shared = self.client.get(reverse("runner_configuration"))
+            owned = self.client.get(reverse("runner_detail", args=[self.run.pk]))
+            for response in (shared, owned):
+                self.assertNotContains(response, self.opaque)
+            [profile] = shared.json()["profiles"]
+            [project] = profile["projects"]
+            self.assertFalse(project["native_dispatch_available"])
+            self.assertEqual(profile["global"]["implementation_instructions"], "")
+            runner_view = owned.json()["run"]
+            self.assertEqual(
+                runner_view["documentation_catalog_withheld"], native_digest(frozen)
+            )
+            self.assertEqual(
+                runner_view["configuration_snapshot"]["effective"][
+                    "implementation_instructions"
+                ],
+                "",
+            )
+            grant = self.client.post(
+                reverse("runner_selected_secret"),
+                {
+                    "scope": "run",
+                    "purpose": "implementation",
+                    "run_id": str(self.run.pk),
+                    "claim_token": str(self.claim),
+                },
+                content_type="application/json",
+            )
+            self.assertEqual(grant.status_code, 409, grant.content)
+            self.assertNotIn(self.opaque.encode(), grant.content)
+            self.assertIn("Remove credential material", grant.json()["error"])
+
+            with patch.object(
+                self.executor,
+                "stop",
+                side_effect=ExecutorRejected("No such operation.", http_status=404),
+            ):
+                self.assertEqual(self.engine().step(self.state), "reporting_pending")
+            self.assertEqual(self.executor.manifests, {})
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.configuration_snapshot, frozen)
+        self.assertEqual(self.run.state, Run.State.COMPLETED)
+        self.assertEqual(self.run.native_outcome, "failed")
+        self.assertTrue(self.run.evidence.filter(kind="native_termination").exists())
+        self.assertFalse(self.run.evidence.filter(kind="native_intent").exists())
+
+
+@skipUnless(shutil.which("git"), "Private manual fixture requires Docker Git tooling")
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+class PrivateManualInstructionTests(
+    PrivateInstructionRotationMixin, NativeSupervisionFixture, TestCase
+):
+    publish_prs = False
+
+    def test_frozen_instruction_rotation_fences_private_manual_worker_preparation(self):
+        self.assert_instruction_rotation_fences_worker("agent", QueueItem.Source.MANUAL)
+
+    def test_unsafe_instruction_echo_is_withheld_from_every_owned_evidence_view(self):
+        self.assertNotIn("documentation_urls", self.run.configuration_snapshot)
+        reports = (
+            ("progress", {"detail": f"Read {self.instruction_url}"}),
+            ("log", {"notes": {self.opaque: "Earlier progress"}}),
+            (
+                "native_agent",
+                {"review_report": {"message": f"Consult {self.instruction_url}"}},
+            ),
+            (self.instruction_url, {"message": "A saved artifact"}),
+        )
+        entries = [
+            RunEvidence.objects.create(
+                run=self.run, operation_id=uuid4(), kind=kind, payload=payload
+            )
+            for kind, payload in reports
+        ]
+        active_args = {"HTTP_X_VIBERR_CONTROLLER_SECRET": ""}
+        active_url = reverse("runner_active")
+        detail_url = reverse("runner_detail", args=[self.run.pk])
+        listing_url = reverse("runner_evidence", args=[self.run.pk])
+        history_url = reverse("runner_plan_detail", args=[self.run.pk])
+        self.assertContains(self.client.get(active_url, **active_args), self.opaque)
+        self.assertContains(self.client.get(detail_url), self.opaque)
+        self.assertContains(self.client.get(history_url), self.instruction_url)
+        self.assertEqual(
+            self.client.get(listing_url).json()["evidence"][-1]["kind"],
+            self.instruction_url,
+        )
+
+        def assert_masked(payloads):
+            self.assertEqual(len(payloads), len(entries))
+            for payload, entry in zip(payloads, entries, strict=True):
+                self.assertEqual(payload["operation_id"], str(entry.operation_id))
+                if entry.kind == self.instruction_url:
+                    self.assertEqual(payload["kind"], "[redacted]")
+                    self.assertEqual(payload["data"], entry.payload)
+                    self.assertNotIn("withheld_digest", payload)
+                    continue
+                self.assertEqual(payload["kind"], entry.kind)
+                self.assertIsNone(payload["data"])
+                self.assertEqual(
+                    payload["withheld_digest"], native_digest(entry.payload)
+                )
+
+        with self.settings(VIBERR_API_TOKEN=self.opaque):
+            active = self.client.get(active_url, **active_args)
+            detail = self.client.get(detail_url)
+            listing = self.client.get(listing_url)
+            history = self.client.get(history_url)
+            for response in (active, detail, listing, history):
+                self.assertNotContains(response, self.opaque)
+            self.assertContains(history, "[redacted] ·")
+            self.assertNotIn("documentation_catalog_withheld", active.json()["run"])
+            self.assertIn("documentation_catalog_withheld", detail.json()["run"])
+            assert_masked(active.json()["run"]["evidence"])
+            assert_masked(detail.json()["run"]["evidence"])
+            assert_masked(listing.json()["evidence"])
+            operations = []
+            for entry in entries:
+                response = self.client.get(
+                    reverse("runner_operation", args=[self.run.pk, entry.operation_id])
+                )
+                self.assertNotContains(response, self.opaque)
+                operations.append(response.json()["response"]["evidence"])
+            assert_masked(operations)
+        self.assertEqual(
+            list(self.run.evidence.order_by("pk").values_list("kind", "payload")),
+            list(reports),
+        )
 
 
 class PrivateFixFixture(NativeSupervisionFixture):
@@ -150,6 +302,17 @@ class PrivateFixFixture(NativeSupervisionFixture):
                 "credential_id": credential.pk,
             },
             content_type="application/json",
+        )
+
+
+@skipUnless(shutil.which("git"), "Private issue fixture requires Docker Git tooling")
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+class PrivateGitHubInstructionTests(
+    PrivateInstructionRotationMixin, PrivateFixFixture, TestCase
+):
+    def test_frozen_instruction_rotation_fences_private_issue_worker_preparation(self):
+        self.assert_instruction_rotation_fences_worker(
+            "factory", QueueItem.Source.GITHUB
         )
 
 

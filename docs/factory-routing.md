@@ -75,6 +75,31 @@ configuration-snapshot digest. The app checks the route against the saved Git
 inventory and accepted intake before reviewers can start. The decision references
 the required evidence for its candidate and round.
 
+The supervisor freezes a review plan from the exact base and candidate Git
+objects. One batch gets one session per required reviewer, with its final report
+authenticated by the native result. Larger changes run
+each required reviewer against every batch, followed by a separate synthesis
+session. A large file can span batches. The private workspace manifest records
+old and new paths, Git object identities, modes and the sections in each batch.
+Reviewer prompts carry binary content hashes and pinned base provenance. A
+binary whose provenance cannot be verified blocks review.
+
+Synthesis receives all batch findings, summaries and related paths. The
+reviewer checks interactions against the exact read-only candidate. When the
+complete patch exceeds the synthesis input allowance, the runner includes the
+exact prior patch sections for referenced, deleted and renamed files and every
+section that removes prior lines or records an executable mode change. Current
+source remains available to the reviewer in the read-only candidate. Required
+prior evidence that cannot fit blocks synthesis. The runner carries every batch
+finding into the final artifact. History records one immutable artifact per
+reviewer and round, with references to the native receipts for the batches and
+synthesis. The app and supervisor verify that complete chain
+before repair, decision or publication. A retry reuses completed work only if
+the candidate, role, routing and inputs still match. A missing receipt, changed
+input or exhausted schedule, subscription allowance or execution deadline holds
+the run. Review inputs that exceed the bounded batch or evidence limits also
+block completion.
+
 Web visual proof uses qualified Chromium and a registered browser harness. The
 production harness captures the Viberr application's root page. Web reviewers
 check that the captured page covers the affected surface and block when it is

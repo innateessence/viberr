@@ -1,8 +1,8 @@
-"""Run one qualified read-only reviewer against the claim's pinned source."""
+"""Run a qualified read-only reviewer against the claim's pinned source."""
 
 import hashlib
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 from .client import APIError, AmbiguousRequest, ConflictError, UnavailableError
 from .delivery import DeliveryReadUnavailable
@@ -14,8 +14,10 @@ from .native_sessions import NativeSession
 from .native_workspace import artifact_file, save_artifact
 from .recovery import ReconciliationRequired
 from .review_contract import (
+    MAX_REVIEW_FILES,
     PULL_FIELDS,
     REVIEW_PROMPT,
+    incoming_batches,
     review_lines,
     review_source,
     validate_review_report,
@@ -23,6 +25,10 @@ from .review_contract import (
 from .workspaces import Workspace, private_directory
 
 ROLE = "reviewer-code"
+
+
+def batch_key(key, index):
+    return f"{key}-{index + 1}" if index else key
 
 
 class ReviewLifecycle:
@@ -44,6 +50,14 @@ class ReviewLifecycle:
         self.effective = host.snapshot["effective"]
 
     def recover_intent(self):
+        if self.workflow == "review":
+            self.host.recover_private_metadata(
+                stopping=(
+                    bool(self.host.run["run"].get("cancellation_requested_at"))
+                    or not self.host.local_checkpoint()
+                )
+            )
+            return
         self.restore_intent(self.intent_key)
 
     def restore_intent(self, key):
@@ -57,6 +71,12 @@ class ReviewLifecycle:
         ):
             self.host.intent(record["payload"], key)
 
+    @property
+    def operation(self):
+        if "batches" in self.data:
+            return self.data["batches"][self.data["batch_index"]]
+        return self.data
+
     def step(self):
         if not self.host.local_checkpoint():
             if self.host.host.stop.is_set():
@@ -64,8 +84,13 @@ class ReviewLifecycle:
             raise NativeFailure(f"{self.label} deadline expired.")
         if self.data.get("finish"):
             return self.finish()
+        if "batches" in self.data and self.data["batch_index"] == len(
+            self.data["batches"]
+        ):
+            self.finish_batches()
+            return self.finish()
 
-        supervising = self.data.get("start_intent") is True
+        supervising = self.operation.get("start_intent") is True
         deadline = self.host.stage_deadline("implementation_timeout_seconds")
         if not supervising:
             self.host.check_model_deadline(deadline)
@@ -74,6 +99,8 @@ class ReviewLifecycle:
             verify = self.verify_authority
         if not self.checkpoint("periodic" if supervising else "stage", verify):
             return "wait"
+        if not supervising and self.data.get("batch_index"):
+            self.verify_completed_batches()
 
         adapter = self.adapter()
         if not self.data.get("operation_id"):
@@ -91,13 +118,13 @@ class ReviewLifecycle:
             intent_id = self.host.intent(
                 agent_intent(
                     context_id=self.run_id,
-                    context_digest=self.data["source_digest"],
+                    context_digest=self.operation["source_digest"],
                     policy_digest=self.host.policy.digest,
                     attempt=0,
                     session=session,
                     workspace_id=None,
                 ),
-                self.intent_key,
+                batch_key(self.intent_key, self.data.get("batch_index", 0)),
             )
             observed = adapter.reconcile(session)
             if observed["state"] == "not-started":
@@ -122,6 +149,8 @@ class ReviewLifecycle:
             if not self.report_checkpoint():
                 return "wait"
             self.collect_report(adapter, session, source, observed, intent_id)
+        if "batches" in self.data:
+            return "continue"
         return self.finish()
 
     def workspace(self):
@@ -203,42 +232,71 @@ class ReviewLifecycle:
         return response
 
     def source_archive(self, workspace, profile):
-        operation = self.data["operation_id"]
-        if "source_digest" not in self.data:
-            response = self.source_request(self.source_mode, role_profile=profile)
-            try:
-                bundle = response["bundle"]
-                source, lines = self.pack_source(bundle)
-                source_digest = hashlib.sha256(source).hexdigest()
-                if source_digest != response["source_digest"]:
-                    raise ValueError
-            except (KeyError, TypeError, ValueError):
-                raise NativeFailure(
-                    f"{self.label} source differs from the pinned identity or digest."
-                ) from None
-            save_artifact(workspace, operation, "input.tar", source)
-            self.data.update(
-                source_digest=source_digest, role_profile=profile, lines=lines
-            )
-            self.host.save()
-        else:
-            source = artifact_file(workspace, operation, "input.tar").read_bytes()
-            if hashlib.sha256(source).hexdigest() != self.data["source_digest"]:
+        if "source_digest" in self.data:
+            operation = self.operation
+            source = artifact_file(
+                workspace, operation["operation_id"], "input.tar"
+            ).read_bytes()
+            if hashlib.sha256(source).hexdigest() != operation["source_digest"]:
                 raise NativeFailure(f"The saved {self.label.lower()} source changed.")
+            return source
+
+        response = self.source_request(self.source_mode, role_profile=profile)
+        try:
+            bundle = response["bundle"]
+            source, lines = self.pack_source(bundle)
+            source_digest = hashlib.sha256(source).hexdigest()
+            if source_digest != response["source_digest"]:
+                raise ValueError
+            batches = (
+                incoming_batches(bundle)
+                if self.workflow == "review" and len(bundle["files"]) > MAX_REVIEW_FILES
+                else []
+            )
+        except (KeyError, TypeError, ValueError):
+            raise NativeFailure(
+                f"{self.label} source differs from the pinned identity or digest."
+            ) from None
+        operation_id = self.data["operation_id"]
+        if batches:
+            source = self.save_batches(workspace, operation_id, batches, lines)
+        else:
+            save_artifact(workspace, operation_id, "input.tar", source)
+        self.data.update(source_digest=source_digest, role_profile=profile, lines=lines)
+        self.host.save()
         return source
+
+    def save_batches(self, workspace, operation_id, batches, lines):
+        archives = [review_source(batch) for batch in batches]
+        operations = []
+        for index, (batch, archive) in enumerate(zip(batches, archives, strict=True)):
+            identity = str(uuid5(UUID(operation_id), f"review-batch-{index + 1}"))
+            source_digest = save_artifact(workspace, identity, "input.tar", archive)
+            operations.append(
+                {
+                    "operation_id": identity,
+                    "source_digest": source_digest,
+                    "lines": {
+                        entry["path"]: lines[entry["path"]] for entry in batch["files"]
+                    },
+                }
+            )
+        self.data.update(batches=operations, batch_index=0)
+        return archives[0]
 
     def pack_source(self, bundle):
         pinned = {key: self.host.snapshot["review"][key] for key in PULL_FIELDS}
         if bundle["pull"] != pinned:
             raise ValueError
-        return review_source(bundle), review_lines(bundle)
+        return review_source(bundle), review_lines(bundle, allow_batches=True)
 
     def session(self, adapter, source, deadline):
-        operation = self.data["operation_id"]
-        if "session" in self.data and not self.resources.path(self.run_id).exists():
+        work = self.operation
+        operation = work["operation_id"]
+        if "session" in work and not self.resources.path(self.run_id).exists():
             raise ReconciliationRequired(f"{self.label} resource inventory is missing.")
         self.resources.bind(self.run_id, self.executor)
-        if "session" not in self.data:
+        if "session" not in work:
             account = self.data.get("account")
             grant = (
                 self.host.implementation_grant(account)
@@ -273,9 +331,9 @@ class ReviewLifecycle:
                 credential=grant,
             )
             self.resources.operation(self.run_id, session.manifest, kind="agent")
-            self.data["session"] = session.to_data()
+            work["session"] = session.to_data()
             self.host.save()
-        session = NativeSession.from_data(self.data["session"])
+        session = NativeSession.from_data(work["session"])
         account = self.data["account"]
         context = adapter.adapter.context(
             account, self.prompt, session.auth_kind, factory_role=ROLE
@@ -283,7 +341,7 @@ class ReviewLifecycle:
         expected = {
             "run_id": self.run_id,
             "operation_id": operation,
-            "source_digest": self.data["source_digest"],
+            "source_digest": work["source_digest"],
             "context_digest": digest(context),
             "deadline": deadline,
         }
@@ -306,7 +364,7 @@ class ReviewLifecycle:
         self.host.save()
 
     def pause(self):
-        if self.data.get("start_intent") and not self.data.get("finish"):
+        if not self.data.get("finish") and self.operation.get("start_intent"):
             self.resources.controls(self.run_id, self.executor, pause=True)
 
     def resume(self):
@@ -333,26 +391,31 @@ class ReviewLifecycle:
         return False
 
     def start(self, adapter, session, deadline):
+        work = self.operation
+
         def before_start():
             self.host.check_model_deadline(deadline)
+            if self.data.get("batch_index") and work.get("start_intent"):
+                self.verify_completed_batches()
             if not self.checkpoint("model", self.verify_authority):
                 return False
             self.host.check_model_deadline(deadline)
             if not self.host.local_checkpoint():
                 return False
-            self.data["start_intent"] = True
+            work["start_intent"] = True
             self.host.save()
-            self.resources.dispatch(self.run_id, self.data["operation_id"])
+            self.resources.dispatch(self.run_id, work["operation_id"])
             return True
 
         if adapter.start(session, before_start=before_start) is not None:
             self.host.status("review", detail=self.active_detail, force=True)
         return "wait"
 
-    def collect_report(self, adapter, session, source, observed, intent_id):
+    def protected_report(self, adapter, session, source, observed, intent_id):
         outcome = adapter.outcome(session, source)
+        work = self.operation
         try:
-            report = self.validate_report(outcome["role_result"], self.data["lines"])
+            report = self.validate_report(outcome["role_result"], work["lines"])
         except ValueError:
             raise NativeFailure(
                 "The reviewer returned an invalid or unsafe report. Retry the current revision."
@@ -366,11 +429,101 @@ class ReviewLifecycle:
         )
         receipt = proof["receipt"]
         if (
-            receipt["source_digest"] != self.data["source_digest"]
-            or receipt["export_digest"] != self.data["source_digest"]
+            receipt["source_digest"] != work["source_digest"]
+            or receipt["export_digest"] != work["source_digest"]
         ):
             raise NativeFailure(f"{self.label} outcome changed the read-only source.")
-        self.host.artifact("native_agent", proof, f"{self.workflow}-agent")
+        return report, proof
+
+    def collect_report(self, adapter, session, source, observed, intent_id):
+        key = batch_key(f"{self.workflow}-agent", self.data.get("batch_index", 0))
+        if "batches" not in self.data:
+            report, proof = self.protected_report(
+                adapter, session, source, observed, intent_id
+            )
+            self.host.artifact("native_agent", proof, key)
+            self.save_finish(report)
+            return
+
+        work = self.operation
+        saved = self.host.native.get("metadata", {}).get(key)
+        if saved:
+            proof = saved["payload"]
+            if (
+                proof["intent_id"] != intent_id
+                or proof["report_digest"] != digest(work.get("report"))
+                or proof["receipt"]["receipt_digest"] != digest(observed["result"])
+            ):
+                raise ReconciliationRequired(
+                    "The saved review batch result differs from its protected report."
+                )
+        else:
+            report, proof = self.protected_report(
+                adapter, session, source, observed, intent_id
+            )
+            work["report"] = report
+            self.host.save()
+        self.host.artifact("native_agent", proof, key)
+        self.data["batch_index"] += 1
+        self.host.save()
+
+    def verify_completed_batches(self):
+        if not callable(getattr(self.executor, "termination_receipt", None)):
+            raise ReconciliationRequired(
+                "Review batch termination receipts are unavailable."
+            )
+        findings = []
+        inventory = self.resources.load(self.run_id)
+        metadata = self.host.native.get("metadata", {})
+        completed = self.data["batches"][: self.data["batch_index"]]
+        for index, work in enumerate(completed):
+            saved = metadata.get(batch_key("review-agent", index))
+            report = work.get("report")
+            if (
+                not saved
+                or not saved["acknowledged"]
+                or saved["payload"]["report_digest"] != digest(report)
+            ):
+                raise ReconciliationRequired(
+                    "The review is missing a protected batch report."
+                )
+            identity = work["operation_id"]
+            resource = inventory["operations"].get(identity, {})
+            if resource.get("manifest") != work["session"]["manifest"]:
+                raise ReconciliationRequired(
+                    "The review is missing a completed batch resource."
+                )
+            presence = self.resources.verify_presence(
+                inventory, identity, self.executor
+            )
+            if (
+                presence["state"] != "exited"
+                or presence.get("resources_terminated") is not True
+            ):
+                raise ReconciliationRequired(
+                    "A previous review batch has unconfirmed termination."
+                )
+            observed = self.executor.status(identity)
+            if (
+                observed["state"] != "exited"
+                or observed.get("descendants_terminated") is not True
+                or digest(observed.get("result"))
+                != saved["payload"]["receipt"]["receipt_digest"]
+            ):
+                raise ReconciliationRequired(
+                    "A completed review batch differs from its protected receipt."
+                )
+            findings.extend(report["findings"])
+        return findings
+
+    def finish_batches(self):
+        findings = self.verify_completed_batches()
+        try:
+            report = self.validate_report({"findings": findings}, self.data["lines"])
+        except ValueError:
+            raise NativeFailure(
+                "The review is incomplete because its combined findings exceed the report limits."
+            ) from None
         self.save_finish(report)
 
     def save_finish(self, report):

@@ -37,7 +37,9 @@ def load_validation_profile(path: Path | None = None):
         return ValidationProfile.parse(json.loads(stream.read()))
 
 
-def validation_diagnostics(policy, client=None, profile=None, *, capabilities=None):
+def validation_diagnostics(
+    policy, client=None, profile=None, *, capabilities=None, supervised_operation=None
+):
     try:
         from viberr_executor.client import Client, ExecutorUnavailable
         from viberr_executor.contracts import Rejected
@@ -50,7 +52,11 @@ def validation_diagnostics(policy, client=None, profile=None, *, capabilities=No
         )
         installed_profile = profile or load_validation_profile()
         profile = installed_profile.for_recipe(selected.validation_profile)
-        observed = capabilities or (client or Client.from_environment()).capabilities()
+        observed = (
+            capabilities
+            if capabilities is not None
+            else (client or Client.from_environment()).capabilities()
+        )
         if (
             observed.get("schema_version") != 1
             or observed.get("protocol_version") != SLOT_PROTOCOL_VERSION
@@ -60,10 +66,18 @@ def validation_diagnostics(policy, client=None, profile=None, *, capabilities=No
             raise Rejected(
                 "The installed executor validation protocol or qualification version is unsupported."
             )
-        if (
-            observed.get("qualified") is not True
-            or observed.get("accepting_work") is not True
-        ):
+        supervising = (
+            supervised_operation is not None
+            and observed.get("active_operation_id") == supervised_operation
+            and observed.get("accepting_work") is False
+            and observed.get("fenced") is False
+        )
+        admitting = (
+            observed.get("accepting_work") is True
+            and observed.get("active_operation_id") is None
+            and observed.get("fenced", False) is False
+        )
+        if observed.get("qualified") is not True or not (admitting or supervising):
             raise Rejected("Executor qualification or capacity blocks validation.")
         installed = {
             entry["profile_id"]: entry for entry in observed.get("profiles", [])
@@ -114,7 +128,9 @@ class CandidateSource:
         return hashlib.sha256(self.archive).hexdigest()
 
     @classmethod
-    def from_git(cls, checkout: Path, commit_sha: str) -> "CandidateSource":
+    def from_git(
+        cls, checkout: Path, commit_sha: str, *, deadline: float | None = None
+    ) -> "CandidateSource":
         from viberr_executor.artifacts import pack
         from viberr_executor.contracts import MAX_ARCHIVE, MAX_FILES, Rejected
 
@@ -122,6 +138,13 @@ class CandidateSource:
             raise Rejected("Select an exact candidate commit SHA.")
 
         def git(*arguments: str) -> bytes:
+            expires = (
+                min(time.monotonic() + 60, deadline)
+                if deadline is not None
+                else time.monotonic() + 60
+            )
+            if time.monotonic() >= expires:
+                raise Rejected("Exact candidate Git read exceeded its deadline.")
             environment = {
                 **{
                     key: value
@@ -154,10 +177,9 @@ class CandidateSource:
             try:
                 assert process.stdout is not None
                 selector.register(process.stdout, selectors.EVENT_READ)
-                deadline = time.monotonic() + 60
                 content = bytearray()
                 while selector.get_map():
-                    remaining = deadline - time.monotonic()
+                    remaining = expires - time.monotonic()
                     if remaining <= 0:
                         raise Rejected(
                             "Exact candidate Git read exceeded its deadline."
@@ -172,9 +194,13 @@ class CandidateSource:
                             raise Rejected(
                                 "Git source metadata exceeds its byte limit."
                             )
-                if process.wait(timeout=max(0.1, deadline - time.monotonic())):
+                if process.wait(timeout=max(0.1, expires - time.monotonic())):
                     raise Rejected("The exact candidate Git object is unavailable.")
                 return bytes(content)
+            except subprocess.TimeoutExpired:
+                raise Rejected(
+                    "Exact candidate Git read exceeded its deadline."
+                ) from None
             finally:
                 selector.close()
                 if process.poll() is None:
@@ -247,6 +273,7 @@ class ValidationRunner:
         automatic_plan=None,
         automatic_baseline=None,
         purpose=None,
+        build_outputs=None,
     ) -> dict:
         from viberr_executor.contracts import Limits, Rejected, identifier
 
@@ -277,6 +304,12 @@ class ValidationRunner:
             from .native_automatic import prepare_automatic
 
             session["purpose"] = automatic_validation_purpose(purpose)
+            if build_outputs:
+                from .build_outputs import selected_build_outputs
+
+                selection = selected_build_outputs(build_outputs, purpose)
+                if selection:
+                    session["build_outputs"] = list(selection)
             return prepare_automatic(
                 self.client,
                 session,
@@ -291,6 +324,7 @@ class ValidationRunner:
             automatic_plan is not None
             or automatic_baseline is not None
             or purpose is not None
+            or build_outputs
         ):
             raise Rejected(
                 "Only the Automatic profile can execute a discovered build plan."
@@ -373,6 +407,14 @@ class ValidationRunner:
             automatic_validation_purpose(session.get("purpose"))
             if not metadata_only:
                 expected.add("automatic_plan")
+                if "build_outputs" in session:
+                    from .build_outputs import selected_build_outputs
+
+                    if not selected_build_outputs(
+                        session["build_outputs"], session["purpose"]
+                    ):
+                        raise Rejected("Saved build output selection is invalid.")
+                    expected.add("build_outputs")
         if set(session) != expected:
             raise Rejected("Supply the complete frozen validation session.")
         if profile.is_automatic:
@@ -439,7 +481,12 @@ class ValidationRunner:
                         else None
                     )
                     expected_context = digest(
-                        automatic_context(plan, session["automatic"], setup_id)
+                        automatic_context(
+                            plan,
+                            session["automatic"],
+                            setup_id,
+                            session.get("build_outputs") if setup_id else None,
+                        )
                     )
             if (
                 not profile.is_automatic or plan is not None

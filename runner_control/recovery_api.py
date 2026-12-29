@@ -17,6 +17,7 @@ from .recovery_services import (
 from .services import (
     RunConflict,
     is_private_run,
+    is_review_run,
     is_triage_run,
     lock_controller,
     owned_run,
@@ -117,6 +118,7 @@ def operation_detail(request, run_id, operation_id):
         run = owned_run(request.runner_identity, run_id)
         if (
             run.configuration_snapshot.get("fix_intent") == "private"
+            or is_review_run(run)
             or is_triage_run(run)
         ) and run.active_slot:
             # Serialize a missing result with any in-flight intent write.
