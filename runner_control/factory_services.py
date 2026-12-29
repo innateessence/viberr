@@ -61,9 +61,15 @@ def bind_dispatched_specification(intent, document):
 def bind_source(run, document, context):
     if document["role"] in {"intake", "specification"}:
         repository = context.document["repository"]
+        retained = run.configuration_snapshot.get("retained_fix")
+        tree_sha = (
+            retained["binding"]["tree_sha"]
+            if retained is not None
+            else repository["base_tree_sha"]
+        )
         expected = (
             context.document["source_digest"],
-            repository["base_tree_sha"],
+            tree_sha,
             repository["base_revision"],
             "",
         )
@@ -181,6 +187,12 @@ def bind_execution(run, document, context, workspace, stages=()):
         ):
             raise RunConflict(
                 "Factory build differs from its verified workspace export."
+            )
+        if "retained_fix" in run.configuration_snapshot and not isinstance(
+            document["payload"]["criteria"], dict
+        ):
+            raise RunConflict(
+                "Retained build attestation requires evidence for every criterion."
             )
     elif (
         receipt["source_digest"] != document["source_digest"]
@@ -469,6 +481,13 @@ def save_artifact(*, runner, run_id, claim_token, operation_id, document, reason
     if document["role"] == "decision":
         bind_references(run, document, context, workspace)
     if document["role"] == "intake":
+        try:
+            contract.validate_reference_receipts(
+                run.configuration_snapshot.get("documentation_urls", []),
+                document["payload"],
+            )
+        except contract.FactoryContractError as exc:
+            raise ValidationError({"document": str(exc)}) from None
         bind_automatic_intake(run, context, document["payload"])
     if (
         document["role"] == "intake"

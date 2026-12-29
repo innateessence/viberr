@@ -4,7 +4,7 @@ from copy import deepcopy
 import json
 from urllib.parse import urlsplit
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from projects.models import ProjectMode
 from viberr_executor.artifacts import unpack
@@ -20,9 +20,11 @@ from work_queue.test_auto_import import issue
 
 from .gate_models import RunnerGateEvidence
 from .models import Run
+from .recovery_services import request_cancellation
 from .settings_models import TokenBudget
 from .test_analysis_integration import REPOSITORY, AnalysisIntegrationFixture
 from .test_support import approve_test_project
+from .triage_evidence import DISCARDED_REPORT
 
 
 ISSUE = 4
@@ -101,6 +103,88 @@ class TriageIntegrationTests(AnalysisIntegrationFixture, TestCase):
             for operation in self.worker.started
             if self.worker.manifests[operation]["profile_id"] == reviewer
         ]
+
+    def assert_trial_intent_stays_unstarted(self, replacement_scope, *, cancel=False):
+        item = self.discover()
+        issue_ids = f"{item.github_issue_id},{self.related['id']}"
+        scope = f"{item.github_repository_id}:{issue_ids}"
+
+        def lose_intent(method, path, payload):
+            if (
+                method == "POST"
+                and path.endswith("/artifacts/")
+                and payload["kind"] == "native_intent"
+            ):
+                raise AmbiguousRequest("Fixture lost the committed intent response.")
+
+        with override_settings(VIBERR_TRIAL_SCOPE=scope), Journal(self.root) as journal:
+            controller, state = self.controller(journal)
+            self.advance(controller, state, "claimed")
+            controller.client.after_response = lose_intent
+            with self.assertRaises(AmbiguousRequest):
+                self.advance(controller, state, "completed")
+
+        run = Run.objects.get(item=item, state=Run.State.ACTIVE)
+        intent = run.evidence.get(kind="native_intent")
+        operation = intent.payload["data"]["session"]["manifest"]["operation_id"]
+        self.assertEqual(self.worker.status(operation)["state"], "not-started")
+        starts = self.worker.started[:]
+        requests_before_restart = len(self.requests)
+        with (
+            override_settings(VIBERR_TRIAL_SCOPE=replacement_scope),
+            Journal(self.root) as journal,
+        ):
+            if cancel:
+                request_cancellation(run.pk)
+            restarted, state = self.controller(journal)
+            self.advance(restarted, state, "completed")
+
+        self.assertEqual(self.worker.started, starts)
+        run.refresh_from_db()
+        item.refresh_from_db()
+        self.assertEqual(run.state, Run.State.COMPLETED)
+        self.assertIsNone(run.active_slot)
+        self.assertIsNone(item.claim_token)
+        self.assertEqual(item.assessment, {})
+        self.assertEqual(run.evidence.filter(kind="native_intent").count(), 1)
+        self.assertFalse(run.evidence.filter(kind="native_agent").exists())
+        termination = run.evidence.get(kind="native_termination").payload
+        self.assertEqual(termination["intent_ids"], [str(intent.operation_id)])
+        [receipt] = termination["operations"]
+        self.assertEqual(receipt["operation_id"], operation)
+        self.assertIsNone(receipt["started_at"])
+        self.assertTrue(receipt["canceled"])
+        requests = self.requests[requests_before_restart:]
+        operation_path = (
+            f"/api/v1/runner/runs/{run.pk}/operations/{intent.operation_id}/"
+        )
+        self.assertIn(
+            ("GET", operation_path, None, None),
+            requests,
+        )
+        if cancel:
+            self.assertEqual(run.native_outcome, "canceled")
+            self.assertIsNotNone(run.cancellation_confirmed_at)
+        else:
+            self.assertEqual(run.native_outcome, "failed")
+            self.assertEqual(run.error_summary, DISCARDED_REPORT)
+            self.assertTrue(
+                any(
+                    method == "POST"
+                    and path.endswith("/triage/source/")
+                    and payload["mode"] == "check"
+                    for method, path, payload, _ in requests
+                )
+            )
+
+    def test_scope_change_after_lost_intent_never_starts_worker(self):
+        self.assert_trial_intent_stays_unstarted(f"99:{self.target['id']},9999")
+
+    def test_scope_removal_after_lost_intent_never_starts_worker(self):
+        self.assert_trial_intent_stays_unstarted("")
+
+    def test_scope_removal_after_lost_intent_allows_cancellation(self):
+        self.assert_trial_intent_stays_unstarted("", cancel=True)
 
     def test_lost_completion_response_reuses_the_original_private_assessment(self):
         item = self.discover()

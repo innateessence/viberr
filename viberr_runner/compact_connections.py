@@ -287,7 +287,7 @@ class CompactConnections:
                 raise Rejected("Selected subscription identity changed.")
             files = login_files(record)
         reading = read_subscription_usage(provider, files, datetime.now(UTC))
-        return {
+        result = {
             "supported": reading.supported,
             "windows": [
                 {
@@ -299,6 +299,21 @@ class CompactConnections:
                 for window in reading.windows
             ],
         }
+        capability = reading.codex_weekly_only
+        if capability is not None:
+            if (
+                provider != "codex"
+                or capability.account != account
+                or not self.status(provider, credential_id, account)["available"]
+            ):
+                raise Rejected(
+                    "Subscription capability differs from the selected account."
+                )
+            result["codex_weekly_only"] = {
+                "account": account,
+                "observed_at": stamp(capability.observed_at),
+            }
+        return result
 
     def _current_scope(self, scope, *, worker=None):
         checked_scope(scope)

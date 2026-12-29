@@ -1,10 +1,14 @@
 """Capture real browser PNGs from the disposable Docker application."""
 
 import asyncio
+from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
+from zipfile import ZipFile, ZipInfo
 
 from playwright.async_api import async_playwright, expect
 from viberr_runner.browser_receipts import (
@@ -20,6 +24,13 @@ from viberr_runner.browser_receipts import (
 
 ROOT = Path("/artifacts")
 BASE = os.environ.get("VIBERR_BROWSER_BASE_URL", "http://viberr:8000")
+BROWSER_LOOPBACK = "http://127.0.0.1:8000"
+
+
+async def forward_loopback_browser(route):
+    url = BASE + route.request.url.removeprefix(BROWSER_LOOPBACK)
+    response = await route.fetch(url=url, max_redirects=0)
+    await route.fulfill(response=response)
 
 
 async def check_task_models(page):
@@ -337,9 +348,12 @@ async def check_configuration(page, name, folder, *, disposable):
     await check_schedule_ranges(page, name)
     captures.extend(await capture_diagnostics(page, name, folder))
     captures.extend(await capture_automatic_checks(page, name, folder))
+    captures.extend(await capture_build_outputs(page, name, folder))
+    captures.extend(await capture_documentation_approval(page, name, folder))
     captures.extend(await capture_issue_assessment(page, name, folder))
     captures.extend(await capture_queue_readiness(page, name, folder))
     captures.extend(await capture_visual_review(page, name, folder))
+    captures.extend(await capture_retained_history(page, name, folder))
     return captures
 
 
@@ -592,6 +606,132 @@ async def capture_visual_review(page, name, folder):
     return [{"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}]
 
 
+async def capture_retained_history(page, name, folder):
+    await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
+    candidate = page.get_by_role(
+        "link", name="Retained private candidate example", exact=True
+    )
+    expired = page.get_by_role(
+        "link", name="Expired private candidate example", exact=True
+    )
+    candidate_path = urlsplit(await candidate.get_attribute("href")).path
+    expired_path = urlsplit(await expired.get_attribute("href")).path
+    await candidate.click()
+    token = page.get_by_label("Operator API token", exact=True)
+    await expect(token).to_be_hidden()
+    status = page.locator("[data-private-action-status]")
+    await expect(status).to_contain_text("HTTPS or a loopback address.")
+
+    controlled_token = "controlled-retained-browser-token"
+    contents = b"controlled complete candidate download\x00\xff"
+    digest = sha256(contents).hexdigest()
+    downloads = 0
+    requests = 0
+
+    async def controlled_route(route):
+        # The app supplies History HTML and real rejection of an invalid token.
+        # Keep successful writes and binary transport under browser-test control.
+        nonlocal downloads, requests
+        request = route.request
+        path = urlsplit(request.url).path
+        auth = (await request.all_headers()).get("authorization")
+        controlled = auth == f"Bearer {controlled_token}"
+        if controlled and path.endswith("/retained-fix/") and request.method == "GET":
+            downloads += 1
+            await route.fulfill(
+                content_type="application/octet-stream",
+                headers={
+                    "X-Viberr-Bundle-Digest": "0" * 64 if downloads == 1 else digest
+                },
+                body=contents,
+            )
+        elif (
+            controlled
+            and path.endswith("/retained-fix/request-pr/")
+            and request.method == "POST"
+        ):
+            if request.post_data:
+                raise RuntimeError(
+                    "The operator token must be sent only in its header."
+                )
+            requests += 1
+            await route.fulfill(json={"request_id": str(uuid4())})
+        elif requests and path == candidate_path:
+            current = await route.fetch(url=BASE + expired_path, max_redirects=0)
+            await route.fulfill(response=current)
+        else:
+            await forward_loopback_browser(route)
+
+    pattern = BROWSER_LOOPBACK + "/**"
+    await page.route(pattern, controlled_route)
+    try:
+        await page.goto(
+            BROWSER_LOOPBACK + candidate_path + "#retained-candidate",
+            wait_until="networkidle",
+        )
+        await expect(token).to_be_visible()
+        await expect(
+            page.get_by_role("button", name="Request PR", exact=True)
+        ).to_be_visible()
+        panel = page.get_by_role("region", name="Private fix", exact=True)
+        before = folder / f"retained-private-fix-{name}.png"
+        await token.focus()
+        await panel.screenshot(path=before)
+
+        await token.fill("invalid-retained-browser-token")
+        async with page.expect_event(
+            "requestfinished",
+            predicate=lambda request: request.method == "GET"
+            and urlsplit(request.url).path.endswith("/retained-fix/"),
+        ):
+            await token.press("Enter")
+        await expect(status).to_have_text("The operator API token was rejected.")
+        await expect(token).to_have_value("")
+
+        await token.fill(controlled_token)
+        await token.press("Enter")
+        await expect(status).to_have_text("The download failed digest verification.")
+        await expect(token).to_have_value("")
+
+        await token.fill(controlled_token)
+        async with page.expect_download() as pending_download:
+            await token.press("Enter")
+        downloaded = await pending_download.value
+        if (
+            not downloaded.suggested_filename.endswith(".bundle")
+            or (await downloaded.path()).read_bytes() != contents
+        ):
+            raise RuntimeError("The complete verified response was not downloaded.")
+        await expect(status).to_have_text("Download started.")
+        await expect(token).to_have_value("")
+
+        await token.fill(controlled_token)
+        await token.press("Tab")
+        await page.keyboard.press("Tab")
+        publish = page.get_by_role("button", name="Request PR", exact=True)
+        await expect(publish).to_be_focused()
+        await page.keyboard.press("Enter")
+        expiry = panel.get_by_text(
+            "The retained bundle expired under artifact retention."
+        )
+        await expect(expiry).to_have_count(1)
+        await expect(expiry).to_be_visible()
+        await expect(panel.get_by_text("PR requested.", exact=False)).to_be_visible()
+        await expect(token).to_have_count(0)
+        if requests != 1:
+            raise RuntimeError(
+                "The explicit keyboard action did not submit one request."
+            )
+        after = folder / f"retained-private-expired-{name}.png"
+        await panel.screenshot(path=after)
+        return [
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+            for path in (before, after)
+        ]
+    finally:
+        await page.unroute(pattern, controlled_route)
+
+
 async def capture_issue_assessment(page, name, folder):
     await page.goto(
         BASE + "/projects/?search=Assessment+example", wait_until="networkidle"
@@ -720,6 +860,7 @@ async def capture_automatic_checks(page, name, folder):
     await expect(
         add_project.get_by_role("combobox", name="Checks optional", exact=True)
     ).to_have_value("unsupported")
+    await expect(add_project.get_by_label("Build outputs")).to_have_value("")
     await add_project.get_by_role("button", name="Close add project").click()
     await page.get_by_role("link", name="Automatic checks example", exact=True).click()
     advanced = page.locator("summary").filter(has_text="Advanced settings")
@@ -777,8 +918,209 @@ async def capture_automatic_checks(page, name, folder):
     return captures
 
 
+async def capture_build_outputs(page, name, folder):
+    await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
+    await page.get_by_role("link", name="Build the example package", exact=True).click()
+    section = page.get_by_role("region", name="Build outputs", exact=True)
+    await expect(section.get_by_role("heading", name="site.zip")).to_be_visible()
+    await expect(section.get_by_text("Passed", exact=True)).to_be_visible()
+    await expect(section.get_by_role("status")).to_contain_text(
+        "Build downloads require JavaScript and HTTPS or a loopback address."
+    )
+    token = section.get_by_label("Operator API token")
+    await expect(token).to_be_hidden()
+
+    archive_bytes = BytesIO()
+    with ZipFile(archive_bytes, "w") as archive:
+        archive.writestr(ZipInfo("app.txt"), "Fixture package\n")
+    package = archive_bytes.getvalue()
+    digest = sha256(package).hexdigest()
+    await expect(section.get_by_text(digest, exact=True)).to_be_visible()
+    await expect(
+        section.get_by_text(f"{len(package)} bytes", exact=True)
+    ).to_be_visible()
+
+    button = section.get_by_role(
+        "button", name="Download site.zip", include_hidden=True
+    )
+    endpoint = await button.get_attribute("data-private-download")
+    assert endpoint and endpoint.startswith("/api/v1/operator/runs/")
+    blocked_token = "bad-browser-build-fixture"
+    tampered_token = "tampered-browser-build-fixture"
+    allowed_token = "accepted-browser-build-fixture"
+
+    async def routes(route):
+        if route.request.url == BROWSER_LOOPBACK + endpoint:
+            bearer = await route.request.header_value("authorization")
+            if bearer in {f"Bearer {tampered_token}", f"Bearer {allowed_token}"}:
+                body = (
+                    package
+                    if bearer == f"Bearer {allowed_token}"
+                    else b"0" * len(package)
+                )
+                await route.fulfill(
+                    status=200,
+                    content_type="application/octet-stream",
+                    headers={"X-Viberr-Sha256": digest},
+                    body=body,
+                )
+                return
+        await forward_loopback_browser(route)
+
+    loopback_routes = BROWSER_LOOPBACK + "/**"
+    await page.route(loopback_routes, routes)
+    try:
+        await page.goto(
+            BROWSER_LOOPBACK + page.url.removeprefix(BASE), wait_until="networkidle"
+        )
+        await expect(token).to_be_visible()
+        await expect(token).to_have_value("")
+        assert await page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+        if name == "mobile":
+            assert await button.evaluate(
+                """button => {
+                    const label = button.querySelector("span");
+                    const original = label.textContent;
+                    label.textContent = "Download scratch/" + "a".repeat(255) + "/site.zip";
+                    const fits = label.scrollWidth <= label.clientWidth
+                        && button.scrollWidth <= button.clientWidth
+                        && document.documentElement.scrollWidth <= window.innerWidth;
+                    label.textContent = original;
+                    return fits;
+                }"""
+            )
+        screenshot = folder / f"history-build-outputs-{name}.png"
+        await section.screenshot(path=str(screenshot))
+
+        await token.fill(blocked_token)
+        await button.click()
+        await expect(section.get_by_role("status")).to_have_text(
+            "The operator API token was rejected."
+        )
+        await expect(token).to_have_value("")
+
+        await token.fill(tampered_token)
+        await button.click()
+        await expect(section.get_by_role("status")).to_have_text(
+            "The download failed digest verification."
+        )
+        await expect(token).to_have_value("")
+
+        await token.fill(allowed_token)
+        async with page.expect_download() as downloaded:
+            await button.click()
+        download = await downloaded.value
+        assert download.suggested_filename == "site.zip"
+        assert (await download.path()).read_bytes() == package
+        await expect(token).to_have_value("")
+        await expect(section.get_by_role("status")).to_have_text("Download started.")
+        content = await page.content()
+        assert all(
+            value not in page.url and value not in content
+            for value in (blocked_token, tampered_token, allowed_token)
+        )
+    finally:
+        await page.unroute(loopback_routes, routes)
+    return [
+        {"path": str(screenshot.relative_to(ROOT)), "bytes": len(png_bytes(screenshot))}
+    ]
+
+
+async def capture_documentation_approval(page, name, folder):
+    captures = []
+
+    async def screenshot(label, advanced):
+        assert await page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+        await page.evaluate("window.scrollTo(0, 0)")
+        region = advanced.locator("..")
+        clip = await region.bounding_box()
+        assert clip is not None
+        path = folder / f"project-documentation-{label}-{name}.png"
+        await page.screenshot(path=str(path), full_page=True, clip=clip)
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
+    await page.goto(BASE + "/projects/", wait_until="networkidle")
+    await page.get_by_role("link", name="Add project", exact=True).click()
+    add_project = page.get_by_role("region", name="Add a project", exact=True)
+    suffix = uuid4().hex[:8]
+    project_name = f"Documentation example {suffix}"
+    await add_project.locator("#id_name").fill(project_name)
+    await add_project.get_by_label("Upstream GitHub repository URL").fill(
+        f"https://github.com/example/documentation-{suffix}"
+    )
+    label = "Approved documentation URLs"
+    field = add_project.get_by_label(label)
+    await expect(field).to_be_hidden()
+    await add_project.get_by_text("Advanced settings", exact=True).click()
+    await expect(field).to_have_value("")
+    urls = "https://developer.android.com/reference/android/os/Parcel\nhttps://docs.python.org/3/library/pathlib.html"
+    await field.fill(urls)
+    await add_project.get_by_role("button", name="Create project", exact=True).click()
+    await expect(
+        page.get_by_role("status").filter(has_text="Project created.")
+    ).to_be_visible()
+
+    async def open_editor():
+        await page.get_by_role("link", name=project_name, exact=True).click()
+        await page.get_by_text("Advanced settings", exact=True).click()
+
+    await open_editor()
+    advanced = page.locator("summary").filter(has_text="Advanced settings")
+    field = page.get_by_label(label)
+    await expect(field).to_have_value(urls)
+    await screenshot("approved", advanced)
+
+    await field.fill(
+        "https://hidden-fixture-password@docs.python.org/3/library/pathlib.html"
+    )
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    await expect(
+        page.get_by_role("alert").filter(has_text="Please check your project details.")
+    ).to_be_visible()
+    await expect(field).to_be_visible()
+    await expect(field).to_have_value("Invalid documentation URLs")
+    assert "hidden-fixture-password" not in await page.content()
+    await screenshot("invalid", advanced)
+
+    await field.fill("")
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    await expect(
+        page.get_by_role("status").filter(has_text="Project updated.")
+    ).to_be_visible()
+    await open_editor()
+    await expect(field).to_have_value("")
+    return captures
+
+
 async def capture_diagnostics(page, name, folder):
     captures = []
+
+    async def capture_subscription_details(region_name, filename):
+        region = page.get_by_role("region", name=region_name, exact=True)
+        for message in (
+            "Weekly-only coverage confirmed.",
+            "A 5-hour reading or Codex confirmation of weekly-only coverage is required.",
+            "Weekly-only coverage requires a 0% 5-hour reserve.",
+        ):
+            await expect(region.get_by_text(message, exact=True)).to_be_visible()
+        assert await region.evaluate(
+            "element => element.scrollWidth <= element.clientWidth"
+        )
+        await page.evaluate("window.scrollTo(0, 0)")
+        clip = await region.bounding_box()
+        assert clip is not None
+        path = folder / f"{filename}-{name}.png"
+        await page.screenshot(path=str(path), full_page=True, clip=clip)
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
     for route, heading in [("/system/", "Health"), ("/activity/", "Activity")]:
         await page.goto(BASE + route, wait_until="networkidle")
         await expect(
@@ -809,6 +1151,9 @@ async def capture_diagnostics(page, name, folder):
                 assert worker["x"] == scheduler["x"] and worker["y"] > scheduler["y"]
             else:
                 assert worker["x"] > scheduler["x"] and worker["y"] < scheduler["y"]
+            await capture_subscription_details(
+                "Schedule and processing diagnostics", "subscription-windows"
+            )
         assert await page.evaluate(
             "document.documentElement.scrollWidth <= window.innerWidth"
         )
@@ -817,6 +1162,21 @@ async def capture_diagnostics(page, name, folder):
         captures.append(
             {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
         )
+    await page.goto(BASE + "/", wait_until="networkidle")
+    assert await page.evaluate(
+        "document.documentElement.scrollWidth <= window.innerWidth"
+    )
+    badges = page.get_by_role("region", name="Account capacity").locator(
+        ".dashboard-badge"
+    )
+    assert await badges.evaluate_all(
+        """badges => badges.length >= 3 && badges.every(badge => {
+            const text = document.createRange();
+            text.selectNodeContents(badge);
+            return text.getClientRects().length === 1 && badge.scrollWidth <= badge.clientWidth;
+        })"""
+    )
+    await capture_subscription_details("Account capacity", "subscription-capacity")
     return captures
 
 

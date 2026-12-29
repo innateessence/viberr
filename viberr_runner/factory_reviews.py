@@ -233,9 +233,10 @@ def local_review_evidence(host):
     return evidence
 
 
-def collect_factory_paths(checkout, base_sha, head_sha):
+def collect_factory_changes(checkout, base_sha, head_sha):
     inventory = git(
         [
+            "--no-replace-objects",
             "diff",
             "--no-renames",
             "--name-status",
@@ -254,8 +255,13 @@ def collect_factory_paths(checkout, base_sha, head_sha):
         status not in {"A", "D", "M", "T"} for status in fields[::2]
     ):
         raise FactoryReviewError("Changed-path inventory has an unexpected status.")
+    return list(zip(fields[::2], fields[1::2], strict=True))
+
+
+def collect_factory_paths(checkout, base_sha, head_sha):
+    changes = collect_factory_changes(checkout, base_sha, head_sha)
     try:
-        return changed_paths(fields[1::2])
+        return changed_paths([path for _, path in changes])
     except FactoryRoutingError as exc:
         raise FactoryReviewError(str(exc)) from None
 
@@ -357,8 +363,6 @@ class FactoryReviewLoop:
                 raise FactoryReviewError(
                     "Review findings must use the exact result schema."
                 )
-        if role == "decision":
-            payload_fields = {"verdict", "rationale", "artifact_ids"}
         if payload_fields is not None and set(payload) != payload_fields:
             raise FactoryReviewError("Factory role must use the exact result schema.")
         return document["payload"]
@@ -378,6 +382,10 @@ class FactoryReviewLoop:
                 "Imported factory candidate differs from its builder receipt."
             )
         mapping = data["role_result"]["criteria"]
+        if "retained_fix" in self.host.snapshot and not isinstance(mapping, dict):
+            raise FactoryReviewError(
+                "Retained build attestation requires concrete evidence for every criterion."
+            )
         if not isinstance(mapping, (list, dict)) or any(
             not isinstance(key, str) for key in mapping
         ):
@@ -438,6 +446,10 @@ class FactoryReviewLoop:
         return "continue"
 
     def repair(self, reason, diagnostics):
+        if "retained_fix" in self.host.snapshot:
+            raise FactoryReviewError(
+                "The retained candidate did not pass fresh checks or review."
+            )
         from .factory_recovery import FactoryRecovery
 
         if reason == "checks":
@@ -1107,6 +1119,18 @@ class FactoryReviewLoop:
             )
         self.checked_decision(saved, records)
 
+    def publication_specification(self):
+        from .delivery import DeliveryError
+        from .factory_delivery import specification_criteria, verified_detail
+
+        try:
+            plan = verified_detail(self.host.native["plan"])
+            saved = verified_detail(self.state["artifacts"].get("specification"))
+            specification_criteria(plan, saved, self.host.native["context"]["id"])
+        except DeliveryError as exc:
+            raise FactoryReviewError(str(exc)) from None
+        return saved["document"]["payload"]
+
     def decision(self):
         coverage = coverage_enabled(self.host.snapshot)
         if coverage and self.wait_for_review_operation(decision=True):
@@ -1114,18 +1138,35 @@ class FactoryReviewLoop:
         build, records = self.decision_inputs()
         saved = self.artifact("decision")
         if saved is None:
+            key = self.key("decision")
+            request = self.state["roles"].get(key, {}).get("request")
+            payload = {"build": build, "required_artifacts": records}
+            if (request or {}).get("publication_decision") or (
+                request is None
+                and getattr(self.host, "run", {}).get("item", {}).get("source")
+                == "github"
+                and self.host.snapshot.get("fix_intent") != "private"
+                and "followup" not in self.host.snapshot
+            ):
+                payload["publication_specification"] = deepcopy(
+                    self.publication_specification()
+                )
 
             def before_dispatch():
                 current_review_plan(self.host)
-                if self.decision_inputs() != (build, records):
+                if self.decision_inputs() != (build, records) or (
+                    "publication_specification" in payload
+                    and self.publication_specification()
+                    != payload["publication_specification"]
+                ):
                     raise FactoryReviewError(
                         "Factory decision inputs changed before dispatch."
                     )
 
             saved = self.factory.run_role(
                 "decision",
-                key=self.key("decision"),
-                payload={"build": build, "required_artifacts": records},
+                key=key,
+                payload=payload,
                 source=self.source(),
                 **({"before_dispatch": before_dispatch} if coverage else {}),
             )

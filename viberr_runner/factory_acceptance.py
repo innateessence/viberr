@@ -1765,10 +1765,11 @@ def collect(
             "Frozen acceptance issue content changed.",
         )
         if index == 1:
+            from .triage import has_explicit_prerequisite
+
             require(
-                re.search(
-                    rf"Depends on:\s*#{scenario['tasks'][0]['issue_number']}\b",
-                    issue.get("body", ""),
+                has_explicit_prerequisite(
+                    issue.get("body"), scenario["tasks"][0]["issue_number"]
                 ),
                 "Issue B must declare its actual prerequisite issue.",
             )

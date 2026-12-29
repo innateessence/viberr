@@ -9,7 +9,7 @@ from unittest import TestCase, skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 
-from .client import AmbiguousRequest, ConflictError
+from .client import AmbiguousRequest, ConflictError, NotFoundError
 from .journal import Journal
 from .lifecycle import Lifecycle
 from .native_contract import digest
@@ -22,7 +22,7 @@ if SDK_AVAILABLE:
     from viberr_executor.artifacts import unpack
     from viberr_executor.validation_profile import ValidationProfile
 
-    from .review_contract import REVIEW_PROMPT, review_source
+    from .review_contract import REVIEW_PROMPT, blob_sha, review_source
     from .test_factory_spec_sessions import RoleExecutor
     from .test_review_contract import review_bundle, review_finding
 
@@ -34,8 +34,11 @@ class ReviewQueue:
         self.evidence = {}
         self.finishes = []
         self.source_changed = False
+        self.current_pull = dict(bundle.get("pull", {}))
         self.source_unavailable = False
         self.lose_intent = False
+        self.drop_intent = False
+        self.lose_result = False
         self.lose_finish = False
 
     def request(self, method, path, payload=None, *, query=None):
@@ -63,7 +66,7 @@ class ReviewQueue:
             }
         if path.endswith("/review/source/"):
             if payload["mode"] == "check":
-                if self.source_changed:
+                if self.source_changed or self.current_pull != self.bundle["pull"]:
                     raise ConflictError("Fixture source changed.")
                 if self.source_unavailable:
                     raise AmbiguousRequest("Review source is temporarily unavailable.")
@@ -77,6 +80,9 @@ class ReviewQueue:
             }
         if path.endswith("/artifacts/"):
             identifier = payload["operation_id"]
+            if payload["kind"] == "native_intent" and self.drop_intent:
+                self.drop_intent = False
+                raise AmbiguousRequest("Fixture lost the intent before storage.")
             response = {
                 "evidence": {
                     key: payload[key] for key in ("operation_id", "kind", "data")
@@ -87,9 +93,15 @@ class ReviewQueue:
             if payload["kind"] == "native_intent" and self.lose_intent:
                 self.lose_intent = False
                 raise AmbiguousRequest("Fixture lost the intent response.")
+            if payload["kind"] == "native_agent" and self.lose_result:
+                self.lose_result = False
+                raise AmbiguousRequest("Fixture lost the agent result response.")
             return response
         if method == "GET" and "/operations/" in path:
-            return {"response": self.evidence[path.split("/")[-2]]}
+            response = self.evidence.get(path.split("/")[-2])
+            if response is None:
+                raise NotFoundError("Fixture operation was not committed.")
+            return {"response": response}
         if path.endswith("/finish/"):
             if self.lose_finish:
                 self.lose_finish = False
@@ -173,6 +185,33 @@ class NativeReviewTests(TestCase):
 
     def step(self):
         return NativeLifecycle(self.host, executor=self.executor).step(self.state)
+
+    def review_files(self, count=9):
+        template = self.bundle["files"][0]
+        files = [
+            {**template, "path": f"file-{number:02d}.py"}
+            for number in range(1, count + 1)
+        ]
+        content = "first\nsecond\nnew\n"
+        files[-1].update(
+            status="added",
+            additions=3,
+            deletions=0,
+            blob_sha=blob_sha(content.encode(), 40),
+            patch="@@ -0,0 +1,3 @@\n+first\n+second\n+new",
+            content=content,
+        )
+        self.bundle["files"] = files
+        return files
+
+    def cancel(self):
+        self.state = self.journal.load()
+        self.state["run"]["run"]["cancellation_requested_at"] = datetime.now(
+            UTC
+        ).isoformat()
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(self.queue.finishes[0]["outcome"], "canceled")
+        self.assertNotIn("review_report", self.queue.finishes[0])
 
     def test_review_only_preflight_requires_selected_account_and_read_only_worker(self):
         run = self.state.pop("run")
@@ -272,6 +311,265 @@ class NativeReviewTests(TestCase):
             ],
             ["bundle", "check", "check"],
         )
+
+    def test_nine_file_review_preserves_earlier_and_last_file_findings(self):
+        files = self.review_files()
+        first = review_finding(path=files[0]["path"])
+        last = review_finding(path=files[-1]["path"], line=3)
+        self.report["findings"] = [first]
+        self.assertEqual(self.step(), "wait")
+        self.assertEqual(self.step(), "continue")
+        self.report["findings"] = [last]
+        self.assertEqual(self.step(), "wait")
+        self.assertEqual(self.step(), "continue")
+        self.assertEqual(self.queue.finishes, [])
+        self.assertEqual(self.step(), "reporting_pending")
+
+        self.assertEqual(
+            self.queue.finishes[0]["review_report"], {"findings": [first, last]}
+        )
+        intents = self.queue.artifacts("native_intent")
+        agents = self.queue.artifacts("native_agent")
+        (termination,) = self.queue.artifacts("native_termination")
+        self.assertEqual(len(intents), 2)
+        self.assertEqual(len(agents), 2)
+        self.assertCountEqual(
+            [operation["operation_id"] for operation in termination["operations"]],
+            self.executor.started,
+        )
+        self.assertEqual(
+            [entry["report_digest"] for entry in agents],
+            [digest({"findings": [first]}), digest({"findings": [last]})],
+        )
+        for intent, acknowledged, operation, included in zip(
+            intents, agents, self.executor.started, [files[:8], files[8:]], strict=True
+        ):
+            manifest = self.executor.manifests[operation]
+            archive = self.executor.artifacts[manifest["source_digest"]]
+            self.assertEqual(
+                archive, review_source({"pull": self.bundle["pull"], "files": included})
+            )
+            self.assertEqual(
+                intent["context_digest"], hashlib.sha256(archive).hexdigest()
+            )
+            self.assertEqual(intent["attempt"], 0)
+            self.assertEqual(acknowledged["receipt"]["operation_id"], operation)
+            session = intent["data"]["session"]
+            self.assertEqual(
+                session["account"], intents[0]["data"]["session"]["account"]
+            )
+            self.assertEqual(
+                session["manifest"]["deadline"],
+                intents[0]["data"]["session"]["manifest"]["deadline"],
+            )
+        self.assertEqual(
+            [
+                body["mode"]
+                for _, path, body, _ in self.queue.calls
+                if path.endswith("/review/source/")
+            ],
+            ["bundle", "check", "check", "check"],
+        )
+
+    def test_restart_replays_batch_evidence_and_budget_hold_without_repeating_work(
+        self,
+    ):
+        files = self.review_files()
+        self.assertEqual(self.step(), "wait")
+        self.queue.lose_result = True
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+        self.state = self.journal.load()
+        with patch.object(self.executor, "logs", wraps=self.executor.logs) as logs:
+            self.assertEqual(self.step(), "continue")
+        logs.assert_not_called()
+
+        self.queue.lose_intent = True
+        self.blocked.add("model")
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+        self.state = self.journal.load()
+        self.assertEqual(self.step(), "wait")
+        self.assertEqual(len(self.executor.started), 1)
+        self.assertEqual(self.queue.finishes, [])
+        self.blocked.clear()
+        last = review_finding(path=files[-1]["path"], line=3)
+        self.report["findings"] = [last]
+        self.executor.lose_start = True
+        with self.assertRaises(ReconciliationRequired):
+            self.step()
+        self.state = self.journal.load()
+        self.assertEqual(self.step(), "continue")
+        self.queue.lose_finish = True
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+        self.state = self.journal.load()
+        self.assertEqual(self.step(), "reporting_pending")
+
+        self.assertEqual(len(self.executor.started), 2)
+        self.assertEqual(len(self.executor.manifests), 2)
+        self.assertEqual(len(self.queue.artifacts("native_intent")), 2)
+        self.assertEqual(
+            [entry["report_digest"] for entry in self.queue.artifacts("native_agent")],
+            [digest({"findings": []}), digest({"findings": [last]})],
+        )
+        finishes = [
+            body for _, path, body, _ in self.queue.calls if path.endswith("/finish/")
+        ]
+        self.assertEqual(finishes, [self.queue.finishes[0]] * 2)
+
+    def test_changed_head_between_batches_prevents_second_dispatch(self):
+        self.review_files()
+        self.step()
+        self.step()
+        self.queue.current_pull["head_sha"] = "c" * 40
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(len(self.executor.started), 1)
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertNotIn("review_report", self.queue.finishes[0])
+
+    def test_batch_transition_respects_the_original_implementation_deadline(self):
+        self.review_files()
+        self.step()
+        self.step()
+        deadline = datetime.fromisoformat(
+            self.state["native"]["deadline:implementation_timeout_seconds"]
+        )
+        with patch("viberr_runner.native_lifecycle.utcnow", return_value=deadline):
+            self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(len(self.executor.started), 1)
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertNotIn("review_report", self.queue.finishes[0])
+
+    def test_changed_base_after_complete_batches_withholds_combined_review(self):
+        self.review_files()
+        for _ in range(4):
+            self.step()
+        self.queue.current_pull["base_sha"] = "c" * 40
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(len(self.executor.started), 2)
+        self.assertEqual(len(self.queue.artifacts("native_agent")), 2)
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertNotIn("review_report", self.queue.finishes[0])
+
+    def test_missing_prior_resource_inventory_holds_before_preparing_a_new_batch(self):
+        self.review_files()
+        self.step()
+        self.step()
+        self.state = self.journal.load()
+        inventory = NativeLifecycle(self.host, executor=self.executor).resources.path(
+            self.run_id
+        )
+        inventory.unlink()
+        with self.assertRaisesRegex(
+            ReconciliationRequired, "missing a completed batch resource"
+        ):
+            self.step()
+        self.assertEqual(len(self.executor.started), 1)
+        self.assertEqual(len(self.executor.manifests), 1)
+        self.assertEqual(self.queue.finishes, [])
+
+    def test_paused_final_checkpoint_holds_before_reporting(self):
+        self.review_files()
+        for _ in range(4):
+            self.step()
+        self.blocked.add("periodic")
+        self.assertEqual(self.step(), "wait")
+        self.assertEqual(self.queue.finishes, [])
+        self.state = self.journal.load()
+        self.blocked.clear()
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(self.queue.finishes[0]["review_report"], {"findings": []})
+
+    def test_cross_batch_finding_fails_instead_of_reporting_partial_results(self):
+        files = self.review_files()
+        self.report["findings"] = [review_finding(path=files[0]["path"])]
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(len(self.queue.artifacts("native_agent")), 1)
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertNotIn("review_report", self.queue.finishes[0])
+
+    def test_combined_report_limit_withholds_every_finding(self):
+        files = self.review_files()
+        self.report["findings"] = [
+            review_finding(path=entry["path"]) for entry in files[:6]
+        ]
+        self.step()
+        self.step()
+        self.report["findings"] = [
+            review_finding(path=files[-1]["path"], impact=f"New failure {number}.")
+            for number in range(5)
+        ]
+        self.step()
+        self.step()
+        self.assertEqual(self.step(), "reporting_pending")
+        self.assertEqual(len(self.queue.artifacts("native_agent")), 2)
+        self.assertIn(
+            "combined findings exceed", self.queue.finishes[0]["error_summary"]
+        )
+        self.assertNotIn("review_report", self.queue.finishes[0])
+
+    def test_cancellation_recovers_pending_later_batch_result_without_a_report(self):
+        self.review_files()
+        for _ in range(3):
+            self.step()
+        self.queue.lose_result = True
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+        self.cancel()
+        self.assertEqual(len(self.executor.started), 2)
+        self.assertEqual(len(self.queue.artifacts("native_agent")), 2)
+        (termination,) = self.queue.artifacts("native_termination")
+        self.assertEqual(len(termination["intent_ids"]), 2)
+
+    def test_cancellation_does_not_register_an_absent_batch_intent(self):
+        self.review_files()
+        self.step()
+        self.step()
+        self.queue.drop_intent = True
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+        self.cancel()
+        self.assertEqual(len(self.executor.started), 1)
+        self.assertEqual(len(self.queue.artifacts("native_intent")), 1)
+        (termination,) = self.queue.artifacts("native_termination")
+        self.assertEqual(len(termination["operations"]), 1)
+        self.assertTrue(
+            all(state["state"] == "exited" for state in self.executor.states.values())
+        )
+
+    def test_cancellation_refuses_a_batch_request_with_different_content(self):
+        self.review_files()
+        self.step()
+        self.queue.lose_result = True
+        with self.assertRaises(AmbiguousRequest):
+            self.step()
+
+        saved = self.journal.load()
+        pending = saved["request"]["payload"]
+        for change in (
+            {"claim_token": str(uuid4())},
+            {"data": {**pending["data"], "schema_version": True}},
+        ):
+            with self.subTest(change=change):
+                self.state = deepcopy(saved)
+                self.state["request"]["payload"].update(change)
+                self.state["run"]["run"]["cancellation_requested_at"] = datetime.now(
+                    UTC
+                ).isoformat()
+                before = len(self.queue.calls)
+                with self.assertRaisesRegex(ReconciliationRequired, "journal binding"):
+                    self.step()
+                self.assertFalse(
+                    any(
+                        "/operations/" in path or path.endswith("/artifacts/")
+                        for _, path, _, _ in self.queue.calls[before:]
+                    )
+                )
+        self.assertEqual(len(self.executor.started), 1)
+        self.assertEqual(self.queue.finishes, [])
 
     def test_unproven_review_tool_restrictions_block_a_claim_before_bundle_collection(
         self,

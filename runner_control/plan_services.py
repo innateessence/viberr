@@ -102,7 +102,7 @@ def save_context(
     from .native_services import (
         authorize,
         lock_scope,
-        pin_context_fork,
+        pin_verified_fork,
         validate_context_binding,
     )
 
@@ -124,7 +124,7 @@ def save_context(
         changes.append("resolved_base_branch")
     if latest and latest.inspected_base_commit != base_commit:
         changes.append("base_commit")
-    pin_context_fork(run, document["repository"].get("fork"))
+    pin_verified_fork(run.item.project, document["repository"].get("fork"))
     snapshot = ContextSnapshot.objects.create(
         run=run,
         operation_id=operation_id,

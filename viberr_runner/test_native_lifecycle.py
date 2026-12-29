@@ -26,6 +26,7 @@ from viberr_runner.client import (
 from viberr_runner.controller import Controller
 from viberr_runner.backend_registry import BackendRegistry
 from viberr_runner.gates import (
+    CodexWeeklyOnly,
     GateEvaluator,
     UsageReading,
     UsageWindow,
@@ -314,10 +315,15 @@ class Queue:
 
 
 class SubscriptionGate:
-    def __init__(self, fixture, *, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(
+        self, fixture, *, clock=lambda: datetime.now(timezone.utc), weekly_only=False
+    ):
         from .test_runtime import shared_configuration
 
         self.weekly, self.five_hour = 90, 90
+        self.weekly_only = weekly_only
+        if weekly_only:
+            self.five_hour = None
         self.configuration = deepcopy(CONFIG)
         self.configuration.update(
             schema_version=2, runner_configuration_id=1, credentials=[]
@@ -336,7 +342,7 @@ class SubscriptionGate:
             "id": 1,
             "name": "Fixture budget",
             "weekly_remaining_percent": 40,
-            "five_hour_remaining_percent": 30,
+            "five_hour_remaining_percent": 0 if weekly_only else 30,
         }
         queue = fixture.queue
         queue.configuration = lambda: shared_configuration(deepcopy(self.configuration))
@@ -379,6 +385,7 @@ class SubscriptionGate:
                 )
                 if remaining is not None
             ),
+            CodexWeeklyOnly(binding.key, now) if self.weekly_only else None,
         )
 
 
@@ -601,6 +608,44 @@ class NativeLifecycleTests(unittest.TestCase):
         self.executor.active = None
         self.assertEqual(self.engine().step(self.state), "continue")
         self.assertEqual(self.state["native"]["phase"], "import_candidate")
+        self.assertEqual(self.executor.started, [operation])
+
+    def test_weekly_only_reserve_edit_lets_active_prompt_continue(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self, weekly_only=True)
+        [account] = usage.configuration["accounts"]
+        budget = account["token_budget"]
+        budget["five_hour_remaining_percent"] = 30
+        usage.configuration["revision"] = "nonzero-reserve"
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+        )
+
+        budget["five_hour_remaining_percent"] = 0
+        usage.configuration["revision"] = "zero-reserve"
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        self.occupied_worker(operation)
+        self.executor.pause = Mock()
+
+        budget["five_hour_remaining_percent"] = 30
+        usage.configuration["revision"] = "edited-reserve"
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.executor.pause.assert_not_called()
+        checkpoint = self.state["gates"]["checkpoint"]
+        self.assertEqual(checkpoint["checkpoint"], "periodic")
+        self.assertEqual(checkpoint["reasons"], ["usage_reserve"])
+        self.assertEqual(checkpoint["readings"][0]["status"], "conflict")
+
+        account["budget_conflict"] = True
+        usage.configuration["revision"] = "conflicting-assignment"
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_conflict"]
+        )
         self.assertEqual(self.executor.started, [operation])
 
     def occupied_worker(self, operation):
@@ -1545,6 +1590,404 @@ class StdlibLifecycleTests(unittest.TestCase):
         self.assertEqual(
             [entry["outcome"] for entry in self.queue.finishes], ["fixed_privately"]
         )
+
+    def prepare_private_retention(self):
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["fix_intent"] = "private"
+        snapshot["effective"]["issue_credential_id"] = 2
+        snapshot["credential_references"] = [{"id": 2, "secret_version": 1}]
+        self.queue.private_source_reader = True
+        self.advance("finish_private_fix")
+
+    def assert_confirmed_private_retention(self, submitted):
+        from hashlib import sha256
+
+        from viberr_runner.retained_candidate import (
+            RetainedCandidate,
+            decode_bundle,
+            validate_bundle,
+        )
+
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "fixed_privately")
+        binding = RetainedCandidate(**submitted["binding"])
+        self.assertEqual(binding.workspace_id, self.run_id)
+        self.assertEqual(
+            binding.head_sha, git(["rev-parse", "HEAD"], self.workspace.checkout)
+        )
+        bundle = decode_bundle(submitted["bundle"], submitted["bundle_digest"])
+        self.assertEqual(sha256(bundle).hexdigest(), submitted["bundle_digest"])
+        validate_bundle(bundle, binding)
+        self.state = self.journal.load()
+        self.assertNotIn(submitted["bundle"], json.dumps(self.state))
+        self.assertEqual(
+            self.state["native"]["retention"],
+            {
+                "state": "confirmed",
+                "attempts": 2,
+                "bundle_digest": submitted["bundle_digest"],
+            },
+        )
+        recovered = self.engine()
+        recovered.state = self.state
+        self.assertEqual(recovered.retain_private_candidate(), "confirmed")
+
+    def test_retention_restarts_after_interruption_before_upload(self):
+        self.prepare_private_retention()
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            self.assertEqual(run_id, self.run_id)
+            self.assertTrue(checkpoint())
+            self.assertEqual(self.queue.artifacts[-1]["kind"], PRIVATE_FIX)
+            uploads.append(deepcopy(payload))
+            if len(uploads) == 1:
+                raise KeyboardInterrupt(
+                    "Fixture stopped before sending the first upload."
+                )
+            return {"bundle_digest": payload["bundle_digest"]}
+
+        self.queue.upload_retained_fix = upload
+        with self.assertRaises(KeyboardInterrupt):
+            self.engine().step(self.state)
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["retention"]["state"], "pending")
+        self.assertFalse(self.queue.finishes)
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        first, second = uploads
+        self.assertEqual(first, second)
+        self.assert_confirmed_private_retention(second)
+        self.assertEqual(len(uploads), 2)
+
+    def test_retention_restarts_and_reads_idempotent_receipt_after_commit(self):
+        self.prepare_private_retention()
+        stored = []
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            self.assertEqual(run_id, self.run_id)
+            self.assertTrue(checkpoint())
+            uploads.append(deepcopy(payload))
+            if not stored:
+                stored.append(deepcopy(payload))
+                raise AmbiguousRequest(
+                    "Fixture lost the response after storing the bundle."
+                )
+            self.assertEqual(payload, stored[0])
+            return {"bundle_digest": payload["bundle_digest"]}
+
+        self.queue.upload_retained_fix = upload
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["retention"]["state"], "pending")
+        self.assertNotIn(stored[0]["bundle"], json.dumps(self.state))
+        self.assertFalse(self.queue.finishes)
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assert_confirmed_private_retention(stored[0])
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual(len(stored), 1)
+
+    def test_private_result_finishes_after_invalid_retention_receipts(self):
+        self.prepare_private_retention()
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            uploads.append(deepcopy(payload))
+            return {"bundle_digest": "1" * 64}
+
+        self.queue.upload_retained_fix = upload
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "fixed_privately")
+        self.assertEqual(self.state["native"]["retention"]["state"], "unavailable")
+        self.assertEqual(len(uploads), 3)
+        self.assertTrue(all(payload == uploads[0] for payload in uploads))
+
+    def test_withheld_private_manual_instructions_stop_paused_worker_after_restart(
+        self,
+    ):
+        from viberr_runner.native_contract import digest as native_digest
+        from viberr_runner.recovery import verify_claim_identity
+        from viberr_runner.reference_docs import withheld_catalog_snapshot
+
+        run, item = self.state["run"]["run"], self.state["run"]["item"]
+        run["item_id"] = item["id"] = 41
+        snapshot = run["configuration_snapshot"]
+        snapshot["fix_intent"] = "private"
+        snapshot["effective"].update(
+            issue_credential_id=2,
+            implementation_instructions="Consult https://docs.example.net/fixture-control-token.",
+        )
+        snapshot["credential_references"] = [{"id": 2, "secret_version": 1}]
+        self.queue.private_source_reader = True
+        self.advance("agent")
+        self.assertEqual(self.engine().step(self.state), "running")
+        (operation,) = self.executor.started
+        terminal = deepcopy(self.executor.states[operation])
+        NativeLifecycleTests.occupied_worker(self, operation)
+        self.executor.pause = Mock()
+        self.executor.resume = Mock()
+        self.host.checkpoint = lambda **_: False
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+        self.assertTrue(self.state["native"]["paused"])
+
+        incoming = {
+            **run,
+            "configuration_snapshot": withheld_catalog_snapshot(snapshot),
+            "documentation_catalog_withheld": native_digest(snapshot),
+        }
+        self.state["run"]["run"] = verify_claim_identity(
+            run, incoming, saved_item=item, current_item=item
+        )
+        self.journal.save(self.state)
+        self.state = self.journal.load()
+
+        def stop(identity):
+            self.assertEqual(identity, operation)
+            self.executor.states[identity] = terminal
+            self.executor.active = None
+            return self.executor.status(identity)
+
+        with patch.object(self.executor, "stop", side_effect=stop) as stop_worker:
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        stop_worker.assert_called_once_with(operation)
+        self.executor.resume.assert_not_called()
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertEqual(self.queue.finishes[0]["result_url"], "")
+        self.assertIn(
+            "Frozen project instructions are unavailable",
+            self.queue.finishes[0]["error_summary"],
+        )
+        termination = self.state["native"]["metadata"]["termination"]
+        self.assertTrue(termination["acknowledged"])
+        self.assertEqual(
+            [
+                receipt["operation_id"]
+                for receipt in termination["payload"]["operations"]
+            ],
+            [operation],
+        )
+
+    def test_lost_private_claim_reply_and_instruction_rotation_release_without_worker(
+        self,
+    ):
+        from viberr_runner.native_contract import digest as native_digest
+        from viberr_runner.recovery import RecoveryCoordinator
+        from viberr_runner.reference_docs import withheld_catalog_snapshot
+        from viberr_runner.shared_dispatch import TaskSelection
+
+        owned = self.state.pop("run")
+        run, item = owned["run"], owned["item"]
+        run.update(state="active", runner_id=1, item_id=41)
+        item.update(
+            id=41,
+            status="running",
+            execution_ref=f"runner:{self.run_id}",
+            project={"id": 2},
+        )
+        frozen = run["configuration_snapshot"]
+        account = {
+            "backend": "codex",
+            "credential_id": 1,
+            "credential_version": 2,
+            "model": "gpt-6.1-sol",
+        }
+        selection = TaskSelection(
+            41,
+            2,
+            "native",
+            7,
+            run["configuration_revision"],
+            "c" * 64,
+            "d" * 64,
+            True,
+            None,
+            account,
+        )
+        frozen.update(
+            fix_intent="private",
+            project_id=2,
+            runner_configuration_id=7,
+            revision=selection.profile_revision,
+            turn="ordinary",
+            credential_references=[{"id": 1, "provider": "codex", "secret_version": 2}],
+        )
+        frozen["effective"].update(
+            implementation_credential_id=1,
+            implementation_instructions="Read the retired credential guide.",
+        )
+        self.state.update(
+            runner_id=1, controller_secret="a" * 64, remote_active_run_id=self.run_id
+        )
+        self.state["gates"] = {
+            "attempts": {},
+            "counts": {},
+            "waits": {},
+            "pending_claim": {
+                "run_id": self.run_id,
+                "interval_id": "fixture",
+                "configuration_revision": selection.profile_revision,
+                "accounts": [{"backend": "codex", "credential_id": 1}],
+                "selection": selection.data(),
+            },
+        }
+        self.journal.prepare(
+            self.state,
+            self.run_id,
+            "claim",
+            {"run_id": self.run_id, **selection.claim_data(), "drain": False},
+        )
+        masked = {
+            **run,
+            "configuration_snapshot": withheld_catalog_snapshot(frozen),
+            "documentation_catalog_withheld": native_digest(frozen),
+        }
+        readback = {
+            "run": masked,
+            "item": {key: value for key, value in item.items() if key != "claim_token"},
+        }
+        reconciler = RecoveryCoordinator(
+            self.queue, self.journal, GateEvaluator(self.journal)
+        )
+        self.state = self.journal.load()
+        for changed in (
+            {**masked, "runner_id": 9},
+            {**masked, "documentation_catalog_withheld": "invalid"},
+            {
+                **masked,
+                "configuration_snapshot": {
+                    **masked["configuration_snapshot"],
+                    "runner_configuration_id": 8,
+                },
+            },
+        ):
+            with (
+                self.subTest(changed=changed),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                reconciler.accept_claim(self.state, {**readback, "run": changed})
+        self.assertNotIn("run", self.state)
+        changed_marker = {**masked, "documentation_catalog_withheld": "0" * 64}
+        with (
+            patch.object(
+                self.queue,
+                "request",
+                return_value={"run": changed_marker, "item": item},
+            ),
+            self.assertRaises(ReconciliationRequired),
+        ):
+            reconciler.accept_claim(self.state, readback)
+        self.assertNotIn("run", self.state)
+        self.assertEqual(self.state["gates"]["counts"], {})
+
+        send = self.queue.request
+
+        def request(method, path, payload=None):
+            if path.endswith(f"/{self.run_id}/claim/"):
+                self.assertEqual(method, "POST")
+                return {"run": masked, "item": item}
+            return send(method, path, payload)
+
+        with (
+            patch.object(self.queue, "request", side_effect=request) as recover_claim,
+            patch.object(self.queue, "reconcile", create=True, return_value=readback),
+            patch.object(
+                self.executor,
+                "capabilities",
+                side_effect=AssertionError("Contacted worker"),
+            ),
+            patch.object(
+                self.executor, "prepare", side_effect=AssertionError("Prepared worker")
+            ),
+        ):
+            reconciler.reconcile(self.state)
+            self.assertIsNone(self.state["operation"])
+            self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(
+            sum(
+                call.args[1].endswith("/claim/")
+                for call in recover_claim.call_args_list
+            ),
+            1,
+        )
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
+        self.assertEqual(self.queue.finishes[0]["result_url"], "")
+        self.assertEqual(self.state["gates"]["counts"], {"fixture": 1})
+        finished = {**readback, "run": {**masked, "state": "completed"}}
+        with patch.object(self.queue, "reconcile", create=True, return_value=finished):
+            reconciler.reconcile(self.state)
+        self.assertIsNone(self.state["gates"]["owned_run_id"])
+        self.assertIsNone(self.state["remote_active_run_id"])
+
+    def test_private_agent_acknowledgement_racing_rotation_stays_fenced(self):
+        from viberr_runner.native_contract import digest as native_digest
+        from viberr_runner.reference_docs import withheld_catalog_snapshot
+
+        run, item = self.state["run"]["run"], self.state["run"]["item"]
+        run.update(state="active", item_id=41)
+        item["id"] = 41
+        snapshot = run["configuration_snapshot"]
+        snapshot["fix_intent"] = "private"
+        snapshot["effective"].update(
+            issue_credential_id=2,
+            implementation_instructions="Read the exited state guide.",
+        )
+        snapshot["credential_references"] = [{"id": 2, "secret_version": 1}]
+        self.queue.private_source_reader = True
+        self.advance("agent")
+        self.assertEqual(self.engine().step(self.state), "running")
+        (operation,) = self.executor.started
+        visible = withheld_catalog_snapshot(snapshot)
+        remote = {
+            "run": {
+                **run,
+                "configuration_snapshot": visible,
+                "documentation_catalog_withheld": native_digest(snapshot),
+            },
+            "item": item,
+        }
+        send = self.queue.request
+
+        def acknowledge_during_rotation(method, path, payload=None):
+            response = send(method, path, payload)
+            if (payload or {}).get("kind") == "native_agent":
+                evidence = response["evidence"]
+                return {
+                    "evidence": {
+                        **evidence,
+                        "data": None,
+                        "withheld_digest": native_digest(evidence["data"]),
+                    }
+                }
+            return response
+
+        with (
+            patch.object(
+                self.queue, "request", side_effect=acknowledge_during_rotation
+            ),
+            patch.object(
+                self.queue, "reconcile", create=True, return_value=remote
+            ) as refresh,
+            self.assertRaisesRegex(
+                ReconciliationRequired, "Frozen project instructions became unavailable"
+            ),
+        ):
+            self.engine().step(self.state)
+        refresh.assert_called_once_with(self.run_id)
+        self.state = self.journal.load()
+        self.assertEqual(self.state["run"]["run"]["configuration_snapshot"], visible)
+        self.assertTrue(
+            self.state["native"]["metadata"][f"agent-result:{operation}"][
+                "acknowledged"
+            ]
+        )
+        self.assertNotIn("candidate", self.state["native"])
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(self.executor.started, [operation])
+        self.assertEqual(self.queue.finishes[0]["outcome"], "failed")
 
     def test_missing_checks_in_saved_session_block_delivery(self):
         self.advance("validation")

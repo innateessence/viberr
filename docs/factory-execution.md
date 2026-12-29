@@ -24,6 +24,36 @@ issue claims. When factory mode is off, intake uses the selected implementation
 model and instructions. Run the model-free `compact_worker qualify-roles`
 step after worker boundary qualification on each boot.
 
+When a project approves documentation URLs, qualified intake for an initial
+GitHub issue fix sees the approved list. Intake can select up to three entries
+by number. The trusted runner rechecks approval and anonymously fetches the
+exact HTTPS pages before it records accepted intake or creates a work branch.
+The runner rejects entries containing a known control credential.
+When an essential page lacks approval, intake asks which page to approve.
+Intake uses reference IDs in its result. The runner rejects copies of approved
+URLs in the intake result before saving it.
+If a selected page is unavailable, History identifies the reference number and
+the run stops before implementation. Restore access to that page and queue the
+issue again.
+
+The specification and builder receive the retrieved text as quoted task data.
+Ordinary issue fixes supply it directly to the builder. Page instructions have
+no authority over commands, credentials, network access, package downloads or
+publication. The intake record holds the URL and the SHA-256 digests of the
+response and extracted text. The private runner workspace holds the extracted
+text and protected prompts for replay. The runner verifies text against the
+receipt and checks frozen prompts against their digests. Missing or changed
+private text requires reconciliation before another role starts. The runner
+rejects direct repetition of the approved URL or of a complete page of at least
+128 characters in the structured specification or build result. Reviewers
+still assess source changes and model paraphrases. Progress reports for roles
+that see approved references use fixed status messages. Triage, incoming PR
+review, analysis and PR follow-up skip documentation consultation.
+When a catalog is withheld, the runner can still finish reporting an already
+published PR after confirming its existing delivery and termination records.
+The app may acknowledge an owned record by digest when its contents are withheld.
+The runner checks that digest against the original journaled payload.
+
 Contexts, plans, role outputs, routing records and round decisions are immutable
 and bound to the owning run, selected connections, configuration, specification,
 candidate and protected worker identity. A model's narrative, `passed` boolean or
@@ -54,11 +84,35 @@ model, browser and release qualification each require their own evidence.
 Engineering evidence is bound to the source, image and boot. Live acceptance
 must also verify the selected providers.
 
-Publication uses the tested commit and a fixed PR description. The PR targets the
-upstream repository and an issue fix includes `Fixes #N` for the verified upstream
-issue. When a project has a Fork URL, checkout still reads upstream and the task
-branch is published to the configured fork. The selected publication credential
-must read upstream, push to the fork and be authorized to open an upstream PR.
+Publication describes the accepted scope, the Git delta from the pinned base and
+the named checks that passed for the exact committed candidate. It uses bounded
+scope and verification choices from the existing intake. File paths, issue and
+review prose, commands and logs stay private. The Git summary counts additions,
+updates and removals. A rename contributes one removal and one addition.
+Each Automatic check has its own row with evidence types and any verified JUnit
+counts, including reported skips. Fixed profiles report their configured check
+names. Individual test case counts and skips are unavailable for fixed profiles.
+The description records earlier failed
+validation attempts when present and states whether the pinned base has GitHub
+Actions workflow files. A candidate workflow cannot supply a GitHub Actions pass
+for its own delivery.
+
+The PR links to the verified upstream issue number. `Fixes #N` requires the
+default branch and a current factory decision that explicitly confirms the full
+scope after independent review of the exact candidate against its final
+specification. A passing fixed profile alone provides check-level evidence.
+Remaining verification from intake or the final decision uses `Refs #N` and
+names the needed browser, device, maintainer, external service or external CI
+work. A base refresh carries forward the earlier generation's pending checks.
+Incomplete confirmation from an earlier generation, reported skips, ordinary issue
+fixes, older decisions that lack confirmation and non-default targets also use
+`Refs #N`. Required worker checks and reviews must
+pass before any publication regardless of the remaining human work. Manual tasks
+without issue intake describe the tested change and checks using the same evidence.
+
+When a project has a Fork URL, checkout still reads upstream and the task branch
+is published to the configured fork. The selected publication credential must
+read upstream, push to the fork and be authorized to open an upstream PR.
 Before each push or PR creation, the supervisor checks the owned publication
 intent, current source, competing work, the upstream open PR limit, the repository
 identities and the task branch. If the provider response is lost, it uses the frozen

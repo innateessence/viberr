@@ -10,6 +10,7 @@ from . import native_contract as native
 from .automatic import AutomaticChecksError, validate_automatic_checks
 from .browser_receipts import validate_binding, validate_worker_binding
 from .factory_routing import SURFACES, SURFACE_REVIEWERS, visual_requirements
+from .reference_docs import ReferenceError, validate_selection
 
 MAX_ARTIFACT_BYTES = 256 * 1024
 MAX_DEPTH = 20
@@ -28,6 +29,29 @@ REVIEW_INPUT_FIELDS = {"plan_digest", "inputs_digest", "routing_id", "routing_di
 REVIEWERS = {"reviewer-code", "reviewer-security", "reviewer-ux", "reviewer-ui"}
 AGENT_ROLES = {"intake", "specification", "build", "decision"} | REVIEWERS
 ROLES = AGENT_ROLES | {"checks", "routing", "visual"}
+PUBLICATION_ACTIONS = {"fix", "implement", "update"}
+PUBLICATION_AREAS = {
+    "automation": "automation",
+    "build": "build and dependency setup",
+    "configuration": "configuration",
+    "data": "data handling",
+    "docs": "documentation",
+    "general": "project behavior",
+    "integration": "platform integration",
+    "native-ui": "native interface",
+    "protocol": "protocol handling",
+    "security": "security controls",
+    "tests": "test coverage",
+    "web-ui": "web interface",
+}
+PUBLICATION_VERIFICATION = {
+    "browser": "Verify the affected behavior in the target browser.",
+    "ci": "Verify the change in the required external CI environment.",
+    "device": "Verify the affected behavior on physical hardware.",
+    "external-service": "Verify the affected behavior against the target external service.",
+    "maintainer": "Ask a maintainer to confirm the remaining acceptance criteria.",
+    "other": "Confirm the remaining acceptance criteria with the appropriate verifier.",
+}
 FIELDS = {
     "schema_version",
     "run_id",
@@ -417,9 +441,80 @@ def validate_review_coverage(value, *, plan=None, routing=None, final_execution=
         )
 
 
+def validate_reference_receipts(urls, payload):
+    try:
+        selected = validate_selection(urls, payload.get("required_references", []))
+    except ReferenceError:
+        raise FactoryContractError(
+            "Intake must select up to three distinct approved documentation reference IDs."
+        ) from None
+    receipts = payload.get("documentation")
+    if not selected and "documentation" not in payload:
+        return
+    if (
+        payload.get("verdict") != "accept"
+        or not selected
+        or not isinstance(receipts, list)
+        or len(receipts) != len(selected)
+    ):
+        raise FactoryContractError(
+            "Accepted intake requires every selected documentation receipt."
+        )
+    for url, receipt in zip(selected, receipts, strict=True):
+        if (
+            not isinstance(receipt, dict)
+            or set(receipt) != {"url", "sha256", "text_sha256"}
+            or receipt["url"] != url
+        ):
+            raise FactoryContractError(
+                "Intake documentation receipts must match the approved references."
+            )
+        sha(receipt["sha256"])
+        sha(receipt["text_sha256"])
+
+
+def validate_publication_scope(value):
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"action", "area", "pending_verification"}
+        or not isinstance(value["action"], str)
+        or value["action"] not in PUBLICATION_ACTIONS
+        or not isinstance(value["area"], str)
+        or value["area"] not in PUBLICATION_AREAS
+    ):
+        raise FactoryContractError("Invalid intake publication scope.")
+    validate_pending_verification(value["pending_verification"])
+    return value
+
+
+def validate_pending_verification(value):
+    pending = text_list(value, limit=len(PUBLICATION_VERIFICATION))
+    if (
+        len(set(pending)) != len(pending)
+        or set(pending) - PUBLICATION_VERIFICATION.keys()
+    ):
+        raise FactoryContractError("Invalid pending verification choices.")
+
+
 def validate_payload(role, payload):
     if not isinstance(payload, dict):
         raise FactoryContractError("Factory role payload must be an object.")
+    if role != "intake" and {"required_references", "documentation"} & payload.keys():
+        raise FactoryContractError(
+            "Only intake can select and record documentation references."
+        )
+    if "publication" in payload:
+        if role != "intake" or payload.get("verdict") != "accept":
+            raise FactoryContractError(
+                "Only accepted intake can describe publication scope."
+            )
+        validate_publication_scope(payload["publication"])
+    if "pending_verification" in payload:
+        if role != "decision" or payload.get("verdict") != "ready":
+            raise FactoryContractError(
+                "Only a ready decision can report remaining verification."
+            )
+        validate_pending_verification(payload["pending_verification"])
     if role == "intake":
         if payload.get("verdict") not in {"accept", "needs_info", "reject"}:
             raise FactoryContractError("Unknown intake verdict.")
@@ -438,6 +533,12 @@ def validate_payload(role, payload):
         ):
             raise FactoryContractError(
                 "Automatic checks questions require a needs-information verdict."
+            )
+        if payload["verdict"] != "accept" and (
+            payload.get("required_references", []) != [] or "documentation" in payload
+        ):
+            raise FactoryContractError(
+                "Only accepted intake can select documentation references."
             )
     elif role == "specification":
         criteria(payload.get("criteria"))
@@ -528,6 +629,12 @@ def validate_payload(role, payload):
         if "review_coverage" in payload:
             validate_review_coverage(payload["review_coverage"])
     elif role == "decision":
+        if set(payload) - {"pending_verification"} != {
+            "verdict",
+            "rationale",
+            "artifact_ids",
+        }:
+            raise FactoryContractError("Decision must use the exact result schema.")
         if payload.get("verdict") not in {"ready", "unresolved"}:
             raise FactoryContractError("Unknown readiness decision.")
         text(payload.get("rationale"))

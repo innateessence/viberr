@@ -1,6 +1,7 @@
 """Private review authorization, protected evidence and terminal replay."""
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
@@ -16,8 +17,14 @@ from viberr_executor.validation_profile import ValidationProfile
 from viberr_runner import native_contract as contract
 from viberr_runner.native_cli import NativeCLIAdapter
 from viberr_runner.native_sessions import NativeSession
-from viberr_runner.review_contract import REVIEW_PROMPT
+from viberr_runner.review_contract import (
+    REVIEW_PROMPT,
+    incoming_batches,
+    review_lines,
+    review_source,
+)
 from viberr_runner.test_factory_spec_sessions import RoleExecutor
+from viberr_runner.test_review_contract import review_bundle, review_finding
 from work_queue.github import GitHubAPIError
 from work_queue.test_review_queue import pull, reconcile
 
@@ -174,6 +181,154 @@ class ReviewEvidenceTests(ReviewClaimFixture, TestCase):
             "review_report": self.report,
         }
         return self.post("runner_finish", **{**request, **changes})
+
+    def batch_sessions(self):
+        bundle = review_bundle()
+        file = bundle["files"][0]
+        bundle["files"] = [{**file, "path": f"src/file-{i:02}.py"} for i in range(9)]
+        archives = [review_source(batch) for batch in incoming_batches(bundle)]
+        entry = self.run.evidence.get(kind="review_input")
+        entry.payload.update(
+            source_digest=digest(review_source(bundle)),
+            lines=review_lines(bundle, allow_batches=True),
+            batches=[
+                {"number": number, "digest": digest(source)}
+                for number, source in enumerate(archives, 1)
+            ],
+        )
+        entry.save(update_fields=["payload"])
+        return [
+            (
+                source,
+                replace(
+                    self.session,
+                    manifest={
+                        **self.session.manifest,
+                        "source_digest": digest(source),
+                        "operation_id": str(uuid4()),
+                    },
+                ),
+                str(uuid4()),
+            )
+            for source in archives
+        ]
+
+    def use_batch(self, batch):
+        self.source, self.session, self.intent_id = batch
+        self.intent = contract.agent_intent(
+            context_id=str(self.run.pk),
+            context_digest=digest(self.source),
+            policy_digest=self.run.configuration_snapshot["policy_digest"],
+            attempt=0,
+            session=self.session,
+        )
+
+    def test_batch_dispatch_rejects_gaps_duplicate_results_and_operation_reuse(self):
+        first, second = self.batch_sessions()
+        self.use_batch(second)
+        self.assertEqual(self.artifact("native_intent", self.intent).status_code, 409)
+        self.use_batch(first)
+        self.start()
+        self.use_batch(second)
+        self.assertEqual(self.artifact("native_intent", self.intent).status_code, 409)
+        self.use_batch(first)
+        agent, first_end = self.write_receipts(report={"findings": []})
+        self.assertEqual(agent.status_code, 200, agent.content)
+        duplicate, _ = self.write_receipts(report={"findings": []})
+        self.assertEqual(duplicate.status_code, 409)
+        self.use_batch(second)
+        reused = deepcopy(self.intent)
+        reused["data"]["session"]["manifest"]["operation_id"] = first[1].manifest[
+            "operation_id"
+        ]
+        self.assertEqual(self.artifact("native_intent", reused).status_code, 409)
+        self.start()
+        self.assertEqual(
+            self.artifact("native_termination", first_end).status_code, 409
+        )
+        self.assertEqual(self.run.evidence.filter(kind="native_intent").count(), 2)
+        self.assertEqual(self.run.evidence.filter(kind="native_agent").count(), 1)
+
+    def test_partial_termination_cannot_finish_an_incomplete_review(self):
+        first, _ = self.batch_sessions()
+        self.use_batch(first)
+        self.start()
+        agent, termination = self.write_receipts(report={"findings": []})
+        self.assertEqual(agent.status_code, 200, agent.content)
+        self.assertEqual(
+            self.artifact("native_termination", termination).status_code, 200
+        )
+        self.assertEqual(self.finish(review_report={"findings": []}).status_code, 409)
+        self.assertFalse(self.run.evidence.filter(kind="review_report").exists())
+
+    def test_combined_review_cannot_truncate_batches_to_meet_the_global_limit(self):
+        first, second = self.batch_sessions()
+        first_finding = review_finding(path="src/file-00.py")
+        last_finding = review_finding(path="src/file-08.py")
+        first_findings = [first_finding] * 10
+        self.use_batch(first)
+        self.start()
+        agent, first_end = self.write_receipts(report={"findings": first_findings})
+        self.assertEqual(agent.status_code, 200, agent.content)
+        self.use_batch(second)
+        self.start()
+        agent, second_end = self.write_receipts(report={"findings": [last_finding]})
+        self.assertEqual(agent.status_code, 200, agent.content)
+        termination = {
+            **first_end,
+            "intent_ids": first_end["intent_ids"] + second_end["intent_ids"],
+            "operations": first_end["operations"] + second_end["operations"],
+        }
+        modified = deepcopy(termination)
+        modified["operations"][1]["receipt_digest"] = "a" * 64
+        self.assertEqual(self.artifact("native_termination", modified).status_code, 409)
+        modified = deepcopy(termination)
+        modified["operations"][1]["execution_identity"]["worker_boot"] = str(uuid4())
+        self.assertEqual(self.artifact("native_termination", modified).status_code, 409)
+        response = self.artifact("native_termination", termination)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            self.finish(
+                review_report={"findings": first_findings + [last_finding]}
+            ).status_code,
+            400,
+        )
+        for findings in (
+            first_findings,
+            [last_finding],
+            first_findings[:-1] + [last_finding],
+        ):
+            with self.subTest(findings=len(findings)):
+                self.assertEqual(
+                    self.finish(review_report={"findings": findings}).status_code, 409
+                )
+        self.assertFalse(self.run.evidence.filter(kind="review_report").exists())
+
+    def test_review_finish_requires_findings_in_pinned_batch_order(self):
+        first, second = self.batch_sessions()
+        first_finding = review_finding(path="src/file-00.py")
+        last_finding = review_finding(path="src/file-08.py")
+        self.use_batch(first)
+        self.start()
+        agent, first_end = self.write_receipts(report={"findings": [first_finding]})
+        self.assertEqual(agent.status_code, 200, agent.content)
+        self.use_batch(second)
+        self.start()
+        agent, second_end = self.write_receipts(report={"findings": [last_finding]})
+        self.assertEqual(agent.status_code, 200, agent.content)
+        termination = {
+            **first_end,
+            "intent_ids": first_end["intent_ids"] + second_end["intent_ids"],
+            "operations": first_end["operations"] + second_end["operations"],
+        }
+        response = self.artifact("native_termination", termination)
+        self.assertEqual(response.status_code, 200, response.content)
+        reversed_report = {"findings": [last_finding, first_finding]}
+        self.assertEqual(self.finish(review_report=reversed_report).status_code, 409)
+        self.assertFalse(self.run.evidence.filter(kind="review_report").exists())
+        report = {"findings": [first_finding, last_finding]}
+        self.assertEqual(self.finish(review_report=report).status_code, 200)
+        self.assertEqual(self.run.evidence.get(kind="review_report").payload, report)
 
     def test_report_and_terminal_receipt_replay_survive_retention(self):
         self.start()

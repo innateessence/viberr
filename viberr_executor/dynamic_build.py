@@ -2,6 +2,7 @@
 
 import re
 
+from .build_outputs import BuildOutputError, parse_build_outputs
 from .build_plan import PACKAGE_HOSTS, package_host, parse_build_plan
 from .contracts import Profile, Rejected, canonical, digest, identifier, sha256
 
@@ -29,7 +30,12 @@ def profiles(image, limits):
 
 
 def context_document(
-    plan, worker_binding, setup_operation_id=None, *, native_binding=None
+    plan,
+    worker_binding,
+    setup_operation_id=None,
+    *,
+    native_binding=None,
+    build_outputs=None,
 ):
     result = {
         "schema_version": 1,
@@ -39,6 +45,21 @@ def context_document(
     }
     if setup_operation_id is not None:
         result["setup_operation_id"] = identifier(setup_operation_id)
+    if build_outputs is not None:
+        try:
+            selected = parse_build_outputs(build_outputs)
+        except BuildOutputError as exc:
+            raise Rejected(str(exc)) from None
+        if selected:
+            if (
+                setup_operation_id is None
+                or not isinstance(plan, dict)
+                or plan.get("schema_version") != 2
+            ):
+                raise Rejected(
+                    "Build downloads require independent Automatic validation."
+                )
+            result["build_outputs"] = list(selected)
     if native_binding is not None:
         if (
             not isinstance(plan, dict)
@@ -66,7 +87,11 @@ def check_context(document, profile, worker_binding):
         document
     ) != canonical(
         context_document(
-            plan, worker_binding, setup, native_binding=document.get("native_binding")
+            plan,
+            worker_binding,
+            setup,
+            native_binding=document.get("native_binding"),
+            build_outputs=document.get("build_outputs"),
         )
     ):
         raise Rejected(

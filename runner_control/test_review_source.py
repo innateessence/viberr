@@ -20,7 +20,7 @@ from work_queue.services import (
 from work_queue.test_review_queue import pull
 from work_queue.test_review_sync import raw_pull
 
-from .review_source import SOURCE_CHANGED, verify_review_source
+from .review_source import SOURCE_CHANGED, SOURCE_TOO_BIG, verify_review_source
 from .services import RunConflict
 from .test_review_claims import ReviewClaimFixture
 
@@ -334,6 +334,42 @@ class ReviewSourceTests(ReviewClaimFixture, TestCase):
                 response = self.request_source()
                 self.assertEqual(response.status_code, 200, response.content)
                 self.assertFalse(response.json()["eligible"])
+                self.assertFalse(self.run.evidence.exists())
+
+    def test_over_limit_and_missing_or_binary_last_patch_are_explicitly_incomplete(
+        self,
+    ):
+        self.pull["changed_files"] = 33
+        self.read.side_effect = [(self.pull, {})]
+        self.assertEqual(
+            self.request_source().json(), {"eligible": False, "reason": SOURCE_TOO_BIG}
+        )
+        self.read.assert_called_once()
+        self.assertFalse(self.run.evidence.exists())
+
+        file = self.bundle["files"][0]
+        self.bundle["files"] = [
+            {**file, "path": f"src/file-{i:02}.py"} for i in range(9)
+        ]
+        self.pull.update(changed_files=9, additions=9, deletions=9)
+        for last_patch in (None, "Binary files differ"):
+            with self.subTest(patch=last_patch):
+                comparison = review_comparison_response(self.bundle)
+                comparison["files"][-1]["patch"] = last_patch
+                diff = "".join(
+                    review_raw_diff(file) for file in self.bundle["files"][:-1]
+                )
+                if last_patch:
+                    last = self.bundle["files"][-1]["path"]
+                    diff += f"diff --git a/{last} b/{last}\nBinary files differ\n"
+                self.read.side_effect = [(self.pull, {}), (comparison, {}), (diff, {})]
+                response = self.request_source()
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertFalse(response.json()["eligible"])
+                self.assertIn(
+                    "incomplete" if last_patch else "text patch",
+                    response.json()["reason"],
+                )
                 self.assertFalse(self.run.evidence.exists())
 
     def test_deleted_source_uses_one_merge_base_read_for_its_left_anchor(self):

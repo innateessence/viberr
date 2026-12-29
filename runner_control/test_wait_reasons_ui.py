@@ -173,6 +173,69 @@ class WaitReasonsUITests(TestCase):
         self.assertEqual(pending.runner_wait_reason, "")
         self.assertContains(queue, "See runner waits in Health")
 
+        account.token_budget = TokenBudget.objects.create(
+            name="Review reserve", five_hour_remaining_percent=15
+        )
+        account.save(update_fields=["token_budget"])
+        [profile] = shared_configuration(self.runner)["profiles"]
+        selected = next(
+            row for row in profile["accounts"] if row["credential_id"] == account.pk
+        )
+        checked = timezone.now()
+        incompatible = {
+            "backend": "codex",
+            "credential_id": account.pk,
+            "token_budget": selected["token_budget"],
+            "status": "conflict",
+            "window_capability": "weekly_only",
+            "windows": [
+                {
+                    "window_id": "weekly",
+                    "unit": "percent",
+                    "status": "ready",
+                    "remaining_percent": 64,
+                    "observed_at": checked.isoformat(),
+                    "reset_at": (checked + timedelta(days=2)).isoformat(),
+                }
+            ],
+        }
+        self.report(
+            ["usage_reserve"],
+            schema_version=2,
+            readings=[incompatible],
+            checked=checked,
+        )
+        queue = self.queue()
+        rows = {item.pk: item for item in queue.context["items"]}
+        self.assertEqual(
+            rows[review.pk].runner_wait_reason,
+            "Weekly-only coverage requires a 0% 5-hour reserve.",
+        )
+        self.assertEqual(rows[self.item.pk].runner_wait_reason, "")
+        self.assertEqual(rows[pending.pk].runner_wait_reason, "")
+
+        assignment_conflict = {
+            "backend": "codex",
+            "credential_id": self.settings.implementation_credential_id,
+            "token_budget": None,
+            "status": "conflict",
+            "windows": [],
+        }
+        self.report(
+            ["usage_conflict", "usage_reserve"],
+            schema_version=2,
+            readings=[incompatible, assignment_conflict],
+        )
+        rows = {item.pk: item for item in self.queue().context["items"]}
+        self.assertEqual(
+            rows[review.pk].runner_wait_reason,
+            "Weekly-only coverage requires a 0% 5-hour reserve.",
+        )
+        self.assertEqual(
+            rows[self.item.pk].runner_wait_reason,
+            "Choose a token budget in Connections to resolve the subscription’s policy conflict.",
+        )
+
         alternate = RunnerSettings.objects.create(
             name="Alternate profile",
             identity=self.runner,

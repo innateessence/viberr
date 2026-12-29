@@ -4,6 +4,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.test import TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 
 from credentials.models import Credential
@@ -13,6 +14,7 @@ from viberr_executor.artifacts import pack
 from viberr_runner import native_contract as contract
 from viberr_runner.automatic import baseline_digest
 from viberr_runner.delivery import DeliveryReadUnavailable
+from viberr_runner.private_fix import OUTCOME
 from work_queue.models import MergeEvidence, QueueItem
 from work_queue.services import claim_next, enqueue_item, import_issue
 from work_queue.test_selection import source_issue
@@ -20,12 +22,15 @@ from work_queue.test_selection import source_issue
 from .factory_models import FactoryArtifact
 from .factory_native import bind_automatic_intake
 from .followup_services import original_automatic_checks
-from .models import Run
+from .models import RetainedFix, Run
 from .publication_observations import claim_observation, finish_observation, observe_run
 from .publication_services import outstanding_pull_numbers
+from .retained_fixes import replay_snapshot
+from .retained_selection import retained_checks_digest
 from .recovery_services import request_cancellation
+from .retention import acknowledge, purge_candidates, purge_run
 from .secrets import secret_document
-from .services import RunConflict, claim_run, finish_run
+from .services import RunConflict, claim_run, finish_run, recover_claim
 from .settings_models import RunnerSchedule, RunnerSettings
 from .test_support import approve_test_project, claim_hints
 from .test_factory_delivery import Provider, PublicationObservationMixin
@@ -87,6 +92,43 @@ class FollowupTests(PublicationObservationMixin, TestCase):
             error_summary="Required checks did not pass.",
         )
 
+    def mark_retained_request(self):
+        original = Run.objects.create(
+            item=self.item,
+            runner=self.runner,
+            state=Run.State.COMPLETED,
+            result_status=QueueItem.Status.SUCCEEDED,
+            native_outcome=OUTCOME,
+        )
+        return RetainedFix.objects.create(
+            original=original, request_id=uuid4(), binding={}, bundle_digest="a" * 64
+        )
+
+    def test_only_the_delivered_replay_unblocks_feedback_and_later_feedback(self):
+        request = self.mark_retained_request()
+        self.observe_events(self.event)
+        self.assertFalse(self.item.followup)
+        self.assertEqual(self.claim_followup().state, Run.State.EMPTY)
+        request.replay = self.run
+        request.save(update_fields=["replay"])
+        self.make_due()
+        self.observe_events(self.event)
+        self.assertEqual(self.item.followup["run_id"], str(self.run.pk))
+        updated_pull = self.complete_followup_push()
+        self.provider = Provider(self.workspace, updated_pull)
+        self.prepare_provider(self.provider)
+        second_event = {**self.event, "id": 256}
+        self.observe_events(second_event)
+        second = self.claim_followup()
+        self.assertEqual(second.item_id, self.item.pk)
+        self.assertEqual(
+            second.configuration_snapshot["followup"]["run_id"], str(self.run.pk)
+        )
+        self.assertEqual(
+            second.configuration_snapshot["followup"]["event"], second_event
+        )
+        self.assertNotIn("retained_fix", second.configuration_snapshot)
+
     def context_document(self, **kwargs):
         document = super().context_document(**kwargs)
         followup = self.run.configuration_snapshot.get("followup")
@@ -122,8 +164,9 @@ class FollowupTests(PublicationObservationMixin, TestCase):
     def test_automatic_followup_uses_verified_original_intake_and_blocks_a_dropped_check(
         self,
     ):
-        self.observe_events(self.event)
-        followup = self.item.followup
+        request = self.mark_retained_request()
+        request.replay = self.run
+        request.save(update_fields=["replay"])
         self.run.configuration_snapshot["execution_policy"][
             "validation_profile"
         ] = ValidationChecks.AUTOMATIC
@@ -142,6 +185,15 @@ class FollowupTests(PublicationObservationMixin, TestCase):
                 for suite in ("api", "watch")
             ],
         }
+        binding = replay_snapshot(request)
+        self.run.configuration_snapshot["retained_fix"] = binding
+        self.run.configuration_snapshot["retained_checks_digest"] = (
+            retained_checks_digest(self.run.pk, binding, proposal)
+        )
+        self.run.save(update_fields=["configuration_snapshot"])
+        Project.objects.filter(pk=self.project.pk).update(
+            validation_profile=ValidationChecks.AUTOMATIC
+        )
         intake = {"verdict": "accept", "automatic_checks": proposal}
         document = {"payload": intake}
         FactoryArtifact.objects.create(
@@ -165,6 +217,8 @@ class FollowupTests(PublicationObservationMixin, TestCase):
                 return_value=validation,
             ),
         ):
+            self.observe_events(self.event)
+            followup = self.item.followup
             pin = original_automatic_checks(self.item, self.run, followup)
             self.assertEqual(
                 pin,
@@ -174,12 +228,10 @@ class FollowupTests(PublicationObservationMixin, TestCase):
                     "proposal": proposal,
                 },
             )
-            current = Run(
-                configuration_snapshot={
-                    **self.run.configuration_snapshot,
-                    "followup": followup,
-                    "automatic_followup_baseline": pin,
-                }
+            current = self.claim_followup()
+            self.assertEqual(current.item_id, self.item.pk)
+            self.assertEqual(
+                current.configuration_snapshot["automatic_followup_baseline"], pin
             )
             self.assertEqual(
                 bind_automatic_intake(current, self.context, intake), proposal
@@ -202,6 +254,35 @@ class FollowupTests(PublicationObservationMixin, TestCase):
                 ),
             ):
                 original_automatic_checks(self.item, self.run, followup)
+
+        history = reverse("runner_plan_detail", args=[current.pk])
+        response = self.client.get(history)
+        self.assertContains(response, pin["digest"])
+        self.assertNotContains(response, "build.plan")
+        recovered = recover_claim(runner=self.runner, run_id=current.pk)
+        self.assertEqual(
+            recovered.configuration_snapshot["automatic_followup_baseline"], pin
+        )
+        future = timezone.now() + timedelta(days=366)
+        with self.assertRaisesMessage(RunConflict, "Active or unacknowledged"):
+            purge_run(current.pk, future)
+        completed = self.finish_failed_followup(current)
+        with self.assertRaisesMessage(RunConflict, "Active or unacknowledged"):
+            purge_run(completed.pk, future)
+        acknowledge(
+            self.runner, completed.pk, current.item.claim_token, completed.finish_digest
+        )
+        self.assertIn(
+            completed.pk,
+            purge_candidates(self.runner, future).values_list("pk", flat=True),
+        )
+        purge_run(completed.pk, future)
+        completed.refresh_from_db()
+        self.assertEqual(
+            completed.configuration_snapshot["automatic_followup_baseline"],
+            {"run_id": str(self.run.pk), "digest": pin["digest"]},
+        )
+        self.assertNotContains(self.client.get(history), "build.plan")
 
     def test_withdrawn_feedback_restores_terminal_status_and_cancels_active_work(self):
         self.observe_events(self.event)
@@ -362,6 +443,10 @@ class FollowupTests(PublicationObservationMixin, TestCase):
     def test_late_competing_pull_blocks_followup_repository_grant_with_own_pull_exempt(
         self,
     ):
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
         self.issue_source()
         Project.objects.filter(pk=self.project.pk).update(
             enabled_at=timezone.now() - timedelta(days=1)
@@ -384,6 +469,8 @@ class FollowupTests(PublicationObservationMixin, TestCase):
         Run.objects.filter(pk=self.run.pk).update(source_snapshot=source)
         self.observe_events(self.event)
         repair = self.claim_followup()
+        self.assertEqual(repair.item.source, QueueItem.Source.GITHUB)
+        self.assertNotIn("documentation_urls", repair.configuration_snapshot)
         grant = {
             "scope": "run",
             "run_id": str(repair.pk),
