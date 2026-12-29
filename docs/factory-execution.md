@@ -84,11 +84,35 @@ model, browser and release qualification each require their own evidence.
 Engineering evidence is bound to the source, image and boot. Live acceptance
 must also verify the selected providers.
 
-Publication uses the tested commit and a fixed PR description. The PR targets the
-upstream repository and an issue fix includes `Fixes #N` for the verified upstream
-issue. When a project has a Fork URL, checkout still reads upstream and the task
-branch is published to the configured fork. The selected publication credential
-must read upstream, push to the fork and be authorized to open an upstream PR.
+Publication describes the accepted scope, the Git delta from the pinned base and
+the named checks that passed for the exact committed candidate. It uses bounded
+scope and verification choices from the existing intake. File paths, issue and
+review prose, commands and logs stay private. The Git summary counts additions,
+updates and removals. A rename contributes one removal and one addition.
+Each Automatic check has its own row with evidence types and any verified JUnit
+counts, including reported skips. Fixed profiles report their configured check
+names. Individual test case counts and skips are unavailable for fixed profiles.
+The description records earlier failed
+validation attempts when present and states whether the pinned base has GitHub
+Actions workflow files. A candidate workflow cannot supply a GitHub Actions pass
+for its own delivery.
+
+The PR links to the verified upstream issue number. `Fixes #N` requires the
+default branch and a current factory decision that explicitly confirms the full
+scope after independent review of the exact candidate against its final
+specification. A passing fixed profile alone provides check-level evidence.
+Remaining verification from intake or the final decision uses `Refs #N` and
+names the needed browser, device, maintainer, external service or external CI
+work. A base refresh carries forward the earlier generation's pending checks.
+Incomplete confirmation from an earlier generation, reported skips, ordinary issue
+fixes, older decisions that lack confirmation and non-default targets also use
+`Refs #N`. Required worker checks and reviews must
+pass before any publication regardless of the remaining human work. Manual tasks
+without issue intake describe the tested change and checks using the same evidence.
+
+When a project has a Fork URL, checkout still reads upstream and the task branch
+is published to the configured fork. The selected publication credential must
+read upstream, push to the fork and be authorized to open an upstream PR.
 Before each push or PR creation, the supervisor checks the owned publication
 intent, current source, competing work, the upstream open PR limit, the repository
 identities and the task branch. If the provider response is lost, it uses the frozen

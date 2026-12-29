@@ -99,6 +99,8 @@ class FactoryLifecycle:
             )
         if self.host.followup:
             return self.host.automatic_followup_checks()
+        if "retained_fix" in self.host.snapshot:
+            return self.host.native["retained_requirements"]["automatic_checks"]
         if "automatic_baseline" in self.state:
             return self.state["automatic_baseline"]
         binding = cache_binding(
@@ -344,6 +346,13 @@ class FactoryLifecycle:
         from .review_batches import REVIEW_COVERAGE_VERSION
 
         source = source or self.source()
+        retained = "retained_fix" in self.host.snapshot
+        if retained:
+            from .retained_candidate import require_restored_candidate
+
+            require_restored_candidate(
+                self.host.workspace(), self.host.retained_candidate, source=source
+            )
         if review_stage is None:
             self.recovery()
         automatic = automatic_project(self.host.snapshot)
@@ -390,6 +399,7 @@ class FactoryLifecycle:
             and self.host.factory_enabled
             and self.host.snapshot.get("factory_review_evidence_version") == 2
             and not self.host.followup
+            and not retained
             and not self.host.native["context"]["document"].get("factory_generation")
         )
         bind_review_inputs = review_stage is not None or before_dispatch is not None
@@ -409,6 +419,7 @@ class FactoryLifecycle:
                 stable_inputs=bind_review_inputs,
                 documentation_urls=urls,
                 references=references,
+                retained_replay=retained,
             )
 
         frozen_prompt = make_prompt() if bind_review_inputs else None
@@ -433,6 +444,12 @@ class FactoryLifecycle:
                 "round": self.state["round"],
                 "browser_capture": deepcopy((payload or {}).get("browser_capture")),
                 "native_capture": deepcopy((payload or {}).get("native_capture")),
+                **(
+                    {"publication_decision": True}
+                    if role == "decision"
+                    and "publication_specification" in (payload or {})
+                    else {}
+                ),
                 "specification_id": self.host.native.get("plan", {}).get("id"),
                 "specification_digest": self.host.native.get("plan", {}).get(
                     "digest", ""
@@ -457,7 +474,9 @@ class FactoryLifecycle:
         visual_digest = expected_visual_inputs(
             role, visual["document"]["payload"] if visual is not None else None
         )
-        if request["source_digest"] != source.digest:
+        if request["source_digest"] != source.digest or (
+            retained and request["source_commit"] != source.commit_sha
+        ):
             raise ReconciliationRequired(
                 "Factory role source changed while its original operation was pending."
             )
@@ -590,7 +609,7 @@ class FactoryLifecycle:
             def before_start():
                 if not self.recovery().before_dispatch(
                     request["operation_id"],
-                    start_issue_branch=role == "build",
+                    start_issue_branch=role == "build" and not retained,
                     verify_input=before_dispatch,
                 ):
                     return False
@@ -639,6 +658,14 @@ class FactoryLifecycle:
         payload = outcome["role_result"]
         if role == "intake" and "documentation" in payload:
             raise NativeSessionError("Only the runner records documentation receipts.")
+        if (
+            role == "decision"
+            and "pending_verification" in payload
+            and not request.get("publication_decision")
+        ):
+            raise NativeSessionError(
+                "Decision was not dispatched with the publication verification criteria."
+            )
         reject_reference_echo(payload, references, catalog=urls)
         try:
             if review_stage is not None:
@@ -647,6 +674,10 @@ class FactoryLifecycle:
                 validate_payload(role, payload)
         except FactoryContractError as exc:
             raise NativeSessionError(str(exc)) from None
+        if retained and outcome["source"] != original:
+            raise NativeSessionError(
+                "Retained publication cannot change the restored candidate."
+            )
         if role != "build" and outcome["source"] != original:
             raise NativeSessionError("Read-only factory role changed candidate source.")
         result = agent_result(
@@ -660,6 +691,13 @@ class FactoryLifecycle:
                 else {}
             ),
         )
+        if retained and (
+            result["receipt"]["source_digest"] != source.digest
+            or result["receipt"]["export_digest"] != source.digest
+        ):
+            raise NativeSessionError(
+                "Retained publication receipt differs from the restored candidate."
+            )
         data["result_id"] = self.host.artifact(
             "native_agent", result, "factory-result:" + request["operation_id"]
         )
@@ -672,6 +710,14 @@ class FactoryLifecycle:
                 payload = dict(payload)
                 proposed = payload.pop("automatic_checks", None)
                 if payload["verdict"] == "accept":
+                    if (
+                        retained
+                        and proposed is not None
+                        and proposed != automatic_baseline
+                    ):
+                        raise NativeSessionError(
+                            "Retained publication cannot change the original Automatic checks."
+                        )
                     baseline = (
                         automatic_baseline
                         if automatic_baseline is not None
@@ -683,7 +729,7 @@ class FactoryLifecycle:
                         )
                     payload["automatic_checks"] = (
                         baseline
-                        if self.host.followup
+                        if self.host.followup or retained
                         else freeze_automatic_checks(baseline, source)
                     )
             validate_issue_intake(

@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -10,9 +11,12 @@ from struct import unpack_from
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 from zlib import decompress
 
@@ -32,6 +36,8 @@ from .automatic_evidence import (
 from .automatic_task import AUTOMATIC_ARGV
 from .build_plan import BuildPlanError, Evidence, parse_build_plan
 from .contracts import Rejected, canonical, digest
+from .dynamic_build import VALIDATION_ARGV, context_document
+from .slot_build_outputs import BuildOutputStore
 from .slot_processes import task_states
 from .worker import NATIVE_RENDER_UID, kill_task_group, task_pids, terminate_children
 
@@ -443,6 +449,8 @@ class AutomaticSubprocessTests(unittest.TestCase):
         after=(),
         tool=None,
         interrupt="",
+        inspect_capture=None,
+        extra_evidence=(),
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -465,6 +473,7 @@ class AutomaticSubprocessTests(unittest.TestCase):
             for path in (validation, source, *source.rglob("*")):
                 os.chown(path, 1000, 1000)
             raw = raw_plan()
+            raw["checks"][0]["evidence"].extend(extra_evidence)
             if preplanted:
                 raw["checks"][0]["evidence"][0]["path"] = "source/fresh.xml"
             if argv:
@@ -536,10 +545,69 @@ class AutomaticSubprocessTests(unittest.TestCase):
                 ).returncode
             capture = private / NATIVE_ARTIFACT
             self.captured_png = capture.read_bytes() if capture.is_file() else None
-            return (
-                status,
-                json.loads(receipt.read_bytes()) if receipt.is_file() else None,
+            report = json.loads(receipt.read_bytes()) if receipt.is_file() else None
+            if inspect_capture is not None:
+                inspect_capture(root, raw, report)
+            return status, report
+
+    def test_task_uid_generates_unsigned_jar_for_private_capture(self):
+        from .compact_worker import CompactWorkerRuntime
+
+        selected = "scratch/output.jar"
+        binding = "b" * 64
+        run_id, operation_id = str(uuid4()), str(uuid4())
+
+        def inspect_capture(root, raw, report):
+            store = BuildOutputStore(root / "private" / "outputs")
+            context = context_document(
+                raw, binding, str(uuid4()), build_outputs=[selected]
             )
+            profile = SimpleNamespace(argv=VALIDATION_ARGV)
+            runtime = SimpleNamespace(
+                context=lambda _record: context,
+                cancel=threading.Event(),
+                scratch=root,
+                build_output_store=store,
+            )
+            record = {
+                "execution_identity": {"binding_digest": binding},
+                "manifest": {
+                    "deadline": (
+                        datetime.now(timezone.utc) + timedelta(seconds=30)
+                    ).isoformat(),
+                    "run_id": run_id,
+                },
+            }
+            CompactWorkerRuntime.stage_build_outputs(
+                runtime, operation_id, profile, record, report
+            )
+            staged = root / "validation" / selected
+            content = staged.read_bytes()
+            staged.unlink()
+            evidence = report["checks"][0]["evidence"][1]
+            self.assertEqual(evidence["sha256"], digest(content))
+            self.assertEqual(
+                store.read(run_id, operation_id, evidence, 0, 4096), content
+            )
+
+        status, report = self.execute(
+            SAFE_TEST
+            + """
+    def test_produce_package(self):
+        import os
+        from pathlib import Path
+        from zipfile import ZIP_DEFLATED, ZipFile
+
+        self.assertEqual(os.getuid(), 1000)
+        output = Path(os.environ["VIBERR_BUILD_DIR"]) / "output.jar"
+        with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\\n")
+            archive.writestr("payload.txt", "unsigned fixture")
+""",
+            inspect_capture=inspect_capture,
+            extra_evidence=({"kind": "file", "path": selected, "prefix": "504b0304"},),
+        )
+        self.assertEqual(status, 0, report)
 
     def test_task_uid_generates_fresh_evidence_for_root_receipt(self):
         status, report = self.execute(

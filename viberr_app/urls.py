@@ -16,6 +16,7 @@ Including another URLconf
 
 from django.contrib import admin
 from django.urls import include, path
+from runner_control.build_output_api import download
 from .health import health
 
 urlpatterns = [
@@ -27,4 +28,9 @@ urlpatterns = [
     path("", include("work_queue.urls")),
     path("", include("runner_control.plan_urls")),
     path("api/v1/runner/", include("runner_control.urls")),
+    path(
+        "api/v1/operator/runs/<uuid:run_id>/build-outputs/<uuid:output_id>/",
+        download,
+        name="runner_build_output_download",
+    ),
 ]

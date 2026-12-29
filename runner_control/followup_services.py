@@ -290,8 +290,17 @@ def matches_fork(project, expected):
 
 
 def repair_allowance(item, previous, workspace, owner_id, configuration):
+    from .retained_selection import requested_fixes
+
     project = item.project
     original = original_delivery(item, previous)
+    if (
+        requested_fixes()
+        .filter(original__item_id=item.pk)
+        .exclude(replay_id=original.pk)
+        .exists()
+    ):
+        raise RunConflict("Follow-up requires the verified retained fix publication.")
     old = original.configuration_snapshot
     source = original.source_snapshot
     policy = ExecutionPolicy.from_data(configuration["execution_policy"])

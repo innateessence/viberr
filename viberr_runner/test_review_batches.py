@@ -17,6 +17,7 @@ from .processes import current_execution
 from .review_batches import (
     MAX_REVIEW_BATCH_BYTES,
     ReviewBatchError,
+    ordered_batch_digests,
     plan_review,
     review_plan_summary,
     validate_review_manifest,
@@ -50,6 +51,23 @@ class ReviewBatchTests(unittest.TestCase):
         self.git("add", "-A", "--")
         self.git("commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD").decode().strip()
+
+    def test_ordered_batch_coverage_rejects_gaps_and_duplicate_digests(self):
+        first = {"number": 1, "digest": "a" * 64}
+        second = {"number": 2, "digest": "b" * 64}
+        self.assertEqual(ordered_batch_digests([first, second]), ["a" * 64, "b" * 64])
+        for malformed in (
+            [],
+            [second],
+            [second, first],
+            [first, {**second, "number": 3}],
+            [first, {**second, "digest": first["digest"]}],
+        ):
+            with self.subTest(batches=malformed):
+                with self.assertRaisesRegex(
+                    ReviewBatchError, "coverage is missing or invalid"
+                ):
+                    ordered_batch_digests(malformed)
 
     def test_expired_execution_budget_blocks_git_before_launch(self):
         checkpoint = Mock(return_value=True)

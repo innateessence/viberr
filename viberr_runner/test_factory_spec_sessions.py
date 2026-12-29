@@ -2,6 +2,7 @@
 
 import importlib.util
 from copy import deepcopy
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 from viberr_runner.factory_roles import BASE_ROLES, freeze_context, retain_criteria
 from viberr_runner.client import APIError, AmbiguousRequest
+from viberr_runner.delivery import DeliveryError
 from viberr_runner.native_delivery import NativeDelivery
 from viberr_runner.native_contract import (
     NativeContractError,
@@ -18,11 +20,18 @@ from viberr_runner.native_contract import (
     validate_factory_paths,
     workspace_record,
 )
-from viberr_runner.native_lifecycle import NativeLifecycle
+from viberr_runner.native_lifecycle import NativeFailure, NativeLifecycle
 from viberr_runner.native_sessions import NativeSessionError
-from viberr_runner.native_workspace import save_artifact
+from viberr_runner.native_validation import CandidateSource
+from viberr_runner.native_workspace import candidate_commit_message, save_artifact
 from viberr_runner.recovery import ReconciliationRequired
 from viberr_runner.reference_docs import ReferenceError, withheld_catalog_snapshot
+from viberr_runner.retained_candidate import (
+    RetainedCandidate,
+    capture_candidate,
+    encode_bundle,
+)
+from viberr_runner.review_batches import REVIEW_COVERAGE_VERSION
 from viberr_runner.workspaces import git
 
 from . import test_native_lifecycle as native_fixture
@@ -287,6 +296,8 @@ class RoleExecutor(native_fixture.Executor):
 
 class AutomaticRoleExecutor(RoleExecutor):
     omit_verification_input = False
+    add_workflow = False
+    skipped_tests = 0
 
     def start(self, identity):
         if self.states[identity]["state"] != "not-started":
@@ -306,6 +317,11 @@ class AutomaticRoleExecutor(RoleExecutor):
             )
             if self.omit_verification_input and not repaired:
                 del files["build.plan"]
+            if self.add_workflow:
+                files[".github/workflows/opaque-value-@external.yml"] = (
+                    0o644,
+                    b"name: Fixture\n",
+                )
             output = pack(files)
             self.outputs[identity] = output
             self.states[identity]["result"]["artifact"] = result_manifest(
@@ -342,12 +358,12 @@ class AutomaticRoleExecutor(RoleExecutor):
                     log_bytes=len(logs), log_digest=hashlib.sha256(logs).hexdigest()
                 )
             else:
-                for check in checks:
+                for index, check in enumerate(checks):
                     check["evidence"][0].update(
                         sha256="e" * 64,
                         bytes=173,
-                        tests=1,
-                        skipped=0,
+                        tests=index + 1,
+                        skipped=self.skipped_tests if index == 0 else 0,
                         failures=0,
                         errors=0,
                     )
@@ -463,6 +479,258 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.addCleanup(clients.stop)
         return github, transport
 
+    def retained_replay(self):
+        self.automated_issue(factory=True)
+        original = replace(
+            self.workspace, workspace_id=str(uuid4()), directory=self.root / "original"
+        )
+        original.directory.mkdir()
+        git(
+            [
+                "clone",
+                "--no-hardlinks",
+                str(self.workspace.checkout),
+                str(original.checkout),
+            ],
+            local=True,
+        )
+        (original.checkout / "answer.py").write_text("answer = 42\n")
+        git(["add", "answer.py"], original.checkout)
+        git(
+            [
+                "-c",
+                "user.name=viberr",
+                "-c",
+                "user.email=runner@localhost",
+                "commit",
+                "-m",
+                candidate_commit_message(original, str(uuid4())),
+            ],
+            original.checkout,
+        )
+        source = CandidateSource.from_git(
+            original.checkout, git(["rev-parse", "HEAD"], original.checkout)
+        )
+        binding = RetainedCandidate(
+            original.workspace_id,
+            original.base_revision,
+            git(["rev-parse", "HEAD^{tree}"], self.workspace.checkout),
+            source.commit_sha,
+            source.tree_sha,
+            source.digest,
+        )
+        bundle = capture_candidate(original, binding)
+        digest_value = hashlib.sha256(bundle).hexdigest()
+        encoded = encode_bundle(bundle)
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["factory_review_coverage_version"] = REVIEW_COVERAGE_VERSION
+        snapshot["factory_review_evidence_version"] = 2
+        snapshot["retained_fix"] = {
+            "schema_version": 1,
+            "original_run_id": binding.workspace_id,
+            "request_id": str(uuid4()),
+            "bundle_digest": digest_value,
+            "binding": asdict(binding),
+        }
+        criteria = [entry["description"] for entry in CRITERIA]
+        request = self.queue.request
+
+        def queue(method, path, payload=None, *, query=None):
+            run_path = f"/api/v1/runner/runs/{self.run_id}/"
+            if method == "GET" and (
+                path == run_path or path.startswith(run_path + "plans/")
+            ):
+                plan = self.state["native"]["plan"]
+                return {"run": {"plan_reference": plan["id"]}, "plan": plan}
+            if method == "GET" and "/factory/artifacts/" in path:
+                rows = [
+                    {
+                        **entry,
+                        **{
+                            key: entry["document"][key]
+                            for key in (
+                                "role",
+                                "round",
+                                "context_id",
+                                "specification_id",
+                            )
+                        },
+                    }
+                    for entry in self.queue.factory_artifacts
+                ]
+                if query is not None:
+                    return {"artifacts": rows, "has_more": False}
+                return {
+                    "artifact": next(
+                        row for row in rows if row["id"] == path.split("/")[-2]
+                    )
+                }
+            response = request(method, path, payload)
+            if path.endswith("/source/refresh/"):
+                response["retained_requirements"] = {
+                    "acceptance_criteria": criteria,
+                    "automatic_checks": None,
+                }
+            return response
+
+        def read_retained(run_id, claim_token, *, checkpoint):
+            self.assertEqual(run_id, self.run_id)
+            self.assertEqual(claim_token, self.state["run"]["item"]["claim_token"])
+            self.assertTrue(checkpoint())
+            return {"bundle_digest": digest_value, "bundle": encoded}
+
+        self.queue.request = queue
+        self.queue.read_retained_fix = read_retained
+        base = patch(
+            "viberr_runner.native_github.NativeGitHub.base_sha",
+            return_value=binding.base_sha,
+        )
+        self.addCleanup(base.stop)
+        base_query = base.start()
+        self.executor.results["build"] = {
+            "summary": "The retained answer already implements the criteria.",
+            "criteria": {entry["id"]: "Verified answer.py." for entry in CRITERIA},
+        }
+        self.executor.results["reviewer-code"] = {
+            "verdict": "pass",
+            "findings": [],
+            "coverage": [entry["id"] for entry in CRITERIA],
+        }
+        return binding, encoded, base_query
+
+    def test_retained_replay_publishes_exact_candidate_after_fresh_checks_and_review(
+        self,
+    ):
+        binding, encoded, _ = self.retained_replay()
+        github, transport = self.publication_provider()
+        self.advance(
+            lambda: self.state["native"].get("factory", {}).get("stage") == "build"
+        )
+        self.executor.lose_start = True
+        with self.assertRaises(ReconciliationRequired):
+            self.step()
+        self.state = self.journal.load()
+        self.advance(lambda: self.state["native"]["factory"]["stage"] == "review")
+        self.advance(lambda: self.state["native"]["factory"]["stage"] == "decision")
+        artifacts = self.state["native"]["factory"]["artifacts"]
+        self.executor.results["decision"] = {
+            "verdict": "ready",
+            "rationale": "Every criterion passed fresh review and verification.",
+            "artifact_ids": [
+                artifacts[key]["id"]
+                for key in ("checks:1", "routing:1", "reviewer-code:1")
+            ],
+            "pending_verification": [],
+        }
+        self.advance(lambda: self.state["native"]["phase"] == "delivery")
+        transport.lose_push = True
+        with self.assertRaisesRegex(ReconciliationRequired, "Push outcome"):
+            self.step()
+        self.state = self.journal.load()
+        self.assertEqual(self.step(), "continue")
+        github.lose_create = True
+        with self.assertRaisesRegex(ReconciliationRequired, "PR creation outcome"):
+            self.step()
+        self.state = self.journal.load()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "delivered")
+        self.assertEqual((transport.pushes, github.creates), (1, 1))
+        self.assertEqual(transport.remote, binding.head_sha)
+        self.assertEqual(
+            git(["rev-parse", "HEAD"], self.workspace.checkout), binding.head_sha
+        )
+        self.assertEqual(self.task_branch(), "")
+        self.assertEqual(self.started_profiles().count("factory-build"), 1)
+        self.assertEqual(self.started_profiles().count("factory-reviewer-code"), 1)
+        self.assertEqual(
+            self.state["native"]["candidate"]["source_digest"], binding.source_digest
+        )
+        self.assertEqual(
+            self.state["native"]["validation"]["session"]["source_digest"],
+            binding.source_digest,
+        )
+        self.assertEqual(
+            self.state["native"]["context"]["document"]["repository"]["base_tree_sha"],
+            binding.base_tree_sha,
+        )
+        self.assertIn(
+            "The complete candidate is already present", self.started_prompt(2)
+        )
+        self.assertNotIn(encoded, json.dumps(self.journal.load()))
+        self.assertNotIn(encoded, self.started_prompt(2))
+
+    def test_retained_replay_never_records_a_changed_builder_export(self):
+        binding, _, _ = self.retained_replay()
+        self.advance(
+            lambda: self.state["native"].get("factory", {}).get("stage") == "build"
+        )
+        self.executor.mutate_source = True
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertIn(
+            "change the restored candidate", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertFalse(
+            any(row["kind"] == "native_workspace" for row in self.queue.artifacts)
+        )
+        self.assertEqual(
+            git(["rev-parse", "HEAD"], self.workspace.checkout), binding.head_sha
+        )
+        self.assertEqual(self.started_profiles().count("factory-build"), 1)
+
+    def test_retained_replay_stops_before_restore_if_base_has_changed(self):
+        binding, _, base = self.retained_replay()
+        base.return_value = "1" * 40
+        with patch.object(
+            self.queue,
+            "read_retained_fix",
+            side_effect=AssertionError("Read retained data"),
+        ):
+            self.step()
+        self.assertIn(
+            "Publication base changed", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertEqual(
+            git(["rev-parse", "HEAD"], self.workspace.checkout), binding.base_sha
+        )
+        self.assertEqual(self.executor.started, [])
+
+    def test_retained_replay_failed_checks_cannot_start_a_repair(self):
+        self.retained_replay()
+        self.executor.validation_failures = 1
+        self.advance(lambda: self.state["native"]["phase"] == "validation")
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertIn(
+            "did not pass fresh checks", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertEqual(self.state["native"]["attempt"], 0)
+        self.assertEqual(self.started_profiles().count("factory-build"), 1)
+        self.assertNotIn("factory-reviewer-code", self.started_profiles())
+
+    def test_retained_replay_stops_before_restore_without_upstream_push_access(self):
+        self.retained_replay()
+        with (
+            patch(
+                "viberr_runner.native_github.NativeGitHub.repository",
+                side_effect=DeliveryError(
+                    "The selected account lacks verified repository push access."
+                ),
+            ) as repository,
+            patch.object(
+                self.queue,
+                "read_retained_fix",
+                side_effect=AssertionError("Read retained data"),
+            ),
+        ):
+            self.step()
+        repository.assert_called_once_with(
+            repository_id=17, require_available=True, require_push=True
+        )
+        self.assertIn(
+            "lacks verified repository push access",
+            self.queue.finishes[-1]["error_summary"],
+        )
+        self.assertEqual(self.executor.started, [])
+
     def test_accepted_issue_yields_one_tested_linked_pr_after_lost_create_and_restart(
         self,
     ):
@@ -470,6 +738,16 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.queue.source.update(
             title="Tag @example-team and close #99",
             issue_url="https://elsewhere.example/other/issues/7",
+        )
+        self.executor.results["intake"].update(
+            scope="Improve answer behavior. @injected-team Fixes #123 opaque-token-394df5be",
+            publication={"action": "fix", "area": "data", "pending_verification": []},
+        )
+        self.executor.results["intake"]["criteria"].append(
+            {
+                "id": "physical-device",
+                "description": "Confirm the result on a physical device.",
+            }
         )
         github, transport = self.publication_provider()
         native_fixture.NativeLifecycleTests.advance(self, "delivery")
@@ -492,6 +770,15 @@ class FactorySpecSessionTests(unittest.TestCase):
             "viberr <runner@localhost>",
         )
         self.assertEqual(self.step(), "continue")
+        engine = self.engine()
+        engine.state = self.state
+        delivery = NativeDelivery(engine)
+        _, release_body = delivery.pull_contents(
+            {**candidate, "base_branch": "release"}, *delivery.verify()
+        )
+        self.assertEqual(release_body.splitlines()[0], "Refs #42")
+        self.assertIn("Verify the change reaches the default branch", release_body)
+        self.assertNotIn("https://", release_body)
         github.lose_create = True
         with self.assertRaises(ReconciliationRequired):
             self.step()
@@ -511,15 +798,32 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertEqual(pull["repository_id"], 17)
         self.assertEqual(pull["head_sha"], candidate["commit_sha"])
         self.assertEqual(pull["base"], "main")
-        self.assertEqual(github.contents["title"], "Resolve issue 42")
-        self.assertEqual(github.contents["body"].splitlines()[0], "Fixes #42")
+        self.assertEqual(github.contents["title"], "Fix data handling (#42)")
+        body = github.contents["body"]
+        self.assertEqual(body.splitlines()[0], "Refs #42")
+        self.assertNotIn("Fixes #", body)
         self.assertIn(
-            f"passed {len(validation['checks'])} checks", github.contents["body"]
+            "Confirm that the change satisfies the complete issue scope.", body
         )
-        self.assertIn(publication["publication_id"], github.contents["body"])
-        self.assertNotIn("#99", github.contents["body"])
-        self.assertNotIn("@example-team", github.contents["body"])
-        self.assertNotIn("elsewhere.example", github.contents["body"])
+        self.assertIn("Updated 1 Python source file.", body)
+        self.assertNotIn("Fix data handling.", body)
+        self.assertIn("Passed Black formatting, Ruff lint, mypy type checking", body)
+        self.assertIn("Django tests, runner tests, Git acceptance tests.", body)
+        self.assertIn("Test case counts and skips are unavailable.", body)
+        self.assertEqual(
+            body.count(f"<!-- viberr-publication:{publication['publication_id']} -->"),
+            1,
+        )
+        for value in (
+            "#99",
+            "#123",
+            "@example-team",
+            "@injected-team",
+            "elsewhere.example",
+            "opaque-token",
+            "answer.py",
+        ):
+            self.assertNotIn(value, body)
         self.assertEqual(len(self.queue.finishes), 1)
         self.assertEqual(self.queue.finishes[0]["result_url"], pull["url"])
         self.assertEqual(self.queue.finishes[0]["outcome"], "delivered")
@@ -1488,6 +1792,65 @@ class FactorySpecSessionTests(unittest.TestCase):
             "criteria": [entry["id"] for entry in CRITERIA],
         }
 
+    def test_running_automatic_setup_can_refresh_source_after_restart(self):
+        self.prepare_automatic_first_build(factory=True)
+        self.advance(lambda: self.state["native"].get("validation", {}).get("session"))
+        session = self.state["native"]["validation"]["session"]
+        setup, verification = [
+            entry["manifest"]["operation_id"] for entry in session["operations"]
+        ]
+        self.assertIn(setup, self.executor.started)
+        self.assertNotIn(verification, self.executor.started)
+        native_fixture.NativeLifecycleTests.occupied_worker(self, setup)
+        self.state["native"]["source_checked_at"] = 0
+        self.journal.save(self.state)
+        self.state = self.journal.load()
+        started = list(self.executor.started)
+
+        self.assertEqual(self.step(), "running")
+        self.assertGreater(self.state["native"]["source_checked_at"], 0)
+        self.assertEqual(self.executor.started, started)
+
+        engine = self.engine()
+        engine.state = self.state
+        qualified = self.executor.capabilities()
+        for options in ({"force_source": True}, {"publication_intent": str(uuid4())}):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(NativeFailure, "capacity blocks validation"),
+            ):
+                engine.checkpoint(**options)
+        with self.assertRaisesRegex(ReconciliationRequired, "before resume"):
+            engine.require_runtime(qualified, resuming=True)
+        engine.native["paused"] = True
+        with self.assertRaisesRegex(NativeFailure, "capacity blocks validation"):
+            engine.require_runtime(qualified, supervising=True)
+        engine.native.pop("paused")
+        for fields in (
+            {"active_operation_id": verification},
+            {"active_operation_id": str(uuid4())},
+            {"qualified": False},
+            {"fenced": True},
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(NativeFailure, "capacity blocks validation"),
+            ):
+                engine.require_runtime({**qualified, **fields}, supervising=True)
+        with self.assertRaisesRegex(
+            ReconciliationRequired, "different worker instance, boot"
+        ):
+            engine.require_runtime(
+                {**qualified, "worker_boot": str(uuid4())}, supervising=True
+            )
+
+        resources = engine.resources.load(self.run_id)
+        resources["operations"][setup]["manifest"]["source_digest"] = "f" * 64
+        engine.resources.save(resources)
+        with self.assertRaisesRegex(NativeFailure, "capacity blocks validation"):
+            engine.require_runtime(qualified, supervising=True)
+        self.assertEqual(self.executor.started, started)
+
     def assert_automatic_first_build_feedback(self, *, factory):
         self.prepare_automatic_first_build(factory=factory)
 
@@ -1563,6 +1926,91 @@ class FactorySpecSessionTests(unittest.TestCase):
 
     def test_ordinary_first_build_uses_check_feedback_then_verifies_independently(self):
         self.assert_automatic_first_build_feedback(factory=False)
+
+    def test_automatic_bootstrap_describes_pending_external_work_and_verified_checks(
+        self,
+    ):
+        self.prepare_automatic_first_build(factory=False)
+        self.executor.add_workflow = True
+        self.executor.skipped_tests = 2
+        checks = self.executor.results["intake"]["automatic_checks"]["checks"]
+        checks.append(
+            {
+                **checks[0],
+                "argv": ["${TOOLS}/bin/test-runner", "--second-suite"],
+                "evidence": [{"kind": "junit", "path": "scratch/results-second.xml"}],
+            }
+        )
+        self.executor.results["intake"]["publication"] = {
+            "action": "implement",
+            "area": "protocol",
+            "pending_verification": ["device", "external-service"],
+        }
+        github, transport = self.publication_provider()
+        native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        native = self.state["native"]
+        saved = native["validation"]
+        name = f"validation-result:{saved['session']['attempt_id']}"
+        record = native["metadata"][name]
+        engine = self.engine()
+        engine.state = self.state
+        with (
+            patch.dict(record["payload"], purpose="builder"),
+            self.assertRaisesRegex(DeliveryError, "complete independent validation"),
+        ):
+            NativeDelivery(engine).step()
+        self.assertEqual(transport.pushes, 0)
+        self.assertEqual(github.creates, 0)
+        self.assertEqual(self.step(), "continue")
+        intake = native["factory"]["artifacts"]["intake"]
+        document = deepcopy(intake["document"])
+        document["payload"]["publication"]["pending_verification"] = []
+        with patch.dict(intake, document=document, digest=digest(document)):
+            _, stale_body = NativeDelivery(engine).pull_contents(
+                native["candidate"]["workspace"], record["payload"]
+            )
+        self.assertIn(
+            "Confirm that the change satisfies the complete issue scope.", stale_body
+        )
+        self.assertNotIn("Fixes #", stale_body)
+        starts = list(self.executor.started)
+        self.assertEqual(self.step(), "continue")
+        self.assertEqual(self.executor.started, starts)
+        self.assertEqual(github.contents["title"], "Implement protocol handling (#42)")
+        body = github.contents["body"]
+        self.assertEqual(body.splitlines()[0], "Refs #42")
+        self.assertNotIn("Fixes #", body)
+        self.assertIn(
+            "Check 1 passed with JUnit test suite. JUnit reported 1 test execution, 0 failures, 0 errors and 2 skipped",
+            body,
+        )
+        self.assertIn(
+            "Check 2 passed with JUnit test suite. JUnit reported 2 test executions, 0 failures, 0 errors and 0 skipped",
+            body,
+        )
+        self.assertIn(
+            "1 earlier validation attempt failed before this candidate passed", body
+        )
+        self.assertIn("The pinned base has no GitHub Actions workflow.", body)
+        self.assertIn("The candidate changes workflow configuration.", body)
+        self.assertIn("No GitHub Actions result was verified.", body)
+        self.assertIn(
+            "Confirm whether the skipped tests cover any required behavior.", body
+        )
+        self.assertIn("Verify the affected behavior on physical hardware.", body)
+        self.assertIn(
+            "Verify the affected behavior against the target external service.", body
+        )
+        for value in (
+            "@external",
+            "opaque-value",
+            ".github/",
+            "test-runner",
+            "--second-suite",
+            "results-second.xml",
+            "First-build fixture",
+        ):
+            self.assertNotIn(value, body)
 
     def test_factory_first_build_uses_check_feedback_then_verifies_independently(self):
         self.assert_automatic_first_build_feedback(factory=True)
@@ -2009,11 +2457,35 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertEqual(self.executor.started, [])
 
     def test_saved_prompt_is_reused_after_a_lost_prepare_response(self):
+        from viberr_runner.factory_roles import prompt
+
+        def legacy_prompt(*args, **kwargs):
+            text, _, input_digest = prompt(*args, **kwargs)
+            schema_prefix = "Required result schema: "
+            blocks = []
+            for block in text.split("\n\n"):
+                if block.startswith(
+                    "For accepted intake, select the publication action"
+                ):
+                    continue
+                if block.startswith(schema_prefix):
+                    schema = json.loads(block.removeprefix(schema_prefix))
+                    del schema["publication"]
+                    block = schema_prefix + json.dumps(schema, ensure_ascii=False)
+                blocks.append(block)
+            legacy = "\n\n".join(blocks)
+            return legacy, hashlib.sha256(legacy.encode()).hexdigest(), input_digest
+
         self.step()
         self.executor.lose_prepare = True
-        with self.assertRaises(ReconciliationRequired):
+        with (
+            patch("viberr_runner.factory_lifecycle.prompt", side_effect=legacy_prompt),
+            self.assertRaises(ReconciliationRequired),
+        ):
             self.step()
+        self.state = self.journal.load()
         frozen = self.state["native"]["factory"]["roles"]["intake"]["request"]["prompt"]
+        self.assertNotIn("pending_verification", frozen)
         self.state["run"]["run"]["configuration_snapshot"]["effective"]["factory"][
             "roles"
         ]["intake"]["instructions"] = "Changed after the crash."

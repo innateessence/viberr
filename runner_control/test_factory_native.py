@@ -31,6 +31,7 @@ from work_queue.services import enqueue_item, import_issue, refresh_issue_for_la
 from work_queue.tasks import import_auto_issues
 from work_queue.test_fixtures import assess_issue
 from work_queue.test_selection import source_issue
+from work_queue.trial_scope import TRIAL_SCOPE_CONFLICT
 
 from . import test_native_protocol as native_fixture
 from . import test_factory_artifacts as artifact_fixture
@@ -1500,6 +1501,41 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         self.assertEqual(response.status_code, 400, response.content)
         self.assertIn("#14", str(response.json()))
         self.assertFalse(self.run.evidence.filter(kind="native_delivery").exists())
+
+    def test_changed_trial_scope_fences_publication_but_retains_reconciliation(self):
+        with override_settings(VIBERR_TRIAL_SCOPE="123:1001,1002"):
+            payload = self.validated_publication_request()
+            grant = {
+                "scope": "run",
+                "purpose": "repository",
+                "run_id": str(self.run.pk),
+                "claim_token": str(self.claim),
+            }
+            url = reverse("runner_selected_secret")
+            response = self.client.post(url, grant, content_type="application/json")
+            self.assertEqual(response.status_code, 200, response.content)
+        for scope in ("", "123:1001,1003"):
+            with (
+                self.subTest(scope=scope),
+                override_settings(VIBERR_TRIAL_SCOPE=scope),
+                patch("work_queue.github.repository_metadata") as read,
+            ):
+                response = self.post("runner_refresh_source", payload)
+                self.assertEqual(response.status_code, 409, response.content)
+                self.assertEqual(response.json(), {"error": TRIAL_SCOPE_CONFLICT})
+                read.assert_not_called()
+                response = self.client.post(url, grant, content_type="application/json")
+                self.assertEqual(response.status_code, 409, response.content)
+                self.assertEqual(response.json(), {"error": TRIAL_SCOPE_CONFLICT})
+                response = self.client.post(
+                    url,
+                    {**grant, "scope": "reconciliation"},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertEqual(
+                    response.json()["access_mode"], "reconciliation-read-only"
+                )
 
     def test_publication_reads_an_issue_held_during_open_pull_pagination(self):
         payload = self.validated_publication_request()

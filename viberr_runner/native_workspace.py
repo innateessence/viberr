@@ -231,6 +231,7 @@ def verify_candidate_history(workspace, base, commit):
     entries = (
         git(
             [
+                "--no-replace-objects",
                 "log",
                 "--max-count=4",
                 "--format=%an%n%ae%n%cn%n%ce%n%B%x00",
