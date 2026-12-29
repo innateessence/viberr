@@ -75,7 +75,7 @@
 </fieldset>
 <fieldset class="settings-group project-access" aria-describedby="github-writes-hint">
   <legend>GitHub writes</legend>
-  <p class="field-hint" id="github-writes-hint">Contribute requires a separate choice for each workflow. Disabling a workflow or leaving Contribute revokes its write permission. Earlier private results stay private.</p>
+  <p class="field-hint" id="github-writes-hint">In Contribute, choose and confirm each GitHub write you want to allow for this project. Disabling a workflow or leaving Contribute revokes its write permission. Earlier private results stay private.</p>
   {% include "projects/_field.html" with field=form.publish_prs publication_workflow="fix_issues" %}
   {% include "projects/_field.html" with field=form.publish_reviews publication_workflow="review_prs" %}
   {% include "projects/_field.html" with field=form.file_issues publication_workflow="analyze_project" %}

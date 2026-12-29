@@ -12,7 +12,7 @@ from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from credentials.models import RunnerPreflightGrant
+from credentials.models import APISettings, RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
 from projects.models import Project
 from viberr_executor.artifacts import pack, result_manifest
@@ -819,7 +819,7 @@ class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
         self.github.set_secret(self.source_read.get_secret()["secret"])
         self.github.save()
         with self.assertRaisesMessage(
-            ValidationError, "separate GitHub publication connection"
+            ValidationError, "duplicates another saved read credential"
         ):
             self.grant(scope="reconciliation")
 
@@ -864,6 +864,72 @@ class ForkAuthorizationTests(NativeProtocolMixin, TestCase):
             RunConflict, "invalid schedule or execution policy"
         ):
             self.grant(scope="reconciliation")
+
+
+@override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
+class SharedGitHubForkTests(NativeProtocolMixin, TestCase):
+    fork_url = ForkAuthorizationTests.fork_url
+    fork_identity = ForkAuthorizationTests.fork_identity
+
+    def enqueue_native_task(self):
+        saved = RunnerSettings.objects.get(pk=self.profile_id)
+        saved.issue_credential = self.github
+        saved.save(update_fields=["issue_credential"])
+        self.source_read = self.github
+        APISettings.objects.update_or_create(
+            pk=1, defaults={"github_credential": self.github}
+        )
+        approve_test_project(self.project, saved, publish_prs=True)
+        return super().enqueue_native_task()
+
+    def test_registered_shared_connection_reconciles_the_original_fork_read_only(self):
+        self.complete_validation()
+        self.write(
+            "native_intent",
+            contract.delivery_intent(
+                **self.common(),
+                publication_id=str(uuid4()),
+                stage="push",
+                workspace_id=str(self.workspace_entry.operation_id),
+                workspace=self.workspace,
+            ),
+        )
+
+        def grant(scope, purpose):
+            return secret_document(
+                {
+                    "scope": scope,
+                    "run_id": str(self.run.pk),
+                    "claim_token": str(self.claim),
+                    "purpose": purpose,
+                },
+                self.runner,
+            )
+
+        original = grant("run", "repository")["credential"]
+        self.github.refresh_from_db()
+        self.github.set_secret("rotated-shared-credential")
+        self.github.save()
+        with self.assertRaisesMessage(RunConflict, "Project access changed"):
+            grant("run", "repository")
+
+        request_cancellation(self.run.pk)
+        for purpose in ("issue", "repository"):
+            with self.subTest(purpose=purpose):
+                response = grant("reconciliation", purpose)
+                self.assertEqual(response["credential"]["id"], original["id"])
+                self.assertGreater(
+                    response["credential"]["version"], original["version"]
+                )
+                self.assertEqual(response["access_mode"], "reconciliation-read-only")
+                self.assertEqual(
+                    response["material"]["secret"], "rotated-shared-credential"
+                )
+
+        self.project.publish_prs = False
+        self.project.save(update_fields=["publish_prs"])
+        with self.assertRaisesMessage(ValidationError, "The run credential changed"):
+            grant("reconciliation", "repository")
 
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
