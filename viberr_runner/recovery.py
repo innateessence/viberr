@@ -8,9 +8,11 @@ from .journal import Journal, JournalError
 from .native_contract import (
     ARTIFACT_KINDS,
     NativeContractError,
+    canonical,
     digest,
     identifier,
     sha,
+    timestamp,
 )
 from .processes import ProcessTracker
 from .reference_docs import frozen_instruction_texts, withheld_catalog_snapshot
@@ -47,6 +49,53 @@ def private_instruction_claim(claim):
     )
 
 
+def _matches_completed_followup_projection(saved, current, recorded, remote):
+    if (
+        saved.get("state") != "completed"
+        or current.get("state") != "completed"
+        or saved.get("finish_digest") != current.get("finish_digest")
+        or saved.get("finished_at") != current.get("finished_at")
+        or not isinstance(recorded, dict)
+        or not isinstance(remote, dict)
+        or recorded.get("execution_kind") != "native"
+        or not isinstance(recorded.get("execution_policy"), dict)
+    ):
+        return False
+    baseline = recorded.get("automatic_followup_baseline")
+    if not isinstance(baseline, dict) or set(baseline) != {
+        "run_id",
+        "digest",
+        "proposal",
+    }:
+        return False
+
+    from .automatic import AutomaticChecksError, automatic_project, baseline_digest
+    from .delivery import DeliveryError
+    from .followup import validate_followup
+
+    try:
+        run_id = identifier(saved.get("id"))
+        sha(saved.get("finish_digest"))
+        timestamp(saved.get("finished_at"))
+        original = identifier(baseline["run_id"])
+        previous = validate_followup(recorded.get("followup"))["run_id"]
+        if run_id in {original, previous} or not automatic_project(recorded):
+            return False
+        projection = {
+            **recorded,
+            "automatic_followup_baseline": {
+                "run_id": original,
+                "digest": baseline["digest"],
+            },
+        }
+        return (
+            canonical(remote) == canonical(projection)
+            and baseline_digest(baseline["proposal"]) == baseline["digest"]
+        )
+    except (AutomaticChecksError, DeliveryError, NativeContractError):
+        return False
+
+
 def verify_claim_identity(saved, current, *, saved_item=None, current_item=None):
     if any(
         saved.get(key) != current.get(key)
@@ -64,7 +113,9 @@ def verify_claim_identity(saved, current, *, saved_item=None, current_item=None)
         "documentation_catalog_withheld" not in saved
         and "documentation_catalog_withheld" not in current
     ):
-        if recorded != remote:
+        if recorded != remote and not _matches_completed_followup_projection(
+            saved, current, recorded, remote
+        ):
             raise ReconciliationRequired(
                 "Owned claim identity or configuration changed."
             )
@@ -143,6 +194,24 @@ def documentation_claim(claim):
     return isinstance(urls, list) and bool(urls)
 
 
+def native_artifact_request(run_id, claim_token, record):
+    return f"/api/v1/runner/runs/{run_id}/artifacts/", {
+        "operation_id": record["operation_id"],
+        "claim_token": claim_token,
+        "kind": record["kind"],
+        "data": record["payload"],
+    }
+
+
+def operation_response(response, path, payload):
+    if path.endswith("/artifacts/") and payload.get("kind") in ARTIFACT_KINDS | {
+        "verified_delivery"
+    }:
+        # An incomplete 200 must stay distinguishable from an absent operation.
+        return response.get("response")
+    return response["response"]
+
+
 def check_native_acknowledgement(
     state, run_id, claim_token, record, response, *, refresh_private_claim=None
 ):
@@ -159,14 +228,9 @@ def check_native_acknowledgement(
     pending = state.get("request") or {}
     if pending.get("payload", {}).get("operation_id") != operation:
         pending = None
-    elif pending["path"] != f"/api/v1/runner/runs/{run_id}/artifacts/" or pending[
-        "payload"
-    ] != {
-        "operation_id": operation,
-        "claim_token": claim_token,
-        "kind": kind,
-        "data": payload,
-    }:
+    elif (pending["path"], pending["payload"]) != native_artifact_request(
+        run_id, claim_token, record
+    ):
         raise ReconciliationRequired(error)
     if "withheld_digest" in evidence:
         claim = state.get("run", {})
@@ -205,8 +269,13 @@ def check_native_acknowledgement(
                 raise ReconciliationRequired(error) from None
             if snapshot != withheld_catalog_snapshot(snapshot):
                 raise ReconciliationRequired(error)
-    elif evidence["data"] != payload:
-        raise ReconciliationRequired(error)
+    else:
+        try:
+            matches = canonical(evidence["data"]) == canonical(payload)
+        except NativeContractError:
+            raise ReconciliationRequired(error) from None
+        if not matches:
+            raise ReconciliationRequired(error)
     return pending
 
 
@@ -227,7 +296,9 @@ class DurableClient:
         lookup = f"/api/v1/runner/runs/{run_id}/operations/{body['operation_id']}/"
         try:
             limits = self._limits(deadline, checkpoint)
-            result = self.client.request("GET", lookup, **limits)["response"]
+            result = operation_response(
+                self.client.request("GET", lookup, **limits), operation["path"], body
+            )
         except NotFoundError:
             limits = self._limits(deadline, checkpoint)
             result = self.client.request("POST", operation["path"], body, **limits)

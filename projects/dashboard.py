@@ -26,8 +26,10 @@ from runner_control.plan_presentation import (
     gate_account_key,
     gate_account_revisions,
     gate_timestamp,
+    incomplete_codex_ready,
     present_configuration_payload,
     run_stage_label,
+    subscription_window_note,
     usage_entry_current,
     usage_observation_expired,
 )
@@ -357,6 +359,10 @@ def _account_capacity(credentials, reports, now):
             account.update(status="Disconnected", tone="warning")
         elif match:
             report, reading = match
+            if report["data"]["schema_version"] == 2 and incomplete_codex_ready(
+                reading
+            ):
+                reading = {**reading, "status": "missing"}
             account["checked"] = report["checked"]
             account["age"] = _short_age(report["checked"], now)
             status = reading.get("status") if report["fresh"] else "stale"
@@ -365,6 +371,8 @@ def _account_capacity(credentials, reports, now):
             )
             if account["local"] and status in {"unsupported", "missing"}:
                 account["status"] = "Connection unknown"
+            if report["fresh"]:
+                account["window_note"] = subscription_window_note(reading, now)
             if reading.get("windows"):
                 gate = report["data"]
                 budget = (

@@ -17,6 +17,7 @@ from credentials.references import snapshot_credential_ids
 from viberr_app.api import read_body
 from viberr_runner.review_contract import (
     FILE_STATUSES,
+    MAX_INCOMING_REVIEW_FILES,
     MAX_REVIEW_BLOB,
     MAX_REVIEW_BUNDLE,
     MAX_REVIEW_FILES,
@@ -25,6 +26,7 @@ from viberr_runner.review_contract import (
     ReviewContractError,
     blob_sha,
     git_sha,
+    incoming_batches,
     review_lines,
     review_source,
     validate_review_identity,
@@ -313,7 +315,7 @@ def _observe_github(identity, refs, token, *, bundle):
         raise ReviewSourceInvalid(
             "The pull request has no changed text lines to review."
         )
-    if count > MAX_REVIEW_FILES or additions + deletions > MAX_REVIEW_BUNDLE:
+    if count > MAX_INCOMING_REVIEW_FILES or additions + deletions > MAX_REVIEW_BUNDLE:
         raise ReviewSourceInvalid(SOURCE_TOO_BIG)
     files, merge_base = _comparison_files(read, upstream, identity, count)
     if len({file["path"] for file in files}) != count or (
@@ -342,7 +344,7 @@ def _observe_github(identity, refs, token, *, bundle):
     if _line_counts(confirmed, ("changed_files", "additions", "deletions")) != stats:
         raise ReviewSourceInvalid(SOURCE_INCOMPLETE)
     source = {"pull": identity, "files": sorted(files, key=lambda file: file["path"])}
-    lines = review_lines(source, preimages=preimages)
+    lines = review_lines(source, preimages=preimages, allow_batches=True)
     paths = {
         file["path"]: file["previous_path"] or file["path"]
         for file in files
@@ -390,6 +392,14 @@ def _review_observation(
                 "role_profile": profile,
                 **anchors,
             }
+            if len(bundle["files"]) > MAX_REVIEW_FILES:
+                evidence["batches"] = [
+                    {
+                        "number": number,
+                        "digest": hashlib.sha256(review_source(batch)).hexdigest(),
+                    }
+                    for number, batch in enumerate(incoming_batches(bundle), 1)
+                ]
     except GitHubResponseTooLarge:
         failure = ReviewSourceInvalid(SOURCE_TOO_BIG)
     except RepositoryOwnerChanged as exc:

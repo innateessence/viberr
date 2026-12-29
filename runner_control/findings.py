@@ -19,8 +19,8 @@ from projects.models import Project
 from projects.validators import normalize_repository_url
 from viberr_executor.contracts import canonical
 from viberr_runner.review_contract import (
+    MAX_INCOMING_REVIEW_FILES,
     MAX_REVIEW_BLOB,
-    MAX_REVIEW_FILES,
     MAX_REVIEW_REPORT,
     ReviewContractError,
     git_sha,
@@ -188,7 +188,7 @@ def _validated_lines(payload):
         not isinstance(digest, str)
         or FINGERPRINT.fullmatch(digest) is None
         or not isinstance(lines, dict)
-        or not 1 <= len(lines) <= MAX_REVIEW_FILES
+        or not 1 <= len(lines) <= MAX_INCOMING_REVIEW_FILES
     ):
         raise ReviewContractError("Review input has invalid line anchors.")
     for path, binding in lines.items():
@@ -212,7 +212,11 @@ def _preimage_locations(payload, lines):
     if not isinstance(links, dict) or set(links) != {"merge_base_sha", "paths"}:
         return {}
     sha, paths = links["merge_base_sha"], links["paths"]
-    if not git_sha(sha) or not isinstance(paths, dict) or len(paths) > MAX_REVIEW_FILES:
+    if (
+        not git_sha(sha)
+        or not isinstance(paths, dict)
+        or len(paths) > MAX_INCOMING_REVIEW_FILES
+    ):
         return {}
     locations = {}
     for path, prior in paths.items():
@@ -235,9 +239,10 @@ def _validated_review(run):
         or len(reports) != 1
     ):
         raise ReviewContractError("Protected review evidence is unavailable.")
-    lines = _validated_lines(inputs[0].payload)
+    source = inputs[0].payload
+    lines = _validated_lines(source)
     report = validate_review_report(reports[0].payload, lines)
-    return report, lines, _preimage_locations(inputs[0].payload, lines)
+    return report, source, _preimage_locations(source, lines)
 
 
 def _finding_locations(report, lines, preimages, head_sha):
@@ -295,7 +300,8 @@ def analysis_dismissal_fingerprints(finding, *, record=False):
 @sensitive_variables()
 def _run_findings(run, repository, head_sha, dismissed):
     try:
-        report, lines, preimages = _validated_review(run)
+        report, source, preimages = _validated_review(run)
+        lines = source["lines"]
     except ReviewContractError:
         return []
 

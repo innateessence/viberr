@@ -26,6 +26,7 @@ from viberr_runner.client import (
 from viberr_runner.controller import Controller
 from viberr_runner.backend_registry import BackendRegistry
 from viberr_runner.gates import (
+    CodexWeeklyOnly,
     GateEvaluator,
     UsageReading,
     UsageWindow,
@@ -314,10 +315,15 @@ class Queue:
 
 
 class SubscriptionGate:
-    def __init__(self, fixture, *, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(
+        self, fixture, *, clock=lambda: datetime.now(timezone.utc), weekly_only=False
+    ):
         from .test_runtime import shared_configuration
 
         self.weekly, self.five_hour = 90, 90
+        self.weekly_only = weekly_only
+        if weekly_only:
+            self.five_hour = None
         self.configuration = deepcopy(CONFIG)
         self.configuration.update(
             schema_version=2, runner_configuration_id=1, credentials=[]
@@ -336,7 +342,7 @@ class SubscriptionGate:
             "id": 1,
             "name": "Fixture budget",
             "weekly_remaining_percent": 40,
-            "five_hour_remaining_percent": 30,
+            "five_hour_remaining_percent": 0 if weekly_only else 30,
         }
         queue = fixture.queue
         queue.configuration = lambda: shared_configuration(deepcopy(self.configuration))
@@ -379,6 +385,7 @@ class SubscriptionGate:
                 )
                 if remaining is not None
             ),
+            CodexWeeklyOnly(binding.key, now) if self.weekly_only else None,
         )
 
 
@@ -601,6 +608,44 @@ class NativeLifecycleTests(unittest.TestCase):
         self.executor.active = None
         self.assertEqual(self.engine().step(self.state), "continue")
         self.assertEqual(self.state["native"]["phase"], "import_candidate")
+        self.assertEqual(self.executor.started, [operation])
+
+    def test_weekly_only_reserve_edit_lets_active_prompt_continue(self):
+        self.advance("agent")
+        usage = SubscriptionGate(self, weekly_only=True)
+        [account] = usage.configuration["accounts"]
+        budget = account["token_budget"]
+        budget["five_hour_remaining_percent"] = 30
+        usage.configuration["revision"] = "nonzero-reserve"
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
+        )
+
+        budget["five_hour_remaining_percent"] = 0
+        usage.configuration["revision"] = "zero-reserve"
+        self.assertEqual(self.engine().step(self.state), "running")
+        [operation] = self.executor.started
+        self.occupied_worker(operation)
+        self.executor.pause = Mock()
+
+        budget["five_hour_remaining_percent"] = 30
+        usage.configuration["revision"] = "edited-reserve"
+        self.assertEqual(self.engine().step(self.state), "running")
+        self.executor.pause.assert_not_called()
+        checkpoint = self.state["gates"]["checkpoint"]
+        self.assertEqual(checkpoint["checkpoint"], "periodic")
+        self.assertEqual(checkpoint["reasons"], ["usage_reserve"])
+        self.assertEqual(checkpoint["readings"][0]["status"], "conflict")
+
+        account["budget_conflict"] = True
+        usage.configuration["revision"] = "conflicting-assignment"
+        self.assertEqual(self.engine().step(self.state), "wait")
+        self.executor.pause.assert_called_once_with(operation)
+        self.assertEqual(
+            self.state["gates"]["checkpoint"]["reasons"], ["usage_conflict"]
+        )
         self.assertEqual(self.executor.started, [operation])
 
     def occupied_worker(self, operation):
@@ -1545,6 +1590,118 @@ class StdlibLifecycleTests(unittest.TestCase):
         self.assertEqual(
             [entry["outcome"] for entry in self.queue.finishes], ["fixed_privately"]
         )
+
+    def prepare_private_retention(self):
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["fix_intent"] = "private"
+        snapshot["effective"]["issue_credential_id"] = 2
+        snapshot["credential_references"] = [{"id": 2, "secret_version": 1}]
+        self.queue.private_source_reader = True
+        self.advance("finish_private_fix")
+
+    def assert_confirmed_private_retention(self, submitted):
+        from hashlib import sha256
+
+        from viberr_runner.retained_candidate import (
+            RetainedCandidate,
+            decode_bundle,
+            validate_bundle,
+        )
+
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "fixed_privately")
+        binding = RetainedCandidate(**submitted["binding"])
+        self.assertEqual(binding.workspace_id, self.run_id)
+        self.assertEqual(
+            binding.head_sha, git(["rev-parse", "HEAD"], self.workspace.checkout)
+        )
+        bundle = decode_bundle(submitted["bundle"], submitted["bundle_digest"])
+        self.assertEqual(sha256(bundle).hexdigest(), submitted["bundle_digest"])
+        validate_bundle(bundle, binding)
+        self.state = self.journal.load()
+        self.assertNotIn(submitted["bundle"], json.dumps(self.state))
+        self.assertEqual(
+            self.state["native"]["retention"],
+            {
+                "state": "confirmed",
+                "attempts": 2,
+                "bundle_digest": submitted["bundle_digest"],
+            },
+        )
+        recovered = self.engine()
+        recovered.state = self.state
+        self.assertEqual(recovered.retain_private_candidate(), "confirmed")
+
+    def test_retention_restarts_after_interruption_before_upload(self):
+        self.prepare_private_retention()
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            self.assertEqual(run_id, self.run_id)
+            self.assertTrue(checkpoint())
+            self.assertEqual(self.queue.artifacts[-1]["kind"], PRIVATE_FIX)
+            uploads.append(deepcopy(payload))
+            if len(uploads) == 1:
+                raise KeyboardInterrupt(
+                    "Fixture stopped before sending the first upload."
+                )
+            return {"bundle_digest": payload["bundle_digest"]}
+
+        self.queue.upload_retained_fix = upload
+        with self.assertRaises(KeyboardInterrupt):
+            self.engine().step(self.state)
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["retention"]["state"], "pending")
+        self.assertFalse(self.queue.finishes)
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        first, second = uploads
+        self.assertEqual(first, second)
+        self.assert_confirmed_private_retention(second)
+        self.assertEqual(len(uploads), 2)
+
+    def test_retention_restarts_and_reads_idempotent_receipt_after_commit(self):
+        self.prepare_private_retention()
+        stored = []
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            self.assertEqual(run_id, self.run_id)
+            self.assertTrue(checkpoint())
+            uploads.append(deepcopy(payload))
+            if not stored:
+                stored.append(deepcopy(payload))
+                raise AmbiguousRequest(
+                    "Fixture lost the response after storing the bundle."
+                )
+            self.assertEqual(payload, stored[0])
+            return {"bundle_digest": payload["bundle_digest"]}
+
+        self.queue.upload_retained_fix = upload
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["retention"]["state"], "pending")
+        self.assertNotIn(stored[0]["bundle"], json.dumps(self.state))
+        self.assertFalse(self.queue.finishes)
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assert_confirmed_private_retention(stored[0])
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual(len(stored), 1)
+
+    def test_private_result_finishes_after_invalid_retention_receipts(self):
+        self.prepare_private_retention()
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            uploads.append(deepcopy(payload))
+            return {"bundle_digest": "1" * 64}
+
+        self.queue.upload_retained_fix = upload
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "fixed_privately")
+        self.assertEqual(self.state["native"]["retention"]["state"], "unavailable")
+        self.assertEqual(len(uploads), 3)
+        self.assertTrue(all(payload == uploads[0] for payload in uploads))
 
     def test_withheld_private_manual_instructions_stop_paused_worker_after_restart(
         self,

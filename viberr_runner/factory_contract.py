@@ -29,6 +29,29 @@ REVIEW_INPUT_FIELDS = {"plan_digest", "inputs_digest", "routing_id", "routing_di
 REVIEWERS = {"reviewer-code", "reviewer-security", "reviewer-ux", "reviewer-ui"}
 AGENT_ROLES = {"intake", "specification", "build", "decision"} | REVIEWERS
 ROLES = AGENT_ROLES | {"checks", "routing", "visual"}
+PUBLICATION_ACTIONS = {"fix", "implement", "update"}
+PUBLICATION_AREAS = {
+    "automation": "automation",
+    "build": "build and dependency setup",
+    "configuration": "configuration",
+    "data": "data handling",
+    "docs": "documentation",
+    "general": "project behavior",
+    "integration": "platform integration",
+    "native-ui": "native interface",
+    "protocol": "protocol handling",
+    "security": "security controls",
+    "tests": "test coverage",
+    "web-ui": "web interface",
+}
+PUBLICATION_VERIFICATION = {
+    "browser": "Verify the affected behavior in the target browser.",
+    "ci": "Verify the change in the required external CI environment.",
+    "device": "Verify the affected behavior on physical hardware.",
+    "external-service": "Verify the affected behavior against the target external service.",
+    "maintainer": "Ask a maintainer to confirm the remaining acceptance criteria.",
+    "other": "Confirm the remaining acceptance criteria with the appropriate verifier.",
+}
 FIELDS = {
     "schema_version",
     "run_id",
@@ -450,6 +473,29 @@ def validate_reference_receipts(urls, payload):
         sha(receipt["text_sha256"])
 
 
+def validate_publication_scope(value):
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"action", "area", "pending_verification"}
+        or not isinstance(value["action"], str)
+        or value["action"] not in PUBLICATION_ACTIONS
+        or not isinstance(value["area"], str)
+        or value["area"] not in PUBLICATION_AREAS
+    ):
+        raise FactoryContractError("Invalid intake publication scope.")
+    validate_pending_verification(value["pending_verification"])
+    return value
+
+
+def validate_pending_verification(value):
+    pending = text_list(value, limit=len(PUBLICATION_VERIFICATION))
+    if (
+        len(set(pending)) != len(pending)
+        or set(pending) - PUBLICATION_VERIFICATION.keys()
+    ):
+        raise FactoryContractError("Invalid pending verification choices.")
+
+
 def validate_payload(role, payload):
     if not isinstance(payload, dict):
         raise FactoryContractError("Factory role payload must be an object.")
@@ -457,6 +503,18 @@ def validate_payload(role, payload):
         raise FactoryContractError(
             "Only intake can select and record documentation references."
         )
+    if "publication" in payload:
+        if role != "intake" or payload.get("verdict") != "accept":
+            raise FactoryContractError(
+                "Only accepted intake can describe publication scope."
+            )
+        validate_publication_scope(payload["publication"])
+    if "pending_verification" in payload:
+        if role != "decision" or payload.get("verdict") != "ready":
+            raise FactoryContractError(
+                "Only a ready decision can report remaining verification."
+            )
+        validate_pending_verification(payload["pending_verification"])
     if role == "intake":
         if payload.get("verdict") not in {"accept", "needs_info", "reject"}:
             raise FactoryContractError("Unknown intake verdict.")
@@ -571,6 +629,12 @@ def validate_payload(role, payload):
         if "review_coverage" in payload:
             validate_review_coverage(payload["review_coverage"])
     elif role == "decision":
+        if set(payload) - {"pending_verification"} != {
+            "verdict",
+            "rationale",
+            "artifact_ids",
+        }:
+            raise FactoryContractError("Decision must use the exact result schema.")
         if payload.get("verdict") not in {"ready", "unresolved"}:
             raise FactoryContractError("Unknown readiness decision.")
         text(payload.get("rationale"))

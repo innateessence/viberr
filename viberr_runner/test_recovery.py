@@ -1,5 +1,6 @@
 import copy
 from datetime import timedelta
+from importlib.util import find_spec
 from pathlib import Path
 import sys
 import tempfile
@@ -881,6 +882,169 @@ class RecoveryTests(RecoveryFixture, unittest.TestCase):
         with self.assertRaises(ControllerLocked):
             with Journal(self.path):
                 pass
+
+
+@unittest.skipUnless(
+    find_spec("viberr_executor"), "Automatic checks require the native runtime extra"
+)
+class AutomaticFollowupRecoveryTests(RecoveryFixture, unittest.TestCase):
+    def setUp(self):
+        self.create_recovery()
+
+    def completed_runs(self, *, chained=False):
+        from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
+
+        from .automatic import baseline_digest
+        from .test_automatic import proposed_checks
+
+        original = str(uuid4())
+        proposal = proposed_checks()
+        baseline = {"run_id": original, "digest": baseline_digest(proposal)}
+        snapshot = {
+            "execution_kind": "native",
+            "execution_policy": {"validation_profile": AUTOMATIC_PROFILE_ID},
+            "project_id": 1,
+            "followup": {
+                "run_id": str(uuid4()) if chained else original,
+                "workspace": {
+                    "repository_id": 17,
+                    "repository": "owner/repository",
+                    "branch": "task/41",
+                    "base_branch": "main",
+                    "base_revision": "a" * 40,
+                    "commit_sha": "b" * 40,
+                    "tree_sha": "c" * 40,
+                },
+                "pull_number": 12,
+                "owner_id": 8,
+                "event": {"kind": "review", "id": 3, "attempt": 1, "digest": "d" * 64},
+            },
+        }
+        saved = {
+            "id": self.run_id,
+            "state": "completed",
+            "item_id": 41,
+            "created_at": NOW.isoformat(),
+            "finished_at": (NOW + timedelta(seconds=1)).isoformat(),
+            "finish_digest": "f" * 64,
+            "configuration_revision": "a" * 64,
+            "configuration_snapshot": {
+                **snapshot,
+                "automatic_followup_baseline": {**baseline, "proposal": proposal},
+            },
+        }
+        projected = {
+            **saved,
+            "configuration_snapshot": copy.deepcopy(
+                {**snapshot, "automatic_followup_baseline": baseline}
+            ),
+        }
+        return saved, projected
+
+    def test_first_followup_accepts_exact_completed_projection(self):
+        saved, projected = self.completed_runs()
+        self.assertEqual(verify_claim_identity(saved, projected), projected)
+
+    def test_chained_followup_reconciles_after_ack_before_journal_clear(self):
+        from .test_runtime import shared_configuration
+
+        self.owned()
+        saved, projected = self.completed_runs(chained=True)
+        self.state["run"]["run"] = {**saved, "state": "active", "finish_digest": ""}
+        self.state["controller_secret"] = "a" * 64
+        self.client.remote = {"run": saved, "item": {"id": 41}}
+        callbacks = []
+
+        def acknowledge(state, run_id, token, finish_digest):
+            expected = projected if callbacks else saved
+            self.assertEqual(self.journal.load()["run"]["run"], expected)
+            callbacks.append((run_id, token, finish_digest))
+            if len(callbacks) == 1:
+                self.client.remote["run"] = projected
+                raise KeyboardInterrupt(
+                    "Fixture interrupted after completion acknowledgement."
+                )
+
+        controller = Controller(
+            self.client, self.journal, gates=self.gates, completed=acknowledge
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            controller.cycle(self.state, shared_configuration())
+        recovered = self.journal.load()
+        self.assertEqual(recovered["run"]["run"], saved)
+        self.assertEqual(
+            controller.cycle(recovered, shared_configuration()), "completed"
+        )
+        self.assertEqual(callbacks, [(self.run_id, "claim", "f" * 64)] * 2)
+        self.assertNotIn("run", self.journal.load())
+
+    def test_projection_rejects_changed_or_unconfirmed_completion(self):
+        saved, projected = self.completed_runs()
+        for changes in (
+            {"state": "active"},
+            {"state": "obsolete"},
+            {"finished_at": None},
+            {"finish_digest": ""},
+            {"finish_digest": "1" * 64},
+            {"item_id": 42},
+        ):
+            with (
+                self.subTest(changes=changes),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                verify_claim_identity(saved, {**projected, **changes})
+        with self.assertRaises(ReconciliationRequired):
+            verify_claim_identity({**saved, "state": "active"}, projected)
+        with self.assertRaises(ReconciliationRequired):
+            verify_claim_identity(
+                {**saved, "finish_digest": "malformed"},
+                {**projected, "finish_digest": "malformed"},
+            )
+        with self.assertRaises(ReconciliationRequired):
+            verify_claim_identity(
+                saved, {**projected, "documentation_catalog_withheld": "f" * 64}
+            )
+
+    def test_projection_rejects_changed_configuration_or_unverified_baseline(self):
+        saved, projected = self.completed_runs()
+        snapshot = projected["configuration_snapshot"]
+        baseline = snapshot["automatic_followup_baseline"]
+        for changes in (
+            {"project_id": True},
+            {"extra": "configuration"},
+            {"automatic_followup_baseline": {**baseline, "run_id": str(uuid4())}},
+            {"automatic_followup_baseline": {**baseline, "digest": "a" * 64}},
+            {"automatic_followup_baseline": {**baseline, "extra": "metadata"}},
+            {"followup": {**snapshot["followup"], "run_id": str(uuid4())}},
+        ):
+            with (
+                self.subTest(changes=changes),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                verify_claim_identity(
+                    saved,
+                    {**projected, "configuration_snapshot": {**snapshot, **changes}},
+                )
+        saved_baseline = saved["configuration_snapshot"]["automatic_followup_baseline"]
+        saved_baseline["proposal"]["checks"].pop()
+        with self.assertRaises(ReconciliationRequired):
+            verify_claim_identity(saved, projected)
+
+    def test_projection_rejects_malformed_or_self_referencing_delivery_identities(self):
+        for path, bad_id in (
+            ("automatic_followup_baseline", "malformed"),
+            ("automatic_followup_baseline", self.run_id),
+            ("followup", "malformed"),
+            ("followup", self.run_id),
+        ):
+            saved, projected = self.completed_runs()
+            for run in (saved, projected):
+                run["configuration_snapshot"][path]["run_id"] = bad_id
+            with (
+                self.subTest(path=path, bad_id=bad_id),
+                self.assertRaises(ReconciliationRequired),
+            ):
+                verify_claim_identity(saved, projected)
 
 
 class MetadataRecoveryTests(RecoveryFixture, unittest.TestCase):

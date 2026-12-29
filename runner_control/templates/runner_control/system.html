@@ -16,7 +16,7 @@
       <p>Last successful sync: {{ sync.last_auto_sync_success_at|default:"Not reported" }}</p>
       <div class="inline-actions"><a href="{% url 'credential_list' %}">Manage connections</a><a href="{% url 'project_list' %}">Project policy and backend</a><a href="{% url 'api_settings' %}">Import settings</a></div>
     </section>
-    <section class="panel plan-section"><h2>Schedule and processing diagnostics</h2>{% include "runner_control/_gates.html" %}</section>
+    <section class="panel plan-section" aria-labelledby="processing-diagnostics"><h2 id="processing-diagnostics">Schedule and processing diagnostics</h2>{% include "runner_control/_gates.html" %}</section>
   </div>
 </div>
 {% endblock %}

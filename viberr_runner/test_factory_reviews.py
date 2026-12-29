@@ -1060,6 +1060,7 @@ class NativeFactoryEngineTests(unittest.TestCase):
             large_review = False
             cross_batch_defect = False
             batch_finding = False
+            decision_pending = None
 
             def staged_reply(self, work, review, manifest):
                 stage = work["review_stage"]
@@ -1187,6 +1188,10 @@ class NativeFactoryEngineTests(unittest.TestCase):
                             for name in roles
                         ],
                     }
+                    if self.decision_pending is not None:
+                        self.results[role][
+                            "pending_verification"
+                        ] = self.decision_pending
                 self.mutate_source = self.mutate_reviewer and role.startswith(
                     "reviewer-"
                 )
@@ -2061,6 +2066,237 @@ class NativeFactoryEngineTests(unittest.TestCase):
         )
         self.assertEqual(workspace["data"]["factory_paths"], ["answer.py"])
         self.assertEqual(self.fixture.queue.finishes, [])
+
+    def publication_fixture(self, *, intake_pending, decision_pending):
+        fixture = self.fixture
+        fixture.automated_issue(factory=True)
+        self.enable_complete_review(large=False)
+        fixture.executor.results["intake"]["publication"] = {
+            "action": "fix",
+            "area": "data",
+            "pending_verification": intake_pending,
+        }
+        fixture.executor.decision_pending = decision_pending
+        github, transport = fixture.publication_provider()
+        queue = fixture.queue
+        original = queue.request
+        run_path = f"/api/v1/runner/runs/{fixture.run_id}/"
+
+        def detail(entry):
+            return {
+                **deepcopy(entry),
+                **{
+                    key: entry["document"][key]
+                    for key in ("role", "round", "context_id", "specification_id")
+                },
+            }
+
+        def request(method, path, payload=None, *, query=None):
+            if method == "GET" and path == run_path:
+                return {
+                    "run": {"plan_reference": fixture.state["native"]["plan"]["id"]}
+                }
+            if method == "GET" and path.startswith(run_path + "plans/"):
+                return {"plan": fixture.state["native"]["plan"]}
+            if method == "GET" and path == run_path + "factory/artifacts/":
+                after = query["after"]
+                entries = [
+                    detail(entry)
+                    for entry in queue.factory_artifacts[after : after + 10]
+                ]
+                more = after + len(entries) < len(queue.factory_artifacts)
+                return {
+                    "artifacts": entries,
+                    "has_more": more,
+                    "next_after": after + len(entries),
+                }
+            if method == "GET" and path.startswith(run_path + "factory/artifacts/"):
+                identity = path.rstrip("/").rsplit("/", 1)[-1]
+                return {
+                    "artifact": detail(
+                        next(
+                            entry
+                            for entry in queue.factory_artifacts
+                            if entry["id"] == identity
+                        )
+                    )
+                }
+            return original(method, path, payload)
+
+        patcher = patch.object(queue, "request", side_effect=request)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return github, transport
+
+    def test_current_review_and_explicit_ready_completion_permit_closing(self):
+        github, transport = self.publication_fixture(
+            intake_pending=[], decision_pending=[]
+        )
+        self.advance(lambda: self.fixture.state["native"]["phase"] == "delivery")
+        self.assertEqual(self.fixture.step(), "continue")
+        self.assertEqual(self.fixture.step(), "continue")
+        self.assertEqual(github.contents["title"], "Fix data handling (#42)")
+        self.assertEqual(github.contents["body"].splitlines()[0], "Fixes #42")
+        self.assertEqual(github.contents["body"].count("<!-- viberr-publication:"), 1)
+        self.assertEqual((transport.pushes, github.creates), (1, 1))
+        self.assertEqual(self.roles().count("decision"), 1)
+
+    def test_ready_decision_adds_final_verification_without_clearing_intake_work(self):
+        github, _ = self.publication_fixture(
+            intake_pending=["device"], decision_pending=["external-service"]
+        )
+        self.fixture.executor.results["specification"]["verification"].append(
+            "Verify the integration against the target service."
+        )
+        self.advance(lambda: self.fixture.state["native"]["phase"] == "delivery")
+        decision_index = next(
+            index
+            for index, operation in enumerate(self.fixture.executor.started)
+            if self.fixture.executor.manifests[operation]["profile_id"]
+            == "factory-decision"
+        )
+        decision = self.fixture.started_prompt(decision_index)
+        self.assertIn("Verify the integration against the target service.", decision)
+        self.assertEqual(self.fixture.step(), "continue")
+        self.assertEqual(self.fixture.step(), "continue")
+        body = github.contents["body"]
+        self.assertEqual(body.splitlines()[0], "Refs #42")
+        self.assertIn("Verify the affected behavior on physical hardware.", body)
+        self.assertIn(
+            "Verify the affected behavior against the target external service.", body
+        )
+
+    def test_ready_decision_without_completion_field_refers_to_issue(self):
+        github, _ = self.publication_fixture(intake_pending=[], decision_pending=None)
+        self.advance(lambda: self.fixture.state["native"]["phase"] == "delivery")
+        self.assertEqual(self.fixture.step(), "continue")
+        self.assertEqual(self.fixture.step(), "continue")
+        body = github.contents["body"]
+        self.assertEqual(body.splitlines()[0], "Refs #42")
+        self.assertIn(
+            "Confirm that the change satisfies the complete issue scope.", body
+        )
+
+    def test_inflight_legacy_decision_finishes_with_its_original_prompt(self):
+        from viberr_runner.factory_lifecycle import FactoryLifecycle
+
+        github, _ = self.publication_fixture(intake_pending=[], decision_pending=None)
+        fixture = self.fixture
+        self.advance(
+            lambda: fixture.state["native"].get("factory", {}).get("stage")
+            == "decision"
+        )
+        original = FactoryLifecycle.run_role
+
+        def prepare_legacy(factory, role, **kwargs):
+            if role == "decision":
+                kwargs["payload"] = {
+                    key: value
+                    for key, value in kwargs["payload"].items()
+                    if key != "publication_specification"
+                }
+            return original(factory, role, **kwargs)
+
+        fixture.executor.lose_prepare = True
+        with (
+            patch.object(FactoryLifecycle, "run_role", prepare_legacy),
+            self.assertRaises(ReconciliationRequired),
+        ):
+            fixture.step()
+        fixture.state = fixture.journal.load()
+        request = fixture.state["native"]["factory"]["roles"]["decision:1"]["request"]
+        self.assertNotIn("publication_decision", request)
+        self.advance(lambda: fixture.state["native"]["phase"] == "delivery")
+        self.assertEqual(fixture.step(), "continue")
+        self.assertEqual(fixture.step(), "continue")
+        self.assertEqual(github.contents["body"].splitlines()[0], "Refs #42")
+        self.assertEqual(self.roles().count("decision"), 1)
+
+    def test_replaced_specification_stops_decision_before_dispatch(self):
+        from viberr_runner.factory_lifecycle import FactoryLifecycle
+
+        github, transport = self.publication_fixture(
+            intake_pending=[], decision_pending=[]
+        )
+        fixture = self.fixture
+        self.advance(
+            lambda: fixture.state["native"].get("factory", {}).get("stage")
+            == "decision"
+        )
+        engine = fixture.engine()
+        engine.state = fixture.state
+        spec = engine.native["factory"]["artifacts"]["specification"]
+        changed = deepcopy(spec["document"])
+        changed["payload"]["verification"] = ["An unrelated check passed."]
+        with (
+            patch.dict(spec, document=changed, digest=digest(changed)),
+            self.assertRaisesRegex(
+                FactoryReviewError, "exact saved specification artifact"
+            ),
+        ):
+            FactoryReviewLoop(FactoryLifecycle(engine)).decision()
+        self.assertNotIn("decision", self.roles())
+        self.assertEqual((transport.pushes, github.creates), (0, 0))
+
+    def test_base_refresh_preserves_prior_intake_and_decision_verification(self):
+        from viberr_runner.native_delivery import NativeDelivery
+        from viberr_runner.test_factory_generation import FactoryGenerationTests
+
+        github, transport = self.publication_fixture(
+            intake_pending=["device"], decision_pending=["external-service"]
+        )
+        fixture = self.fixture
+        self.advance(lambda: fixture.state["native"]["phase"] == "delivery")
+        generation = FactoryGenerationTests()
+        generation.fixture, generation.advance = fixture, self.advance
+        generation.observe_base_update()
+        generation.change_base()
+        github.base_revision = generation.new_base
+        fixture.executor.results["intake"]["publication"]["pending_verification"] = []
+        fixture.executor.decision_pending = []
+        self.advance(lambda: fixture.state["native"]["phase"] == "delivery")
+        current = fixture.state["native"]["factory"]["artifacts"]
+        self.assertEqual(
+            current["intake"]["document"]["payload"]["publication"][
+                "pending_verification"
+            ],
+            [],
+        )
+        self.assertEqual(
+            current["decision:2"]["document"]["payload"]["pending_verification"], []
+        )
+        prior_criteria = generation.old["factory"]["artifacts"]["specification"][
+            "document"
+        ]["payload"]["criteria"]
+        self.assertEqual(
+            current["specification"]["document"]["payload"]["criteria"], prior_criteria
+        )
+        self.assertEqual(fixture.step(), "continue")
+        engine = fixture.engine()
+        engine.state = fixture.state
+        delivery = NativeDelivery(engine)
+        archived = engine.native["factory_generations"][0]["factory"]["artifacts"][
+            "decision:1"
+        ]
+        with patch.dict(archived, digest="0" * 64):
+            _, unconfirmed = delivery.pull_contents(
+                engine.native["candidate"]["workspace"], *delivery.verify()
+            )
+        self.assertEqual(unconfirmed.splitlines()[0], "Refs #42")
+        self.assertIn(
+            "Confirm that the change satisfies the complete issue scope.", unconfirmed
+        )
+        self.assertEqual(fixture.step(), "continue")
+        body = github.contents["body"]
+        self.assertEqual(body.splitlines()[0], "Refs #42")
+        self.assertIn("Verify the affected behavior on physical hardware.", body)
+        self.assertIn(
+            "Verify the affected behavior against the target external service.", body
+        )
+        self.assertNotIn(
+            "Confirm that the change satisfies the complete issue scope.", body
+        )
+        self.assertEqual((transport.pushes, github.creates), (1, 1))
 
     def test_actual_failed_checks_dispatch_no_reviewer_and_start_new_build_round(self):
         self.fixture.executor.validation_failures = 1
