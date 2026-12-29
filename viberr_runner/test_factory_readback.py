@@ -1,6 +1,5 @@
 from copy import deepcopy
 from types import SimpleNamespace
-import unittest
 from uuid import uuid4
 
 from viberr_runner.delivery import DeliveryError
@@ -8,10 +7,12 @@ from viberr_runner.factory_delivery import factory_delivery_barrier
 from viberr_runner.native_contract import digest
 from viberr_runner.policy import ExecutionPolicy
 from viberr_runner.test_factory_delivery import review_chain
+from viberr_runner.test_runtime import ServerCase
 
 
-class FactoryArtifactReadbackTests(unittest.TestCase):
+class FactoryArtifactReadbackTests(ServerCase):
     def setUp(self):
+        super().setUp()
         self.records, binding = review_chain()
         snapshot = {"effective": {"factory": {"enabled": True}}}
         specification = {
@@ -68,43 +69,48 @@ class FactoryArtifactReadbackTests(unittest.TestCase):
                     },
                 },
             },
-            client=SimpleNamespace(request=self.request),
+            client=self.client,
         )
-        self.calls = []
+        self.run_path = f"/api/v1/runner/runs/{self.host.run_id}/"
+        self.artifacts_path = self.run_path + "factory/artifacts/"
 
-    def request(self, method, path):
-        self.assertEqual(method, "GET")
-        self.calls.append(path)
-        if "?after=" in path:
-            after = int(path.rsplit("=", 1)[1])
-            entries = [entry for entry in self.summaries if entry["sequence"] > after]
-            page = entries[:10]
-            return {
-                "artifacts": page,
-                "has_more": len(entries) > 10,
-                "next_after": page[-1]["sequence"] if len(entries) > 10 else None,
-            }
-        if "/factory/artifacts/" in path:
-            identity = path.rstrip("/").rsplit("/", 1)[1]
-            if identity == self.specification["id"]:
-                return {"artifact": self.specification}
-            return {
-                "artifact": next(
-                    entry for entry in self.records if entry["id"] == identity
-                )
-            }
-        if "/plans/" in path:
-            return {"plan": self.plan}
-        return {"run": {"plan_reference": self.plan["id"]}}
+    def serve_readback(self):
+        responses = self.server.responses
+        responses[self.run_path] = (200, {"run": {"plan_reference": self.plan["id"]}})
+        responses[f"{self.run_path}plans/{self.plan['id']}/"] = (
+            200,
+            {"plan": self.plan},
+        )
+        for entry in [self.specification, *self.records]:
+            responses[f"{self.artifacts_path}{entry['id']}/"] = (
+                200,
+                {"artifact": entry},
+            )
+        after = 0
+        for start in range(0, len(self.summaries), 10):
+            page = self.summaries[start : start + 10]
+            has_more = start + len(page) < len(self.summaries)
+            responses[f"{self.artifacts_path}?after={after}"] = (
+                200,
+                {
+                    "artifacts": page,
+                    "has_more": has_more,
+                    "next_after": page[-1]["sequence"] if has_more else None,
+                },
+            )
+            after = page[-1]["sequence"]
 
     def check(self):
+        self.serve_readback()
         return factory_delivery_barrier(self.host)
 
     def test_delivery_fetches_verified_details_instead_of_trusting_summaries(self):
         self.assertEqual(self.check()["decision_id"], self.records[-1]["id"])
+        self.assertIn(("GET", self.artifacts_path + "?after=0"), self.server.calls)
         self.assertEqual(
             sum(
-                "/factory/artifacts/" in path and "?" not in path for path in self.calls
+                path.startswith(self.artifacts_path) and "?" not in path
+                for _, path in self.server.calls
             ),
             6,
         )
@@ -157,13 +163,23 @@ class FactoryArtifactReadbackTests(unittest.TestCase):
             for entry in self.records
         ]
         self.assertEqual(self.check()["round"], 3)
-        self.assertTrue(any("?after=10" in path for path in self.calls))
+        self.assertEqual(
+            [
+                call
+                for call in self.server.calls
+                if call[1].startswith(self.artifacts_path + "?")
+            ],
+            [
+                ("GET", self.artifacts_path + "?after=0"),
+                ("GET", self.artifacts_path + "?after=10"),
+            ],
+        )
 
     def test_repeated_cursor_cannot_truncate_newer_evidence(self):
-        self.host.client.request = lambda method, path: (
-            self.request(method, path)
-            if "?" not in path
-            else {"artifacts": self.summaries, "has_more": True, "next_after": 0}
+        self.serve_readback()
+        self.server.responses[self.artifacts_path + "?after=0"] = (
+            200,
+            {"artifacts": self.summaries, "has_more": True, "next_after": 0},
         )
         with self.assertRaises(DeliveryError):
-            self.check()
+            factory_delivery_barrier(self.host)

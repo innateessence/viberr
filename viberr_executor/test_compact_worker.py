@@ -12,10 +12,13 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from .artifacts import pack
+from .automatic_evidence import NATIVE_ARTIFACT, report_for
+from .build_plan import parse_build_plan
 from .client import Client, ExecutorUnavailable
 from .compact_profiles import REQUIRED_BOUNDARY_CHECKS, RUNTIME, profiles
 from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .contracts import Conflict, PhaseEvidenceRejected, Rejected, canonical, digest
+from .native_render_task import _png
 from .private_review_qualification import (
     analysis_fixture_source,
     probe_source,
@@ -32,7 +35,9 @@ from .private_review_task import (
 from .runtime import durable
 from .slot_http import SlotServer
 from .slots import SlotRuntime
+from .test_automatic_evidence import NATIVE_CHECK, raw_plan
 from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
+from .worker import NATIVE_APP_UID, NATIVE_RENDER_UID
 from .worker_resources import MIB
 from viberr_runner.native_cli import NativeCLIAdapter
 from viberr_runner.native_sessions import NativeSessionError
@@ -113,6 +118,30 @@ class CompactWorkerTests(unittest.TestCase):
         self.assertFalse(capabilities["qualified"])
         self.assertFalse(capabilities["accepting_work"])
         self.assertEqual(capabilities["factory_roles"], {})
+
+    def test_capabilities_distinguish_idle_occupied_and_fenced_slot(self):
+        self.report()
+        capabilities = self.runtime.capabilities()
+        self.assertTrue(capabilities["accepting_work"])
+        self.assertIsNone(capabilities["active_operation_id"])
+        self.assertFalse(capabilities["fenced"])
+
+        operation_id = self.manifest["operation_id"]
+        self.addCleanup(setattr, self.runtime, "active", self.runtime.active)
+        self.addCleanup(setattr, self.runtime, "fenced", self.runtime.fenced)
+        self.runtime.active = operation_id
+        capabilities = self.runtime.capabilities()
+        self.assertTrue(capabilities["qualified"])
+        self.assertFalse(capabilities["accepting_work"])
+        self.assertEqual(capabilities["active_operation_id"], operation_id)
+        self.assertFalse(capabilities["fenced"])
+
+        self.runtime.fenced = "Connection return is uncertain."
+        capabilities = self.runtime.capabilities()
+        self.assertTrue(capabilities["qualified"])
+        self.assertFalse(capabilities["accepting_work"])
+        self.assertEqual(capabilities["active_operation_id"], operation_id)
+        self.assertTrue(capabilities["fenced"])
 
     def test_boot_change_invalidates_compact_qualification(self):
         self.report()
@@ -287,6 +316,292 @@ class CompactWorkerTests(unittest.TestCase):
         self.runtime.prepare(self.manifest)
         with self.assertRaises(Conflict):
             self.runtime.browser_result(self.manifest["operation_id"])
+
+    def visual_review_manifest(self, references, *, bound=None, role="reviewer-ux"):
+        profile = self.runtime.profiles["factory-" + role]
+        context = canonical({"factory_role": role, **references})
+        self.runtime.upload("context", context, digest(context))
+        manifest = {
+            **self.manifest,
+            "operation_id": str(uuid4()),
+            "profile_id": profile.profile_id,
+            "profile_digest": profile.digest,
+            "context_digest": digest(context),
+        }
+        if bound is not None:
+            manifest["visual_inputs_digest"] = digest(canonical(bound))
+        return manifest, profile
+
+    def test_visual_provenance_rejects_missing_different_and_unauthorized_references(
+        self,
+    ):
+        browser = {
+            "browser_capture": {
+                "operation_id": str(uuid4()),
+                "archive_digest": "a" * 64,
+            }
+        }
+        native = {
+            "native_capture": {
+                "operation_id": str(uuid4()),
+                "artifact_digest": "b" * 64,
+            }
+        }
+        both = {**browser, **native}
+        replaced = {
+            "browser_capture": {
+                **browser["browser_capture"],
+                "archive_digest": "c" * 64,
+            }
+        }
+        for supplied, bound, role, message in (
+            ({}, browser, "reviewer-ux", "differ from the authorized"),
+            (browser, both, "reviewer-ux", "differ from the authorized"),
+            (both, native, "reviewer-ui", "differ from the authorized"),
+            ({**replaced, **native}, both, "reviewer-ui", "differ from the authorized"),
+            (native, None, "reviewer-ui", "requires authorized"),
+            (browser, None, "reviewer-code", "Only registered visual reviewers"),
+        ):
+            with self.subTest(supplied=supplied, bound=bound, role=role):
+                manifest, _ = self.visual_review_manifest(
+                    supplied, bound=bound, role=role
+                )
+                with self.assertRaisesRegex(Rejected, message):
+                    self.runtime.prepare(manifest)
+                self.assertEqual(
+                    self.runtime.record(manifest["operation_id"])["state"],
+                    "not-started",
+                )
+
+    def test_visual_launch_mounts_exact_bound_inputs_and_allows_legacy_browser_only(
+        self,
+    ):
+        record, content = self.native_operation()
+        browser = {
+            "browser_capture": {
+                "operation_id": str(uuid4()),
+                "archive_digest": "a" * 64,
+            }
+        }
+        native = {
+            "native_capture": {
+                "operation_id": record["operation_id"],
+                "artifact_digest": digest(content),
+            }
+        }
+        both = {**browser, **native}
+
+        def browser_mount(operation, profile, context):
+            self.assertEqual(
+                context["document"]["browser_capture"], browser["browser_capture"]
+            )
+            target = self.runtime.inputs / "browser"
+            target.mkdir(mode=0o555)
+            target.chmod(0o555)
+
+        self.runtime.services = Mock()
+        self.runtime.services.before_phase.side_effect = browser_mount
+        for name, references, bound in (
+            ("mixed", both, both),
+            ("legacy", browser, None),
+        ):
+            with self.subTest(name=name):
+                self.runtime.inputs = self.root / name
+                self.runtime.inputs.mkdir()
+                manifest, profile = self.visual_review_manifest(references, bound=bound)
+                self.runtime.prepare(manifest)
+                with patch.object(
+                    self.runtime, "read_native_png", return_value=content
+                ):
+                    self.runtime.task_environment(manifest["operation_id"], profile, {})
+                self.assertTrue((self.runtime.inputs / "browser").is_dir())
+                self.assertEqual(
+                    (self.runtime.inputs / "native" / "render.png").exists(),
+                    name == "mixed",
+                )
+
+    def test_visual_launch_rechecks_context_and_refuses_a_missing_or_extra_mount(self):
+        browser = {
+            "browser_capture": {
+                "operation_id": str(uuid4()),
+                "archive_digest": "a" * 64,
+            }
+        }
+        manifest, profile = self.visual_review_manifest(browser, bound=browser)
+        self.runtime.prepare(manifest)
+        operation = manifest["operation_id"]
+        self.runtime.inputs = self.root / "dispatch-inputs"
+        self.runtime.inputs.mkdir()
+        with self.assertRaisesRegex(Rejected, "browser evidence mount is unavailable"):
+            self.runtime.task_environment(operation, profile, {})
+        self.runtime.services = Mock()
+        with self.assertRaisesRegex(Rejected, "could not be mounted read-only"):
+            self.runtime.task_environment(operation, profile, {})
+        stale = self.runtime.inputs / "browser"
+        stale.mkdir()
+        with self.assertRaisesRegex(Rejected, "already exist"):
+            self.runtime.task_environment(operation, profile, {})
+        stale.rmdir()
+
+        def mount_extra(*_args):
+            for kind in ("browser", "native"):
+                target = self.runtime.inputs / kind
+                target.mkdir()
+                target.chmod(0o555)
+
+        self.runtime.services.before_phase.side_effect = mount_extra
+        with self.assertRaisesRegex(Rejected, "lacks an authorized capture reference"):
+            self.runtime.task_environment(operation, profile, {})
+        artifact = self.runtime.artifacts / manifest["context_digest"]
+        artifact.write_bytes(
+            canonical({"factory_role": "reviewer-ux", "prompt": "different"})
+        )
+        self.runtime.services.before_phase.reset_mock()
+        with self.assertRaisesRegex(Rejected, "context bytes differ"):
+            self.runtime.task_environment(operation, profile, {})
+        self.runtime.services.before_phase.assert_not_called()
+
+    def native_operation(self):
+        operation = self.manifest["operation_id"]
+        self.runtime.prepare(self.manifest)
+        record = self.runtime.record(operation)
+        content = _png(bytes.fromhex("22446600") * (640 * 480))
+        evidence = {
+            **NATIVE_CHECK["evidence"][0],
+            "bytes": len(content),
+            "sha256": digest(content),
+            "width": 640,
+            "height": 480,
+            "repetitions": 2,
+        }
+        binding = {
+            "commit_sha": "a" * 40,
+            "tree_sha": "b" * 40,
+            "baseline_digest": "c" * 64,
+        }
+        source_digest = record["manifest"]["source_digest"]
+        plan = raw_plan()
+        plan["checks"].append(NATIVE_CHECK)
+        plan_digest = digest(canonical(plan))
+        report = report_for(parse_build_plan(plan), source_digest, plan_digest)
+        junit, native = plan["checks"]
+        report["checks"] = [
+            {
+                **junit,
+                "state": "passed",
+                "exit_code": 0,
+                "evidence": [
+                    {
+                        **junit["evidence"][0],
+                        "bytes": 28,
+                        "sha256": "1" * 64,
+                        "tests": 1,
+                        "skipped": 0,
+                        "failures": 0,
+                        "errors": 0,
+                    }
+                ],
+            },
+            {**native, "state": "passed", "exit_code": 0, "evidence": [evidence]},
+        ]
+        record["manifest"].update(
+            profile_id="dynamic-build-validation", phase="validation"
+        )
+        record.update(
+            native_build_binding=binding,
+            build_plan_version=2,
+            build_plan_digest=plan_digest,
+            state="exited",
+            descendants_terminated=True,
+            result={
+                "run_id": record["manifest"]["run_id"],
+                "operation_id": operation,
+                "execution_identity": record["execution_identity"],
+                "exit_code": 0,
+                "terminated": True,
+                "timed_out": False,
+                "canceled": False,
+                "log_truncated": False,
+                "automatic_checks": report,
+                "native_render_binding": deepcopy(binding),
+                "artifact": {
+                    "source_digest": source_digest,
+                    "result_digest": source_digest,
+                },
+            },
+        )
+        self.runtime.seal(record)
+        return record, content
+
+    def test_native_capture_requires_its_sealed_result_and_current_boot(self):
+        record, content = self.native_operation()
+        operation = record["operation_id"]
+        with patch.object(self.runtime, "read_native_png", return_value=content):
+            report, saved = self.runtime.native_capture(operation)
+            self.assertEqual(saved, content)
+            self.assertEqual(report["receipt_digest"], record["receipt_digest"])
+            self.assertEqual(
+                report["result_digest"], digest(canonical(record["result"]))
+            )
+            self.assertEqual(
+                report["commit_sha"], record["native_build_binding"]["commit_sha"]
+            )
+            for key in ("commit_sha", "tree_sha"):
+                tampered = deepcopy(record)
+                tampered["native_build_binding"][key] = "f" * 40
+                self.runtime.save(tampered)
+                with self.assertRaisesRegex(Conflict, "successful sealed validation"):
+                    self.runtime.native_capture(operation)
+            tampered = deepcopy(record)
+            tampered["result"]["automatic_checks"]["checks"][-1]["evidence"][0][
+                "sha256"
+            ] = ("f" * 64)
+            self.runtime.save(tampered)
+            with self.assertRaisesRegex(Conflict, "successful sealed validation"):
+                self.runtime.native_capture(operation)
+            self.runtime.save(record)
+            self.runtime.boot = str(uuid4())
+            with self.assertRaisesRegex(Conflict, "this worker boot"):
+                self.runtime.native_capture(operation)
+
+    def test_native_capture_can_only_mount_for_its_exact_run_source_and_digest(self):
+        record, content = self.native_operation()
+        self.runtime.inputs = self.root / "review-inputs"
+        self.runtime.inputs.mkdir()
+        reference = {
+            "operation_id": record["operation_id"],
+            "artifact_digest": digest(content),
+        }
+        review = {
+            **record,
+            "manifest": {**record["manifest"], "operation_id": str(uuid4())},
+        }
+        with patch.object(self.runtime, "read_native_png", return_value=content):
+            for key, value in (("source_digest", "f" * 64), ("run_id", str(uuid4()))):
+                different = {**review, "manifest": {**review["manifest"], key: value}}
+                with self.assertRaisesRegex(Rejected, "source or run"):
+                    self.runtime.native_review_inputs(different, reference)
+            with self.assertRaisesRegex(Rejected, "source or run"):
+                self.runtime.native_review_inputs(
+                    review, {**reference, "artifact_digest": "f" * 64}
+                )
+            self.assertFalse((self.runtime.inputs / "native").exists())
+            self.runtime.native_review_inputs(review, reference)
+        root = self.runtime.inputs / "native"
+        self.assertEqual((root / "render.png").read_bytes(), content)
+        self.assertEqual((root / "render.png").stat().st_mode & 0o777, 0o444)
+        self.assertEqual(
+            json.loads((root / "render.json").read_bytes())["operation_id"],
+            record["operation_id"],
+        )
+
+    def test_native_capture_file_is_removed_with_source_retention(self):
+        record, content = self.native_operation()
+        operation = record["operation_id"]
+        path = self.runtime.path(operation) / NATIVE_ARTIFACT
+        durable(path, content)
+        self.runtime.purge(operation, record["manifest"]["run_id"], ["source"])
+        self.assertFalse(path.exists())
 
     def test_factory_context_cannot_change_registered_role(self):
         profile = self.runtime.profiles["factory-intake"]
@@ -593,7 +908,7 @@ class CompactWorkerTests(unittest.TestCase):
         if terminated:
             self.assertFalse(exported.exists())
 
-    def test_pause_stops_both_task_uids_before_suspending_egress(self):
+    def test_pause_stops_task_uids_before_suspending_egress(self):
         operation = self.manifest["operation_id"]
         self.runtime.prepare(self.manifest)
         record = self.runtime.record(operation)
@@ -607,7 +922,9 @@ class CompactWorkerTests(unittest.TestCase):
             patch("viberr_executor.slot_processes.signal_tasks") as tasks,
         ):
             self.runtime.pause(operation)
-        tasks.assert_called_once_with(signal.SIGSTOP, (1000, 10003))
+        tasks.assert_called_once_with(
+            signal.SIGSTOP, (1000, 10003, NATIVE_RENDER_UID, NATIVE_APP_UID)
+        )
         self.runtime.connections.suspend.assert_called_once_with(operation)
         self.runtime.process = None
         self.runtime.active = ""

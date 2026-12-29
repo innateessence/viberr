@@ -331,7 +331,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
     def test_each_run_retains_its_source_and_first_comments_after_retry(self):
         import uuid
         from unittest.mock import patch
-        from runner_control.api import run_data
+        from runner_control.api import response_data
         from runner_control.services import claim_run
         from .services import refresh_issue_for_launch, requeue_items
 
@@ -390,7 +390,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         )
         first.refresh_from_db()
         self.assertEqual(first.source_snapshot, saved)
-        self.assertEqual(run_data(first)["source_snapshot"], saved)
+        self.assertEqual(response_data(first)["run"]["source_snapshot"], saved)
         self.assertEqual(second.source_snapshot["revision"], "b" * 64)
         self.assertEqual(second.source_snapshot["body"], "Second attempt instructions")
         self.assertNotIn("comments", second.source_snapshot)

@@ -7,6 +7,7 @@ from urllib.parse import quote
 from uuid import uuid5
 
 from django import forms
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Prefetch, Q
@@ -50,6 +51,7 @@ from viberr_runner.native_contract import (
 from viberr_runner.native_evidence import EvidenceError, validate_native_evidence
 from viberr_runner.policy import PolicyError
 from viberr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
+from viberr_runner.reference_docs import frozen_instruction_texts
 from viberr_runner.review_contract import git_sha
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
@@ -75,6 +77,14 @@ from .run_diagnostics import execution_diagnostics
 REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
 )
+DOCUMENTATION_CATALOG_INVALID = (
+    "Project documentation approval is invalid; review Advanced settings."
+)
+DOCUMENTATION_CATALOG_UNAVAILABLE = (
+    "Project documentation approval is unavailable; review Advanced settings."
+)
+IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE = "Remove credential material from the implementation instructions before dispatching work."
+INSTRUCTION_HTTPS_URL = re.compile(r"https://[^\s<>\"'`]+", re.I)
 AUTOMATIC_OUTCOME_LABELS = {"waiting": "Waiting", "needs_input": "Needs input"}
 AUTOMATIC_METRICS = (
     ("tests", "Tests"),
@@ -95,6 +105,7 @@ GATE_BUDGET_FIELDS = {
     "five_hour_remaining_percent",
 }
 GATE_DRAIN_FIELDS = {"drain_at_hours", "drain_remaining_percent"}
+WEEKLY_ONLY_RESERVE_WAIT = "Weekly-only coverage requires a 0% 5-hour reserve."
 GATE_WAIT_REASONS = (
     (("release_disabled",), "Execution is disabled pending release qualification."),
     (("paused",), "Processing is paused."),
@@ -374,22 +385,41 @@ def _reports_account_blocker(reading, profile_accounts):
     )
 
 
+def weekly_only_reserve_conflict(reading):
+    return (
+        reading.get("backend") == "codex"
+        and reading.get("status") == "conflict"
+        and reading.get("window_capability") == "weekly_only"
+    )
+
+
 def queued_profile_account_wait(report, profile_accounts, workflow_accounts):
     legacy = report["schema_version"] == 1
+    readings = report.get("readings") or []
+    participating = [
+        reading
+        for reading in readings
+        if isinstance(reading, dict)
+        and gate_account_key(reading) in workflow_accounts
+        and (legacy or _reports_account_blocker(reading, profile_accounts))
+    ]
     for codes, label in GATE_WAIT_REASONS:
         matches = [code for code in codes if code in report["reasons"]]
         if not matches:
             continue
         if not matches[0].startswith("usage_"):
             return label
-        readings = report.get("readings") or []
+        if (
+            not legacy
+            and "usage_reserve" in matches
+            and any(weekly_only_reserve_conflict(reading) for reading in participating)
+        ):
+            return WEEKLY_ONLY_RESERVE_WAIT
         statuses = [code.removeprefix("usage_") for code in matches]
         if any(
-            isinstance(reading, dict)
-            and reading.get("status") in statuses
-            and gate_account_key(reading) in workflow_accounts
-            and (legacy or _reports_account_blocker(reading, profile_accounts))
-            for reading in readings
+            reading.get("status") in statuses
+            and (legacy or not weekly_only_reserve_conflict(reading))
+            for reading in participating
         ):
             return label
         if (
@@ -433,12 +463,10 @@ def present_payload(run, payload, *, bearer="", preserve_secret_versions=False):
             payload,
             preserve_secret_versions=preserve_secret_versions,
         )
-        return (
-            redact_payload(
-                safe, secrets, preserve_secret_versions=preserve_secret_versions
-            ),
-            "",
+        safe = redact_payload(
+            safe, secrets, preserve_secret_versions=preserve_secret_versions
         )
+        return WorkspaceRedaction().redact_documentation_echoes(run, safe), ""
     except ValidationError:
         return None, REDACTION_UNAVAILABLE
 
@@ -518,6 +546,101 @@ class WorkspaceRedaction:
         )
         return [value for token in active_tokens for value in (str(token), token.hex)]
 
+    @cached_property
+    def documentation_patterns(self):
+        return {}
+
+    @cached_property
+    def instruction_urls(self):
+        return {}
+
+    @sensitive_variables()
+    def unsafe_instruction_urls(self, instructions):
+        if not instructions:
+            return ()
+        if instructions not in self.instruction_urls:
+            urls = set()
+            for match in INSTRUCTION_HTTPS_URL.findall(instructions):
+                url = "https://" + match[8:]
+                target = url.partition(")")[0]
+                for candidate in (url, target):
+                    urls.update((candidate, candidate.rstrip(".,;:!?)]}")))
+            self.instruction_urls[instructions] = tuple(
+                url
+                for url in sorted(urls)
+                if not documentation_catalog_is_safe([url], redaction=self)
+            )
+        return self.instruction_urls[instructions]
+
+    @sensitive_variables()
+    def unsafe_frozen_instruction_urls(self, run):
+        snapshot = run.configuration_snapshot
+        if snapshot.get("execution_kind") != "native" or not (
+            snapshot.get("documentation_urls")
+            or snapshot.get("fix_intent") == "private"
+            and run.item_id is not None
+            and run.item.source in {QueueItem.Source.MANUAL, QueueItem.Source.GITHUB}
+            and not snapshot.get("followup")
+            and snapshot.get("workflow") != "triage"
+            and not any(key in snapshot for key in ("review", "analysis"))
+        ):
+            return ()
+        instructions = frozen_instruction_texts(snapshot)
+        return tuple(
+            dict.fromkeys(
+                url
+                for value in instructions
+                for url in self.unsafe_instruction_urls(value)
+            )
+        )
+
+    @sensitive_variables()
+    def documentation_echo_pattern(self, run):
+        urls = run.configuration_snapshot.get("documentation_urls") or ()
+        return self.catalog_echo_pattern(
+            [*urls, *self.unsafe_frozen_instruction_urls(run)]
+        )
+
+    @sensitive_variables()
+    def catalog_echo_pattern(self, urls):
+        if not urls:
+            return None
+        key = tuple(urls)
+        if key not in self.documentation_patterns:
+            pattern = None
+            if not documentation_catalog_is_safe(urls, redaction=self):
+                parts = [re.escape(url) for url in urls]
+                app_secrets = documentation_app_secrets(urls)
+                stored = [*(self.credential_secrets or ()), *self.retired_fingerprints]
+                if any(CLAIM_TOKEN_TEXT.search(url) for url in urls):
+                    stored.extend(self.active_claims)
+                known = set(app_secrets) | {
+                    secret
+                    for secret in stored
+                    if secret
+                    and any(secret.casefold() in url.casefold() for url in urls)
+                }
+                for secret in sorted(known, key=len, reverse=True):
+                    literal = re.escape(secret)
+                    parts.append(
+                        rf"(?<![a-z0-9]){literal}(?![a-z0-9])"
+                        if len(secret) < 12
+                        else literal
+                    )
+                pattern = re.compile("|".join(parts), re.I)
+            self.documentation_patterns[key] = pattern
+        return self.documentation_patterns[key]
+
+    @sensitive_variables()
+    def redact_documentation_echoes(self, run, payload):
+        pattern = self.documentation_echo_pattern(run)
+        return redact_documentation_values(payload, pattern) if pattern else payload
+
+    @sensitive_variables()
+    def redact_catalog_echoes(self, urls, payload):
+        pattern = self.catalog_echo_pattern(urls)
+        return redact_documentation_values(payload, pattern) if pattern else payload
+
     @sensitive_variables()
     def present(
         self,
@@ -555,12 +678,12 @@ class WorkspaceRedaction:
                 self.credential_secrets,
                 preserve_secret_versions=preserve_secret_versions,
             )
-            return (
-                redact_payload(
-                    safe, secrets, preserve_secret_versions=preserve_secret_versions
-                ),
-                "",
+            safe = redact_payload(
+                safe, secrets, preserve_secret_versions=preserve_secret_versions
             )
+            return (
+                self.redact_documentation_echoes(run, safe) if run is not None else safe
+            ), ""
         except ValidationError:
             return None, REDACTION_UNAVAILABLE
 
@@ -576,6 +699,76 @@ def present_workspace_payload(
         configuration=configuration,
         preserve_secret_versions=preserve_secret_versions,
     )
+
+
+@sensitive_variables()
+def documentation_app_secrets(urls):
+    app_secrets = (
+        settings.VIBERR_API_TOKEN,
+        settings.VIBERR_CREDENTIAL_KEY,
+        settings.SECRET_KEY,
+        *settings.SECRET_KEY_FALLBACKS,
+        *(database.get("PASSWORD", "") for database in settings.DATABASES.values()),
+    )
+    values = [
+        url.removeprefix("https://").casefold() for url in urls if isinstance(url, str)
+    ]
+    components = set()
+    for value in values:
+        host, _, path = value.partition("/")
+        components.update(host.split("."))
+        components.update(path.split("/"))
+    # Match short values as complete labels or components. An incidental substring is common.
+    return [
+        secret
+        for secret in app_secrets
+        if secret
+        and (
+            secret.casefold() in components
+            if len(secret) < 12
+            else any(secret.casefold() in value for value in values)
+        )
+    ]
+
+
+@sensitive_variables()
+def documentation_catalog_is_safe(urls, *, secrets=(), redaction=None):
+    if not urls:
+        return True
+    if documentation_app_secrets(urls):
+        return False
+    safe, _ = (redaction or WorkspaceRedaction()).present(urls, secrets=secrets)
+    return safe == urls
+
+
+@sensitive_variables()
+def redact_documentation_values(payload, pattern):
+    if isinstance(payload, str):
+        return pattern.sub("[redacted]", payload)
+    if isinstance(payload, list):
+        return [redact_documentation_values(item, pattern) for item in payload]
+    if isinstance(payload, dict):
+        return {
+            key: redact_documentation_values(item, pattern)
+            for key, item in payload.items()
+            if not pattern.search(key)
+        }
+    return payload
+
+
+def visible_factory_documents(run, rows, *, redaction):
+    if not redaction.documentation_echo_pattern(run):
+        return rows
+    return [
+        (
+            {**row, "document": None}
+            if row["role"] == "intake"
+            or redaction.redact_documentation_echoes(run, row["document"])
+            != row["document"]
+            else row
+        )
+        for row in rows
+    ]
 
 
 def project_presentation_configuration(configuration):
@@ -1083,6 +1276,9 @@ def present_run(run, *, redaction=None):
     if is_analysis_run(run):
         return present_analysis_run(run, redaction)
     safe = copy(run)
+    safe._factory_documents = visible_factory_documents(
+        run, getattr(run, "_factory_documents", []), redaction=redaction
+    )
     safe.triage_run = is_triage_run(run)
     safe.stage_label = run_stage_label(run)
     policy = run.configuration_snapshot.get("execution_policy")
@@ -1122,10 +1318,10 @@ def present_run(run, *, redaction=None):
         title,
         *[getattr(run, field) for field in fields],
         run.runner.name,
-        getattr(run, "_factory_documents", []),
+        safe._factory_documents,
         getattr(run, "_publication_observation", None),
         getattr(run, "_factory_authority", {}),
-        execution_diagnostics(run),
+        execution_diagnostics(safe),
     ]
     data, error = redaction.present(payload, run=run)
     safe.presentation_error = error
@@ -1150,7 +1346,10 @@ def present_run(run, *, redaction=None):
         and run.result_status == QueueItem.Status.SUCCEEDED
         and not run.result_url
     )
-    if safe.private_fix_attempt:
+    if (
+        safe.private_fix_attempt
+        or redaction.redact_documentation_echoes(run, run.result_url) != run.result_url
+    ):
         safe.result_url = ""
     if error:
         safe.wait_reason = error
@@ -1187,7 +1386,9 @@ def present_run(run, *, redaction=None):
 
 @sensitive_variables()
 def automatic_intake_plan(run, *, redaction):
-    for entry in getattr(run, "_factory_documents", ()):
+    for entry in visible_factory_documents(
+        run, getattr(run, "_factory_documents", ()), redaction=redaction
+    ):
         document = entry["document"]
         if (
             entry["role"] != "intake"
@@ -1534,9 +1735,68 @@ def usage_entry_current(entry, revisions, latest_checked, now):
     )
 
 
+def incomplete_codex_ready(reading):
+    if (
+        reading["backend"] != "codex"
+        or reading["status"] != "ready"
+        or reading.get("token_budget") is None
+        or reading.get("window_capability") == "weekly_only"
+    ):
+        return False
+    windows = reading["windows"]
+    return (
+        len(windows) != 2
+        or {row["window_id"] for row in windows} != {"weekly", "five_hour"}
+        or any(
+            row["status"] != "ready"
+            or row["remaining_percent"] is None
+            or row["reset_at"] is None
+            for row in windows
+        )
+    )
+
+
+def subscription_window_note(reading, now):
+    if reading["backend"] != "codex":
+        return ""
+    windows = reading["windows"]
+    if reading.get("window_capability") == "weekly_only":
+        [weekly] = windows
+        observed = gate_timestamp(weekly.get("observed_at"))
+        reset = gate_timestamp(weekly.get("reset_at"))
+        if (
+            observed is None
+            or observed > now
+            or reset is None
+            or usage_observation_expired(observed, now, reset)
+        ):
+            return ""
+        if weekly_only_reserve_conflict(reading):
+            return WEEKLY_ONLY_RESERVE_WAIT
+        return "Weekly-only coverage confirmed."
+    if (
+        reading.get("token_budget")
+        and reading["status"] == "missing"
+        and not any(
+            window["window_id"] == "five_hour"
+            and window["status"] in {"ready", "reserve"}
+            and window["remaining_percent"] is not None
+            and window["reset_at"] is not None
+            for window in windows
+        )
+    ):
+        return "A 5-hour reading or Codex confirmation of weekly-only coverage is required."
+    return ""
+
+
 def activity_usage_fresh(reading, checked, now):
     windows = {window["window_id"]: window for window in reading["windows"]}
-    if set(windows) != {"weekly", "five_hour"}:
+    required = (
+        {"weekly"}
+        if reading.get("window_capability") == "weekly_only"
+        else {"weekly", "five_hour"}
+    )
+    if set(windows) != required:
         return False
     for window in windows.values():
         observed = gate_timestamp(window.get("observed_at"))
@@ -1661,13 +1921,23 @@ def present_gates(
             safe.activity_readings if for_activity else safe.report.get("readings", [])
         )
         for reading in readings:
+            if entry.report.get("schema_version") == 2 and incomplete_codex_ready(
+                reading
+            ):
+                reading["status"] = "missing"
             if "token_budget" not in reading:
                 reading["token_budget"] = safe.report.get("token_budget")
             reading["connection_name"] = data[2].get(
                 str(reading.get("credential_id")), "Subscription connection"
             )
+            if not safe.stale and not safe.configuration_changed:
+                reading["window_note"] = subscription_window_note(reading, now)
             drain = reading.get("weekly_drain")
             if drain:
+                checked = reading.get("activity_checked_at", entry.checked_at)
+                reading["weekly_drain_stale"] = not activity_usage_fresh(
+                    reading, checked, now
+                )
                 reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))
         result.append(safe)
     seen = set()

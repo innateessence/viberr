@@ -215,7 +215,14 @@ class NativeCLIAdapter:
         raise NativeSessionError("Selected native runner profile is unavailable.")
 
     def context(
-        self, account, prompt, kind, *, factory_role=None, browser_capture=None
+        self,
+        account,
+        prompt,
+        kind,
+        *,
+        factory_role=None,
+        browser_capture=None,
+        native_capture=None,
     ):
         value = {
             "schema_version": 1,
@@ -251,6 +258,12 @@ class NativeCLIAdapter:
             value["browser_capture"] = validate_browser_capture(
                 factory_role, browser_capture
             )
+        if native_capture is not None:
+            from .native_conformance import validate_native_capture
+
+            value["native_capture"] = validate_native_capture(
+                factory_role, native_capture
+            )
         return value
 
     def prepare(
@@ -266,9 +279,12 @@ class NativeCLIAdapter:
         credential,
         factory_role=None,
         browser_capture=None,
+        native_capture=None,
+        expected_visual_inputs_digest=None,
     ):
         if self.provider == "geminicli" and not (
             browser_capture is None
+            and native_capture is None
             and (
                 (factory_role == PRIVATE_REVIEW_ROLE and prompt == REVIEW_PROMPT)
                 or (
@@ -300,15 +316,22 @@ class NativeCLIAdapter:
             "credential_version": reference["version"],
             "model": model,
         }
-        context = canonical(
-            self.context(
-                account,
-                prompt,
-                reference["kind"],
-                factory_role=factory_role,
-                browser_capture=browser_capture,
-            )
+        document = self.context(
+            account,
+            prompt,
+            reference["kind"],
+            factory_role=factory_role,
+            browser_capture=browser_capture,
+            native_capture=native_capture,
         )
+        if expected_visual_inputs_digest is not None:
+            from viberr_executor.contracts import visual_inputs_digest
+
+            if visual_inputs_digest(document) != expected_visual_inputs_digest:
+                raise NativeSessionError(
+                    "Visual role context differs from its required capture inputs."
+                )
+        context = canonical(document)
         manifest = {
             "schema_version": 1,
             "run_id": run_id,
@@ -321,6 +344,11 @@ class NativeCLIAdapter:
             "limits": profile.data()["limits"],
             "deadline": deadline,
             "network_hosts": list(profile.network_hosts),
+            **(
+                {"visual_inputs_digest": expected_visual_inputs_digest}
+                if expected_visual_inputs_digest is not None
+                else {}
+            ),
         }
         Manifest.parse(manifest, profile)
         capabilities = self.client.capabilities()

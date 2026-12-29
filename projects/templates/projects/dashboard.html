@@ -100,6 +100,7 @@
           <span class="dashboard-badge dashboard-{{ account.tone }}">{{ account.status }}</span>
         </div>
         {% if account.local %}<p class="dashboard-meta">OpenCode / Ollama · No subscription quota</p>{% endif %}
+        {% if account.window_note %}<p class="dashboard-meta">{{ account.window_note }}</p>{% endif %}
         {% for window in account.windows %}
         <div class="dashboard-window">
           <div><span id="usage-{{ account.pk }}-{{ forloop.counter }}">{{ window.label }} remaining</span><strong>{% if window.remaining != None %}{{ window.remaining }}%{% else %}{{ window.status }}{% endif %}</strong></div>

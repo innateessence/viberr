@@ -7,14 +7,31 @@ from uuid import uuid4
 
 from .automatic import (
     AutomaticChecksError,
+    append_native_visual_check,
     automatic_project,
     cache_binding,
     freeze_automatic_checks,
     load_baseline,
 )
-from .factory_contract import FactoryContractError, artifact_document, validate_payload
+from .factory_contract import (
+    FactoryContractError,
+    artifact_document,
+    coverage_receipt,
+    validate_payload,
+    validate_review_report,
+)
+from .factory_references import (
+    approved_urls,
+    check_reference_authority,
+    freeze_intake_references,
+    freeze_prompt,
+    prepared_prompt,
+    reject_reference_echo,
+    saved_references,
+)
 from .factory_roles import prompt, retain_criteria, validate_issue_intake
 from .factory_routing import factory_progress_stage
+from .factory_visual import expected_visual_inputs
 from .native_contract import agent_intent, agent_result, digest, plan_document
 from .native_sessions import NativeSession, NativeSessionError
 from .native_validation import CandidateSource
@@ -43,7 +60,27 @@ class FactoryLifecycle:
         return self.host.snapshot["effective"]["factory"]
 
     def source(self):
+        from .review_batches import (
+            REVIEW_COVERAGE_VERSION,
+            ReviewBatchError,
+            review_checkout_identity,
+        )
+
         checkout = self.host.workspace().checkout
+        if (
+            self.host.snapshot.get("factory_review_coverage_version")
+            == REVIEW_COVERAGE_VERSION
+        ):
+            try:
+                commit, tree = review_checkout_identity(checkout)
+            except ReviewBatchError as exc:
+                raise NativeSessionError(str(exc)) from None
+            source = CandidateSource.from_git(checkout, commit)
+            if source.tree_sha != tree:
+                raise NativeSessionError(
+                    "Factory role source differs from its inspected checkout tree."
+                )
+            return source
         return CandidateSource.from_git(checkout, git(["rev-parse", "HEAD"], checkout))
 
     def specification_payload(self):
@@ -62,6 +99,8 @@ class FactoryLifecycle:
             )
         if self.host.followup:
             return self.host.automatic_followup_checks()
+        if "retained_fix" in self.host.snapshot:
+            return self.host.native["retained_requirements"]["automatic_checks"]
         if "automatic_baseline" in self.state:
             return self.state["automatic_baseline"]
         binding = cache_binding(
@@ -277,14 +316,45 @@ class FactoryLifecycle:
         self.host.save()
         return saved
 
-    def run_role(self, role, *, key, payload=None, source=None, next_stage=None):
-        from .native_conformance import (
-            FactoryNativeAdapter,
-            require_factory_capabilities,
+    def require_role_registration(self, role, capabilities):
+        from .native_conformance import require_factory_capabilities
+
+        selected = require_factory_capabilities(capabilities, [role])[role]
+        frozen = self.host.native["context"]["document"]["factory"]["profiles"].get(
+            role
         )
+        if (
+            frozen is None
+            or {k: v for k, v in frozen.items() if k != "registration"} != selected
+        ):
+            raise ReconciliationRequired(
+                "Factory role registration changed; reconcile the original worker boot."
+            )
+
+    def run_role(
+        self,
+        role,
+        *,
+        key,
+        payload=None,
+        source=None,
+        next_stage=None,
+        review_stage=None,
+        before_dispatch=None,
+    ):
+        from .native_conformance import FactoryNativeAdapter
+        from .review_batches import REVIEW_COVERAGE_VERSION
 
         source = source or self.source()
-        self.recovery()
+        retained = "retained_fix" in self.host.snapshot
+        if retained:
+            from .retained_candidate import require_restored_candidate
+
+            require_restored_candidate(
+                self.host.workspace(), self.host.retained_candidate, source=source
+            )
+        if review_stage is None:
+            self.recovery()
         automatic = automatic_project(self.host.snapshot)
         previous = self.state["artifacts"].get(key)
         if previous is not None:
@@ -312,28 +382,30 @@ class FactoryLifecycle:
                 )
             return previous
         data = self.state["roles"].setdefault(key, {})
+        urls = approved_urls(self.host) if role == "intake" else []
+        references = (
+            saved_references(self.host, self.state)
+            if role in {"specification", "build"}
+            else []
+        )
         automatic_baseline = None
         if automatic and role == "intake":
             automatic_baseline = self.automatic_intake(source)
         elif automatic and role == "build":
             automatic_baseline = self.host.automatic_checks
-        capabilities = self.host.executor.capabilities()
-        selected = require_factory_capabilities(capabilities, [role])[role]
-        frozen = self.host.native["context"]["document"]["factory"]["profiles"].get(
-            role
+        append_visual = (
+            role == "intake"
+            and automatic_baseline is not None
+            and self.host.factory_enabled
+            and self.host.snapshot.get("factory_review_evidence_version") == 2
+            and not self.host.followup
+            and not retained
+            and not self.host.native["context"]["document"].get("factory_generation")
         )
-        if (
-            frozen is None
-            or {k: v for k, v in frozen.items() if k != "registration"} != selected
-        ):
-            raise ReconciliationRequired(
-                "Factory role registration changed; reconcile the original worker boot."
-            )
-        account = self.host.factory_role_account(role)
-        underlying = self.host.registry.create(account["backend"], self.host.executor)
-        adapter = FactoryNativeAdapter(underlying, role, capabilities)
-        if not data.get("request"):
-            text, prompt_digest, input_digest = prompt(
+        bind_review_inputs = review_stage is not None or before_dispatch is not None
+
+        def make_prompt():
+            return prompt(
                 role,
                 self.host.native["context"]["document"],
                 self.configuration,
@@ -342,7 +414,17 @@ class FactoryLifecycle:
                 and self.host.run["item"].get("source") == "github",
                 pull_request_feedback=self.host.native.get("followup_feedback"),
                 automatic_baseline=automatic_baseline,
+                append_visual=append_visual,
+                review_stage=review_stage,
+                stable_inputs=bind_review_inputs,
+                documentation_urls=urls,
+                references=references,
+                retained_replay=retained,
             )
+
+        frozen_prompt = make_prompt() if bind_review_inputs else None
+        if not data.get("request"):
+            text, prompt_digest, input_digest = frozen_prompt or make_prompt()
             deadline = self.state.setdefault(
                 "agent_deadline",
                 self.host.stage_deadline("implementation_timeout_seconds"),
@@ -351,36 +433,94 @@ class FactoryLifecycle:
                 "operation_id": str(uuid4()),
                 "deadline": deadline,
                 "source_commit": source.commit_sha,
-                "prompt": text,
+                **(
+                    {"review_stage": deepcopy(review_stage)}
+                    if review_stage is not None
+                    else {}
+                ),
                 "prompt_digest": prompt_digest,
                 "input_digest": input_digest,
                 "source_digest": source.digest,
                 "round": self.state["round"],
                 "browser_capture": deepcopy((payload or {}).get("browser_capture")),
+                "native_capture": deepcopy((payload or {}).get("native_capture")),
+                **(
+                    {"publication_decision": True}
+                    if role == "decision"
+                    and "publication_specification" in (payload or {})
+                    else {}
+                ),
                 "specification_id": self.host.native.get("plan", {}).get("id"),
                 "specification_digest": self.host.native.get("plan", {}).get(
                     "digest", ""
                 ),
             }
-            save_artifact(
-                self.host.workspace(),
-                data["request"]["operation_id"],
-                "input.tar",
-                source.archive,
-            )
+            if review_stage is None:
+                freeze_prompt(
+                    self.host.workspace(),
+                    data["request"],
+                    text,
+                    private=bool(references),
+                )
+                save_artifact(
+                    self.host.workspace(),
+                    data["request"]["operation_id"],
+                    "input.tar",
+                    source.archive,
+                )
             self.host.save()
         request = data["request"]
-        if request["source_digest"] != source.digest:
+        visual = (payload or {}).get("visual")
+        visual_digest = expected_visual_inputs(
+            role, visual["document"]["payload"] if visual is not None else None
+        )
+        if request["source_digest"] != source.digest or (
+            retained and request["source_commit"] != source.commit_sha
+        ):
             raise ReconciliationRequired(
                 "Factory role source changed while its original operation was pending."
             )
-        original = artifact_file(
-            self.host.workspace(), request["operation_id"], "input.tar"
-        ).read_bytes()
+        if frozen_prompt is not None:
+            text, prompt_digest, input_digest = frozen_prompt
+            if any(
+                request.get(field) != value
+                for field, value in {
+                    "source_commit": source.commit_sha,
+                    "round": self.state["round"],
+                    "prompt_digest": prompt_digest,
+                    "input_digest": input_digest,
+                    "review_stage": review_stage,
+                    "specification_id": self.host.native["plan"]["id"],
+                    "specification_digest": self.host.native["plan"]["digest"],
+                }.items()
+            ):
+                raise ReconciliationRequired(
+                    "Frozen review stage inputs changed; the original result cannot be reused."
+                )
+        if review_stage is not None:
+            if data.get("successful"):
+                return self.staged_review_result(data, role, review_stage)
+            original = source.archive
+        else:
+            text = prepared_prompt(
+                self.host.workspace(), request, private=bool(references)
+            )
+            if hashlib.sha256(text.encode()).hexdigest() != request["prompt_digest"]:
+                raise ReconciliationRequired(
+                    "Saved factory role prompt differs from its original digest."
+                )
+            original = artifact_file(
+                self.host.workspace(), request["operation_id"], "input.tar"
+            ).read_bytes()
         if hashlib.sha256(original).hexdigest() != request["source_digest"]:
             raise ReconciliationRequired(
                 "Original factory role input is missing or changed."
             )
+        capabilities = self.host.executor.capabilities()
+        self.require_role_registration(role, capabilities)
+        account = self.host.factory_role_account(role)
+        underlying = self.host.registry.create(account["backend"], self.host.executor)
+        adapter = FactoryNativeAdapter(underlying, role, capabilities)
         request["deadline"] = self.recovery().begin_role(
             role,
             request["operation_id"],
@@ -395,11 +535,14 @@ class FactoryLifecycle:
                     )
                 },
                 **({"account": account} if routed_fix(self.host.snapshot) else {}),
+                **({"review_stage": review_stage} if review_stage is not None else {}),
             },
         )
         self.host.save()
         if not data.get("session"):
             self.host.require_human_dispatch()
+            if (urls or references) and not check_reference_authority(self.host):
+                return None
             grant = self.host.factory_role_grant(role)
             self.host.resources.reserve(self.host.run_id, request["operation_id"])
             options = (
@@ -407,11 +550,15 @@ class FactoryLifecycle:
                 if request["browser_capture"] is not None
                 else {}
             )
+            if request.get("native_capture") is not None:
+                options["native_capture"] = request["native_capture"]
+            if visual_digest is not None:
+                options["expected_visual_inputs_digest"] = visual_digest
             session = adapter.prepare(
                 run_id=self.host.run_id,
                 operation_id=request["operation_id"],
                 source=original,
-                prompt=request["prompt"],
+                prompt=text,
                 model=account["model"],
                 policy=self.host.policy.to_data(),
                 deadline=request["deadline"],
@@ -431,6 +578,10 @@ class FactoryLifecycle:
             )
         if request.get("native_input_digest") != session.manifest["context_digest"]:
             raise ReconciliationRequired("Frozen factory native input binding changed.")
+        if session.manifest.get("visual_inputs_digest") != visual_digest:
+            raise ReconciliationRequired(
+                "Prepared visual review differs from the required capture inputs."
+            )
         descriptor = {
             "role": role,
             "round": request["round"],
@@ -438,6 +589,7 @@ class FactoryLifecycle:
             "input_digest": request["native_input_digest"],
             "specification_id": request["specification_id"],
             "specification_digest": request["specification_digest"],
+            **({"review_stage": review_stage} if review_stage is not None else {}),
         }
         intent = agent_intent(
             **self.host.context_binding(),
@@ -456,7 +608,9 @@ class FactoryLifecycle:
 
             def before_start():
                 if not self.recovery().before_dispatch(
-                    request["operation_id"], start_issue_branch=role == "build"
+                    request["operation_id"],
+                    start_issue_branch=role == "build" and not retained,
+                    verify_input=before_dispatch,
                 ):
                     return False
                 data["start_intent"] = True
@@ -472,7 +626,9 @@ class FactoryLifecycle:
             return None
         if observed["state"] == "running":
             events = (
-                adapter.events(session) if "followup" not in self.host.snapshot else []
+                adapter.events(session)
+                if not (urls or references) and "followup" not in self.host.snapshot
+                else []
             )
             self.host.status(
                 factory_progress_stage(role),
@@ -487,22 +643,64 @@ class FactoryLifecycle:
         outcome = adapter.outcome(session, original)
         if outcome.get("successful") is not True:
             raise NativeSessionError("Factory role did not finish successfully.")
+        if self.host.snapshot.get(
+            "factory_review_coverage_version"
+        ) == REVIEW_COVERAGE_VERSION and any(
+            saved.get("acknowledged")
+            and saved["kind"] == "native_agent"
+            and saved["payload"]["session_id"] == outcome["session_id"]
+            and saved["payload"]["receipt"]["operation_id"] != request["operation_id"]
+            for saved in self.host.native.get("metadata", {}).values()
+        ):
+            raise NativeSessionError(
+                "Factory role reused another native session identity."
+            )
+        payload = outcome["role_result"]
+        if role == "intake" and "documentation" in payload:
+            raise NativeSessionError("Only the runner records documentation receipts.")
+        if (
+            role == "decision"
+            and "pending_verification" in payload
+            and not request.get("publication_decision")
+        ):
+            raise NativeSessionError(
+                "Decision was not dispatched with the publication verification criteria."
+            )
+        reject_reference_echo(payload, references, catalog=urls)
+        try:
+            if review_stage is not None:
+                validate_review_report(payload, review_stage["kind"])
+            else:
+                validate_payload(role, payload)
+        except FactoryContractError as exc:
+            raise NativeSessionError(str(exc)) from None
+        if retained and outcome["source"] != original:
+            raise NativeSessionError(
+                "Retained publication cannot change the restored candidate."
+            )
+        if role != "build" and outcome["source"] != original:
+            raise NativeSessionError("Read-only factory role changed candidate source.")
         result = agent_result(
             intent_id=data["intent_id"],
             session=session,
             outcome=outcome,
             observed=observed,
+            **(
+                {"review_report": payload, "report_digest": digest(payload)}
+                if review_stage is not None
+                else {}
+            ),
         )
+        if retained and (
+            result["receipt"]["source_digest"] != source.digest
+            or result["receipt"]["export_digest"] != source.digest
+        ):
+            raise NativeSessionError(
+                "Retained publication receipt differs from the restored candidate."
+            )
         data["result_id"] = self.host.artifact(
             "native_agent", result, "factory-result:" + request["operation_id"]
         )
-        payload = outcome["role_result"]
-        try:
-            validate_payload(role, payload)
-        except FactoryContractError as exc:
-            raise NativeSessionError(str(exc)) from None
-        if role != "build" and outcome["source"] != original:
-            raise NativeSessionError("Read-only factory role changed candidate source.")
         if role == "intake":
             if "questions_about" in payload and not automatic:
                 raise NativeSessionError(
@@ -512,14 +710,26 @@ class FactoryLifecycle:
                 payload = dict(payload)
                 proposed = payload.pop("automatic_checks", None)
                 if payload["verdict"] == "accept":
+                    if (
+                        retained
+                        and proposed is not None
+                        and proposed != automatic_baseline
+                    ):
+                        raise NativeSessionError(
+                            "Retained publication cannot change the original Automatic checks."
+                        )
                     baseline = (
                         automatic_baseline
                         if automatic_baseline is not None
                         else proposed
                     )
+                    if append_visual:
+                        baseline = append_native_visual_check(
+                            automatic_baseline, proposed
+                        )
                     payload["automatic_checks"] = (
                         baseline
-                        if self.host.followup
+                        if self.host.followup or retained
                         else freeze_automatic_checks(baseline, source)
                     )
             validate_issue_intake(
@@ -530,18 +740,23 @@ class FactoryLifecycle:
             previous = self.state.get("previous_specification")
             if previous and payload["verdict"] == "accept":
                 retain_criteria(previous["document"]["payload"], payload)
-        save_artifact(
-            self.host.workspace(),
-            request["operation_id"],
-            "output.tar",
-            outcome["source"],
-        )
-        save_artifact(
-            self.host.workspace(),
-            request["operation_id"],
-            "result.json",
-            json.dumps(outcome["artifact"], sort_keys=True).encode(),
-        )
+            payload = freeze_intake_references(self.host, data, payload, urls)
+            if payload is None:
+                return None
+        if review_stage is None:
+            save_artifact(
+                self.host.workspace(),
+                request["operation_id"],
+                "output.tar",
+                outcome["source"],
+            )
+            save_artifact(
+                self.host.workspace(),
+                request["operation_id"],
+                "result.json",
+                json.dumps(outcome["artifact"], sort_keys=True).encode(),
+            )
+            data["role_result"] = payload
         receipt = result["receipt"]
         data.update(
             successful=True,
@@ -549,7 +764,6 @@ class FactoryLifecycle:
             agent_version=outcome["agent_version"],
             log_digest=outcome["log_digest"],
             export_digest=outcome["artifact"]["result_digest"],
-            role_result=payload,
         )
         data["execution"] = {
             "intent_id": data["intent_id"],
@@ -567,6 +781,8 @@ class FactoryLifecycle:
             "ended_at": receipt["ended_at"],
         }
         self.host.save()
+        if review_stage is not None:
+            return self.staged_review_result(data, role, review_stage)
         if role == "build":
             return {"build_complete": True, "operation_id": request["operation_id"]}
         saved = self.save_artifact(
@@ -576,6 +792,50 @@ class FactoryLifecycle:
             self.state["stage"] = next_stage
             self.host.save()
         return saved
+
+    def staged_review_result(self, data, role, review_stage):
+        operation = data["request"]["operation_id"]
+        saved = self.host.native.get("metadata", {}).get(
+            "factory-result:" + operation, {}
+        )
+        if not saved.get("acknowledged") or saved.get("operation_id") != data.get(
+            "result_id"
+        ):
+            raise ReconciliationRequired(
+                "Completed review stage lacks its original native receipt."
+            )
+        result = saved["payload"]
+        intent = (
+            self.host.native.get("intents", {})
+            .get(data.get("intent_id"), {})
+            .get("data", {})
+        )
+        descriptor = intent.get("factory", {})
+        if (
+            result.get("intent_id") != data.get("intent_id")
+            or result.get("receipt", {}).get("operation_id") != operation
+            or descriptor.get("role") != role
+            or descriptor.get("review_stage") != review_stage
+            or descriptor.get("prompt_digest") != data["request"]["prompt_digest"]
+            or descriptor.get("input_digest") != data["request"]["native_input_digest"]
+            or intent.get("session", {}).get("manifest", {}).get("source_digest")
+            != data["request"]["source_digest"]
+        ):
+            raise ReconciliationRequired(
+                "Completed review stage belongs to a different native operation."
+            )
+        validate_review_report(result.get("review_report"), review_stage["kind"])
+        if result.get("report_digest") != digest(result["review_report"]):
+            raise ReconciliationRequired(
+                "Completed review stage report differs from its original receipt."
+            )
+        return {
+            "payload": result["review_report"],
+            "execution": data["execution"],
+            "receipt": coverage_receipt(
+                review_stage, data["intent_id"], data["result_id"], result
+            ),
+        }
 
     def reviews(self):
         self.state["stage"] = "review"

@@ -1,9 +1,17 @@
 """Current immutable review chains required before publication."""
 
 from .delivery import DeliveryError
+from .factory_contract import validate_payload
+from .factory_coverage import verify_review_coverage
 from .factory_generation import PublicationBaseChanged as PublicationBaseChanged
 from .native_contract import digest, independent_validation
+from .review_batches import REVIEW_COVERAGE_VERSION
 from .factory_routing import FactoryRoutingError, changed_paths, route
+from .factory_visual import (
+    native_reference,
+    require_supported_visuals,
+    require_visual_record,
+)
 
 
 def factory_enabled(snapshot):
@@ -49,9 +57,9 @@ def specification_criteria(plan, artifact, context_id):
     return identities
 
 
-def require_review_chain(records, binding, criterion_ids=()):
+def require_review_chain(records, binding, criterion_ids=(), **coverage):
     try:
-        return checked_review_chain(records, binding, criterion_ids)
+        return checked_review_chain(records, binding, criterion_ids, **coverage)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DeliveryError(
             "Publication requires a complete current factory review chain."
@@ -93,7 +101,9 @@ def artifact_summaries(host):
     records, after = [], 0
     for _ in range(101):
         page = host.client.request(
-            "GET", f"/api/v1/runner/runs/{host.run_id}/factory/artifacts/?after={after}"
+            "GET",
+            f"/api/v1/runner/runs/{host.run_id}/factory/artifacts/",
+            query={"after": after},
         )
         entries = page.get("artifacts")
         if not isinstance(entries, list) or len(entries) > 10:
@@ -122,7 +132,16 @@ def artifact_summaries(host):
     raise DeliveryError("Factory artifact pagination did not terminate.")
 
 
-def checked_review_chain(records, binding, criterion_ids):
+def checked_review_chain(
+    records,
+    binding,
+    criterion_ids,
+    *,
+    workspace=None,
+    workspace_id=None,
+    evidence=(),
+    coverage_required=False,
+):
     if not isinstance(records, list) or not records or len(records) > 1000:
         raise ValueError
     sequences = [entry["sequence"] for entry in records]
@@ -143,6 +162,8 @@ def checked_review_chain(records, binding, criterion_ids):
     for entry in records:
         value = entry["document"]
         if value["round"] == round_number:
+            if value["role"] in current:
+                raise ValueError
             current[value["role"]] = entry
     selected = [build]
     for role in ("checks", "routing", "decision"):
@@ -166,14 +187,25 @@ def checked_review_chain(records, binding, criterion_ids):
         raise ValueError
     if checks["document"]["payload"]["state"] != "passed":
         raise ValueError
+    current_routing = routing["document"]["payload"]
+    required_visuals = require_supported_visuals(current_routing)
+    if required_visuals and not {"reviewer-ux", "reviewer-ui"} <= set(required):
+        raise ValueError
+    if "visual_requirements" in current_routing and required_visuals:
+        visual = current["visual"]
+        require_visual_record(current_routing, visual["document"]["payload"], binding)
+        if visual["sequence"] <= routing["sequence"]:
+            raise ValueError
+        selected.append(visual)
     mapping = build["document"]["payload"]["criteria"]
     if set(mapping) != set(criterion_ids) or len(mapping) != len(set(mapping)):
         raise ValueError
+    batch_executions = []
     for role in required:
         reviewer = current[role]
         payload = reviewer["document"]["payload"]
         if (
-            set(payload) != {"verdict", "findings", "coverage"}
+            set(payload) - {"review_coverage"} != {"verdict", "findings", "coverage"}
             or payload["verdict"] != "pass"
             or payload["findings"]
         ):
@@ -181,7 +213,27 @@ def checked_review_chain(records, binding, criterion_ids):
         coverage = payload["coverage"]
         if set(criterion_ids) != set(coverage) or len(coverage) != len(set(coverage)):
             raise ValueError
-        if reviewer["sequence"] <= routing["sequence"]:
+        if reviewer["sequence"] <= max(
+            routing["sequence"], current.get("visual", routing)["sequence"]
+        ):
+            raise ValueError
+        if workspace is not None:
+            stages = verify_review_coverage(
+                reviewer["document"],
+                workspace=workspace,
+                workspace_id=workspace_id,
+                routing=routing,
+                checks=checks,
+                visual=current.get("visual"),
+                evidence=evidence,
+                coverage_required=coverage_required,
+                criterion_ids=criterion_ids,
+            )
+            batch_executions.extend(
+                {**stage["reference"], "session_id": stage["result"]["session_id"]}
+                for stage in stages[:-1]
+            )
+        elif coverage_required or "review_coverage" in payload:
             raise ValueError
         selected.append(reviewer)
     for entry in selected:
@@ -192,20 +244,22 @@ def checked_review_chain(records, binding, criterion_ids):
             raise ValueError
     agents = [build, decision] + [current[role] for role in required]
     for field in ("session_id", "operation_id", "intent_id", "result_id"):
-        identities = [entry["document"]["execution"][field] for entry in agents]
+        identities = [entry["document"]["execution"][field] for entry in agents] + [
+            execution[field] for execution in batch_executions
+        ]
         if any(not value for value in identities) or len(set(identities)) != len(
             identities
         ):
             raise ValueError
     decision_payload = decision["document"]["payload"]
+    validate_payload("decision", decision_payload)
     required_ids = {
         entry["id"]
         for entry in selected
         if entry is not build and entry is not decision
     }
     if (
-        set(decision_payload) != {"verdict", "rationale", "artifact_ids"}
-        or decision_payload["verdict"] != "ready"
+        decision_payload["verdict"] != "ready"
         or set(decision_payload["artifact_ids"]) != required_ids
         or len(decision_payload["artifact_ids"]) != len(required_ids)
         or any(
@@ -219,6 +273,11 @@ def checked_review_chain(records, binding, criterion_ids):
         "decision_id": decision["id"],
         "round": round_number,
         "required_reviewers": required,
+        **(
+            {"pending_verification": decision_payload["pending_verification"]}
+            if "pending_verification" in decision_payload
+            else {}
+        ),
     }
 
 
@@ -276,24 +335,72 @@ def factory_delivery_barrier(host):
         "head_sha": workspace["commit_sha"],
         "configuration_digest": digest(snapshot),
     }
-    return require_review_chain(records, binding, criterion_ids)
+    coverage_required = (
+        snapshot.get("factory_review_coverage_version") == REVIEW_COVERAGE_VERSION
+    )
+    if not coverage_required:
+        return require_review_chain(records, binding, criterion_ids)
+    from .factory_reviews import (
+        FactoryReviewError,
+        current_review_plan,
+        local_review_evidence,
+    )
+
+    try:
+        current_review_plan(host)
+    except FactoryReviewError as exc:
+        raise DeliveryError(str(exc)) from None
+    return require_review_chain(
+        records,
+        binding,
+        criterion_ids,
+        workspace=host.native["candidate"],
+        workspace_id=host.native["workspace_id"],
+        evidence=local_review_evidence(host),
+        coverage_required=True,
+    )
+
+
+def expected_routing(snapshot, intake, workspace, previous):
+    if intake.get("verdict") != "accept":
+        raise DeliveryError("Factory publication requires its saved accepted intake.")
+    try:
+        paths = workspace.get("factory_paths")
+        if changed_paths(paths) != paths:
+            raise FactoryRoutingError("Factory paths must be canonical and sorted.")
+        if (
+            snapshot.get("factory_review_evidence_version") == 2
+            and "factory_visual_paths" not in workspace
+        ):
+            raise FactoryRoutingError(
+                "Factory routing lacks its inspected visual path inventory."
+            )
+        return route(
+            snapshot["effective"]["factory"],
+            intake,
+            paths,
+            previous=previous,
+            visual_paths=workspace.get("factory_visual_paths"),
+            legacy="factory_visual_paths" not in workspace,
+        )
+    except FactoryRoutingError as exc:
+        raise DeliveryError(str(exc)) from None
 
 
 def validate_routing(snapshot, records, round_number, context_id, evidence):
-    intakes = [
-        entry["document"]
+    intakes = {
+        entry["document"]["context_id"]: entry["document"]["payload"]
         for entry in records
         if entry["document"]["role"] == "intake"
-        and entry["document"].get("context_id") == context_id
-    ]
-    if not intakes or intakes[-1]["payload"].get("verdict") != "accept":
-        raise DeliveryError("Factory publication requires its saved accepted intake.")
+    }
     previous = None
+    previous_context = None
+    found_current = False
     routes = [
         entry["document"] for entry in records if entry["document"]["role"] == "routing"
     ]
     for document in routes:
-        if document["round"] > round_number or document["context_id"] != context_id:
+        if document["round"] > round_number:
             continue
         attestations = [
             entry["payload"]
@@ -313,24 +420,27 @@ def validate_routing(snapshot, records, round_number, context_id, evidence):
             raise DeliveryError(
                 "Factory routing lacks its attested changed-path inventory."
             )
-        try:
-            paths = attestations[-1]["factory_paths"]
-            if changed_paths(paths) != paths:
-                raise FactoryRoutingError("Factory paths must be canonical and sorted.")
-            expected = route(
-                snapshot["effective"]["factory"],
-                intakes[-1]["payload"],
-                paths,
-                previous=previous,
-            )
-        except FactoryRoutingError as exc:
-            raise DeliveryError(str(exc)) from None
+        expected = expected_routing(
+            snapshot,
+            intakes.get(document["context_id"], {}),
+            attestations[-1],
+            (
+                previous
+                if previous_context == document["context_id"]
+                or "factory_visual_paths" in attestations[-1]
+                else None
+            ),
+        )
         if expected != document["payload"] or expected["protected_paths"]:
             raise DeliveryError(
                 "Factory routing differs from its trusted configuration and inspected paths."
             )
         previous = expected
-    if previous is None:
+        previous_context = document["context_id"]
+        found_current |= (
+            document["context_id"] == context_id and document["round"] == round_number
+        )
+    if not found_current:
         raise DeliveryError("Factory publication requires its current trusted routing.")
 
 
@@ -361,19 +471,22 @@ def checked_factory_workspace(
             raise DeliveryError(
                 "Factory publication evidence differs from its immutable document digest."
             )
+    coverage_required = (
+        snapshot.get("factory_review_coverage_version") == REVIEW_COVERAGE_VERSION
+    )
     sources = [
-        entry["payload"]
+        entry
         for entry in evidence
         if entry["kind"] == "native_workspace"
-        and entry["payload"].get("workspace") == workspace
         and entry["payload"].get("context_id") == context["id"]
         and entry["payload"].get("context_digest") == context["digest"]
+        and (coverage_required or entry["payload"].get("workspace") == workspace)
     ]
-    if not sources:
+    if not sources or sources[-1]["payload"].get("workspace") != workspace:
         raise DeliveryError(
             "Factory publication requires its current inspected workspace."
         )
-    source = sources[-1]
+    source = sources[-1]["payload"]
     binding = {
         "run_id": run_id,
         "context_id": context["id"],
@@ -388,7 +501,15 @@ def checked_factory_workspace(
     }
     try:
         criterion_ids = specification_criteria(plan, specification, context["id"])
-        result = require_review_chain(records, binding, criterion_ids)
+        result = require_review_chain(
+            records,
+            binding,
+            criterion_ids,
+            workspace=source,
+            workspace_id=sources[-1].get("operation_id"),
+            evidence=evidence,
+            coverage_required=coverage_required,
+        )
     except DeliveryError as exc:
         raise DeliveryError(str(exc)) from None
     validate_routing(snapshot, records, result["round"], context["id"], evidence)
@@ -423,4 +544,22 @@ def checked_factory_workspace(
         raise DeliveryError(
             "Factory checks lack their current independent validation receipt."
         )
+    visual = next(
+        (
+            entry["document"]["payload"]
+            for entry in records
+            if entry["document"]["role"] == "visual"
+            and entry["document"]["round"] == result["round"]
+            and entry["document"]["context_id"] == context["id"]
+        ),
+        {},
+    )
+    if "native" in visual:
+        try:
+            if visual["native"] != native_reference(receipts[-1]["payload"], binding):
+                raise ValueError(
+                    "Native visual proof differs from the protected validation result."
+                )
+        except ValueError as exc:
+            raise DeliveryError(str(exc)) from None
     return result

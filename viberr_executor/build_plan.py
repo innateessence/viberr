@@ -15,6 +15,11 @@ MAX_EXPANDED_BYTES = 1200 * MIB
 MAX_PACKAGE_ENTRIES = 50000
 MAX_AUTOMATIC_EVIDENCE = 32
 MAX_AUTOMATIC_CHECK_INPUT = 10 * 1024
+NATIVE_EVIDENCE = "native-x11"
+NATIVE_WIDTH = 640
+NATIVE_HEIGHT = 480
+NATIVE_REPETITIONS = 2
+MAX_NATIVE_BYTES = MIB
 
 # The image and runner own network policy. A plan only selects package paths.
 PACKAGE_ORIGINS = {
@@ -198,6 +203,29 @@ def evidence_path(value: Any) -> str:
     return path
 
 
+def native_evidence_path(value: Any) -> str:
+    path = evidence_path(value)
+    if not re.fullmatch(r"scratch/[A-Za-z0-9][A-Za-z0-9_.-]*\.png", path):
+        raise BuildPlanError("Native X11 evidence requires a PNG name under scratch.")
+    return path
+
+
+def native_entrypoint(argv: tuple[str, ...]) -> str:
+    if (
+        len(argv) != 3
+        or argv[:2] != ("python", "-I")
+        or not argv[2].startswith("${SOURCE}/")
+        or not argv[2].endswith(".py")
+    ):
+        raise BuildPlanError(
+            "Native X11 evidence requires an image-owned Python launch of an exact source entrypoint."
+        )
+    path = relative_path(argv[2].removeprefix("${SOURCE}/"))
+    if PATH_VARIABLE.search(path):
+        raise BuildPlanError("Native X11 evidence requires one original source file.")
+    return path
+
+
 def _prefix(value: Any) -> bytes:
     if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{2}){1,32}", value):
         raise BuildPlanError("Artifact prefixes require 1–32 hexadecimal bytes.")
@@ -238,6 +266,8 @@ def _evidence(value: Any) -> Evidence:
         return Evidence(
             kind, path, prefix=_prefix(value["prefix"]) if "prefix" in value else b""
         )
+    if kind == NATIVE_EVIDENCE and value.keys() == required:
+        return Evidence(kind, native_evidence_path(path))
     if kind not in ("junit", "lint") or value.keys() != required:
         raise BuildPlanError("Unsupported check evidence.")
     return Evidence(kind, path)
@@ -338,6 +368,10 @@ def _check(value: Any, version: int) -> Check:
     if any(entry.kind == "junit" for entry in evidence):
         junit_tool_path(command.argv[0])
         junit_entrypoint(command.argv)
+    if any(entry.kind == NATIVE_EVIDENCE for entry in evidence):
+        if len(evidence) != 1:
+            raise BuildPlanError("Native X11 rendering requires its own check.")
+        native_entrypoint(command.argv)
     return Check(command.cwd, command.argv, evidence)
 
 
@@ -377,6 +411,8 @@ def parse_build_plan(data: Any) -> BuildPlan:
         evidence = [entry for check in checks for entry in check.evidence]
         if not any(entry.kind == "junit" for entry in evidence):
             raise BuildPlanError("Automatic checks require at least one JUnit suite.")
+        if sum(entry.kind == NATIVE_EVIDENCE for entry in evidence) > 1:
+            raise BuildPlanError("Automatic checks accept one native X11 capture.")
         if len(evidence) > MAX_AUTOMATIC_EVIDENCE or len(
             {entry.path for entry in evidence}
         ) != len(evidence):

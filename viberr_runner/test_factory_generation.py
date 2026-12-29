@@ -27,6 +27,9 @@ class FactoryGenerationTests(unittest.TestCase):
         self.addCleanup(harness.doCleanups)
         self.fixture, self.advance = harness.fixture, harness.advance
         self.advance(lambda: self.fixture.state["native"].get("phase") == "delivery")
+        self.observe_base_update()
+
+    def observe_base_update(self):
         self.native = self.fixture.state["native"]
         self.old = deepcopy(self.native)
         workspace = self.native["candidate"]["workspace"]

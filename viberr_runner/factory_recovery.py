@@ -148,7 +148,9 @@ class FactoryRecovery:
         self.native.save()
         return value
 
-    def before_dispatch(self, operation_id, *, start_issue_branch=False):
+    def before_dispatch(
+        self, operation_id, *, start_issue_branch=False, verify_input=None
+    ):
         record = self._operation(operation_id)
         if record["state"] == "exited":
             raise ReconciliationRequired(
@@ -184,6 +186,12 @@ class FactoryRecovery:
         }
         if record.get("session") not in (None, selected):
             raise ReconciliationRequired("Prepared factory session identity changed.")
+        if verify_input is not None:
+            if self.budget.remaining("implementation") <= 0:
+                raise BudgetExceeded("Factory aggregate agent budget is exhausted.")
+            verify_input()
+            if self.clock() >= datetime.fromisoformat(record["deadline"]).timestamp():
+                raise BudgetExceeded("Factory role deadline is exhausted.")
         if not self.native.model_dispatch_checkpoint(
             record["deadline"],
             start_issue_branch=start_issue_branch,
@@ -420,9 +428,24 @@ class FactoryRecovery:
                 "Factory repair requires actual failed checks."
             )
         if reason == "reviews":
+            from .factory_visual import (
+                VisualEvidenceError,
+                require_supported_visuals,
+                require_visual_record,
+            )
+
             if checks.get("state") != "passed":
                 raise ReconciliationRequired("Review repair requires passing checks.")
-            required = evidence("routing").get("required_reviewers")
+            routing = evidence("routing")
+            try:
+                visual = require_supported_visuals(routing)
+                if visual and "visual_requirements" in routing:
+                    require_visual_record(
+                        routing, evidence("visual"), expected_document
+                    )
+            except VisualEvidenceError as exc:
+                raise ReconciliationRequired(str(exc)) from None
+            required = routing.get("required_reviewers")
             reviewers = {
                 "reviewer-code",
                 "reviewer-security",

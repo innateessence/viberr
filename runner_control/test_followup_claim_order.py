@@ -74,6 +74,17 @@ class FollowupClaimOrderTests(PublicationObservationMixin, TestCase):
             **claim_hints(runner, manual_only=manual_only),
         )
 
+    @override_settings(VIBERR_API_TOKEN="fixture-followup-catalog-token")
+    def test_unsafe_catalog_keeps_pull_request_repair_eligible(self):
+        self.queue_feedback()
+        self.project.documentation_urls = [
+            "https://docs.example.com/fixture-followup-catalog-token"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
+        run = self.claim_next_run()
+        self.assertEqual(run.item_id, self.item.pk)
+        self.assertNotIn("documentation_urls", run.configuration_snapshot)
+
     def test_priority_then_verified_followup_at_own_pull_capacity(self):
         self.queue_feedback()
         older = enqueue_item(project=self.other, title="Older normal work")

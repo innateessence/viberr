@@ -80,7 +80,7 @@ class QueueItemAdmin(admin.ModelAdmin):
         description="Requeue failed/interrupted work (stop its runner first)",
     )
     def requeue_stopped_work(self, request, queryset):
-        result = requeue_items(queryset, return_summary=True)
+        result = requeue_items(queryset, return_summary=True, retry_retained=True)
         message = (
             f"Requeued {result['requeued']} item(s); previous claim tokens are invalid."
         )

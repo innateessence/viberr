@@ -11,6 +11,7 @@ from viberr_runner.merge_github import (
     MergeWait,
     merged_observation,
 )
+from viberr_runner.native_github import repository_identity
 from viberr_runner.native_reads import read
 
 
@@ -124,6 +125,43 @@ class Provider(MergeGitHub):
 class PublicationProviderTests(unittest.TestCase):
     def setUp(self):
         self.provider = Provider()
+
+    def test_repository_default_branch_validation_does_not_require_git(self):
+        metadata = {
+            "id": 17,
+            "full_name": "owner/repo",
+            "owner": {"id": 23},
+            "html_url": "https://github.com/owner/repo",
+        }
+        with patch("viberr_runner.processes.run", side_effect=FileNotFoundError) as run:
+            for name in ("main", "release/2026.12-rc_1", "a" * 200):
+                with self.subTest(name=name):
+                    identity = repository_identity(
+                        dict(metadata, default_branch=name), expected_id=17
+                    )
+                    self.assertEqual(identity["default_branch"], name)
+            invalid_names = (
+                None,
+                True,
+                "",
+                "HEAD",
+                "release/.hidden",
+                "release.lock/stable",
+                "release//stable",
+                "release..stable",
+                "release/",
+                "release.",
+                "release@stable",
+                "release/été",
+                "a" * 201,
+            )
+            for name in invalid_names:
+                with self.subTest(name=name):
+                    with self.assertRaises(DeliveryError):
+                        repository_identity(
+                            dict(metadata, default_branch=name), expected_id=17
+                        )
+        run.assert_not_called()
 
     def test_current_exact_head_checks_with_trusted_producers_pass(self):
         self.assertEqual(len(self.provider.checks(workspace(), 9, profile())), 1)

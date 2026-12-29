@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from .native_contract import NativeContractError
@@ -218,6 +219,109 @@ class NativeAutomaticTests(unittest.TestCase):
             operations=self.runner.reconcile(session)["operations"],
             result=observed,
         )
+
+    def test_build_output_selection_stays_in_the_independent_worker_context(self):
+        paths = ["scratch/package.zip"]
+        for purpose in ("builder", "independent"):
+            with self.subTest(purpose=purpose):
+                session = self.prepare(purpose=purpose, build_outputs=paths)
+                setup, verification = (
+                    self.client.contexts[entry["manifest"]["context_digest"]]
+                    for entry in ValidationRunner.checked(session)
+                )
+                self.assertNotIn("build_outputs", setup)
+                if purpose == "builder":
+                    self.assertNotIn("build_outputs", verification)
+                    self.assertNotIn("build_outputs", session)
+                    continue
+                self.assertEqual(verification["build_outputs"], paths)
+                intent = validation_intent(
+                    context_id=str(uuid4()),
+                    context_digest="1" * 64,
+                    policy_digest=self.policy.digest,
+                    attempt=0,
+                    session=session,
+                    workspace_id=str(uuid4()),
+                )
+                self.assertNotIn("build_outputs", intent["data"])
+                with self.assertRaises(Rejected):
+                    ValidationRunner.checked(
+                        {**session, "build_outputs": ["scratch/other.zip"]}
+                    )
+
+    def test_invalid_optional_selection_does_not_change_verification(self):
+        session = self.prepare(build_outputs=["scratch/.cache/package.zip"])
+        self.assertNotIn("build_outputs", session)
+        self.runner.start(session)
+        self.assertEqual(self.runner.start(session)["state"], "passed")
+
+    def test_native_visual_review_reopens_the_exact_protected_validation_capture(self):
+        from .factory_visual import VisualEvidenceError, native_reference
+
+        command = {"cwd": ".", "argv": ["python", "-I", "${SOURCE}/render.py"]}
+        output = {
+            "kind": "native-x11",
+            "path": "scratch/render.png",
+            "sha256": "2" * 64,
+            "bytes": 768,
+            "width": 640,
+            "height": 480,
+            "repetitions": 2,
+        }
+        self.plan["checks"].append(
+            {**command, "evidence": [{"kind": output["kind"], "path": output["path"]}]}
+        )
+        original_start = self.client.start
+
+        def start(operation):
+            original_start(operation)
+            if self.client.manifests[operation]["phase"] == "validation":
+                result = self.client.states[operation]["result"]
+                result["automatic_checks"]["checks"].append(
+                    {**command, "state": "passed", "exit_code": 0, "evidence": [output]}
+                )
+                self.client.seal(operation)
+
+        with patch.object(self.client, "start", side_effect=start):
+            session = self.prepare()
+            self.runner.start(session)
+            outcome = self.runner.start(session)
+        self.assertEqual(outcome["state"], "passed")
+        result = self.result(session, outcome)
+        binding = {
+            "head_sha": self.source.commit_sha,
+            "tree_sha": self.source.tree_sha,
+            "source_digest": self.source.digest,
+            "run_id": self.run_id,
+        }
+        operation = session["operations"][-1]["manifest"]["operation_id"]
+        receipt = result["checks"][-1]["receipt"]
+        worker_report = {
+            "operation_id": operation,
+            "run_id": self.run_id,
+            "tree_sha": self.source.tree_sha,
+            "source_digest": self.source.digest,
+            "commit_sha": self.source.commit_sha,
+            "execution_identity": self.client.identity,
+            "evidence": output,
+            "result_digest": receipt["receipt_digest"],
+            "receipt_digest": self.client.states[operation]["receipt_digest"],
+        }
+        worker = Mock()
+        worker.native_result.return_value = (worker_report, b"validated by the client")
+        self.assertEqual(
+            native_reference(result, binding, client=worker),
+            {"operation_id": operation, "artifact_digest": output["sha256"]},
+        )
+        worker.native_result.assert_called_once_with(operation)
+        with self.assertRaisesRegex(VisualEvidenceError, "exact candidate"):
+            native_reference(result, {**binding, "head_sha": "e" * 40})
+        worker_report["execution_identity"] = {
+            **self.client.identity,
+            "worker_boot": str(uuid4()),
+        }
+        with self.assertRaisesRegex(VisualEvidenceError, "protected candidate receipt"):
+            native_reference(result, binding, client=worker)
 
     def test_recovery_runs_setup_then_same_boot_offline_checks(self):
         session = self.prepare()

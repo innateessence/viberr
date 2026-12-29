@@ -148,6 +148,237 @@ def add_missing_inputs(project, identity):
     )
 
 
+def add_build_outputs():
+    from datetime import timedelta
+    from hashlib import sha256
+    from io import BytesIO
+    from uuid import UUID
+    from zipfile import ZipFile, ZipInfo
+
+    from django.utils import timezone
+    from projects.models import Project, ValidationChecks
+    from runner_control.build_outputs import build_output_metadata
+    from runner_control.configuration import (
+        configuration_document,
+        locked_configuration_snapshot,
+    )
+    from runner_control.models import Run, RunBuildOutput
+    from runner_control.settings_models import RunnerSettings
+    from runner_control.test_build_outputs import (
+        automatic_build_receipt,
+        save_build_output_validation,
+    )
+    from runner_control.test_support import approve_test_project
+    from work_queue.models import QueueItem
+
+    path = "scratch/site.zip"
+    project = Project.objects.create(
+        name="Build package example",
+        repository_url="https://github.com/example/browser-build-output",
+        validation_profile=ValidationChecks.AUTOMATIC,
+        build_outputs=[path],
+        fix_issues=True,
+    )
+    profile = RunnerSettings.objects.get(name="Weekly subscription")
+    approve_test_project(project, profile)
+    document = configuration_document(
+        profile.identity, profile_id=profile.pk, validate_schedule=False
+    )
+    revision, snapshot = locked_configuration_snapshot(
+        project, document["revision"], profile.identity, document=document
+    )
+    now = timezone.now()
+    item = QueueItem.objects.create(
+        project=project,
+        title="Build the example package",
+        status=QueueItem.Status.SUCCEEDED,
+        finished_at=now,
+    )
+    run = Run.objects.create(
+        runner=profile.identity,
+        item=item,
+        state=Run.State.COMPLETED,
+        stage=Run.Stage.FINISHED,
+        finished_at=now,
+        result_status=item.status,
+        configuration_revision=revision,
+        configuration_snapshot={**snapshot, "build_outputs": [path]},
+    )
+    archive_bytes = BytesIO()
+    with ZipFile(archive_bytes, "w") as archive:
+        archive.writestr(ZipInfo("app.txt"), "Fixture package\n")
+    package = archive_bytes.getvalue()
+    proof = automatic_build_receipt(run, package, path=path)
+    validation = save_build_output_validation(run, proof)
+    RunBuildOutput.objects.create(
+        run=run,
+        validation=validation,
+        operation_id=UUID(proof["checks"][-1]["receipt"]["operation_id"]),
+        path=path,
+        tested_commit=proof["automatic"]["commit_sha"],
+        size=len(package),
+        sha256=sha256(package).hexdigest(),
+        expires_at=now + timedelta(days=1),
+        content=package,
+    )
+    if not build_output_metadata(run):
+        raise RuntimeError("The disposable build output fixture is unavailable.")
+
+
+def add_visual_review(project, identity):
+    from django.utils import timezone
+    from runner_control.factory_models import FactoryArtifact
+    from runner_control.models import ContextSnapshot, PlanVersion, Run, RunEvidence
+    from viberr_runner.factory_contract import artifact_document
+    from viberr_runner.native_contract import digest
+    from work_queue.models import QueueItem
+
+    finished = timezone.now()
+    item = QueueItem.objects.create(
+        project=project,
+        title="Review the native screen",
+        status=QueueItem.Status.FAILED,
+        finished_at=finished,
+    )
+    context_id, plan_id = uuid4(), uuid4()
+    snapshot = {
+        "execution_kind": "native",
+        "fix_intent": "private",
+        "execution_policy": {"validation_profile": project.validation_profile},
+    }
+    run = Run.objects.create(
+        runner=identity,
+        item=item,
+        state=Run.State.COMPLETED,
+        stage=Run.Stage.FINISHED,
+        finished_at=finished,
+        result_status=QueueItem.Status.FAILED,
+        native_outcome="failed",
+        error_summary=(
+            "Required review blocked: The captured window does not render the Watch preferences screen."
+        ),
+        configuration_snapshot=snapshot,
+        context_reference=str(context_id),
+        plan_reference=str(plan_id),
+    )
+    context_document = {"execution_kind": "native"}
+    context = ContextSnapshot.objects.create(
+        id=context_id,
+        run=run,
+        operation_id=uuid4(),
+        sequence=1,
+        digest=digest(context_document),
+        document=context_document,
+        inspected_base_commit="1" * 40,
+        resolved_base_branch="main",
+        discussion_digest="2" * 64,
+    )
+    specification_document = {"scope": "Verify the Watch preferences screen."}
+    plan = PlanVersion.objects.create(
+        id=plan_id,
+        run=run,
+        context=context,
+        operation_id=uuid4(),
+        version=1,
+        document=specification_document,
+        digest=digest(specification_document),
+    )
+    source_digest = "3" * 64
+    workspace = {
+        "tree_sha": "4" * 40,
+        "base_revision": context.inspected_base_commit,
+        "commit_sha": "5" * 40,
+    }
+    RunEvidence.objects.create(
+        run=run,
+        operation_id=uuid4(),
+        kind="native_workspace",
+        payload={"source_digest": source_digest, "workspace": workspace},
+    )
+    operation = uuid4()
+    visual = artifact_document(
+        run_id=str(run.pk),
+        operation_id=str(operation),
+        role="visual",
+        round=1,
+        context_id=str(context.pk),
+        context_digest=context.digest,
+        specification_id=str(plan.pk),
+        specification_digest=plan.digest,
+        source_digest=source_digest,
+        tree_sha=workspace["tree_sha"],
+        base_sha=workspace["base_revision"],
+        head_sha=workspace["commit_sha"],
+        configuration_digest=digest(snapshot),
+        payload={"native": {"operation_id": str(uuid4()), "artifact_digest": "a" * 64}},
+    )
+    FactoryArtifact.objects.create(
+        run=run,
+        context=context,
+        specification=plan,
+        operation_id=operation,
+        sequence=1,
+        round=1,
+        role="visual",
+        document=visual,
+        digest=digest(visual),
+    )
+
+
+def add_retained_history():
+    from django.test import Client, SimpleTestCase
+    from django.utils import timezone
+    from runner_control.models import RetainedFix, Run, RunRetention
+    from runner_control.retained_selection import request_wait_reason
+    from runner_control.settings_models import RunnerSettings
+    from runner_control.test_retained_history import RetainedHistoryFixture
+    from viberr_runner.private_fix import OUTCOME
+    from work_queue.models import QueueItem
+
+    class BrowserFixture(RetainedHistoryFixture, SimpleTestCase):
+        pass
+
+    fixture = BrowserFixture()
+    fixture.client = Client()
+    fixture.profile_id = RunnerSettings.objects.create(
+        name="Retained History example"
+    ).pk
+    fixture.setUp()
+    fix = fixture.complete_retained_fix()
+    fixture.allow_retained_publication()
+    fixture.run.refresh_from_db()
+    reason = request_wait_reason(fixture.run)
+    if reason:
+        raise RuntimeError(
+            f"The retained History fixture needs local publication eligibility. {reason}"
+        )
+
+    finished = timezone.now()
+    item = QueueItem.objects.create(
+        project=fixture.project,
+        title="Expired private candidate example",
+        status=QueueItem.Status.SUCCEEDED,
+        finished_at=finished,
+    )
+    run = Run.objects.create(
+        item=item,
+        runner=fixture.runner,
+        state=Run.State.COMPLETED,
+        stage=Run.Stage.FINISHED,
+        finished_at=finished,
+        result_status=QueueItem.Status.SUCCEEDED,
+        native_outcome=OUTCOME,
+        configuration_snapshot={"fix_intent": "private"},
+    )
+    RetainedFix.objects.create(
+        original=run,
+        binding=fix.binding,
+        bundle_digest=fix.bundle_digest,
+        request_id=uuid4(),
+    )
+    RunRetention.objects.create(run=run, documents_removed_at=finished)
+
+
 def add_issue_assessments():
     from credentials.models import Credential
     from django.utils import timezone
@@ -446,6 +677,113 @@ def add_queue_readiness():
         )
 
 
+def add_subscription_windows():
+    from datetime import timedelta
+
+    from credentials.models import Credential
+    from django.utils import timezone
+    from projects.models import Project
+    from runner_control.configuration import shared_configuration
+    from runner_control.gate_api import validate_report
+    from runner_control.gate_models import RunnerGateEvidence
+    from runner_control.models import RunnerIdentity
+    from runner_control.settings_models import RunnerSettings, TokenBudget
+    from runner_control.test_support import (
+        approve_test_project,
+        verify_fixture_subscription,
+    )
+
+    runner, _ = RunnerIdentity.objects.get_or_create(
+        name="Subscription coverage fixture", defaults={"token_digest": "e" * 64}
+    )
+    if RunnerGateEvidence.objects.filter(runner=runner).exists():
+        return
+
+    source = Credential(
+        name="Subscription fixture source", provider="github", kind="token"
+    )
+    source.set_secret("disposable-subscription-source-fixture")
+    source.save()
+    scenarios = {}
+    for label, status, reserve in (
+        ("Weekly subscription", "ready", 0),
+        ("Incomplete usage", "missing", 0),
+        ("Incompatible reserve", "conflict", 15),
+    ):
+        budget = TokenBudget.objects.create(
+            name=label, five_hour_remaining_percent=reserve
+        )
+        account = Credential(
+            name=label, provider="codex", kind="login", token_budget=budget
+        )
+        account.set_secret("managed-subscription-login")
+        account.save()
+        verify_fixture_subscription(account)
+        profile = RunnerSettings.objects.create(
+            name=label,
+            identity=runner,
+            enabled=True,
+            paused=True,
+            implementation_backend="codex",
+            implementation_model="gpt-6.2-sol",
+            implementation_credential=account,
+            issue_credential=source,
+        )
+        project = Project.objects.create(
+            name=label,
+            repository_url=f"https://github.com/example/usage-{account.pk}",
+            fix_issues=True,
+        )
+        approve_test_project(project, profile)
+        scenarios[account.pk] = status
+
+    # The build output project is approved for the weekly subscription profile.
+    add_build_outputs()
+    configuration = shared_configuration(runner)
+    now = timezone.now()
+    reset = now + timedelta(days=2)
+    readings = []
+    for account in configuration["accounts"]:
+        status = scenarios[account["credential_id"]]
+        readings.append(
+            {
+                "backend": "codex",
+                "credential_id": account["credential_id"],
+                "status": status,
+                "token_budget": account["token_budget"],
+                "windows": [
+                    {
+                        "window_id": "weekly",
+                        "remaining_percent": 64,
+                        "observed_at": now.isoformat(),
+                        "reset_at": reset.isoformat(),
+                        "unit": "percent",
+                        "status": "ready",
+                    }
+                ],
+                **({"window_capability": "weekly_only"} if status != "missing" else {}),
+            }
+        )
+    report = {
+        "schema_version": 2,
+        "allowed": False,
+        "reasons": ["release_disabled", "usage_missing", "usage_reserve"],
+        "checked_at": now.isoformat(),
+        "checkpoint": "idle",
+        "run_id": None,
+        "configuration_revision": configuration["revision"],
+        "interval": None,
+        "next_boundary": None,
+        "next_check_at": (now + timedelta(minutes=5)).isoformat(),
+        "reserve_enabled": True,
+        "minimum_remaining_usage_percent": 0,
+        "tasks_started": 0,
+        "readings": readings,
+    }
+    validate_report(report)
+    RunnerGateEvidence.objects.create(runner=runner, checked_at=now, report=report)
+
+
 def main():
     if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1":
         raise RuntimeError("Automatic checks fixtures require disposable acceptance.")
@@ -504,6 +842,7 @@ def main():
     with transaction.atomic():
         add_issue_assessments()
         add_queue_readiness()
+        add_subscription_windows()
         project, created = Project.objects.get_or_create(
             name="Automatic checks example",
             repository_url="https://github.com/example/automatic-checks.git",
@@ -547,6 +886,8 @@ def main():
             },
         )
         add_missing_inputs(project, identity)
+        add_visual_review(project, identity)
+        add_retained_history()
 
 
 if __name__ == "__main__":
