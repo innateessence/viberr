@@ -221,7 +221,17 @@ class NativeDelivery:
                 raise DeliveryError(
                     "Repair publication requires one changed commit on the validated pull request head."
                 )
-        verify_candidate_history(workspace, start, head)
+        if "retained_fix" in getattr(self.host, "snapshot", {}):
+            from .retained_candidate import require_restored_candidate
+
+            retained = self.host.retained_candidate
+            if start != retained.base_sha:
+                raise DeliveryError(
+                    "Publication base differs from the retained candidate."
+                )
+            require_restored_candidate(workspace, retained, source=exact)
+        else:
+            verify_candidate_history(workspace, start, head)
         decision = factory_delivery_barrier(self.host)
         return result, (decision or {}).get("pending_verification")
 
@@ -332,6 +342,10 @@ class NativeDelivery:
         try:
             return self._step()
         except PublicationBaseChanged as observation:
+            if "retained_fix" in getattr(self.host, "snapshot", {}):
+                raise DeliveryError(
+                    "Publication base changed since the retained candidate was verified."
+                ) from None
             if self.followup is not None:
                 raise DeliveryError(
                     "The owned pull request base changed before repair publication."
@@ -382,7 +396,14 @@ class NativeDelivery:
     @property
     def reconciliation_pending(self):
         return self.create_pending or (
-            bool(self.data.get("push_dispatched")) and self.followup is not None
+            bool(self.data.get("push_dispatched"))
+            and (
+                self.followup is not None
+                or (
+                    "retained_fix" in getattr(self.host, "snapshot", {})
+                    and not self.data.get("checkpoint")
+                )
+            )
         )
 
     def push(self):

@@ -461,6 +461,7 @@ def configuration_for_run(run, *, validate_schedule=True):
             factory_project_id=(
                 run.item.project_id
                 if frozen_factory_enabled(run.configuration_snapshot)
+                and "retained_fix" not in run.configuration_snapshot
                 else None
             ),
         )
@@ -1018,6 +1019,18 @@ def without_documentation_catalog(snapshot):
         key: value
         for key, value in snapshot.items()
         if key not in {"documentation_urls", "documentation_access_version"}
+    }
+
+
+def without_automatic_followup_proposal(snapshot):
+    baseline = snapshot.get("automatic_followup_baseline")
+    if not isinstance(baseline, dict) or "proposal" not in baseline:
+        return snapshot
+    return {
+        **snapshot,
+        "automatic_followup_baseline": {
+            key: value for key, value in baseline.items() if key != "proposal"
+        },
     }
 
 

@@ -2,6 +2,7 @@
 
 import importlib.util
 from copy import deepcopy
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -21,9 +22,16 @@ from viberr_runner.native_contract import (
 )
 from viberr_runner.native_lifecycle import NativeFailure, NativeLifecycle
 from viberr_runner.native_sessions import NativeSessionError
-from viberr_runner.native_workspace import save_artifact
+from viberr_runner.native_validation import CandidateSource
+from viberr_runner.native_workspace import candidate_commit_message, save_artifact
 from viberr_runner.recovery import ReconciliationRequired
 from viberr_runner.reference_docs import ReferenceError, withheld_catalog_snapshot
+from viberr_runner.retained_candidate import (
+    RetainedCandidate,
+    capture_candidate,
+    encode_bundle,
+)
+from viberr_runner.review_batches import REVIEW_COVERAGE_VERSION
 from viberr_runner.workspaces import git
 
 from . import test_native_lifecycle as native_fixture
@@ -470,6 +478,258 @@ class FactorySpecSessionTests(unittest.TestCase):
         clients.start()
         self.addCleanup(clients.stop)
         return github, transport
+
+    def retained_replay(self):
+        self.automated_issue(factory=True)
+        original = replace(
+            self.workspace, workspace_id=str(uuid4()), directory=self.root / "original"
+        )
+        original.directory.mkdir()
+        git(
+            [
+                "clone",
+                "--no-hardlinks",
+                str(self.workspace.checkout),
+                str(original.checkout),
+            ],
+            local=True,
+        )
+        (original.checkout / "answer.py").write_text("answer = 42\n")
+        git(["add", "answer.py"], original.checkout)
+        git(
+            [
+                "-c",
+                "user.name=viberr",
+                "-c",
+                "user.email=runner@localhost",
+                "commit",
+                "-m",
+                candidate_commit_message(original, str(uuid4())),
+            ],
+            original.checkout,
+        )
+        source = CandidateSource.from_git(
+            original.checkout, git(["rev-parse", "HEAD"], original.checkout)
+        )
+        binding = RetainedCandidate(
+            original.workspace_id,
+            original.base_revision,
+            git(["rev-parse", "HEAD^{tree}"], self.workspace.checkout),
+            source.commit_sha,
+            source.tree_sha,
+            source.digest,
+        )
+        bundle = capture_candidate(original, binding)
+        digest_value = hashlib.sha256(bundle).hexdigest()
+        encoded = encode_bundle(bundle)
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["factory_review_coverage_version"] = REVIEW_COVERAGE_VERSION
+        snapshot["factory_review_evidence_version"] = 2
+        snapshot["retained_fix"] = {
+            "schema_version": 1,
+            "original_run_id": binding.workspace_id,
+            "request_id": str(uuid4()),
+            "bundle_digest": digest_value,
+            "binding": asdict(binding),
+        }
+        criteria = [entry["description"] for entry in CRITERIA]
+        request = self.queue.request
+
+        def queue(method, path, payload=None, *, query=None):
+            run_path = f"/api/v1/runner/runs/{self.run_id}/"
+            if method == "GET" and (
+                path == run_path or path.startswith(run_path + "plans/")
+            ):
+                plan = self.state["native"]["plan"]
+                return {"run": {"plan_reference": plan["id"]}, "plan": plan}
+            if method == "GET" and "/factory/artifacts/" in path:
+                rows = [
+                    {
+                        **entry,
+                        **{
+                            key: entry["document"][key]
+                            for key in (
+                                "role",
+                                "round",
+                                "context_id",
+                                "specification_id",
+                            )
+                        },
+                    }
+                    for entry in self.queue.factory_artifacts
+                ]
+                if query is not None:
+                    return {"artifacts": rows, "has_more": False}
+                return {
+                    "artifact": next(
+                        row for row in rows if row["id"] == path.split("/")[-2]
+                    )
+                }
+            response = request(method, path, payload)
+            if path.endswith("/source/refresh/"):
+                response["retained_requirements"] = {
+                    "acceptance_criteria": criteria,
+                    "automatic_checks": None,
+                }
+            return response
+
+        def read_retained(run_id, claim_token, *, checkpoint):
+            self.assertEqual(run_id, self.run_id)
+            self.assertEqual(claim_token, self.state["run"]["item"]["claim_token"])
+            self.assertTrue(checkpoint())
+            return {"bundle_digest": digest_value, "bundle": encoded}
+
+        self.queue.request = queue
+        self.queue.read_retained_fix = read_retained
+        base = patch(
+            "viberr_runner.native_github.NativeGitHub.base_sha",
+            return_value=binding.base_sha,
+        )
+        self.addCleanup(base.stop)
+        base_query = base.start()
+        self.executor.results["build"] = {
+            "summary": "The retained answer already implements the criteria.",
+            "criteria": {entry["id"]: "Verified answer.py." for entry in CRITERIA},
+        }
+        self.executor.results["reviewer-code"] = {
+            "verdict": "pass",
+            "findings": [],
+            "coverage": [entry["id"] for entry in CRITERIA],
+        }
+        return binding, encoded, base_query
+
+    def test_retained_replay_publishes_exact_candidate_after_fresh_checks_and_review(
+        self,
+    ):
+        binding, encoded, _ = self.retained_replay()
+        github, transport = self.publication_provider()
+        self.advance(
+            lambda: self.state["native"].get("factory", {}).get("stage") == "build"
+        )
+        self.executor.lose_start = True
+        with self.assertRaises(ReconciliationRequired):
+            self.step()
+        self.state = self.journal.load()
+        self.advance(lambda: self.state["native"]["factory"]["stage"] == "review")
+        self.advance(lambda: self.state["native"]["factory"]["stage"] == "decision")
+        artifacts = self.state["native"]["factory"]["artifacts"]
+        self.executor.results["decision"] = {
+            "verdict": "ready",
+            "rationale": "Every criterion passed fresh review and verification.",
+            "artifact_ids": [
+                artifacts[key]["id"]
+                for key in ("checks:1", "routing:1", "reviewer-code:1")
+            ],
+            "pending_verification": [],
+        }
+        self.advance(lambda: self.state["native"]["phase"] == "delivery")
+        transport.lose_push = True
+        with self.assertRaisesRegex(ReconciliationRequired, "Push outcome"):
+            self.step()
+        self.state = self.journal.load()
+        self.assertEqual(self.step(), "continue")
+        github.lose_create = True
+        with self.assertRaisesRegex(ReconciliationRequired, "PR creation outcome"):
+            self.step()
+        self.state = self.journal.load()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "delivered")
+        self.assertEqual((transport.pushes, github.creates), (1, 1))
+        self.assertEqual(transport.remote, binding.head_sha)
+        self.assertEqual(
+            git(["rev-parse", "HEAD"], self.workspace.checkout), binding.head_sha
+        )
+        self.assertEqual(self.task_branch(), "")
+        self.assertEqual(self.started_profiles().count("factory-build"), 1)
+        self.assertEqual(self.started_profiles().count("factory-reviewer-code"), 1)
+        self.assertEqual(
+            self.state["native"]["candidate"]["source_digest"], binding.source_digest
+        )
+        self.assertEqual(
+            self.state["native"]["validation"]["session"]["source_digest"],
+            binding.source_digest,
+        )
+        self.assertEqual(
+            self.state["native"]["context"]["document"]["repository"]["base_tree_sha"],
+            binding.base_tree_sha,
+        )
+        self.assertIn(
+            "The complete candidate is already present", self.started_prompt(2)
+        )
+        self.assertNotIn(encoded, json.dumps(self.journal.load()))
+        self.assertNotIn(encoded, self.started_prompt(2))
+
+    def test_retained_replay_never_records_a_changed_builder_export(self):
+        binding, _, _ = self.retained_replay()
+        self.advance(
+            lambda: self.state["native"].get("factory", {}).get("stage") == "build"
+        )
+        self.executor.mutate_source = True
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertIn(
+            "change the restored candidate", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertFalse(
+            any(row["kind"] == "native_workspace" for row in self.queue.artifacts)
+        )
+        self.assertEqual(
+            git(["rev-parse", "HEAD"], self.workspace.checkout), binding.head_sha
+        )
+        self.assertEqual(self.started_profiles().count("factory-build"), 1)
+
+    def test_retained_replay_stops_before_restore_if_base_has_changed(self):
+        binding, _, base = self.retained_replay()
+        base.return_value = "1" * 40
+        with patch.object(
+            self.queue,
+            "read_retained_fix",
+            side_effect=AssertionError("Read retained data"),
+        ):
+            self.step()
+        self.assertIn(
+            "Publication base changed", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertEqual(
+            git(["rev-parse", "HEAD"], self.workspace.checkout), binding.base_sha
+        )
+        self.assertEqual(self.executor.started, [])
+
+    def test_retained_replay_failed_checks_cannot_start_a_repair(self):
+        self.retained_replay()
+        self.executor.validation_failures = 1
+        self.advance(lambda: self.state["native"]["phase"] == "validation")
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertIn(
+            "did not pass fresh checks", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertEqual(self.state["native"]["attempt"], 0)
+        self.assertEqual(self.started_profiles().count("factory-build"), 1)
+        self.assertNotIn("factory-reviewer-code", self.started_profiles())
+
+    def test_retained_replay_stops_before_restore_without_upstream_push_access(self):
+        self.retained_replay()
+        with (
+            patch(
+                "viberr_runner.native_github.NativeGitHub.repository",
+                side_effect=DeliveryError(
+                    "The selected account lacks verified repository push access."
+                ),
+            ) as repository,
+            patch.object(
+                self.queue,
+                "read_retained_fix",
+                side_effect=AssertionError("Read retained data"),
+            ),
+        ):
+            self.step()
+        repository.assert_called_once_with(
+            repository_id=17, require_available=True, require_push=True
+        )
+        self.assertIn(
+            "lacks verified repository push access",
+            self.queue.finishes[-1]["error_summary"],
+        )
+        self.assertEqual(self.executor.started, [])
 
     def test_accepted_issue_yields_one_tested_linked_pr_after_lost_create_and_restart(
         self,

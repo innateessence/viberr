@@ -255,8 +255,10 @@ def selected_reference(data, runner, document):
     if not reconciliation:
         if workflow == "native":
             from .native_services import authorize_fork
+            from .retained_selection import authorize_replay
 
             authorize_fork(run, document)
+            authorize_replay(run, document, project)
         authorize_project_access(run, document, workflow)
     else:
         snapshot = run.configuration_snapshot

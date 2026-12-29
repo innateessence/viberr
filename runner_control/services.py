@@ -179,6 +179,10 @@ def claim_run(
         if previous.runner_id != runner.pk:
             raise RunNotFound("Run not found.")
         run = owned_run(runner, run_id)
+        if run.state == Run.State.ACTIVE:
+            from .retained_selection import authorize_replay
+
+            authorize_replay(run)
         if settle_empty or run.state == Run.State.EMPTY:
             return run
         if run.state == Run.State.ACTIVE:
@@ -254,6 +258,12 @@ def claim_run(
     from work_queue.decisions import triage_identity
     from .configuration import shared_configuration
     from .configuration_order import advance_turn, claim_selection
+    from .retained_fixes import replay_snapshot
+    from .retained_selection import (
+        claim_request,
+        retained_checks_digest,
+        retained_requirements,
+    )
     from .shared_selection import item_binding, selected_item
 
     document = shared_configuration(runner)
@@ -276,7 +286,15 @@ def claim_run(
         Project.objects.select_for_update().filter(pk=candidate.project_id).first()
     )
     current = QueueItem.objects.select_for_update().filter(pk=candidate.pk).first()
-    if project is None or current is None or item_binding(current) != binding:
+    if project is None or current is None:
+        raise RunConflict("Candidate work changed; fetch candidates again.")
+    current.project = project
+    configured = next(
+        entry for entry in profile["projects"] if entry["project_id"] == project.pk
+    )
+    retained = claim_request(current, configured, profile)
+    retained_request_id = retained.request_id if retained else None
+    if item_binding(current, retained_request_id=retained_request_id) != binding:
         raise RunConflict("Candidate work changed; fetch candidates again.")
     review = current.source == QueueItem.Source.PULL
     analysis = current.source == QueueItem.Source.ANALYSIS
@@ -301,12 +319,21 @@ def claim_run(
             review=review,
             analysis=analysis,
             followup_configuration=snapshot if current.followup else None,
+            retained_request_id=retained_request_id,
         )
     if item is None:
         raise RunConflict("Candidate work changed; fetch candidates again.")
     trial_scope = current_trial_scope()
     if trial_scope:
         snapshot["trial_scope"] = trial_claim_binding(item, trial_scope)
+    if retained:
+        binding = replay_snapshot(retained)
+        snapshot["retained_fix"] = binding
+        proposal = retained_requirements(retained.original)["automatic_checks"]
+        if proposal is not None:
+            snapshot["retained_checks_digest"] = retained_checks_digest(
+                run_id, binding, proposal
+            )
     if schedule(profile["global"], timezone.now())[0] is None:
         raise RunConflict(
             "The selected profile's processing window closed before claim."
@@ -327,10 +354,23 @@ def claim_run(
                 item, previous, item.followup
             )
     if (
+        not (triage or review or analysis)
+        and automatic_project(snapshot)
+        and project.build_outputs
+    ):
+        from .build_outputs import snapshot_build_outputs
+
+        outputs = snapshot_build_outputs(
+            project, secrets=(str(item.claim_token), item.claim_token.hex)
+        )
+        if outputs:
+            snapshot["build_outputs"] = outputs
+    if (
         not triage
         and snapshot.get("execution_kind") == "native"
         and (
-            item.source == QueueItem.Source.GITHUB
+            retained is not None
+            or item.source == QueueItem.Source.GITHUB
             or (not review and not analysis and automatic_project(snapshot))
         )
     ):
@@ -382,7 +422,7 @@ def claim_run(
     snapshot["selection"]["profile_name"] = name or f"Profile #{profile_id}"
     if not triage:
         advance_turn(runner, profile_id, drain=drain)
-    return Run.objects.create(
+    run = Run.objects.create(
         id=run_id,
         runner=runner,
         item=item,
@@ -395,6 +435,10 @@ def claim_run(
         ),
         claim_digest=token_digest(str(item.claim_token)),
     )
+    if retained:
+        retained.replay = run
+        retained.save(update_fields=["replay"])
+    return run
 
 
 @transaction.atomic
@@ -762,7 +806,8 @@ def _finish_run(
             run,
             claim_token,
             reporting=True,
-            require_configuration=status == QueueItem.Status.SUCCEEDED,
+            require_configuration=status == QueueItem.Status.SUCCEEDED
+            and "retained_fix" not in run.configuration_snapshot,
         )
         require_termination(run)
         if run.cancellation_requested_at and (
