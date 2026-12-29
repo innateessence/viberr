@@ -1,5 +1,5 @@
-from datetime import timedelta
 import re
+from datetime import date, timedelta
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError
@@ -10,7 +10,15 @@ from django.utils.crypto import constant_time_compare
 
 from .auth import token_digest
 from .configuration import without_automatic_followup_proposal
-from .models import ContextSnapshot, PlanVersion, RetainedFix, Run, RunRetention
+from .models import (
+    ContextSnapshot,
+    PlanVersion,
+    RetainedFix,
+    Run,
+    RunBuildOutput,
+    RunEvidence,
+    RunRetention,
+)
 from .services import (
     ANALYSIS_EVIDENCE,
     PUBLICATION_RECEIPTS,
@@ -218,6 +226,27 @@ def purge_candidates(runner, now=None):
     )[:100]
 
 
+def cap_build_output_expiry(profile_id, days):
+    # A limit beyond the entire datetime range cannot shorten a stored deadline.
+    if days >= date.max.toordinal():
+        return
+    cutoff = models.Subquery(
+        RunEvidence.objects.filter(pk=models.OuterRef("validation_id"))
+        .annotate(capped_at=models.F("created_at") + timedelta(days=days))
+        .values("capped_at")
+    )
+    RunBuildOutput.objects.filter(
+        **{f"run__{PROFILE_PIN}": profile_id}, expires_at__gt=cutoff
+    ).update(expires_at=cutoff)
+
+
+def purge_expired_build_outputs(now=None):
+    # The stored deadline still applies after the original runner loses ownership.
+    expired = RunBuildOutput.objects.filter(expires_at__lte=now or timezone.now())
+    ids = expired.order_by("expires_at", "pk").values_list("pk", flat=True)[:100]
+    expired.filter(pk__in=ids).delete()
+
+
 def plan(runner, now=None):
     now = now or timezone.now()
     legacy = legacy_profile(runner)
@@ -300,6 +329,7 @@ def purge_run(run_id, now=None):
             private_documents = run.evidence.filter(
                 kind__in=[PRIVATE_FIX, "triage_input"]
             )
+            outputs_removed, _ = run.build_outputs.all().delete()
             summaries = list(artifacts.values("sequence", "role", "round", "digest"))
             count = (
                 plans.count()
@@ -309,6 +339,7 @@ def purge_run(run_id, now=None):
                 + RetainedFix.objects.filter(original=run, bundle__isnull=False).update(
                     bundle=None
                 )
+                + outputs_removed
             )
             if summaries:
                 run.evidence.create(

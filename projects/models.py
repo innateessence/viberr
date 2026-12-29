@@ -63,6 +63,7 @@ class Project(models.Model):
     file_issues = models.BooleanField(default=False)
     runner_approvals = models.JSONField(default=dict, blank=True, editable=False)
     documentation_urls = models.JSONField(default=list, blank=True)
+    build_outputs = models.JSONField(default=list, blank=True)
     documentation_access_version = models.PositiveBigIntegerField(
         default=0, editable=False
     )
@@ -149,6 +150,7 @@ class Project(models.Model):
         *_workflow_fields,
         *_access_fields,
         "validation_profile",
+        "build_outputs",
         "max_open_prs",
     )
 
@@ -203,6 +205,7 @@ class Project(models.Model):
     def clean(self):
         super().clean()
         from credentials.models import Credential
+        from viberr_executor.build_outputs import BuildOutputError, parse_build_outputs
         from .access import validate_approvals
 
         validate_approvals(self.runner_approvals)
@@ -210,6 +213,12 @@ class Project(models.Model):
             validate_catalog(self.documentation_urls)
         except ReferenceError as exc:
             raise ValidationError({"documentation_urls": str(exc)}) from None
+        try:
+            parse_build_outputs(self.build_outputs)
+        except BuildOutputError:
+            raise ValidationError(
+                {"build_outputs": "Enter up to three distinct supported package paths."}
+            ) from None
 
         if (
             self.credential_id

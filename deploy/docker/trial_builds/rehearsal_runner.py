@@ -4,21 +4,28 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from http.cookiejar import CookieJar
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 from unittest.mock import patch
 from uuid import UUID
 
 from viberr_executor.artifacts import pack, result_manifest, unpack
-from viberr_executor.client import Client as WorkerClient, ExecutorUnavailable
+from viberr_executor.client import (
+    Client as WorkerClient,
+    ExecutorArtifactRemoved,
+    ExecutorNotFound,
+    ExecutorUnavailable,
+)
 from viberr_executor.contracts import digest
 from viberr_executor.control_token import read_control_token
 from viberr_executor.validation_profile import (
@@ -39,6 +46,7 @@ from viberr_runner.lifecycle import Lifecycle
 from viberr_runner.maintenance import Maintenance
 from viberr_runner.native_codex import AUTH_PROMPT
 from viberr_runner.native_lifecycle import NativeLifecycle
+from viberr_runner.native_resources import NativeResources
 from viberr_runner.native_validation import CandidateSource, ValidationRunner
 from viberr_runner.recovery import ReconciliationRequired
 from viberr_runner.retained_candidate import (
@@ -172,6 +180,10 @@ def operator_request(run_id, method, token=None):
     path = f"/api/v1/operator/runs/{run_id}/retained-fix/"
     if method == "POST":
         path += "request-pr/"
+    return operator_http(path, method, token, MAX_BUNDLE_BYTES)
+
+
+def operator_http(path, method, token, byte_limit):
     opener = build_opener(ProxyHandler({}), NoRedirects())
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     request = Request(APP + path, headers=headers, method=method)
@@ -180,11 +192,49 @@ def operator_request(run_id, method, token=None):
             return (
                 response.status,
                 response.headers,
-                response.read(MAX_BUNDLE_BYTES + 1),
+                response.read(byte_limit + 1),
             )
     except HTTPError as error:
         with error:
             return error.code, error.headers, b""
+
+
+def approve_build_output(project_id, output_path):
+    url = f"{APP}/projects/{project_id}/edit/"
+    opener = build_opener(
+        ProxyHandler({}), NoRedirects(), HTTPCookieProcessor(CookieJar())
+    )
+    with opener.open(url, timeout=30) as response:
+        fields = dict(
+            re.findall(
+                rb'name="(csrfmiddlewaretoken|edit_version)" value="([^\"]+)"',
+                response.read(524288),
+            )
+        )
+    require(len(fields) == 2, "The project editor omitted its protected form fields.")
+    body = urlencode(
+        {
+            **fields,
+            "name": "Paired frame readers",
+            "repository_url": REPOSITORY_URL,
+            "base_branch": "main",
+            "monitored": "on",
+            "fix_issues": "on",
+            "require_independent_review": "on",
+            "validation_profile": AUTOMATIC_PROFILE_ID,
+            "build_outputs": output_path,
+        }
+    ).encode()
+    try:
+        with opener.open(Request(url, data=body), timeout=30) as response:
+            status, location = response.status, response.headers.get("Location")
+    except HTTPError as error:
+        with error:
+            status, location = error.code, error.headers.get("Location")
+    require(
+        status == 302 and location == "/projects/",
+        "The project editor did not save the approved output path.",
+    )
 
 
 class Remote:
@@ -470,6 +520,12 @@ class Provider(RoleExecutor):
             "Cannot purge an active fixture model operation.",
         )
         return {}
+
+    def purge_dependencies(self, *args, **kwargs):
+        return self.real.purge_dependencies(*args, **kwargs)
+
+    def build_output_chunk(self, *args, **kwargs):
+        return self.real.build_output_chunk(*args, **kwargs)
 
     def start(self, operation):
         if self.states[operation]["state"] != "not-started":
@@ -824,7 +880,7 @@ class Rehearsal:
         if run_id in self.validations:
             return
         records = {
-            entry["payload"]["purpose"]: entry["payload"]
+            entry["payload"]["purpose"]: entry
             for entry in native["metadata"].values()
             if entry["kind"] == "native_validation" and entry["acknowledged"]
         }
@@ -834,8 +890,12 @@ class Rehearsal:
         checkout = Path(native["workspace"]["directory"]) / "checkout"
         source = CandidateSource.from_git(checkout, workspace["commit_sha"])
         proof = self.builds.verify_build(
-            number, source, records["builder"], records["independent"]
+            number,
+            source,
+            records["builder"]["payload"],
+            records["independent"]["payload"],
         )
+        proof["independent_validation_id"] = records["independent"]["operation_id"]
         proof["base_sha"] = workspace["base_revision"]
         proof["base_tree_sha"] = git(
             ["rev-parse", f"{proof['base_sha']}^{{tree}}"], checkout
@@ -1050,6 +1110,18 @@ class Rehearsal:
             not self.provider.started,
             "Observe dispatched an authentication or model operation.",
         )
+        require(
+            not seeded["approved_build_outputs"] and not seeded["build_outputs"],
+            "Build output retention must start disabled.",
+        )
+        approve_build_output(seeded["project_id"], self.builds.HANDSET_JAR)
+        approved = app("proof")
+        require(
+            approved["approved_build_outputs"] == [self.builds.HANDSET_JAR]
+            and approved["mode"] == "observe"
+            and approved["runs"] == seeded["runs"],
+            "The project editor did not retain the exact package selection in Observe.",
+        )
         private = app("private")
         require(
             private["mode"] == "private" and private["backfill_issues"],
@@ -1163,7 +1235,96 @@ class Rehearsal:
         )
         self.until(lambda: len(self.completed) == 5, "dependent publication")
         self.idle(len(self.provider.calls))
-        return self.proof(app("proof"), merge, waiting)
+        database = app("proof")
+        evidence = self.proof(database, merge, waiting)
+        evidence["build_output_download"] = self.verify_build_output(
+            database, self.completed[-1]["run_id"]
+        )
+        return evidence
+
+    def verify_build_output(self, database, run_id):
+        build = self.validations[run_id]
+        independent = build["phases"]["independent"]
+        jar = independent["handset_jar"]
+        verification = next(
+            op for op in independent["operations"] if op["id"] == "automatic"
+        )
+        outputs = [
+            output for output in database["build_outputs"] if output["run_id"] == run_id
+        ]
+        require(
+            len(outputs) == 1, "The delivered run must retain one approved package."
+        )
+        output = outputs[0]
+        operation = verification["operation_id"]
+        require(
+            output["path"] == self.builds.HANDSET_JAR
+            and output["validation__operation_id"] == build["independent_validation_id"]
+            and output["operation_id"] == operation
+            and output["tested_commit"] == build["commit_sha"]
+            and output["sha256"] == jar["sha256"]
+            and output["size"] == jar["bytes"],
+            "The retained package differs from the independent validation evidence.",
+        )
+        with Journal(self.journal_directory) as journal:
+            workspaces = journal.directory / "workspaces"
+            require(
+                (workspaces / run_id / "checkout").is_dir(),
+                "The tested runner checkout is unavailable before cleanup.",
+            )
+            NativeResources(journal.directory).purge(run_id, self.provider, "workspace")
+            removed = Maintenance(QueueClient(self.faults), journal, workspaces).remove(
+                run_id, workspaces
+            )
+            require(
+                removed == "removed" and not (workspaces / run_id).exists(),
+                "The tested runner workspace was not removed.",
+            )
+        try:
+            self.worker.build_output_chunk(operation, run_id, output["path"], 0, 1)
+        except (ExecutorArtifactRemoved, ExecutorNotFound):
+            pass
+        else:
+            raise RuntimeError(
+                "The worker's staged package remained readable after workspace cleanup."
+            )
+
+        route = f"/api/v1/operator/runs/{run_id}/build-outputs/{output['id']}/"
+        for token in (None, TOKEN):
+            status, headers, _ = operator_http(route, "GET", token, 0)
+            require(
+                status == 401 and "X-Viberr-Sha256" not in headers,
+                "An unauthorized request reached the retained package.",
+            )
+        status, headers, content = operator_http(
+            route, "GET", OPERATOR_TOKEN, output["size"]
+        )
+        require(
+            status == 200
+            and headers.get_content_type() == "application/octet-stream"
+            and headers.get("Content-Disposition")
+            == 'attachment; filename="handset.jar"'
+            and headers.get("X-Viberr-Sha256") == output["sha256"] == digest(content)
+            and headers.get("Content-Length")
+            == str(output["size"])
+            == str(len(content))
+            and "no-store" in headers.get("Cache-Control", ""),
+            "The authorized package download differs from its verified bytes or metadata.",
+        )
+        expiry = app("probe-build-output-expiry", output_id=output["id"])
+        status, headers, _ = operator_http(route, "GET", OPERATOR_TOKEN, 0)
+        require(
+            expiry["expires_at"] == output["expires_at"]
+            and status == 404
+            and "X-Viberr-Sha256" not in headers,
+            "The protected download did not expire at the saved retention deadline.",
+        )
+        return {
+            **output,
+            "workspace_removed": True,
+            "worker_output_removed": True,
+            "expired_download_status": status,
+        }
 
     def verify_retained_publication(self, database, replay_run_id):
         proof = self.retained_publication

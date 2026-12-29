@@ -2,7 +2,7 @@
 {% load runner_display static %}
 {% block title %}{{ run.item.title }} · Run detail{% endblock %}
 {% block history_current %} aria-current="page"{% endblock %}
-{% block extra_styles %}{% if retained_fix.can_download %}
+{% block extra_styles %}{% if retained_fix.can_download or build_outputs %}
 <link rel="stylesheet" href="{% static 'runner_control/private_actions.css' %}">
 <script src="{% static 'runner_control/private_actions.js' %}" defer></script>
 {% endif %}{% endblock %}
@@ -10,12 +10,13 @@
 {% block content %}
 <nav class="inline-actions attempt-sections" aria-label="Run sections">
 {% if triage_run %}<a href="#execution">Issue assessment</a>{% else %}
-{% if run.private_fix_attempt %}<a href="#private-fix">Private fix</a>{% endif %}{% if run.automatic_checks %}<a href="#automatic-checks">Automatic checks</a>{% endif %}<a href="#execution">Execution</a><a href="#role-evidence-heading">Role evidence</a>
+{% if run.private_fix_attempt %}<a href="#private-fix">Private fix</a>{% endif %}{% if run.automatic_checks %}<a href="#automatic-checks">Automatic checks</a>{% endif %}{% if show_build_outputs %}<a href="#build-outputs">Build outputs</a>{% endif %}<a href="#execution">Execution</a><a href="#role-evidence-heading">Role evidence</a>
 {% endif %}
 <a href="#run-evidence">Run evidence</a><a href="#recovery">Recovery</a>{% if not triage_run %}<a href="#frozen-task">Frozen task</a>{% endif %}<a href="{% url 'runner_system' %}">Health diagnostics</a></nav>
 {% if not triage_run %}
 {% if run.private_fix_attempt %}{% include "runner_control/_private_fix_result.html" %}{% endif %}
 {% if run.automatic_checks %}{% include "runner_control/_automatic_checks.html" %}{% endif %}
+{% if show_build_outputs %}{% include "runner_control/_build_outputs.html" %}{% endif %}
 {% endif %}
 <section class="panel plan-section"><h2 id="execution">{% if triage_run %}Issue assessment{% else %}Execution{% if not run.private_fix_attempt %} and delivery{% endif %}{% endif %}</h2>
 {% if triage_run %}

@@ -148,6 +148,83 @@ def add_missing_inputs(project, identity):
     )
 
 
+def add_build_outputs():
+    from datetime import timedelta
+    from hashlib import sha256
+    from io import BytesIO
+    from uuid import UUID
+    from zipfile import ZipFile, ZipInfo
+
+    from django.utils import timezone
+    from projects.models import Project, ValidationChecks
+    from runner_control.build_outputs import build_output_metadata
+    from runner_control.configuration import (
+        configuration_document,
+        locked_configuration_snapshot,
+    )
+    from runner_control.models import Run, RunBuildOutput
+    from runner_control.settings_models import RunnerSettings
+    from runner_control.test_build_outputs import (
+        automatic_build_receipt,
+        save_build_output_validation,
+    )
+    from runner_control.test_support import approve_test_project
+    from work_queue.models import QueueItem
+
+    path = "scratch/site.zip"
+    project = Project.objects.create(
+        name="Build package example",
+        repository_url="https://github.com/example/browser-build-output",
+        validation_profile=ValidationChecks.AUTOMATIC,
+        build_outputs=[path],
+        fix_issues=True,
+    )
+    profile = RunnerSettings.objects.get(name="Weekly subscription")
+    approve_test_project(project, profile)
+    document = configuration_document(
+        profile.identity, profile_id=profile.pk, validate_schedule=False
+    )
+    revision, snapshot = locked_configuration_snapshot(
+        project, document["revision"], profile.identity, document=document
+    )
+    now = timezone.now()
+    item = QueueItem.objects.create(
+        project=project,
+        title="Build the example package",
+        status=QueueItem.Status.SUCCEEDED,
+        finished_at=now,
+    )
+    run = Run.objects.create(
+        runner=profile.identity,
+        item=item,
+        state=Run.State.COMPLETED,
+        stage=Run.Stage.FINISHED,
+        finished_at=now,
+        result_status=item.status,
+        configuration_revision=revision,
+        configuration_snapshot={**snapshot, "build_outputs": [path]},
+    )
+    archive_bytes = BytesIO()
+    with ZipFile(archive_bytes, "w") as archive:
+        archive.writestr(ZipInfo("app.txt"), "Fixture package\n")
+    package = archive_bytes.getvalue()
+    proof = automatic_build_receipt(run, package, path=path)
+    validation = save_build_output_validation(run, proof)
+    RunBuildOutput.objects.create(
+        run=run,
+        validation=validation,
+        operation_id=UUID(proof["checks"][-1]["receipt"]["operation_id"]),
+        path=path,
+        tested_commit=proof["automatic"]["commit_sha"],
+        size=len(package),
+        sha256=sha256(package).hexdigest(),
+        expires_at=now + timedelta(days=1),
+        content=package,
+    )
+    if not build_output_metadata(run):
+        raise RuntimeError("The disposable build output fixture is unavailable.")
+
+
 def add_visual_review(project, identity):
     from django.utils import timezone
     from runner_control.factory_models import FactoryArtifact
@@ -660,6 +737,8 @@ def add_subscription_windows():
         approve_test_project(project, profile)
         scenarios[account.pk] = status
 
+    # The build output project is approved for the weekly subscription profile.
+    add_build_outputs()
     configuration = shared_configuration(runner)
     now = timezone.now()
     reset = now + timedelta(days=2)

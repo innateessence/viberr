@@ -273,6 +273,7 @@ class ValidationRunner:
         automatic_plan=None,
         automatic_baseline=None,
         purpose=None,
+        build_outputs=None,
     ) -> dict:
         from viberr_executor.contracts import Limits, Rejected, identifier
 
@@ -303,6 +304,12 @@ class ValidationRunner:
             from .native_automatic import prepare_automatic
 
             session["purpose"] = automatic_validation_purpose(purpose)
+            if build_outputs:
+                from .build_outputs import selected_build_outputs
+
+                selection = selected_build_outputs(build_outputs, purpose)
+                if selection:
+                    session["build_outputs"] = list(selection)
             return prepare_automatic(
                 self.client,
                 session,
@@ -317,6 +324,7 @@ class ValidationRunner:
             automatic_plan is not None
             or automatic_baseline is not None
             or purpose is not None
+            or build_outputs
         ):
             raise Rejected(
                 "Only the Automatic profile can execute a discovered build plan."
@@ -399,6 +407,14 @@ class ValidationRunner:
             automatic_validation_purpose(session.get("purpose"))
             if not metadata_only:
                 expected.add("automatic_plan")
+                if "build_outputs" in session:
+                    from .build_outputs import selected_build_outputs
+
+                    if not selected_build_outputs(
+                        session["build_outputs"], session["purpose"]
+                    ):
+                        raise Rejected("Saved build output selection is invalid.")
+                    expected.add("build_outputs")
         if set(session) != expected:
             raise Rejected("Supply the complete frozen validation session.")
         if profile.is_automatic:
@@ -465,7 +481,12 @@ class ValidationRunner:
                         else None
                     )
                     expected_context = digest(
-                        automatic_context(plan, session["automatic"], setup_id)
+                        automatic_context(
+                            plan,
+                            session["automatic"],
+                            setup_id,
+                            session.get("build_outputs") if setup_id else None,
+                        )
                     )
             if (
                 not profile.is_automatic or plan is not None

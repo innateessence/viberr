@@ -70,6 +70,7 @@ def recipe_digest(profile_id: str = PROFILE_ID) -> str:
             "validation_profile.py",
             "dynamic_build.py",
             "build_plan.py",
+            "build_outputs.py",
             "build_task.py",
             "automatic_task.py",
             "automatic_evidence.py",

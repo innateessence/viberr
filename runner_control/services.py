@@ -354,6 +354,18 @@ def claim_run(
                 item, previous, item.followup
             )
     if (
+        not (triage or review or analysis)
+        and automatic_project(snapshot)
+        and project.build_outputs
+    ):
+        from .build_outputs import snapshot_build_outputs
+
+        outputs = snapshot_build_outputs(
+            project, secrets=(str(item.claim_token), item.claim_token.hex)
+        )
+        if outputs:
+            snapshot["build_outputs"] = outputs
+    if (
         not triage
         and snapshot.get("execution_kind") == "native"
         and (

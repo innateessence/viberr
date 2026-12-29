@@ -1,0 +1,27 @@
+<section class="panel plan-section" aria-labelledby="build-outputs">
+  <h2 id="build-outputs">Build outputs</h2>
+  {% for output in build_outputs %}
+  <h3><code>{{ output.display_name }}</code></h3>
+  <dl class="run-facts">
+    <div><dt>Size</dt><dd>{{ output.size }} bytes</dd></div>
+    <div><dt>Verification</dt><dd><span class="status-pill status-succeeded">{{ output.verification_status|capfirst }}</span></dd></div>
+    <div><dt>Tested commit</dt><dd><code>{{ output.tested_commit }}</code></dd></div>
+    <div><dt>Expires</dt><dd><time datetime="{{ output.expires_at|date:'c' }}">{{ output.expires_at|date:"M j, Y H:i T" }}</time></dd></div>
+    <div class="build-output-digest"><dt>SHA-256</dt><dd><code>{{ output.sha256 }}</code></dd></div>
+  </dl>
+  {% endfor %}
+  {% if build_outputs %}
+  <div data-private-actions>
+    <form class="operator-action private-action-controls" method="post" autocomplete="off" hidden>
+      <label for="build-output-token">Operator API token</label>
+      <input id="build-output-token" type="password" data-private-token autocomplete="off" autocapitalize="off" spellcheck="false" required disabled>
+      {% for output in build_outputs %}
+      <button class="button-filter build-output-download" type="submit" data-private-download="{% url 'runner_build_output_download' run_id=run.pk output_id=output.id %}" data-download-name="{{ output.filename }}" data-download-size="{{ output.size|stringformat:'d' }}" data-download-sha256="{{ output.sha256 }}" data-digest-header="X-Viberr-Sha256"><span>Download {{ output.display_name }}</span></button>
+      {% endfor %}
+    </form>
+    <p class="field-hint" role="status" data-private-action-status>Build downloads require JavaScript and HTTPS or a loopback address.</p>
+  </div>
+  {% else %}
+  <p role="status">No verified build outputs are available for this attempt.</p>
+  {% endif %}
+</section>

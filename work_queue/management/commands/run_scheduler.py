@@ -8,7 +8,7 @@ from django.db import DatabaseError, close_old_connections
 
 from credentials.browser_login import retry_cleanup
 from runner_control.publication_observations import observe_delivered_publications
-from runner_control.retention import purge_retained_fixes
+from runner_control.retention import purge_expired_build_outputs, purge_retained_fixes
 from viberr_app.scheduler_progress import STALE_SECONDS, write_report
 from work_queue.import_jobs import tick
 
@@ -28,6 +28,7 @@ def run_workload(workload, stop):
 
     def import_issues():
         purge_retained_fixes()
+        purge_expired_build_outputs()
         tick(progress=checkpoint)
 
     def observe_publications():

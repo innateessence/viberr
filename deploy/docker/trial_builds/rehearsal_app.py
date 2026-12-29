@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from time import monotonic
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -176,6 +177,7 @@ class Trial:
         self.issue_list_deliveries = []
         self.imports = []
         self.publication_observations = []
+        self.output_expiry_probe = None
 
     def github(self, url, token, etag="", **kwargs):
         from work_queue.github import GitHubAPIError
@@ -502,7 +504,7 @@ class Trial:
         self.captures_ready |= step == "open"
 
     def proof(self):
-        from runner_control.models import RetainedFix, Run
+        from runner_control.models import RetainedFix, Run, RunBuildOutput
         from work_queue.decisions import current_assessment, issue_readiness
         from work_queue.models import MergeEvidence, QueueItem
 
@@ -567,11 +569,28 @@ class Trial:
         retained_fixes = RetainedFix.objects.filter(
             original__item__project=project
         ).values("original_id", "request_id", "replay_id", "bundle_digest")
+        build_outputs = (
+            RunBuildOutput.objects.filter(run__item__project=project)
+            .order_by("run_id", "path")
+            .values(
+                "id",
+                "run_id",
+                "validation__operation_id",
+                "operation_id",
+                "path",
+                "tested_commit",
+                "size",
+                "sha256",
+                "expires_at",
+            )
+        )
         return {
             "schema_version": 1,
             "project_id": project.pk,
             "mode": project.mode,
             "backfill_issues": project.backfill_issues,
+            "approved_build_outputs": project.build_outputs,
+            "build_outputs": list(build_outputs),
             "issues": issues,
             "runs": runs,
             "imports": self.imports,
@@ -595,6 +614,23 @@ class Trial:
         if action == "stop":
             self.stop_requested = True
             return {"stopped": True}
+        if action == "probe-build-output-expiry":
+            from runner_control.models import RunBuildOutput
+
+            output = (
+                RunBuildOutput.objects.filter(
+                    run__item__project=self.project(),
+                    run__item__issue_number=2,
+                    run__native_outcome="delivered",
+                )
+                .only("run_id", "expires_at")
+                .get(pk=data["output_id"])
+            )
+            self.output_expiry_probe = (
+                f"/api/v1/operator/runs/{output.run_id}/build-outputs/{output.pk}/",
+                output.expires_at,
+            )
+            return {"expires_at": output.expires_at}
         if action == "seed":
             self.seed(data)
         elif action == "private":
@@ -612,6 +648,15 @@ class Trial:
 
     def __call__(self, environ, start_response):
         path = environ["PATH_INFO"]
+        if self.output_expiry_probe is not None and path == self.output_expiry_probe[0]:
+            _, expires_at = self.output_expiry_probe
+            self.output_expiry_probe = None
+            # Advance only the download's clock so the saved output and History captures remain intact.
+            with patch(
+                "runner_control.build_outputs.timezone",
+                SimpleNamespace(now=lambda: expires_at),
+            ):
+                return self.application(environ, start_response)
         if not path.startswith("/rehearsal/"):
             return self.application(environ, start_response)
         if not constant_time_compare(

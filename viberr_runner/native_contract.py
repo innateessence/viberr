@@ -608,7 +608,11 @@ def validation_intent(
 
     ValidationRunner.checked(session)
     data = copied(
-        {key: value for key, value in session.items() if key != "automatic_plan"}
+        {
+            key: value
+            for key, value in session.items()
+            if key not in {"automatic_plan", "build_outputs"}
+        }
     )
     data["profile"] = profile_reference(profile_from_data(data["profile"]))
     data["workspace_id"] = workspace_id

@@ -178,6 +178,43 @@ claims it. If the request outcome is uncertain, refresh the original attempt
 before trying again. Use the linked attempt and the [recovery procedure](runner-recovery.md)
 to reconcile an uncertain external write. A human reviews and merges the PR.
 
+### Build downloads
+
+In **Projects → Advanced settings**, choose **Automatic** for **Checks**. In
+**Build outputs**, enter up to three exact package paths, one per line. Use a
+`scratch/` or `source/` path such as `scratch/app-unsigned.apk` or
+`source/dist/site.zip`. Leave the list blank to keep retention off.
+
+The accepted Automatic checks determine what gets built. Only paths already
+declared as ZIP evidence (`kind: zip`) or file evidence with the ZIP
+header prefix (`kind: file`, `prefix: 504b0304`) are eligible. Viberr can
+retain fresh, verified packages that match those paths after successful
+independent checks, up to 64 MiB per run. Use unsigned APK, AAB and JAR
+packages or WHL and ZIP packages. Signed debug APKs are withheld. Keep
+signing material, secrets and caches out of packages.
+
+Retention requires a configured operator API token (`VIBERR_API_TOKEN`).
+The worker stages eligible packages for up to one hour. The runner can
+upload while it holds the active claim and project approval, within one
+hour of the saved independent validation receipt and before the package's
+retention deadline.
+
+When a retained package is available, **History → Build outputs** shows its
+filename, size, SHA-256, tested commit, verification result and expiry.
+Open the app over HTTPS or at a loopback address and enter the token to download.
+The browser verifies the byte length and SHA-256 before saving.
+
+The app stores a package under the context and plan retention policy. Its
+deadline runs from the saved independent validation receipt and is capped
+by the shorter of the retention periods at claim and at upload. A later
+reduction permanently shortens the stored deadline. Downloads stop at the
+deadline even if cleanup is still pending.
+
+Ordinary workspace cleanup leaves an eligible retained package available.
+A replacement workspace or newer validation supersedes the earlier package
+and makes it unavailable, as does context and plan cleanup. Clear a path or
+revoke project access to stop the corresponding downloads immediately.
+
 ## Two-issue trial
 
 Run the bootstrap rehearsal against a fresh disposable four-container
@@ -415,8 +452,9 @@ Validation stages read-only verified inputs and expands tools in the 2 GiB
 worker workspace. In version 2, the worker seals the tool tree before launching
 checks in the writable workspace. Validation receives no connection, database
 or provider credential. Reusing downloads leaves the existing source archive,
-command and slot limits in force. Dynamic build outputs are discarded when the
-operation ends.
+command and slot limits in force. The worker discards the build workspace
+after the operation. Selected, verified packages can be retained separately
+for [build downloads](#build-downloads).
 
 Downloads pass through the runner's HTTPS tunnel. The worker keeps the cache
 under `/control/build-cache` and never serializes its blobs through the app or
