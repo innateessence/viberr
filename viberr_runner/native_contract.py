@@ -14,6 +14,9 @@ class NativeContractError(ValueError):
 
 
 PUBLICATION_WINDOW = timedelta(minutes=15)
+MAX_TERMINATION_LOCAL_PROCESSES = 1000
+MAX_TERMINATION_LOCAL_PROCESS_BYTES = 256
+MAX_TERMINATION_LOCAL_LIST_BYTES = 256 * 1024
 
 
 def checked(operation):
@@ -187,6 +190,13 @@ def branch(value):
     ):
         raise NativeContractError("Native branch has invalid characters.")
     return value
+
+
+def checkout_branch(value):
+    name = branch(value)
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", name) is None:
+        raise NativeContractError("Invalid checkout branch.")
+    return name
 
 
 def repository(value):
@@ -506,9 +516,14 @@ def workspace_identity(value):
 
 @checked
 def manifest(value):
-    from viberr_executor.contracts import Limits
+    from viberr_executor.contracts import Limits, VISUAL_REVIEW_PROFILES
 
-    fields(value, MANIFEST_FIELDS)
+    optional = (
+        {"visual_inputs_digest"}
+        if isinstance(value, dict) and "visual_inputs_digest" in value
+        else set()
+    )
+    fields(value, MANIFEST_FIELDS | optional)
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         raise NativeContractError("Unsupported native manifest.")
     for key in ("run_id", "operation_id"):
@@ -518,6 +533,15 @@ def manifest(value):
     text(value["profile_id"], 100)
     if value["phase"] not in {"agent", "validation", "setup"}:
         raise NativeContractError("Unknown native execution phase.")
+    if "visual_inputs_digest" in value:
+        if (
+            value["phase"] != "agent"
+            or value["profile_id"] not in VISUAL_REVIEW_PROFILES
+        ):
+            raise NativeContractError(
+                "Only factory visual reviewer manifests may bind visual inputs."
+            )
+        sha(value["visual_inputs_digest"])
     Limits.parse(value["limits"])
     timestamp(value["deadline"])
     hosts = value["network_hosts"]
@@ -584,7 +608,11 @@ def validation_intent(
 
     ValidationRunner.checked(session)
     data = copied(
-        {key: value for key, value in session.items() if key != "automatic_plan"}
+        {
+            key: value
+            for key, value in session.items()
+            if key not in {"automatic_plan", "build_outputs"}
+        }
     )
     data["profile"] = profile_reference(profile_from_data(data["profile"]))
     data["workspace_id"] = workspace_id
@@ -694,6 +722,12 @@ def validate_intent(value):
         manifest(session.manifest)
         if session.manifest["phase"] != "agent":
             raise NativeContractError("Native agent intent requires the agent phase.")
+        if "visual_inputs_digest" in session.manifest and session.manifest[
+            "profile_id"
+        ] != ("factory-" + data.get("factory", {}).get("role", "")):
+            raise NativeContractError(
+                "Visual inputs require an owned factory visual reviewer."
+            )
         if data["workspace_id"] is not None:
             identifier(data["workspace_id"])
     elif kind == "validation":
@@ -963,7 +997,9 @@ def receipt_passed(value):
 
 
 @checked
-def agent_result(*, intent_id, session, outcome, observed, report_digest=None):
+def agent_result(
+    *, intent_id, session, outcome, observed, report_digest=None, review_report=None
+):
     selected = session.to_data() if hasattr(session, "to_data") else session
     result = outcome["result"]
     if observed.get("operation_id") != selected["manifest"][
@@ -999,6 +1035,8 @@ def agent_result(*, intent_id, session, outcome, observed, report_digest=None):
     }
     if report_digest is not None:
         value["report_digest"] = report_digest
+    if review_report is not None:
+        value["review_report"] = review_report
     return validate_native_artifact("native_agent", value)
 
 
@@ -1086,9 +1124,15 @@ def workspace_record(
     export_digest,
     requirements_digest,
     factory_paths=None,
+    factory_visual_paths=None,
+    review_plan=None,
     missing_automatic_inputs=None,
 ):
     inventory = {} if factory_paths is None else {"factory_paths": factory_paths}
+    if factory_visual_paths is not None:
+        inventory["factory_visual_paths"] = factory_visual_paths
+    if review_plan is not None:
+        inventory["review_plan"] = review_plan
     if missing_automatic_inputs is not None:
         inventory["missing_automatic_inputs"] = missing_automatic_inputs
     return validate_native_artifact(
@@ -1309,7 +1353,7 @@ def validate_native_artifact(kind, value):
                 "agent_version",
                 "usage",
             }
-            | ({"report_digest"} if "report_digest" in value else set()),
+            | ({"report_digest", "review_report"} & value.keys()),
         )
         identifier(value["intent_id"])
         validate_receipt(value["receipt"])
@@ -1327,6 +1371,20 @@ def validate_native_artifact(kind, value):
                     "A report digest requires a successful agent result."
                 )
             sha(value["report_digest"])
+        if "review_report" in value:
+            from .factory_contract import validate_review_report
+
+            report = value["review_report"]
+            kind = (
+                "batch"
+                if isinstance(report, dict) and "summary" in report
+                else "synthesis"
+            )
+            validate_review_report(report, kind)
+            if value.get("report_digest") != digest(report):
+                raise NativeContractError(
+                    "Review report differs from its protected native result."
+                )
         if not isinstance(value["usage"], list) or len(value["usage"]) > 64:
             raise NativeContractError("Native usage must be a bounded list.")
         for entry in value["usage"]:
@@ -1354,10 +1412,35 @@ def validate_native_artifact(kind, value):
                 "export_digest",
                 "requirements_digest",
             }
-            | ({"factory_paths", "missing_automatic_inputs"} & value.keys()),
+            | (
+                {
+                    "factory_paths",
+                    "factory_visual_paths",
+                    "review_plan",
+                    "missing_automatic_inputs",
+                }
+                & value.keys()
+            ),
         )
         if "factory_paths" in value:
             validate_factory_paths(value["factory_paths"])
+        if "review_plan" in value:
+            from .review_batches import validate_review_plan_summary
+
+            summary = value["review_plan"]
+            validate_review_plan_summary(summary)
+            if "factory_paths" not in value or summary["paths_digest"] != digest(
+                value["factory_paths"]
+            ):
+                raise NativeContractError(
+                    "Review plan differs from the inspected workspace path inventory."
+                )
+        if "factory_visual_paths" in value:
+            from .factory_routing import validate_visual_paths
+
+            validate_visual_paths(
+                value["factory_visual_paths"], value.get("factory_paths", [])
+            )
         if "missing_automatic_inputs" in value:
             from .automatic import MAX_INPUTS, MAX_PROPOSAL
 
@@ -1465,6 +1548,11 @@ def validate_native_artifact(kind, value):
             pull(value["pull_request"], value["workspace"])
     elif kind == "native_termination":
         validate_termination(value)
+        result = copied({**value, "local_processes": []})
+        result["local_processes"] = copied(
+            value["local_processes"], limit=MAX_TERMINATION_LOCAL_LIST_BYTES
+        )
+        return result
     else:
         raise NativeContractError("Unknown native artifact kind.")
     return copied(value)
@@ -1492,7 +1580,10 @@ def validate_termination(value):
         operations.append(entry["operation_id"])
     unique_ids(operations)
     processes = value["local_processes"]
-    if not isinstance(processes, list) or len(processes) > 1000:
+    if (
+        not isinstance(processes, list)
+        or len(processes) > MAX_TERMINATION_LOCAL_PROCESSES
+    ):
         raise NativeContractError("Native local process list must be bounded.")
     identities = []
     for entry in processes:
@@ -1510,6 +1601,8 @@ def validate_termination(value):
                 positive(entry[key])
         if entry["returncode"] is not None and type(entry["returncode"]) is not int:
             raise NativeContractError("Native child exit code must be an integer.")
+        if len(canonical(entry)) > MAX_TERMINATION_LOCAL_PROCESS_BYTES:
+            raise NativeContractError("Native local child exceeds its byte limit.")
         identities.append(entry["operation_id"])
     if len(set(identities)) != len(identities):
         raise NativeContractError("Native local process identities must be unique.")

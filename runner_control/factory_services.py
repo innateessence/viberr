@@ -4,11 +4,26 @@ from django.db import transaction
 from credentials.redaction import redact_run_payload
 from viberr_runner import factory_contract as contract
 from viberr_runner import native_contract as native
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.factory_delivery import expected_routing
 from viberr_runner.factory_roles import validate_issue_intake
+from viberr_runner.factory_visual import (
+    VisualEvidenceError,
+    native_reference,
+    require_visual_record,
+)
 from viberr_runner.native_sessions import NativeSessionError
 
 from .factory_models import FactoryArtifact
-from .factory_native import bind_automatic_intake, intake_only
+from .factory_native import (
+    bind_automatic_intake,
+    intake_only,
+    latest_artifact,
+    require_artifact_binding,
+    required_visual_artifact,
+    review_coverage_required,
+    verified_reviewer,
+)
 from .plan_models import ContextSnapshot, PlanVersion
 from .plan_services import locked_run, previous_operation, require_safe_document
 from .services import RunConflict, redact_payload
@@ -26,16 +41,7 @@ def evidence(run, operation_id, kind):
     if entry is None:
         raise RunConflict("Factory artifact requires its saved native evidence.")
     try:
-        value = entry.payload
-        if kind == "native_intent" and "factory" in value.get("data", {}):
-            contract.validate_role_intent(value["data"]["factory"])
-            value = {
-                **value,
-                "data": {
-                    key: item for key, item in value["data"].items() if key != "factory"
-                },
-            }
-        native.validate_native_artifact(kind, value)
+        native.validate_native_artifact(kind, entry.payload)
     except (native.NativeContractError, contract.FactoryContractError) as exc:
         raise RunConflict(str(exc)) from None
     return entry.payload
@@ -55,9 +61,15 @@ def bind_dispatched_specification(intent, document):
 def bind_source(run, document, context):
     if document["role"] in {"intake", "specification"}:
         repository = context.document["repository"]
+        retained = run.configuration_snapshot.get("retained_fix")
+        tree_sha = (
+            retained["binding"]["tree_sha"]
+            if retained is not None
+            else repository["base_tree_sha"]
+        )
         expected = (
             context.document["source_digest"],
-            repository["base_tree_sha"],
+            tree_sha,
             repository["base_revision"],
             "",
         )
@@ -100,7 +112,7 @@ def bind_source(run, document, context):
             raise RunConflict(
                 "Factory candidate differs from its original build role/round."
             )
-        return workspace
+        return entry
     actual = tuple(
         document[key] for key in ("source_digest", "tree_sha", "base_sha", "head_sha")
     )
@@ -109,7 +121,7 @@ def bind_source(run, document, context):
     return workspace
 
 
-def bind_execution(run, document, context, workspace):
+def bind_execution(run, document, context, workspace, stages=()):
     execution = document["execution"]
     intent = evidence(run, execution["intent_id"], "native_intent")
     result = evidence(run, execution["result_id"], "native_agent")
@@ -135,6 +147,10 @@ def bind_execution(run, document, context, workspace):
         "specification_id": document["specification_id"],
         "specification_digest": document["specification_digest"],
     }
+    if stages:
+        expected_descriptor["review_stage"] = stages[-1]["intent"]["data"]["factory"][
+            "review_stage"
+        ]
     if descriptor != expected_descriptor:
         raise RunConflict("Factory artifact differs from its registered role dispatch.")
     session = intent["data"]["session"]
@@ -171,6 +187,12 @@ def bind_execution(run, document, context, workspace):
         ):
             raise RunConflict(
                 "Factory build differs from its verified workspace export."
+            )
+        if "retained_fix" in run.configuration_snapshot and not isinstance(
+            document["payload"]["criteria"], dict
+        ):
+            raise RunConflict(
+                "Retained build attestation requires evidence for every criterion."
             )
     elif (
         receipt["source_digest"] != document["source_digest"]
@@ -215,7 +237,113 @@ def bind_checks(run, document):
         raise RunConflict("Factory checks differ from their saved outcome/context.")
 
 
-def bind_references(run, document):
+def bind_routing(run, document, context, workspace):
+    if (
+        run.configuration_snapshot.get("factory_review_evidence_version") != 2
+        and "factory_visual_paths" not in workspace
+        and "visual_requirements" not in document["payload"]
+    ):
+        return
+    checks = latest_artifact(run, context, "checks", round=document["round"])
+    if checks.document["payload"]["state"] != "passed":
+        raise RunConflict(
+            "Factory routing requires the current passing independent checks."
+        )
+    require_artifact_binding(
+        [checks],
+        {
+            key: document[key]
+            for key in ("specification_id", "source_digest", "tree_sha", "head_sha")
+        },
+    )
+    intake = latest_artifact(run, context, "intake").document["payload"]
+    previous = run.factory_artifacts.filter(
+        role="routing", round__lt=document["round"]
+    ).last()
+    try:
+        expected = expected_routing(
+            run.configuration_snapshot,
+            intake,
+            workspace,
+            previous.document["payload"] if previous is not None else None,
+        )
+    except DeliveryError as exc:
+        raise RunConflict(str(exc)) from None
+    if expected != document["payload"] or expected["protected_paths"]:
+        raise RunConflict(
+            "Factory routing differs from the inspected paths and accepted intake."
+        )
+
+
+def bind_visual(run, document, context):
+    routing = latest_artifact(run, context, "routing", round=document["round"])
+    checks = latest_artifact(run, context, "checks", round=document["round"])
+    require_artifact_binding(
+        [routing, checks],
+        {
+            key: document[key]
+            for key in ("specification_id", "source_digest", "tree_sha", "head_sha")
+        },
+    )
+    if (
+        checks.document["payload"]["state"] != "passed"
+        or "visual_requirements" not in routing.document["payload"]
+    ):
+        raise RunConflict("Visual evidence requires current routed independent checks.")
+    payload = document["payload"]
+    try:
+        require_visual_record(routing.document["payload"], payload, document)
+        if "native" in payload:
+            validation = evidence(
+                run, checks.document["payload"]["validation_id"], "native_validation"
+            )
+            if native_reference(validation, document) != payload["native"]:
+                raise VisualEvidenceError(
+                    "Native visual proof differs from the protected validation result."
+                )
+    except VisualEvidenceError as exc:
+        raise RunConflict(str(exc)) from None
+    if "web" in payload:
+        from viberr_executor.contracts import Limits
+        from viberr_executor.local_services import browser_profile
+
+        identity = payload["web"]["receipt"]["execution_identity"]
+        role = context.document["factory"]["profiles"].get("reviewer-ui")
+        if role is None:
+            raise RunConflict(
+                "Browser capture requires the frozen qualified visual reviewer."
+            )
+        qualification = role["qualification"]
+        image = qualification["image_digest"]
+        registered = browser_profile(
+            image, Limits.parse(role["registration"]["limits"])
+        )
+        if (
+            identity["binding_digest"] != context.document["runtime_binding_digest"]
+            or any(
+                identity[key] != qualification[key]
+                for key in ("instance_id", "worker_boot")
+            )
+            or payload["web"]["source_binding"]["browser_image"] != image
+            or payload["web"]["worker_binding"]["profile_digest"] != registered.digest
+        ):
+            raise RunConflict(
+                "Browser capture belongs to another worker boot, context or registered browser profile."
+            )
+        validation = evidence(
+            run, checks.document["payload"]["validation_id"], "native_validation"
+        )
+        if any(
+            check["receipt"]["operation_id"]
+            == payload["web"]["receipt"]["operation_id"]
+            for check in validation["checks"]
+        ):
+            raise RunConflict(
+                "Browser proof requires an independent browser-ui operation."
+            )
+
+
+def bind_references(run, document, context, workspace):
     identities = document["payload"]["artifact_ids"]
     if len(set(identities)) != len(identities):
         raise RunConflict("Decision artifact references must be unique.")
@@ -238,6 +366,40 @@ def bind_references(run, document):
         raise RunConflict(
             "Decision references must match its current specification, candidate and round."
         )
+    routing = run.factory_artifacts.filter(
+        role="routing", context=context, round=document["round"]
+    ).last()
+    if routing is None and review_coverage_required(run):
+        raise RunConflict(
+            "Decision requires its current routing and completed reviews."
+        )
+    if routing is not None and (
+        "visual_requirements" in routing.document["payload"]
+        or review_coverage_required(run)
+    ):
+        expected = {key: document[key] for key in keys}
+        visual = required_visual_artifact(
+            run, context, routing, expected, document["round"]
+        )
+        roles = {
+            "checks",
+            "routing",
+            *routing.document["payload"]["required_reviewers"],
+        }
+        if visual is not None:
+            roles.add("visual")
+        if len(entries) != len(roles) or {entry.role for entry in entries} != roles:
+            raise RunConflict(
+                "Decision must reference the complete routed review and visual evidence."
+            )
+        if review_coverage_required(run):
+            for entry in entries:
+                if entry.role in contract.REVIEWERS:
+                    verified_reviewer(run, context, entry.document, workspace)
+                    if entry.document["payload"]["verdict"] != "pass":
+                        raise RunConflict(
+                            "Decision requires every current required review to pass."
+                        )
 
 
 @transaction.atomic
@@ -300,12 +462,32 @@ def save_artifact(*, runner, run_id, claim_token, operation_id, document, reason
         raise RunConflict("This factory role/round already has an immutable result.")
     workspace = bind_source(run, document, context)
     if document["role"] in contract.AGENT_ROLES:
-        bind_execution(run, document, context, workspace)
+        stages = ()
+        if document["role"] in contract.REVIEWERS and (
+            review_coverage_required(run)
+            or "review_coverage" in document["payload"]
+            or "review_plan" in workspace.payload
+        ):
+            stages = verified_reviewer(run, context, document, workspace)
+        bind_execution(
+            run, document, context, workspace.payload if workspace else None, stages
+        )
     elif document["role"] == "checks":
         bind_checks(run, document)
+    elif document["role"] == "routing":
+        bind_routing(run, document, context, workspace.payload)
+    elif document["role"] == "visual":
+        bind_visual(run, document, context)
     if document["role"] == "decision":
-        bind_references(run, document)
+        bind_references(run, document, context, workspace)
     if document["role"] == "intake":
+        try:
+            contract.validate_reference_receipts(
+                run.configuration_snapshot.get("documentation_urls", []),
+                document["payload"],
+            )
+        except contract.FactoryContractError as exc:
+            raise ValidationError({"document": str(exc)}) from None
         bind_automatic_intake(run, context, document["payload"])
     if (
         document["role"] == "intake"

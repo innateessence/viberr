@@ -1,5 +1,6 @@
 """Bound the read-only issue triage task and validate its recommendation."""
 
+from html.parser import HTMLParser
 import re
 
 from viberr_executor.private_review_task import TRIAGE_PROMPT as TRIAGE_PROMPT
@@ -177,11 +178,54 @@ def _claim_numbers(text):
     return set()
 
 
-def _source_sentences(source):
+def _mask_comment_lines(match):
+    # Keep the original line breaks and mark comment-bearing lines as ineligible.
+    return re.sub(r"[^\r\n]+", "<", match[0])
+
+
+class _HtmlExamples(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.tags = []
+        self.start_line = 0
+        self.ranges = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"blockquote", "q", "pre", "code"}:
+            if not self.tags:
+                self.start_line = self.getpos()[0] - 1
+            self.tags.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if self.tags and tag == self.tags[-1]:
+            self.tags.pop()
+            if not self.tags:
+                self.ranges.append((self.start_line, self.getpos()[0]))
+
+    def mask(self, lines):
+        try:
+            self.feed("\n".join(lines))
+        except AssertionError:
+            return []
+        if self.tags:
+            self.ranges.append((self.start_line, len(lines)))
+        for start, end in self.ranges:
+            lines[start:end] = ["<"] * (end - start)
+        return lines
+
+
+def _source_sentences(source, *, formal_directive=False):
     fence = ""
-    for line in re.sub(
-        r"<!--.*?(?:-->|\Z)", "\n", source, flags=re.DOTALL
-    ).splitlines():
+    replacement = _mask_comment_lines if formal_directive else "\n"
+    lines = re.sub(
+        r"<!--.*?(?:-->|\Z)", replacement, source, flags=re.DOTALL
+    ).splitlines()
+    if formal_directive:
+        lines = _HtmlExamples().mask(lines)
+    for line in lines:
         marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
         if marker:
             if not fence:
@@ -200,6 +244,14 @@ def _source_sentences(source):
             continue
         for sentence in re.split(r"(?<=[.!?])\s+", line.strip()):
             yield sentence, EXPLICIT.fullmatch(line.strip()) is not None
+
+
+def has_explicit_prerequisite(body, number):
+    """Require the formal acceptance directive in the body itself."""
+    return isinstance(body, str) and any(
+        explicit and re.match(rf"Depends on:\s*#{number}\b", sentence)
+        for sentence, explicit in _source_sentences(body, formal_directive=True)
+    )
 
 
 def _source_clauses(sentence):

@@ -10,7 +10,11 @@ from django.utils.dateparse import parse_datetime
 
 from credentials.models import Credential
 from viberr_app.api import read_body
-from viberr_runner.gates import MAX_GATE_REPORT_BYTES, MAX_GATE_REPORT_READINGS
+from viberr_runner.gates import (
+    DEFAULT_USAGE_MAX_AGE_SECONDS,
+    MAX_GATE_REPORT_BYTES,
+    MAX_GATE_REPORT_READINGS,
+)
 
 from .auth import runner_api_view
 from .gate_models import RunnerGateEvidence
@@ -19,6 +23,7 @@ from .configuration import shared_configuration
 from .plan_presentation import (
     GATE_BUDGET_FIELDS,
     GATE_DRAIN_FIELDS,
+    incomplete_codex_ready,
     present_gate_payload,
     report_run,
 )
@@ -226,10 +231,14 @@ def validate_report(report):
 
 def validate_reading(reading, checked, next_check, drain_hours, *, version):
     has_drain = isinstance(reading, dict) and "weekly_drain" in reading
+    has_capability = (
+        version == 2 and isinstance(reading, dict) and "window_capability" in reading
+    )
     keys(
         reading,
         {"backend", "credential_id", "status", "windows"}
         | ({"weekly_drain"} if has_drain else set())
+        | ({"window_capability"} if has_capability else set())
         | ({"token_budget"} if version == 2 else set()),
     )
     text(reading["backend"], 30)
@@ -271,7 +280,10 @@ def validate_reading(reading, checked, next_check, drain_hours, *, version):
             or window["unit"] != "percent"
         ):
             invalid()
+    if version == 2 and incomplete_codex_ready(reading):
+        invalid()
     if has_drain:
+        required_windows = {"weekly"} if has_capability else {"weekly", "five_hour"}
         drain = reading["weekly_drain"]
         has_suppression = isinstance(drain, dict) and "suppressed_until" in drain
         keys(
@@ -294,8 +306,8 @@ def validate_reading(reading, checked, next_check, drain_hours, *, version):
             not drain_hours
             or type(drain["active"]) is not bool
             or reading["status"] not in {"ready", "reserve"}
-            or len(windows) != 2
-            or set(by_id) != {"weekly", "five_hour"}
+            or len(windows) != len(required_windows)
+            or set(by_id) != required_windows
         ):
             invalid()
         for window in windows:
@@ -317,6 +329,39 @@ def validate_reading(reading, checked, next_check, drain_hours, *, version):
             and checked < start < next_check
         ):
             invalid()
+    if has_capability:
+        validate_weekly_only(reading, checked)
+
+
+def validate_weekly_only(reading, checked):
+    if (
+        reading["window_capability"] != "weekly_only"
+        or reading["backend"] != "codex"
+        or reading["credential_id"] is None
+        or len(reading["windows"]) != 1
+    ):
+        invalid()
+    window = reading["windows"][0]
+    observed = timestamp(window["observed_at"])
+    reset = timestamp(window["reset_at"])
+    budget = reading["token_budget"]
+    reserve = budget["five_hour_remaining_percent"] if budget is not None else 0
+    threshold = budget["weekly_remaining_percent"] if budget is not None else 0
+    if reading.get("weekly_drain", {}).get("active"):
+        threshold = budget["drain_remaining_percent"]
+    remaining = window["remaining_percent"]
+    if (
+        window["window_id"] != "weekly"
+        or window["status"] not in {"ready", "reserve"}
+        or remaining is None
+        or window["status"] != ("ready" if remaining > threshold else "reserve")
+        or observed > timezone.now()
+        or checked - observed >= timedelta(seconds=DEFAULT_USAGE_MAX_AGE_SECONDS)
+        or reset <= max(checked, observed)
+        or type(reserve) is not int
+        or reading["status"] != ("conflict" if reserve else window["status"])
+    ):
+        invalid()
 
 
 def evidence_data(evidence):

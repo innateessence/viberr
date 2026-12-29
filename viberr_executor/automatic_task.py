@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 from .artifacts import require_original_files, unpack
 from .automatic_evidence import (
     EvidenceError,
+    NATIVE_ARTIFACT,
     inspect_output,
     inspect_path,
     parse_report,
@@ -23,7 +24,16 @@ from .automatic_evidence import (
     require_plan_report,
 )
 from .build_downloads import STORAGE_ERRORS, read_package
-from .build_plan import BuildPlan, Check, junit_entrypoint, junit_tool_path
+from .build_plan import (
+    NATIVE_EVIDENCE,
+    NATIVE_HEIGHT,
+    NATIVE_REPETITIONS,
+    NATIVE_WIDTH,
+    BuildPlan,
+    Check,
+    junit_entrypoint,
+    junit_tool_path,
+)
 from .build_task import VALIDATION_WAIT, _plan, check_argv, command_environment
 from .contracts import MAX_ARCHIVE, Rejected, canonical, digest, sha256
 from .dynamic_build import BuildWaiting
@@ -244,6 +254,7 @@ def _run_checks(
     validation: Path,
     file_limit: int,
     source: bytes,
+    receipt: Path,
 ) -> None:
     source_files = {
         name: digest(content) for name, (_, content) in unpack(source).items()
@@ -256,6 +267,7 @@ def _run_checks(
     )
     for check in plan.checks:
         require_absent(validation, check.evidence)
+    native_png = b""
     for number, check in enumerate(plan.checks, start=1):
         row: dict[str, Any] = {
             "cwd": check.cwd,
@@ -266,6 +278,40 @@ def _run_checks(
         }
         report["checks"].append(row)
         print(f"Running offline build check {number}.", flush=True)
+        if check.evidence[0].kind == NATIVE_EVIDENCE:
+            from .native_render_task import render
+
+            require_absent(validation, check.evidence)
+            for _ in range(NATIVE_REPETITIONS):
+                current = render(check, source, validation, receipt.parent, file_limit)
+                _verify_source(validation, source)
+                if native_png and current != native_png:
+                    raise EvidenceError(
+                        "The native X11 screen differed between isolated runs."
+                    )
+                native_png = current
+            require_absent(validation, check.evidence)
+            fingerprint = digest(native_png)
+            if fingerprint in originals:
+                raise EvidenceError(
+                    "The native X11 capture duplicates original source bytes."
+                )
+            row.update(
+                exit_code=0,
+                state="passed",
+                evidence=[
+                    {
+                        "kind": NATIVE_EVIDENCE,
+                        "path": check.evidence[0].path,
+                        "sha256": fingerprint,
+                        "bytes": len(native_png),
+                        "width": NATIVE_WIDTH,
+                        "height": NATIVE_HEIGHT,
+                        "repetitions": NATIVE_REPETITIONS,
+                    }
+                ],
+            )
+            continue
         _run_check(check, row, validation, environment, file_limit, paths)
         _verify_source(validation, source)
         for entry in check.evidence:
@@ -277,6 +323,8 @@ def _run_checks(
             row["evidence"].append(output)
             require_passing(output)
         row["state"] = "passed"
+    if native_png:
+        durable(receipt.with_name(NATIVE_ARTIFACT), native_png)
 
 
 def run(
@@ -335,7 +383,7 @@ def run(
                 "Locked tools or dependencies could not be materialized within the worker."
             )
         _seal_tools(validation)
-        _run_checks(plan, report, validation, file_limit, source)
+        _run_checks(plan, report, validation, file_limit, source, receipt)
     except BuildWaiting as exc:
         _record_failure(report, "waiting", str(exc))
     except EvidenceError as exc:

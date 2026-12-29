@@ -2,10 +2,12 @@ from typing import cast
 from urllib.parse import urlencode
 
 from django.contrib import messages
+from django.core import signing
 from django.core.paginator import Paginator
 from django.forms import ModelChoiceField
 from django.db.models import Count, OuterRef, Q, Subquery
 from django.core.exceptions import ValidationError
+from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
@@ -13,29 +15,38 @@ from django.views.generic import ListView
 from django.utils.decorators import method_decorator
 from django.db import DatabaseError
 
-from projects.models import Project, ProjectMode, ValidationChecks
+from projects.models import Project
 from projects.validators import normalize_repository_url
-from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.models import Run
 from runner_control.plan_presentation import (
     AUTOMATIC_OUTCOME_LABELS,
-    MIXED_RUNNER_WAITS,
-    NO_ENABLED_RUNNER,
+    WorkspaceRedaction,
     eligible_queue_items,
-    present_workspace_payload,
+    queue_profile_documents,
     queue_project_access,
-    queued_gate_wait_reason,
 )
-from runner_control.publication_services import outstanding_project_counts
 from viberr_app.workspace_navigation import return_link, return_query
 
+from .decisions import READINESS_CHOICES, READINESS_LABELS
 from .forms import QueueItemForm
 from .models import ImportJob, QueueItem
+from .readiness_presentation import (
+    BULK_SALT,
+    ROW_SALT,
+    apply_readiness_text,
+    finish_readiness_content,
+    matching_readiness_ids,
+    queue_readiness_rows,
+    queue_runner_waits,
+    readiness_content,
+    readiness_project_warnings,
+    readiness_text,
+    stale_reset_snapshot,
+)
 from .services import (
-    REVIEW_WAIT_REASON,
+    change_issue_readiness,
     delete_queue_item,
-    item_capacity_wait_reason,
-    source_wait_reason,
+    reset_stale_issues,
 )
 from .import_jobs import enqueue_import
 
@@ -58,24 +69,6 @@ def review_pull_url(item):
     return f"{repository.removesuffix('.git')}/pull/{item.pull_number}"
 
 
-def queue_access_wait(
-    item: QueueItem, workflow: str, project_access: dict[str, set[int]]
-) -> str:
-    if item.project_id in project_access[workflow]:
-        return ""
-    if item.project.mode == ProjectMode.OBSERVE:
-        return "Project is in Observe mode."
-    if item.project_id not in project_access["approved"]:
-        return "Confirm the runner, account and source access in Projects."
-    if workflow == "review":
-        return f"{REVIEW_WAIT_REASON} Check the model and GitHub read credential in Code Runners."
-    if workflow == "analysis":
-        return "Check the model and GitHub read access in Code Runners."
-    if item.project.mode != ProjectMode.CONTRIBUTE or not item.project.publish_prs:
-        return "Check the implementation model, supported checks and GitHub read access in Code Runners."
-    return "Check Code Runners and GitHub publication access in Projects."
-
-
 @sensitive_variables()
 def queue_display(items, projects, query, latest_import, form):
     manual_fields = (
@@ -93,7 +86,12 @@ def queue_display(items, projects, query, latest_import, form):
     errors = [
         f"{field.label}: {error}" for field in form for error in field.errors
     ] + list(form.non_field_errors())
-    data, error = present_workspace_payload(
+    redaction = WorkspaceRedaction()
+    for item in items:
+        item.error_summary = redaction.redact_catalog_echoes(
+            item.latest_documentation_urls, item.error_summary
+        )
+    data, error = redaction.present(
         [
             query,
             [[project.name, project.repository_url] for project in projects],
@@ -109,6 +107,7 @@ def queue_display(items, projects, query, latest_import, form):
             latest_import.summary if latest_import else {},
             submission,
             errors,
+            [readiness_text(item.readiness) for item in items],
         ],
         secrets=[
             token
@@ -148,6 +147,12 @@ def queue_display(items, projects, query, latest_import, form):
         else:
             item.project.name = f"Project #{item.project_id}"
             item.project.repository_url = ""
+    if data is not None:
+        for item, texts in zip(items, data[6], strict=True):
+            item.readiness = apply_readiness_text(item.readiness, texts)
+    else:
+        for item in items:
+            item.readiness = {}
     if form.is_bound:
         submitted = form.data.copy()
         values = data[4] if data is not None else ["", ""]
@@ -166,32 +171,45 @@ class Index(ListView):
     def render_queue(self, request, form):
         items = QueueItem.objects.select_related("project")
         projects = Project.objects.all()
+        documents = (
+            list(queue_profile_documents())
+            if QueueItem.objects.filter(status=QueueItem.Status.QUEUED).exists()
+            else []
+        )
         followup_configurations: dict[int, list[dict]] = {}
         project_access = queue_project_access(
-            followup_configurations=followup_configurations
+            documents=documents, followup_configurations=followup_configurations
         )
-        queue_count = eligible_queue_items(
+        eligible = eligible_queue_items(
             project_access,
             followup_configurations=followup_configurations,
-        ).count()
-        gate_reason = ""
-        active_slot = False
-        if queue_count:
-            active_slot = Run.objects.filter(active_slot=1).exists()
-            gate_reason = (
-                "Waiting for the active task to finish."
-                if active_slot
-                else queued_gate_wait_reason(no_runners=NO_ENABLED_RUNNER)
-            )
+            include_triage=True,
+        )
+        counts_by_workflow = dict(
+            eligible.order_by().values_list("needs_triage").annotate(total=Count("pk"))
+        )
+        queue_count = counts_by_workflow.get(False, 0)
+        triage_count = counts_by_workflow.get(True, 0)
+        active_slot = (
+            bool(queue_count or triage_count)
+            and Run.objects.filter(active_slot=1).exists()
+        )
         query = request.GET.get("q", "").strip()
         if "\x00" in query:
             query = ""
         priority = request.GET.get("priority", "")
         status = request.GET.get("status", "")
-        project = request.GET.get("project", "")
-        if not project.isascii() or not project.isdecimal() or len(project) > 18:
-            project = ""
-        if project and not projects.filter(pk=project).exists():
+        readiness = request.GET.get("readiness", "")
+        if readiness not in READINESS_LABELS:
+            readiness = ""
+        project_values = request.GET.getlist("project")
+        project = project_values[0] if len(project_values) == 1 else ""
+        scope_valid = len(project_values) <= 1 and (
+            not project
+            or _queue_project_id(project)
+            and projects.filter(pk=project).exists()
+        )
+        if not scope_valid:
             project = ""
         if priority not in QueueItem.Priority.values:
             priority = ""
@@ -207,6 +225,12 @@ class Index(ListView):
             items = items.filter(priority=priority)
         if project:
             items = items.filter(project_id=project)
+        if readiness:
+            items = items.filter(
+                pk__in=matching_readiness_ids(
+                    items, readiness, project_access, followup_configurations
+                )
+            )
         counts = dict(items.values_list("status").annotate(total=Count("pk")))
         if status:
             items = items.filter(status=status)
@@ -222,29 +246,31 @@ class Index(ListView):
             latest_followup=Subquery(
                 latest_run.values("configuration_snapshot__followup")[:1]
             ),
+            latest_documentation_urls=Subquery(
+                latest_run.values("configuration_snapshot__documentation_urls")[:1]
+            ),
         )
         page = Paginator(items, 25).get_page(request.GET.get("page"))
         items = list(page)
-        outstanding = outstanding_project_counts(
-            item.project
-            for item in items
-            if item.status == QueueItem.Status.QUEUED
-            and item.project_id in project_access["native"]
-            and item.source not in (QueueItem.Source.PULL, QueueItem.Source.ANALYSIS)
+        rows, facts = queue_readiness_rows(
+            items, project_access, followup_configurations
+        )
+        runner_waits, ambiguous_waits = queue_runner_waits(
+            items, rows, documents, active_slot=active_slot
         )
         for item in items:
+            state, reason, _, wait = rows.get(item.pk, ("", "", "", ""))
+            item.readiness = (
+                readiness_content(item, state, reason, facts) if state else {}
+            )
+            item.waiting_reason = wait
+            item.runner_wait_reason = runner_waits.get(item.pk, "")
             if item.status == QueueItem.Status.FAILED:
                 item.automatic_outcome = AUTOMATIC_OUTCOME_LABELS.get(
                     item.latest_native_outcome, ""
                 )
             if item.source == QueueItem.Source.ANALYSIS:
                 item.is_analysis = True
-                if item.status == QueueItem.Status.QUEUED:
-                    item.waiting_reason = source_wait_reason(item) or queue_access_wait(
-                        item, "analysis", project_access
-                    )
-                    if not item.waiting_reason:
-                        item.runner_wait_reason = gate_reason
                 continue
             if item.source == QueueItem.Source.PULL:
                 item.review_title = (
@@ -253,13 +279,6 @@ class Index(ListView):
                     else "Review PR"
                 )
                 item.review_url = review_pull_url(item)
-                item.runner_wait_reason = ""
-                if item.status == QueueItem.Status.QUEUED:
-                    item.waiting_reason = source_wait_reason(item) or queue_access_wait(
-                        item, "review", project_access
-                    )
-                    if not item.waiting_reason:
-                        item.runner_wait_reason = gate_reason
                 continue
             followup = (
                 item.followup
@@ -275,60 +294,6 @@ class Index(ListView):
                 if label and type(pull_number) is int and pull_number > 0:
                     item.followup_number = pull_number
                     item.followup_label = label
-            selected_followup = (
-                next(
-                    (
-                        configuration
-                        for configuration in followup_configurations.get(
-                            item.project_id, ()
-                        )
-                        if not source_wait_reason(
-                            item, followup_configuration=configuration
-                        )
-                    ),
-                    None,
-                )
-                if item.status == QueueItem.Status.QUEUED and item.followup
-                else None
-            )
-            item.waiting_reason = (
-                source_wait_reason(item, followup_configuration=selected_followup)
-                or (
-                    "Native coding requires Fix issues on this project."
-                    if item.project.analyze_project and not item.project.fix_issues
-                    else ""
-                )
-                or (
-                    "Native coding is disabled for this review-only project."
-                    if item.project.review_prs and not item.project.fix_issues
-                    else ""
-                )
-                or (
-                    UNSUPPORTED_CHECKS_MESSAGE
-                    if item.project.validation_profile == ValidationChecks.UNSUPPORTED
-                    else ""
-                )
-                or (
-                    "Pull request repairs require GitHub pull request publication."
-                    if item.followup
-                    and (
-                        item.project.mode != ProjectMode.CONTRIBUTE
-                        or not item.project.publish_prs
-                    )
-                    else ""
-                )
-                or queue_access_wait(item, "native", project_access)
-                or item_capacity_wait_reason(
-                    item, outstanding, followup_configuration=selected_followup
-                )
-                if item.status == QueueItem.Status.QUEUED
-                else ""
-            )
-            item.runner_wait_reason = (
-                gate_reason
-                if item.status == QueueItem.Status.QUEUED and not item.waiting_reason
-                else ""
-            )
         latest_import = (
             ImportJob.objects.filter(scheduled=False).order_by("-pk").first()
         )
@@ -336,12 +301,29 @@ class Index(ListView):
         query, import_summary, form_errors, presentation_error = queue_display(
             items, projects, query, latest_import, form
         )
+        for item in items:
+            if item.pk in rows:
+                item.readiness = finish_readiness_content(
+                    item, item.readiness, rows[item.pk][0]
+                )
+        stale_reset = stale_reset_snapshot(project) if scope_valid else None
         safe_names = {saved.pk: saved.name for saved in projects}
+        if stale_reset is not None:
+            stale_reset["scope"] = (
+                safe_names.get(int(project), f"Project #{project}")
+                if project
+                else "All projects"
+            )
         project_choice = cast(ModelChoiceField, form.fields["project"])
         project_choice.label_from_instance = lambda saved: (
             f"{safe_names.get(saved.pk, 'Project')} (#{saved.pk})"
         )
-        filters = {"q": query, "priority": priority, "project": project}
+        filters = {
+            "q": query,
+            "priority": priority,
+            "project": project,
+            "readiness": readiness,
+        }
         filters = {key: value for key, value in filters.items() if value}
         total = sum(counts.values())
         status_links = [
@@ -377,9 +359,9 @@ class Index(ListView):
             "filter_query": filter_query,
             "back_query": back_query,
             "queue_count": queue_count,
+            "triage_count": triage_count,
             "active_slot": active_slot,
-            "no_enabled_runner": gate_reason == NO_ENABLED_RUNNER,
-            "mixed_runner_waits": gate_reason == MIXED_RUNNER_WAITS,
+            "mixed_runner_waits": ambiguous_waits,
             "query": query,
             "priority": priority,
             "status": status,
@@ -389,6 +371,10 @@ class Index(ListView):
             "priorities": QueueItem.Priority.choices,
             "project": project,
             "projects": projects,
+            "readiness": readiness,
+            "readiness_choices": READINESS_CHOICES,
+            "readiness_project_warnings": readiness_project_warnings(rows, items),
+            "stale_reset": stale_reset,
             "has_projects": bool(projects),
             "filtered": bool(filters),
         }
@@ -404,6 +390,79 @@ class Index(ListView):
         form.save()
         messages.success(request, "Work item added to your queue.")
         return redirect("index")
+
+
+def _queue_project_id(value):
+    if value.isascii() and value.isdecimal() and len(value) <= 19:
+        number = int(value)
+        if 0 < number < 2**63 and str(number) == value:
+            return number
+    return None
+
+
+@require_POST
+@sensitive_post_parameters("version")
+def issue_readiness(request, pk):
+    actions = request.POST.getlist("action")
+    versions = request.POST.getlist("version")
+    if (
+        len(actions) != 1
+        or actions[0] not in ("ignore", "restore", "reset")
+        or len(versions) != 1
+    ):
+        return HttpResponseBadRequest("Invalid issue readiness action.")
+    try:
+        item_id, project_id, version = signing.loads(versions[0], salt=ROW_SALT)
+    except signing.BadSignature:
+        return HttpResponseBadRequest("Invalid issue readiness action.")
+    if item_id != pk:
+        return HttpResponseBadRequest("Invalid issue readiness action.")
+    back_url, _, _ = return_link(request, "index")
+    action = actions[0]
+    if change_issue_readiness(
+        item_id=pk, project_id=project_id, version=version, action=action
+    ):
+        label = {
+            "ignore": "Issue ignored.",
+            "restore": "Issue restored.",
+            "reset": "Issue reset for assessment.",
+        }
+        messages.success(request, label[action])
+    else:
+        messages.info(
+            request,
+            "Issue changed or this action is no longer available. Review its current readiness.",
+        )
+    return redirect(back_url)
+
+
+@require_POST
+@sensitive_post_parameters("snapshot")
+def reset_stale_issues_view(request):
+    scopes = request.POST.getlist("scope")
+    snapshots = request.POST.getlist("snapshot")
+    if len(scopes) != 1 or len(snapshots) != 1:
+        return HttpResponseBadRequest("Invalid stale issue snapshot.")
+    scope = scopes[0]
+    project_id = _queue_project_id(scope)
+    if scope != "all" and project_id is None:
+        return HttpResponseBadRequest("Invalid stale issue scope.")
+    try:
+        shown_scope, rows = signing.loads(snapshots[0], salt=BULK_SALT)
+    except signing.BadSignature:
+        return HttpResponseBadRequest("Invalid stale issue snapshot.")
+    if shown_scope != scope:
+        return HttpResponseBadRequest("Invalid stale issue scope.")
+    count = reset_stale_issues(rows, project_id=project_id)
+    if count:
+        messages.success(
+            request,
+            f"Reset {count} stale issue{'s' if count != 1 else ''} for assessment.",
+        )
+    else:
+        messages.info(request, "No stale issues from this snapshot could be reset.")
+    back_url, _, _ = return_link(request, "index")
+    return redirect(back_url)
 
 
 @require_POST

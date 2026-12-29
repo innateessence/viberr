@@ -75,9 +75,12 @@ choose processing hours and **Token Budgets** to set subscription reserves
 and an optional lower weekly reserve before reset. Fixes require supported
 checks. Analysis requires **Python 3.12 unittest**.
 Eligible GitHub issues need a private assessment before they can enter fix intake.
-An upgrade leaves existing queued issues awaiting assessment and preserves active
-and completed work. [Code runner setup](docs/runner-settings.md#models-and-schedules),
-[issue assessment](docs/runner-settings.md#issue-assessment).
+Open **Readiness details** in Queue to see saved reasons, prerequisite links,
+and private questions. Reset stale issues for another assessment or use Ignore
+to exclude them locally. An upgrade preserves active and completed work.
+[Code runner setup](docs/runner-settings.md#models-and-schedules),
+[issue assessment](docs/runner-settings.md#issue-assessment),
+[Queue readiness](docs/docker-operations.md#queue-readiness).
 
 **Keep processing disabled until the current worker boot and the selected
 provider, account and model pass acceptance.** Check **Activity** and **Health**
@@ -85,6 +88,24 @@ for runner holds, **Queue** for discovery errors and **History** for attempt
 outcomes. [Troubleshooting](docs/docker-operations.md#troubleshooting),
 [worker qualification](docs/docker-operations.md#qualification-and-readiness),
 [release acceptance](docs/plan.md#release-acceptance).
+
+## Rehearse a two-issue trial
+
+Run the bootstrap rehearsal against a disposable four-container stack with a
+controlled GitHub API and synthetic provider responses.
+
+```sh
+bash deploy/docker/checks.sh trial-rehearsal
+```
+
+The fixture starts with only `PLAN.md`. It exercises issue discovery, scoped
+triage, Automatic checks, review, publication recovery and a simulated human
+merge before the second issue can start. The report and Queue and History
+screenshots are fixture evidence. Formal release acceptance uses an eligible
+pair with trusted CI already on the base and an explicit dependency directive.
+Applying the scope to a real project requires separate authorization.
+[Rehearsal and operator procedure](docs/docker-operations.md#two-issue-trial),
+[formal release acceptance](docs/factory-acceptance.md#freeze-two-actual-source-tasks).
 
 ## Operate and develop
 

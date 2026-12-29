@@ -53,7 +53,7 @@ def uses_validation_copy(argv: tuple[str, ...]) -> bool:
 
 def recipe_digest(profile_id: str = PROFILE_ID) -> str:
     root = Path(__file__).parent
-    files = (
+    files: tuple[str, ...] = (
         ("validation_profile.py", "validation_unittest.py")
         if profile_id == STDLIB_PROFILE_ID
         else (
@@ -70,9 +70,12 @@ def recipe_digest(profile_id: str = PROFILE_ID) -> str:
             "validation_profile.py",
             "dynamic_build.py",
             "build_plan.py",
+            "build_outputs.py",
             "build_task.py",
             "automatic_task.py",
             "automatic_evidence.py",
+            "native_render_task.py",
+            "native_isolation.py",
         )
     return digest(
         b"".join(name.encode() + b"\0" + (root / name).read_bytes() for name in files)

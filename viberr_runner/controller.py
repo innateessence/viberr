@@ -199,9 +199,16 @@ class Controller:
         remote = self.client.reconcile(run_id)
         if remote["run"]["state"] != "active":
             raise OwnershipLost("Remote run no longer owns execution.")
-        verify_claim_identity(state["run"]["run"], remote["run"])
-        state["run"]["run"] = remote["run"]
-        if remote["run"].get("cancellation_requested_at"):
+        current = verify_claim_identity(
+            state["run"]["run"],
+            remote["run"],
+            saved_item=state["run"].get("item"),
+            current_item=remote.get("item"),
+        )
+        state["run"]["run"] = current
+        if current.get("cancellation_requested_at") or current.get(
+            "documentation_catalog_withheld"
+        ):
             self.journal.save(state)
             return False
         return True

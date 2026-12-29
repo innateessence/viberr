@@ -3,10 +3,12 @@
 import ctypes
 import errno
 import os
+from pathlib import Path
 import resource
 import sys
 
 from .dynamic_build import VALIDATION_ARGV
+from .worker import NATIVE_APP_UID
 
 
 def descriptor_limit(argv):
@@ -30,7 +32,8 @@ def main():
         raise OSError(ctypes.get_errno(), "Cannot prohibit task privilege escalation.")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     args = sys.argv[1:]
-    automatic = args[0] == "--automatic"
+    native = args[0] == "--native-render"
+    automatic = native or args[0] == "--automatic"
     error_descriptor = None
     if automatic:
         error_descriptor = int(args[1])
@@ -42,11 +45,21 @@ def main():
     file_limit = int(file_size)
     resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
     os.setgroups([])
-    os.setgid(1000)
-    os.setuid(1000)
+    uid = NATIVE_APP_UID if native else 1000
+    os.setgid(uid)
+    os.setuid(uid)
     os.umask(0o077)
     try:
         os.chdir(directory)
+        if native:
+            from .native_isolation import restrict
+
+            restrict(
+                Path(os.environ["VIBERR_VALIDATION_DIR"]) / "source",
+                Path(os.environ["VIBERR_DEPENDENCY_DIR"]),
+                Path(os.environ["VIBERR_BUILD_DIR"]),
+                Path(os.environ["XAUTHORITY"]),
+            )
         if automatic:
             os.execvpe(argv[0], argv, dict(os.environ))
         os.execve(argv[0], argv, dict(os.environ))

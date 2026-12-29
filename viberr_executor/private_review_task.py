@@ -116,6 +116,7 @@ def private_workflow(context, role):
             or role != ROLE
             or context.get("factory_role") != ROLE
             or "browser_capture" in context
+            or "native_capture" in context
             or context.keys() & flags != {flag}
         ):
             raise Rejected(
