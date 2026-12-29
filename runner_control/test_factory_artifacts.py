@@ -338,6 +338,14 @@ class FactoryArtifactTests(FactoryFixture, TestCase):
         with self.assertRaisesMessage(RunConflict, "original build role/round"):
             self.save(self.document(role="routing"))
 
+    def test_invalid_saved_factory_descriptor_conflicts_instead_of_saving_evidence(
+        self,
+    ):
+        self.agent_intent.payload["data"]["factory"]["role"] = "reviewer-typo"
+        self.agent_intent.save(update_fields=["payload"])
+        self.assertEqual(self.post_document().status_code, 409)
+        self.assertFalse(FactoryArtifact.objects.exists())
+
     def test_candidate_requires_native_build_attempt_to_match_round(self):
         self.agent_intent.payload["data"]["factory"]["round"] = 2
         self.agent_intent.save(update_fields=["payload"])

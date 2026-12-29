@@ -27,6 +27,7 @@ from .native_sessions import NativeSessionError
 
 
 MAX_REVIEW_FILES = 8
+MAX_INCOMING_REVIEW_FILES = 32
 MAX_REVIEW_BLOB = 96 * 1024
 MAX_REVIEW_PATCH = 128 * 1024
 MAX_REVIEW_BUNDLE = 768 * 1024
@@ -94,8 +95,8 @@ def validate_review_identity(pull):
     return dict(pull)
 
 
-def validate_review_profile(profile, *, analysis=False):
-    workflow = "Analysis" if analysis else "Review"
+def validate_review_profile(profile, *, analysis=False, triage=False):
+    workflow = "Triage" if triage else "Analysis" if analysis else "Review"
     message = f"{workflow} requires a qualified read-only reviewer-code worker profile."
     if (
         not isinstance(profile, dict)
@@ -106,7 +107,9 @@ def validate_review_profile(profile, *, analysis=False):
     proof = profile["qualification"]
     if not isinstance(proof, dict) or set(proof) != PROOF_FIELDS:
         raise ReviewContractError(message)
-    if not private_isolation_qualified(proof["checks"], analysis=analysis):
+    if not private_isolation_qualified(
+        proof["checks"], analysis=analysis, triage=triage
+    ):
         raise ReviewContractError(message)
     try:
         selected = validate_role_binding(
@@ -314,17 +317,16 @@ def _patch_lines(file, preimage):
     return {"side": "right" if new_length else "left", "ranges": ranges}
 
 
-def review_lines(bundle, *, preimages=None):
-    """The app verifies both sides; the worker can recheck the bundled side."""
+def _review_files(bundle, limit):
     if not isinstance(bundle, dict) or set(bundle) != {"pull", "files"}:
         raise ReviewContractError("The review input has an invalid shape.")
     validate_review_identity(bundle["pull"])
     files = bundle["files"]
-    if not isinstance(files, list) or not 1 <= len(files) <= MAX_REVIEW_FILES:
+    if not isinstance(files, list) or not 1 <= len(files) <= limit:
         raise ReviewContractError(
             "The pull request exceeds the supported changed-file bounds."
         )
-    lines = {}
+    by_path = {}
     for file in files:
         if (
             not isinstance(file, dict)
@@ -335,10 +337,36 @@ def review_lines(bundle, *, preimages=None):
                 "The pull request includes an unsupported changed file."
             )
         path = validate_review_path(file["path"])
-        if path in lines:
+        if path in by_path:
             raise ReviewContractError(
                 "The pull request includes a duplicate changed file."
             )
+        by_path[path] = file
+    return by_path
+
+
+def incoming_batch_paths(paths):
+    ordered = sorted(paths)
+    return [
+        ordered[start : start + MAX_REVIEW_FILES]
+        for start in range(0, len(ordered), MAX_REVIEW_FILES)
+    ]
+
+
+def incoming_batches(bundle):
+    """Partition the verified pull request inventory into complete file groups."""
+    files = _review_files(bundle, MAX_INCOMING_REVIEW_FILES)
+    return [
+        {"pull": bundle["pull"], "files": [files[path] for path in paths]}
+        for paths in incoming_batch_paths(files)
+    ]
+
+
+def review_lines(bundle, *, preimages=None, allow_batches=False):
+    """The app verifies both sides; the worker can recheck one bundled side."""
+    limit = MAX_INCOMING_REVIEW_FILES if allow_batches else MAX_REVIEW_FILES
+    lines = {}
+    for path, file in _review_files(bundle, limit).items():
         if file["status"] == "renamed":
             if validate_review_path(file["previous_path"]) == path:
                 raise ReviewContractError(

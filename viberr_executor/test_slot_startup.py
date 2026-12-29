@@ -1,20 +1,29 @@
 from datetime import datetime, timedelta, timezone
+import subprocess
 import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from viberr_runner.journal import Journal
+from viberr_runner.native_resources import NativeResources, suspend_owned
+
 from .client import ExecutorRejected, ExecutorUnavailable
-from .compact_worker import CompactHandler
+from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .contracts import Rejected
 from .runtime import durable
 from . import test_compact_protocol as protocol_tests
 
 
 class SlotStartupTests(unittest.TestCase):
-    setUp = protocol_tests.CompactWriteProtocolTests.setUp
     endpoint = protocol_tests.CompactWriteProtocolTests.endpoint
+
+    def setUp(self):
+        # The shared fixture registers runtime.close, which may join an active phase.
+        self.enterContext(patch("viberr_executor.slots.terminate_children"))
+        self.enterContext(patch.object(CompactWorkerRuntime, "reset"))
+        protocol_tests.CompactWriteProtocolTests.setUp(self)
 
     def prepare_operation(self):
         runtime = self.compact
@@ -41,12 +50,10 @@ class SlotStartupTests(unittest.TestCase):
         runtime.prepare({**self.manifest, "operation_id": other})
         entered = threading.Event()
         with (
-            patch("viberr_executor.slots.terminate_children"),
             patch.object(runtime, "capabilities", return_value={"qualified": True}),
             patch.object(
                 runtime, "prepare_phase", side_effect=self.hold_preparation(entered)
             ) as prepare,
-            patch.object(runtime, "reset"),
             patch("viberr_executor.slots.subprocess.Popen") as process,
             self.endpoint(runtime, CompactHandler) as client,
         ):
@@ -94,10 +101,8 @@ class SlotStartupTests(unittest.TestCase):
                 time.sleep(0.01)
 
         with (
-            patch("viberr_executor.slots.terminate_children"),
             patch.object(runtime, "capabilities", return_value={"qualified": True}),
             patch.object(runtime, "prepare_phase", side_effect=prepare),
-            patch.object(runtime, "reset"),
             patch("viberr_executor.slots.subprocess.Popen") as process,
         ):
             runtime.start(operation)
@@ -115,12 +120,10 @@ class SlotStartupTests(unittest.TestCase):
         operation, original = self.prepare_operation()
         entered = threading.Event()
         with (
-            patch("viberr_executor.slots.terminate_children"),
             patch.object(runtime, "capabilities", return_value={"qualified": True}),
             patch.object(
                 runtime, "prepare_phase", side_effect=self.hold_preparation(entered)
             ) as prepare,
-            patch.object(runtime, "reset"),
             self.endpoint(runtime, CompactHandler) as client,
         ):
             request = client.request
@@ -139,6 +142,164 @@ class SlotStartupTests(unittest.TestCase):
             )
             self.assertTrue(client.stop(operation)["descendants_terminated"])
             prepare.assert_called_once()
+
+    def test_lost_launch_response_holds_same_operation_across_controller_restart(self):
+        runtime = self.compact
+        operation, original = self.prepare_operation()
+        run_id = self.manifest["run_id"]
+        other = str(uuid4())
+        runtime.prepare({**self.manifest, "operation_id": other})
+        controller_directory = self.root / "controller"
+        runtime.work = self.root / "work"
+        runtime.work.mkdir()
+        (runtime.work / "candidate.txt").write_bytes(b"source")
+        runtime.connections = Mock()
+        runtime.connections.network.return_value = []
+        runtime.connections.protected_material.return_value = b""
+        entered, release = threading.Event(), threading.Event()
+        waiting, network_ready = threading.Event(), threading.Event()
+        release_to_launch = threading.Event()
+        wait_for_launch = runtime.wait_for_launch
+        popen = subprocess.Popen
+
+        def prepare(_operation, profile, record):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("Fixture did not release trusted preparation.")
+            runtime.network(profile)
+            network_ready.set()
+            if not release_to_launch.wait(5):
+                raise RuntimeError("Fixture did not release the launch checkpoint.")
+            runtime.save_preparation(record)
+            return {}, b""
+
+        def observe_wait(record, deadline):
+            if runtime.record(operation)["paused"]:
+                waiting.set()
+            return wait_for_launch(record, deadline)
+
+        def launch_fixture(_command, **options):
+            options["cwd"] = self.root
+            process = popen(
+                ["/usr/bin/printf", "fixture model-free execution\n"], **options
+            )
+            assert process.stdout is not None
+            self.addCleanup(process.stdout.close)
+            return process
+
+        with (
+            patch("viberr_executor.compact_worker.configure"),
+            patch.object(
+                runtime,
+                "capabilities",
+                return_value={"qualified": True, **runtime.execution_identity()},
+            ),
+            patch.object(runtime, "prepare_phase", side_effect=prepare),
+            patch.object(runtime, "wait_for_launch", side_effect=observe_wait),
+            patch(
+                "viberr_executor.slots.subprocess.Popen", side_effect=launch_fixture
+            ) as launch,
+            self.endpoint(runtime, CompactHandler) as client,
+        ):
+            request = client.request
+
+            def lose_response(path, data=None):
+                request(path, data)
+                raise ExecutorUnavailable("Fixture lost the accepted start response.")
+
+            with Journal(controller_directory) as journal:
+                resources = NativeResources(journal.directory)
+                resources.bind(run_id, client)
+                resources.operation(run_id, self.manifest, kind="agent")
+                resources.dispatch(run_id, operation)
+                state = journal.load()
+                state["native"] = {"run_id": run_id, "phase": "agent"}
+                with patch.object(client, "request", side_effect=lose_response):
+                    with self.assertRaises(ExecutorUnavailable):
+                        client.start(operation)
+                self.assertTrue(entered.wait(1))
+                suspend_owned(journal, state, ownership_lost=False, executor=client)
+                self.assertTrue(client.status(operation)["paused"])
+
+            release.set()
+            self.assertTrue(waiting.wait(1))
+            runtime.connections.network.assert_not_called()
+            launch.assert_not_called()
+            with Journal(controller_directory) as journal:
+                resources = NativeResources(journal.directory)
+                self.assertTrue(journal.load()["native"]["paused"])
+                resources.verify_dispatched(run_id, client)
+                with self.assertRaises(ExecutorRejected):
+                    client.start(other)
+                with self.assertRaises(ExecutorRejected):
+                    client.resume(other)
+                self.assertIsNone(
+                    resources.controls(
+                        run_id, client, pause=False, before_resume=lambda: False
+                    )
+                )
+                self.assertTrue(client.status(operation)["paused"])
+                resumed = resources.controls(
+                    run_id, client, pause=False, before_resume=lambda: True
+                )
+                self.assertFalse(resumed[0]["paused"])
+                self.assertTrue(network_ready.wait(1))
+                runtime.connections.network.assert_called_once()
+
+                resources.controls(run_id, client, pause=True)
+                runtime.connections.suspend.assert_called_once_with(operation)
+                waiting.clear()
+                release_to_launch.set()
+                self.assertTrue(waiting.wait(1))
+                launch.assert_not_called()
+                resources.controls(
+                    run_id, client, pause=False, before_resume=lambda: True
+                )
+                runtime.connections.resume.assert_called_once_with(operation)
+                runtime.thread.join(timeout=3)
+                launch.assert_called_once()
+                result = client.status(operation)
+                self.assertEqual(
+                    result["execution_identity"], original["execution_identity"]
+                )
+                self.assertEqual(result["result"]["run_id"], run_id)
+                self.assertTrue(result["descendants_terminated"])
+                self.assertEqual(result["result"]["exit_code"], 0)
+                self.assertEqual(client.start(operation), result)
+                self.assertEqual(client.pause(operation), result)
+                self.assertEqual(client.resume(operation), result)
+
+    def test_pause_held_launch_expires_without_starting_candidate(self):
+        runtime = self.compact
+        self.manifest["deadline"] = (
+            datetime.now(timezone.utc) + timedelta(seconds=1.5)
+        ).isoformat()
+        operation, _ = self.prepare_operation()
+        entered, release = threading.Event(), threading.Event()
+
+        def prepare(*_args):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("Fixture did not reach startup pause.")
+            return {}, b""
+
+        with (
+            patch.object(runtime, "capabilities", return_value={"qualified": True}),
+            patch.object(runtime, "prepare_phase", side_effect=prepare),
+            patch("viberr_executor.slots.subprocess.Popen") as launch,
+        ):
+            runtime.start(operation)
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(runtime.pause(operation)["paused"])
+            release.set()
+            runtime.thread.join(timeout=3)
+            launch.assert_not_called()
+        result = runtime.status(operation)
+        self.assertTrue(result["descendants_terminated"])
+        self.assertTrue(result["result"]["timed_out"])
+        self.assertFalse(result["result"]["canceled"])
+        self.assertFalse(runtime.active)
+        self.assertFalse(runtime.fenced)
 
     def test_changed_prepared_boundary_cannot_claim_preparation(self):
         runtime = self.compact
@@ -160,12 +321,10 @@ class SlotStartupTests(unittest.TestCase):
         runtime = self.compact
         operation, original = self.prepare_operation()
         with (
-            patch("viberr_executor.slots.terminate_children"),
             patch.object(runtime, "capabilities", return_value={"qualified": True}),
             patch.object(
                 runtime, "prepare_phase", side_effect=RuntimeError("failed startup")
             ) as prepare,
-            patch.object(runtime, "reset"),
         ):
             runtime.start(operation)
             runtime.thread.join(timeout=2)

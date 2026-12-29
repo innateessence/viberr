@@ -15,6 +15,7 @@ from .services import (
     work_branch,
 )
 from .test_analysis_queue import analysis_project, revision
+from .test_fixtures import assess_issue
 from .test_review_queue import pull, reconcile, review_project
 from .test_selection import selected_project, source_issue
 
@@ -29,8 +30,8 @@ class QueueDecisionTests(TestCase):
         self.manual = enqueue_item(project=self.project, title="Manual")
         for number, body in ((2, "Implement it"), (4, "Depends on: #77")):
             import_issue(project=self.project, **source_issue(number, body=body))
-        self.issue = self.project.items.get(issue_number=2)
-        self.blocked_issue = self.project.items.get(issue_number=4)
+        self.issue = assess_issue(self.project.items.get(issue_number=2))
+        self.blocked_issue = assess_issue(self.project.items.get(issue_number=4))
         # A saved follow-up carries the prior claim's branch into its next attempt.
         self.followup = QueueItem.objects.create(
             project=self.project,

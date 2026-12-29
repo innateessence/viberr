@@ -2,10 +2,12 @@ import json
 import re
 from copy import copy
 from datetime import timedelta
+from shlex import join
 from urllib.parse import quote
 from uuid import uuid5
 
 from django import forms
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Prefetch, Q
@@ -27,6 +29,10 @@ from credentials.references import (
 )
 from projects.models import Project
 from projects.validators import normalize_repository_url
+from viberr_executor.automatic_evidence import parse_report
+from viberr_executor.contracts import Rejected
+from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
+from viberr_runner.automatic import MAX_INPUTS, MAX_PROPOSAL
 from viberr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
     MAX_ANALYSIS_FILES,
@@ -35,12 +41,19 @@ from viberr_runner.analysis_contract import (
     validate_analysis_path,
     validate_analysis_report,
 )
-from viberr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS
-from viberr_runner.native_contract import NativeContractError, validate_native_artifact
+from viberr_runner.gates import DEFAULT_USAGE_MAX_AGE_SECONDS, SUBSCRIPTION_BACKENDS
+from viberr_runner.native_contract import (
+    NativeContractError,
+    canonical,
+    validate_factory_paths,
+    validate_native_artifact,
+)
 from viberr_runner.native_evidence import EvidenceError, validate_native_evidence
 from viberr_runner.policy import PolicyError
 from viberr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
+from viberr_runner.reference_docs import frozen_instruction_texts
 from viberr_runner.review_contract import git_sha
+from viberr_runner.token_budgets import subscription_limits, valid_policy
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 
@@ -50,11 +63,13 @@ from .configuration import (
     validate_machine_profile,
 )
 from .models import Run, RunEvidence, RunnerIdentity, RunnerSettings
+from .task_routes import BUDGET_CONFLICT_WAIT
 from .services import (
     ISSUE_FILING_DISPATCH,
     ISSUE_FILING_RESULT,
     REVIEW_FEEDBACK_DISPATCH,
     REVIEW_FEEDBACK_RESULT,
+    is_triage_run,
     redact_payload,
 )
 from .factory_native import intake_only
@@ -63,6 +78,22 @@ from .run_diagnostics import execution_diagnostics
 
 REDACTION_UNAVAILABLE = (
     "Selected credential redaction is unavailable; saved content is hidden."
+)
+DOCUMENTATION_CATALOG_INVALID = (
+    "Project documentation approval is invalid; review Advanced settings."
+)
+DOCUMENTATION_CATALOG_UNAVAILABLE = (
+    "Project documentation approval is unavailable; review Advanced settings."
+)
+IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE = "Remove credential material from the implementation instructions before dispatching work."
+INSTRUCTION_HTTPS_URL = re.compile(r"https://[^\s<>\"'`]+", re.I)
+AUTOMATIC_OUTCOME_LABELS = {"waiting": "Waiting", "needs_input": "Needs input"}
+AUTOMATIC_METRICS = (
+    ("tests", "Tests"),
+    ("skipped", "Skipped"),
+    ("failures", "Failures"),
+    ("errors", "Errors"),
+    ("issues", "Issues"),
 )
 MIXED_RUNNER_WAITS = "Enabled runners report different waits."
 NO_ENABLED_RUNNER = "Native work is waiting for an enabled runner."
@@ -76,6 +107,9 @@ GATE_BUDGET_FIELDS = {
     "five_hour_remaining_percent",
 }
 GATE_DRAIN_FIELDS = {"drain_at_hours", "drain_remaining_percent"}
+WEEKLY_ONLY_RESERVE_WAIT = (
+    "Weekly-only coverage requires a 0% 5-hour reserve and no 5-hour drains."
+)
 GATE_WAIT_REASONS = (
     (("release_disabled",), "Execution is disabled pending release qualification."),
     (("paused",), "Processing is paused."),
@@ -83,7 +117,7 @@ GATE_WAIT_REASONS = (
     (("capacity",), "Waiting for runner capacity."),
     (
         ("usage_conflict",),
-        "Choose a token budget in Connections to resolve the subscription’s policy conflict.",
+        BUDGET_CONFLICT_WAIT,
     ),
     (
         ("usage_unverified", "usage_disconnected"),
@@ -140,6 +174,7 @@ def queue_project_access(
         "native": set(),
         "review": set(),
         "analysis": set(),
+        "triage": set(),
     }
     if documents is None:
         if not QueueItem.objects.filter(status=QueueItem.Status.QUEUED).exists():
@@ -166,6 +201,8 @@ def queue_project_access(
                 project_ids["review"].add(project_id)
             if project["analysis_dispatch_available"]:
                 project_ids["analysis"].add(project_id)
+            if project["triage_dispatch_available"]:
+                project_ids["triage"].add(project_id)
     return project_ids
 
 
@@ -182,7 +219,11 @@ def queue_profile_documents():
 
 
 def eligible_queue_items(
-    project_access=None, *, followup_configurations=None, item_ids=None
+    project_access=None,
+    *,
+    followup_configurations=None,
+    item_ids=None,
+    include_triage=False,
 ):
     if project_access is None:
         followup_configurations = {}
@@ -194,6 +235,8 @@ def eligible_queue_items(
         project_ids=project_access["native"],
         review_project_ids=project_access["review"],
         analysis_project_ids=project_access["analysis"],
+        triage_project_ids=project_access["triage"] if include_triage else None,
+        include_triage=include_triage,
         followup_configurations=followup_configurations,
         item_ids=item_ids,
     )
@@ -216,10 +259,9 @@ def usage_observation_expired(observed, now, reset=None):
     ) or (reset is not None and now >= reset)
 
 
-def gate_wait_reason(runner, *, run_id=None):
-    evidence = getattr(runner, "gate_evidence", None)
-    if not runner.enabled or evidence is None:
-        return ""
+def _current_gate_report(evidence, run_id=None):
+    if evidence is None:
+        return None
     report = evidence.report
     if (
         not isinstance(report, dict)
@@ -227,18 +269,38 @@ def gate_wait_reason(runner, *, run_id=None):
         or report.get("allowed") is not False
         or report.get("run_id") != run_id
     ):
-        return ""
+        return None
     checkpoints = ("claim",) if run_id is None else ("stage", "model", "periodic")
     reasons = report.get("reasons")
     if report.get("checkpoint") not in checkpoints or not isinstance(reasons, list):
-        return ""
+        return None
     checked = gate_timestamp(report.get("checked_at"))
     recheck = gate_timestamp(report.get("next_check_at"))
     if not checked or not recheck or checked != evidence.checked_at:
-        return ""
+        return None
     if not checked <= timezone.now() < recheck:
-        return ""
+        return None
+    return report, checked, recheck
 
+
+def _report_matches_profile(report, checked, recheck, profile):
+    controls = profile["global"]
+    return (
+        controls["enabled"]
+        and report.get("configuration_revision") == profile["revision"]
+        and timezone.now()
+        < min(
+            recheck, checked + timedelta(seconds=controls["polling_interval_seconds"])
+        )
+    )
+
+
+def gate_wait_reason(runner, *, run_id=None):
+    evidence = getattr(runner, "gate_evidence", None)
+    gate = _current_gate_report(evidence, run_id) if runner.enabled else None
+    if gate is None:
+        return ""
+    report, checked, recheck = gate
     try:
         current = shared_configuration(runner, read_only=True)
     except PolicyError:
@@ -257,26 +319,123 @@ def gate_wait_reason(runner, *, run_id=None):
         ]
     if len(profiles) != 1:
         return ""
-    current = profiles[0]
-    controls = current["global"]
-    if (
-        not controls["enabled"]
-        or report.get("configuration_revision") != current["revision"]
-    ):
-        return ""
-    expires = min(
-        recheck, checked + timedelta(seconds=controls["polling_interval_seconds"])
-    )
-    if timezone.now() >= expires:
+    if not _report_matches_profile(report, checked, recheck, profiles[0]):
         return ""
     return next(
         (
             label
             for codes, label in GATE_WAIT_REASONS
-            if any(code in reasons for code in codes)
+            if any(code in report["reasons"] for code in codes)
         ),
         "",
     )
+
+
+def queued_profile_gate_reports(profile_ids):
+    if not profile_ids:
+        return {}
+    runners = (
+        RunnerIdentity.objects.filter(configuration__pk__in=profile_ids, enabled=True)
+        .select_related("gate_evidence")
+        .distinct()
+    )
+    reports = {}
+    for runner in runners:
+        gate = _current_gate_report(getattr(runner, "gate_evidence", None))
+        if gate is None:
+            continue
+        report, checked, recheck = gate
+        if not any(
+            code in report["reasons"]
+            for codes, _ in GATE_WAIT_REASONS
+            for code in codes
+        ):
+            continue
+        try:
+            current = shared_configuration(runner, read_only=True)
+        except PolicyError:
+            continue
+        for profile in current["profiles"]:
+            profile_id = profile["runner_configuration_id"]
+            if profile_id in profile_ids and _report_matches_profile(
+                report, checked, recheck, profile
+            ):
+                reports[profile_id] = (report, profile["accounts"])
+    return reports
+
+
+def _reports_account_blocker(reading, profile_accounts):
+    if reading.get("backend") not in SUBSCRIPTION_BACKENDS:
+        return False
+    account = next(
+        (
+            entry
+            for entry in profile_accounts
+            if gate_account_key(entry) == gate_account_key(reading)
+        ),
+        None,
+    )
+    if account is None:
+        return False
+    if reading.get("status") in ("conflict", "disconnected", "unverified"):
+        return True
+    configured_budget = account.get("token_budget")
+    reported_budget = reading.get("token_budget")
+    if valid_policy(configured_budget):
+        return configured_budget == reported_budget
+    return (
+        isinstance(configured_budget, dict)
+        and isinstance(reported_budget, dict)
+        and configured_budget.get("id") is not None
+        and configured_budget.get("id") == reported_budget.get("id")
+    )
+
+
+def weekly_only_reserve_conflict(reading):
+    return (
+        reading.get("backend") == "codex"
+        and reading.get("status") == "conflict"
+        and reading.get("window_capability") == "weekly_only"
+    )
+
+
+def queued_profile_account_wait(report, profile_accounts, workflow_accounts):
+    legacy = report["schema_version"] == 1
+    readings = report.get("readings") or []
+    participating = [
+        reading
+        for reading in readings
+        if isinstance(reading, dict)
+        and gate_account_key(reading) in workflow_accounts
+        and (legacy or _reports_account_blocker(reading, profile_accounts))
+    ]
+    for codes, label in GATE_WAIT_REASONS:
+        matches = [code for code in codes if code in report["reasons"]]
+        if not matches:
+            continue
+        if not matches[0].startswith("usage_"):
+            return label
+        if (
+            not legacy
+            and "usage_reserve" in matches
+            and any(weekly_only_reserve_conflict(reading) for reading in participating)
+        ):
+            return WEEKLY_ONLY_RESERVE_WAIT
+        statuses = [code.removeprefix("usage_") for code in matches]
+        if any(
+            reading.get("status") in statuses
+            and (legacy or not weekly_only_reserve_conflict(reading))
+            for reading in participating
+        ):
+            return label
+        if (
+            legacy
+            and not readings
+            and len(profile_accounts) == 1
+            and gate_account_key(profile_accounts[0]) in workflow_accounts
+        ):
+            return label
+    return ""
 
 
 def queued_gate_wait_reason(*, no_runners=""):
@@ -310,12 +469,10 @@ def present_payload(run, payload, *, bearer="", preserve_secret_versions=False):
             payload,
             preserve_secret_versions=preserve_secret_versions,
         )
-        return (
-            redact_payload(
-                safe, secrets, preserve_secret_versions=preserve_secret_versions
-            ),
-            "",
+        safe = redact_payload(
+            safe, secrets, preserve_secret_versions=preserve_secret_versions
         )
+        return WorkspaceRedaction().redact_documentation_echoes(run, safe), ""
     except ValidationError:
         return None, REDACTION_UNAVAILABLE
 
@@ -395,6 +552,101 @@ class WorkspaceRedaction:
         )
         return [value for token in active_tokens for value in (str(token), token.hex)]
 
+    @cached_property
+    def documentation_patterns(self):
+        return {}
+
+    @cached_property
+    def instruction_urls(self):
+        return {}
+
+    @sensitive_variables()
+    def unsafe_instruction_urls(self, instructions):
+        if not instructions:
+            return ()
+        if instructions not in self.instruction_urls:
+            urls = set()
+            for match in INSTRUCTION_HTTPS_URL.findall(instructions):
+                url = "https://" + match[8:]
+                target = url.partition(")")[0]
+                for candidate in (url, target):
+                    urls.update((candidate, candidate.rstrip(".,;:!?)]}")))
+            self.instruction_urls[instructions] = tuple(
+                url
+                for url in sorted(urls)
+                if not documentation_catalog_is_safe([url], redaction=self)
+            )
+        return self.instruction_urls[instructions]
+
+    @sensitive_variables()
+    def unsafe_frozen_instruction_urls(self, run):
+        snapshot = run.configuration_snapshot
+        if snapshot.get("execution_kind") != "native" or not (
+            snapshot.get("documentation_urls")
+            or snapshot.get("fix_intent") == "private"
+            and run.item_id is not None
+            and run.item.source in {QueueItem.Source.MANUAL, QueueItem.Source.GITHUB}
+            and not snapshot.get("followup")
+            and snapshot.get("workflow") != "triage"
+            and not any(key in snapshot for key in ("review", "analysis"))
+        ):
+            return ()
+        instructions = frozen_instruction_texts(snapshot)
+        return tuple(
+            dict.fromkeys(
+                url
+                for value in instructions
+                for url in self.unsafe_instruction_urls(value)
+            )
+        )
+
+    @sensitive_variables()
+    def documentation_echo_pattern(self, run):
+        urls = run.configuration_snapshot.get("documentation_urls") or ()
+        return self.catalog_echo_pattern(
+            [*urls, *self.unsafe_frozen_instruction_urls(run)]
+        )
+
+    @sensitive_variables()
+    def catalog_echo_pattern(self, urls):
+        if not urls:
+            return None
+        key = tuple(urls)
+        if key not in self.documentation_patterns:
+            pattern = None
+            if not documentation_catalog_is_safe(urls, redaction=self):
+                parts = [re.escape(url) for url in urls]
+                app_secrets = documentation_app_secrets(urls)
+                stored = [*(self.credential_secrets or ()), *self.retired_fingerprints]
+                if any(CLAIM_TOKEN_TEXT.search(url) for url in urls):
+                    stored.extend(self.active_claims)
+                known = set(app_secrets) | {
+                    secret
+                    for secret in stored
+                    if secret
+                    and any(secret.casefold() in url.casefold() for url in urls)
+                }
+                for secret in sorted(known, key=len, reverse=True):
+                    literal = re.escape(secret)
+                    parts.append(
+                        rf"(?<![a-z0-9]){literal}(?![a-z0-9])"
+                        if len(secret) < 12
+                        else literal
+                    )
+                pattern = re.compile("|".join(parts), re.I)
+            self.documentation_patterns[key] = pattern
+        return self.documentation_patterns[key]
+
+    @sensitive_variables()
+    def redact_documentation_echoes(self, run, payload):
+        pattern = self.documentation_echo_pattern(run)
+        return redact_documentation_values(payload, pattern) if pattern else payload
+
+    @sensitive_variables()
+    def redact_catalog_echoes(self, urls, payload):
+        pattern = self.catalog_echo_pattern(urls)
+        return redact_documentation_values(payload, pattern) if pattern else payload
+
     @sensitive_variables()
     def present(
         self,
@@ -432,12 +684,12 @@ class WorkspaceRedaction:
                 self.credential_secrets,
                 preserve_secret_versions=preserve_secret_versions,
             )
-            return (
-                redact_payload(
-                    safe, secrets, preserve_secret_versions=preserve_secret_versions
-                ),
-                "",
+            safe = redact_payload(
+                safe, secrets, preserve_secret_versions=preserve_secret_versions
             )
+            return (
+                self.redact_documentation_echoes(run, safe) if run is not None else safe
+            ), ""
         except ValidationError:
             return None, REDACTION_UNAVAILABLE
 
@@ -453,6 +705,76 @@ def present_workspace_payload(
         configuration=configuration,
         preserve_secret_versions=preserve_secret_versions,
     )
+
+
+@sensitive_variables()
+def documentation_app_secrets(urls):
+    app_secrets = (
+        settings.VIBERR_API_TOKEN,
+        settings.VIBERR_CREDENTIAL_KEY,
+        settings.SECRET_KEY,
+        *settings.SECRET_KEY_FALLBACKS,
+        *(database.get("PASSWORD", "") for database in settings.DATABASES.values()),
+    )
+    values = [
+        url.removeprefix("https://").casefold() for url in urls if isinstance(url, str)
+    ]
+    components = set()
+    for value in values:
+        host, _, path = value.partition("/")
+        components.update(host.split("."))
+        components.update(path.split("/"))
+    # Match short values as complete labels or components. An incidental substring is common.
+    return [
+        secret
+        for secret in app_secrets
+        if secret
+        and (
+            secret.casefold() in components
+            if len(secret) < 12
+            else any(secret.casefold() in value for value in values)
+        )
+    ]
+
+
+@sensitive_variables()
+def documentation_catalog_is_safe(urls, *, secrets=(), redaction=None):
+    if not urls:
+        return True
+    if documentation_app_secrets(urls):
+        return False
+    safe, _ = (redaction or WorkspaceRedaction()).present(urls, secrets=secrets)
+    return safe == urls
+
+
+@sensitive_variables()
+def redact_documentation_values(payload, pattern):
+    if isinstance(payload, str):
+        return pattern.sub("[redacted]", payload)
+    if isinstance(payload, list):
+        return [redact_documentation_values(item, pattern) for item in payload]
+    if isinstance(payload, dict):
+        return {
+            key: redact_documentation_values(item, pattern)
+            for key, item in payload.items()
+            if not pattern.search(key)
+        }
+    return payload
+
+
+def visible_factory_documents(run, rows, *, redaction):
+    if not redaction.documentation_echo_pattern(run):
+        return rows
+    return [
+        (
+            {**row, "document": None}
+            if row["role"] == "intake"
+            or redaction.redact_documentation_echoes(run, row["document"])
+            != row["document"]
+            else row
+        )
+        for row in rows
+    ]
 
 
 def project_presentation_configuration(configuration):
@@ -946,6 +1268,12 @@ def present_review_run(run, redaction):
     return safe
 
 
+def run_stage_label(run):
+    if run.stage == Run.Stage.REVIEW and is_triage_run(run):
+        return "Issue assessment"
+    return run.get_stage_display()
+
+
 def present_run(run, *, redaction=None):
     if redaction is None:
         redaction = WorkspaceRedaction()
@@ -954,6 +1282,22 @@ def present_run(run, *, redaction=None):
     if is_analysis_run(run):
         return present_analysis_run(run, redaction)
     safe = copy(run)
+    safe._factory_documents = visible_factory_documents(
+        run, getattr(run, "_factory_documents", []), redaction=redaction
+    )
+    safe.triage_run = is_triage_run(run)
+    safe.stage_label = run_stage_label(run)
+    policy = run.configuration_snapshot.get("execution_policy")
+    safe.automatic_checks = (
+        not safe.triage_run
+        and isinstance(policy, dict)
+        and policy.get("validation_profile") == AUTOMATIC_PROFILE_ID
+    )
+    safe.automatic_outcome = (
+        AUTOMATIC_OUTCOME_LABELS.get(run.native_outcome, "")
+        if safe.automatic_checks
+        else ""
+    )
     title = "Empty queue"
     if run.item_id:
         if (
@@ -980,10 +1324,10 @@ def present_run(run, *, redaction=None):
         title,
         *[getattr(run, field) for field in fields],
         run.runner.name,
-        getattr(run, "_factory_documents", []),
+        safe._factory_documents,
         getattr(run, "_publication_observation", None),
         getattr(run, "_factory_authority", {}),
-        execution_diagnostics(run),
+        execution_diagnostics(safe),
     ]
     data, error = redaction.present(payload, run=run)
     safe.presentation_error = error
@@ -991,6 +1335,12 @@ def present_run(run, *, redaction=None):
     for index, field in enumerate(fields, 1):
         empty = {} if field == "native_status" else ""
         setattr(safe, field, data[index] if data is not None else empty)
+    if data is not None and safe.automatic_checks:
+        validation, workspace = automatic_evidence(run)
+        if independently_verified_candidate(run, validation, workspace):
+            safe.native_status["validation_status"] = "passed"
+        elif current_missing_automatic_inputs(run, workspace):
+            safe.native_status["validation_status"] = "failed"
     safe.private_fix_attempt = (
         run.configuration_snapshot.get("fix_intent") == "private"
         or run.native_outcome == PRIVATE_FIX_OUTCOME
@@ -1002,7 +1352,10 @@ def present_run(run, *, redaction=None):
         and run.result_status == QueueItem.Status.SUCCEEDED
         and not run.result_url
     )
-    if safe.private_fix_attempt:
+    if (
+        safe.private_fix_attempt
+        or redaction.redact_documentation_echoes(run, run.result_url) != run.result_url
+    ):
         safe.result_url = ""
     if error:
         safe.wait_reason = error
@@ -1037,9 +1390,201 @@ def present_run(run, *, redaction=None):
     return safe
 
 
+@sensitive_variables()
+def automatic_intake_plan(run, *, redaction):
+    for entry in visible_factory_documents(
+        run, getattr(run, "_factory_documents", ()), redaction=redaction
+    ):
+        document = entry["document"]
+        if (
+            entry["role"] != "intake"
+            or not document
+            or document["context_id"] != run.context_reference
+        ):
+            continue
+        intake = document["payload"]
+        proposal = intake.get("automatic_checks")
+        if intake["verdict"] != "accept" or proposal is None:
+            return {}
+        safe, _ = redaction.present(
+            [
+                [
+                    [tool["name"], tool["version"]]
+                    for tool in proposal.get("tools") or proposal["packages"]
+                ],
+                [[check["cwd"], check["argv"]] for check in proposal["checks"]],
+            ],
+            run=run,
+        )
+        if safe is None:
+            return {}
+        tools, checks = safe
+        return {
+            "tools": tools,
+            "checks": [{"cwd": cwd, "command": join(argv)} for cwd, argv in checks],
+        }
+    return {}
+
+
+@sensitive_variables()
+def automatic_evidence(run):
+    latest = getattr(run, "_automatic_evidence", None)
+    if latest is None:
+        latest = {
+            kind: run.evidence.filter(kind=kind)
+            .values_list("payload", flat=True)
+            .last()
+            for kind in ("native_validation", "native_workspace")
+        }
+    return tuple(latest.get(kind) for kind in ("native_validation", "native_workspace"))
+
+
+def superseded_automatic_evidence(run, validation, workspace):
+    automatic = validation.get("automatic")
+    return (
+        workspace.get("source_digest") != validation.get("source_digest")
+        or (
+            run.context_reference
+            and workspace.get("context_id")
+            and workspace["context_id"] != run.context_reference
+        )
+        or (
+            validation.get("purpose") in ("builder", "independent")
+            and (
+                not isinstance(automatic, dict)
+                or not automatic.get("commit_sha")
+                or automatic["commit_sha"]
+                != workspace.get("workspace", {}).get("commit_sha")
+            )
+        )
+    )
+
+
+def independently_verified_candidate(run, validation, workspace):
+    return (
+        validation
+        and workspace
+        and validation.get("purpose") == "independent"
+        and validation.get("state") == "passed"
+        and validation.get("tree_sha")
+        and validation["tree_sha"] == workspace.get("workspace", {}).get("tree_sha")
+        and not superseded_automatic_evidence(run, validation, workspace)
+    )
+
+
+def current_missing_automatic_inputs(run, workspace):
+    if (
+        not workspace
+        or not run.context_reference
+        or workspace.get("context_id") != run.context_reference
+        or run.result_status == QueueItem.Status.SUCCEEDED
+        or run.native_outcome in ("delivered", PRIVATE_FIX_OUTCOME)
+    ):
+        return []
+    repair = run.native_status.get("repair_count")
+    attempt = workspace.get("attempt")
+    if type(repair) is int and type(attempt) is int and repair > attempt:
+        return []
+    paths = workspace.get("missing_automatic_inputs")
+    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_INPUTS:
+        return []
+    try:
+        validate_factory_paths(paths)
+        return paths if len(canonical(paths)) <= MAX_PROPOSAL else []
+    except NativeContractError:
+        return []
+
+
+@sensitive_variables()
+def automatic_check_summary(run, safe_run, *, redaction):
+    if not safe_run.automatic_checks:
+        return {}
+    payload, latest_workspace = automatic_evidence(run)
+    missing = current_missing_automatic_inputs(run, latest_workspace)
+    if missing and not independently_verified_candidate(run, payload, latest_workspace):
+        paths, error = redaction.present(missing, run=run)
+        return {
+            "state": "failed",
+            "purpose_label": "Verification pre-check",
+            "reason": error or "The candidate is missing required verification inputs.",
+            "missing_inputs": paths,
+            "planned": automatic_intake_plan(run, redaction=redaction),
+        }
+    report, blocker = (None, None)
+    if isinstance(payload, dict):
+        report = payload.get("automatic_checks")
+        blocker = payload.get("automatic_blocker")
+    if report is None and blocker is None:
+        return {"planned": automatic_intake_plan(run, redaction=redaction)}
+    source_digest = payload.get("source_digest")
+    automatic = payload.get("automatic")
+    purpose = payload.get("purpose")
+    if latest_workspace and superseded_automatic_evidence(
+        run, payload, latest_workspace
+    ):
+        return {"superseded": True}
+    label = ""
+    if purpose == "builder":
+        label = "Builder checks"
+    elif purpose == "independent":
+        label = "Independent verification"
+    if report is None:
+        state = payload.get("state")
+        if (
+            state in ("failed", "waiting")
+            and isinstance(blocker, str)
+            and 0 < len(blocker) <= 500
+        ):
+            reason, error = redaction.present(blocker, run=run)
+            return {
+                "state": state,
+                "purpose_label": label,
+                "reason": reason or error,
+                "planned": automatic_intake_plan(run, redaction=redaction),
+            }
+        return {"unavailable": True}
+    if not isinstance(automatic, dict):
+        return {"unavailable": True}
+    try:
+        report = parse_report(
+            report,
+            source_digest=source_digest,
+            plan_digest=automatic.get("plan_digest"),
+        )
+    except Rejected:
+        return {"unavailable": True}
+    safe, error = redaction.present(report, run=run)
+    if safe is None:
+        return {"unavailable": True, "reason": error}
+    safe["purpose_label"] = label
+    safe["independent_required"] = purpose == "builder" and report["state"] == "passed"
+    for check in safe.get("checks", ()):
+        check["command"] = join(check.get("argv", ()))
+        for evidence in check.get("evidence", ()):
+            evidence["counts"] = [
+                (label, evidence[key])
+                for key, label in AUTOMATIC_METRICS
+                if key in evidence
+            ]
+            if "required_entries" in evidence:
+                evidence["counts"].append(
+                    ("Required entries", len(evidence["required_entries"]))
+                )
+    return safe
+
+
 def present_evidence(entry, *, redaction):
     safe = copy(entry)
-    data, error = redaction.present([entry.kind, entry.payload], run=entry.run)
+    payload = entry.payload
+    dedicated_details = {
+        "native_validation": {"automatic_checks", "automatic_blocker"},
+        "native_workspace": {"missing_automatic_inputs"},
+    }.get(entry.kind)
+    if dedicated_details and isinstance(payload, dict):
+        payload = {
+            key: value for key, value in payload.items() if key not in dedicated_details
+        }
+    data, error = redaction.present([entry.kind, payload], run=entry.run)
     safe.kind = data[0] if data is not None else "Content unavailable"
     safe.payload = data[1] if data is not None else error
     return safe
@@ -1093,6 +1638,8 @@ def gate_budget_metadata(container):
     budget = container.get("token_budget")
     if not isinstance(budget, dict):
         return None
+    if valid_policy(budget):
+        return budget
     metadata = {
         key: budget[key]
         for key in GATE_BUDGET_FIELDS | GATE_DRAIN_FIELDS
@@ -1125,7 +1672,8 @@ def present_gate_payload(
         if runner_name is not None
         else {}
     )
-    payload = [runner_name, report, names, budgets]
+    profiles = gate_profile_labels(configuration) if runner_name is not None else {}
+    payload = [runner_name, report, names, budgets, profiles]
     if lock_credentials:
         safe, error = present_configuration_payload(configuration, payload, run=run)
     else:
@@ -1159,9 +1707,23 @@ def gate_account_key(reading):
     return reading.get("backend"), reading.get("credential_id")
 
 
+def gate_profile_labels(configuration):
+    return {
+        profile["revision"]: {
+            "id": profile["runner_configuration_id"],
+            "name": profile.get("profile_name")
+            or f"Code runner #{profile['runner_configuration_id']}",
+        }
+        for profile in configuration.get("profiles", [])
+    }
+
+
 def activity_usage_entries(report):
     cached = report.get("account_readings", [])
-    retained = {gate_account_key(entry["reading"]) for entry in cached}
+    retained = {
+        (gate_account_key(entry["reading"]), entry["configuration_revision"])
+        for entry in cached
+    }
     return [
         *cached,
         *(
@@ -1171,7 +1733,8 @@ def activity_usage_entries(report):
                 "configuration_revision": report["configuration_revision"],
             }
             for reading in report.get("readings", [])
-            if gate_account_key(reading) not in retained
+            if (gate_account_key(reading), report["configuration_revision"])
+            not in retained
         ),
     ]
 
@@ -1196,9 +1759,163 @@ def usage_entry_current(entry, revisions, latest_checked, now):
     )
 
 
+def incomplete_codex_ready(reading):
+    if (
+        reading["backend"] != "codex"
+        or reading["status"] != "ready"
+        or reading.get("token_budget") is None
+        or reading.get("window_capability") == "weekly_only"
+    ):
+        return False
+    windows = reading["windows"]
+    return (
+        len(windows) != 2
+        or {row["window_id"] for row in windows} != {"weekly", "five_hour"}
+        or any(
+            row["status"] != "ready"
+            or row["remaining_percent"] is None
+            or row["reset_at"] is None
+            for row in windows
+        )
+    )
+
+
+def subscription_window_note(reading, now):
+    if reading["backend"] != "codex":
+        return ""
+    windows = reading["windows"]
+    if reading.get("window_capability") == "weekly_only":
+        [weekly] = windows
+        observed = gate_timestamp(weekly.get("observed_at"))
+        reset = gate_timestamp(weekly.get("reset_at"))
+        if (
+            observed is None
+            or observed > now
+            or reset is None
+            or usage_observation_expired(observed, now, reset)
+        ):
+            return ""
+        if weekly_only_reserve_conflict(reading):
+            return WEEKLY_ONLY_RESERVE_WAIT
+        return "Weekly-only coverage confirmed."
+    if (
+        reading.get("token_budget")
+        and reading["status"] == "missing"
+        and not any(
+            window["window_id"] == "five_hour"
+            and window["status"] in {"ready", "reserve"}
+            and window["remaining_percent"] is not None
+            and window["reset_at"] is not None
+            for window in windows
+        )
+    ):
+        return "A 5-hour reading or Codex confirmation of weekly-only coverage is required."
+    return ""
+
+
+def latest_budget_observations(readings, now):
+    latest = {}
+    for reading in readings:
+        if not valid_policy(reading.get("token_budget")):
+            continue
+        for window in reading.get("windows", []):
+            observed = gate_timestamp(window.get("observed_at"))
+            reset = gate_timestamp(window.get("reset_at"))
+            if (
+                window.get("status") not in {"ready", "reserve"}
+                or observed is None
+                or observed > now
+                or reset is None
+                or usage_observation_expired(observed, now, reset)
+            ):
+                continue
+            key = (*gate_account_key(reading), window["window_id"])
+            if key not in latest or latest[key] < observed:
+                latest[key] = observed
+    return latest
+
+
+def budget_window_superseded(reading, window, latest):
+    newest = latest.get((*gate_account_key(reading), window["window_id"]))
+    observed = gate_timestamp(window.get("observed_at"))
+    return newest is not None and (observed is None or observed < newest)
+
+
+def budget_window_targets(reading, now, latest):
+    policy = reading.get("token_budget")
+    if not valid_policy(policy):
+        return []
+    windows = {window["window_id"]: window for window in reading.get("windows", [])}
+    targets = []
+    for key, label in (("weekly", "Weekly"), ("five_hour", "Five-hour")):
+        window = windows.get(key)
+        limit = reading.get("window_limits", {}).get(key)
+        if not window or not limit or window.get("status") not in {"ready", "reserve"}:
+            continue
+        observed = gate_timestamp(window.get("observed_at"))
+        reset = gate_timestamp(window.get("reset_at"))
+        next_change = gate_timestamp(limit.get("next_change_at"))
+        if (
+            observed is None
+            or observed > now
+            or reset is None
+            or next_change is None
+            or next_change <= now
+            or usage_observation_expired(observed, now, reset)
+            or budget_window_superseded(reading, window, latest)
+        ):
+            continue
+        suppressed_until = gate_timestamp(limit.get("suppressed_until"))
+        next_target = (
+            subscription_limits(policy, key, next_change, reset, suppressed_until)[
+                "target_percent"
+            ]
+            if next_change < reset
+            else policy[key]["reserve"] or 0
+        )
+        targets.append(
+            {
+                "window": key,
+                "label": label,
+                "remaining": window["remaining_percent"],
+                "target": limit["target_percent"],
+                "active": limit["drain_active"],
+                "blocked": window["status"] == "reserve",
+                "refill": suppressed_until is not None,
+                "next_change": next_change,
+                "next_target": next_target,
+                "reset": next_change == reset,
+            }
+        )
+    return targets
+
+
+def budget_status_note(reading, targets, now):
+    status = reading["status"]
+    if note := subscription_window_note(reading, now):
+        if status != "ready" or not targets:
+            return note
+    if status == "conflict":
+        return BUDGET_CONFLICT_WAIT
+    if status in {"unverified", "disconnected"}:
+        return "Verify the subscription in Connections before processing resumes."
+    if status in {"ready", "reserve"}:
+        if len(targets) < len(reading.get("window_limits", {})) or not targets:
+            return "Waiting for fresh usage readings."
+        return ""
+    if status == "stale":
+        return "Waiting for fresh usage readings."
+    return "Waiting for usable subscription readings."
+
+
 def activity_usage_fresh(reading, checked, now):
     windows = {window["window_id"]: window for window in reading["windows"]}
-    if set(windows) != {"weekly", "five_hour"}:
+    required = (
+        {"weekly"}
+        if reading.get("window_capability") == "weekly_only"
+        else {"weekly", "five_hour"}
+    )
+    if set(windows) != required:
         return False
     for window in windows.values():
         observed = gate_timestamp(window.get("observed_at"))
@@ -1221,13 +1938,22 @@ def activity_usage_fresh(reading, checked, now):
     return start <= checked or now < start
 
 
-def activity_gate_readings(report, current_accounts, revisions, latest_checked, now):
+def activity_gate_readings(report, revisions, latest_checked, now):
     readings = []
     for entry in activity_usage_entries(report):
         reading = entry["reading"]
-        if not current_accounts.get(gate_account_key(reading), {}).get(
-            "drain_at_hours"
-        ):
+        revision = entry["configuration_revision"]
+        if valid_policy(reading.get("token_budget")):
+            if usage_entry_current(entry, revisions, latest_checked, now):
+                readings.append(
+                    {
+                        **reading,
+                        "activity_checked_at": gate_timestamp(entry.get("checked_at")),
+                        "budget_revision": revision,
+                    }
+                )
+            continue
+        if not (reading.get("token_budget") or {}).get("drain_at_hours"):
             continue
         checked = gate_timestamp(entry.get("checked_at"))
         if (
@@ -1281,11 +2007,6 @@ def present_gates(
             current["revision"],
             *(profile["revision"] for profile in current.get("profiles", [])),
         }
-        current_accounts = {
-            (account["backend"], account["credential_id"]): account.get("token_budget")
-            or {}
-            for account in current.get("accounts", [])
-        }
         raw_readings = entry.report.get("readings", [])
         safe.activity_readings = safe.report.get("readings", [])
         if for_activity and entry.report.get("schema_version") == 2:
@@ -1294,14 +2015,14 @@ def present_gates(
             matching = any(
                 row["configuration_revision"]
                 in revisions.get(gate_account_key(row["reading"]), ())
-                and current_accounts.get(gate_account_key(row["reading"]), {}).get(
-                    "drain_at_hours"
+                and (
+                    valid_policy(row["reading"].get("token_budget"))
+                    or (row["reading"].get("token_budget") or {}).get("drain_at_hours")
                 )
                 for row in usage_entries
             )
             safe.activity_readings = activity_gate_readings(
                 safe.report,
-                current_accounts,
                 revisions,
                 entry.checked_at,
                 now,
@@ -1315,23 +2036,62 @@ def present_gates(
                 if entry.report["configuration_revision"]
                 in revisions.get(gate_account_key(reading), ())
             ]
-        safe.weekly_drain_configured = any(
-            current_accounts.get(gate_account_key(reading), {}).get("drain_at_hours")
+        safe.budget_configured = any(
+            valid_policy(reading.get("token_budget"))
+            or (
+                reading.get("token_budget") or safe.report.get("token_budget") or {}
+            ).get("drain_at_hours")
             for reading in raw_readings
         )
         readings = (
             safe.activity_readings if for_activity else safe.report.get("readings", [])
         )
         for reading in readings:
+            if entry.report.get("schema_version") == 2 and incomplete_codex_ready(
+                reading
+            ):
+                reading["status"] = "missing"
             if "token_budget" not in reading:
                 reading["token_budget"] = safe.report.get("token_budget")
             reading["connection_name"] = data[2].get(
                 str(reading.get("credential_id")), "Subscription connection"
             )
+            if not safe.stale and not safe.configuration_changed:
+                reading["window_note"] = subscription_window_note(reading, now)
+                if valid_policy(reading.get("token_budget")):
+                    revision = reading.get(
+                        "budget_revision", entry.report["configuration_revision"]
+                    )
+                    reading["budget_profile"] = data[4].get(revision)
             drain = reading.get("weekly_drain")
             if drain:
+                checked = reading.get("activity_checked_at", entry.checked_at)
+                reading["weekly_drain_stale"] = not activity_usage_fresh(
+                    reading, checked, now
+                )
                 reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))
         result.append(safe)
+    eligible_readings = [
+        reading
+        for entry in result
+        if not entry.stale and not entry.configuration_changed
+        for reading in (
+            entry.activity_readings
+            if for_activity
+            else entry.report.get("readings", [])
+        )
+        if valid_policy(reading.get("token_budget"))
+    ]
+    latest = latest_budget_observations(eligible_readings, now)
+    for reading in eligible_readings:
+        reading["window_targets"] = budget_window_targets(reading, now, latest)
+        reading["budget_status_note"] = budget_status_note(
+            reading, reading["window_targets"], now
+        )
+        reading["budget_superseded"] = any(
+            budget_window_superseded(reading, window, latest)
+            for window in reading.get("windows", [])
+        )
     seen = set()
     for entry in sorted(
         result, key=lambda entry: entry.stale or entry.configuration_changed
@@ -1343,7 +2103,7 @@ def present_gates(
         )
         unique = []
         for reading in readings:
-            key = gate_account_key(reading)
+            key = (gate_account_key(reading), reading.get("budget_revision"))
             if key not in seen:
                 unique.append(reading)
                 seen.add(key)

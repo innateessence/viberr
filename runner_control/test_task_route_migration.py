@@ -4,7 +4,6 @@ from django.test import TransactionTestCase
 
 from .configuration import configuration_document
 from .models import Run, RunnerIdentity
-from .settings_models import RunnerSettings
 
 
 class TaskRouteMigrationTests(TransactionTestCase):
@@ -15,8 +14,11 @@ class TaskRouteMigrationTests(TransactionTestCase):
         executor = MigrationExecutor(connection)
         leaves = executor.loader.graph.leaf_nodes()
         self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
-        # Keep independent apps at their current leaf while altering the runner schema.
-        other = [node for node in leaves if node[0] != "runner_control"]
+        # Newer credential migrations require the window-budget runner schema.
+        other = [
+            node for node in leaves if node[0] not in {"credentials", "runner_control"}
+        ]
+        other.append(("credentials", "0005_subscription_budgets"))
         executor.migrate([*other, *self.before])
         old = executor.loader.project_state([*other, *self.before]).apps
         credential_model = old.get_model("credentials", "Credential")
@@ -107,14 +109,19 @@ class TaskRouteMigrationTests(TransactionTestCase):
             configuration_snapshot=snapshot,
         )
 
-        MigrationExecutor(connection).migrate([*other, *self.after])
-
-        saved = RunnerSettings.objects.get(pk=profile.pk)
+        executor = MigrationExecutor(connection)
+        target = [*other, *self.after]
+        executor.migrate(target)
+        migrated = executor.loader.project_state(target).apps
+        saved = migrated.get_model("runner_control", "RunnerSettings").objects.get(
+            pk=profile.pk
+        )
         self.assertFalse(saved.enabled)
         self.assertTrue(saved.implementation_enabled)
         self.assertEqual(
             (saved.review_mode, saved.analysis_mode), ("inherit", "inherit")
         )
+        MigrationExecutor(connection).migrate(leaves)
         [config] = configuration_document(RunnerIdentity.objects.get(pk=runner.pk))[
             "projects"
         ]

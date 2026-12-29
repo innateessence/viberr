@@ -10,14 +10,16 @@ from django.urls import reverse
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
+from viberr_runner.token_budgets import subscription_limits
 from work_queue.models import ImportJob, QueueItem
 
 from .configuration import shared_configuration
 from .dispatch_presentation import WORKFLOW_LIMIT
 from .models import Run, RunEvidence, RunnerGateEvidence
-from .settings_models import RunnerSchedule, TokenBudget
+from .plan_presentation import WEEKLY_ONLY_RESERVE_WAIT
+from .settings_models import RunnerSchedule, TokenBudgetEntry, set_runner_token_budgets
 from .test_shared_selection import SelectionFixture
-from .test_support import approve_test_project
+from .test_support import approve_test_project, set_test_token_budgets
 
 
 NOW = datetime(2026, 6, 5, 15, 0, tzinfo=UTC)
@@ -30,52 +32,71 @@ class DispatchDiagnosticsTests(SelectionFixture, TestCase):
         clock = patch("django.utils.timezone.now", return_value=NOW)
         clock.start()
         self.addCleanup(clock.stop)
+        for profile in (self.first, self.second):
+            set_test_token_budgets(profile, drains=[("weekly", 480, 5)])
 
-    def reading(self, profile, status, *, age=0, drain=False):
+    def reading(
+        self,
+        profile,
+        status,
+        *,
+        age=0,
+        drain=False,
+        weekly_reset=None,
+        weekly_only=False,
+    ):
         account = profile.implementation_credential
         checked = NOW - timedelta(seconds=age)
-        budget, _ = TokenBudget.objects.get_or_create(
-            name="Diagnostic budget", drain_at_hours=8
+        document = next(
+            row
+            for row in shared_configuration(self.runner)["profiles"]
+            if row["runner_configuration_id"] == profile.pk
         )
-        account.token_budget = budget
-        account.save(update_fields=["token_budget"])
+        selected = next(
+            row for row in document["accounts"] if row["credential_id"] == account.pk
+        )
+        budget = selected["token_budget"]
+        resets = {"weekly": weekly_reset or NOW + timedelta(hours=7 if drain else 9)}
+        if not weekly_only:
+            resets["five_hour"] = NOW + timedelta(hours=2)
         windows = [
             {
-                "window_id": name,
-                "status": status if name == "weekly" else "ready",
+                "window_id": window,
+                "status": (
+                    "reserve" if window == "weekly" and status == "reserve" else "ready"
+                ),
                 "unit": "percent",
                 "remaining_percent": 32 if status == "reserve" else 56,
                 "observed_at": checked.isoformat(),
-                "reset_at": (NOW + timedelta(hours=hours)).isoformat(),
+                "reset_at": reset.isoformat(),
             }
-            for name, hours in (("weekly", 7), ("five_hour", 2))
+            for window, reset in resets.items()
         ]
+        reading = {
+            "backend": account.provider,
+            "credential_id": account.pk,
+            "status": status,
+            "windows": windows,
+            "token_budget": budget,
+            "window_limits": (
+                {}
+                if weekly_only
+                else {
+                    window: subscription_limits(budget, window, checked, reset)
+                    for window, reset in resets.items()
+                }
+            ),
+        }
+        if weekly_only:
+            reading["window_capability"] = "weekly_only"
         return {
             "checked_at": checked.isoformat(),
-            "reading": {
-                "backend": account.provider,
-                "credential_id": account.pk,
-                "status": status,
-                "windows": windows,
-                "token_budget": {
-                    "id": budget.pk,
-                    "name": budget.name,
-                    "weekly_remaining_percent": budget.weekly_remaining_percent,
-                    "five_hour_remaining_percent": budget.five_hour_remaining_percent,
-                    "drain_remaining_percent": budget.drain_remaining_percent,
-                    "drain_at_hours": budget.drain_at_hours,
-                },
-                "weekly_drain": {
-                    "active": drain,
-                    "starts_at": (NOW - timedelta(hours=1)).isoformat(),
-                },
-            },
+            "configuration_revision": document["revision"],
+            "reading": reading,
         }
 
     def save_report(self, *readings, reasons=()):
         configuration = shared_configuration(self.runner)
-        for reading in readings:
-            reading["configuration_revision"] = configuration["revision"]
         RunnerGateEvidence.objects.update_or_create(
             runner=self.runner,
             defaults={
@@ -137,16 +158,41 @@ class DispatchDiagnosticsTests(SelectionFixture, TestCase):
         self.assertEqual(names.count(self.second.implementation_credential.name), 1)
         self.assertFalse(ImportJob.objects.exists())
 
+    def test_weekly_only_reserve_conflict_is_scoped_to_the_connection(self):
+        self.enqueue()
+        five_hour = TokenBudgetEntry.objects.create(
+            name="Diagnostic 5-hour reserve",
+            window="five_hour",
+            kind="reserve",
+            remaining_percent=15,
+        )
+        set_runner_token_budgets(
+            self.first, [*self.first.token_budgets.all(), five_hour]
+        )
+        first = self.reading(self.first, "conflict", weekly_only=True)
+        second = self.reading(self.second, "ready")
+        self.save_report(first, second, reasons=["usage_reserve"])
+        activity = self.activity()
+        profiles = {row["pk"]: row for row in activity.context["profiles"]}
+        [first_wait] = profiles[self.first.pk]["waits"]
+        self.assertEqual(first_wait["kind"], "configuration")
+        self.assertEqual(
+            first_wait["text"],
+            f"Fix connection · {WEEKLY_ONLY_RESERVE_WAIT}",
+        )
+        [second_wait] = profiles[self.second.pk]["waits"]
+        self.assertEqual(second_wait["kind"], "unknown")
+        self.assertContains(activity, first_wait["text"], count=1)
+
     def test_stale_and_missing_account_usage_do_not_show_saved_drain(self):
         self.enqueue()
         stale = self.reading(self.first, "ready", age=900, drain=True)
-        self.reading(self.second, "ready")
         self.save_report(stale)
         response = self.activity()
         rows = {row["pk"]: row for row in response.context["profiles"]}
         self.assertEqual(rows[self.first.pk]["waits"][0]["kind"], "stale")
         self.assertEqual(rows[self.second.pk]["waits"][0]["kind"], "missing_usage")
-        self.assertNotContains(response, "Saved usage is in weekly drain")
+        self.assertNotContains(response, "Saved usage is in a subscription drain")
 
     def test_bounded_workflow_sample_cannot_report_a_global_reserve(self):
         self.second.enabled = False
@@ -258,7 +304,7 @@ class DispatchDiagnosticsTests(SelectionFixture, TestCase):
                 response, "No claimable item confirmed for this profile"
             )
             self.assertNotContains(
-                response, "Saved usage is in weekly drain for this workflow"
+                response, "Saved usage is in a subscription drain for this workflow"
             )
 
     def test_history_redacts_claims_and_withholds_only_the_run_with_a_missing_reference(
@@ -311,11 +357,12 @@ class DispatchDiagnosticsTests(SelectionFixture, TestCase):
 
     def test_gate_api_revision_limits_health_and_freshness_across_drain_start(self):
         self.enqueue()
-        entry = self.reading(self.first, "reserve")
+        self.second.paused = True
+        self.second.save(update_fields=["paused"])
         starts = NOW + timedelta(seconds=30)
-        reading = entry["reading"]
-        reading["weekly_drain"]["starts_at"] = starts.isoformat()
-        reading["windows"][0]["reset_at"] = (starts + timedelta(hours=8)).isoformat()
+        reading = self.reading(
+            self.first, "reserve", weekly_reset=starts + timedelta(hours=8)
+        )["reading"]
         unrelated = self.reading(self.second, "ready", drain=True)["reading"]
         revision = shared_configuration(self.runner)["profiles"][0]["revision"]
         report = {
@@ -343,9 +390,24 @@ class DispatchDiagnosticsTests(SelectionFixture, TestCase):
         health = self.client.get(reverse("runner_system"))
         self.assertContains(health, self.first.implementation_credential.name)
         self.assertNotContains(health, self.second.implementation_credential.name)
-        self.assertContains(self.client.get("/"), "At reserve")
+        dashboard = self.client.get("/")
+        self.assertContains(dashboard, "At reserve")
+        self.assertContains(dashboard, "Next target check")
+        self.assertNotContains(dashboard, "Earliest reported reset")
+        self.assertContains(dashboard, "Weekly reserve · 32% remaining · 40% target")
         with patch("django.utils.timezone.now", return_value=starts):
-            self.assertNotContains(self.client.get("/"), "At reserve")
+            dashboard = self.client.get("/")
+            self.assertNotContains(dashboard, "At reserve")
+            self.assertNotContains(dashboard, "Next target check")
+            self.assertNotContains(
+                dashboard, "Weekly reserve · 32% remaining · 40% target"
+            )
+            account = next(
+                row
+                for row in dashboard.context["accounts"]
+                if row["pk"] == self.first.implementation_credential_id
+            )
+            self.assertEqual(account["windows"][0]["remaining"], 32)
             self.assertContains(
                 self.activity(), "Fix connection has a stale usage reading"
             )

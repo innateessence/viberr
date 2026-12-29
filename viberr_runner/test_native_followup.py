@@ -42,6 +42,7 @@ class NativeFollowupTests(unittest.TestCase):
     setUp = fixture.NativeLifecycleTests.setUp
     engine = fixture.NativeLifecycleTests.engine
     advance = fixture.NativeLifecycleTests.advance
+    occupied_worker = fixture.NativeLifecycleTests.occupied_worker
 
     def prepare_followup(self, *, fork=False):
         seed = self.workspace.checkout
@@ -518,10 +519,7 @@ class NativeFollowupTests(unittest.TestCase):
         )
         self.assertEqual(self.engine().step(self.state), "running")
         [operation] = self.executor.started
-        self.executor.states[operation] = {
-            "operation_id": operation,
-            "state": "running",
-        }
+        self.occupied_worker(operation)
         self.executor.pause = Mock()
         self.executor.resume = Mock()
         controls = usage.configuration["global"]

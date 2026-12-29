@@ -1,12 +1,8 @@
 from django.contrib import messages
 from django.core.exceptions import ValidationError
-from django.db import transaction
-from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
-from django.urls import reverse
 
 from runner_control.configuration import configuration_document
-from runner_control.deletion import lock_configuration
 from runner_control.plan_presentation import form_presentation_error
 from system_logs.events import Event, log_event
 
@@ -15,7 +11,7 @@ from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_http_methods
 
 from .connection_views import connection_context
-from .forms import APISettingsForm, CredentialForm, SubscriptionBudgetForm
+from .forms import APISettingsForm, CredentialForm
 from .connection_presentation import (
     present_connection_form,
     present_connection_labels,
@@ -58,26 +54,11 @@ def credential_list(request):
         log_event(Event.CREDENTIAL_CREATED, saved.pk)
         messages.success(request, "Connection saved.")
         return redirect("credential_list")
-    credentials = list(
-        Credential.objects.select_related("token_budget").defer("encrypted_payload")
+    credentials = list(Credential.objects.defer("encrypted_payload"))
+    names = present_connection_labels(
+        [credential.name for credential in credentials],
+        [f"Connection #{credential.pk}" for credential in credentials],
     )
-    budgets = {
-        credential.token_budget_id: credential.token_budget
-        for credential in credentials
-        if credential.token_budget_id
-    }
-    labels = present_connection_labels(
-        [
-            *(credential.name for credential in credentials),
-            *(budget.name for budget in budgets.values()),
-        ],
-        [
-            *(f"Connection #{credential.pk}" for credential in credentials),
-            *(f"Budget #{budget_id}" for budget_id in budgets),
-        ],
-    )
-    names = labels[: len(credentials)]
-    budget_names = dict(zip(budgets, labels[len(credentials) :]))
     statuses = subscription_statuses(credentials)
     rows = [
         {
@@ -88,9 +69,6 @@ def credential_list(request):
             "kind": credential.kind,
             "revoked_at": credential.revoked_at,
             "subscription_status": statuses.get(credential.pk),
-            "budget_id": credential.token_budget_id,
-            "budget_name": budget_names.get(credential.token_budget_id),
-            "budget_conflict": credential.budget_conflict,
         }
         for credential, name in zip(credentials, names)
     ]
@@ -126,48 +104,6 @@ def credential_edit(request, credential_id):
         {
             **connection_context(request, credential),
             "form": present_connection_form(form),
-        },
-    )
-
-
-@never_cache
-@require_http_methods(["POST"])
-@transaction.atomic
-def credential_budget(request, credential_id):
-    lock_configuration()
-    credential = get_object_or_404(
-        Credential.objects.select_for_update(), pk=credential_id
-    )
-    if credential.kind != Credential.Kind.LOGIN or credential.revoked_at:
-        raise Http404
-    form = SubscriptionBudgetForm(request.POST, conflict=credential.budget_conflict)
-    if form.is_valid():
-        credential.token_budget = form.cleaned_data["token_budget"]
-        credential.budget_conflict = False
-        try:
-            credential.save(
-                update_fields=["token_budget", "budget_conflict", "updated_at"]
-            )
-        except ValidationError:
-            form.add_error(
-                None,
-                "The connection changed. Reload it and choose a token budget again.",
-            )
-            credential.refresh_from_db()
-        else:
-            messages.success(request, "Subscription token budget saved.")
-            return redirect(
-                reverse("credential_edit", args=[credential_id])
-                + "#subscription-budget"
-            )
-    return render(
-        request,
-        "credentials/edit.html",
-        {
-            **connection_context(request, credential, budget_form=form),
-            "form": present_connection_form(
-                CredentialForm(instance=credential, fixed_type=True)
-            ),
         },
     )
 

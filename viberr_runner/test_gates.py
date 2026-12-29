@@ -1031,6 +1031,59 @@ class ControllerGateTests(ServerCase):
                 journal.load()["gates"]["checkpoint"]["reasons"], ["usage_reserve"]
             )
 
+    def test_runner_rechecks_earliest_short_stage_after_last_candidate_waits(self):
+        from .backend_registry import BackendRegistry
+        from .test_shared_dispatch import (
+            ReadyLifecycle,
+            SharedQueue,
+            candidate,
+            profile,
+        )
+        from .test_subscription_gates import BoundUsage, staged_budget
+
+        priority = profile(1, "codex", 1, 1)
+        ordinary = profile(2, "codex", 2, 1)
+        priority["accounts"][0]["token_budget"] = staged_budget(
+            five_hour_drains=([90, 5],)
+        )
+        ordinary["accounts"][0]["token_budget"] = staged_budget()
+        for runner in (priority, ordinary):
+            runner["global"]["polling_interval_seconds"] = 86400
+        queue = SharedQueue([priority, ordinary], [candidate(71, 1, [1, 2], drain=[1])])
+        queue.configuration_document["global"]["polling_interval_seconds"] = 86400
+        stop = threading.Event()
+        usage = BoundUsage(
+            "f" * 64,
+            [
+                UsageWindow("weekly", 60, NOW, NOW + timedelta(days=3)),
+                UsageWindow(
+                    "five_hour", 15, NOW, NOW + timedelta(minutes=90, seconds=3)
+                ),
+            ],
+        )
+        with Journal(self.path) as journal:
+            controller = Controller(
+                queue,
+                journal,
+                stop,
+                gates=GateEvaluator(journal, clock=lambda: NOW),
+                backends=BackendRegistry({"codex": lambda: usage}),
+                lifecycle_factory=lambda *_, **__: ReadyLifecycle(),
+            )
+            with patch.object(
+                stop, "wait", side_effect=lambda delay: stop.set()
+            ) as wait:
+                with patch.object(
+                    controller, "probe", side_effect=lambda _: queue.configuration()
+                ):
+                    controller.run()
+            wait.assert_called_once_with(3)
+            self.assertEqual(
+                journal.load()["gates"]["checkpoint"]["configuration_revision"],
+                ordinary["revision"],
+            )
+            self.assertFalse(queue.claims)
+
 
 if __name__ == "__main__":
     main()

@@ -16,6 +16,7 @@ from .api import run_response
 from .auth import runner_api_view
 from .configuration import authorize_project_access, configuration_for_run
 from .native_services import authorize, authorize_fork, lock_scope, pending_publication
+from .retained_selection import is_replay, replay_fix, retained_requirements
 from .secrets import issue_source_credential
 from .services import (
     RunConflict,
@@ -132,6 +133,11 @@ def refresh_source(request, run_id):
             authorize(run, document)
             if mode == "publication":
                 pending_publication(run, operation_id)
+            requirements = {}
+            if is_replay(run) and mode == "initial":
+                requirements["retained_requirements"] = retained_requirements(
+                    replay_fix(run).original
+                )
             return JsonResponse(
                 {
                     "source_snapshot": snapshot,
@@ -144,6 +150,7 @@ def refresh_source(request, run_id):
                     },
                     "eligible": True,
                     "reason": "",
+                    **requirements,
                 }
             )
 

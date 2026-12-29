@@ -250,7 +250,7 @@ class RunnerSettingsTests(TestCase):
     def test_settings_page_shows_runner_controls(self):
         response = self.client.get("/coding-runners/1/")
         self.assertContains(response, "Code runner")
-        self.assertContains(response, "Set a subscription’s token budget")
+        self.assertContains(response, 'id="token-budgets"')
         self.assertContains(response, 'name="runner-tasks_per_turn"')
         self.assertContains(response, 'placeholder="Disabled"')
         self.assertContains(response, "Leave blank for unlimited work while eligible.")
@@ -407,6 +407,8 @@ class CodeRunnerOrderViewTests(TestCase):
 
 
 class ConfiguredProjectMixin:
+    profile_id = 1
+
     def setUp(self):
         super().setUp()
         self.project = Project.objects.create(
@@ -436,7 +438,7 @@ class ConfiguredProjectMixin:
         from .test_support import verify_fixture_subscription
 
         verify_fixture_subscription(self.backend)
-        saved = RunnerSettings.objects.get(pk=1)
+        saved = RunnerSettings.objects.get(pk=self.profile_id)
         saved.implementation_backend = "codex"
         saved.implementation_model = "implementation-model"
         saved.implementation_credential = self.backend
@@ -608,7 +610,10 @@ class EffectiveConfigurationTests(ConfiguredProjectTestCase):
                 "backend": "claude",
                 "credential_id": other.pk,
                 "project_ids": [self.project.pk],
-                "token_budget": None,
+                "token_budget": {
+                    "weekly": {"reserve": None, "drains": []},
+                    "five_hour": {"reserve": None, "drains": []},
+                },
                 "budget_conflict": False,
                 "subscription_verified": True,
             },

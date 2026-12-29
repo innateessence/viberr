@@ -18,6 +18,7 @@
           {% include "runner_control/_subscription_gate.html" %}
           {% if reading.activity_checked_at %}<p class="field-hint">Checked <time datetime="{{ reading.activity_checked_at|date:'c' }}">{{ reading.activity_checked_at|date:"M j, H:i:s T" }}</time></p>{% endif %}
           {% include "runner_control/_weekly_drain_status.html" %}
+          {% include "runner_control/_budget_targets.html" with window_targets=reading.window_targets budget_status_note=reading.budget_status_note %}
         {% empty %}<p>Waiting for usage readings.</p>{% endfor %}
       {% endif %}
     </article>

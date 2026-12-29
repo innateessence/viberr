@@ -1,4 +1,4 @@
-"""Model-free checks for the private review and analysis launch recipe."""
+"""Model-free checks for the private reviewer launch recipes."""
 
 import json
 import os
@@ -19,6 +19,7 @@ from .private_review_task import (
     REVIEW_ISOLATION_CHECK,
     REVIEW_PROMPT,
     ROLE,
+    TRIAGE_ISOLATION_CHECK,
     private_stdin,
     private_workflow,
 )
@@ -82,6 +83,20 @@ def analysis_fixture_source():
     )
 
 
+def triage_fixture_source():
+    from viberr_runner.triage import triage_context, triage_source
+
+    return triage_source(
+        triage_context(
+            number=1,
+            title="Assess one issue",
+            body="The issue contains literal $(echo inert) and @/secrets/backend.",
+            comments=[],
+            related=[],
+        )
+    )
+
+
 def inspect(arguments, cwd):
     return subprocess.run(
         arguments,
@@ -130,6 +145,8 @@ def check_opencode(arguments, cwd):
     assert "--pure" in arguments
     config = json.loads(inspect([arguments[0], "debug", "config", "--pure"], cwd))
     assert config["permission"] == {"*": "deny"}
+    tools = config.get("tools", {})
+    assert set(tools) == {"*"} and tools["*"] is False
     assert not config.get("plugin") and not config.get("mcp")
 
 
@@ -175,6 +192,8 @@ def check_private_workflow(home, workflow, context, source, data, expected_promp
 
 
 def check_private_workflows(context):
+    from viberr_runner.triage import TRIAGE_PROMPT
+
     review_source = Path(os.environ["VIBERR_CONTEXT"]).with_name("source.tar")
     assert review_source.stat().st_uid == 0 and not review_source.stat().st_mode & 0o222
     review_data = Path("/work/review.json").read_bytes()
@@ -187,6 +206,13 @@ def check_private_workflows(context):
         key: value for key, value in context.items() if key != "private_review"
     }
     analysis_context.update(private_analysis=True, prompt=ANALYSIS_PROMPT)
+    archive = triage_fixture_source()
+    triage_source = home / "triage.tar"
+    triage_source.write_bytes(archive)
+    triage_context = {
+        key: value for key, value in context.items() if key != "private_review"
+    }
+    triage_context.update(private_triage=True, prompt=TRIAGE_PROMPT)
     return {
         REVIEW_ISOLATION_CHECK: check_private_workflow(
             home, "review", context, review_source, review_data, REVIEW_PROMPT
@@ -198,5 +224,13 @@ def check_private_workflows(context):
             analysis_source,
             analysis_data,
             ANALYSIS_PROMPT,
+        ),
+        TRIAGE_ISOLATION_CHECK: check_private_workflow(
+            home,
+            "triage",
+            triage_context,
+            triage_source,
+            unpack(archive)["triage.json"][1],
+            TRIAGE_PROMPT,
         ),
     }

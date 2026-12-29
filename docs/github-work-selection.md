@@ -83,6 +83,52 @@ be a valid branch ref, differ from the base branch, and avoid other work-item
 branches. Claim freezes branch identity; retry retains it. Fallbacks are
 `viberr/issue-N` and `viberr/manual-ID`.
 
+## Two-issue trial scope
+
+In a separately authorized trial, set `VIBERR_TRIAL_SCOPE=99:1001,1002` on the
+app service. Use the positive numeric repository ID verified by GitHub followed
+by two distinct positive GitHub issue IDs. Use the issue objects' `id` values
+and the repository object's `id` value. GitHub displays issue numbers such as
+`#1` and `#2` separately. Enter the IDs in decimal without spaces or leading
+zeros. Each ID must fit in a signed 64-bit integer. The order of the issue IDs
+is immaterial. An unset or empty setting uses ordinary selection. A malformed
+nonempty setting blocks new execution across all projects while discovery
+continues and triggers Django check `work_queue.W001`.
+
+The scope permits triage and fixes for the two issues, including independent
+review within a fix. Selection, claim and launch check the verified repository
+and issue identities. Claims pin the whole scope, so changing or clearing it
+blocks further launches and grants under the earlier scope. Read-only
+reconciliation, cancellation and recovery remain available. Discovery can still
+show other work in Queue. All ordinary project, readiness, runner, schedule,
+budget and publication requirements apply to the selected issues.
+
+For the bootstrap pair, **Readiness details** records the text that supports an
+inferred prerequisite without editing the source issue. Issue #2 waits for a
+verified merge of #1 into the configured base. It stays waiting after a private
+fix, an open PR, or closure without a merge. Formal release acceptance requires
+a literal `Depends on: #1` directive on its own line when #1 is the prerequisite.
+[Operator procedure](docker-operations.md#two-issue-trial),
+[formal evidence requirements](factory-acceptance.md#freeze-two-actual-source-tasks).
+
+## Approved documentation for issue fixes
+
+In **Projects**, open the project editor and expand **Advanced settings**.
+In **Approved documentation URLs**, enter up to six exact public HTTPS pages,
+one per line. Use the final URL with its full path. The runner uses anonymous
+requests, so choose pages that require no sign-in, credentials, query string or
+redirect. Choose uncompressed UTF-8 or ASCII plain text or HTML, up to 256 KiB
+per response and 24 KiB of extracted text per page. The runner reads static text
+without rendering PDFs or running scripts. The field is empty by default. Saving the list approves those exact
+pages for future initial GitHub issue fixes, including private fixes and fixes
+that go through the factory. Intake may request up to three entries from that
+list. If a requested page cannot be retrieved, the attempt records why it needs
+attention before implementation starts.
+
+Clear the field or remove entries and save to revoke approval. Editing the list
+invalidates its use by a run that claimed the earlier approval. Issue assessment,
+incoming PR review, analysis, manual tasks and PR follow-ups do not use the list.
+
 ## Synchronization
 
 New settings default to a 900-second (15-minute) GitHub sync interval. Upgrades
@@ -165,9 +211,14 @@ The runner's selected GitHub issue-read credential needs **Contents** and
 private review. Viberr reads the three-dot comparison between the pinned base
 and head commits, checks the changed-file and patch line counts, and verifies
 UTF-8 source text against the Git blob SHA.
-A review accepts up to eight complete text patches, with limits of 96 KiB per
-blob, 128 KiB per patch and 768 KiB for the combined input. Binary, patchless and
-incomplete changes produce a reason in History.
+A review accepts up to 32 complete text patches in groups of up to eight files,
+ordered by path. The limits are 96 KiB per blob, 128 KiB per patch and 768 KiB
+for the combined input. Binary, patchless and incomplete changes produce a
+reason in History.
+
+Viberr reviews each group independently and then combines the findings. The
+existing 11-second deadline for collecting all GitHub source still applies, so
+slow reads can prevent a review even below the file limit.
 
 The qualified reviewer receives the verified input as inert standard input with
 tool execution disabled. It uses the selected review model, which defaults to
@@ -179,7 +230,9 @@ execution slot with coding tasks. A review-only project accepts review work
 through approved managed runner claims.
 
 Viberr checks that the PR is still eligible and at the expected revision before
-launch and before accepting the report. **History** shows each attempt, including
+launching each group and before accepting the combined report. A successful
+review accounts for every group and returns up to ten findings in total.
+**History** shows each attempt, including
 findings, clean reviews, failures and cancellations. The complete report is saved
 privately against its original commits. The **Post reviews on GitHub** switch
 authorizes [eligible feedback from future claims](runner-settings.md#optional-github-review-feedback).
@@ -238,7 +291,7 @@ POST /api/v1/runner/runs/<run_id>/source/refresh/
 ```
 
 The endpoint uses the owned run's selected issue credential. Imports use the
-separate Settings credential.
+GitHub connection selected in Settings.
 New native issue attempts require `mode`. Use `initial` before the first native
 intent. The server re-reads the issue and bounded paginated comments, checks
 source policy and ownership, and returns `source_snapshot`. The first successful

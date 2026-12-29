@@ -15,6 +15,7 @@ from viberr_runner.gates import schedule
 from viberr_runner.native_contract import digest
 from work_queue.models import QueueItem
 from work_queue.services import analysis_wait_reason
+from work_queue.trial_scope import trial_claim_allowed
 
 from .analysis_authority import authorize_analysis_configuration
 from .api import run_response
@@ -206,6 +207,10 @@ def _filing(runner, run_id, claim, data, request_secrets):
         prior is None
         or prior.payload["actor_id"] != data["actor_id"]
         or prior.payload["digest"] != data["digest"]
+    ):
+        return _done()
+    if (prior is None or action == "confirm") and not trial_claim_allowed(
+        run.item, snapshot.get("trial_scope")
     ):
         return _done()
 

@@ -31,6 +31,7 @@ ROLE_LABELS = {
     "build": "Build",
     "checks": "Trusted checks",
     "routing": "Review routing",
+    "visual": "Visual evidence",
     "decision": "Readiness decision",
 }
 
@@ -79,18 +80,15 @@ def prepare_factory_runs(runs):
     latest = FactoryArtifact.objects.filter(
         run_id=OuterRef("run_id"), role=OuterRef("role")
     ).order_by("-sequence")
-    route_scope = Q(pk__in=[])
-    for run in runs:
-        context_ids = references([run], "context_reference")
-        if context_ids:
-            route_scope |= Q(run_id=run.pk, context_id=context_ids[0])
     routes = FactoryArtifact.objects.filter(
-        route_scope,
+        run_id__in=identities,
         role="routing",
         round__range=(1, 100),
     )
-    selected = Q(pk__in=Subquery(latest.values("pk")[:1])) | Q(
-        pk__in=Subquery(routes.values("pk"))
+    selected = (
+        Q(pk__in=Subquery(latest.values("pk")[:1]))
+        | Q(pk__in=Subquery(routes.values("pk")))
+        | Q(role="intake", round__range=(1, 100))
     )
     entries = FactoryArtifact.objects.filter(
         selected,
@@ -106,6 +104,8 @@ def prepare_factory_runs(runs):
     attestation = RunEvidence.objects.filter(
         run_id=OuterRef("run_id"),
         kind="native_workspace",
+        payload__context_id=OuterRef("document__context_id"),
+        payload__context_digest=OuterRef("document__context_digest"),
         payload__source_digest=OuterRef("document__source_digest"),
         payload__workspace__tree_sha=OuterRef("document__tree_sha"),
         payload__workspace__base_revision=OuterRef("document__base_sha"),
@@ -140,6 +140,7 @@ def prepare_factory_runs(runs):
     ).order_by("pk")
     publication = defaultdict(dict)
     evidence = defaultdict(list)
+    latest_automatic = defaultdict(dict)
     for entry in selected_observations:
         payload = entry.payload if isinstance(entry.payload, dict) else {}
         if entry.kind in {"publication_observation", "verified_delivery"}:
@@ -147,6 +148,7 @@ def prepare_factory_runs(runs):
         if entry.kind in {"native_workspace"}:
             publication[entry.run_id]["candidate"] = payload
         if entry.kind in {"native_workspace", "native_validation"}:
+            latest_automatic[entry.run_id][entry.kind] = payload
             evidence[entry.run_id].append(
                 {
                     "operation_id": str(entry.operation_id),
@@ -168,6 +170,7 @@ def prepare_factory_runs(runs):
     }
     for run in runs:
         run._factory_documents = grouped[run.pk]
+        run._automatic_evidence = latest_automatic[run.pk]
         run._publication_observation = publication[run.pk]
         context = contexts.get(run.context_reference)
         plan = plans.get(run.plan_reference)

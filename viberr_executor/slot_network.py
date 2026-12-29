@@ -4,6 +4,8 @@ import ipaddress
 import socket
 import subprocess
 
+from .worker import JOB_UIDS
+
 
 CHAIN = "VIBERR_TASK"
 
@@ -20,7 +22,7 @@ def address(host):
 
 def configure(destinations, *, blocked_ports="8791,9001", task_uids=(1000,)):
     if not task_uids or any(
-        type(uid) is not int or uid not in {1000, 10003} for uid in task_uids
+        type(uid) is not int or uid not in (*JOB_UIDS, 10003) for uid in task_uids
     ):
         raise ValueError("Register task and candidate-service UIDs explicitly.")
     for executable in ("iptables", "ip6tables"):

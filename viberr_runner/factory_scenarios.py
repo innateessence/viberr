@@ -9,6 +9,12 @@ import time
 
 from .bootstrap_files import private_json
 from .factory_contract import repair_limit
+from .factory_visual import (
+    expected_visual_inputs,
+    native_reference,
+    require_supported_visuals,
+    require_visual_record,
+)
 from .native_contract import (
     canonical,
     digest,
@@ -217,6 +223,7 @@ def authenticate_manifest(worker, manifest, receipt):
         "Scenario manifest result differs from protected termination.",
     )
     verify_operation_manifest(worker, manifest, status=status)
+    return status
 
 
 def validate_validation_binding(intent, validation, receipts, *, worker=None):
@@ -259,6 +266,8 @@ class History:
         from .factory_acceptance import factory_artifacts, immutable_document
 
         self.pin, self.worker, self.scenario = pin, worker, scenario
+        self.queue = queue
+        self.plans = {}
         self.run_id = identifier(pin.get("run_id"))
         response = queue.reconcile(self.run_id)
         self.run, self.item = response["run"], response["item"]
@@ -480,7 +489,18 @@ class History:
                 "Successful scenario validation exceeded the frozen overall deadline.",
             )
 
+    def specification_plan(self, plan_id):
+        from .factory_acceptance import immutable_document
+
+        if plan_id not in self.plans:
+            self.plans[plan_id] = immutable_document(
+                self.queue, self.run_id, "plans", plan_id
+            )
+        return self.plans[plan_id]
+
     def execution(self, document):
+        from .factory_acceptance import observed_review_stages, observed_stage_binding
+
         execution = document["execution"]
         intent = self.intents.get(execution["intent_id"])
         results = [
@@ -509,6 +529,17 @@ class History:
         expected.update(
             {key: execution[key] for key in ("input_digest", "prompt_digest")}
         )
+        stages = observed_review_stages(
+            document,
+            self.artifacts,
+            self.entries,
+            self.run["configuration_snapshot"],
+            self.specification_plan,
+        )
+        if stages:
+            expected["review_stage"] = stages[-1]["intent"]["data"]["factory"][
+                "review_stage"
+            ]
         require(
             intent["context_id"] == document["context_id"]
             and intent["context_digest"] == document["context_digest"]
@@ -539,9 +570,13 @@ class History:
         allowance = finite(
             self.run["configuration_snapshot"]["global"]["task_timeout_seconds"]
         )
+        task_deadline = timestamp(self.run["created_at"]).timestamp() + allowance
+        for stage in stages[:-1]:
+            observed_stage_binding(
+                stage, session, self.context["document"], self.scenario, task_deadline
+            )
         require(
-            receipt["ended_at"]
-            <= timestamp(self.run["created_at"]).timestamp() + allowance,
+            receipt["ended_at"] <= task_deadline,
             "Successful scenario role exceeded the frozen overall deadline.",
         )
         require(
@@ -590,15 +625,31 @@ class History:
             )
 
     def accounting(self):
-        agents = [
-            intent for intent in self.intents.values() if intent["kind"] == "agent"
-        ]
+        from .factory_acceptance import verify_stage_transcript
+        from .factory_coverage import require_unique_provider_sessions
+
+        agents = {
+            key: intent
+            for key, intent in self.intents.items()
+            if intent["kind"] == "agent"
+        }
+        results = {}
+        for entry in self.facts.get("native_agent", []):
+            result = entry["data"]
+            results.setdefault(result["intent_id"], []).append(result)
+        if (
+            self.run["configuration_snapshot"].get("factory_review_coverage_version")
+            == 1
+        ):
+            require_unique_provider_sessions(
+                result for group in results.values() for result in group
+            )
         elapsed = 0.0
         controls = self.run["configuration_snapshot"]["global"]
         overall = timestamp(self.run["created_at"]).timestamp() + finite(
             controls["task_timeout_seconds"]
         )
-        for intent in agents:
+        for intent_id, intent in agents.items():
             session = intent["data"]["session"]
             operation = session["manifest"]["operation_id"]
             require(
@@ -606,6 +657,14 @@ class History:
                 "Scenario dispatch extended the frozen overall deadline.",
             )
             role = intent["data"].get("factory", {}).get("role")
+            visual = self.rounds.get(intent["attempt"] + 1, {}).get("visual")
+            require(
+                session["manifest"].get("visual_inputs_digest")
+                == expected_visual_inputs(
+                    role, visual["document"]["payload"] if visual else None
+                ),
+                "Scenario visual reviewer did not receive the exact required capture inputs.",
+            )
             expected_account = {**self.context["document"]["account"]}
             if role:
                 expected_account["model"] = self.run["configuration_snapshot"][
@@ -624,7 +683,17 @@ class History:
                 receipt is not None,
                 "Original scenario operation termination remains unknown.",
             )
-            authenticate_manifest(self.worker, session["manifest"], receipt)
+            status = authenticate_manifest(self.worker, session["manifest"], receipt)
+            recorded = results.get(intent_id, [])
+            if intent["data"].get("factory", {}).get("review_stage") is not None or any(
+                "review_report" in result for result in recorded
+            ):
+                require(
+                    len(recorded) <= 1,
+                    "Review stage has conflicting native results.",
+                )
+                if recorded:
+                    verify_stage_transcript(self.worker, status, intent, recorded[0])
             require(
                 receipt["execution_identity"] == session["execution_identity"],
                 "Scenario worker identity changed.",
@@ -681,7 +750,11 @@ class History:
             all(checks["document"][key] == build["document"][key] for key in BINDING),
             "Failed checks inspected another candidate.",
         )
-        reference = checks["document"]["payload"]["validation_id"]
+        reference = checks["document"]["payload"].get("validation_id")
+        need(
+            reference is not None,
+            "Scenario repair lacks an actual worker validation result.",
+        )
         validations = [
             entry
             for entry in self.facts.get("native_validation", [])
@@ -755,13 +828,53 @@ class History:
             )
         except DeliveryError as error:
             raise ValueError(str(error)) from None
-        required = roles["routing"]["document"]["payload"]["required_reviewers"]
+        routing = roles["routing"]["document"]["payload"]
+        required = routing["required_reviewers"]
         require(
             validation["state"] == "passed",
             "Review repair requires passing protected checks.",
         )
+        visual_requirements = require_supported_visuals(routing)
+        visual_required = visual_requirements and "visual_requirements" in routing
+        if visual_required:
+            need(
+                "visual" in roles, "Scenario review repair lacks required visual proof."
+            )
         need(set(required) <= set(roles), "Scenario lacks completed required reviews.")
         reviews = [roles[role] for role in required]
+        if visual_required:
+            from .factory_acceptance import authenticate_browser_capture
+
+            visual = roles["visual"]
+            current = visual["document"]
+            require(
+                all(current[key] == document[key] for key in BINDING)
+                and checks["sequence"]
+                < roles["routing"]["sequence"]
+                < visual["sequence"]
+                and all(visual["sequence"] < review["sequence"] for review in reviews),
+                "Scenario visual evidence differs from the candidate or review dispatch order.",
+            )
+            proof = current["payload"]
+            require_visual_record(routing, proof, document)
+            if "native" in proof:
+                require(
+                    proof["native"]
+                    == native_reference(validation, document, client=self.worker),
+                    "Scenario native render differs from the proof used during review.",
+                )
+            if "web" in proof:
+                web = proof["web"]
+                receipt = receipt_summary(
+                    self.worker.status(web["worker_binding"]["operation_id"])
+                )
+                authenticate_browser_capture(
+                    self.worker,
+                    receipt,
+                    web["source_binding"],
+                    web["worker_binding"],
+                    saved=web,
+                )
         for review in reviews:
             require(
                 all(review["document"][key] == document[key] for key in BINDING),
@@ -1210,6 +1323,8 @@ def verify_case(name, history, *, queue, github, records, operation_id):
             history.run["configuration_snapshot"]["effective"]["factory"],
             intake,
             source["factory_paths"],
+            visual_paths=source.get("factory_visual_paths"),
+            legacy="factory_visual_paths" not in source,
         )
         require(
             not routing["protected_paths"],

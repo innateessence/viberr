@@ -5,17 +5,16 @@ from pathlib import Path
 import sys
 import unittest
 
-WORK = Path("/work")
-
 
 def suite(kind: str) -> unittest.TestSuite:
+    work = Path.cwd()
     loader = unittest.TestLoader()
     if kind == "runner":
-        return loader.discover(str(WORK / "viberr_runner"), top_level_dir=str(WORK))
+        return loader.discover(str(work / "viberr_runner"), top_level_dir=str(work))
     if kind != "git-acceptance":
         raise RuntimeError("Choose a fixed runtime validation suite.")
     result = unittest.TestSuite()
-    for path in sorted((WORK / "viberr_runner" / "acceptance").glob("test_*.py")):
+    for path in sorted((work / "viberr_runner" / "acceptance").glob("test_*.py")):
         result.addTests(
             loader.loadTestsFromName("viberr_runner.acceptance." + path.stem)
         )
@@ -34,7 +33,7 @@ def main():
     }:
         raise RuntimeError("Choose a fixed application validation check.")
     check = sys.argv[1]
-    os.chdir(WORK)
+    work = Path.cwd()
     os.umask(0o022)
     dependencies = Path("/opt/candidate/venv/lib/python3.12/site-packages")
     site = (
@@ -43,8 +42,8 @@ def main():
         else Path("/opt/application-python/lib/python3.12/site-packages")
     )
     sys.path.insert(0, str(site))
-    sys.path.insert(0, str(WORK))
-    os.environ["PYTHONPATH"] = os.pathsep.join((str(site), str(WORK)))
+    sys.path.insert(0, str(work))
+    os.environ["PYTHONPATH"] = os.pathsep.join((str(site), str(work)))
     if check in {"migrations", "system", "django"}:
         from django.core.management import execute_from_command_line
         from django.test import LiveServerTestCase

@@ -27,9 +27,9 @@ from .deletion import delete_credential
 from .models import Run
 from .native_services import authorize, selected_account
 from .services import RunConflict
-from .settings_models import ProjectRunnerSettings, TokenBudget
+from .settings_models import ProjectRunnerSettings
 from .test_analysis_control import AnalysisFixture
-from .test_support import approve_test_project, claim_hints
+from .test_support import approve_test_project, claim_hints, set_test_token_budgets
 
 
 class TaskModelRoutingTests(AnalysisFixture, TestCase):
@@ -465,10 +465,9 @@ class MixedTaskModelRoutingTests(AnalysisFixture, TestCase):
 
     def test_required_reviewer_drain_and_preflight_revision_follow_exact_item(self):
         _, fix = self.required_fix()
-        self.login.token_budget = TokenBudget.objects.create(
-            name="Review drains", drain_at_hours=24, drain_remaining_percent=5
+        set_test_token_budgets(
+            self.settings, drains=[("five_hour", 90, 5)], five_hour=15
         )
-        self.login.save(update_fields=["token_budget"])
         page = self.candidates()
         rows = {row["workflow"]: row for row in page["items"]}
         self.assertEqual(rows["native"]["drain_profile_ids"], [self.settings.pk])
@@ -614,10 +613,7 @@ class MixedTaskModelRoutingTests(AnalysisFixture, TestCase):
 
     def test_controller_skips_reserved_review_and_claims_with_ollama_only(self):
         ollama = self.configure_mixed()
-        self.login.token_budget = TokenBudget.objects.create(
-            name="Review fixture reserve"
-        )
-        self.login.save(update_fields=["token_budget"])
+        set_test_token_budgets(self.settings)
         review = QueueItem.objects.get(
             project=self.project, source=QueueItem.Source.PULL
         )

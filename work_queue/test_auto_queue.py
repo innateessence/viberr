@@ -20,6 +20,7 @@ from runner_control.test_support import (
 
 from .models import QueueItem
 from .services import claim_item, claim_next, enqueue_item, import_issue
+from .test_fixtures import assess_issue
 from .test_selection import source_issue
 
 
@@ -47,6 +48,8 @@ class UnifiedQueueTests(TestCase):
             project=self.project,
             **source_issue(7, title="Imported issue", body="<script>context</script>"),
         )
+        self.imported.refresh_from_db()
+        assess_issue(self.imported)
         self.manual = enqueue_item(project=self.project, title="Manual work")
 
     def claim(self, data):
@@ -85,7 +88,7 @@ class UnifiedQueueTests(TestCase):
         def assert_wait(reason):
             queue = self.client.get(reverse("index"), {"status": "queued"})
             self.assertContains(queue, "0 eligible · 2 queued total")
-            self.assertContains(queue, reason, count=2)
+            self.assertContains(queue, reason, count=1)
             self.assertNotContains(queue, "Runner wait ·")
             dashboard = self.client.get(reverse("home"))
             self.assertEqual(dashboard.context["queued"], 2)
@@ -181,6 +184,7 @@ class UnifiedQueueTests(TestCase):
         import_issue(
             project=self.project, **source_issue(8, title="Later issue", body="")
         )
+        assess_issue(self.project.items.get(issue_number=8))
         self.assertEqual(claim_next().pk, self.manual.pk)
         self.assertEqual(claim_next().issue_number, 8)
 

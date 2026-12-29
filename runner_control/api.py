@@ -5,28 +5,38 @@ from django.http import JsonResponse
 from django.views.decorators.debug import sensitive_variables
 
 from viberr_app.api import read_body, string_field
+from viberr_runner import native_contract
 from viberr_runner.private_fix import KIND as PRIVATE_FIX
+from viberr_runner.reference_docs import withheld_catalog_snapshot
 from work_queue.api import item_data
 from work_queue.github import GitHubAPIError
 
 from .analysis_authority import AnalysisPaused
 from .auth import runner_api_view
+from .configuration import without_documentation_catalog
 from .models import Run
+from .plan_presentation import WorkspaceRedaction
+from .retention import PRESERVED_EVIDENCE
 from .services import (
     MAX_EVIDENCE_BYTES,
+    TRIAGE_EVIDENCE,
     RunConflict,
     RunNotFound,
     claim_run,
     finish_run,
+    is_triage_run,
     owned_run,
     record_evidence,
     recover_claim,
     redact_payload,
     uuid_field,
 )
+from .triage_authority import TriagePaused, TriageSourceSuperseded
+
+PROTOCOL_EVIDENCE_KINDS = PRESERVED_EVIDENCE | TRIAGE_EVIDENCE
 
 
-def evidence_data(evidence):
+def evidence_data(evidence, *, redaction=None):
     payload = evidence.payload
     if evidence.kind == PRIVATE_FIX:
         from viberr_runner.private_fix import BINDING_FIELDS
@@ -36,19 +46,39 @@ def evidence_data(evidence):
             for key in BINDING_FIELDS | {"diff_status"}
             if key in payload
         }
+    if evidence.kind == "triage_input":
+        payload = {key: payload[key] for key in ("source_digest", "role_profile")}
+    kind, safe = (redaction or WorkspaceRedaction()).redact_documentation_echoes(
+        evidence.run, [evidence.kind, payload]
+    )
+    data = (
+        {"data": None, "withheld_digest": native_contract.digest(evidence.payload)}
+        if safe != payload
+        else {"data": payload}
+    )
     return {
         "id": evidence.pk,
         "operation_id": str(evidence.operation_id),
-        "kind": evidence.kind,
-        "data": payload,
+        "kind": evidence.kind if evidence.kind in PROTOCOL_EVIDENCE_KINDS else kind,
+        **data,
         "created_at": evidence.created_at.isoformat(),
     }
 
 
-def run_data(run):
+def run_data(run, *, include_documentation, redaction):
     evidence = list(run.evidence.order_by("-pk")[:10])
     evidence_count = run.evidence.count()
-    return {
+    snapshot = run.configuration_snapshot
+    catalog_state = {}
+    if redaction.documentation_echo_pattern(run):
+        if include_documentation:
+            catalog_state["documentation_catalog_withheld"] = native_contract.digest(
+                snapshot
+            )
+        snapshot = withheld_catalog_snapshot(snapshot)
+    if not include_documentation:
+        snapshot = without_documentation_catalog(snapshot)
+    data = {
         "id": str(run.pk),
         "runner_id": run.runner_id,
         "item_id": run.item_id,
@@ -56,7 +86,8 @@ def run_data(run):
         "stage": run.stage,
         "wait_reason": run.wait_reason,
         "configuration_revision": run.configuration_revision,
-        "configuration_snapshot": run.configuration_snapshot,
+        "configuration_snapshot": snapshot,
+        **catalog_state,
         "source_snapshot": run.source_snapshot,
         "native_status": run.native_status,
         "heartbeat_at": run.heartbeat_at.isoformat() if run.heartbeat_at else None,
@@ -84,19 +115,70 @@ def run_data(run):
             else None
         ),
         "cancellation_reason": run.cancellation_reason,
-        "evidence": [evidence_data(entry) for entry in reversed(evidence)],
+        "evidence": [
+            evidence_data(entry, redaction=redaction) for entry in reversed(evidence)
+        ],
         "evidence_count": evidence_count,
         "evidence_has_more": evidence_count > len(evidence),
     }
+    for field in (
+        "wait_reason",
+        "error_summary",
+        "native_status",
+        "cancellation_reason",
+        "source_snapshot",
+        "result_url",
+    ):
+        data[field] = redaction.redact_documentation_echoes(run, data[field])
+    if data["result_url"] != run.result_url:
+        data["result_url"] = ""
+    return data
 
 
-def response_data(run, *, include_claim=False):
+def response_data(run, *, include_claim=False, include_documentation=True):
+    redaction = WorkspaceRedaction()
     item = None
     if run.item is not None:
         item = item_data(run.item, include_claim=include_claim)
         item["repository_url"] = run.item.repository_url
         item["base_branch"] = run.item.base_branch
-    return {"run": run_data(run), "item": item}
+        if is_triage_run(run):
+            item.update(
+                title=f"Issue #{run.item.issue_number}",
+                instructions="",
+                issue_labels=[],
+                error_summary="",
+            )
+            if include_claim:
+                item["source_snapshot"] = run.source_snapshot
+        original_result_url = item["result_url"]
+        for field in (
+            "title",
+            "instructions",
+            "error_summary",
+            "branch_name",
+            "repository_url",
+            "base_branch",
+            "issue_labels",
+            "issue_repository",
+            "result_url",
+            "source_snapshot",
+            "waiting_reason",
+        ):
+            if field in item:
+                item[field] = redaction.redact_documentation_echoes(run, item[field])
+        for field in ("name", "repository_url", "base_branch"):
+            item["project"][field] = redaction.redact_documentation_echoes(
+                run, item["project"][field]
+            )
+        if item["result_url"] != original_result_url:
+            item["result_url"] = ""
+    return {
+        "run": run_data(
+            run, include_documentation=include_documentation, redaction=redaction
+        ),
+        "item": item,
+    }
 
 
 def run_response(
@@ -106,7 +188,7 @@ def run_response(
         return operation()
     except RunNotFound:
         return JsonResponse({"error": "Run not found."}, status=404)
-    except AnalysisPaused as exc:
+    except (AnalysisPaused, TriagePaused, TriageSourceSuperseded) as exc:
         return JsonResponse({"error": str(exc), "code": exc.code}, status=503)
     except RunConflict as exc:
         return JsonResponse({"error": str(exc)}, status=409)
@@ -185,7 +267,7 @@ def active(request):
     ).first()
     if run is None:
         return JsonResponse({"run": None, "item": None})
-    return JsonResponse(response_data(run))
+    return JsonResponse(response_data(run, include_documentation=False))
 
 
 @runner_api_view("GET")
@@ -218,9 +300,12 @@ def evidence(request, run_id):
         page = list(entries.order_by("pk")[:11])
         has_more = len(page) > 10
         page = page[:10]
+        redaction = WorkspaceRedaction()
         return JsonResponse(
             {
-                "evidence": [evidence_data(entry) for entry in page],
+                "evidence": [
+                    evidence_data(entry, redaction=redaction) for entry in page
+                ],
                 "has_more": has_more,
                 "next_after": page[-1].pk if has_more else None,
             }
@@ -241,13 +326,53 @@ def recover(request, run_id):
 
 
 @sensitive_variables()
-def bounded_data(request, fields):
-    if len(request.body) > MAX_EVIDENCE_BYTES:
+def validate_large_termination_body(body, data):
+    from .native_services import checked
+
+    if data.get("kind") != "native_termination":
         raise ValidationError({"body": f"Use at most {MAX_EVIDENCE_BYTES} bytes."})
+    payload = data.get("data")
+    checked(native_contract.validate_native_artifact)("native_termination", payload)
+    core = {**data, "data": {**payload, "local_processes": []}}
+    # Matching the serialized request lets us charge exact wire bytes to each
+    # part without letting whitespace or duplicate keys use the list allowance.
+    for separators in ((", ", ": "), (",", ":")):
+        if body != json.dumps(data, separators=separators).encode():
+            continue
+        core_size = len(json.dumps(core, separators=separators).encode())
+        list_size = len(body) - core_size + 2
+        if (
+            core_size <= MAX_EVIDENCE_BYTES
+            and list_size <= native_contract.MAX_TERMINATION_LOCAL_LIST_BYTES
+        ):
+            return
+        raise ValidationError({"body": "Termination evidence exceeds its byte limit."})
+    raise ValidationError(
+        {"body": "Use standard or compact JSON for large termination evidence."}
+    )
+
+
+@sensitive_variables()
+def bounded_data(request, fields, *, termination_artifact=False):
+    limit = MAX_EVIDENCE_BYTES
+    if termination_artifact:
+        limit += native_contract.MAX_TERMINATION_LOCAL_LIST_BYTES
+        try:
+            declared_size = int(request.META.get("CONTENT_LENGTH") or 0)
+        except (TypeError, ValueError):
+            raise ValidationError({"body": "Send a valid Content-Length."}) from None
+        if declared_size > limit:
+            raise ValidationError({"body": f"Use at most {limit} bytes."})
+    body = request.body
+    if len(body) > limit:
+        raise ValidationError({"body": f"Use at most {limit} bytes."})
     try:
         data = read_body(request, fields)
     except RecursionError:
         raise ValidationError({"body": "Reduce JSON nesting."}) from None
+    extended = len(body) > MAX_EVIDENCE_BYTES
+    if extended:
+        validate_large_termination_body(body, data)
     payload = data.get("data", {})
     if not isinstance(payload, dict):
         raise ValidationError({"data": "Send a JSON object."})
@@ -278,7 +403,21 @@ def bounded_data(request, fields):
             raise ValidationError(
                 {field: f"Send a {label} report object free of runner credentials."}
             )
+    if "triage_report" in data:
+        report = data["triage_report"]
+        try:
+            safe = (
+                isinstance(report, dict) and redact_payload(report, secrets) == report
+            )
+        except ValidationError:
+            safe = False
+        if not safe:
+            data["triage_report"] = {}
     data = redact_payload(data, secrets)
+    if extended and data.get("kind") != "native_termination":
+        raise ValidationError(
+            {"body": "Large evidence requires a native termination artifact."}
+        )
     data["claim_token"] = token
     return data
 
@@ -314,7 +453,11 @@ def progress(request, run_id):
 @runner_api_view("POST")
 @sensitive_variables()
 def artifact(request, run_id):
-    data = bounded_data(request, ["operation_id", "claim_token", "kind", "data"])
+    data = bounded_data(
+        request,
+        ["operation_id", "claim_token", "kind", "data"],
+        termination_artifact=True,
+    )
     kind = string_field(data, "kind", max_length=80)
     if not kind or kind == "progress":
         raise ValidationError(
@@ -357,6 +500,7 @@ def finish(request, run_id):
             "outcome",
             "review_report",
             "analysis_report",
+            "triage_report",
         ],
     )
     token = uuid_field(data, "claim_token")
@@ -367,6 +511,7 @@ def finish(request, run_id):
         "outcome": string_field(data, "outcome", max_length=20),
         "review_report": data.get("review_report"),
         "analysis_report": data.get("analysis_report"),
+        "triage_report": data.get("triage_report"),
     }
 
     @sensitive_variables()
@@ -379,5 +524,9 @@ def finish(request, run_id):
     if "analysis_report" in data:
         return run_response(
             operation, github_error="Fresh GitHub analysis source is unavailable."
+        )
+    if "triage_report" in data:
+        return run_response(
+            operation, github_error="Fresh GitHub issue context is unavailable."
         )
     return run_response(operation)

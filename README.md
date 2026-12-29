@@ -63,18 +63,25 @@ See [installation details](docs/docker-operations.md#fresh-installation).
   the results and **Findings** shows current review and analysis findings.
 - **Contribute** adds separate switches to open and maintain Viberr PRs, post
   PR reviews and file verified issues. Each switch defaults off and each action
-  requires approved publication access. Use a separate GitHub connection for
-  publication.
+  requires publication approval for that project. You can select one saved
+  GitHub connection for discovery, source reads and publication.
 
 To prepare for processing, add a provider in **Connections** and grant its
 required access under **Manage → Runner preflight**. Configure a profile's
 GitHub read credential and **Task models** in **Code Runners**, then confirm
 the allowed runners in **Projects**. One profile can use different
 accounts and models for fixes, reviews and analysis. Use **Schedules** to
-choose processing hours and **Token Budgets** to set subscription reserves
-and an optional lower weekly reserve before reset. Fixes require supported
+choose processing hours and **Token Budgets** to create subscription reserves
+and drain stages for weekly and five-hour windows. Assign these in **Code Runners**.
+Fixes require supported
 checks. Analysis requires **Python 3.12 unittest**.
-[Code runner setup](docs/runner-settings.md#models-and-schedules).
+Eligible GitHub issues need a private assessment before they can enter fix intake.
+Open **Readiness details** in Queue to see saved reasons, prerequisite links,
+and private questions. Reset stale issues for another assessment or use Ignore
+to exclude them locally. An upgrade preserves active and completed work.
+[Code runner setup](docs/runner-settings.md#models-and-schedules),
+[issue assessment](docs/runner-settings.md#issue-assessment),
+[Queue readiness](docs/docker-operations.md#queue-readiness).
 
 **Keep processing disabled until the current worker boot and the selected
 provider, account and model pass acceptance.** Check **Activity** and **Health**
@@ -82,6 +89,24 @@ for runner holds, **Queue** for discovery errors and **History** for attempt
 outcomes. [Troubleshooting](docs/docker-operations.md#troubleshooting),
 [worker qualification](docs/docker-operations.md#qualification-and-readiness),
 [release acceptance](docs/plan.md#release-acceptance).
+
+## Rehearse a two-issue trial
+
+Run the bootstrap rehearsal against a disposable four-container stack with a
+controlled GitHub API and synthetic provider responses.
+
+```sh
+bash deploy/docker/checks.sh trial-rehearsal
+```
+
+The fixture starts with only `PLAN.md`. It exercises issue discovery, scoped
+triage, Automatic checks, review, publication recovery and a simulated human
+merge before the second issue can start. The report and Queue and History
+screenshots are fixture evidence. Formal release acceptance uses an eligible
+pair with trusted CI already on the base and an explicit dependency directive.
+Applying the scope to a real project requires separate authorization.
+[Rehearsal and operator procedure](docs/docker-operations.md#two-issue-trial),
+[formal release acceptance](docs/factory-acceptance.md#freeze-two-actual-source-tasks).
 
 ## Operate and develop
 

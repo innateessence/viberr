@@ -37,7 +37,9 @@ def load_validation_profile(path: Path | None = None):
         return ValidationProfile.parse(json.loads(stream.read()))
 
 
-def validation_diagnostics(policy, client=None, profile=None, *, capabilities=None):
+def validation_diagnostics(
+    policy, client=None, profile=None, *, capabilities=None, supervised_operation=None
+):
     try:
         from viberr_executor.client import Client, ExecutorUnavailable
         from viberr_executor.contracts import Rejected
@@ -50,7 +52,11 @@ def validation_diagnostics(policy, client=None, profile=None, *, capabilities=No
         )
         installed_profile = profile or load_validation_profile()
         profile = installed_profile.for_recipe(selected.validation_profile)
-        observed = capabilities or (client or Client.from_environment()).capabilities()
+        observed = (
+            capabilities
+            if capabilities is not None
+            else (client or Client.from_environment()).capabilities()
+        )
         if (
             observed.get("schema_version") != 1
             or observed.get("protocol_version") != SLOT_PROTOCOL_VERSION
@@ -60,15 +66,28 @@ def validation_diagnostics(policy, client=None, profile=None, *, capabilities=No
             raise Rejected(
                 "The installed executor validation protocol or qualification version is unsupported."
             )
-        if (
-            observed.get("qualified") is not True
-            or observed.get("accepting_work") is not True
-        ):
+        supervising = (
+            supervised_operation is not None
+            and observed.get("active_operation_id") == supervised_operation
+            and observed.get("accepting_work") is False
+            and observed.get("fenced") is False
+        )
+        admitting = (
+            observed.get("accepting_work") is True
+            and observed.get("active_operation_id") is None
+            and observed.get("fenced", False) is False
+        )
+        if observed.get("qualified") is not True or not (admitting or supervising):
             raise Rejected("Executor qualification or capacity blocks validation.")
         installed = {
             entry["profile_id"]: entry for entry in observed.get("profiles", [])
         }
-        for fixed in profile.executor_profiles():
+        fixed_profiles = profile.executor_profiles()
+        if profile.is_automatic:
+            from .native_automatic import authorize_automatic_profiles
+
+            authorize_automatic_profiles(selected, fixed_profiles)
+        for fixed in fixed_profiles:
             actual = installed.get(fixed.profile_id)
             if not actual or actual.get("profile_digest") != fixed.digest:
                 raise Rejected(
@@ -76,7 +95,11 @@ def validation_diagnostics(policy, client=None, profile=None, *, capabilities=No
                 )
         return {
             "ready": True,
-            "reason": "All required offline validation commands are installed and qualified.",
+            "reason": (
+                "The required Automatic setup and offline verification profiles are qualified."
+                if profile.is_automatic
+                else "All required offline validation commands are installed and qualified."
+            ),
             "profile": profile.data(),
             "profile_digest": profile.digest,
         }
@@ -105,7 +128,9 @@ class CandidateSource:
         return hashlib.sha256(self.archive).hexdigest()
 
     @classmethod
-    def from_git(cls, checkout: Path, commit_sha: str) -> "CandidateSource":
+    def from_git(
+        cls, checkout: Path, commit_sha: str, *, deadline: float | None = None
+    ) -> "CandidateSource":
         from viberr_executor.artifacts import pack
         from viberr_executor.contracts import MAX_ARCHIVE, MAX_FILES, Rejected
 
@@ -113,6 +138,13 @@ class CandidateSource:
             raise Rejected("Select an exact candidate commit SHA.")
 
         def git(*arguments: str) -> bytes:
+            expires = (
+                min(time.monotonic() + 60, deadline)
+                if deadline is not None
+                else time.monotonic() + 60
+            )
+            if time.monotonic() >= expires:
+                raise Rejected("Exact candidate Git read exceeded its deadline.")
             environment = {
                 **{
                     key: value
@@ -145,10 +177,9 @@ class CandidateSource:
             try:
                 assert process.stdout is not None
                 selector.register(process.stdout, selectors.EVENT_READ)
-                deadline = time.monotonic() + 60
                 content = bytearray()
                 while selector.get_map():
-                    remaining = deadline - time.monotonic()
+                    remaining = expires - time.monotonic()
                     if remaining <= 0:
                         raise Rejected(
                             "Exact candidate Git read exceeded its deadline."
@@ -163,9 +194,13 @@ class CandidateSource:
                             raise Rejected(
                                 "Git source metadata exceeds its byte limit."
                             )
-                if process.wait(timeout=max(0.1, deadline - time.monotonic())):
+                if process.wait(timeout=max(0.1, expires - time.monotonic())):
                     raise Rejected("The exact candidate Git object is unavailable.")
                 return bytes(content)
+            except subprocess.TimeoutExpired:
+                raise Rejected(
+                    "Exact candidate Git read exceeded its deadline."
+                ) from None
             finally:
                 selector.close()
                 if process.poll() is None:
@@ -211,6 +246,16 @@ def candidate_dependency_digest(source: CandidateSource, profile) -> str:
     return digest(requirements[1])
 
 
+def automatic_validation_purpose(value):
+    from viberr_executor.contracts import Rejected
+
+    if value not in ("builder", "independent"):
+        raise Rejected(
+            "Automatic validation must declare its builder or independent purpose."
+        )
+    return value
+
+
 class ValidationRunner:
     def __init__(self, client):
         self.client = client
@@ -225,6 +270,10 @@ class ValidationRunner:
         profile,
         policy: ExecutionPolicy,
         deadline: str,
+        automatic_plan=None,
+        automatic_baseline=None,
+        purpose=None,
+        build_outputs=None,
     ) -> dict:
         from viberr_executor.contracts import Limits, Rejected, identifier
 
@@ -241,6 +290,45 @@ class ValidationRunner:
         registered = {value["profile_id"]: value for value in capabilities["profiles"]}
         if not capabilities["accepting_work"]:
             raise Rejected("Runtime qualification or capacity blocks validation.")
+        session = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "attempt_id": attempt_id,
+            "profile": profile.data(),
+            "profile_digest": profile.digest,
+            "tree_sha": source.tree_sha,
+            "source_digest": source.digest,
+            "operations": [],
+        }
+        if profile.is_automatic:
+            from .native_automatic import prepare_automatic
+
+            session["purpose"] = automatic_validation_purpose(purpose)
+            if build_outputs:
+                from .build_outputs import selected_build_outputs
+
+                selection = selected_build_outputs(build_outputs, purpose)
+                if selection:
+                    session["build_outputs"] = list(selection)
+            return prepare_automatic(
+                self.client,
+                session,
+                source,
+                profile,
+                automatic_plan,
+                automatic_baseline,
+                capabilities,
+                deadline,
+            )
+        if (
+            automatic_plan is not None
+            or automatic_baseline is not None
+            or purpose is not None
+            or build_outputs
+        ):
+            raise Rejected(
+                "Only the Automatic profile can execute a discovered build plan."
+            )
         if candidate_dependency_digest(source, profile) != profile.dependency_digest:
             raise Rejected("Validation image does not bind the candidate dependencies.")
         self.client.upload("source", source.archive)
@@ -254,7 +342,6 @@ class ValidationRunner:
         from viberr_executor.contracts import canonical
 
         context_digest = self.client.upload("context", canonical(context))["sha256"]
-        operations = []
         for check_id, fixed in zip(profile.check_ids, profile.executor_profiles()):
             if (
                 registered.get(fixed.profile_id, {}).get("profile_digest")
@@ -284,20 +371,11 @@ class ValidationRunner:
                 "network_hosts": [],
             }
             self.client.prepare(manifest)
-            operations.append({"id": check_id, "manifest": manifest})
-        return {
-            "schema_version": 1,
-            "run_id": run_id,
-            "attempt_id": attempt_id,
-            "profile": profile.data(),
-            "profile_digest": profile.digest,
-            "tree_sha": source.tree_sha,
-            "source_digest": source.digest,
-            "operations": operations,
-        }
+            session["operations"].append({"id": check_id, "manifest": manifest})
+        return session
 
     @staticmethod
-    def checked(session: dict) -> list[dict]:
+    def checked(session: dict, *, metadata_only=False) -> list[dict]:
         from viberr_executor.contracts import (
             Rejected,
             canonical,
@@ -317,13 +395,32 @@ class ValidationRunner:
             "source_digest",
             "operations",
         }
-        if (
-            not isinstance(session, dict)
-            or set(session) != expected
-            or session["schema_version"] != 1
-        ):
+        if not isinstance(session, dict) or session.get("schema_version") != 1:
             raise Rejected("Supply the complete frozen validation session.")
-        profile = ValidationProfile.parse(session["profile"])
+        profile_data = session.get("profile")
+        if not isinstance(profile_data, dict):
+            raise Rejected("Supply the complete frozen validation session.")
+        profile = ValidationProfile.parse(profile_data)
+        plan = None
+        if profile.is_automatic:
+            expected.update(("automatic", "purpose"))
+            automatic_validation_purpose(session.get("purpose"))
+            if not metadata_only:
+                expected.add("automatic_plan")
+                if "build_outputs" in session:
+                    from .build_outputs import selected_build_outputs
+
+                    if not selected_build_outputs(
+                        session["build_outputs"], session["purpose"]
+                    ):
+                        raise Rejected("Saved build output selection is invalid.")
+                    expected.add("build_outputs")
+        if set(session) != expected:
+            raise Rejected("Supply the complete frozen validation session.")
+        if profile.is_automatic:
+            from .native_automatic import checked_plan
+
+            plan = checked_plan(session, metadata_only=metadata_only)
         if profile.digest != session["profile_digest"] or not re.fullmatch(
             r"[a-f0-9]{40}|[a-f0-9]{64}", session["tree_sha"]
         ):
@@ -356,9 +453,9 @@ class ValidationRunner:
                 "operation_id": str(uuid5(UUID(session["attempt_id"]), entry["id"])),
                 "profile_id": fixed.profile_id,
                 "profile_digest": fixed.digest,
-                "phase": "validation",
+                "phase": fixed.phase,
                 "source_digest": session["source_digest"],
-                "network_hosts": [],
+                "network_hosts": list(fixed.network_hosts),
                 "schema_version": 1,
             }
             if not isinstance(manifest, dict) or any(
@@ -366,7 +463,34 @@ class ValidationRunner:
             ):
                 raise Rejected("Validation manifest differs from its required command.")
             sha256(manifest.get("context_digest"))
-            if context_digest != manifest["context_digest"]:
+            expected_context = context_digest
+            if profile.is_automatic:
+                from .native_contract import manifest as validate_manifest
+
+                validate_manifest(manifest)
+                if manifest["limits"] != fixed.limits.__dict__:
+                    raise Rejected(
+                        "Automatic validation differs from the fixed worker resource limits."
+                    )
+                if plan is not None:
+                    from .native_automatic import automatic_context
+
+                    setup_id = (
+                        entries[0]["manifest"]["operation_id"]
+                        if entry["id"] == "automatic"
+                        else None
+                    )
+                    expected_context = digest(
+                        automatic_context(
+                            plan,
+                            session["automatic"],
+                            setup_id,
+                            session.get("build_outputs") if setup_id else None,
+                        )
+                    )
+            if (
+                not profile.is_automatic or plan is not None
+            ) and expected_context != manifest["context_digest"]:
                 raise Rejected(
                     "Validation context differs from its frozen tree/source/profile."
                 )
@@ -376,6 +500,8 @@ class ValidationRunner:
         from viberr_executor.contracts import Rejected, sha256
 
         checks = []
+        automatic = session.get("automatic")
+        evidence = {}
         for entry in self.checked(session):
             self.client.prepare(entry["manifest"])
             observed = self.client.status(entry["manifest"]["operation_id"])
@@ -383,6 +509,10 @@ class ValidationRunner:
                 raise Rejected(
                     "Validation status belongs to another executor operation."
                 )
+            if automatic:
+                from .native_automatic import check_worker
+
+                check_worker(observed, entry["manifest"], automatic)
             if observed["state"] != "exited":
                 return {
                     "state": observed["state"],
@@ -398,6 +528,19 @@ class ValidationRunner:
                 raise Rejected(
                     "Protected validation result differs from its original run/operation."
                 )
+            automatic_result = {}
+            if automatic:
+                from .native_automatic import automatic_outcome
+
+                automatic_result = automatic_outcome(
+                    entry, observed, automatic, session["automatic_plan"]
+                )
+                if automatic_result.get("state") in {"waiting", "failed"}:
+                    return {
+                        "check_id": entry["id"],
+                        "operation": observed,
+                        **automatic_result,
+                    }
             if (
                 observed.get("descendants_terminated") is not True
                 or type(result.get("exit_code")) is not int
@@ -417,6 +560,8 @@ class ValidationRunner:
             operation = entry["manifest"]["operation_id"]
             self.verify_export(entry["manifest"], result["artifact"])
             sha256(result.get("log_digest"))
+            if "automatic_checks" in automatic_result:
+                evidence["automatic_checks"] = automatic_result["automatic_checks"]
             try:
                 timestamps = [result["started_at"], result["ended_at"]]
                 if any(
@@ -450,6 +595,7 @@ class ValidationRunner:
             )
         return {
             "state": "passed",
+            **evidence,
             "validation": {
                 "profile_id": session["profile"]["profile_id"],
                 "profile_digest": session["profile_digest"],
@@ -460,7 +606,7 @@ class ValidationRunner:
         }
 
     def verify_export(self, job: dict, protected: dict):
-        from viberr_executor.artifacts import inventory, safe_path
+        from viberr_executor.artifacts import inventory
         from viberr_executor.contracts import (
             MAX_ARCHIVE,
             Rejected,
@@ -481,6 +627,8 @@ class ValidationRunner:
             or type(protected["schema_version"]) is not int
             or protected["schema_version"] != 1
             or protected["source_digest"] != job["source_digest"]
+            or protected["result_digest"] != job["source_digest"]
+            or protected["deleted"] != []
         ):
             raise Rejected(
                 "Protected validation export is missing or bound to another source."
@@ -499,13 +647,6 @@ class ValidationRunner:
                 and digest(content) == protected["result_digest"]
                 and inventory(content) == protected["files"]
             )
-            deleted = protected["deleted"]
-            valid = (
-                valid and isinstance(deleted, list) and deleted == sorted(set(deleted))
-            )
-            if valid:
-                for name in deleted:
-                    safe_path(name)
         except (KeyError, ValueError, TypeError):
             valid = False
         if not valid:

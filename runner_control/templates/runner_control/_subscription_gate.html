@@ -1,7 +1,8 @@
-<p>{{ reading.backend }}{% if reading.credential_id %} · <a href="{% url 'credential_edit' reading.credential_id %}">{{ reading.connection_name }}</a>{% endif %} · {% if reading.status == 'conflict' %}Budget selection required{% else %}{{ reading.status|capfirst }}{% endif %}</p>
+<p>{{ reading.backend }}{% if reading.credential_id %} · <a href="{% url 'credential_edit' reading.credential_id %}">{{ reading.connection_name }}</a>{% endif %}{% if reading.budget_profile %} · <a href="{% url 'coding_runner_edit' reading.budget_profile.id %}#token-budgets">{{ reading.budget_profile.name }}</a>{% endif %} · {% if reading.status == 'conflict' %}Budget needs attention{% elif reading.budget_superseded %}Waiting for a new check{% else %}{{ reading.status|capfirst }}{% endif %}</p>
+{% if reading.window_note and reading.window_note != reading.budget_status_note %}<p class="field-hint">{{ reading.window_note }}</p>{% endif %}
 {% with budget=reading.token_budget %}
-  {% if budget %}
-    <p>{% if budget.id %}<a href="{% url 'token_budget_edit' budget.id %}">{{ budget.name }}</a>{% else %}{{ budget.name }}{% endif %} · Usual weekly reserve {{ budget.weekly_remaining_percent }}% · 5-hour reserve {{ budget.five_hour_remaining_percent }}%</p>
+  {% if budget and not budget.weekly %}
+    <p>{{ budget.name }} · Usual weekly reserve {{ budget.weekly_remaining_percent }}%{% if reading.window_capability != 'weekly_only' or reading.status == 'conflict' %} · 5-hour reserve {{ budget.five_hour_remaining_percent }}%{% endif %}</p>
     {% if budget.drain_at_hours %}<p>Weekly drain · {{ budget.drain_at_hours }}h before reset · {{ budget.drain_remaining_percent }}% target</p>{% endif %}
   {% endif %}
 {% endwith %}

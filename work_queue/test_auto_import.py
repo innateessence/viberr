@@ -24,6 +24,7 @@ from .github import (
     repository_issues,
 )
 from .models import IssueDecision, QueueItem
+from .test_fixtures import assess_issue
 from .test_selection import source_issue, source_repository
 from .services import (
     claim_next,
@@ -340,6 +341,7 @@ class AutoImportTests(TestCase):
         import_auto_issues()
         fetch.return_value = [issue(state="closed"), issue(2)]
         import_auto_issues()
+        assess_issue(self.project.items.get(issue_number=2))
         response = self.client.get(reverse("index"), {"status": "queued"})
         self.assertEqual([item.issue_number for item in response.context["items"]], [2])
         self.assertEqual(response.context["queue_total"], 1)
@@ -362,6 +364,7 @@ class AutoImportTests(TestCase):
         self.assertEqual(item.title, "Reopened")
         self.assertEqual(item.instructions, "New context")
         self.assertEqual(result["created"], 0)
+        assess_issue(item)
         self.assertEqual(claim_next().pk, item.pk)
 
     @patch("work_queue.tasks.repository_issues")
@@ -525,6 +528,7 @@ class AutoImportTests(TestCase):
             {"etag": '"v2"'},
         )
         self.assertEqual(import_auto_issues()["projects"], 1)
+        assess_issue(self.project.items.get(issue_number=2))
         self.assertEqual(claim_next().issue_number, 2)
         self.assertEqual(IssueDecision.objects.count(), 2)
 
@@ -534,6 +538,7 @@ class AutoImportTests(TestCase):
         raw = issue()
         read.return_value = ([raw], {})
         self.assertEqual(import_auto_issues()["projects"], 1)
+        assess_issue(self.project.items.get(issue_number=1))
         self.assertEqual(claim_next().issue_revision, issue_data(raw)["revision"])
 
     @patch("work_queue.github.github_read")
@@ -543,6 +548,7 @@ class AutoImportTests(TestCase):
         legacy.pop("revision_version")
         legacy["revision"] = "f" * 64
         import_issue(project=self.project, **legacy)
+        assess_issue(self.project.items.get(issue_number=1))
         claimed = claim_next()
         read.return_value = ([raw], {})
         self.assertEqual(import_auto_issues()["projects"], 1)
@@ -582,11 +588,14 @@ class AutoImportTests(TestCase):
         }
         legacy["revision"] = "f" * 64
         import_issue(project=self.project, **legacy)
+        assess_issue(self.project.items.get(issue_number=1))
         first = claim_next()
         read.return_value = ([raw], {})
         self.assertEqual(import_auto_issues()["projects"], 1)
 
         self.assertEqual(requeue_items(QueueItem.objects.filter(pk=first.pk)), 1)
+        self.assertIsNone(claim_next())
+        assess_issue(self.project.items.get(issue_number=1))
         second = claim_next()
         self.assertEqual(second.pk, first.pk)
         self.assertEqual(second.issue_revision, parsed["revision"])
@@ -603,6 +612,7 @@ class AutoImportTests(TestCase):
 
     def test_import_preserves_completed_work_and_claim_checkout(self):
         import_issue(project=self.project, **issue())
+        assess_issue(self.project.items.get(issue_number=1))
         claimed = claim_next()
         finish_item(
             item_id=claimed.pk, claim_token=claimed.claim_token, status="succeeded"
@@ -802,6 +812,7 @@ class AutoImportTests(TestCase):
         fetch.return_value = [issue(1)]
         with patch("work_queue.tasks.repository_metadata", return_value=repository):
             import_auto_issues()
+        assess_issue(self.project.items.get(issue_number=1))
         first = claim_next()
         self.assertEqual(first.base_branch, "main")
         self.project.refresh_from_db()
@@ -813,6 +824,7 @@ class AutoImportTests(TestCase):
             return_value={**repository, "default_branch": "trunk"},
         ):
             import_auto_issues()
+        assess_issue(self.project.items.get(issue_number=2))
         self.assertEqual(claim_next().base_branch, "trunk")
         first.refresh_from_db()
         self.assertEqual(first.base_branch, "main")
@@ -831,6 +843,7 @@ class AutoImportTests(TestCase):
         )
         with patch("work_queue.tasks.repository_metadata", return_value=repository):
             import_auto_issues()
+        assess_issue(self.project.items.get(issue_number=1))
         self.assertEqual(claim_next().base_branch, "release")
 
     @patch("work_queue.tasks.repository_issues")

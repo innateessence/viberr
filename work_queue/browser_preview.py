@@ -9,21 +9,47 @@ def subscription_fixtures():
     from runner_control.settings_models import (
         RunnerSchedule,
         RunnerSettings,
-        TokenBudget,
+        TokenBudgetEntry,
+        set_runner_token_budgets,
     )
 
-    weekly = TokenBudget.objects.create(name="Weekly reserve")
-    TokenBudget.objects.create(name="Preserve allowance", drain_at_hours=0)
-    TokenBudget.objects.create(
-        name="Use full weekly allowance", drain_remaining_percent=0
+    weekly = TokenBudgetEntry.objects.create(
+        name="Weekly reserve", window="weekly", kind="reserve", remaining_percent=40
+    )
+    five_hour = TokenBudgetEntry.objects.create(
+        name="Keep five-hour allowance",
+        window="five_hour",
+        kind="reserve",
+        remaining_percent=25,
+    )
+    weekly_drain = TokenBudgetEntry.objects.create(
+        name="Use full weekly allowance",
+        window="weekly",
+        kind="drain",
+        remaining_percent=0,
+        before_reset_minutes=720,
+    )
+    early_drain = TokenBudgetEntry.objects.create(
+        name="Start weekly drain",
+        window="weekly",
+        kind="drain",
+        remaining_percent=10,
+        before_reset_minutes=1440,
+    )
+    late_five_hour = TokenBudgetEntry.objects.create(
+        name="Use expiring five-hour allowance",
+        window="five_hour",
+        kind="drain",
+        remaining_percent=5,
+        before_reset_minutes=30,
     )
     connections = []
-    for name, provider, policy in (
-        ("Team Codex", "codex", {"token_budget": weekly}),
-        ("Another Codex sign-in", "codex", {}),
-        ("Migrated Claude subscription", "claude", {"budget_conflict": True}),
+    for name, provider in (
+        ("Team Codex", "codex"),
+        ("Another Codex sign-in", "codex"),
+        ("Migrated Claude subscription", "claude"),
     ):
-        credential = Credential(name=name, provider=provider, kind="login", **policy)
+        credential = Credential(name=name, provider=provider, kind="login")
         credential.set_secret("managed-subscription-login")
         credential.save()
         connections.append(credential)
@@ -42,12 +68,15 @@ def subscription_fixtures():
         timezone="America/Los_Angeles",
         windows=[{"days": [0, 1, 2, 3, 4], "start": "08:00", "end": "12:00"}],
     )
-    RunnerSettings.objects.create(
+    profile = RunnerSettings.objects.create(
         name="Subscription example",
         schedule=schedule,
         tasks_per_turn=6,
         implementation_credential=connections[0],
         implementation_backend="codex",
+    )
+    set_runner_token_budgets(
+        profile, [weekly, five_hour, weekly_drain, early_drain, late_five_hour]
     )
 
 
@@ -143,6 +172,7 @@ def main():
     pending_identity = RunnerIdentity.objects.create(name="studio-secondary-worker")
     RunnerSettings.objects.create(
         name="Studio secondary profile",
+        budget_conflict=True,
         identity=pending_identity,
         enabled=True,
         implementation_backend=Credential.Provider.CLAUDE,

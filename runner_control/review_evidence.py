@@ -17,7 +17,12 @@ from viberr_runner.native_conformance import (
     validate_role_binding,
 )
 from viberr_runner.native_sessions import NativeSession
-from viberr_runner.review_contract import REVIEW_PROMPT, validate_review_report
+from viberr_runner.review_batches import ReviewBatchError, ordered_batch_digests
+from viberr_runner.review_contract import (
+    REVIEW_PROMPT,
+    incoming_batch_paths,
+    validate_review_report,
+)
 from work_queue.github import GitHubAPIError
 from work_queue.models import QueueItem
 from work_queue.services import finish_review_item
@@ -30,6 +35,7 @@ from .native_services import (
     lock_scope,
     native_policy,
     require_termination,
+    require_unused_operations,
     selected_account,
     validate_agent_binding,
     validate_termination_binding,
@@ -54,6 +60,35 @@ def review_input(run):
     return entry.payload
 
 
+def _batch_bindings(source):
+    paths = incoming_batch_paths(source["lines"])
+    if len(paths) == 1 and "batches" not in source:
+        return [(source["source_digest"], paths[0])]
+    try:
+        digests = ordered_batch_digests(source.get("batches"))
+    except ReviewBatchError:
+        raise RunConflict(
+            "Review input has invalid protected batch coverage."
+        ) from None
+    if len(paths) != len(digests) or len(digests) < 2:
+        raise RunConflict("Review input has invalid protected batch coverage.")
+    return list(zip(digests, paths))
+
+
+def _successful_batch_results(run, intents):
+    results = [entry.payload for entry in run.evidence.filter(kind="native_agent")]
+    if len(results) != len(intents) or any(
+        result.get("intent_id") != str(intent.operation_id)
+        or result.get("successful") is not True
+        or not result.get("report_digest")
+        for intent, result in zip(intents, results)
+    ):
+        raise RunConflict(
+            "Every registered review batch requires a protected successful result."
+        )
+    return results
+
+
 def bind_intent(run, document, value):
     authorize_review(run, document)
     data = value["data"]
@@ -67,14 +102,25 @@ def bind_intent(run, document, value):
         or data["workspace_id"] is not None
     ):
         raise RunConflict(
-            "A private review permits only its original reviewer operation."
+            "A private review permits only its pinned reviewer operations."
         )
-    if run.evidence.filter(kind__in=["native_intent", "native_termination"]).exists():
-        raise RunConflict("Reconcile the original review operation.")
-    bind_reviewer_session(run, value, review_input(run), policy, REVIEW_PROMPT)
+    source = review_input(run)
+    batches = _batch_bindings(source)
+    intents = all_intents(run)
+    if (
+        len(intents) >= len(batches)
+        or run.evidence.filter(kind="native_termination").exists()
+    ):
+        raise RunConflict("Reconcile the registered review operations.")
+    _successful_batch_results(run, intents)
+    require_unused_operations(run, value)
+    batch_source = {**source, "source_digest": batches[len(intents)][0]}
+    bind_reviewer_session(run, value, batch_source, policy, REVIEW_PROMPT)
 
 
-def bind_reviewer_session(run, value, source, policy, prompt, *, analysis=False):
+def bind_reviewer_session(
+    run, value, source, policy, prompt, *, analysis=False, triage=False
+):
     session = NativeSession.from_data(value["data"]["session"])
     manifest = session.manifest
     account = selected_account(run)
@@ -93,7 +139,9 @@ def bind_reviewer_session(run, value, source, policy, prompt, *, analysis=False)
         runtime_binding_digest=session.runtime_binding_digest,
         execution_identity=session.execution_identity,
     )
-    if analysis:
+    if triage:
+        require_private_review(profile, triage=True)
+    elif analysis:
         require_private_review(profile, analysis=True)
     if (
         session.account != account
@@ -125,10 +173,10 @@ def bind_reviewer_session(run, value, source, policy, prompt, *, analysis=False)
 
 
 def bind_agent(run, value):
-    if run.evidence.filter(kind="native_agent").exists():
-        raise RunConflict(
-            "The original review operation already has a protected result."
-        )
+    if run.evidence.filter(
+        kind="native_agent", payload__intent_id=value["intent_id"]
+    ).exists():
+        raise RunConflict("This review operation already has a protected result.")
     validate_agent_binding(run, value)
     if value["successful"]:
         if "report_digest" not in value:
@@ -143,14 +191,16 @@ def bind_termination(run, value):
             "A private review cannot own coding or publication resources."
         )
     validate_termination_binding(run, value)
-    intents = all_intents(run)
-    if intents:
-        session = intents[0].payload["data"]["session"]
-        if (
-            value["operations"][0]["execution_identity"]
-            != session["execution_identity"]
-        ):
-            raise RunConflict("Review termination belongs to another worker.")
+    sessions = [intent.payload["data"]["session"] for intent in all_intents(run)]
+    identities = {
+        session["manifest"]["operation_id"]: session["execution_identity"]
+        for session in sessions
+    }
+    if any(
+        operation["execution_identity"] != identities[operation["operation_id"]]
+        for operation in value["operations"]
+    ):
+        raise RunConflict("Review termination belongs to another worker.")
     if run.evidence.filter(kind="native_termination").exists():
         raise RunConflict("The review already has protected termination evidence.")
 
@@ -255,13 +305,13 @@ def complete_private_run(runner, run_id, claim_token, result):
 
 @sensitive_variables()
 def _save_report(run, report):
-    result = run.evidence.filter(kind="native_agent", payload__successful=True).first()
-    if result is None or not all_intents(run):
+    source = review_input(run)
+    if not all_intents(run):
         raise RunConflict(
             "A successful private review requires a protected reviewer result."
         )
     try:
-        validated = validate_review_report(report, review_input(run)["lines"])
+        validated = validate_review_report(report, source["lines"])
     except ValueError:
         raise ValidationError(
             {
@@ -274,8 +324,42 @@ def _save_report(run, report):
                 "review_report": "Review findings cannot contain selected credential material."
             }
         )
-    if result.payload.get("report_digest") != contract.digest(validated):
-        raise RunConflict(
-            "The review report differs from the protected reviewer result."
-        )
+    verify_review_results(run, validated, source)
     append_evidence(run, uuid4(), "review_report", validated)
+
+
+@sensitive_variables()
+def verify_review_results(run, report, source):
+    batches = _batch_bindings(source)
+    if len(batches) == 1:
+        digests = list(
+            run.evidence.filter(
+                kind="native_agent", payload__successful=True
+            ).values_list("payload__report_digest", flat=True)
+        )
+        if digests != [contract.digest(report)]:
+            raise RunConflict(
+                "The review report differs from the protected reviewer result."
+            )
+        return
+
+    intents = all_intents(run)
+    if len(intents) != len(batches):
+        raise RunConflict("Review coverage requires a result for every pinned batch.")
+    results = _successful_batch_results(run, intents)
+    combined = []
+    for (batch_digest, paths), intent, result in zip(batches, intents, results):
+        lines = {path: source["lines"][path] for path in paths}
+        findings = [
+            finding for finding in report["findings"] if finding["path"] in lines
+        ]
+        batch_report = validate_review_report({"findings": findings}, lines)
+        if intent.payload["context_digest"] != batch_digest or result[
+            "report_digest"
+        ] != contract.digest(batch_report):
+            raise RunConflict(
+                "The review report differs from the protected batch results."
+            )
+        combined.extend(findings)
+    if combined != report["findings"]:
+        raise RunConflict("Review findings must retain their pinned batch order.")

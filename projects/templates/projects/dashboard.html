@@ -100,6 +100,7 @@
           <span class="dashboard-badge dashboard-{{ account.tone }}">{{ account.status }}</span>
         </div>
         {% if account.local %}<p class="dashboard-meta">OpenCode / Ollama · No subscription quota</p>{% endif %}
+        {% if account.window_note %}<p class="dashboard-meta">{{ account.window_note }}</p>{% endif %}
         {% for window in account.windows %}
         <div class="dashboard-window">
           <div><span id="usage-{{ account.pk }}-{{ forloop.counter }}">{{ window.label }} remaining</span><strong>{% if window.remaining != None %}{{ window.remaining }}%{% else %}{{ window.status }}{% endif %}</strong></div>
@@ -110,12 +111,17 @@
           </div>
           {% endif %}
           <div class="dashboard-meta">
-            <span>{% if window.reserve != None %}{{ window.reserve }}% reserve{% else %}Reserve unavailable{% endif %}</span>
+            {% if not account.profile_budgets %}<span>{% if window.reserve != None %}{{ window.reserve }}% reserve{% else %}Reserve unavailable{% endif %}</span>{% endif %}
             <span>{% if window.reset %}Resets <time datetime="{{ window.reset|date:'c' }}">{{ window.reset|date:"M j, H:i T" }}</time>{% else %}Reset unavailable{% endif %}</span>
           </div>
         </div>
         {% endfor %}
         {% if account.drain != None %}<p class="dashboard-meta dashboard-success">Weekly drain active · {{ account.drain }}% target</p>{% endif %}
+        {% for profile in account.budget_profiles %}
+          <div class="dashboard-window"><p><a href="{% url 'coding_runner_edit' profile.id %}#token-budgets">{{ profile.name }}</a></p>
+          <p class="dashboard-meta">Checked <time datetime="{{ profile.checked|date:'c' }}">{{ profile.checked|date:"M j, H:i:s T" }}</time></p>
+          {% include "runner_control/_budget_targets.html" with window_targets=profile.targets budget_status_note=profile.note %}</div>
+        {% endfor %}
         {% if account.checked %}<p class="dashboard-meta">Checked <time datetime="{{ account.checked|date:'c' }}" title="{{ account.checked|date:'M j, H:i T' }}">{{ account.age }}</time></p>{% endif %}
       </div>
       {% empty %}<p class="dashboard-empty">No coding connections saved.</p>{% endfor %}
