@@ -140,13 +140,18 @@ or pending authentication, the runner can refresh usage without starting a
 model. Idle polling checks each account at most once every 150 seconds.
 
 Codex and Claude subscriptions require fresh usable readings even when no
-reserve is assigned. Codex can use the weekly window alone when the provider
-explicitly confirms weekly-only coverage and the runner has a 0% effective
-five-hour reserve without five-hour drains. The current Codex integration lacks
-that confirmation. See **Health → Schedule and processing diagnostics** for
-missing confirmation or incompatible assignments. Ollama uses its local
-connection without subscription checks. Changes to budgets do not bypass
-worker and account qualification.
+reserve is assigned. A Codex account can use the weekly window alone when its
+authenticated usage response matches the selected account, identifies a
+personal Pro plan, and reports a healthy weekly primary allowance with an
+explicitly empty secondary window.
+This confirmation covers the ordinary Codex allowance. It applies when the
+runner has a 0% effective five-hour reserve and no five-hour drains. Weekly
+reserves and drains still apply. See **Health → Schedule and processing
+diagnostics** for missing confirmation or incompatible assignments. Ollama uses
+its local connection without subscription checks. Changes to budgets do not
+bypass worker and account qualification.
+[OpenAI usage allowances](https://help.openai.com/en/articles/20001516-managing-usage-with-gpt-6-astra-in-chatgpt-and-codex),
+[Codex usage response schema](https://github.com/openai/codex/blob/main/codex-rs/codex-backend-openapi-models/src/models/rate_limit_status_payload.rs).
 
 The upgrade converts existing combined policies into reusable entries. It
 compares each runner’s saved task connections with the project overrides

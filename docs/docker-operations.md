@@ -622,13 +622,15 @@ GitHub issue/read and repository/delivery grants remain separate. Saving login
 metadata is not live authentication proof. Login expiry and subscription limits
 block further prompts. Create reusable entries in **Token Budgets** and assign
 them under **Code Runners → Token budgets**. The trusted runner requires fresh
-weekly and five-hour readings for Codex and Claude subscriptions. Codex can use
-the weekly reading alone when the provider explicitly confirms weekly-only
-coverage and the runner has a 0% five-hour reserve without five-hour drains.
-The current Codex integration lacks that signal. **Health** shows missing
-confirmation and incompatible reserves. Each drain follows its own
-provider-reported reset time. Ollama-only tasks run outside subscription checks.
-[Token Budgets](runner-settings.md#token-budgets).
+weekly and five-hour readings for Codex and Claude subscriptions. For personal
+Codex Pro, the runner can use a weekly reading alone when the same authenticated
+response for the selected account confirms a healthy ordinary weekly allowance
+and explicitly reports no secondary window. The runner needs a 0% five-hour
+reserve and no five-hour drains. **Health** shows missing confirmation and
+incompatible reserves. Each drain follows its own provider-reported reset time.
+Ollama-only tasks run outside subscription checks.
+[Token Budgets](runner-settings.md#token-budgets),
+[OpenAI usage allowances](https://help.openai.com/en/articles/20001516-managing-usage-with-gpt-6-astra-in-chatgpt-and-codex).
 
 ## External Ollama for OpenCode
 
