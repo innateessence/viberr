@@ -1125,12 +1125,15 @@ def workspace_record(
     requirements_digest,
     factory_paths=None,
     factory_visual_paths=None,
+    factory_platforms=None,
     review_plan=None,
     missing_automatic_inputs=None,
 ):
     inventory = {} if factory_paths is None else {"factory_paths": factory_paths}
     if factory_visual_paths is not None:
         inventory["factory_visual_paths"] = factory_visual_paths
+    if factory_platforms is not None:
+        inventory["factory_platforms"] = factory_platforms
     if review_plan is not None:
         inventory["review_plan"] = review_plan
     if missing_automatic_inputs is not None:
@@ -1416,6 +1419,7 @@ def validate_native_artifact(kind, value):
                 {
                     "factory_paths",
                     "factory_visual_paths",
+                    "factory_platforms",
                     "review_plan",
                     "missing_automatic_inputs",
                 }
@@ -1441,6 +1445,14 @@ def validate_native_artifact(kind, value):
             validate_visual_paths(
                 value["factory_visual_paths"], value.get("factory_paths", [])
             )
+        if "factory_platforms" in value:
+            from .platform_verification import verified_platforms
+
+            verified_platforms(value["factory_platforms"])
+            if "factory_visual_paths" not in value:
+                raise NativeContractError(
+                    "Platform verification requires the inspected factory paths."
+                )
         if "missing_automatic_inputs" in value:
             from .automatic import MAX_INPUTS, MAX_PROPOSAL
 

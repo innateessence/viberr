@@ -14,6 +14,7 @@ from django.views.decorators.debug import sensitive_variables
 from credentials.redaction import redact_run_payload
 from credentials.models import SubscriptionLogin
 from viberr_runner.automatic import TERMINAL_OUTCOMES, automatic_project
+from viberr_runner.platform_verification import PLATFORM_VERIFICATION_VERSION
 from viberr_runner.private_fix import (
     KIND as PRIVATE_FIX,
     OUTCOME as PRIVATE_FIX_OUTCOME,
@@ -389,6 +390,9 @@ def claim_run(
     ):
         snapshot["factory_review_evidence_version"] = 2
         snapshot["factory_review_coverage_version"] = 1
+        snapshot["factory_platform_verification_version"] = (
+            PLATFORM_VERIFICATION_VERSION
+        )
     snapshot["selection"] = claim_selection(
         runner,
         document["profiles"],

@@ -266,13 +266,18 @@ def collect_factory_paths(checkout, base_sha, head_sha):
         raise FactoryReviewError(str(exc)) from None
 
 
-def collect_visual_paths(checkout, base_sha, source, paths):
+def collect_visual_paths(checkout, base_sha, source, paths, *, platform_aware=True):
     from viberr_executor.artifacts import unpack
 
     if not any(map(inspectable_visual_path, paths)):
         return {}
     base = CandidateSource.from_git(checkout, base_sha)
-    return content_visual_kinds(paths, unpack(base.archive), unpack(source.archive))
+    return content_visual_kinds(
+        paths,
+        unpack(base.archive),
+        unpack(source.archive),
+        platform_aware=platform_aware,
+    )
 
 
 class FactoryReviewLoop:

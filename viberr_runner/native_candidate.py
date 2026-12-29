@@ -11,7 +11,28 @@ from .native_workspace import (
     import_files,
     save_review_manifest,
 )
+from .platform_verification import (
+    PLATFORM_VERIFICATION_VERSION,
+    PlatformVerificationError,
+    changed_platforms,
+)
 from .recovery import ReconciliationRequired
+
+
+def platform_facts(checkout, base_sha, source, paths, configuration):
+    from viberr_executor.artifacts import unpack
+
+    from .factory_routing import add_platform_path_rules, content_visual_kinds
+    from .native_validation import CandidateSource
+
+    before = unpack(CandidateSource.from_git(checkout, base_sha).archive)
+    after = unpack(source.archive)
+    visual_paths = content_visual_kinds(paths, before, after)
+    add_platform_path_rules(visual_paths, paths, configuration)
+    return {
+        "factory_visual_paths": visual_paths,
+        "factory_platforms": changed_platforms(paths, before, after),
+    }
 
 
 def import_candidate(host):
@@ -135,12 +156,25 @@ def import_candidate(host):
                 workspace.checkout, identity["base_revision"], source.commit_sha
             )
         if host.snapshot.get("factory_review_evidence_version") == 2:
-            additional_facts["factory_visual_paths"] = collect_visual_paths(
+            platform_aware = (
+                host.snapshot.get("factory_platform_verification_version")
+                == PLATFORM_VERIFICATION_VERSION
+            )
+            inventory = (
                 workspace.checkout,
                 identity["base_revision"],
                 source,
                 additional_facts["factory_paths"],
             )
+            if platform_aware:
+                additional_facts.update(
+                    platform_facts(*inventory, host.snapshot["effective"]["factory"])
+                )
+            else:
+                additional_facts["factory_visual_paths"] = collect_visual_paths(
+                    *inventory,
+                    platform_aware=False,
+                )
     if host.selected_profile.is_automatic and not followup:
         from .automatic import (
             AutomaticChecksError,
@@ -217,6 +251,43 @@ def validate_candidate(host):
         require_restored_candidate(workspace, retained, source=source)
     data = host.native.setdefault("validation", {})
     parent = host.selected_profile
+    if "factory_platforms" in candidate:
+        from .automatic import AutomaticChecksError
+        from .factory_reviews import collect_factory_paths
+        from .factory_visual import (
+            PlatformRendererUnavailable,
+            require_workspace_platform_verification,
+        )
+
+        if "session" not in data:
+            base = candidate["workspace"]["base_revision"]
+            paths = collect_factory_paths(workspace.checkout, base, source.commit_sha)
+            inspected = platform_facts(
+                workspace.checkout,
+                base,
+                source,
+                paths,
+                host.snapshot["effective"]["factory"],
+            )
+            if paths != candidate["factory_paths"] or any(
+                candidate[key] != value for key, value in inspected.items()
+            ):
+                raise NativeFailure(
+                    "Platform verification differs from the inspected candidate."
+                )
+        try:
+            require_workspace_platform_verification(
+                candidate, host.automatic_checks if parent.is_automatic else None
+            )
+        except (PlatformRendererUnavailable, PlatformVerificationError) as exc:
+            if not parent.is_automatic:
+                raise NativeFailure(str(exc)) from None
+            outcome = (
+                "waiting"
+                if isinstance(exc, PlatformRendererUnavailable)
+                else "needs_input"
+            )
+            raise AutomaticChecksError(str(exc), outcome=outcome) from None
     checkpoint = host.native.get("builder_validation")
     purpose = None
     if parent.is_automatic:

@@ -24,6 +24,7 @@ from viberr_runner.native_lifecycle import NativeFailure, NativeLifecycle
 from viberr_runner.native_sessions import NativeSessionError
 from viberr_runner.native_validation import CandidateSource
 from viberr_runner.native_workspace import candidate_commit_message, save_artifact
+from viberr_runner.platform_verification import PLATFORM_VERIFICATION_VERSION
 from viberr_runner.recovery import ReconciliationRequired
 from viberr_runner.reference_docs import ReferenceError, withheld_catalog_snapshot
 from viberr_runner.retained_candidate import (
@@ -166,6 +167,7 @@ class RoleExecutor(native_fixture.Executor):
         self.lose_prepare = False
         self.lose_start = False
         self.mutate_source = False
+        self.build_files = {}
 
     def identity(self):
         return {
@@ -245,9 +247,12 @@ class RoleExecutor(native_fixture.Executor):
             self.agent = selected
             self.no_change = previous_no_change
         source = self.artifacts[manifest["source_digest"]]
-        if self.mutate_source:
+        if self.mutate_source or (role == "build" and self.build_files):
             files = unpack(source)
-            files["unexpected.py"] = (0o644, b"unexpected = True\n")
+            if self.mutate_source:
+                files["unexpected.py"] = (0o644, b"unexpected = True\n")
+            if role == "build":
+                files.update(self.build_files)
             self.outputs[identity] = pack(files)
             self.states[identity]["result"]["artifact"] = result_manifest(
                 source, self.outputs[identity]
@@ -467,6 +472,60 @@ class FactorySpecSessionTests(unittest.TestCase):
             ),
         )
         self.executor.profiles.extend(profiles)
+
+    def platform_issue(self, *, automatic=False):
+        if automatic:
+            self.automatic_issue(factory=True)
+        else:
+            from viberr_executor.validation_profile import STDLIB_PROFILE_ID
+
+            self.automated_issue(factory=True)
+            snapshot = self.state["run"]["run"]["configuration_snapshot"]
+            snapshot["execution_policy"]["validation_profile"] = STDLIB_PROFILE_ID
+            self.executor.profiles.extend(
+                self.profile.for_recipe(STDLIB_PROFILE_ID).executor_profiles()
+            )
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["factory_review_evidence_version"] = 2
+        snapshot["factory_platform_verification_version"] = (
+            PLATFORM_VERIFICATION_VERSION
+        )
+
+    def finish_platform_candidate(self, kotlin):
+        self.platform_issue()
+        self.executor.results["build"] = {
+            "summary": "Added handset source",
+            "criteria": {
+                entry["id"]: "Added the requested handset source and tests."
+                for entry in CRITERIA
+            },
+        }
+        self.executor.build_files = {
+            "handset/src/main/AndroidManifest.xml": (
+                0o644,
+                b'<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application/></manifest>',
+            ),
+            "handset/src/main/kotlin/Codec.kt": (0o644, kotlin),
+        }
+        self.advance(lambda: bool(self.queue.finishes))
+        (finish,) = self.queue.finishes
+        self.assertEqual(finish["outcome"], "failed")
+        self.assertEqual(finish["status"], "failed")
+        self.assertEqual(
+            self.started_profiles(),
+            ["factory-intake", "factory-specification", "factory-build"],
+        )
+        candidate = self.state["native"]["candidate"]
+        self.assertEqual(candidate["factory_platforms"], {"android": ["handset"]})
+        self.assertEqual(
+            candidate["workspace"]["commit_sha"],
+            git(["rev-parse", "HEAD"], self.workspace.checkout),
+        )
+        self.assertTrue(
+            any(entry["kind"] == "native_termination" for entry in self.queue.artifacts)
+        )
+        self.assertEqual(self.queue.publication_stages, [])
+        return finish["error_summary"]
 
     def publication_provider(self):
         github, transport = GitHub(), Transport()
@@ -2175,6 +2234,50 @@ class FactorySpecSessionTests(unittest.TestCase):
             "versioned Automatic checks proposal",
             self.queue.finishes[-1]["error_summary"],
         )
+        self.assertTrue(
+            any(entry["kind"] == "native_termination" for entry in self.queue.artifacts)
+        )
+
+    def test_stdlib_platform_intake_reports_ordinary_failure_and_releases(self):
+        self.platform_issue()
+        self.executor.results["intake"]["surfaces"] = ["zepp-os-ui"]
+        self.advance(lambda: bool(self.queue.finishes))
+        (finish,) = self.queue.finishes
+        self.assertEqual(finish["outcome"], "failed")
+        self.assertIn(
+            "Zepp OS screen verification is unavailable", finish["error_summary"]
+        )
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.task_branch(), "")
+        self.assertTrue(
+            any(entry["kind"] == "native_termination" for entry in self.queue.artifacts)
+        )
+
+    def test_stdlib_platform_candidate_without_a_renderer_reports_ordinary_failure(
+        self,
+    ):
+        reason = self.finish_platform_candidate(
+            b"import androidx.compose.runtime.Composable\n"
+        )
+        self.assertIn("Android screen verification is unavailable", reason)
+
+    def test_stdlib_platform_candidate_requiring_build_checks_reports_ordinary_failure(
+        self,
+    ):
+        reason = self.finish_platform_candidate(b"fun decode(value: Int) = value\n")
+        self.assertIn(
+            "Android verification requires the Automatic validation profile", reason
+        )
+
+    def test_automatic_platform_intake_waits_for_manual_requeue(self):
+        self.platform_issue(automatic=True)
+        self.executor.results["intake"]["surfaces"] = ["android-ui"]
+        self.advance(lambda: bool(self.queue.finishes))
+        (finish,) = self.queue.finishes
+        self.assertEqual(finish["outcome"], "waiting")
+        self.assertIn("before requeuing", finish["error_summary"])
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.task_branch(), "")
         self.assertTrue(
             any(entry["kind"] == "native_termination" for entry in self.queue.artifacts)
         )

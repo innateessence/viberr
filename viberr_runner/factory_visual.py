@@ -9,10 +9,45 @@ from .native_contract import (
     validate_native_artifact,
     validate_receipt,
 )
+from .platform_verification import (
+    PLATFORMS,
+    PLATFORM_NAMES,
+    PlatformVerificationError,
+    require_platform_checks,
+)
 
 
 class VisualEvidenceError(ValueError):
     pass
+
+
+class PlatformRendererUnavailable(VisualEvidenceError):
+    def __init__(self, platforms):
+        names = " and ".join(PLATFORM_NAMES[platform] for platform in sorted(platforms))
+        super().__init__(
+            f"Required {names} screen verification is unavailable. "
+            "Qualify a compatible offline renderer on the worker before requeuing."
+        )
+
+
+def require_platform_renderers(platforms):
+    if platforms:
+        raise PlatformRendererUnavailable(platforms)
+
+
+def require_workspace_platform_verification(workspace, proposal):
+    require_platform_renderers(
+        PLATFORMS.intersection(workspace.get("factory_visual_paths", {}))
+    )
+    platforms = workspace.get("factory_platforms", ())
+    if not platforms:
+        return
+    if proposal is None:
+        names = " and ".join(PLATFORM_NAMES[platform] for platform in platforms)
+        raise PlatformVerificationError(
+            f"{names} verification requires the Automatic validation profile."
+        )
+    require_platform_checks(platforms, proposal["checks"])
 
 
 def expected_visual_inputs(role, payload):
@@ -34,6 +69,7 @@ def expected_visual_inputs(role, payload):
 
 def require_supported_visuals(routing):
     required = visual_requirements(routing)
+    require_platform_renderers(PLATFORMS.intersection(required))
     if "unknown" in required:
         raise VisualEvidenceError(
             "Required visual coverage could not be determined from the inspected change. "

@@ -1,15 +1,21 @@
 """Inspect fresh validation outputs and validate their protected receipt."""
 
+from collections.abc import Iterable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha1 as hash_sha1
 from hashlib import sha256 as hash_sha256
+import json
 import os
 from pathlib import Path
 import re
 import stat
 from struct import Struct, error as StructError
-from typing import Any, BinaryIO
+from tempfile import TemporaryFile
+from typing import IO, Any, BinaryIO, Iterator
 from xml.etree import ElementTree
-from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
-from zlib import error as CompressionError
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
+from zlib import adler32, error as CompressionError
 
 from .build_downloads import CHUNK
 from .build_plan import (
@@ -23,12 +29,14 @@ from .build_plan import (
     BuildPlan,
     BuildPlanError,
     Evidence,
+    android_apk_evidence,
     check_command,
     evidence_path,
     junit_tool_path,
     native_entrypoint,
     native_evidence_path,
     relative_path,
+    zepp_zab_evidence,
 )
 from .contracts import Rejected, canonical, digest, sha256
 
@@ -38,8 +46,12 @@ MAX_XML_BYTES = 2 * MIB
 MAX_ARTIFACT_BYTES = 128 * MIB
 MAX_ZIP_EXPANDED_BYTES = 256 * MIB
 MAX_ZIP_ENTRIES = 4096
+MAX_ZEPP_JSON_BYTES = 256 * 1024
 MAX_CASES = 10000
 ZIP_END = Struct("<4s4H2IH")
+ANDROID_XML_CHUNK = Struct("<HHI")
+DEX_HEADER = Struct("<20I")
+DEX_MAP_ITEM = Struct("<HHII")
 NATIVE_ARTIFACT = "native-render.png"
 NATIVE_PNG_HEADER = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + Struct(">II").pack(
     NATIVE_WIDTH, NATIVE_HEIGHT
@@ -209,47 +221,326 @@ def _zip_directory(stream: BinaryIO, size: int) -> int:
     return entries
 
 
-def _artifact_zip(stream: BinaryIO, size: int, entry: Evidence) -> None:
+@dataclass
+class _ZipBudget:
+    entries: int
+    expanded_bytes: int
+
+
+@contextmanager
+def _bounded_zip(
+    stream: BinaryIO, size: int, budget: _ZipBudget
+) -> Iterator[tuple[ZipFile, dict[str, ZipInfo]]]:
     count = _zip_directory(stream, size)
-    names = set()
-    required = set(entry.required_entries)
-    prefixes = dict(entry.entry_prefixes)
-    try:
-        with ZipFile(stream) as archive:
-            items = archive.infolist()
+    if count > budget.entries:
+        raise EvidenceError("Evidence ZIP inventory exceeds its bounds.")
+    with ZipFile(stream) as archive:
+        items = archive.infolist()
+        expanded = sum(item.file_size for item in items)
+        if len(items) != count or expanded > budget.expanded_bytes:
+            raise EvidenceError("Evidence ZIP inventory exceeds its bounds.")
+        budget.entries -= count
+        budget.expanded_bytes -= expanded
+        members = {}
+        for item in items:
+            name = relative_path(item.filename.rstrip("/"))
+            mode = stat.S_IFMT(item.external_attr >> 16)
             if (
-                len(items) != count
-                or sum(item.file_size for item in items) > MAX_ZIP_EXPANDED_BYTES
+                name in members
+                or item.orig_filename != item.filename
+                or mode not in (0, stat.S_IFDIR if item.is_dir() else stat.S_IFREG)
+                or item.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
             ):
-                raise EvidenceError("Evidence ZIP inventory exceeds its bounds.")
-            for item in items:
-                name = relative_path(item.filename.rstrip("/"))
-                mode = stat.S_IFMT(item.external_attr >> 16)
+                raise EvidenceError(
+                    "Evidence ZIP inventory contains an unsafe or duplicate entry."
+                )
+            members[name] = item
+        yield archive, members
+
+
+def _read_zip_members(
+    archive: ZipFile,
+    members: dict[str, ZipInfo],
+    required: set[str],
+    prefixes: dict[str, bytes],
+) -> None:
+    if required - members.keys():
+        raise EvidenceError("Evidence ZIP is missing required entries.")
+    for name, item in members.items():
+        prefix = prefixes.get(name, b"")
+        with archive.open(item) as member:
+            content = member.read(max(1, len(prefix)))
+            if name in required and (
+                item.is_dir() or not content or not content.startswith(prefix)
+            ):
+                raise EvidenceError(
+                    "Required ZIP entry has missing or invalid contents."
+                )
+            while member.read(CHUNK):
+                pass
+
+
+def _android_manifest(content: bytes) -> bool:
+    if len(content) < 36 or ANDROID_XML_CHUNK.unpack_from(content) != (
+        3,
+        8,
+        len(content),
+    ):
+        return False
+    pool_type, pool_header, pool_size = ANDROID_XML_CHUNK.unpack_from(content, 8)
+    strings, styles, flags, strings_start, styles_start = Struct("<5I").unpack_from(
+        content, 16
+    )
+    strings_end = styles_start or pool_size
+    if not (
+        pool_type == 1
+        and 28 <= pool_header
+        and strings > 0
+        and pool_header + 4 * (strings + styles) <= strings_start < strings_end
+        and strings_end <= pool_size <= len(content) - 8
+    ):
+        return False
+    root = None
+    elements: list[int] = []
+    offset = 8 + pool_size
+    while offset < len(content):
+        kind, header, size = ANDROID_XML_CHUNK.unpack_from(content, offset)
+        if not 8 <= header <= size <= len(content) - offset:
+            return False
+        if kind in (0x0102, 0x0103):
+            extension = 20 if kind == 0x0102 else 8
+            if header < 16 or size < header + extension:
+                return False
+            _, name = Struct("<II").unpack_from(content, offset + header)
+            if name >= strings:
+                return False
+            if kind == 0x0102:
+                if not elements:
+                    if root is not None:
+                        return False
+                    start, width, count = Struct("<HHH").unpack_from(
+                        content, offset + header + 8
+                    )
+                    if (
+                        start < 20
+                        or width < 20
+                        or not count
+                        or header + start + count * width > size
+                    ):
+                        return False
+                    root = name
+                elements.append(name)
+            elif not elements or elements.pop() != name:
+                return False
+        elif kind not in (0x0100, 0x0101, 0x0104, 0x0180):
+            return False
+        offset += size
+    if elements or root is None:
+        return False
+    [name_offset] = Struct("<I").unpack_from(content, 8 + pool_header + 4 * root)
+    start = 8 + strings_start + name_offset
+    expected = (
+        b"\x08\x08manifest\0"
+        if flags & 0x100
+        else b"\x08\0" + "manifest".encode("utf-16-le") + b"\0\0"
+    )
+    return start + len(expected) <= 8 + strings_end and content.startswith(
+        expected, start
+    )
+
+
+def _android_dex(member: IO[bytes], size: int) -> bool:
+    header = member.read(112)
+    if header[:8] == b"dex\n041\0":
+        raise EvidenceError("APK evidence uses an unsupported DEX 041 container.")
+    if len(header) != 112 or header[:8] not in (
+        b"dex\n035\0",
+        b"dex\n037\0",
+        b"dex\n038\0",
+        b"dex\n039\0",
+        b"dex\n040\0",
+    ):
+        return False
+    fields = DEX_HEADER.unpack_from(header, 32)
+    file_size, header_size, endian, _, _, map_offset = fields[:6]
+    if header_size != 112 or file_size != size or endian != 0x12345678:
+        return False
+    expected_sections = {0: (1, 0), 0x1000: (1, map_offset)}
+    next_offset = header_size
+    for kind, width in enumerate((4, 4, 12, 8, 8, 32), start=1):
+        count, offset = fields[4 + 2 * kind : 6 + 2 * kind]
+        if not count and not offset and kind in (3, 4, 5):
+            continue
+        if not count or offset % 4 or not next_offset <= offset < size:
+            return False
+        next_offset = offset + count * width
+        expected_sections[kind] = (count, offset)
+    if map_offset % 4 or not next_offset <= map_offset < size - 4:
+        return False
+    member.seek(map_offset)
+    [count] = Struct("<I").unpack(member.read(4))
+    if not 0 < count <= 128 or map_offset + 4 + count * DEX_MAP_ITEM.size > size:
+        return False
+    sections = {}
+    previous = -1
+    for kind, reserved, entries, offset in DEX_MAP_ITEM.iter_unpack(
+        member.read(count * DEX_MAP_ITEM.size)
+    ):
+        if kind in sections or reserved or not entries or not previous < offset < size:
+            return False
+        sections[kind] = (entries, offset)
+        previous = offset
+    if 0x2001 not in sections or any(
+        sections.get(kind) != metadata for kind, metadata in expected_sections.items()
+    ):
+        return False
+    member.seek(len(header))
+    signature = hash_sha1(header[32:], usedforsecurity=False)
+    checksum = adler32(header[12:])
+    while chunk := member.read(CHUNK):
+        signature.update(chunk)
+        checksum = adler32(chunk, checksum)
+    return signature.digest() == header[12:32] and checksum == int.from_bytes(
+        header[8:12], "little"
+    )
+
+
+def _apk_evidence(archive: ZipFile, members: dict[str, ZipInfo]) -> None:
+    manifest = members["AndroidManifest.xml"]
+    try:
+        with archive.open(manifest) as member:
+            valid_manifest = manifest.file_size <= MAX_XML_BYTES and _android_manifest(
+                member.read(MAX_XML_BYTES + 1)
+            )
+    except StructError:
+        valid_manifest = False
+    if not valid_manifest:
+        raise EvidenceError("APK evidence lacks a compiled binary Android manifest.")
+    dex = members["classes.dex"]
+    try:
+        with archive.open(dex) as member:
+            valid_dex = _android_dex(member, dex.file_size)
+    except StructError:
+        valid_dex = False
+    if not valid_dex:
+        raise EvidenceError("APK evidence lacks a compiled classes.dex inventory.")
+
+
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON fields.")
+    return fields
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("Invalid JSON constant.")
+
+
+def _zepp_manifest(
+    archive: ZipFile, members: dict[str, ZipInfo], name: str
+) -> dict[str, Any]:
+    item = members.get(name)
+    if item is None or item.is_dir() or not 0 < item.file_size <= MAX_ZEPP_JSON_BYTES:
+        raise EvidenceError(f"Zepp package requires a bounded {name} file.")
+    try:
+        with archive.open(item) as member:
+            data = json.loads(
+                member.read(MAX_ZEPP_JSON_BYTES + 1).decode("utf-8"),
+                object_pairs_hook=_unique_json_fields,
+                parse_constant=_reject_json_constant,
+            )
+    except (ValueError, RecursionError):
+        raise EvidenceError(f"Zepp package contains an invalid {name} file.") from None
+    if not isinstance(data, dict):
+        raise EvidenceError(f"Zepp package contains an invalid {name} file.")
+    return data
+
+
+@contextmanager
+def _nested_zepp_zip(
+    archive: ZipFile, item: ZipInfo, root: Path, budget: _ZipBudget
+) -> Iterator[tuple[ZipFile, dict[str, ZipInfo]]]:
+    if item.is_dir() or not 0 < item.file_size <= MAX_ARTIFACT_BYTES:
+        raise EvidenceError("Zepp package has an invalid nested archive size.")
+    # Materialize only the current nested package on the bounded validation tmpfs.
+    with TemporaryFile(dir=root) as nested, archive.open(item) as member:
+        while chunk := member.read(CHUNK):
+            nested.write(chunk)
+        if nested.tell() != item.file_size:
+            raise EvidenceError("Zepp package has a truncated nested archive.")
+        with _bounded_zip(nested, item.file_size, budget) as result:
+            yield result
+
+
+def _zepp_targets(
+    archive: ZipFile, members: dict[str, ZipInfo], root: Path, budget: _ZipBudget
+) -> None:
+    targets = _zepp_manifest(archive, members, "manifest.json").get("zpks")
+    if not isinstance(targets, list) or not 0 < len(targets) <= len(members):
+        raise EvidenceError("Zepp package manifest must declare device packages.")
+    declared = {}
+    for target in targets:
+        name = target.get("name") if isinstance(target, dict) else None
+        if (
+            not isinstance(name, str)
+            or "/" in name
+            or not name.endswith(".zpk")
+            or name not in members
+            or name in declared
+        ):
+            raise EvidenceError(
+                "Zepp package manifest declares an invalid device package."
+            )
+        declared[name] = target
+    if declared.keys() != _zepp_package_names(members):
+        raise EvidenceError("Zepp package manifest must declare every device package.")
+    for name in sorted(declared):
+        with _nested_zepp_zip(archive, members[name], root, budget) as (target, files):
+            device = files.get("device.zip")
+            if device is None:
+                raise EvidenceError("Zepp device package is missing device.zip.")
+            with _nested_zepp_zip(target, device, root, budget) as (bundle, payload):
+                app = _zepp_manifest(bundle, payload, "app.json").get("app")
                 if (
-                    name in names
-                    or item.orig_filename != item.filename
-                    or mode not in (0, stat.S_IFDIR if item.is_dir() else stat.S_IFREG)
-                    or item.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
+                    not isinstance(app, dict)
+                    or type(app.get("appId")) is not int
+                    or not 0 < app["appId"] < 2**53
+                    or not isinstance(app.get("appName"), str)
+                    or not app["appName"]
                 ):
                     raise EvidenceError(
-                        "Evidence ZIP inventory contains an unsafe or duplicate entry."
+                        "Zepp device app.json has an invalid app identity."
                     )
-                names.add(name)
-                prefix = prefixes.get(name, b"")
-                with archive.open(item) as member:
-                    content = member.read(max(1, len(prefix)))
-                    if name in required:
-                        if (
-                            item.is_dir()
-                            or not content
-                            or not content.startswith(prefix)
-                        ):
-                            raise EvidenceError(
-                                "Required ZIP entry has missing or invalid contents."
-                            )
-                        required.remove(name)
-                    while member.read(CHUNK):
-                        pass
+                version = declared[name].get("version")
+                if version is not None and version != app.get("version"):
+                    raise EvidenceError("Zepp package and device app versions differ.")
+                if not any(
+                    name in payload
+                    and not payload[name].is_dir()
+                    and payload[name].file_size
+                    for name in ("app.js", "app.bin")
+                ):
+                    raise EvidenceError("Zepp device package lacks packaged app code.")
+                _read_zip_members(bundle, payload, set(), {})
+            _read_zip_members(target, files, set(), {})
+
+
+def _zepp_package_names(names: Iterable[str]) -> set[str]:
+    return {name for name in names if "/" not in name and name.endswith(".zpk")}
+
+
+def _artifact_zip(stream: BinaryIO, size: int, entry: Evidence, root: Path) -> None:
+    required = set(entry.required_entries)
+    prefixes = dict(entry.entry_prefixes)
+    budget = _ZipBudget(MAX_ZIP_ENTRIES, MAX_ZIP_EXPANDED_BYTES)
+    try:
+        with _bounded_zip(stream, size, budget) as (archive, members):
+            _read_zip_members(archive, members, required, prefixes)
+            if android_apk_evidence(entry.kind, entry.path, required):
+                _apk_evidence(archive, members)
+            if zepp_zab_evidence(entry.kind, entry.path, required):
+                _zepp_targets(archive, members, root, budget)
     except (
         BadZipFile,
         BuildPlanError,
@@ -262,8 +553,6 @@ def _artifact_zip(stream: BinaryIO, size: int, entry: Evidence) -> None:
         if isinstance(exc, EvidenceError):
             raise
         raise EvidenceError("Evidence is not a valid ZIP artifact.") from None
-    if required:
-        raise EvidenceError("Evidence ZIP is missing required entries.")
 
 
 def inspect_output(root: Path, entry: Evidence) -> dict[str, Any]:
@@ -291,7 +580,7 @@ def inspect_output(root: Path, entry: Evidence) -> dict[str, Any]:
         elif entry.kind == "lint":
             metrics.update(_lint(_xml(stream)))
         elif entry.kind == "zip":
-            _artifact_zip(stream, info.st_size, entry)
+            _artifact_zip(stream, info.st_size, entry, root)
             metrics["required_entries"] = list(entry.required_entries)
         elif not stream.read(len(entry.prefix)).startswith(entry.prefix):
             raise EvidenceError(

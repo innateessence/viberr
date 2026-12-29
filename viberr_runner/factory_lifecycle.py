@@ -31,11 +31,19 @@ from .factory_references import (
 )
 from .factory_roles import prompt, retain_criteria, validate_issue_intake
 from .factory_routing import factory_progress_stage
-from .factory_visual import expected_visual_inputs
+from .factory_visual import (
+    PlatformRendererUnavailable,
+    expected_visual_inputs,
+    require_platform_renderers,
+)
 from .native_contract import agent_intent, agent_result, digest, plan_document
 from .native_sessions import NativeSession, NativeSessionError
 from .native_validation import CandidateSource
 from .native_workspace import artifact_file, save_artifact
+from .platform_verification import (
+    PLATFORM_VERIFICATION_VERSION,
+    intake_platforms,
+)
 from .recovery import ReconciliationRequired
 from .shared_dispatch import routed_fix
 from .workspaces import git
@@ -128,6 +136,22 @@ class FactoryLifecycle:
         self.host.save()
         return proposal
 
+    @property
+    def platform_verification(self):
+        return (
+            self.host.snapshot.get("factory_platform_verification_version")
+            == PLATFORM_VERIFICATION_VERSION
+        )
+
+    def require_intake_renderer(self, intake):
+        if self.platform_verification and intake["verdict"] == "accept":
+            try:
+                require_platform_renderers(intake_platforms(intake))
+            except PlatformRendererUnavailable as exc:
+                if automatic_project(self.host.snapshot):
+                    raise AutomaticChecksError(str(exc), outcome="waiting") from None
+                raise NativeSessionError(str(exc)) from None
+
     def step(self):
         if self.state.get("schema_version") != 1:
             raise ReconciliationRequired(
@@ -183,6 +207,7 @@ class FactoryLifecycle:
                     "waiting",
                 )
             if self.host.factory_enabled:
+                self.require_intake_renderer(result)
                 self.state["stage"] = "specification"
             else:
                 self.state["stage"] = "finished"
@@ -420,6 +445,7 @@ class FactoryLifecycle:
                 documentation_urls=urls,
                 references=references,
                 retained_replay=retained,
+                platform_verification=self.platform_verification,
             )
 
         frozen_prompt = make_prompt() if bind_review_inputs else None
@@ -702,6 +728,7 @@ class FactoryLifecycle:
             "native_agent", result, "factory-result:" + request["operation_id"]
         )
         if role == "intake":
+            self.require_intake_renderer(payload)
             if "questions_about" in payload and not automatic:
                 raise NativeSessionError(
                     "Automatic checks questions require the Automatic profile."

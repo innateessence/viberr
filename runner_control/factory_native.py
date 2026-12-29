@@ -23,8 +23,10 @@ from viberr_runner.factory_coverage import (
 from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.factory_routing import factory_role_stage
 from viberr_runner.factory_visual import (
+    PlatformRendererUnavailable,
     VisualEvidenceError,
     expected_visual_inputs,
+    require_platform_renderers,
     require_supported_visuals,
 )
 from viberr_runner.factory_roles import (
@@ -34,6 +36,10 @@ from viberr_runner.factory_roles import (
     validate_issue_intake,
 )
 from viberr_runner.native_sessions import NativeSession
+from viberr_runner.platform_verification import (
+    PLATFORM_VERIFICATION_VERSION,
+    intake_platforms,
+)
 
 
 def intake_only(run):
@@ -204,6 +210,18 @@ def automatic_baseline(run, ctx):
     if proposal is None:
         raise RunConflict("Implementation requires accepted Automatic checks.")
     return proposal
+
+
+def require_intake_renderer(run, intake):
+    if (
+        run.configuration_snapshot.get("factory_platform_verification_version")
+        != PLATFORM_VERIFICATION_VERSION
+    ):
+        return
+    try:
+        require_platform_renderers(intake_platforms(intake))
+    except PlatformRendererUnavailable as exc:
+        raise RunConflict(str(exc)) from None
 
 
 def candidate_binding(run, plan, workspace):
@@ -433,6 +451,7 @@ def plan_binding(run, document, ctx):
         raise RunConflict(
             "Only accepted intake can produce an implementation specification."
         )
+    require_intake_renderer(run, intake.document["payload"])
     bind_automatic_intake(run, ctx, intake.document["payload"])
     retain_requested_criteria(ctx.document, intake.document["payload"])
     retain_criteria(intake.document["payload"], payload)
@@ -566,6 +585,7 @@ def dispatch_binding(run, value, ctx, policy):
             intake = latest_artifact(run, ctx, "intake", round=round)
             if intake.document["payload"].get("verdict") != "accept":
                 raise RunConflict("Specification requires accepted intake.")
+            require_intake_renderer(run, intake.document["payload"])
             bind_automatic_intake(run, ctx, intake.document["payload"])
             retain_generation_criteria(run, ctx, intake.document["payload"])
     else:
