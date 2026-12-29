@@ -181,7 +181,7 @@ class SharedSelectionTests(SelectionFixture, TestCase):
         rotating.set_secret(token)
         rotating.save()
         with patch(
-            "runner_control.shared_selection.documentation_catalog_is_safe",
+            "runner_control.documentation_approvals.documentation_catalog_is_safe",
             wraps=documentation_catalog_is_safe,
         ) as check:
             page = self.page()

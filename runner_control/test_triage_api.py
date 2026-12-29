@@ -617,6 +617,7 @@ class TriageApiTests(ReviewClaimFixture, TestCase):
         self.protect_result(REPORT)
         changed = {**self.fresh, "revision": "d" * 64, "body": "A different request."}
         self.read.return_value = changed
+        self.repository.return_value = {**self.repository.return_value, "public": True}
         finish = self.post(
             "runner_finish", status="succeeded", outcome="triaged", triage_report=REPORT
         )
@@ -626,8 +627,16 @@ class TriageApiTests(ReviewClaimFixture, TestCase):
         self.item.refresh_from_db()
         self.assertIsNone(self.item.claim_token)
         self.assertEqual(self.item.issue_revision, changed["revision"])
+        self.assertIs(self.item.source_metadata["public_repository"], True)
         self.assertEqual(assessment_state(self.item)[0], "stale")
         self.assertIsNone(current_assessment(self.item))
+
+    def test_visibility_change_does_not_change_triage_issue_identity(self):
+        repository = self.repository.return_value
+        self.repository.side_effect = [{**repository, "public": True}, repository]
+        response = self.source()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIs(response.json()["eligible"], True)
 
     def test_malformed_report_finishes_without_marking_the_issue_ready(self):
         malformed = {**REPORT, "question": "An unexpected question?"}

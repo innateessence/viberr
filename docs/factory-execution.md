@@ -24,14 +24,27 @@ issue claims. When factory mode is off, intake uses the selected implementation
 model and instructions. Run the model-free `compact_worker qualify-roles`
 step after worker boundary qualification on each boot.
 
-When a project approves documentation URLs, qualified intake for an initial
-GitHub issue fix sees the approved list. Intake can select up to three entries
-by number. The trusted runner rechecks approval and anonymously fetches the
-exact HTTPS pages before it records accepted intake or creates a work branch.
-The runner rejects entries containing a known control credential.
-When an essential page lacks approval, intake asks which page to approve.
-Intake uses reference IDs in its result. The runner rejects copies of approved
-URLs in the intake result before saving it.
+In the project's **Advanced settings**, operators can approve individual public
+HTTPS pages. They can also approve an origin such as `https://docs.zepp.com/`
+or a narrower path prefix such as `https://docs.zepp.com/docs/reference/`.
+Intake for an initial GitHub issue fix can select links that already appear in
+the imported description of a public GitHub issue and match those scopes.
+Use a canonical HTTPS link with a plain path. Query strings, fragments, user
+information, encoded paths and identifier-like paths are excluded from scoped
+selection. Intake can select up to three entries by number from a list of at
+most six. Individually approved pages take priority. The runner rejects copies
+of approved URLs in the intake result before saving it.
+
+The trusted runner fetches the exact selected pages anonymously before it
+records accepted intake or creates a work branch. It verifies current approval
+and, for scoped links, current public repository visibility and the frozen
+issue description. It rejects known credential material and private network
+destinations. It sends only the approved URL path and uses one bounded HTTPS
+response without redirects. Scope entries start empty. Changing them revokes
+the previous approval and a new queue attempt takes the new settings. A scope
+authorizes links from the public issue description. Exact URLs support private
+issues or pages absent from the issue. When an essential page is missing from
+the list, intake asks for approval.
 If a selected page is unavailable, History identifies the reference number and
 the run stops before implementation. Restore access to that page and queue the
 issue again.

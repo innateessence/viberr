@@ -21,6 +21,44 @@ class DocumentationProjectTests(TestCase):
             "repository_url": "https://github.com/fixture/device.git",
         }
 
+    def test_scopes_can_be_approved_and_revoked_without_changing_exact_urls(self):
+        project = Project.objects.create(**self.details, documentation_urls=URLS)
+        editor = reverse("edit_project", args=[project.pk])
+        scopes = ["https://docs.zepp.com/docs/reference/", "https://example.org/"]
+        updated_at = project.updated_at
+        for version, value in enumerate((scopes, []), 1):
+            response = self.client.post(
+                editor,
+                {
+                    **self.details,
+                    "edit_version": self.client.get(editor).context["edit_version"],
+                    "documentation_scopes": "\n".join(value),
+                },
+            )
+            self.assertRedirects(response, reverse("project_list"))
+            project.refresh_from_db()
+            self.assertEqual(project.documentation_scopes, value)
+            self.assertEqual(project.documentation_urls, URLS)
+            self.assertEqual(project.documentation_access_version, version)
+            self.assertEqual(project.updated_at, updated_at)
+
+    @override_settings(VIBERR_API_TOKEN="opaque-app-scope-fixture")
+    def test_scope_editor_withholds_invalid_and_credential_bearing_inputs(self):
+        projects = reverse("project_list")
+        for scope in (
+            "https://docs.zepp.com/reference",
+            "https://docs.zepp.com/opaque-app-scope-fixture/",
+            ["https://docs.zepp.com/", "https://docs.python.org/"],
+        ):
+            with self.subTest(scope=scope):
+                response = self.client.post(
+                    projects, {**self.details, "documentation_scopes": scope}
+                )
+                self.assertIn("documentation_scopes", response.context["form"].errors)
+                self.assertContains(response, "Invalid documentation scopes")
+                self.assertNotContains(response, "opaque-app-scope-fixture")
+        self.assertFalse(Project.objects.exists())
+
     @override_settings(VIBERR_API_TOKEN="fixture-queue-token")
     def test_save_exact_order_then_clear_without_affecting_other_project_settings(self):
         projects = reverse("project_list")
@@ -238,6 +276,29 @@ class DocumentationProjectTests(TestCase):
 
 
 class DocumentationUpgradeTests(TransactionTestCase):
+    def test_scopes_start_empty_with_exact_approval_unchanged(self):
+        before = [("projects", "0015_project_build_outputs")]
+        after = [("projects", "0016_project_documentation_scopes")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        previous = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        project = previous.objects.create(
+            name="Existing project",
+            repository_url="https://github.com/fixture/existing.git",
+            documentation_urls=URLS,
+            documentation_access_version=3,
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        current = Project.objects.get(pk=project.pk)
+        self.assertEqual(current.documentation_scopes, [])
+        self.assertEqual(current.documentation_urls, URLS)
+        self.assertEqual(current.documentation_access_version, 3)
+
     def test_existing_project_keeps_its_settings_with_an_empty_approval(self):
         before = [("projects", "0013_automatic_validation_profile")]
         after = [("projects", "0014_project_documentation_urls")]

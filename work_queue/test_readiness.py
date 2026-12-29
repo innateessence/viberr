@@ -167,7 +167,7 @@ class QueueReadinessTests(TestCase):
         first = assess_issue(import_test_issue(self.project, 1))
         second = assess_issue(import_test_issue(self.project, 2))
         with patch(
-            "runner_control.shared_selection.documentation_catalog_is_safe",
+            "runner_control.documentation_approvals.documentation_catalog_is_safe",
             wraps=documentation_catalog_is_safe,
         ) as check:
             response = self.client.get(self.index, {"readiness": "ready"})

@@ -26,6 +26,7 @@ class ProjectAdmin(admin.ModelAdmin):
         "analyze_project",
         "file_issues",
         "documentation_urls",
+        "documentation_scopes",
     )
     list_display = (
         "id",

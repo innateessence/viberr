@@ -11,11 +11,16 @@ from viberr_executor.validation_profile import (
     PROFILE_ID,
     STDLIB_PROFILE_ID,
 )
-from viberr_runner.reference_docs import ReferenceError, validate_catalog
+from viberr_runner.reference_docs import (
+    ReferenceError,
+    validate_catalog,
+    validate_documentation_scopes,
+)
 
 from .validators import normalize_fork_url, normalize_repository_url, validate_branch
 
 MAX_OPEN_PRS = 32767
+DOCUMENTATION_FIELDS = {"documentation_urls", "documentation_scopes"}
 
 
 class ProjectMode(models.TextChoices):
@@ -62,6 +67,7 @@ class Project(models.Model):
     file_issues = models.BooleanField(default=False)
     runner_approvals = models.JSONField(default=dict, blank=True, editable=False)
     documentation_urls = models.JSONField(default=list, blank=True)
+    documentation_scopes = models.JSONField(default=list, blank=True)
     build_outputs = models.JSONField(default=list, blank=True)
     documentation_access_version = models.PositiveBigIntegerField(
         default=0, editable=False
@@ -142,6 +148,7 @@ class Project(models.Model):
         "mode",
         "runner_approvals",
         "documentation_urls",
+        "documentation_scopes",
         "require_independent_review",
         *_publication_fields,
     )
@@ -212,6 +219,10 @@ class Project(models.Model):
             validate_catalog(self.documentation_urls)
         except ReferenceError as exc:
             raise ValidationError({"documentation_urls": str(exc)}) from None
+        try:
+            validate_documentation_scopes(self.documentation_scopes)
+        except ReferenceError as exc:
+            raise ValidationError({"documentation_scopes": str(exc)}) from None
         try:
             parse_build_outputs(self.build_outputs)
         except BuildOutputError:
@@ -367,7 +378,7 @@ class Project(models.Model):
                 ):
                     self.pr_access_version += 1
                     changed_access.add("pr_access_version")
-                if "documentation_urls" in changed_access:
+                if DOCUMENTATION_FIELDS & changed_access:
                     self.documentation_access_version += 1
                     changed_access.add("documentation_access_version")
                 if fields is not None and changed_access:
@@ -419,7 +430,7 @@ class Project(models.Model):
                     for field in self._meta.concrete_fields
                     if field.name
                     not in {
-                        "documentation_urls",
+                        *DOCUMENTATION_FIELDS,
                         "documentation_access_version",
                         "updated_at",
                     }
@@ -431,7 +442,7 @@ class Project(models.Model):
                 )
             ):
                 # Feedback and filing pin the timestamp for changes to their own authority.
-                fields = {"documentation_urls", "documentation_access_version"}
+                fields = DOCUMENTATION_FIELDS | {"documentation_access_version"}
                 self.updated_at = previous.updated_at
             if fields is not None:
                 kwargs["update_fields"] = fields

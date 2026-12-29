@@ -22,6 +22,7 @@ from .github import (
     issue_data,
     open_pull_references,
     repository_issues,
+    repository_metadata,
 )
 from .models import IssueDecision, QueueItem
 from .test_fixtures import assess_issue
@@ -58,6 +59,29 @@ def issue(number=1, **changes):
 class GitHubClientTests(SimpleTestCase):
     def response(self, data):
         return BytesIO(json.dumps(data).encode())
+
+    @patch("work_queue.github.github_read")
+    def test_public_repository_requires_explicit_consistent_github_visibility(
+        self, read
+    ):
+        url = "https://github.com/example/repo.git"
+        data = {
+            "id": 99,
+            "owner": {"id": 42},
+            "html_url": url,
+            "default_branch": "main",
+        }
+        for flags in (
+            {},
+            {"private": False},
+            {"visibility": "public"},
+            {"private": False, "visibility": "internal"},
+            {"private": True, "visibility": "public"},
+        ):
+            read.return_value = {**data, **flags}, {}
+            self.assertNotIn("public", repository_metadata(url, "fixture-token"))
+        read.return_value = {**data, "private": False, "visibility": "public"}, {}
+        self.assertIs(repository_metadata(url, "fixture-token")["public"], True)
 
     @patch("work_queue.github.build_opener")
     def test_fetches_every_page_with_authentication(self, build_opener):

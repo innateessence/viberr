@@ -17,6 +17,7 @@ from .github import (
     GitHubAPIError,
     GitHubRepositoryChanged,
     fetch_analysis_revision,
+    repository_identity,
     repository_issues,
     repository_metadata,
     review_pulls,
@@ -248,6 +249,7 @@ def import_auto_issues(scheduled=False, checkpoint=None, *, job=None):
                                     sync_lock_token=lock,
                                     expected_authority=expected_authority,
                                     repository_id=repository["repository_id"],
+                                    public_repository=repository.get("public") is True,
                                     **issue,
                                 )
                             )
@@ -289,7 +291,9 @@ def import_auto_issues(scheduled=False, checkpoint=None, *, job=None):
                         observed = repository_metadata(
                             project.repository_url, token, project.github_repository_id
                         )
-                        if observed != repository:
+                        if repository_identity(observed) != repository_identity(
+                            repository
+                        ):
                             raise GitHubRepositoryChanged(
                                 "Repository authority changed during review discovery."
                             )

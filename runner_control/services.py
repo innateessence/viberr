@@ -19,7 +19,6 @@ from viberr_runner.private_fix import (
     OUTCOME as PRIVATE_FIX_OUTCOME,
 )
 from viberr_runner.private_fix import operation_id as private_fix_operation
-from viberr_runner.reference_docs import ReferenceError, validate_catalog
 
 from work_queue.models import QueueItem
 from work_queue.services import claim_item, finish_item, reserve_triage
@@ -166,12 +165,8 @@ def claim_run(
                 {field: "Use at most 1000 unique positive project IDs."}
             )
     runner = lock_controller(runner)
-    from .plan_presentation import (
-        DOCUMENTATION_CATALOG_INVALID,
-        DOCUMENTATION_CATALOG_UNAVAILABLE,
-        documentation_catalog_is_safe,
-        present_workspace_payload,
-    )
+    from .documentation_approvals import freeze_documentation
+    from .plan_presentation import present_workspace_payload
 
     exact = item_id is not None or profile_id is not None
     previous = Run.objects.filter(pk=run_id).first()
@@ -383,22 +378,9 @@ def claim_run(
                 "instructions": effective["implementation_instructions"],
             }
             snapshot["effective"] = effective
-        if (
-            item.source == QueueItem.Source.GITHUB
-            and not item.followup
-            and project.documentation_urls
-        ):
-            try:
-                urls = validate_catalog(project.documentation_urls)
-            except ReferenceError:
-                raise RunConflict(DOCUMENTATION_CATALOG_INVALID) from None
-            if not documentation_catalog_is_safe(
-                urls, secrets=(str(item.claim_token), item.claim_token.hex)
-            ):
-                raise RunConflict(DOCUMENTATION_CATALOG_UNAVAILABLE)
-            snapshot["documentation_urls"] = urls
-            snapshot["documentation_access_version"] = (
-                project.documentation_access_version
+        if item.source == QueueItem.Source.GITHUB and not item.followup:
+            snapshot.update(
+                freeze_documentation(item, allow_issue_references=retained is None)
             )
     snapshot["turn"] = "drain" if drain else "ordinary"
     if (
