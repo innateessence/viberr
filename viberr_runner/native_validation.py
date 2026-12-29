@@ -128,7 +128,9 @@ class CandidateSource:
         return hashlib.sha256(self.archive).hexdigest()
 
     @classmethod
-    def from_git(cls, checkout: Path, commit_sha: str) -> "CandidateSource":
+    def from_git(
+        cls, checkout: Path, commit_sha: str, *, deadline: float | None = None
+    ) -> "CandidateSource":
         from viberr_executor.artifacts import pack
         from viberr_executor.contracts import MAX_ARCHIVE, MAX_FILES, Rejected
 
@@ -136,6 +138,13 @@ class CandidateSource:
             raise Rejected("Select an exact candidate commit SHA.")
 
         def git(*arguments: str) -> bytes:
+            expires = (
+                min(time.monotonic() + 60, deadline)
+                if deadline is not None
+                else time.monotonic() + 60
+            )
+            if time.monotonic() >= expires:
+                raise Rejected("Exact candidate Git read exceeded its deadline.")
             environment = {
                 **{
                     key: value
@@ -168,10 +177,9 @@ class CandidateSource:
             try:
                 assert process.stdout is not None
                 selector.register(process.stdout, selectors.EVENT_READ)
-                deadline = time.monotonic() + 60
                 content = bytearray()
                 while selector.get_map():
-                    remaining = deadline - time.monotonic()
+                    remaining = expires - time.monotonic()
                     if remaining <= 0:
                         raise Rejected(
                             "Exact candidate Git read exceeded its deadline."
@@ -186,9 +194,13 @@ class CandidateSource:
                             raise Rejected(
                                 "Git source metadata exceeds its byte limit."
                             )
-                if process.wait(timeout=max(0.1, deadline - time.monotonic())):
+                if process.wait(timeout=max(0.1, expires - time.monotonic())):
                     raise Rejected("The exact candidate Git object is unavailable.")
                 return bytes(content)
+            except subprocess.TimeoutExpired:
+                raise Rejected(
+                    "Exact candidate Git read exceeded its deadline."
+                ) from None
             finally:
                 selector.close()
                 if process.poll() is None:

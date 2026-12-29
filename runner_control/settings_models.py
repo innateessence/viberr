@@ -322,16 +322,31 @@ class RunnerSettings(models.Model):
     def save(self, *args, **kwargs):
         with transaction.atomic():
             list(RunnerSettings.objects.select_for_update().filter(pk=1))
-            if (
-                not self._state.adding
-                and not RunnerSettings.objects.filter(pk=self.pk).exists()
-            ):
+            previous_days = (
+                RunnerSettings.objects.filter(pk=self.pk)
+                .values_list("plan_retention_days", flat=True)
+                .first()
+            )
+            if not self._state.adding and previous_days is None:
                 raise ValidationError("This code runner was deleted.")
             if self.schedule_id == 1:
                 ensure_default_schedule()
             self.full_clean()
             seed = self.pk == 1 and self._state.adding
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None:
+                update_fields = kwargs["update_fields"] = frozenset(update_fields)
             saved = super().save(*args, **kwargs)
+            if (
+                previous_days is not None
+                and previous_days != self.plan_retention_days
+                and (update_fields is None or "plan_retention_days" in update_fields)
+            ):
+                from .retention import expire_retained_fixes
+
+                expire_retained_fixes(
+                    self.pk, min(previous_days, self.plan_retention_days)
+                )
             if seed:
                 with connection.cursor() as cursor:
                     for statement in connection.ops.sequence_reset_sql(

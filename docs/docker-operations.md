@@ -121,6 +121,63 @@ binary or unavailable. Use the code area's scrollbars to inspect long lines.
 See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
 and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 
+### Inspect and publish a retained private fix
+
+In **History**, open **View private result** on a **Fixed privately** attempt.
+When the complete candidate was retained, enter the installation's
+`VIBERR_API_TOKEN` under **Retained candidate** and choose **Download bundle**.
+Open the app over HTTPS for remote access or use `http://127.0.0.1:7777/` on the
+Docker host. The browser sends the token in an authorization header for one action,
+clears the field and checks the SHA-256 digest before saving the download.
+Ordinary History remains accessible without entering the token.
+
+The Git bundle preserves the exact candidate commit chain and includes binary
+changes. It can contain sensitive project contents. Store it in a private location
+and remove local copies when you finish. A bundle larger than 700 KiB is
+unavailable for retention. A candidate without verifiable evidence or withheld
+under the private-evidence rules may also have only a redacted preview.
+The bundle expires with the attempt's context and plan retention window. An
+expired or unavailable candidate cannot be requested for publication.
+
+Inspect the download in a disposable Docker tools container with networking
+disabled, a read-only filesystem and a bounded `/tmp` tmpfs. Copy the candidate
+bundle and a trusted local bundle containing the exact **Base commit** into a
+private named volume and attach it read-only at `/input`. The candidate bundle
+contains objects relative to that base. In the container, substitute the base
+and candidate commits shown in History and the name of the downloaded bundle.
+
+```sh
+set -eu
+base="BASE_COMMIT_FROM_HISTORY"
+candidate="CANDIDATE_COMMIT_FROM_HISTORY"
+bundle="/input/DOWNLOADED_FILENAME"
+git init --bare /tmp/inspect.git
+cd /tmp/inspect.git
+git fetch --no-tags /input/base.bundle 'refs/heads/*:refs/heads/base/*'
+git bundle verify "$bundle"
+git fetch --no-tags "$bundle" HEAD:refs/heads/candidate
+test "$(git rev-parse refs/heads/candidate)" = "$candidate"
+git merge-base --is-ancestor "$base" "$candidate"
+git --no-pager log --format=fuller "$base..$candidate"
+git --no-pager diff --no-ext-diff --no-textconv --binary "$base" "$candidate"
+```
+
+Inspect the saved changes and trusted checks. To authorize delivery, enable
+**Contribute** and **Open and maintain Viberr PRs** for the project with a
+separate publication credential and an approved Code Runner that can perform
+independent review. Refresh the private attempt to see its current eligibility.
+Configuring project access alone does not start publication. Enter the operator
+token again and choose **Request PR** to queue the exact retained candidate for
+fresh validation and independent review. The app rechecks access, repository,
+base, issue and PR capacity for the request. If a check blocks the request,
+History shows the current wait or unavailable state after refresh.
+
+The original attempt keeps its **Fixed privately** result. It shows **PR
+requested** once queued, with a link to the publication attempt after a runner
+claims it. If the request outcome is uncertain, refresh the original attempt
+before trying again. Use the linked attempt and the [recovery procedure](runner-recovery.md)
+to reconcile an uncertain external write. A human reviews and merges the PR.
+
 ## Two-issue trial
 
 Run the bootstrap rehearsal against a fresh disposable four-container
@@ -136,9 +193,12 @@ directory with Queue and History screenshots. Set `VIBERR_CHECK_OUTPUT` to
 choose a fresh directory.
 
 The rehearsal checks repeated discovery, backfill, triage, scoped execution,
-Automatic checks, independent review and publication recovery. It tests that
-opening or closing an unmerged PR and saving a private fix leave the second
-issue waiting. A simulated human merge into the base releases it. The first
+Automatic checks, independent review and publication recovery. It downloads the
+saved private candidate using the operator API and verifies the bundle against
+an independent base checkout. The mode change alone starts no new attempt.
+Repeated explicit requests create one publication attempt, which revalidates and
+reviews the exact retained commit. The second issue waits through the private fix
+and any unmerged PR. A simulated human merge into the base releases it. The first
 candidate's checks run without existing GitHub CI. Any workflow it adds can
 serve later changes once a human merges it and it has been approved on the base.
 
@@ -912,6 +972,11 @@ individual actions. Look for `queue-readiness-*.png` and
 `queue-reset-scope-*.png` among the desktop and mobile operations screenshots.
 The `subscription-windows-*.png` pair shows Health with synthetic confirmation,
 missing coverage, and an incompatible 5-hour reserve.
+The `retained-private-*.png` captures show an eligible candidate and an expired
+request in desktop and mobile History. The disposable browser checks a rejected
+token against the app. It uses controlled responses to test download verification
+and keyboard submission. The two-issue rehearsal separately exercises the
+authenticated API and publication recovery.
 The ordinary browser smoke previews forms without saving them.
 Export selected captures with explicit operator Docker copy and retain them with
 release evidence. The worker's model-free `qualify-roles` step separately runs the

@@ -135,3 +135,18 @@ from .plan_models import ContextSnapshot, PlanVersion  # noqa: F401, E402
 from .factory_models import FactoryArtifact  # noqa: F401, E402
 from .operations_models import RunRetention  # noqa: F401, E402
 from .operations_models import RunnerHealth  # noqa: F401, E402
+
+
+class RetainedFix(models.Model):
+    original = models.OneToOneField(
+        Run, on_delete=models.PROTECT, primary_key=True, related_name="retained_fix"
+    )
+    bundle = models.BinaryField(max_length=700 * 1024, null=True)
+    bundle_digest = models.CharField(max_length=64)
+    binding = models.JSONField()
+    request_id = models.UUIDField(null=True, unique=True, editable=False)
+    request_authority = models.JSONField(default=dict, blank=True)
+    request_closed_reason = models.CharField(max_length=200, default="", blank=True)
+    replay = models.OneToOneField(
+        Run, on_delete=models.PROTECT, null=True, related_name="retained_fix_request"
+    )

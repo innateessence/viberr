@@ -1,6 +1,7 @@
 """Serve actual app routes against isolated trial data and controlled GitHub reads."""
 
 from datetime import timedelta
+from hashlib import sha256
 from ipaddress import ip_address
 import json
 import os
@@ -12,11 +13,14 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
+from django.conf import settings
+from django.core.serializers.json import DjangoJSONEncoder
 from django.http import JsonResponse
 from django.utils.crypto import constant_time_compare
 
 
 RUNNER_TOKEN = "trial-rehearsal-runner"
+OPERATOR_TOKEN = "trial-rehearsal-operator"
 TRIAL_SCOPE = "99:1001,1002"
 REPOSITORY = "example/project"
 REPOSITORY_API = f"/repos/{REPOSITORY}"
@@ -94,6 +98,68 @@ def git_sha(value):
     return value
 
 
+def completed_run_digest(run):
+    rows = {
+        "run": type(run).objects.values().get(pk=run.pk),
+        "contexts": list(run.contexts.values()),
+        "plans": list(run.plans.values()),
+        "artifacts": list(run.factory_artifacts.values()),
+        "evidence": list(run.evidence.values()),
+    }
+    return sha256(
+        json.dumps(rows, cls=DjangoJSONEncoder, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def factory_proof(run):
+    roles = ["intake", "specification", "build", "reviewer-code", "reviewer-security"]
+    results = {
+        str(result_id): payload["receipt"]
+        for result_id, payload in run.evidence.filter(kind="native_agent").values_list(
+            "operation_id", "payload"
+        )
+    }
+    proofs = {}
+    for artifact in run.factory_artifacts.filter(role__in=roles):
+        document = artifact.document
+        coverage = document["payload"].get("review_coverage")
+        result_ids = (
+            [
+                receipt["result_id"]
+                for receipt in [*coverage["batches"], coverage["synthesis"]]
+            ]
+            if coverage is not None
+            else [document["execution"]["result_id"]]
+        )
+        proofs[artifact.role] = {
+            "artifact_id": str(artifact.pk),
+            **{
+                key: document[key]
+                for key in (
+                    "context_id",
+                    "base_sha",
+                    "head_sha",
+                    "tree_sha",
+                    "source_digest",
+                )
+            },
+            "receipts": [
+                {
+                    key: results[result_id][key]
+                    for key in (
+                        "operation_id",
+                        "run_id",
+                        "receipt_digest",
+                        "source_digest",
+                        "export_digest",
+                    )
+                }
+                for result_id in result_ids
+            ],
+        }
+    return proofs
+
+
 class Trial:
     def __init__(self, application):
         self.application = application
@@ -110,7 +176,6 @@ class Trial:
         self.issue_list_deliveries = []
         self.imports = []
         self.publication_observations = []
-        self.private_reset = False
 
     def github(self, url, token, etag="", **kwargs):
         from work_queue.github import GitHubAPIError
@@ -337,7 +402,6 @@ class Trial:
             project.save()
 
     def enter_contribute(self):
-        from django.db import transaction
         from projects.models import ProjectMode
         from runner_control.models import Run
         from viberr_runner.private_fix import OUTCOME
@@ -345,38 +409,25 @@ class Trial:
         from work_queue.models import MergeEvidence, QueueItem
 
         project = self.project()
-        with transaction.atomic():
-            bootstrap = QueueItem.objects.select_for_update().get(
-                project=project, issue_number=1
+        bootstrap = QueueItem.objects.get(project=project, issue_number=1)
+        dependent = QueueItem.objects.get(project=project, issue_number=2)
+        if (
+            project.mode != ProjectMode.PRIVATE
+            or bootstrap.status != QueueItem.Status.SUCCEEDED
+            or issue_readiness(dependent)[0] != "waiting"
+            or MergeEvidence.objects.filter(repository_id=REPOSITORY_ID).exists()
+            or not bootstrap.runs.filter(
+                state=Run.State.COMPLETED,
+                native_outcome=OUTCOME,
+                result_url="",
+            ).exists()
+        ):
+            raise ValueError(
+                "A private success must retain its history and leave #2 waiting."
             )
-            dependent = QueueItem.objects.get(project=project, issue_number=2)
-            if (
-                project.mode != ProjectMode.PRIVATE
-                or bootstrap.status != QueueItem.Status.SUCCEEDED
-                or issue_readiness(dependent)[0] != "waiting"
-                or MergeEvidence.objects.filter(repository_id=REPOSITORY_ID).exists()
-                or not bootstrap.runs.filter(
-                    state=Run.State.COMPLETED,
-                    native_outcome=OUTCOME,
-                    result_url="",
-                ).exists()
-            ):
-                raise ValueError(
-                    "A private success must retain its history and leave #2 waiting."
-                )
-            # Give the Contribute proof a fresh attempt. The private run and its evidence stay immutable.
-            QueueItem.objects.filter(pk=bootstrap.pk).update(
-                status=QueueItem.Status.QUEUED,
-                claim_token=None,
-                started_at=None,
-                finished_at=None,
-                branch_name="",
-                base_branch="",
-            )
-            project.mode = ProjectMode.CONTRIBUTE
-            project.publish_prs = True
-            project.save()
-        self.private_reset = True
+        project.mode = ProjectMode.CONTRIBUTE
+        project.publish_prs = True
+        project.save()
 
     def observe(self, step, data):
         from runner_control.models import Run
@@ -451,7 +502,7 @@ class Trial:
         self.captures_ready |= step == "open"
 
     def proof(self):
-        from runner_control.models import Run
+        from runner_control.models import RetainedFix, Run
         from work_queue.decisions import current_assessment, issue_readiness
         from work_queue.models import MergeEvidence, QueueItem
 
@@ -500,8 +551,22 @@ class Trial:
                     "artifacts": list(
                         run.factory_artifacts.values_list("role", flat=True)
                     ),
+                    "retained_fix": run.configuration_snapshot.get("retained_fix"),
+                    "private_run_sha256": (
+                        completed_run_digest(run)
+                        if run.native_outcome == "fixed_privately"
+                        else None
+                    ),
+                    "factory_proof": (
+                        factory_proof(run)
+                        if run.native_outcome in {"fixed_privately", "delivered"}
+                        else {}
+                    ),
                 }
             )
+        retained_fixes = RetainedFix.objects.filter(
+            original__item__project=project
+        ).values("original_id", "request_id", "replay_id", "bundle_digest")
         return {
             "schema_version": 1,
             "project_id": project.pk,
@@ -516,7 +581,7 @@ class Trial:
                     "issue_number", "pull_number", "merge_sha", "provenance"
                 )
             ),
-            "fixture_requeued_private_success": self.private_reset,
+            "retained_fixes": list(retained_fixes),
         }
 
     def control(self, action, data):
@@ -621,6 +686,7 @@ def main():
     trial = Trial(application)
     try:
         with (
+            patch.object(settings, "VIBERR_API_TOKEN", OPERATOR_TOKEN),
             patch("work_queue.github.github_read", side_effect=trial.github),
             patch(
                 "runner_control.analysis_source.github_read", side_effect=trial.github

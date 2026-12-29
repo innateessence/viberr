@@ -304,6 +304,22 @@ class Client:
     def active(self) -> dict[str, Any]:
         return self.request("GET", "/api/v1/runner/runs/active/")
 
+    def upload_retained_fix(self, run_id, payload, *, checkpoint):
+        return self.request(
+            "POST",
+            f"/api/v1/runner/runs/{run_id}/retained-fix/",
+            payload,
+            checkpoint=checkpoint,
+        )
+
+    def read_retained_fix(self, run_id, claim_token, *, checkpoint):
+        return self.request(
+            "POST",
+            f"/api/v1/runner/runs/{run_id}/retained-fix/read/",
+            {"claim_token": claim_token},
+            checkpoint=checkpoint,
+        )
+
     def reconcile(self, run_id: str) -> dict[str, Any]:
         from uuid import UUID
 

@@ -1,3 +1,4 @@
+from datetime import timedelta
 import re
 from uuid import uuid4
 
@@ -8,7 +9,8 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 
 from .auth import token_digest
-from .models import ContextSnapshot, PlanVersion, Run, RunRetention
+from .configuration import without_automatic_followup_proposal
+from .models import ContextSnapshot, PlanVersion, RetainedFix, Run, RunRetention
 from .services import (
     ANALYSIS_EVIDENCE,
     PUBLICATION_RECEIPTS,
@@ -20,6 +22,7 @@ from .services import (
 from .settings_models import RunnerSettings
 from viberr_runner.native_contract import ARTIFACT_KINDS, digest
 from viberr_runner.private_fix import KIND as PRIVATE_FIX
+from viberr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
 from work_queue.services import normalized_issue_revision
 
 PRESERVED_EVIDENCE = {
@@ -208,6 +211,10 @@ def purge_candidates(runner, now=None):
     return runs.filter(
         due("document_days", "documents_removed_at")
         | due("log_days", "logs_removed_at")
+        | models.Q(
+            retention__documents_removed_at__isnull=False,
+            configuration_snapshot__automatic_followup_baseline__has_key="proposal",
+        )
     )[:100]
 
 
@@ -275,10 +282,16 @@ def purge_run(run_id, now=None):
         "log_days",
     )
     document_days, log_days = runs.values_list("document_days", "log_days").get()
-    if document_days is None and log_days is None:
+    retention = RunRetention.objects.select_for_update().get(run=run)
+    snapshot = without_automatic_followup_proposal(run.configuration_snapshot)
+    has_proposal = snapshot is not run.configuration_snapshot
+    if (
+        document_days is None
+        and log_days is None
+        and not (retention.documents_removed_at and has_proposal)
+    ):
         raise RunConflict("This run has no resolved retention policy.")
     age = (now - run.finished_at).days
-    retention = RunRetention.objects.select_for_update().get(run=run)
     if document_days and 0 < document_days <= age:
         if retention.documents_removed_at is None:
             plans = PlanVersion.objects.filter(run=run)
@@ -293,6 +306,9 @@ def purge_run(run_id, now=None):
                 + contexts.count()
                 + len(summaries)
                 + private_documents.count()
+                + RetainedFix.objects.filter(original=run, bundle__isnull=False).update(
+                    bundle=None
+                )
             )
             if summaries:
                 run.evidence.create(
@@ -356,6 +372,8 @@ def purge_run(run_id, now=None):
                     QueueItem.objects.filter(
                         pk=run.item_id, source_snapshot=original
                     ).update(source_snapshot=tombstone)
+    if retention.documents_removed_at and has_proposal:
+        Run.objects.filter(pk=run.pk).update(configuration_snapshot=snapshot)
     if log_days and 0 < log_days <= age:
         if retention.logs_removed_at is None:
             entries = run.evidence.exclude(kind__in=PRESERVED_EVIDENCE)
@@ -367,3 +385,73 @@ def purge_run(run_id, now=None):
                 Run.objects.filter(pk=run.pk).update(native_status=status)
     retention.save()
     return retention
+
+
+def document_retention_days(run):
+    runs = with_policy(
+        Run.objects.filter(pk=run.pk),
+        run.runner_id,
+        legacy_profile_for_run(run),
+        "document_days",
+    )
+    return runs.values_list("document_days", flat=True).get()
+
+
+@transaction.atomic
+def purge_retained_fixes(now=None):
+    terminal = Run.objects.exclude(state=Run.State.ACTIVE).filter(
+        retained_fix__bundle__isnull=False
+    )
+    if not terminal.exists():
+        return 0
+    lock_controller()
+    now = now or timezone.now()
+    remaining = 100
+    owners = (
+        terminal.order_by("runner_id").values_list("runner_id", flat=True).distinct()
+    )
+    for runner_id in owners:
+        runs = with_policy(
+            terminal.filter(runner_id=runner_id).alias(
+                retention_age=ExtractDay(models.Value(now) - models.F("finished_at"))
+            ),
+            runner_id,
+            legacy_profile(runner_id),
+            "document_days",
+        )
+        expired = runs.filter(
+            ~models.Q(
+                state=Run.State.COMPLETED,
+                native_outcome=PRIVATE_FIX_OUTCOME,
+                result_status="succeeded",
+            )
+            | due("document_days")
+            | models.Q(document_days__isnull=True)
+            | models.Q(document_days__lte=0)
+            | models.Q(retention__documents_removed_at__isnull=False)
+        )
+        identities = list(
+            expired.order_by("finished_at", "pk").values_list("pk", flat=True)[
+                :remaining
+            ]
+        )
+        # Keep the request and replay identities after the underlying source expires.
+        remaining -= RetainedFix.objects.filter(original_id__in=identities).update(
+            bundle=None
+        )
+        if not remaining:
+            break
+    return 100 - remaining
+
+
+def expire_retained_fixes(profile_id, days):
+    now = timezone.now()
+    if days >= now.date().toordinal():
+        return
+    # Apply the earlier cutoff before the policy change becomes visible to readers.
+    RetainedFix.objects.filter(
+        **{f"original__{PROFILE_PIN}": profile_id},
+        original__state=Run.State.COMPLETED,
+        original__finished_at__lte=now - timedelta(days=days),
+        bundle__isnull=False,
+    ).update(bundle=None)

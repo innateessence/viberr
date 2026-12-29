@@ -248,6 +248,60 @@ def add_visual_review(project, identity):
     )
 
 
+def add_retained_history():
+    from django.test import Client, SimpleTestCase
+    from django.utils import timezone
+    from runner_control.models import RetainedFix, Run, RunRetention
+    from runner_control.retained_selection import request_wait_reason
+    from runner_control.settings_models import RunnerSettings
+    from runner_control.test_retained_history import RetainedHistoryFixture
+    from viberr_runner.private_fix import OUTCOME
+    from work_queue.models import QueueItem
+
+    class BrowserFixture(RetainedHistoryFixture, SimpleTestCase):
+        pass
+
+    fixture = BrowserFixture()
+    fixture.client = Client()
+    fixture.profile_id = RunnerSettings.objects.create(
+        name="Retained History example"
+    ).pk
+    fixture.setUp()
+    fix = fixture.complete_retained_fix()
+    fixture.allow_retained_publication()
+    fixture.run.refresh_from_db()
+    reason = request_wait_reason(fixture.run)
+    if reason:
+        raise RuntimeError(
+            f"The retained History fixture needs local publication eligibility. {reason}"
+        )
+
+    finished = timezone.now()
+    item = QueueItem.objects.create(
+        project=fixture.project,
+        title="Expired private candidate example",
+        status=QueueItem.Status.SUCCEEDED,
+        finished_at=finished,
+    )
+    run = Run.objects.create(
+        item=item,
+        runner=fixture.runner,
+        state=Run.State.COMPLETED,
+        stage=Run.Stage.FINISHED,
+        finished_at=finished,
+        result_status=QueueItem.Status.SUCCEEDED,
+        native_outcome=OUTCOME,
+        configuration_snapshot={"fix_intent": "private"},
+    )
+    RetainedFix.objects.create(
+        original=run,
+        binding=fix.binding,
+        bundle_digest=fix.bundle_digest,
+        request_id=uuid4(),
+    )
+    RunRetention.objects.create(run=run, documents_removed_at=finished)
+
+
 def add_issue_assessments():
     from credentials.models import Credential
     from django.utils import timezone
@@ -754,6 +808,7 @@ def main():
         )
         add_missing_inputs(project, identity)
         add_visual_review(project, identity)
+        add_retained_history()
 
 
 if __name__ == "__main__":

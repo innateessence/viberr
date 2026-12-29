@@ -1,9 +1,11 @@
 """Capture real browser PNGs from the disposable Docker application."""
 
 import asyncio
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from playwright.async_api import async_playwright, expect
@@ -20,6 +22,13 @@ from viberr_runner.browser_receipts import (
 
 ROOT = Path("/artifacts")
 BASE = os.environ.get("VIBERR_BROWSER_BASE_URL", "http://viberr:8000")
+BROWSER_LOOPBACK = "http://127.0.0.1:8000"
+
+
+async def forward_loopback_browser(route):
+    url = BASE + route.request.url.removeprefix(BROWSER_LOOPBACK)
+    response = await route.fetch(url=url, max_redirects=0)
+    await route.fulfill(response=response)
 
 
 async def check_task_models(page):
@@ -341,6 +350,7 @@ async def check_configuration(page, name, folder, *, disposable):
     captures.extend(await capture_issue_assessment(page, name, folder))
     captures.extend(await capture_queue_readiness(page, name, folder))
     captures.extend(await capture_visual_review(page, name, folder))
+    captures.extend(await capture_retained_history(page, name, folder))
     return captures
 
 
@@ -591,6 +601,132 @@ async def capture_visual_review(page, name, folder):
     await page.get_by_role("link", name="Back to History", exact=True).click()
     await expect(page).to_have_url(history_url)
     return [{"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}]
+
+
+async def capture_retained_history(page, name, folder):
+    await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
+    candidate = page.get_by_role(
+        "link", name="Retained private candidate example", exact=True
+    )
+    expired = page.get_by_role(
+        "link", name="Expired private candidate example", exact=True
+    )
+    candidate_path = urlsplit(await candidate.get_attribute("href")).path
+    expired_path = urlsplit(await expired.get_attribute("href")).path
+    await candidate.click()
+    token = page.get_by_label("Operator API token", exact=True)
+    await expect(token).to_be_hidden()
+    status = page.locator("[data-private-action-status]")
+    await expect(status).to_contain_text("HTTPS or a loopback address.")
+
+    controlled_token = "controlled-retained-browser-token"
+    contents = b"controlled complete candidate download\x00\xff"
+    digest = sha256(contents).hexdigest()
+    downloads = 0
+    requests = 0
+
+    async def controlled_route(route):
+        # The app supplies History HTML and real rejection of an invalid token.
+        # Keep successful writes and binary transport under browser-test control.
+        nonlocal downloads, requests
+        request = route.request
+        path = urlsplit(request.url).path
+        auth = (await request.all_headers()).get("authorization")
+        controlled = auth == f"Bearer {controlled_token}"
+        if controlled and path.endswith("/retained-fix/") and request.method == "GET":
+            downloads += 1
+            await route.fulfill(
+                content_type="application/octet-stream",
+                headers={
+                    "X-Viberr-Bundle-Digest": "0" * 64 if downloads == 1 else digest
+                },
+                body=contents,
+            )
+        elif (
+            controlled
+            and path.endswith("/retained-fix/request-pr/")
+            and request.method == "POST"
+        ):
+            if request.post_data:
+                raise RuntimeError(
+                    "The operator token must be sent only in its header."
+                )
+            requests += 1
+            await route.fulfill(json={"request_id": str(uuid4())})
+        elif requests and path == candidate_path:
+            current = await route.fetch(url=BASE + expired_path, max_redirects=0)
+            await route.fulfill(response=current)
+        else:
+            await forward_loopback_browser(route)
+
+    pattern = BROWSER_LOOPBACK + "/**"
+    await page.route(pattern, controlled_route)
+    try:
+        await page.goto(
+            BROWSER_LOOPBACK + candidate_path + "#retained-candidate",
+            wait_until="networkidle",
+        )
+        await expect(token).to_be_visible()
+        await expect(
+            page.get_by_role("button", name="Request PR", exact=True)
+        ).to_be_visible()
+        panel = page.get_by_role("region", name="Private fix", exact=True)
+        before = folder / f"retained-private-fix-{name}.png"
+        await token.focus()
+        await panel.screenshot(path=before)
+
+        await token.fill("invalid-retained-browser-token")
+        async with page.expect_event(
+            "requestfinished",
+            predicate=lambda request: request.method == "GET"
+            and urlsplit(request.url).path.endswith("/retained-fix/"),
+        ):
+            await token.press("Enter")
+        await expect(status).to_have_text("The operator API token was rejected.")
+        await expect(token).to_have_value("")
+
+        await token.fill(controlled_token)
+        await token.press("Enter")
+        await expect(status).to_have_text("The download failed digest verification.")
+        await expect(token).to_have_value("")
+
+        await token.fill(controlled_token)
+        async with page.expect_download() as pending_download:
+            await token.press("Enter")
+        downloaded = await pending_download.value
+        if (
+            not downloaded.suggested_filename.endswith(".bundle")
+            or (await downloaded.path()).read_bytes() != contents
+        ):
+            raise RuntimeError("The complete verified response was not downloaded.")
+        await expect(status).to_have_text("Download started.")
+        await expect(token).to_have_value("")
+
+        await token.fill(controlled_token)
+        await token.press("Tab")
+        await page.keyboard.press("Tab")
+        publish = page.get_by_role("button", name="Request PR", exact=True)
+        await expect(publish).to_be_focused()
+        await page.keyboard.press("Enter")
+        expiry = panel.get_by_text(
+            "The retained bundle expired under artifact retention."
+        )
+        await expect(expiry).to_have_count(1)
+        await expect(expiry).to_be_visible()
+        await expect(panel.get_by_text("PR requested.", exact=False)).to_be_visible()
+        await expect(token).to_have_count(0)
+        if requests != 1:
+            raise RuntimeError(
+                "The explicit keyboard action did not submit one request."
+            )
+        after = folder / f"retained-private-expired-{name}.png"
+        await panel.screenshot(path=after)
+        return [
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+            for path in (before, after)
+        ]
+    finally:
+        await page.unroute(pattern, controlled_route)
 
 
 async def capture_issue_assessment(page, name, folder):

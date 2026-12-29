@@ -77,7 +77,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             type(selected).objects.filter(pk=selected.pk).update(
                 encrypted_payload=selected.encrypted_payload
             )
-        saved = RunnerSettings.objects.get(pk=1)
+        saved = RunnerSettings.objects.get(pk=self.profile_id)
         saved.enabled = True
         saved.validation_commands = []
         saved.execution_policy.update(

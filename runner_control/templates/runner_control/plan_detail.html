@@ -1,7 +1,11 @@
 {% extends "base.html" %}
-{% load runner_display %}
+{% load runner_display static %}
 {% block title %}{{ run.item.title }} · Run detail{% endblock %}
 {% block history_current %} aria-current="page"{% endblock %}
+{% block extra_styles %}{% if retained_fix.can_download %}
+<link rel="stylesheet" href="{% static 'runner_control/private_actions.css' %}">
+<script src="{% static 'runner_control/private_actions.js' %}" defer></script>
+{% endif %}{% endblock %}
 {% block heading %}<section class="page-heading"><div><h1>{{ run.item.title|default:"Runner attempt" }}</h1><p class="subtitle">{{ run.runner.name }} · {{ run.get_state_display }} · {{ run.get_stage_display }}</p></div><a class="button-filter" href="{{ back_url }}">Back to {{ back_label }}</a></section>{% endblock %}
 {% block content %}
 <nav class="inline-actions attempt-sections" aria-label="Run sections">
@@ -43,7 +47,9 @@
 {% if run.cancellation_requested_at %}<p>Cancellation requested {{ run.cancellation_requested_at }}. {% if run.cancellation_confirmed_at %}Process termination confirmed.{% else %}Awaiting confirmed backend and process termination. The claim remains owned.{% endif %}</p>{% else %}
 <form method="post" class="operator-action" action="{% url 'runner_operator_cancel' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<label for="cancel-reason">Cancellation reason</label><input id="cancel-reason" name="reason" maxlength="2000" required value="Operator requested cancellation"><button class="button-filter" type="submit">Request cancellation</button></form>{% endif %}
 <p>Recovery: stop the owning runner before inspecting its private journal and volume. Resume with that same volume and controller identity. A missing volume or uncertain external outcome requires reconciliation; elapsed time grants no ownership.</p>{% endif %}
-{% if run.item.deleted_at %}<p class="field-hint">This work item was deleted. Its history is retained; it cannot be retried.</p>{% elif native_run and not triage_run and run.state != "empty" and run.state != "obsolete" %}
+{% if run.item.deleted_at %}<p class="field-hint">This work item was deleted. Its history is retained; it cannot be retried.</p>{% elif retained_retry_admin %}
+<p>Use the work queue admin to requeue this task for a fresh attempt.</p>
+{% elif native_run and not triage_run and run.state != "empty" and run.state != "obsolete" and not retained_replay and not retained_fix.request_id %}
 <form method="post" class="operator-action" action="{% url 'runner_operator_retry' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<button class="button-filter" type="submit">{% if run.state == "active" %}Stop and retry{% else %}Retry task{% endif %}</button></form>
 {% endif %}
 <details><summary>Effective configuration at claim · {{ run.configuration_revision }}</summary><pre>{{ configuration_json }}</pre></details>
