@@ -3,7 +3,7 @@ set -eu
 
 tools=$1
 scratch=$2
-export TRIAL_TOOLS="$tools" TRIAL_MAVEN_REPOSITORY="$tools/maven"
+export TRIAL_TOOLS="$tools"
 export TRIAL_LINT_INPUT="$scratch/android-lint-input"
 export JAVA_HOME="$tools/jdk" ANDROID_HOME="$tools/sdk/usr/lib/android-sdk"
 export ANDROID_SDK_ROOT="$ANDROID_HOME" ANDROID_SDK_HOME="$scratch"
@@ -17,13 +17,18 @@ touch "$scratch/trial-build-sentinel"
 cd "$(dirname "$0")"
 (
     cd android
-    "$tools/gradle/bin/gradle" --offline -Dorg.gradle.jvmargs= testDebugUnitTest lintDebug assembleDebug
-    python -I ../outputs.py build
+    "$tools/gradle/bin/gradle" --offline -Dorg.gradle.jvmargs= \
+        --project-cache-dir "$scratch/android-package-cache" \
+        -PtrialBuildDir="$scratch/android-package" testDebugUnitTest lintDebug assembleDebug
+    python -I ../outputs.py "$scratch/android-package"
 )
 (
-    cd watch
+    mkdir "$scratch/watch-package"
+    cp watch/package.json watch/package-lock.json watch/watch.mjs watch/watch.test.mjs "$scratch/watch-package/"
+    cd "$scratch/watch-package"
     npm cache add "$tools/npm/is-number-7.0.0.tgz" --offline
     npm ci --offline --ignore-scripts --no-audit --no-fund
+    unset VIBERR_BUILD_DIR
     npm test
 )
 du -sB1 "$tools" "$scratch" "$PWD"

@@ -3,13 +3,14 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import stat
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
+
+from .native_contract import NativeContractError, checkout_branch
 
 
 class WorkspaceError(Exception):
@@ -69,10 +70,10 @@ def git(
 
 
 def validate_branch(branch: str) -> None:
-    if not isinstance(branch, str) or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch
-    ):
-        raise WorkspaceError("Invalid checkout branch.")
+    try:
+        checkout_branch(branch)
+    except NativeContractError:
+        raise WorkspaceError("Invalid checkout branch.") from None
     git(["check-ref-format", "--branch", branch])
 
 

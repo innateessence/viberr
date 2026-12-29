@@ -5,7 +5,7 @@ from datetime import UTC, timedelta
 from uuid import uuid4, uuid5
 
 from django.db import transaction
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -139,6 +139,30 @@ class IssueFilingAPITests(FilingFixture, TestCase):
 
     def dispatch(self, prepared):
         return self.filing("dispatch", digest=prepared["digest"], actor_id=155)
+
+    def test_trial_scope_prevents_issue_filing_and_keeps_reconciliation(self):
+        self.complete()
+        prepared = self.ready()
+        with override_settings(VIBERR_TRIAL_SCOPE="99:1001,1002"):
+            self.assert_done(self.dispatch(prepared))
+            self.assertFalse(
+                self.run.evidence.filter(kind=ISSUE_FILING_DISPATCH).exists()
+            )
+        self.assertEqual(self.dispatch(prepared).json()["status"], "send")
+        with override_settings(VIBERR_TRIAL_SCOPE="99:1001,1002"):
+            self.assert_done(
+                self.filing("confirm", digest=prepared["digest"], actor_id=155)
+            )
+            self.assertEqual(self.filing().json()["status"], "reconcile")
+
+    def test_documentation_edit_does_not_invalidate_prepared_filing(self):
+        self.complete()
+        prepared = self.ready()
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
+        self.assertEqual(self.dispatch(prepared).json()["status"], "send")
 
     def test_verified_run_keeps_private_result_and_records_one_dispatch(self):
         snapshot = self.run.configuration_snapshot

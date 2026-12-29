@@ -218,19 +218,25 @@ class NativeWorkspaceTests(unittest.TestCase):
                         "base_revision": self.workspace.base_revision,
                     },
                 },
-                "validation": {"evidence": {"tree_sha": exact.tree_sha}},
             },
         )
         delivery = NativeDelivery(host)
-        delivery.verify()
-        stray = checkout / "ignored-untracked"
-        stray.touch()
-        with self.assertRaisesRegex(DeliveryError, "uncommitted changes"):
+        with patch("viberr_runner.native_delivery.verified_validation") as validation:
+            with self.assertRaisesRegex(DeliveryError, "Publication tree differs"):
+                delivery.verify()
+            validation.assert_not_called()
+
+            host.native["candidate"]["workspace"]["tree_sha"] = exact.tree_sha
             delivery.verify()
-        stray.unlink()
-        git(["update-index", "--force-remove", "old.py"], checkout)
-        with self.assertRaisesRegex(DeliveryError, "uncommitted changes"):
-            delivery.verify()
+            validation.assert_called_once_with(host, exact)
+            stray = checkout / "ignored-untracked"
+            stray.touch()
+            with self.assertRaisesRegex(DeliveryError, "uncommitted changes"):
+                delivery.verify()
+            stray.unlink()
+            git(["update-index", "--force-remove", "old.py"], checkout)
+            with self.assertRaisesRegex(DeliveryError, "uncommitted changes"):
+                delivery.verify()
 
     def test_import_rejects_a_new_path_ignored_by_either_tree(self):
         from viberr_executor.artifacts import unpack

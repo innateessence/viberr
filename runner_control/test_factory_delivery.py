@@ -389,11 +389,31 @@ class PublicationObservationTests(PublicationObservationMixin, TestCase):
             )
 
     def test_open_pr_records_awaiting_human_review_without_merge_evidence(self):
-        self.assertEqual(self.observe()["status"], "awaiting_review")
+        repository = self.workspace["repository"]
+        metadata = {
+            "id": 123,
+            "full_name": repository,
+            "owner": {"id": 456},
+            "html_url": f"https://github.com/{repository}",
+            "default_branch": "main",
+        }
+        responses = {
+            ("GET", "/repositories/123"): metadata,
+            ("GET", f"/repos/{repository}/pulls/9"): self.provider.raw,
+        }
+
+        def read(method, path):
+            return deepcopy(responses[method, path])
+
+        with (
+            patch.object(MergeGitHub, "request", side_effect=read),
+            patch("viberr_runner.processes.run", side_effect=FileNotFoundError) as run,
+        ):
+            self.assertEqual(observe_run(self.run.pk)["status"], "awaiting_review")
+        run.assert_not_called()
         self.assertFalse(MergeEvidence.objects.exists())
         observation = self.run.evidence.get(kind="publication_observation").payload
         self.assertIsNone(observation["merged_by"])
-        self.assertTrue(all(method == "GET" for method, _ in self.provider.calls))
 
     def test_closed_unmerged_pr_does_not_unlock_dependency(self):
         self.issue_source()

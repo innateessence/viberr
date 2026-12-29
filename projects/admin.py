@@ -20,7 +20,13 @@ class ProjectAdminForm(forms.ModelForm):
 @admin.register(Project)
 class ProjectAdmin(admin.ModelAdmin):
     form = ProjectAdminForm
-    exclude = ("review_prs", "publish_reviews", "analyze_project", "file_issues")
+    exclude = (
+        "review_prs",
+        "publish_reviews",
+        "analyze_project",
+        "file_issues",
+        "documentation_urls",
+    )
     list_display = (
         "id",
         "name",

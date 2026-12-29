@@ -13,6 +13,10 @@ urlpatterns = [
         name="auto_queue",
     ),
     path("items/<int:pk>/remove/", views.remove_item, name="remove_item"),
+    path("items/<int:pk>/readiness/", views.issue_readiness, name="issue_readiness"),
+    path(
+        "issues/reset-stale/", views.reset_stale_issues_view, name="reset_stale_issues"
+    ),
     path("issues/sync/", views.sync_issues, name="sync_issues"),
     path("api/v1/items/", api.enqueue, name="api_enqueue"),
     path("api/v1/items/claim/", api.claim, name="api_claim"),

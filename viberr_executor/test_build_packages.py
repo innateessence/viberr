@@ -1,5 +1,8 @@
 import base64
+from dataclasses import replace
+import errno
 import gzip
+from hashlib import sha512
 import io
 import lzma
 from pathlib import Path
@@ -11,10 +14,10 @@ import unittest
 from unittest.mock import call, patch
 import zipfile
 
-from .build_downloads import PackageError, download_packages
+from .build_downloads import DownloadExit, PackageError, download_packages
 from .build_packages import materialize_packages
 from .build_plan import MIB, BuildPlanError, parse_build_plan, validate_locks
-from .build_task import _run_checks, _verify_locks
+from .build_task import DOWNLOAD_WAIT, _run_checks, _verify_locks, run
 from .contracts import digest
 
 
@@ -44,6 +47,14 @@ def plan(*packages):
         "packages": list(packages),
         "checks": [{"cwd": ".", "argv": ["./check"]}],
     }
+
+
+def automatic_plan(*packages):
+    data = plan(*packages)
+    data["schema_version"] = 2
+    data["checks"][0]["argv"] = ["${TOOLS}/fixture/test-tool"]
+    data["checks"][0]["evidence"] = [{"kind": "junit", "path": "source/results.xml"}]
+    return data
 
 
 def tar(*members, mode="w:gz"):
@@ -92,6 +103,16 @@ class BuildPlanTests(unittest.TestCase):
         for files in ({}, {"versions.lock": (0o644, LOCK + b"\n")}):
             with self.assertRaisesRegex(BuildPlanError, "missing or changed"):
                 validate_locks(frozen, files)
+
+    def test_only_version_two_accepts_a_canonical_additional_sha512_digest(self):
+        integrity = sha512(PACKAGE).hexdigest()
+        pinned = {**package(), "sha512": integrity}
+        with self.assertRaises(BuildPlanError):
+            parse_build_plan(plan(pinned))
+        parsed = parse_build_plan(automatic_plan(pinned))
+        self.assertEqual(parsed.packages[0].sha512, integrity)
+        with self.assertRaisesRegex(BuildPlanError, "exact SHA-512"):
+            parse_build_plan(automatic_plan({**pinned, "sha512": integrity.upper()}))
 
     def test_refuses_unapproved_url_forms_and_path_prefixes(self):
         for url in (
@@ -240,6 +261,31 @@ class BuildDownloadTests(unittest.TestCase):
                 )
         self.connection.assert_called_once()
 
+    def test_automatic_sha512_mismatch_blocks_cold_and_warm_setup(self):
+        original = package()
+        wrong = parse_build_plan(
+            automatic_plan(
+                {**original, "sha512": sha512(b"different bytes").hexdigest()}
+            )
+        )
+        exact = parse_build_plan(
+            automatic_plan({**original, "sha512": sha512(PACKAGE).hexdigest()})
+        )
+        artifact = self.directory / digest(PACKAGE)
+        self.connection.return_value.getresponse.return_value = _Response(PACKAGE)
+        with self.assertRaisesRegex(PackageError, "SHA-512") as cold:
+            download_packages(wrong, self.directory, PROXY)
+        self.assertEqual(cold.exception.setup_exit, DownloadExit.INTEGRITY)
+        self.assertEqual(list(self.directory.iterdir()), [])
+        self.connection.return_value.getresponse.return_value = _Response(PACKAGE)
+        download_packages(exact, self.directory, PROXY)
+        self.connection.reset_mock()
+        with self.assertRaisesRegex(PackageError, "SHA-512") as warm:
+            download_packages(wrong, self.directory, PROXY)
+        self.assertEqual(warm.exception.setup_exit, DownloadExit.INTEGRITY)
+        self.assertEqual(artifact.read_bytes(), PACKAGE)
+        self.connection.assert_not_called()
+
     def test_interruption_cleans_partial_file_and_redacts_grant(self):
         class Interrupted(_Response):
             def read(self, *args):
@@ -253,6 +299,41 @@ class BuildDownloadTests(unittest.TestCase):
             download_packages(self.build, self.directory, PROXY)
         self.assertNotIn(TOKEN, str(failure.exception))
         self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_automatic_setup_distinguishes_integrity_availability_and_storage(self):
+        environment = {
+            "VIBERR_PHASE": "setup",
+            "VIBERR_BUILD_PLAN": "unused",
+            "VIBERR_BUILD_PACKAGES": str(self.directory),
+            "HTTPS_PROXY": PROXY,
+        }
+        for body, status, code in (
+            (b"X" * len(PACKAGE), 200, DownloadExit.INTEGRITY),
+            (b"", 503, DownloadExit.UNAVAILABLE),
+            (PACKAGE, 200, DownloadExit.WORKSPACE),
+        ):
+            for version in (1, 2):
+                with (
+                    self.subTest(version=version, failure=code),
+                    patch("viberr_executor.build_task.os.getuid", return_value=1000),
+                    patch(
+                        "viberr_executor.build_task._plan",
+                        return_value=replace(self.build, version=version),
+                    ),
+                    patch("viberr_executor.build_task._verify_locks"),
+                    patch(
+                        "viberr_executor.build_downloads.NamedTemporaryFile",
+                        wraps=tempfile.NamedTemporaryFile,
+                    ) as temporary,
+                ):
+                    response = _Response(body)
+                    response.status = status
+                    self.connection.return_value.getresponse.return_value = response
+                    if code == DownloadExit.WORKSPACE:
+                        temporary.side_effect = OSError(errno.ENOSPC, "workspace full")
+                    expected = code if version == 2 else DOWNLOAD_WAIT
+                    self.assertEqual(run("download", environment), expected)
+                    self.assertEqual(list(self.directory.iterdir()), [])
 
 
 class BuildMaterializationTests(unittest.TestCase):

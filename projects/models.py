@@ -6,7 +6,12 @@ from django.db import models, transaction
 from django.utils import timezone
 
 from viberr_app.managers import ActiveManager
-from viberr_executor.validation_profile import PROFILE_ID, STDLIB_PROFILE_ID
+from viberr_executor.validation_profile import (
+    AUTOMATIC_PROFILE_ID,
+    PROFILE_ID,
+    STDLIB_PROFILE_ID,
+)
+from viberr_runner.reference_docs import ReferenceError, validate_catalog
 
 from .validators import normalize_fork_url, normalize_repository_url, validate_branch
 
@@ -21,6 +26,7 @@ class ProjectMode(models.TextChoices):
 
 
 class ValidationChecks(models.TextChoices):
+    AUTOMATIC = AUTOMATIC_PROFILE_ID, "Automatic"
     VIBERR = PROFILE_ID, "Viberr"
     STDLIB = STDLIB_PROFILE_ID, "Python 3.12 unittest"
     UNSUPPORTED = "unsupported", "No supported checks"
@@ -56,6 +62,11 @@ class Project(models.Model):
     analyze_project = models.BooleanField(default=False)
     file_issues = models.BooleanField(default=False)
     runner_approvals = models.JSONField(default=dict, blank=True, editable=False)
+    documentation_urls = models.JSONField(default=list, blank=True)
+    build_outputs = models.JSONField(default=list, blank=True)
+    documentation_access_version = models.PositiveBigIntegerField(
+        default=0, editable=False
+    )
     access_version = models.PositiveBigIntegerField(default=0, editable=False)
     pr_access_version = models.PositiveBigIntegerField(default=0, editable=False)
     # An empty value preserves the original runner-specific execution policy.
@@ -131,6 +142,7 @@ class Project(models.Model):
     _access_fields = (
         "mode",
         "runner_approvals",
+        "documentation_urls",
         "require_independent_review",
         *_publication_fields,
     )
@@ -138,6 +150,7 @@ class Project(models.Model):
         *_workflow_fields,
         *_access_fields,
         "validation_profile",
+        "build_outputs",
         "max_open_prs",
     )
 
@@ -167,7 +180,7 @@ class Project(models.Model):
             if fields is None or field in fields:
                 value = getattr(self, field)
                 loaded[field] = (
-                    deepcopy(value) if field == "runner_approvals" else value
+                    deepcopy(value) if isinstance(value, (dict, list)) else value
                 )
         self._loaded_settings = loaded
 
@@ -192,9 +205,20 @@ class Project(models.Model):
     def clean(self):
         super().clean()
         from credentials.models import Credential
+        from viberr_executor.build_outputs import BuildOutputError, parse_build_outputs
         from .access import validate_approvals
 
         validate_approvals(self.runner_approvals)
+        try:
+            validate_catalog(self.documentation_urls)
+        except ReferenceError as exc:
+            raise ValidationError({"documentation_urls": str(exc)}) from None
+        try:
+            parse_build_outputs(self.build_outputs)
+        except BuildOutputError:
+            raise ValidationError(
+                {"build_outputs": "Enter up to three distinct supported package paths."}
+            ) from None
 
         if (
             self.credential_id
@@ -262,7 +286,7 @@ class Project(models.Model):
             }
         return None
 
-    def save(self, *args, **kwargs):
+    def save(self, *args, touch_updated_at=False, **kwargs):
         from runner_control.settings_models import RunnerSettings
         from .access import approval_recipients
 
@@ -318,6 +342,9 @@ class Project(models.Model):
             self.file_issues = contribute and self.analyze_project and self.file_issues
             self.access_version = previous.access_version if previous else 0
             self.pr_access_version = previous.pr_access_version if previous else 0
+            self.documentation_access_version = (
+                previous.documentation_access_version if previous else 0
+            )
             self.full_clean()
             if previous:
                 changed_access = {
@@ -341,6 +368,9 @@ class Project(models.Model):
                 ):
                     self.pr_access_version += 1
                     changed_access.add("pr_access_version")
+                if "documentation_urls" in changed_access:
+                    self.documentation_access_version += 1
+                    changed_access.add("documentation_access_version")
                 if fields is not None and changed_access:
                     fields |= changed_access | {"updated_at"}
             if self.issue_monitoring_enabled and not self.enabled_at:
@@ -380,6 +410,30 @@ class Project(models.Model):
                         "sync_lock_until",
                         "updated_at",
                     }
+            if (
+                previous is not None
+                and not touch_updated_at
+                and self.documentation_access_version
+                != previous.documentation_access_version
+                and not any(
+                    getattr(self, field.attname) != getattr(previous, field.attname)
+                    for field in self._meta.concrete_fields
+                    if field.name
+                    not in {
+                        "documentation_urls",
+                        "documentation_access_version",
+                        "updated_at",
+                    }
+                    and (
+                        fields is None
+                        or field.name in fields
+                        or field.attname in fields
+                    )
+                )
+            ):
+                # Feedback and filing pin the timestamp for changes to their own authority.
+                fields = {"documentation_urls", "documentation_access_version"}
+                self.updated_at = previous.updated_at
             if fields is not None:
                 kwargs["update_fields"] = fields
             result = super().save(*args, **kwargs)

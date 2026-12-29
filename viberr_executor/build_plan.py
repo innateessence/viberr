@@ -13,6 +13,13 @@ MAX_PACKAGE_BYTES = 384 * MIB
 MAX_DOWNLOAD_BYTES = 768 * MIB
 MAX_EXPANDED_BYTES = 1200 * MIB
 MAX_PACKAGE_ENTRIES = 50000
+MAX_AUTOMATIC_EVIDENCE = 32
+MAX_AUTOMATIC_CHECK_INPUT = 10 * 1024
+NATIVE_EVIDENCE = "native-x11"
+NATIVE_WIDTH = 640
+NATIVE_HEIGHT = 480
+NATIVE_REPETITIONS = 2
+MAX_NATIVE_BYTES = MIB
 
 # The image and runner own network policy. A plan only selects package paths.
 PACKAGE_ORIGINS = {
@@ -50,12 +57,23 @@ class Package:
     format: str
     target: str
     strip_components: int
+    sha512: str = ""
+
+
+@dataclass(frozen=True)
+class Evidence:
+    kind: str
+    path: str
+    required_entries: tuple[str, ...] = ()
+    entry_prefixes: tuple[tuple[str, bytes], ...] = ()
+    prefix: bytes = b""
 
 
 @dataclass(frozen=True)
 class Check:
     cwd: str
     argv: tuple[str, ...]
+    evidence: tuple[Evidence, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -63,6 +81,7 @@ class BuildPlan:
     locks: tuple[Lock, ...]
     packages: tuple[Package, ...]
     checks: tuple[Check, ...]
+    version: int = 1
 
 
 def relative_path(value: Any, *, root: bool = False) -> str:
@@ -126,8 +145,18 @@ def _sha256(value: Any) -> str:
         raise BuildPlanError("Build inputs require exact SHA-256 digests.") from None
 
 
-def _package(value: Any) -> Package:
-    data = _fields(value, set(Package.__dataclass_fields__))
+def _package(value: Any, version: int) -> Package:
+    keys = set(Package.__dataclass_fields__) - {"sha512"}
+    if version == 2 and isinstance(value, dict) and "sha512" in value:
+        keys.add("sha512")
+    data = _fields(value, keys)
+    checksum = data.get("sha512", "")
+    if "sha512" in data and (
+        not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{128}", checksum)
+    ):
+        raise BuildPlanError(
+            "Packages require exact SHA-512 integrity digests when supplied."
+        )
     for key in ("name", "version"):
         item = data[key]
         if not isinstance(item, str) or not re.fullmatch(
@@ -159,12 +188,92 @@ def _package(value: Any) -> Package:
         kind,
         target,
         strip,
+        checksum,
     )
     package_host(package)
     return package
 
 
-def _check(value: Any) -> Check:
+def evidence_path(value: Any) -> str:
+    path = relative_path(value)
+    if not path.startswith(("source/", "scratch/")) or any(
+        char in path for char in "*?[]"
+    ):
+        raise BuildPlanError("Evidence requires an exact path under source or scratch.")
+    return path
+
+
+def native_evidence_path(value: Any) -> str:
+    path = evidence_path(value)
+    if not re.fullmatch(r"scratch/[A-Za-z0-9][A-Za-z0-9_.-]*\.png", path):
+        raise BuildPlanError("Native X11 evidence requires a PNG name under scratch.")
+    return path
+
+
+def native_entrypoint(argv: tuple[str, ...]) -> str:
+    if (
+        len(argv) != 3
+        or argv[:2] != ("python", "-I")
+        or not argv[2].startswith("${SOURCE}/")
+        or not argv[2].endswith(".py")
+    ):
+        raise BuildPlanError(
+            "Native X11 evidence requires an image-owned Python launch of an exact source entrypoint."
+        )
+    path = relative_path(argv[2].removeprefix("${SOURCE}/"))
+    if PATH_VARIABLE.search(path):
+        raise BuildPlanError("Native X11 evidence requires one original source file.")
+    return path
+
+
+def _prefix(value: Any) -> bytes:
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{2}){1,32}", value):
+        raise BuildPlanError("Artifact prefixes require 1–32 hexadecimal bytes.")
+    return bytes.fromhex(value)
+
+
+def _evidence(value: Any) -> Evidence:
+    required = {"kind", "path"}
+    if not isinstance(value, dict) or not required <= value.keys():
+        raise BuildPlanError("Supply an evidence type and exact file path.")
+    kind, path = value["kind"], evidence_path(value["path"])
+    if kind == "zip":
+        allowed = required | {"required_entries", "entry_prefixes"}
+        if not value.keys() <= allowed:
+            raise BuildPlanError("Unsupported ZIP evidence fields.")
+        entries = tuple(
+            relative_path(entry)
+            for entry in _items(value.get("required_entries"), 1, 16)
+        )
+        prefixes = value.get("entry_prefixes", {})
+        if (
+            len(set(entries)) != len(entries)
+            or not isinstance(prefixes, dict)
+            or not prefixes.keys() <= set(entries)
+        ):
+            raise BuildPlanError(
+                "ZIP evidence requires unique entries with optional content prefixes."
+            )
+        return Evidence(
+            kind,
+            path,
+            entries,
+            tuple((name, _prefix(content)) for name, content in prefixes.items()),
+        )
+    if kind == "file":
+        if not value.keys() <= required | {"prefix"}:
+            raise BuildPlanError("Unsupported file evidence fields.")
+        return Evidence(
+            kind, path, prefix=_prefix(value["prefix"]) if "prefix" in value else b""
+        )
+    if kind == NATIVE_EVIDENCE and value.keys() == required:
+        return Evidence(kind, native_evidence_path(path))
+    if kind not in ("junit", "lint") or value.keys() != required:
+        raise BuildPlanError("Unsupported check evidence.")
+    return Evidence(kind, path)
+
+
+def check_command(value: Any) -> Check:
     data = _fields(value, {"cwd", "argv"})
     args = _items(data["argv"], 1, 64)
     for arg in args:
@@ -192,9 +301,84 @@ def _check(value: Any) -> Check:
     return Check(relative_path(data["cwd"], root=True), tuple(args))
 
 
+def junit_tool_path(executable: str) -> str:
+    prefix = "${TOOLS}/"
+    if not executable.startswith(prefix):
+        raise BuildPlanError(
+            "JUnit evidence requires a direct test executable under ${TOOLS}."
+        )
+    path = relative_path(executable.removeprefix(prefix))
+    if PATH_VARIABLE.search(path) or path.rsplit("/", 1)[-1] in {
+        "ash",
+        "bash",
+        "busybox",
+        "csh",
+        "dash",
+        "env",
+        "fish",
+        "ksh",
+        "sh",
+        "tcsh",
+        "zsh",
+    }:
+        raise BuildPlanError(
+            "JUnit evidence requires a direct test executable under ${TOOLS}."
+        )
+    return path
+
+
+def junit_entrypoint(argv: tuple[str, ...]) -> str | None:
+    for index, argument in enumerate(argv[1:], start=1):
+        if argument == "--test":
+            return None
+        if argument.startswith("${TOOLS}/"):
+            path = relative_path(argument.removeprefix("${TOOLS}/"))
+            if PATH_VARIABLE.search(path):
+                raise BuildPlanError(
+                    "Use a path within the pinned tool tree for the JUnit launcher."
+                )
+            return None
+        if argument.partition("=")[0] in {
+            "-c",
+            "-e",
+            "-m",
+            "--command",
+            "--eval",
+            "--module",
+            "--print",
+        }:
+            raise BuildPlanError(
+                "JUnit requires a test invocation without inline code or a module launcher."
+            )
+        if argument == "--":
+            return argv[index + 1] if index + 1 < len(argv) else None
+        if not argument.startswith("-"):
+            return argument
+    return None
+
+
+def _check(value: Any, version: int) -> Check:
+    if version == 1:
+        return check_command(value)
+    data = _fields(value, {"cwd", "argv", "evidence"})
+    command = check_command({"cwd": data["cwd"], "argv": data["argv"]})
+    evidence = tuple(
+        _evidence(item) for item in _items(data["evidence"], 1, MAX_AUTOMATIC_EVIDENCE)
+    )
+    if any(entry.kind == "junit" for entry in evidence):
+        junit_tool_path(command.argv[0])
+        junit_entrypoint(command.argv)
+    if any(entry.kind == NATIVE_EVIDENCE for entry in evidence):
+        if len(evidence) != 1:
+            raise BuildPlanError("Native X11 rendering requires its own check.")
+        native_entrypoint(command.argv)
+    return Check(command.cwd, command.argv, evidence)
+
+
 def parse_build_plan(data: Any) -> BuildPlan:
     data = _fields(data, {"schema_version", "locks", "packages", "checks"})
-    if type(data["schema_version"]) is not int or data["schema_version"] != 1:
+    version = data["schema_version"]
+    if type(version) is not int or version not in (1, 2):
         raise BuildPlanError("Unsupported build plan version.")
     locks = []
     seen_locks = set()
@@ -205,7 +389,9 @@ def parse_build_plan(data: Any) -> BuildPlan:
             raise BuildPlanError("Duplicate build lock path.")
         seen_locks.add(path)
         locks.append(Lock(path, _sha256(lock["sha256"])))
-    packages = tuple(_package(value) for value in _items(data["packages"], 0, 512))
+    packages = tuple(
+        _package(value, version) for value in _items(data["packages"], 0, 512)
+    )
     sizes: dict[str, int] = {}
     seen_packages = set()
     for package in packages:
@@ -220,10 +406,26 @@ def parse_build_plan(data: Any) -> BuildPlan:
         seen_packages.add(key)
     if sum(sizes.values()) > MAX_DOWNLOAD_BYTES:
         raise BuildPlanError("Plan exceeds the total package download limit.")
-    checks = tuple(_check(value) for value in _items(data["checks"], 1, 32))
+    checks = tuple(_check(value, version) for value in _items(data["checks"], 1, 32))
+    if version == 2:
+        evidence = [entry for check in checks for entry in check.evidence]
+        if not any(entry.kind == "junit" for entry in evidence):
+            raise BuildPlanError("Automatic checks require at least one JUnit suite.")
+        if sum(entry.kind == NATIVE_EVIDENCE for entry in evidence) > 1:
+            raise BuildPlanError("Automatic checks accept one native X11 capture.")
+        if len(evidence) > MAX_AUTOMATIC_EVIDENCE or len(
+            {entry.path for entry in evidence}
+        ) != len(evidence):
+            raise BuildPlanError(
+                "Automatic checks require bounded, unique evidence paths."
+            )
+        if len(canonical(data["checks"])) > MAX_AUTOMATIC_CHECK_INPUT:
+            raise BuildPlanError(
+                "Automatic check commands and evidence exceed their byte limit."
+            )
     if len(canonical(data)) > MAX_PLAN_BYTES:
         raise BuildPlanError("Build plan exceeds its byte limit.")
-    return BuildPlan(tuple(locks), packages, checks)
+    return BuildPlan(tuple(locks), packages, checks, version)
 
 
 def validate_locks(plan: BuildPlan, files: Mapping[str, tuple[int, bytes]]) -> None:

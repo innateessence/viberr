@@ -2,6 +2,7 @@ from django.urls import path
 
 from . import (
     api,
+    build_output_api,
     configuration_api,
     gate_api,
     plan_api,
@@ -15,12 +16,29 @@ from . import (
     analysis_source,
     issue_filing,
     recovery_api,
+    retained_fix_api,
     review_feedback,
     review_source,
     source_api,
+    triage_source,
 )
 
 urlpatterns = [
+    path(
+        "runs/<uuid:run_id>/retained-fix/",
+        retained_fix_api.upload,
+        name="runner_retained_fix",
+    ),
+    path(
+        "runs/<uuid:run_id>/retained-fix/read/",
+        retained_fix_api.read,
+        name="runner_retained_fix_read",
+    ),
+    path(
+        "runs/<uuid:run_id>/build-outputs/<uuid:validation_id>/<uuid:operation_id>/",
+        build_output_api.upload,
+        name="runner_build_output_upload",
+    ),
     path(
         "runs/<uuid:run_id>/factory/artifacts/",
         factory_api.artifacts,
@@ -51,6 +69,11 @@ urlpatterns = [
         "runs/<uuid:run_id>/analysis/source/",
         analysis_source.analysis_source_view,
         name="runner_analysis_source",
+    ),
+    path(
+        "runs/<uuid:run_id>/triage/source/",
+        triage_source.triage_source_view,
+        name="runner_triage_source",
     ),
     path(
         "runs/<uuid:run_id>/analysis/filing/",

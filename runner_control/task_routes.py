@@ -16,6 +16,8 @@ EMPTY_ROUTE = ("", "", None)
 
 
 def workflow_stages(effective, workflow):
+    if workflow == "triage":
+        return ("triage",)
     primary = WORKFLOW_STAGES[workflow]
     if workflow == "native" and effective.get("factory", {}).get("enabled") is True:
         return (primary, "review")
@@ -23,6 +25,9 @@ def workflow_stages(effective, workflow):
 
 
 def route(effective, stage):
+    if stage == "triage":
+        backend, _, reference = route(effective, "implementation")
+        return backend, effective["triage_model"], reference
     return tuple(effective[f"{stage}_{field}"] for field in ROUTE_FIELDS)
 
 
@@ -68,7 +73,7 @@ def route_errors(effective, stage, defaults, credentials):
     mode = defaults.get(f"{stage}_mode")
     if (
         mode == RunnerSettings.RouteMode.DISABLED
-        or stage == "implementation"
+        or stage in {"implementation", "triage"}
         and not enabled
     ):
         add("backend", "disabled_route", "This task is disabled on this code runner.")

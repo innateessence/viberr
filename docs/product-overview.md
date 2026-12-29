@@ -38,11 +38,17 @@ allow future fixes to open PRs through an approved publication connection.
 
 ### 1. Fix issues
 
-Viberr applies the project’s author, label and dependency rules before assessing
-whether an issue has a clear fix. By default new issues from the repository owner
-are eligible for consideration, and older open issues require enabling backfill.
-Assignments, competing PRs, duplicates and unresolved design questions can hold
-work. See the reason in **History**.
+Viberr applies the project’s author, backfill, label, assignment and competing PR
+rules before a GitHub issue can receive a private assessment. By default new
+issues from the repository owner are eligible for consideration. In **Private**
+or **Contribute**, an approved runner assesses the issue and its recent comments
+before fix intake. It can recommend proceeding, ask for clarification or skip
+the issue. Projects summarizes current waits and **History** links to the attempt.
+
+Viberr combines explicit `Depends on:` directives with clearly supported
+same-repository prerequisites. A verified merge releases a dependency for an
+unchanged issue. Edits make the assessment stale and block implementation.
+[Issue assessment](runner-settings.md#issue-assessment).
 
 For a suitable issue, Viberr implements the change, runs supported checks,
 and repairs failures within configured limits. Open **History** and choose a
@@ -53,6 +59,11 @@ requires passing checks, publication access and room under the open PR limit,
 which defaults to one. Viberr can push to an authorized fork and open the PR
 upstream. Independent work can continue while a human reviews the PR.
 [Issue selection and delivery](github-work-selection.md).
+
+Projects using Automatic checks can opt in to retain up to three packages
+already declared as evidence in the accepted checks. Operators can retrieve
+available packages from **History** after successful independent verification.
+[Configure and download build outputs](docker-operations.md#build-downloads).
 
 ### 2. Review PRs
 
@@ -129,7 +140,8 @@ issues and posting outcomes.
 
 ## Share coding capacity
 
-The three workflows share one active task slot. High-priority work goes first.
+The three workflows and issue assessments share one active task slot. Ready work
+can proceed while other issues await assessment. High-priority work goes first.
 Within each priority, verified PR follow-ups go first, then projects take turns
 starting with the least recently claimed. For each task, the runner considers
 eligible profiles by priority and any configured turns. A profile can select a

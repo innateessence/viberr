@@ -1,6 +1,7 @@
 """Fetch only locked package bytes through the worker's scoped HTTPS tunnel."""
 
 from base64 import b64encode
+from enum import IntEnum
 import errno
 import hashlib
 from http.client import HTTPException, HTTPSConnection
@@ -21,6 +22,23 @@ STORAGE_ERRORS = {errno.ENOSPC, errno.EDQUOT, errno.EFBIG}
 class PackageError(ValueError):
     """A bounded, safe explanation of a package failure."""
 
+    def __init__(self, message: str, *, setup_exit: int = 0):
+        super().__init__(message)
+        self.setup_exit = setup_exit
+
+
+class DownloadExit(IntEnum):
+    INTEGRITY = 22
+    UNAVAILABLE = 23
+    WORKSPACE = 24
+
+
+SETUP_WAIT_REASONS = {
+    DownloadExit.INTEGRITY: "A pinned package failed size or digest verification.",
+    DownloadExit.UNAVAILABLE: "A pinned package could not be downloaded through the runner.",
+    DownloadExit.WORKSPACE: "Package downloads exhausted the bounded worker workspace.",
+}
+
 
 class ReadBytes(Protocol):
     def read(self, size: int, /) -> bytes: ...
@@ -35,7 +53,10 @@ def read_package(path: Path) -> BinaryIO:
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise PackageError("Package bytes must be a regular file.")
+            raise PackageError(
+                "Package bytes must be a regular file.",
+                setup_exit=DownloadExit.INTEGRITY,
+            )
         return os.fdopen(os.dup(stream.fileno()), "rb")
 
 
@@ -43,19 +64,36 @@ def transfer(
     source: ReadBytes, package: Package, output: WriteBytes | None = None
 ) -> None:
     hasher = hashlib.sha256()
+    integrity = hashlib.sha512() if package.sha512 else None
     remaining = package.size
     while remaining:
         data = source.read(min(CHUNK, remaining))
         if not data:
-            raise PackageError("Package body is shorter than its declared byte count.")
+            raise PackageError(
+                "Package body is shorter than its declared byte count.",
+                setup_exit=DownloadExit.INTEGRITY,
+            )
         hasher.update(data)
+        if integrity is not None:
+            integrity.update(data)
         if output is not None:
             output.write(data)
         remaining -= len(data)
     if source.read(1):
-        raise PackageError("Package body exceeds its declared byte count.")
+        raise PackageError(
+            "Package body exceeds its declared byte count.",
+            setup_exit=DownloadExit.INTEGRITY,
+        )
     if hasher.hexdigest() != package.sha256:
-        raise PackageError("Package failed its SHA-256 integrity check.")
+        raise PackageError(
+            "Package failed its SHA-256 integrity check.",
+            setup_exit=DownloadExit.INTEGRITY,
+        )
+    if integrity is not None and integrity.hexdigest() != package.sha512:
+        raise PackageError(
+            "Package failed its SHA-512 integrity check.",
+            setup_exit=DownloadExit.INTEGRITY,
+        )
 
 
 def _proxy(value: str) -> tuple[str, str]:
@@ -70,7 +108,10 @@ def _proxy(value: str) -> tuple[str, str]:
                 address.is_loopback or address.is_link_local or address.is_unspecified
             ):
                 return str(address), match[1]
-    raise PackageError("Package setup requires its scoped HTTPS mediation endpoint.")
+    raise PackageError(
+        "Package setup requires its scoped HTTPS mediation endpoint.",
+        setup_exit=DownloadExit.UNAVAILABLE,
+    )
 
 
 def _download(package: Package, path: Path, endpoint: tuple[str, str]) -> None:
@@ -90,12 +131,14 @@ def _download(package: Package, path: Path, endpoint: tuple[str, str]) -> None:
         with connection.getresponse() as response:
             if response.status != 200:
                 raise PackageError(
-                    f"Package source refused the download (HTTP {response.status})."
+                    f"Package source refused the download (HTTP {response.status}).",
+                    setup_exit=DownloadExit.UNAVAILABLE,
                 )
             encoding = response.getheader("Content-Encoding", "identity")
             if encoding != "identity":
                 raise PackageError(
-                    "Package source returned an unsupported content encoding."
+                    "Package source returned an unsupported content encoding.",
+                    setup_exit=DownloadExit.INTEGRITY,
                 )
             length = response.getheader("Content-Length")
             if length is not None and (
@@ -105,7 +148,8 @@ def _download(package: Package, path: Path, endpoint: tuple[str, str]) -> None:
                 or int(length) != package.size
             ):
                 raise PackageError(
-                    "Package source returned an unexpected content length."
+                    "Package source returned an unexpected content length.",
+                    setup_exit=DownloadExit.INTEGRITY,
                 )
             with NamedTemporaryFile(
                 dir=path.parent, prefix=".download-", delete=False
@@ -133,22 +177,28 @@ def download_packages(plan: BuildPlan, directory: Path, proxy: str) -> None:
                 with content:
                     transfer(content, package)
         except PackageError as exc:
-            raise PackageError(f"{package.name} {package.version}: {exc}") from None
+            raise PackageError(
+                f"{package.name} {package.version}: {exc}", setup_exit=exc.setup_exit
+            ) from None
         except OSError as exc:
             if exc.errno in STORAGE_ERRORS:
                 raise PackageError(
-                    "Package downloads exhausted the bounded workspace."
+                    "Package downloads exhausted the bounded workspace.",
+                    setup_exit=DownloadExit.WORKSPACE,
                 ) from None
             if str(exc).startswith("Tunnel connection failed:"):
                 raise PackageError(
-                    f"{package.name} {package.version}: HTTPS mediation refused the download."
+                    f"{package.name} {package.version}: HTTPS mediation refused the download.",
+                    setup_exit=DownloadExit.UNAVAILABLE,
                 ) from None
             raise PackageError(
-                f"{package.name} {package.version}: package download or staging was interrupted."
+                f"{package.name} {package.version}: package download or staging was interrupted.",
+                setup_exit=DownloadExit.UNAVAILABLE,
             ) from None
         except HTTPException:
             raise PackageError(
-                f"{package.name} {package.version}: package download was interrupted."
+                f"{package.name} {package.version}: package download was interrupted.",
+                setup_exit=DownloadExit.UNAVAILABLE,
             ) from None
         if number == 1 or number % 25 == 0:
             print(f"Verified package {number} of {total}.", flush=True)

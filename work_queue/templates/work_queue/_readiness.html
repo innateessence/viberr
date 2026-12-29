@@ -1,0 +1,57 @@
+<td class="queue-readiness workspace-row-wide" role="cell">
+  <span class="workspace-cell-label" aria-hidden="true">Readiness</span>
+  {% if decision.state %}
+  <span class="status-pill readiness-{{ decision.state }}">{{ decision.label }}</span>
+  {% if decision.reason %}<p class="readiness-reason">{{ decision.reason|truncatechars:125 }}</p>{% endif %}
+  {% if decision.assessment or decision.blockers or decision.history or decision.action or decision.can_ignore or decision.reason|length > 125 %}
+  <details class="item-details readiness-details">
+    <summary>Readiness details</summary>
+    <div class="readiness-detail-body">
+      {% if decision.reason|length > 125 and decision.reason != decision.assessment.reason and decision.reason != decision.assessment.question %}<p>{{ decision.reason }}</p>{% endif %}
+      {% if decision.blockers %}
+      <p class="readiness-detail-label">Blocking prerequisites</p>
+      <ul class="readiness-blockers">
+        {% for blocker in decision.blockers %}
+        <li>{% if blocker.url %}<a href="{{ blocker.url }}" target="_blank" rel="noopener noreferrer" aria-label="Issue #{{ blocker.number }} · blocking prerequisite">Issue #{{ blocker.number }}</a>{% else %}Issue #{{ blocker.number }}{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% if decision.assessment %}
+      <p class="readiness-detail-label">{% if decision.assessment.previous %}Previous assessment{% else %}Assessment{% endif %}</p>
+      <p>{{ decision.assessment.label }}{% if decision.assessment.at %} · <time datetime="{{ decision.assessment.at|date:'c' }}">{{ decision.assessment.at|date:"M j, Y · H:i T" }}</time>{% endif %}</p>
+      {% if decision.assessment.reason and decision.assessment.reason != decision.assessment.question %}
+        {% if decision.assessment.reason != decision.reason or decision.reason|length > 125 %}<p>{{ decision.assessment.reason }}</p>{% endif %}
+      {% endif %}
+      {% if decision.assessment.question %}<p class="readiness-detail-label">Question</p><p>{{ decision.assessment.question }}</p>{% endif %}
+      {% if decision.assessment.prerequisites %}
+      <p class="readiness-detail-label">Prerequisite evidence</p>
+      <ul class="readiness-evidence">
+        {% for prerequisite in decision.assessment.prerequisites %}
+        <li>
+          <span class="readiness-evidence-source">{% if prerequisite.url %}<a href="{{ prerequisite.url }}" target="_blank" rel="noopener noreferrer" aria-label="Issue #{{ prerequisite.number }} · {% if decision.assessment.previous %}previous assessment evidence{% elif prerequisite.source == 'Issue directive' %}issue directive{% else %}assessment evidence{% endif %}">Issue #{{ prerequisite.number }}</a>{% else %}Issue #{{ prerequisite.number }}{% endif %} · {{ prerequisite.source }}</span>
+          {% if prerequisite.evidence %}<p>{{ prerequisite.evidence }}</p>{% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% endif %}
+      {% if decision.history %}
+      <p class="readiness-detail-label">Decision history</p>
+      <ul class="readiness-history">
+        {% for event in decision.history %}<li>{{ event.label }}{% if event.at %} · <time datetime="{{ event.at|date:'c' }}">{{ event.at|date:"M j, Y · H:i T" }}</time>{% endif %}</li>{% endfor %}
+      </ul>
+      {% endif %}
+      {% if decision.action or decision.can_ignore %}
+      <form class="readiness-actions" method="post" action="{% url 'issue_readiness' item.pk %}{% if back_query %}?{{ back_query }}{% endif %}">
+        {% csrf_token %}
+        <input type="hidden" name="version" value="{{ decision.version }}">
+        {% if decision.action == 'reset' %}<button class="button-filter" type="submit" name="action" value="reset">Reset</button>{% endif %}
+        {% if decision.action == 'ignore' or decision.can_ignore %}<button class="button-filter" type="submit" name="action" value="ignore">Ignore</button>{% endif %}
+        {% if decision.action == 'restore' %}<button class="button-filter" type="submit" name="action" value="restore">Restore</button>{% endif %}
+      </form>
+      {% endif %}
+    </div>
+  </details>
+  {% endif %}
+  {% else %}<span class="readiness-unavailable"><span aria-hidden="true">—</span><span class="sr-only">Readiness unavailable</span></span>{% endif %}
+</td>

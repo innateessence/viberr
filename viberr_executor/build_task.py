@@ -28,7 +28,7 @@ from .contracts import MAX_ARCHIVE
 
 DOWNLOAD_WAIT = 20
 VALIDATION_WAIT = 21
-PHASES = {"download": "setup", "validate": "validation"}
+PHASES = {"download": "setup", "validate": "validation", "materialize": "validation"}
 
 
 def _plan(path: Path) -> BuildPlan:
@@ -70,11 +70,8 @@ def _verify_locks(plan: BuildPlan, source: Path) -> None:
             raise BuildPlanError(f"Build lock has changed: {lock.path}")
 
 
-def _run_checks(plan: BuildPlan, source: Path, tools: Path, scratch: Path) -> int:
-    for part in (scratch, scratch / "home", scratch / "tmp"):
-        part.mkdir(mode=0o700)
-    paths = {"SOURCE": str(source), "TOOLS": str(tools), "SCRATCH": str(scratch)}
-    environment = {
+def command_environment(source: Path, tools: Path, scratch: Path) -> dict[str, str]:
+    return {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": str(scratch / "home"),
         "TMPDIR": str(scratch / "tmp"),
@@ -86,6 +83,19 @@ def _run_checks(plan: BuildPlan, source: Path, tools: Path, scratch: Path) -> in
         "VIBERR_DEPENDENCY_DIR": str(tools),
         "VIBERR_VALIDATION_DIR": str(source.parent),
     }
+
+
+def check_argv(
+    argv: tuple[str, ...], source: Path, tools: Path, scratch: Path
+) -> list[str]:
+    paths = {"SOURCE": str(source), "TOOLS": str(tools), "SCRATCH": str(scratch)}
+    return [PATH_VARIABLE.sub(lambda match: paths[match[1]], item) for item in argv]
+
+
+def _run_checks(plan: BuildPlan, source: Path, tools: Path, scratch: Path) -> int:
+    for part in (scratch, scratch / "home", scratch / "tmp"):
+        part.mkdir(mode=0o700)
+    environment = command_environment(source, tools, scratch)
     for number, check in enumerate(plan.checks, start=1):
         try:
             cwd = (source / check.cwd).resolve(strict=True)
@@ -93,10 +103,7 @@ def _run_checks(plan: BuildPlan, source: Path, tools: Path, scratch: Path) -> in
                 raise BuildPlanError(
                     f"Build check {number} requires a source directory."
                 )
-            argv = [
-                PATH_VARIABLE.sub(lambda match: paths[match[1]], item)
-                for item in check.argv
-            ]
+            argv = check_argv(check.argv, source, tools, scratch)
             print(f"Running offline build check {number}.", flush=True)
             result = subprocess.run(
                 argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL, check=False
@@ -124,6 +131,7 @@ def _run_checks(plan: BuildPlan, source: Path, tools: Path, scratch: Path) -> in
 
 def run(mode: str, environment: Mapping[str, str]) -> int:
     reason_code = DOWNLOAD_WAIT if mode == "download" else VALIDATION_WAIT
+    plan = None
     try:
         if (
             environment.get("VIBERR_PHASE") != PHASES[mode]
@@ -135,7 +143,7 @@ def run(mode: str, environment: Mapping[str, str]) -> int:
             raise BuildPlanError(
                 "Build task requires its credential-free nonroot phase."
             )
-        if mode == "validate" and any(
+        if mode != "download" and any(
             environment.get(key)
             for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
         ):
@@ -150,13 +158,28 @@ def run(mode: str, environment: Mapping[str, str]) -> int:
 
         from .build_packages import materialize_packages
 
+        if (mode == "materialize") != (plan.version == 2):
+            raise BuildPlanError(
+                "Automatic checks require their image-owned supervisor."
+            )
         validation = Path(environment["VIBERR_VALIDATION_DIR"]).resolve(strict=True)
         source = validation / "source"
         tools = validation / "tools"
         _verify_locks(plan, source)
         materialize_packages(plan, packages, tools)
+        if mode == "materialize":
+            return 0
         return _run_checks(plan, source, tools, validation / "scratch")
-    except (BuildPlanError, PackageError) as exc:
+    except PackageError as exc:
+        print(f"Build environment waiting. {exc}", flush=True)
+        if (
+            mode == "download"
+            and plan is not None
+            and plan.version == 2
+            and exc.setup_exit
+        ):
+            return exc.setup_exit
+    except BuildPlanError as exc:
         print(f"Build environment waiting. {exc}", flush=True)
     except OSError as exc:
         reason = (
