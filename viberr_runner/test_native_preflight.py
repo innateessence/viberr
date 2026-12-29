@@ -425,6 +425,29 @@ class NativePreflightTests(unittest.TestCase):
             "analysis", "opencode", 8, "fixture-ollama:latest"
         )
 
+    def test_triage_preflights_only_intake_model_without_github_grant(self):
+        private_review = self.qualify_read_only_workflows()
+        queue, controller = self.shared_controller()
+        project = queue.configuration_document["profiles"][0]["projects"][0]
+        project.update(mode="private", triage_dispatch_available=True)
+        project["effective"]["triage_model"] = "fixture-intake"
+        queue.pages[None] = ([candidate(31, 1, [7], workflow="triage")], None)
+
+        self.assertEqual(
+            controller.cycle(self.state, queue.configuration()), "preflight_pending"
+        )
+        self.assertEqual(self.adapter.prepared_models, ["fixture-intake"])
+        self.assertEqual(len(self.adapter.starts), 1)
+        self.assertEqual(private_review.call_args.kwargs, {"triage": True})
+        self.assertEqual(
+            {
+                (payload["backend"], payload["credential_id"], payload["item_id"])
+                for _, path, payload in queue.calls
+                if path.endswith("/secrets/")
+            },
+            {("codex", 1, 31)},
+        )
+
     def test_factory_preflight_requires_and_recovers_both_exact_stage_grants(self):
         self.qualify_read_only_workflows()
         queue, controller = self.shared_controller()
@@ -1208,7 +1231,7 @@ class NativePreflightTests(unittest.TestCase):
                 },
             )
         )
-        self.enterContext(
+        return self.enterContext(
             patch("viberr_runner.native_conformance.require_private_review")
         )
 

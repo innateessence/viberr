@@ -9,7 +9,7 @@ import sys
 from .geminicli_task import UNAVAILABLE as GEMINICLI_UNAVAILABLE
 from .integrated_profiles import VERSIONS
 from .managed_login import install_login
-from .private_review_task import private_stdin, private_workflow
+from .private_review_task import TRIAGE_PROVIDERS, private_stdin, private_workflow
 
 
 CODEX_DISABLED = (
@@ -59,7 +59,8 @@ def codex_configuration(home, private_review):
         "skills.include_instructions": False,
         "web_search": "disabled",
     }
-    arguments = ["-c", 'projects={"/work"={trust_level="untrusted"}}']
+    project = json.dumps(str(Path("/work").resolve()))
+    arguments = ["-c", f'projects={{{project}={{trust_level="untrusted"}}}}']
     for key, value in overrides.items():
         arguments.extend(["-c", key + "=" + json.dumps(value, separators=(",", ":"))])
     disabled = (
@@ -119,6 +120,8 @@ def private_invocation(provider, model, home, context, source):
     workflow = private_workflow(context, role)
     if workflow is None:
         raise ValueError("Private reviewer context is required.")
+    if workflow == "triage" and provider not in TRIAGE_PROVIDERS:
+        raise ValueError("Private triage requires a qualified tool-free provider.")
     prompt = private_stdin(source, workflow)
     directory = home / f"private-{workflow}"
     directory.mkdir(mode=0o700)

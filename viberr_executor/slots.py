@@ -15,7 +15,14 @@ import time
 from datetime import datetime
 from uuid import uuid4
 
-from .artifacts import extract, result_manifest, snapshot, unpack
+from .artifacts import (
+    extract,
+    require_original_files,
+    result_manifest,
+    snapshot,
+    unpack,
+)
+from .automatic_evidence import NATIVE_ARTIFACT
 from .contracts import (
     MAX_ARCHIVE,
     MAX_CONTEXT,
@@ -30,10 +37,13 @@ from .contracts import (
     identifier,
     sha256,
 )
+from .dynamic_build import SETUP_ARGV, VALIDATION_ARGV, BuildWaiting
 from .runtime import durable
 from .secret_material import contains_secret, protection_material, redact
-from .validation_profile import STDLIB_ARGV
-from .worker import terminate_children
+from .slot_ipc_cleanup import cleanup as cleanup_task_ipc
+from .validation_profile import BUILD_ARGV, STDLIB_ARGV, uses_validation_copy
+from .worker import JOB_UIDS, kill_task_group, terminate_children
+from .worker_resources import BuildResourceSamples, MIB
 
 
 PROTOCOL_VERSION = 2
@@ -59,7 +69,8 @@ class SlotRuntime:
         directory,
         profiles,
         *,
-        work=Path("/work"),
+        work=Path("/workspace/source"),
+        scratch=Path("/workspace/scratch"),
         home=Path("/home/task"),
         inputs=Path("/input"),
         secrets=Path("/secrets"),
@@ -72,6 +83,8 @@ class SlotRuntime:
         self.lockfile = (directory / "worker.lock").open("a")
         fcntl.flock(self.lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.lock = threading.RLock()
+        self.launch_changed = threading.Condition(self.lock)
+        self.admission_lock = threading.Lock()
         self.profiles = {value.profile_id: value for value in profiles}
         if not profiles or len(self.profiles) != len(profiles):
             raise Rejected("Register unique image-owned slot profiles.")
@@ -86,13 +99,15 @@ class SlotRuntime:
         self.instance = identifier(instance.read_text())
         self.boot = str(uuid4())
         self.work, self.home, self.inputs, self.secrets = work, home, inputs, secrets
+        self.scratch = scratch
         self.configure_network = configure_network or (lambda profile: [])
         self.database = database
         self.thread = None
         self.cancel = threading.Event()
         self.process = None
-        self.active = ""
-        self.fenced = ""
+        self.auxiliary_processes = []
+        self._active = ""
+        self._fenced = ""
         self.qualifying = False
         from .slot_artifacts import DependencyArtifacts
 
@@ -105,6 +120,10 @@ class SlotRuntime:
         for path in self.operations.iterdir():
             record = self.record(path.name)
             if record.get("state") in {"launching", "running", "stopping", "unknown"}:
+                (path / "automatic-checks.json").unlink(missing_ok=True)
+                (path / "automatic-checks.pending").unlink(missing_ok=True)
+                (path / NATIVE_ARTIFACT).unlink(missing_ok=True)
+                (path / NATIVE_ARTIFACT).with_suffix(".pending").unlink(missing_ok=True)
                 record.update(
                     state="exited",
                     descendants_terminated=True,
@@ -134,10 +153,32 @@ class SlotRuntime:
                 SlotRuntime.stop(self, record["operation_id"])
         self.sweep_abandoned_uploads()
 
+    @property
+    def active(self):
+        return self._active
+
+    @active.setter
+    def active(self, operation_id):
+        with self.admission_lock:
+            self._active = operation_id
+
+    @property
+    def fenced(self):
+        return self._fenced
+
+    @fenced.setter
+    def fenced(self, reason):
+        with self.admission_lock:
+            self._fenced = reason
+
     def reset(self):
         terminate_children()
+        self.work.mkdir(mode=0o700, exist_ok=True)
+        self.scratch.mkdir(mode=0o711, exist_ok=True)
+        self.scratch.chmod(0o711)
         for path in (
             self.work,
+            self.scratch,
             self.home,
             self.inputs,
             self.secrets,
@@ -151,15 +192,14 @@ class SlotRuntime:
                     child.unlink()
                 else:
                     shutil.rmtree(child)
-        subprocess.run(
-            ["/usr/local/bin/python", "-I", "-m", "viberr_executor.slot_ipc_cleanup"],
-            cwd="/opt/executor",
-            env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
-            check=True,
-            timeout=10,
-        )
+        for uid in JOB_UIDS:
+            cleanup_task_ipc(uid)
         for path in (self.work, self.home):
             path.chmod(0o700)
+            os.chown(path, 1000, 1000)
+        for name in ("dependencies", "build", "validation"):
+            path = self.scratch / name
+            path.mkdir(mode=0o700)
             os.chown(path, 1000, 1000)
         self.inputs.chmod(0o711)
         self.secrets.chmod(0o711)
@@ -302,6 +342,7 @@ class SlotRuntime:
                 path = self.artifacts / data[key]
                 if not path.is_file() or digest(path.read_bytes()) != data[key]:
                     raise Rejected("Upload the bound artifacts before preparing a job.")
+            metadata = self.operation_metadata(manifest, profile)
             retained = sum(
                 not self.record(path.name).get("tombstone")
                 for path in self.operations.iterdir()
@@ -316,9 +357,13 @@ class SlotRuntime:
                 "worker_boot": self.boot,
                 "execution_identity": self.execution_identity(),
                 "task_launch_intent": False,
+                **metadata,
             }
             self.save(record)
             return self.public(record)
+
+    def operation_metadata(self, manifest, profile):
+        return {}
 
     def supply_secret(self, operation_id, secret):
         with self.lock:
@@ -406,6 +451,22 @@ class SlotRuntime:
         if self.cancel.is_set() or time.time() >= deadline:
             raise Rejected("Operation stopped or expired before task launch.")
 
+    def wait_for_launch(self, record, deadline):
+        while True:
+            remaining = deadline - time.time()
+            if self.cancel.is_set() or remaining <= 0:
+                raise Rejected("Operation stopped or expired before task launch.")
+            if self.fenced:
+                raise Conflict("Worker remains fenced before task launch.")
+            if not self.record(record["operation_id"]).get("paused"):
+                return
+            self.launch_changed.wait(timeout=remaining)
+
+    def save_preparation(self, record):
+        with self.lock:
+            record["paused"] = self.record(record["operation_id"]).get("paused", False)
+            self.save(record)
+
     def prepare_database(self, operation_id, deadline):
         return self.database.prepare(operation_id)
 
@@ -422,15 +483,18 @@ class SlotRuntime:
             else ""
         )
         record["database_url"] = database_url
-        with self.lock:
-            self.save(record)
+        self.save_preparation(record)
         if profile.database_image and not database_url:
             raise Rejected("This profile requires an isolated test database slot.")
         self.check_preparation(record)
         data = record["manifest"]
-        extract((self.artifacts / data["source_digest"]).read_bytes(), self.work)
+        source = (self.artifacts / data["source_digest"]).read_bytes()
+        extract(source, self.work)
         dependency = None
-        if profile.phase == "validation" and profile.argv != STDLIB_ARGV:
+        if profile.phase == "validation" and profile.argv not in {
+            STDLIB_ARGV,
+            VALIDATION_ARGV,
+        }:
             requirements = self.work / "requirements.txt"
             if (
                 requirements.exists()
@@ -441,15 +505,18 @@ class SlotRuntime:
                 dependency = self.dependency_artifacts.install(
                     data["run_id"], digest(requirements.read_bytes())
                 )
-        for parent, directories, names in os.walk(self.work):
-            for name in directories + names:
-                os.chown(Path(parent) / name, 1000, 1000)
+        trees = [self.work]
+        if uses_validation_copy(profile.argv):
+            disposable = self.scratch / "validation" / "source"
+            extract(source, disposable)
+            os.chown(disposable, 1000, 1000)
+            trees.append(disposable)
+        for tree in trees:
+            for parent, directories, names in os.walk(tree):
+                for name in directories + names:
+                    os.chown(Path(parent) / name, 1000, 1000)
         context = self.inputs / "context"
-        durable(
-            self.inputs / "source.tar",
-            (self.artifacts / data["source_digest"]).read_bytes(),
-            0o444,
-        )
+        durable(self.inputs / "source.tar", source, 0o444)
         context.write_bytes((self.artifacts / data["context_digest"]).read_bytes())
         context.chmod(0o444)
         self.prepare_source(profile, record)
@@ -466,8 +533,15 @@ class SlotRuntime:
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "VIBERR_CONTEXT": str(context),
             "VIBERR_PHASE": profile.phase,
+            "VIBERR_DEPENDENCY_DIR": str(self.scratch / "dependencies"),
+            "VIBERR_BUILD_DIR": str(self.scratch / "build"),
+            "VIBERR_VALIDATION_DIR": str(self.scratch / "validation"),
             "TMPDIR": "/tmp",
         }
+        if profile.phase == "setup":
+            environment["TMPDIR"] = environment["VIBERR_BUILD_DIR"]
+        elif profile.phase == "validation":
+            environment["TMPDIR"] = environment["VIBERR_VALIDATION_DIR"]
         if destinations:
             proxy = f"http://{destinations[0][0]}:{destinations[0][1]}"
             environment.update(
@@ -486,8 +560,7 @@ class SlotRuntime:
         environment = self.task_environment(operation_id, profile, environment)
         self.check_preparation(record)
         record["dependency_artifact"] = dependency
-        with self.lock:
-            self.save(record)
+        self.save_preparation(record)
         return environment, secret
 
     def protected_material(self, secret, record):
@@ -503,6 +576,15 @@ class SlotRuntime:
         return environment
 
     def end_phase(self, operation_id):
+        pass
+
+    def complete_phase(self, operation_id, profile, record, result):
+        pass
+
+    def observe_phase(self, operation_id, profile, record, result):
+        pass
+
+    def finalize_phase(self, operation_id, record, result):
         pass
 
     def run(self, operation_id, profile, environment=None, secret=b""):
@@ -522,22 +604,62 @@ class SlotRuntime:
             "started_at": time.time(),
         }
         deadline = float("inf")
+        automatic = (
+            profile.argv == VALIDATION_ARGV and record.get("build_plan_version") == 2
+        )
+        samples = (
+            BuildResourceSamples(self.scratch)
+            if profile.argv in {SETUP_ARGV, VALIDATION_ARGV}
+            else None
+        )
         try:
             deadline = datetime.fromisoformat(
                 record["manifest"]["deadline"]
             ).timestamp()
             if environment is None:
                 environment, secret = self.prepare_phase(operation_id, profile, record)
+            if samples is not None:
+                samples.observe()
             protected = self.protected_material(secret, record)
+            from .compact_profiles import source_access
+
+            file_limit = MAX_ARCHIVE
+            editable_agent = (
+                profile.phase == "agent"
+                and source_access(profile.profile_id) == "read_write"
+            )
+            if (
+                editable_agent
+                or profile.phase == "setup"
+                or profile.argv in {STDLIB_ARGV, VALIDATION_ARGV}
+            ):
+                file_limit = profile.limits.workspace_mb * MIB
+            validation_copy = uses_validation_copy(profile.argv)
+            directory = (
+                self.scratch / "validation" / "source" if validation_copy else self.work
+            )
             command = [
                 "/usr/local/bin/python",
                 "-I",
                 "-m",
                 "viberr_executor.slot_child",
+                str(file_limit),
+                str(directory),
                 *profile.argv,
             ]
+            if automatic:
+                from .automatic_task import AUTOMATIC_ARGV
+
+                command = [
+                    *AUTOMATIC_ARGV,
+                    str(file_limit),
+                    str(self.path(operation_id) / "automatic-checks.json"),
+                    record["manifest"]["source_digest"],
+                    record["build_plan_digest"],
+                ]
             with self.lock:
-                self.check_preparation(record)
+                self.wait_for_launch(record, deadline)
+                record["paused"] = False
                 record["task_launch_intent"] = True
                 self.save(record)
                 self.process = subprocess.Popen(
@@ -552,9 +674,14 @@ class SlotRuntime:
                 self.save(record)
             assert self.process.stdout is not None
             while True:
+                if samples is not None:
+                    samples.observe()
                 if self.cancel.is_set() or time.time() >= deadline:
                     result["timed_out"] = time.time() >= deadline
-                    self.process.kill()
+                    if automatic:
+                        kill_task_group(self.process.pid)
+                    else:
+                        self.process.kill()
                     result["exit_code"] = self.process.wait(timeout=10)
                     terminate_children()
                 ready, _, _ = select.select([self.process.stdout], [], [], 0.1)
@@ -575,32 +702,13 @@ class SlotRuntime:
             result["exit_code"] = self.process.wait(timeout=10)
             terminate_children()
             result["terminated"] = True
-            from .validation_profile import BUILD_ARGV
-
-            if (
-                profile.phase == "setup"
-                and profile.argv == BUILD_ARGV
-                and result["exit_code"] == 0
-                and not self.cancel.is_set()
-                and not result["timed_out"]
-            ):
-                from .dependency_artifacts import capture, manifest
-
-                original = (
-                    self.artifacts / record["manifest"]["source_digest"]
-                ).read_bytes()
-                requirements = unpack(original)["requirements.txt"][1]
-                content = capture(self.work / ".viberr-dependencies", requirements)
-                durable(self.path(operation_id) / "dependencies.tar", content)
-                result["dependency_artifact"] = manifest(content)
-                for name in (".viberr-dependencies", ".viberr-build-tmp"):
-                    shutil.rmtree(self.work / name)
             if record.get("dependency_artifact"):
                 result["dependency_artifact"] = record["dependency_artifact"]
             if not self.cancel.is_set() and not result["timed_out"]:
                 protected = self.protected_material(secret, record)
+                self.observe_phase(operation_id, profile, record, result)
                 self.finish_source(profile, record)
-                source = snapshot(self.work)
+                source = snapshot(self.work, exclude_git=False)
                 if contains_secret(source, protected):
                     raise Rejected(
                         "Candidate export contains selected credential material."
@@ -608,8 +716,35 @@ class SlotRuntime:
                 original = (
                     self.artifacts / record["manifest"]["source_digest"]
                 ).read_bytes()
+                dependency_build = (
+                    profile.phase == "setup" and profile.argv == BUILD_ARGV
+                )
+                if (
+                    profile.phase == "validation"
+                    or dependency_build
+                    or profile.argv == SETUP_ARGV
+                ) and source != original:
+                    raise Rejected(
+                        "Setup or validation modified its exact source input."
+                    )
+                if validation_copy:
+                    require_original_files(directory, original)
+                if dependency_build and result["exit_code"] == 0:
+                    from .dependency_artifacts import capture, manifest
+
+                    requirements = unpack(original)["requirements.txt"][1]
+                    content = capture(self.scratch / "dependencies", requirements)
+                    durable(self.path(operation_id) / "dependencies.tar", content)
+                    result["dependency_artifact"] = manifest(content)
                 result["artifact"] = result_manifest(original, source)
                 durable(self.path(operation_id) / "source.tar", source)
+                self.complete_phase(operation_id, profile, record, result)
+        except BuildWaiting as error:
+            result["timed_out"] = time.time() >= deadline
+            result["wait_reason"] = str(error)
+            result["export_error"] = "The verified build environment is unavailable."
+            result.pop("artifact", None)
+            (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
         except Exception:
             if record.get("task_launch_intent") is not True:
                 result["timed_out"] = time.time() >= deadline
@@ -617,11 +752,25 @@ class SlotRuntime:
                 "Worker task failed; inspect bounded redacted diagnostics."
             )
         finally:
+            if samples is not None:
+                samples.observe(force=True)
+                result["build_resources"] = samples.data()
             try:
                 try:
-                    if self.process is not None and self.process.poll() is None:
-                        self.process.kill()
-                        result["exit_code"] = self.process.wait(timeout=10)
+                    if self.process is not None:
+                        running = self.process.poll() is None
+                        exit_code = result["exit_code"]
+                        if automatic and (
+                            running
+                            or self.cancel.is_set()
+                            or exit_code is None
+                            or exit_code < 0
+                        ):
+                            kill_task_group(self.process.pid)
+                        elif running:
+                            self.process.kill()
+                        if running:
+                            result["exit_code"] = self.process.wait(timeout=10)
                     terminate_children()
                     try:
                         self.end_phase(operation_id)
@@ -652,6 +801,14 @@ class SlotRuntime:
             )
             (self.path(operation_id) / "backend-secret").unlink(missing_ok=True)
             with self.lock:
+                result["canceled"] = self.cancel.is_set()
+                try:
+                    self.finalize_phase(operation_id, record, result)
+                except OSError:
+                    self.fenced = (
+                        "Phase storage cleanup is unknown; worker remains fenced."
+                    )
+                    result["terminated"] = False
                 record.pop("database_url", None)
                 record.update(
                     state="exited" if result["terminated"] else "unknown",
@@ -659,7 +816,11 @@ class SlotRuntime:
                     descendants_terminated=result["terminated"],
                     paused=False,
                 )
-                self.seal(record)
+                try:
+                    self.seal(record)
+                except Exception:
+                    self.fenced = "Terminal operation receipt could not be sealed; worker remains fenced."
+                    raise
                 self.process = None
                 self.active = ""
 
@@ -698,6 +859,7 @@ class SlotRuntime:
                 self.seal(record)
             elif operation_id == self.active:
                 self.cancel.set()
+                self.launch_changed.notify_all()
                 thread = self.thread
         if thread is not None:
             thread.join(timeout=20)
@@ -708,37 +870,79 @@ class SlotRuntime:
         return self.status(operation_id)
 
     def pause(self, operation_id):
-        from .slot_processes import signal_tasks
-
-        with self.lock:
-            record = self.record(operation_id)
-            if (
-                operation_id != self.active
-                or self.process is None
-                or record["state"] != "running"
-            ):
-                raise Conflict("Only a running operation can pause.")
-            os.killpg(self.process.pid, signal.SIGSTOP)
-            signal_tasks(signal.SIGSTOP, getattr(self, "task_uids", (1000,)))
-            record["paused"] = True
-            self.save(record)
-            return self.public(record)
+        return self.set_pause(operation_id, paused=True)
 
     def resume(self, operation_id):
+        return self.set_pause(operation_id, paused=False)
+
+    @staticmethod
+    def controls_complete(record):
+        return (
+            record["state"] == "exited" and record.get("descendants_terminated") is True
+        )
+
+    def signal_auxiliary_processes(self, signum):
+        processes = [
+            process for process in self.auxiliary_processes if process.poll() is None
+        ]
+        for process in processes:
+            try:
+                os.killpg(process.pid, signum)
+            except ProcessLookupError:
+                pass
+        if signum != signal.SIGSTOP:
+            return
+        # A trusted launcher can still be root when the task UID sweep runs.
+        deadline = time.monotonic() + 5
+        flags = os.WSTOPPED | os.WEXITED | os.WNOWAIT | os.WNOHANG
+        for process in processes:
+            while True:
+                try:
+                    if os.waitid(os.P_PID, process.pid, flags) is not None:
+                        break
+                except ChildProcessError:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Candidate service launcher could not be paused."
+                    )
+                time.sleep(0.01)
+
+    def set_pause(self, operation_id, *, paused):
         from .slot_processes import signal_tasks
 
         with self.lock:
             record = self.record(operation_id)
+            if self.controls_complete(record):
+                return self.public(record)
             if (
                 operation_id != self.active
-                or self.process is None
-                or not record.get("paused")
+                or record.get("worker_boot") != self.boot
+                or record["state"] not in {"launching", "running"}
+                or (not paused and (self.fenced or self.cancel.is_set()))
             ):
-                raise Conflict("Operation is not paused in this worker boot.")
-            os.killpg(self.process.pid, signal.SIGCONT)
-            signal_tasks(signal.SIGCONT, getattr(self, "task_uids", (1000,)))
-            record["paused"] = False
+                raise Conflict(
+                    "Operation cannot change pause state in this worker boot."
+                )
+            if record.get("paused", False) is paused:
+                return self.public(record)
+            signum = signal.SIGSTOP if paused else signal.SIGCONT
+            if record["state"] == "running":
+                if self.process is None:
+                    raise Conflict("Running operation has no owned process.")
+                try:
+                    os.killpg(self.process.pid, signum)
+                except ProcessLookupError:
+                    if self.process.poll() is None:
+                        raise
+            if self.auxiliary_processes:
+                self.signal_auxiliary_processes(signum)
+            if record["state"] == "running" or self.auxiliary_processes:
+                signal_tasks(signum, getattr(self, "task_uids", (1000,)))
+            record["paused"] = paused
             self.save(record)
+            if not paused:
+                self.launch_changed.notify_all()
             return self.public(record)
 
     def logs(self, operation_id, offset, limit):
@@ -820,6 +1024,7 @@ class SlotRuntime:
             if "source" in selected:
                 (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
                 (self.path(operation_id) / "dependencies.tar").unlink(missing_ok=True)
+                (self.path(operation_id) / NATIVE_ARTIFACT).unlink(missing_ok=True)
                 compact_result(record)
             if "logs" in selected:
                 (self.path(operation_id) / "logs.bin").unlink(missing_ok=True)

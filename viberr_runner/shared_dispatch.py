@@ -8,8 +8,14 @@ WORKFLOWS = {
     "native": "project_ids",
     "review": "review_project_ids",
     "analysis": "analysis_project_ids",
+    "triage": "triage_project_ids",
 }
-ROUTE_STAGES = {"native": "implementation", "review": "review", "analysis": "analysis"}
+ROUTE_STAGES = {
+    "native": "implementation",
+    "review": "review",
+    "analysis": "analysis",
+    "triage": "implementation",
+}
 PROVIDERS = {"codex", "claude", "opencode"}
 
 
@@ -25,7 +31,7 @@ def task_route(effective, workflow):
     stage = ROUTE_STAGES[workflow]
     backend = effective.get(f"{stage}_backend")
     credential_id = effective.get(f"{stage}_credential_id")
-    model = effective.get(f"{stage}_model")
+    model = effective.get("triage_model" if workflow == "triage" else f"{stage}_model")
     if (
         not isinstance(backend, str)
         or backend not in PROVIDERS
@@ -91,6 +97,11 @@ def task_available(project, workflow):
         project.get(f"{workflow}_dispatch_available") is True
         and project.get("route_approved", {}).get(ROUTE_STAGES[workflow]) is True
         and (
+            workflow != "triage"
+            or project.get("mode") in ("private", "contribute")
+            and not project.get("triage_errors")
+        )
+        and (
             workflow != "native"
             or not factory_enabled(project["effective"])
             or factory_review_available(project)
@@ -110,6 +121,8 @@ def task_project(profile, project_id):
 
 
 def workflow_of_snapshot(snapshot):
+    if snapshot.get("workflow") == "triage":
+        return "triage"
     if "review" in snapshot:
         return "review"
     if "analysis" in snapshot:

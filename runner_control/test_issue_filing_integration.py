@@ -20,6 +20,7 @@ from viberr_runner.native_contract import digest
 from viberr_runner.test_factory_spec_sessions import RoleExecutor
 from work_queue.models import QueueItem
 from work_queue.services import source_wait_reason
+from work_queue.test_fixtures import assess_issue
 
 from .findings import analysis_fingerprint, dismiss_finding
 from .models import Run
@@ -372,6 +373,9 @@ class IssueFilingIntegrationTests(IssueFilingIntegrationFixture, TestCase):
 
             self.project.permitted_author_ids = [ACTOR_ID]
             self.project.save(update_fields=["permitted_author_ids"])
+            issue.refresh_from_db()
+            self.assertEqual(source_wait_reason(issue), "Awaiting issue assessment.")
+            assess_issue(issue)
             with patch(
                 "viberr_runner.processes.subprocess.Popen",
                 side_effect=check_preflight_branch,

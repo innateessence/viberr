@@ -407,6 +407,8 @@ class CodeRunnerOrderViewTests(TestCase):
 
 
 class ConfiguredProjectMixin:
+    profile_id = 1
+
     def setUp(self):
         super().setUp()
         self.project = Project.objects.create(
@@ -436,7 +438,7 @@ class ConfiguredProjectMixin:
         from .test_support import verify_fixture_subscription
 
         verify_fixture_subscription(self.backend)
-        saved = RunnerSettings.objects.get(pk=1)
+        saved = RunnerSettings.objects.get(pk=self.profile_id)
         saved.implementation_backend = "codex"
         saved.implementation_model = "implementation-model"
         saved.implementation_credential = self.backend

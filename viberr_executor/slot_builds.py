@@ -110,13 +110,8 @@ class DependencyBuilds:
             files = unpack(
                 (self.gateway.artifacts / data["source_digest"]).read_bytes()
             )
-            if "requirements.txt" not in files or any(
-                name.split("/", 1)[0] in {".viberr-dependencies", ".viberr-build-tmp"}
-                for name in files
-            ):
-                raise Rejected(
-                    "Dependency source has no requirements or occupies reserved paths."
-                )
+            if "requirements.txt" not in files:
+                raise Rejected("Dependency source has no requirements.")
             retained = sum(
                 self.read(path.name)["state"] != "purged"
                 for path in self.directory.iterdir()

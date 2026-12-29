@@ -54,6 +54,20 @@ def validate_browser_capture(role, value):
     return dict(value)
 
 
+def validate_native_capture(role, value):
+    if (
+        role not in ("reviewer-ux", "reviewer-ui")
+        or not isinstance(value, dict)
+        or set(value) != {"operation_id", "artifact_digest"}
+        or not _identifier(value["operation_id"])
+        or not _sha(value["artifact_digest"])
+    ):
+        raise NativeSessionError(
+            "Factory native capture reference is invalid for this role."
+        )
+    return dict(value)
+
+
 def _sha(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
 
@@ -202,12 +216,12 @@ def require_factory_capabilities(capabilities, roles, *, browser=False):
     return selected
 
 
-def require_private_review(profile, *, analysis=False):
+def require_private_review(profile, *, analysis=False, triage=False):
     from viberr_executor.private_review_task import private_isolation_qualified
 
     checks = profile["qualification"]["checks"]
-    if not private_isolation_qualified(checks, analysis=analysis):
-        workflow = "analysis" if analysis else "review"
+    if not private_isolation_qualified(checks, analysis=analysis, triage=triage):
+        workflow = "triage" if triage else "analysis" if analysis else "review"
         raise NativeSessionError(
             f"Qualify the worker's private {workflow} tool restrictions."
         )

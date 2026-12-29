@@ -3,13 +3,14 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import stat
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
+
+from .native_contract import NativeContractError, checkout_branch
 
 
 class WorkspaceError(Exception):
@@ -28,7 +29,14 @@ def clean_environment() -> dict[str, str]:
     }
 
 
-def git(arguments: list[str], cwd: Path | None = None, local: bool = False) -> str:
+def git(
+    arguments: list[str],
+    cwd: Path | None = None,
+    local: bool = False,
+    *,
+    input: bytes | None = None,
+    success_codes: tuple[int, ...] = (0,),
+) -> str:
     command = [
         "/usr/bin/git",
         "-c",
@@ -50,10 +58,11 @@ def git(arguments: list[str], cwd: Path | None = None, local: bool = False) -> s
         command + arguments,
         cwd=cwd,
         env=clean_environment(),
+        input=input,
         capture_output=True,
         timeout=120,
     )
-    if result.returncode:
+    if result.returncode not in success_codes:
         raise WorkspaceError(
             "Supervisor Git operation failed; repository content was not executed."
         )
@@ -61,10 +70,10 @@ def git(arguments: list[str], cwd: Path | None = None, local: bool = False) -> s
 
 
 def validate_branch(branch: str) -> None:
-    if not isinstance(branch, str) or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch
-    ):
-        raise WorkspaceError("Invalid checkout branch.")
+    try:
+        checkout_branch(branch)
+    except NativeContractError:
+        raise WorkspaceError("Invalid checkout branch.") from None
     git(["check-ref-format", "--branch", branch])
 
 
