@@ -273,11 +273,10 @@ The app pins filing authority in the configuration snapshot only for new
 analysis claims that opt in. The `filing` selection binds the project version,
 publication credential ID and version, and whether the scan uses the
 repository's default branch. The analysis identity still pins the original
-repository, owner, branch, commit and day. The worker receives no publication
-grant. The publication credential must be separate from all import and
-issue-read selections across projects and runner defaults. The app checks
-both credential IDs and token material, including retained versions of the
-selected read credentials.
+repository, owner, branch, commit and day. The same saved connection can be
+selected for discovery, source reads and publication. The app requires the
+project's explicit filing approval and releases the publication token only to
+the trusted runner for the authorized operation.
 
 The filing endpoint is a POST from the trusted runner with the original
 `claim_token`, the successful `finish_digest` and an `action`. It responds with

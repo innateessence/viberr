@@ -354,6 +354,7 @@ async def check_configuration(page, name, folder, *, disposable):
     await screenshot("token-budgets")
     await check_schedule_ranges(page, name)
     captures.extend(await capture_diagnostics(page, name, folder))
+    captures.extend(await capture_shared_github_connection(page, name, folder))
     captures.extend(await capture_automatic_checks(page, name, folder))
     captures.extend(await capture_build_outputs(page, name, folder))
     captures.extend(await capture_documentation_approval(page, name, folder))
@@ -361,6 +362,76 @@ async def check_configuration(page, name, folder, *, disposable):
     captures.extend(await capture_queue_readiness(page, name, folder))
     captures.extend(await capture_visual_review(page, name, folder))
     captures.extend(await capture_retained_history(page, name, folder))
+    return captures
+
+
+async def capture_shared_github_connection(page, name, folder):
+    connection = "Shared GitHub connection"
+    captures = []
+
+    async def screenshot(label, element):
+        path = folder / f"github-connection-{label}-{name}.png"
+        await element.screenshot(path=str(path))
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
+    await page.goto(BASE + "/credentials/", wait_until="networkidle")
+    await page.get_by_role("link", name=f"Manage {connection}").click()
+    usage = page.get_by_role("region", name="Used by", exact=True)
+    discovery = usage.get_by_role("link", name="Settings · GitHub discovery")
+    runner = usage.get_by_role(
+        "link", name="Shared GitHub profile · source read and publication"
+    )
+    await expect(discovery).to_be_visible()
+    await expect(runner).to_be_visible()
+    await screenshot("use", page.locator(".connection-layout"))
+    await discovery.click()
+    discovery_choice = page.get_by_label("GitHub API credential", exact=True)
+    await expect(discovery_choice.locator("option:checked")).to_have_text(connection)
+    await page.go_back(wait_until="networkidle")
+    await runner.click()
+    github_access = page.get_by_role("group", name="Instructions and GitHub access")
+    for label in ("GitHub read credential", "Repository credential"):
+        selected = github_access.get_by_label(label, exact=True)
+        await expect(selected.locator("option:checked")).to_have_text(connection)
+    await screenshot("runner", github_access)
+
+    await page.goto(
+        BASE + "/projects/?search=Connection+reuse", wait_until="networkidle"
+    )
+    project = f"Connection reuse {name}"
+    other = (
+        "Connection reuse mobile" if name == "desktop" else "Connection reuse desktop"
+    )
+    row = page.get_by_role("row").filter(has_text=project)
+    other_row = page.get_by_role("row").filter(has_text=other)
+    await row.get_by_role("link", name=project, exact=True).click()
+    mode = page.get_by_label("Project mode", exact=True)
+    write = page.get_by_label("Post reviews on GitHub", exact=True)
+    await expect(mode).to_have_value("private")
+    await expect(write).not_to_be_checked()
+    await mode.select_option("contribute")
+    await write.check()
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    review = page.get_by_role("region", name="Review project access", exact=True)
+    await expect(review.locator("dd").filter(has_text=connection)).to_have_count(3)
+    await expect(review).to_contain_text("Also selected for discovery or source reads")
+    await expect(review.get_by_role("listitem")).to_have_text(
+        ["Post reviews on GitHub"]
+    )
+    await expect(review).not_to_contain_text("shared-github-browser-fixture-secret")
+    await screenshot("review", review)
+    await review.get_by_role("button", name="Confirm project access").click()
+    await expect(row).to_contain_text("Contribute")
+    await expect(row).to_contain_text("GitHub reviews paused")
+    await expect(other_row).to_contain_text("Private PR reviews")
+
+    await row.get_by_role("link", name=project, exact=True).click()
+    await expect(write).to_be_checked()
+    await mode.select_option("private")
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    await expect(row).to_contain_text("Private PR reviews")
     return captures
 
 

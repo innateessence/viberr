@@ -163,8 +163,8 @@ git --no-pager diff --no-ext-diff --no-textconv --binary "$base" "$candidate"
 ```
 
 Inspect the saved changes and trusted checks. To authorize delivery, enable
-**Contribute** and **Open and maintain Viberr PRs** for the project with a
-separate publication credential and an approved Code Runner that can perform
+**Contribute** and **Open and maintain Viberr PRs** for the project with an
+approved publication credential and a Code Runner that can perform
 independent review. Refresh the private attempt to see its current eligibility.
 Configuring project access alone does not start publication. Enter the operator
 token again and choose **Request PR** to queue the exact retained candidate for
@@ -264,8 +264,8 @@ authorization for the installation, provider execution and GitHub writes.
    unrelated work, including new arrivals and manual tasks, is outside
    execution scope.
    [Scope and eligibility rules](github-work-selection.md#two-issue-trial-scope).
-3. With publication separately authorized, use **Contribute** and a distinct
-   GitHub publication credential. Allow only **Open and maintain Viberr pull
+3. With publication separately authorized, use **Contribute** and approve the
+   GitHub connection selected for publication. Allow only **Open and maintain Viberr pull
    requests** and set **Open pull request limit** to one. Keep review posting
    and issue filing off. After confirming scope and readiness, enable the
    authorized runner and release the drain. Inspect #1's source changes,

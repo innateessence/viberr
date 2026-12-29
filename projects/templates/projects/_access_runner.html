@@ -22,5 +22,17 @@
     </div>
   {% endfor %}
   <div><dt>GitHub source read</dt><dd>{{ runner.source_name|default:"Unavailable" }}</dd></div>
-  <div><dt>GitHub publication</dt><dd>{{ runner.publication_name|default:"Unavailable" }}</dd></div>
+  <div>
+    <dt>GitHub publication</dt>
+    <dd>
+      {{ runner.publication_name|default:"Unavailable" }}
+      {% if runner.publication_reserved %}
+        <span class="cell-note">GitHub writes wait while the selected connection is reserved. Check Reserved GitHub credential in Advanced settings and the connection’s Used by list in <a href="{% url 'credential_list' %}">Connections</a>.</span>
+      {% elif runner.publication_shared %}
+        <span class="cell-note">Also selected for discovery or source reads</span>
+      {% elif access_review.writes and not runner.publication_name %}
+        <span class="cell-note">GitHub writes wait for an available Repository credential in <a href="{% url 'coding_runner_edit' runner.id %}#github-access">Code Runners</a>. Review project access again after choosing one.</span>
+      {% endif %}
+    </dd>
+  </div>
 </dl>

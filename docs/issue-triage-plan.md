@@ -39,6 +39,9 @@ both example projects. If setup hits a resource or isolation limit, resolve
 it before exposing Automatic checks. The queue work in 04–05 can proceed
 independently. Coordinate edits to shared runner and network code in 02 and 08.
 
+[MR 16](#mr-16-reuse-github-connections) can proceed independently on
+`feature/reuse-github-connection`.
+
 **Keep the product small.** Retain the four containers, shared slot, project
 permissions, schedules, budgets and human-only merges. Wait for verified
 prerequisite merges into the base branch. Stacked PR automation, hardware
@@ -412,6 +415,20 @@ Exercise two distinct evidence paths.
   Use a later eligible pair with a trusted workflow already on the base
   and the required directive, or a separately authorized acceptance project.
 
+## Connection configuration
+
+### MR 16 Reuse GitHub connections
+
+Select a saved GitHub connection for discovery, source reads and publication
+across Code Runners and projects. Show the resolved role selections in the
+project access review. Keep each publication workflow subject to the project's
+explicit confirmation and honor the **Reserved GitHub credential** setting.
+
+**Pass when** a disposable fixture can reuse one saved token for all three roles,
+confirm a GitHub write for one project and keep a second project private.
+Rotation or revocation fences new use under stale approvals. Private results
+remain private and merges require a human. No live GitHub access is needed.
+
 ## Follow-ups after the trial
 
 ### MR 12 Review larger incoming PRs
@@ -526,8 +543,8 @@ the engineering MRs.
    can enter triage. Recheck that no other work can run, including newly
    discovered work.
    A one-PR limit alone does not restrict which issues can start.
-3. **Authorize delivery separately.** Use a distinct, approved GitHub
-   publication credential. Allow only opening and maintaining PRs on
+3. **Authorize delivery separately.** Approve the GitHub connection selected
+   for publication. Allow only opening and maintaining PRs on
    TokenTock, with one open PR at a time. Leave posting reviews and filing
    issues off. Use a disposable copy for any private rehearsal before MR 13.
 4. **Observe one dependency.** Only after authorization, release the drain

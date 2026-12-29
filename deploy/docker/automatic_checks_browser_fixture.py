@@ -831,6 +831,61 @@ def add_subscription_windows():
         RunnerGateEvidence.objects.create(runner=runner, checked_at=now, report=report)
 
 
+def add_shared_github_connection():
+    from credentials.models import APISettings, Credential
+    from django.utils import timezone
+    from projects.models import Project
+    from runner_control.models import RunnerIdentity
+    from runner_control.settings_models import RunnerSettings
+    from runner_control.test_support import (
+        approve_test_project,
+        verify_fixture_subscription,
+    )
+
+    identity, created = RunnerIdentity.objects.get_or_create(
+        name="connection-reuse-fixture"
+    )
+    if not created:
+        return
+    github = Credential(name="Shared GitHub connection", kind=Credential.Kind.TOKEN)
+    github.set_secret("shared-github-browser-fixture-secret")
+    github.save()
+    APISettings.objects.update_or_create(
+        pk=1,
+        defaults={"github_credential": github, "last_auto_sync_at": timezone.now()},
+    )
+    account = Credential(
+        name="Shared connection preview subscription",
+        provider=Credential.Provider.CODEX,
+        kind=Credential.Kind.LOGIN,
+    )
+    account.set_secret("managed-subscription-login")
+    account.save()
+    verify_fixture_subscription(account)
+    profile = RunnerSettings.objects.create(
+        name="Shared GitHub profile",
+        identity=identity,
+        enabled=True,
+        paused=True,
+        implementation_backend=Credential.Provider.CODEX,
+        implementation_credential=account,
+        implementation_model="gpt-6.2-sol",
+        review_model="gpt-6.2-sol",
+        issue_credential=github,
+        repository_credential=github,
+    )
+    for repository_id, viewport in enumerate(("desktop", "mobile"), start=982_271):
+        project = Project.objects.create(
+            name=f"Connection reuse {viewport}",
+            repository_url=f"https://github.com/example/connection-reuse-{viewport}.git",
+            base_branch="main",
+            github_repository_id=repository_id,
+            github_owner_id=982_270,
+            review_prs=True,
+        )
+        approve_test_project(project, profile)
+
+
 def main():
     if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1":
         raise RuntimeError("Automatic checks fixtures require disposable acceptance.")
@@ -890,6 +945,7 @@ def main():
         add_issue_assessments()
         add_queue_readiness()
         add_subscription_windows()
+        add_shared_github_connection()
         project, created = Project.objects.get_or_create(
             name="Automatic checks example",
             repository_url="https://github.com/example/automatic-checks.git",

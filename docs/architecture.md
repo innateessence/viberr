@@ -16,8 +16,8 @@ Issue assessments, fixes, incoming PR reviews and project analysis share the sam
 queue and active task slot. The app builds Dashboard and Projects from saved
 discovery, queue and run records. Private PR reviews and analysis use pinned,
 read-only source. The trusted runner handles eligible GitHub posts when the
-project authorizes them, using publication credentials selected separately from
-discovery and source reads.
+project authorizes them. It uses the credential selected for publication, which
+can also be selected for discovery and source reads.
 [Runner credential boundary](runner-credentials.md).
 
 Project discovery follows monitoring and workflow switches. A claim additionally
@@ -52,9 +52,9 @@ The queue combines validated inferred prerequisites with explicit directives and
 uses verified merge records to decide readiness. Candidate selection, locked fix
 claims and source refresh all check readiness before implementation.
 
-GitHub publication requires a separate approved credential and explicit
-permission for the particular write. Read-only reconciliation retains the
-original registered effect and author.
+GitHub publication requires an approved credential for that purpose and
+explicit project permission for the particular write. Read-only reconciliation
+retains the original registered effect and author.
 When trusted GitHub source reads or delivered PR observation verify a transfer
 of the same upstream repository, the app clears approvals and rejects source
 and grants tied to the previous owner. A partial read leaves the owner

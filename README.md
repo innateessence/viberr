@@ -63,8 +63,8 @@ See [installation details](docs/docker-operations.md#fresh-installation).
   the results and **Findings** shows current review and analysis findings.
 - **Contribute** adds separate switches to open and maintain Viberr PRs, post
   PR reviews and file verified issues. Each switch defaults off and each action
-  requires approved publication access. Use a separate GitHub connection for
-  publication.
+  requires publication approval for that project. You can select one saved
+  GitHub connection for discovery, source reads and publication.
 
 To prepare for processing, add a provider in **Connections** and grant its
 required access under **Manage → Runner preflight**. Configure a profile's

@@ -16,6 +16,7 @@
 {% include "runner_control/_budget_assignments.html" %}
 <fieldset class="settings-group" id="github-access"><legend>Instructions and GitHub access</legend>
 {% include "runner_control/_field.html" with field=runner_form.implementation_instructions %}
+<p class="field-hint">You can select the same GitHub connection for source reads and publication, including the one used for discovery in <a href="{% url 'api_settings' %}">Settings</a>. Confirm the runner and each allowed GitHub write in <a href="{% url 'project_list' %}">Projects</a>.</p>
 {% include "runner_control/_field.html" with field=runner_form.issue_credential %}
 {% include "runner_control/_field.html" with field=runner_form.repository_credential %}
 </fieldset>

@@ -71,9 +71,9 @@ class RetainedSelectionTests(PrivateFixFixture, TestCase):
             )
         )
 
-    def allow_publication(self):
+    def allow_publication(self, repository_credential=None):
         saved = RunnerSettings.objects.get(pk=1)
-        saved.repository_credential = self.github
+        saved.repository_credential = repository_credential or self.github
         saved.save(update_fields=["repository_credential"])
         self.project.refresh_from_db()
         approve_test_project(
@@ -227,7 +227,13 @@ class RetainedSelectionTests(PrivateFixFixture, TestCase):
     def test_explicit_request_preserves_original_and_claims_the_existing_item_once(
         self,
     ):
-        self.allow_publication()
+        self.assert_publication_request_replays(self.github)
+
+    def test_explicit_request_uses_shared_source_and_publication_credential(self):
+        self.assert_publication_request_replays(self.source_read)
+
+    def assert_publication_request_replays(self, repository_credential):
+        self.allow_publication(repository_credential)
         original = Run.objects.values().get(pk=self.run.pk)
         self.assertEqual(request_wait_reason(self.run), "")
         self.assertEqual(candidates(self.runner)["items"], [])
@@ -249,6 +255,10 @@ class RetainedSelectionTests(PrivateFixFixture, TestCase):
             replay.configuration_snapshot["retained_fix"], replay_snapshot(fix)
         )
         self.assertIs(replay.configuration_snapshot["fix_review_routing"], True)
+        self.assertEqual(
+            replay.configuration_snapshot["effective"]["repository_credential_id"],
+            repository_credential.pk,
+        )
         authorize(replay)
         with self.assertRaises(RunConflict):
             claim_run(runner=self.runner, run_id=uuid4(), **hints)

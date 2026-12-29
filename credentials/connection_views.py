@@ -61,34 +61,40 @@ def connection_uses(credential):
     uses = []
     if APISettings.objects.filter(github_credential_id=reference).exists():
         uses.append(("Settings · GitHub discovery", reverse("api_settings")))
-    projects = {
+    reserved_projects = {
         project.pk: project
         for project in Project.objects.filter(credential_id=reference).only("name")
     }
+    projects = reserved_projects.copy()
     projects.update(
         (settings.project_id, settings.project)
         for settings in selected_project_references({reference})
     )
-    uses.extend(
-        (project.name, reverse("edit_project", args=[project.pk]))
-        for project in projects.values()
-    )
+    for project in projects.values():
+        label = project.name
+        if project.pk in reserved_projects:
+            label += " · reserved from publication"
+        uses.append((label, reverse("edit_project", args=[project.pk])))
     runners = RunnerSettings.objects.filter(
         models.Q(implementation_credential_id=reference)
         | models.Q(review_credential_id=reference)
         | models.Q(analysis_credential_id=reference)
         | models.Q(issue_credential_id=reference)
         | models.Q(repository_credential_id=reference)
-    ).only("name")
-    section = (
-        "#github-access"
-        if credential.provider == Credential.Provider.GITHUB
-        else "#task-models"
-    )
-    uses.extend(
-        (runner.name, reverse("coding_runner_edit", args=[runner.pk]) + section)
-        for runner in runners
-    )
+    ).only("name", "issue_credential_id", "repository_credential_id")
+    for runner in runners:
+        label = runner.name
+        section = "#task-models"
+        if credential.provider == Credential.Provider.GITHUB:
+            section = "#github-access"
+            roles = []
+            if runner.issue_credential_id == reference:
+                roles.append("source read")
+            if runner.repository_credential_id == reference:
+                roles.append("publication")
+            if roles:
+                label += " · " + " and ".join(roles)
+        uses.append((label, reverse("coding_runner_edit", args=[runner.pk]) + section))
     return uses
 
 

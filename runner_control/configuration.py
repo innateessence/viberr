@@ -14,7 +14,7 @@ from credentials.subscription_authority import subscription_authority
 from projects.access import (
     current_recipients,
     repository_owner_unverified,
-    github_read_references,
+    github_credential_references,
     publication_approved,
     recipient_approved,
 )
@@ -256,7 +256,7 @@ def project_configuration(
                 {
                     "field": field,
                     "code": "required",
-                    "message": "Select a runner GitHub token; import credentials are independent.",
+                    "message": "Select a GitHub token for this runner purpose.",
                 }
             )
         elif credential and (
@@ -695,7 +695,7 @@ def configuration_inputs():
         credentials,
         verified,
         overrides,
-        github_read_references(),
+        github_credential_references(),
         list(Project.objects.order_by("pk")),
     )
 
@@ -923,7 +923,7 @@ def apply_project_access(
     profile_id,
     identity_id,
     credentials,
-    read_references,
+    github_references,
     verified,
 ):
     choice = {
@@ -933,7 +933,7 @@ def apply_project_access(
             identity_id,
             configuration["effective"],
             credentials,
-            read_references,
+            github_references,
             verified,
         ),
     }
@@ -959,7 +959,7 @@ def apply_project_access(
             "Confirm the current runner, account and source access for this project."
         )
     elif publish and not writing["native"]:
-        reason = "Confirm the separate GitHub publication connection and destination."
+        reason = "Confirm the GitHub publication connection and destination."
     if processing and route_approved["implementation"] and not publish:
         configuration["errors"] = private_fix_errors(configuration)
         configuration["required_capabilities"] = [

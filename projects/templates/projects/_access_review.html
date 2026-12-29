@@ -1,6 +1,6 @@
 <section class="project-access-review" aria-labelledby="access-review-title">
   <h3 id="access-review-title" tabindex="-1" data-access-review>Review project access</h3>
-  <p>These settings for {{ access_review.project_name }} take effect after confirmation.</p>
+  <p>Review the connections and permissions for {{ access_review.project_name }} before confirming. The same GitHub connection can serve multiple roles.</p>
   <dl class="project-access-facts">
     <div><dt>Project mode</dt><dd>{{ access_review.mode }}</dd></div>
     <div><dt>Upstream repository</dt><dd>{{ access_review.upstream }}</dd></div>
@@ -32,7 +32,8 @@
       {% include "projects/_access_runner.html" %}
     </div>
   {% empty %}
-    <p>No Code Runner will receive source. Agent work waits until a Code Runner is allowed.</p>
+    {% if access_review.writes %}<p>GitHub writes wait for an allowed Code Runner with a GitHub publication connection.</p>
+    {% else %}<p>No Code Runner will receive source. Agent work waits until a Code Runner is allowed.</p>{% endif %}
   {% endfor %}
   <input type="hidden" name="access_confirmation" value="{{ access_review.confirmation }}">
   <div class="form-actions"><button class="button-primary" type="submit">Confirm project access</button></div>
