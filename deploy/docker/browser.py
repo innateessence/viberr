@@ -1128,12 +1128,18 @@ async def capture_documentation_approval(page, name, folder):
         f"https://github.com/example/documentation-{suffix}"
     )
     label = "Approved documentation URLs"
+    scope_label = "Approved documentation origins and paths"
     field = add_project.get_by_label(label)
+    scope = add_project.get_by_label(scope_label)
     await expect(field).to_be_hidden()
+    await expect(scope).to_be_hidden()
     await add_project.get_by_text("Advanced settings", exact=True).click()
     await expect(field).to_have_value("")
+    await expect(scope).to_have_value("")
     urls = "https://developer.android.com/reference/android/os/Parcel\nhttps://docs.python.org/3/library/pathlib.html"
+    scopes = "https://docs.zepp.com/docs/reference/\nhttps://example.org/"
     await field.fill(urls)
+    await scope.fill(scopes)
     await add_project.get_by_role("button", name="Create project", exact=True).click()
     await expect(
         page.get_by_role("status").filter(has_text="Project created.")
@@ -1146,28 +1152,34 @@ async def capture_documentation_approval(page, name, folder):
     await open_editor()
     advanced = page.locator("summary").filter(has_text="Advanced settings")
     field = page.get_by_label(label)
+    scope = page.get_by_label(scope_label)
     await expect(field).to_have_value(urls)
+    await expect(scope).to_have_value(scopes)
     await screenshot("approved", advanced)
 
     await field.fill(
         "https://hidden-fixture-password@docs.python.org/3/library/pathlib.html"
     )
+    await scope.fill("https://docs.zepp.com/docs/?secret=hidden-fixture-password")
     await page.get_by_role("button", name="Save changes", exact=True).click()
     await expect(
         page.get_by_role("alert").filter(has_text="Please check your project details.")
     ).to_be_visible()
     await expect(field).to_be_visible()
     await expect(field).to_have_value("Invalid documentation URLs")
+    await expect(scope).to_have_value("Invalid documentation scopes")
     assert "hidden-fixture-password" not in await page.content()
     await screenshot("invalid", advanced)
 
     await field.fill("")
+    await scope.fill("")
     await page.get_by_role("button", name="Save changes", exact=True).click()
     await expect(
         page.get_by_role("status").filter(has_text="Project updated.")
     ).to_be_visible()
     await open_editor()
     await expect(field).to_have_value("")
+    await expect(scope).to_have_value("")
     return captures
 
 

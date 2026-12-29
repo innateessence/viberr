@@ -36,6 +36,52 @@ def response(body=b"Device channel: HDMI", content_type=b"text/plain", extra=b""
 
 
 class ReferenceCatalogTests(unittest.TestCase):
+    def test_issue_links_require_complete_literals_in_the_approved_scope(self):
+        base = "https://docs.zepp.com/docs/reference/"
+        page = base + "related-resources/device-list/"
+        another = base + "developer/Guide_v2.html"
+        excluded = (
+            page + "?query=data",
+            page + "#fragment",
+            page + "%2Fhidden",
+            page + "//private",
+            base + "partial/<hidden>",
+            base + "../private/page",
+            base + "0123456789abcdef0123456789abcdef/read",
+            base + "1d1d1d1d-1212-3434-5656-1d1d1d1d1d1d/read",
+            base + "123456789/read",
+            base + "ghp_synthenticCredentialExample1234/read",
+            base.rstrip("/") + "-private/page",
+            "https://docs.zepp.com.unapproved.net/docs/reference/page",
+            "https://docs.zepp.com@unapproved.net/docs/reference/page",
+            "https://docs.zepp.com:443/docs/reference/page",
+            "http://docs.zepp.com/docs/reference/page",
+        )
+        body = "\n".join((*excluded, f"[Device list]({page})", f"<{another}>", page))
+        self.assertEqual(docs.scoped_issue_urls(body, [base]), [page, another])
+        self.assertEqual(
+            docs.scoped_issue_urls(page, ["https://docs.zepp.com/"]), [page]
+        )
+        self.assertEqual(docs.scoped_issue_urls(body, []), [])
+        self.assertEqual(docs.scoped_issue_urls(" " * (128 * 1024) + page, [base]), [])
+
+    def test_scope_requires_a_canonical_public_origin_or_slash_terminated_prefix(self):
+        origin = "https://docs.zepp.com/"
+        self.assertEqual(docs.validate_documentation_scopes([origin]), [origin])
+        for scopes in (
+            [origin, origin],
+            [origin + "docs"],
+            [origin + "docs/*"],
+            [origin + "docs/?token=opaque"],
+            [origin + "a" * 65 + "/"],
+            [origin + "0123456789abcdef0123456789abcdef/"],
+            ["https://doc.local/"],
+            ["https://localhost/"],
+            ["https://public.example.org@127.0.0.1/"],
+        ):
+            with self.subTest(scopes=scopes), self.assertRaises(docs.ReferenceError):
+                docs.validate_documentation_scopes(scopes)
+
     def test_keeps_exact_urls_and_resolves_only_approved_numeric_ids(self):
         urls = [
             URL,

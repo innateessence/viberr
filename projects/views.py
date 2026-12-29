@@ -165,6 +165,10 @@ def project_forms_valid(form, runner_form):
         form.withhold_documentation_urls(
             "Enter public documentation URLs free of credential material. Check saved credentials if URLs remain unavailable."
         )
+    if not documentation_catalog_is_safe(form.cleaned_data.get("documentation_scopes")):
+        form.withhold_documentation_scopes(
+            "Enter public documentation origins or paths free of credential material."
+        )
     paths = form.cleaned_data.get("build_outputs")
     if paths is not None and not build_output_paths_are_safe(paths):
         form.withhold_build_outputs("Enter package paths free of credential material.")
@@ -492,7 +496,11 @@ def project_edit_version(project, import_credential, effective_checks=None):
 
 @require_http_methods(["GET", "POST"])
 @sensitive_post_parameters(
-    "fork_url", "documentation_urls", "build_outputs", "access_confirmation"
+    "fork_url",
+    "documentation_urls",
+    "documentation_scopes",
+    "build_outputs",
+    "access_confirmation",
 )
 def project_list(request):
     route = request.resolver_match.url_name
@@ -644,7 +652,11 @@ def set_monitoring(request, pk):
 
 @require_http_methods(["GET", "POST"])
 @sensitive_post_parameters(
-    "fork_url", "documentation_urls", "build_outputs", "access_confirmation"
+    "fork_url",
+    "documentation_urls",
+    "documentation_scopes",
+    "build_outputs",
+    "access_confirmation",
 )
 def edit_project(request, pk):
     data = request.POST if request.method == "POST" else None
@@ -690,6 +702,10 @@ def edit_project(request, pk):
             project.documentation_urls
         ):
             form.withhold_documentation_urls()
+        if data is None and not documentation_catalog_is_safe(
+            project.documentation_scopes
+        ):
+            form.withhold_documentation_scopes()
         if data is None and not build_output_paths_are_safe(project.build_outputs):
             form.withhold_build_outputs()
         if data is not None and project_forms_valid(form, runner_form):

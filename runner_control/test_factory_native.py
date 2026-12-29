@@ -846,6 +846,8 @@ class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class IssueIntakeTests(FactoryNativeFixture, TestCase):
+    scope = "https://docs.zepp.com/docs/reference/"
+    scoped_url = scope + "related-resources/device-list/"
     reference_urls = [
         "https://developer.android.com/reference/android/os/Parcel",
         "https://docs.python.org/3/library/pathlib.html",
@@ -878,6 +880,7 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         *,
         full_factory=False,
         instructions="Use the configured implementation instructions.",
+        public_repository=False,
     ):
         assess_issue(
             QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
@@ -918,6 +921,7 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
             "owner_id": 456,
             "repository_url": self.project.repository_url,
             "default_branch": "main",
+            **({"public": True} if public_repository else {}),
         }
         with (
             patch(
@@ -934,6 +938,135 @@ class IssueIntakeTests(FactoryNativeFixture, TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.run.refresh_from_db()
         self.item.refresh_from_db()
+
+    def import_scoped_issue(self, *, public_repository):
+        self.project.documentation_urls = self.reference_urls
+        self.project.documentation_scopes = [self.scope]
+        self.project.save(update_fields=["documentation_urls", "documentation_scopes"])
+        self.fresh_issue["body"] = (
+            f"Acceptance: Cover the device list. Use [device documentation]({self.scoped_url}).\n"
+            f"{self.scope}opaque-fixture-app-secret/guide\n"
+            f"{self.scope}untrusted-query/?search=fixture-data\n"
+            "https://docs.example.net/unapproved/guide/"
+        )
+        self.fresh_issue["revision"] = issue_revision(self.fresh_issue)
+        import_issue(
+            project=self.project,
+            repository_id=123,
+            public_repository=public_repository,
+            **self.fresh_issue,
+        )
+
+    @override_settings(VIBERR_API_TOKEN="opaque-fixture-app-secret")
+    def test_intake_selects_the_public_issue_link_and_binds_its_receipt(self):
+        self.import_scoped_issue(public_repository=True)
+        self.claim_issue(full_factory=True, public_repository=True)
+        frozen = self.run.configuration_snapshot
+        self.assertEqual(
+            frozen["documentation_urls"], [*self.reference_urls, self.scoped_url]
+        )
+        self.assertEqual(
+            frozen["documentation_issue_reference"]["issue_revision"],
+            self.fresh_issue["revision"],
+        )
+        self.assertNotIn(self.scope, frozen["documentation_issue_reference"].values())
+        self.save_context()
+        intent, result = self.record_role("intake")
+        receipt = {"url": self.scoped_url, "sha256": "9" * 64, "text_sha256": "8" * 64}
+        payload = {
+            **self.intake,
+            "required_references": [3],
+            "documentation": [receipt],
+        }
+        with self.assertRaises(ValidationError):
+            self.save_role_document(
+                self.bootstrap_artifact(
+                    "intake",
+                    {
+                        **payload,
+                        "documentation": [
+                            {**receipt, "url": self.scope + "model-answer/"}
+                        ],
+                    },
+                    intent,
+                    result,
+                )
+            )
+        saved = self.save_role_document(
+            self.bootstrap_artifact("intake", payload, intent, result)
+        )
+        self.assertEqual(saved.document["payload"]["documentation"], [receipt])
+
+    def test_private_issue_import_cannot_supply_scoped_urls_even_when_now_public(self):
+        self.import_scoped_issue(public_repository=False)
+        self.claim_issue(public_repository=True)
+        self.assertEqual(
+            self.run.configuration_snapshot["documentation_urls"], self.reference_urls
+        )
+        self.assertNotIn(
+            "documentation_issue_reference", self.run.configuration_snapshot
+        )
+        self.assertTrue(self.item.source_metadata.get("public_repository"))
+
+    def test_loss_of_public_visibility_stops_authorized_issue_references(self):
+        self.import_scoped_issue(public_repository=True)
+        self.claim_issue(public_repository=True)
+        self.assertIn(
+            self.scoped_url, self.run.configuration_snapshot["documentation_urls"]
+        )
+        unverified = {**self.observation, "public": False}
+        for observations in (
+            [self.observation, unverified],
+            [unverified, self.observation],
+        ):
+            import_issue(
+                project=self.project,
+                repository_id=123,
+                public_repository=True,
+                **self.fresh_issue,
+            )
+            with (
+                patch(
+                    "work_queue.github.repository_metadata", side_effect=observations
+                ),
+                patch("work_queue.github.read_issue", return_value=self.fresh_issue),
+                patch("work_queue.github.issue_comments", return_value=[]),
+                patch("work_queue.github.open_pull_references", return_value={}),
+            ):
+                response = self.post(
+                    "runner_refresh_source",
+                    {"claim_token": str(self.claim), "mode": "initial"},
+                )
+            self.assertIn(
+                "requires a current public GitHub repository", response.content.decode()
+            )
+            self.item.refresh_from_db()
+            self.assertNotIn("public_repository", self.item.source_metadata)
+        with patch("runner_control.source_api.refresh_issue_for_launch") as refresh:
+            retry = self.post(
+                "runner_refresh_source",
+                {"claim_token": str(self.claim), "mode": "initial"},
+            )
+        self.assertEqual(retry.status_code, 409)
+        self.assertIn(
+            "requires a current public GitHub repository", retry.json()["error"]
+        )
+        refresh.assert_not_called()
+
+    def test_revoked_scope_fences_source_even_if_restored_before_retry(self):
+        self.import_scoped_issue(public_repository=True)
+        self.claim_issue(public_repository=True)
+        for scopes in ([], [self.scope]):
+            self.project.documentation_scopes = scopes
+            self.project.save(update_fields=["documentation_scopes"])
+            with patch("runner_control.source_api.refresh_issue_for_launch") as refresh:
+                response = self.post(
+                    "runner_refresh_source",
+                    {"claim_token": str(self.claim), "mode": "initial"},
+                )
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("documentation approval changed", response.json()["error"])
+            refresh.assert_not_called()
 
     def ordinary_plan(self, *, criteria=None, approach=None):
         plan = validate_issue_intake(

@@ -18,6 +18,7 @@ from work_queue.github import (
     GitHubAPIError,
     issue_comments,
     read_issue,
+    repository_identity,
     repository_metadata,
 )
 from work_queue.models import QueueItem
@@ -114,9 +115,11 @@ def _read(project, identity, token, expected):
     number = identity["number"]
     comments = issue_comments(project, number, token, repository=observed)
     fresh = read_issue(project, number, token, repository=observed)
-    if repository() != observed:
+    current = repository()
+    if repository_identity(current) != repository_identity(observed):
         raise TriageSourceChanged
-    return fresh, comments
+    public_repository = observed.get("public") is True and current.get("public") is True
+    return fresh, comments, public_repository
 
 
 @sensitive_variables()
@@ -241,7 +244,7 @@ def _observe_triage(runner, run_id, claim_token, *, profile, request_secrets):
         if observed is None:
             revoke_observed_repository_owner(project, expected)
             return _discard(run, "GitHub repository ownership changed.")
-        issue, comments = observed
+        issue, comments, public_repository = observed
         if not _matches_issue(issue, identity):
             if (
                 issue["number"] == identity["number"]
@@ -251,6 +254,7 @@ def _observe_triage(runner, run_id, claim_token, *, profile, request_secrets):
                     project=project,
                     expected_revision=identity["revision"],
                     expected_authority=expected,
+                    public_repository=public_repository,
                     **issue,
                 )
             return _discard(run, SOURCE_CHANGED)

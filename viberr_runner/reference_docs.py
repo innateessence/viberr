@@ -1,4 +1,4 @@
-"""Fetch exact operator-approved documentation in the trusted runner."""
+"""Validate documentation approvals and fetch selected public text in the runner."""
 
 from errno import EAFNOSUPPORT
 import hashlib
@@ -16,12 +16,16 @@ from unicodedata import category
 from .finding_metadata import CREDENTIAL, SOURCE_CREDENTIAL
 
 MAX_CATALOG_URLS = 6
+MAX_DOCUMENTATION_SCOPES = 6
 MAX_URL_LENGTH = 2048
 MAX_TEXT_BYTES = 24 * 1024
+ISSUE_REFERENCE_BINDING = "documentation_issue_reference"
+PUBLIC_ISSUE_REQUIRED = "Issue documentation requires a current public GitHub repository. Queue the issue again."
 _MAX_BODY_BYTES = 256 * 1024
 _MAX_HEADER_BYTES = 16 * 1024
 _MAX_WIRE_BYTES = _MAX_BODY_BYTES + 2 * _MAX_HEADER_BYTES
 _MAX_HTML_TOKEN_CHARS = 8 * 1024
+_MAX_ISSUE_URLS = 32
 _TIMEOUT = 10.0
 _CONNECT_TIMEOUT = 2.0
 _PORT = 443
@@ -29,6 +33,13 @@ _CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 _DNS_SLOTS = BoundedSemaphore(2)
 _URL = re.compile(r"https://([^/]{1,253})(/[a-zA-Z0-9._~/-]*)")
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_ISSUE_URL = re.compile(
+    r"(?<!\S)(https://[^\s<>]+)(?=\s|\Z)|(?<=\]\()(https://[^\s()<>]+)(?=\))|(?<=<)(https://[^\s<>]+)(?=>)"
+)
+_PAGE_SEGMENT = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9._~-]{0,62}[a-zA-Z0-9])?")
+_PAGE_IDENTIFIER = re.compile(
+    r"(?i)(?:[a-f0-9]{16,}|[0-9]{8,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:\.|/|$)"
+)
 _LOCAL_SUFFIXES = frozenset(
     (
         "alt",
@@ -113,6 +124,52 @@ def validate_catalog(urls: list[str]) -> list[str]:
     return urls.copy()
 
 
+def _is_documentation_path(path: str) -> bool:
+    segments = path.strip("/").split("/") if path != "/" else []
+    return len(segments) <= 16 and all(
+        _PAGE_SEGMENT.fullmatch(segment) and not _PAGE_IDENTIFIER.match(segment)
+        for segment in segments
+    )
+
+
+def validate_documentation_scopes(scopes: list[str]) -> list[str]:
+    error = "Enter up to six distinct public HTTPS origins or path prefixes ending in a slash."
+    if type(scopes) is not list or len(scopes) > MAX_DOCUMENTATION_SCOPES:
+        raise ReferenceError(error)
+    for scope in scopes:
+        try:
+            _, path = _parse_url(scope)
+        except ReferenceError:
+            raise ReferenceError(error) from None
+        if not path.endswith("/") or not _is_documentation_path(path):
+            raise ReferenceError(error)
+    if len(set(scopes)) != len(scopes):
+        raise ReferenceError(error)
+    return scopes.copy()
+
+
+def scoped_issue_urls(body: str, scopes: list[str]) -> list[str]:
+    """Extract complete URL literals. The caller verifies public issue provenance."""
+    approved = tuple(validate_documentation_scopes(scopes))
+    if not approved or not isinstance(body, str) or len(body) > 128 * 1024:
+        return []
+    urls: dict[str, None] = {}
+    for match in _ISSUE_URL.finditer(body):
+        url = next(value for value in match.groups() if value is not None)
+        if not url.startswith(approved):
+            continue
+        try:
+            _, path = _parse_url(url)
+        except ReferenceError:
+            continue
+        if not _is_documentation_path(path):
+            continue
+        urls[url] = None
+        if len(urls) == _MAX_ISSUE_URLS:
+            break
+    return list(urls)
+
+
 def frozen_instruction_texts(snapshot: dict) -> tuple[str, ...]:
     effective = snapshot.get("effective")
     if not isinstance(effective, dict):
@@ -134,7 +191,9 @@ def frozen_instruction_texts(snapshot: dict) -> tuple[str, ...]:
 def withheld_catalog_snapshot(snapshot: dict) -> dict:
     """Project a fenced run snapshot for reporting and reconciliation."""
     safe = {
-        key: value for key, value in snapshot.items() if key != "documentation_urls"
+        key: value
+        for key, value in snapshot.items()
+        if key not in {"documentation_urls", ISSUE_REFERENCE_BINDING}
     }
     effective = safe.get("effective")
     if not isinstance(effective, dict):

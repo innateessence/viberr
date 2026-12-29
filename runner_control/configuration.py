@@ -26,6 +26,7 @@ from viberr_runner.factory_delivery import factory_enabled as frozen_factory_ena
 from viberr_runner.gates import SUBSCRIPTION_BACKENDS
 from viberr_runner.policy import ExecutionPolicy, PolicyError
 from viberr_runner.native_evidence import native_evidence_contract
+from viberr_runner.reference_docs import ISSUE_REFERENCE_BINDING
 from viberr_executor import (
     SLOT_QUALIFICATION_VERSION as QUALIFICATION_VERSION,
     SLOT_PROTOCOL_VERSION as PROTOCOL_VERSION,
@@ -1020,7 +1021,12 @@ def without_documentation_catalog(snapshot):
     return {
         key: value
         for key, value in snapshot.items()
-        if key not in {"documentation_urls", "documentation_access_version"}
+        if key
+        not in {
+            "documentation_urls",
+            "documentation_access_version",
+            ISSUE_REFERENCE_BINDING,
+        }
     }
 
 
@@ -1084,10 +1090,7 @@ def authorize_project_access(run, document, workflow):
         if redaction.unsafe_frozen_instruction_urls(run):
             raise RunConflict(IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE)
     if "documentation_urls" in snapshot:
-        from .plan_presentation import (
-            DOCUMENTATION_CATALOG_UNAVAILABLE,
-            documentation_catalog_is_safe,
-        )
+        from .documentation_approvals import catalog_matches_approval
 
         current = run.item.project
         if (
@@ -1097,17 +1100,13 @@ def authorize_project_access(run, document, workflow):
             or run.item.source != "github"
             or snapshot.get("followup")
             or run.item.followup
-            or snapshot["documentation_urls"] != current.documentation_urls
             or snapshot.get("documentation_access_version")
             != current.documentation_access_version
+            or not catalog_matches_approval(run, redaction)
         ):
             raise RunConflict(
                 "Project documentation approval changed; retry explicitly."
             )
-        if not documentation_catalog_is_safe(
-            snapshot["documentation_urls"], redaction=redaction
-        ):
-            raise RunConflict(DOCUMENTATION_CATALOG_UNAVAILABLE)
     if route(
         project["effective"], "triage" if workflow == "triage" else stage
     ) != route(snapshot["effective"], "implementation"):

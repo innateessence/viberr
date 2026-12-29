@@ -311,6 +311,7 @@ def import_issue(
     sync_lock_token=None,
     expected_revision=None,
     expected_authority=None,
+    public_repository=False,
     **metadata,
 ):
     project = Project.all_objects.select_for_update().get(pk=project.pk)
@@ -376,7 +377,12 @@ def import_issue(
     values = {
         "issue_state": state,
         "issue_repository": repository,
-        "source_metadata": {**metadata, "title": title, "body": body},
+        "source_metadata": {
+            **metadata,
+            "title": title,
+            "body": body,
+            **({"public_repository": True} if public_repository is True else {}),
+        },
         "github_issue_id": metadata.get("issue_id"),
         "author_id": metadata.get("author_id"),
         "author_login": metadata.get("author_login", ""),
@@ -1679,6 +1685,7 @@ def refresh_issue_for_launch(
         open_pull_references,
         open_pulls,
         read_issue,
+        repository_identity,
         repository_metadata,
     )
     from runner_control.models import Run
@@ -1795,7 +1802,7 @@ def refresh_issue_for_launch(
             else owner.source_snapshot.get("repository_owner_id")
             or owner.configuration_snapshot["source_policy"]["owner_id"]
         )
-        if repository != {
+        if repository_identity(repository) != {
             "repository_id": expected_authority["github_repository_id"],
             "owner_id": expected_authority["github_owner_id"],
             "repository_url": expected_authority["repository_url"],
@@ -1852,7 +1859,9 @@ def refresh_issue_for_launch(
             item.project.repository_url, token, repository["repository_id"]
         )
         verify_observed_owner(current_repository)
-        if (publication or followup or retained) and current_repository != repository:
+        if (publication or followup or retained) and (
+            repository_identity(current_repository) != repository_identity(repository)
+        ):
             raise GitHubAPIError(
                 "Repository identity changed during publication source collection."
                 if publication
@@ -1865,7 +1874,11 @@ def refresh_issue_for_launch(
             raise GitHubAPIError(
                 "Repository namespace changed during source collection."
             )
-        repository = current_repository
+        public_repository = (
+            repository.get("public") is True
+            and current_repository.get("public") is True
+        )
+        repository = {**current_repository, "public": public_repository}
     return _apply_source_refresh(
         expected_authority=expected_authority,
         project_id=item.project_id,
@@ -1919,6 +1932,10 @@ def _apply_source_refresh(
     operation_id=None,
     credential=None,
 ):
+    from viberr_runner.reference_docs import (
+        ISSUE_REFERENCE_BINDING,
+        PUBLIC_ISSUE_REQUIRED,
+    )
     from runner_control.auth import token_digest
     from runner_control.configuration import (
         authorize_project_access,
@@ -2043,6 +2060,7 @@ def _apply_source_refresh(
         import_issue(
             project=project,
             repository_id=item.github_repository_id,
+            public_repository=repository.get("public") is True,
             expected_revision=(
                 expected_revision if continuation or followup else frozen_revision
             ),
@@ -2054,6 +2072,14 @@ def _apply_source_refresh(
         item.refresh_from_db()
         item.project = project
         reason = source_wait_reason(item, run=run)
+        if run and ISSUE_REFERENCE_BINDING in run.configuration_snapshot:
+            if repository.get("public") is not True:
+                reason = reason or PUBLIC_ISSUE_REQUIRED
+            elif fresh["body"] != run.source_snapshot.get("body"):
+                reason = (
+                    reason
+                    or "Issue documentation source changed after claim. Queue the issue again."
+                )
         discussion_required = not followup and _requires_assessed_discussion(item, mode)
         if discussion_required and comments is None:
             reason = (

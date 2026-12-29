@@ -4,7 +4,6 @@ from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import RunnerPreflightGrant, SubscriptionLogin
 from viberr_runner.automatic import automatic_project
-from viberr_runner.reference_docs import ReferenceError, validate_catalog
 from viberr_runner.token_budgets import valid_policy
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
@@ -20,12 +19,8 @@ from .retained_selection import (
     eligible_request,
     requested_fixes,
 )
-from .plan_presentation import (
-    DOCUMENTATION_CATALOG_INVALID,
-    DOCUMENTATION_CATALOG_UNAVAILABLE,
-    WorkspaceRedaction,
-    documentation_catalog_is_safe,
-)
+from .documentation_approvals import approved_documentation
+from .plan_presentation import WorkspaceRedaction
 from .services import RunConflict, json_digest, lock_controller
 from .task_routes import route, workflow_stages
 
@@ -49,21 +44,21 @@ class DocumentationCatalogChecks:
             workflow != "native"
             or item.source != QueueItem.Source.GITHUB
             or item.followup
-            or not item.project.documentation_urls
+            or not (
+                item.project.documentation_urls or item.project.documentation_scopes
+            )
         ):
             return ""
         if item.project_id not in self.reasons:
-            self.reasons[item.project_id] = self._check(item.project.documentation_urls)
+            self.reasons[item.project_id] = self._check(item.project)
         return self.reasons[item.project_id]
 
     @sensitive_variables()
-    def _check(self, urls):
+    def _check(self, project):
         try:
-            validated = validate_catalog(urls)
-        except ReferenceError:
-            return DOCUMENTATION_CATALOG_INVALID
-        if not documentation_catalog_is_safe(validated, redaction=self.redaction):
-            return DOCUMENTATION_CATALOG_UNAVAILABLE
+            approved_documentation(project, self.redaction)
+        except RunConflict as exc:
+            return str(exc)
         return ""
 
 

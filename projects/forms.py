@@ -3,9 +3,11 @@ from django import forms
 from viberr_executor.build_outputs import BuildOutputError, parse_build_outputs
 from viberr_runner.reference_docs import (
     MAX_CATALOG_URLS,
+    MAX_DOCUMENTATION_SCOPES,
     MAX_URL_LENGTH,
     ReferenceError,
     validate_catalog,
+    validate_documentation_scopes,
 )
 
 from .models import MAX_OPEN_PRS, Project, ProjectMode, ValidationChecks
@@ -29,6 +31,10 @@ class ForkURLField(forms.CharField):
 
 class DocumentationURLsField(forms.CharField):
     withheld = False
+    withheld_value = "Invalid documentation URLs"
+
+    def validate_entries(self, entries: list[str]) -> list[str]:
+        return validate_catalog(entries)
 
     def bound_data(self, data, initial):
         return initial if data is None else super().bound_data(data, initial)
@@ -37,23 +43,30 @@ class DocumentationURLsField(forms.CharField):
         if not self.withheld:
             try:
                 return "\n".join(
-                    validate_catalog(value)
+                    self.validate_entries(value)
                     if isinstance(value, list)
                     else self.clean(value)
                 )
             except (forms.ValidationError, ReferenceError):
                 pass
         # Keep a rejected value from being echoed or accidentally submitted as a removal.
-        return "Invalid documentation URLs"
+        return self.withheld_value
 
     def clean(self, value):
         value = super().clean(value)
         try:
-            return validate_catalog(
+            return self.validate_entries(
                 [line.strip() for line in value.splitlines() if line.strip()]
             )
         except ReferenceError as exc:
             raise forms.ValidationError(str(exc)) from None
+
+
+class DocumentationScopesField(DocumentationURLsField):
+    withheld_value = "Invalid documentation scopes"
+
+    def validate_entries(self, entries: list[str]) -> list[str]:
+        return validate_documentation_scopes(entries)
 
 
 class BuildOutputsField(forms.CharField):
@@ -130,6 +143,19 @@ class ProjectForm(forms.ModelForm):
         help_text=(
             "Enter up to six exact public HTTPS pages, one per line, for initial GitHub issue fixes. "
             "Use full paths without query strings or fragments. Clear the list to revoke approval."
+        ),
+    )
+    documentation_scopes = DocumentationScopesField(
+        label="Approved documentation origins and paths",
+        required=False,
+        max_length=MAX_DOCUMENTATION_SCOPES * (MAX_URL_LENGTH + 2),
+        widget=forms.Textarea(
+            attrs={"rows": 2, "spellcheck": "false", "autocomplete": "off"}
+        ),
+        help_text=(
+            "Allow intake to select matching links from public GitHub issue descriptions. "
+            "Enter up to six HTTPS origins or path prefixes ending in a slash, one per line. "
+            "For example, https://docs.zepp.com/docs/reference/. Clear the list to revoke approval."
         ),
     )
     validation_profile = forms.ChoiceField(
@@ -260,13 +286,19 @@ class ProjectForm(forms.ModelForm):
         return self.cleaned_data["fork_url"]
 
     def clean_documentation_urls(self):
-        name = self.add_prefix("documentation_urls")
+        return self._clean_documentation_list("documentation_urls")
+
+    def clean_documentation_scopes(self):
+        return self._clean_documentation_list("documentation_scopes")
+
+    def _clean_documentation_list(self, field):
+        name = self.add_prefix(field)
         if name not in self.data:
-            return self.instance.documentation_urls
+            return getattr(self.instance, field)
         if hasattr(self.data, "getlist") and len(self.data.getlist(name)) != 1:
-            self.fields["documentation_urls"].withheld = True
+            self.fields[field].withheld = True
             raise forms.ValidationError("Submit a single documentation list.")
-        return self.cleaned_data["documentation_urls"]
+        return self.cleaned_data[field]
 
     def clean_build_outputs(self):
         name = self.add_prefix("build_outputs")
@@ -292,6 +324,14 @@ class ProjectForm(forms.ModelForm):
             self.add_error("documentation_urls", error)
         else:
             field.help_text = "The saved URLs are unavailable. Enter approved public URLs or clear the field."
+
+    def withhold_documentation_scopes(self, error=None):
+        field = self.fields["documentation_scopes"]
+        field.withheld = True
+        if error:
+            self.add_error("documentation_scopes", error)
+        else:
+            field.help_text = "The saved scopes are unavailable. Enter approved origins or paths or clear the field."
 
     def withhold_fork_url(self, error=None):
         field = self.fields["fork_url"]
@@ -327,6 +367,7 @@ class ProjectForm(forms.ModelForm):
             "build_outputs",
             "max_open_prs",
             "documentation_urls",
+            "documentation_scopes",
             "permitted_author_ids",
             "backfill_issues",
         ]

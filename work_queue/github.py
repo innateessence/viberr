@@ -188,11 +188,21 @@ def repository_metadata(repository_url, token, repository_id=None):
             raise ValueError
     except (KeyError, TypeError, ValueError):
         raise GitHubAPIError("GitHub returned invalid repository metadata.") from None
-    return {
+    repository = {
         "repository_id": identity,
         "owner_id": owner,
         "repository_url": url,
         "default_branch": branch,
+    }
+    if data.get("private") is False and data.get("visibility") == "public":
+        repository["public"] = True
+    return repository
+
+
+def repository_identity(repository):
+    return {
+        key: repository[key]
+        for key in ("repository_id", "owner_id", "repository_url", "default_branch")
     }
 
 
