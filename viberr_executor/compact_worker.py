@@ -25,6 +25,13 @@ from .automatic_evidence import (
 from .automatic_task import AUTOMATIC_EXITS
 from .build_cache import BuildCache, cache_key
 from .build_downloads import SETUP_WAIT_REASONS
+from .build_outputs import (
+    MAX_BUILD_OUTPUT_BYTES,
+    BuildOutputError,
+    build_output_evidence,
+    build_output_plan_paths,
+    parse_build_outputs,
+)
 from .build_plan import MAX_NATIVE_BYTES, NATIVE_EVIDENCE, validate_locks
 from .client import Client
 from .compact_profiles import (
@@ -37,6 +44,7 @@ from .compact_profiles import (
 from .contracts import (
     Conflict,
     Manifest,
+    NotFound,
     Rejected,
     VISUAL_REVIEW_PROFILES,
     canonical,
@@ -67,6 +75,7 @@ from .private_review_task import (
 )
 from .runtime import durable
 from .server import Handler
+from .slot_build_outputs import BuildOutputStore, build_output_range
 from .slot_http import SlotServer
 from .slot_network import configure
 from .slot_safety import ImageFacts
@@ -115,6 +124,7 @@ class CompactWorkerRuntime(SlotRuntime):
 
         self.dependency_builds = DependencyBuilds(DependencyGateway(self))
         self.build_cache = BuildCache(self.directory / "build-cache")
+        self.build_output_store = BuildOutputStore(self.directory / "build-outputs")
         self.build_cache.prune_unsealed(self.successful_build_setup)
         self.build_missing = {}
         self.build_keys = set()
@@ -309,6 +319,8 @@ class CompactWorkerRuntime(SlotRuntime):
         metadata = {"build_plan_digest": plan_digest, "build_hosts": plan_hosts(plan)}
         if plan.version == 2:
             metadata.update(build_plan_version=2, native_build_binding=native_binding)
+        if document.get("build_outputs"):
+            metadata["build_outputs_selected"] = True
         if profile.argv == VALIDATION_ARGV:
             self.require_build_setup(
                 document["setup_operation_id"],
@@ -799,6 +811,16 @@ class CompactWorkerRuntime(SlotRuntime):
                 "reason", WAITING_EXITS[result["exit_code"]]
             )
             raise BuildWaiting(reason)
+        if (
+            record.get("build_outputs_selected")
+            and result.get("automatic_checks", {}).get("state") == "passed"
+        ):
+            try:
+                self.stage_build_outputs(
+                    operation_id, profile, record, result["automatic_checks"]
+                )
+            except (OSError, Rejected, BuildOutputError):
+                pass
         if profile.argv == SETUP_ARGV and result["exit_code"] == 0:
             deadline = datetime.fromisoformat(
                 record["manifest"]["deadline"]
@@ -814,6 +836,51 @@ class CompactWorkerRuntime(SlotRuntime):
                 "plan_digest": record["build_plan_digest"],
                 "downloaded_bytes": self.build_download_bytes,
             }
+
+    def stage_build_outputs(self, operation_id, profile, record, report):
+        context = self.context(record)
+        if "build_outputs" not in context:
+            return
+        plan, _ = check_context(
+            context, profile, record["execution_identity"]["binding_digest"]
+        )
+        selected = parse_build_outputs(context["build_outputs"])
+        manifest = record["manifest"]
+        deadline = datetime.fromisoformat(manifest["deadline"]).timestamp()
+        # Leave the slot time to clean up and seal the required validation receipt.
+        cancel = PreparationCancellation(
+            self.cancel, min(deadline - 5, time.time() + 10)
+        )
+
+        def check():
+            if cancel.is_set():
+                raise BuildOutputError("Optional build package capture ended.")
+
+        remaining = MAX_BUILD_OUTPUT_BYTES
+        for path in build_output_plan_paths(plan, selected):
+            if cancel.is_set():
+                return
+            output = build_output_evidence(report, path)
+            if output is None or output["bytes"] > remaining:
+                continue
+            try:
+                self.build_output_store.stage(
+                    manifest["run_id"],
+                    operation_id,
+                    self.scratch / "validation",
+                    output,
+                    check,
+                )
+            except (OSError, Rejected, BuildOutputError):
+                continue
+            remaining -= output["bytes"]
+
+    def purge(self, operation_id, run_id, resources):
+        with self.lock:
+            result = super().purge(operation_id, run_id, resources)
+            if "source" in resources:
+                self.build_output_store.discard(run_id, operation_id)
+            return result
 
     def finalize_phase(self, operation_id, record, result):
         if (
@@ -836,6 +903,14 @@ class CompactWorkerRuntime(SlotRuntime):
                 or result.get("export_error")
                 or not result["terminated"]
             ):
+                if record.get("build_outputs_selected"):
+                    try:
+                        self.build_output_store.discard(
+                            record["manifest"]["run_id"], operation_id
+                        )
+                    except OSError:
+                        # A failed or unsealed operation cannot export staged packages.
+                        pass
                 (path / NATIVE_ARTIFACT).unlink(missing_ok=True)
                 (path / NATIVE_ARTIFACT).with_suffix(".pending").unlink(missing_ok=True)
             if result["timed_out"]:
@@ -1099,6 +1174,73 @@ class CompactWorkerRuntime(SlotRuntime):
             report, content = self.native_capture(operation_id)
         return {**report, "content": base64.b64encode(content).decode()}
 
+    def build_output_chunk(self, operation_id, run_id, path, offset, limit):
+        from .retention import require_available
+
+        identifier(operation_id)
+        identifier(run_id)
+        build_output_range(path, offset, limit)
+        with self.lock:
+            record = self.record(operation_id)
+            manifest = record.get("manifest", {})
+            result = record.get("result", {})
+            if (
+                manifest.get("run_id") != run_id
+                or manifest.get("operation_id") != operation_id
+            ):
+                raise NotFound("Verified build package is unavailable.")
+            require_available(record, "source")
+            identity = self.execution_identity()
+            source_digest = manifest.get("source_digest")
+            artifact = result.get("artifact", {})
+            if (
+                manifest.get("profile_id") != VALIDATION_PROFILE_ID
+                or manifest.get("phase") != "validation"
+                or record.get("build_plan_version") != 2
+                or record["state"] != "exited"
+                or record.get("descendants_terminated") is not True
+                or result.get("exit_code") != 0
+                or result.get("terminated") is not True
+                or result.get("timed_out") is not False
+                or result.get("canceled") is not False
+                or result.get("log_truncated") is not False
+                or result.get("error")
+                or result.get("export_error")
+                or result.get("run_id") != run_id
+                or result.get("operation_id") != operation_id
+                or result.get("execution_identity") != identity
+                or record.get("execution_identity") != identity
+                or record.get("receipt_digest") != self.receipt_digest(record)
+                or artifact.get("source_digest") != source_digest
+                or artifact.get("result_digest") != source_digest
+            ):
+                raise NotFound("Verified build package is unavailable.")
+            context = self.context(record)
+            if path not in parse_build_outputs(context.get("build_outputs", [])):
+                raise NotFound("Verified build package is unavailable.")
+            report = parse_report(
+                result.get("automatic_checks"),
+                source_digest=source_digest,
+                plan_digest=record["build_plan_digest"],
+            )
+            output = build_output_evidence(report, path)
+            if output is None:
+                raise NotFound("Verified build package is unavailable.")
+            content = self.build_output_store.read(
+                run_id, operation_id, output, offset, limit
+            )
+        return {
+            "operation_id": operation_id,
+            "run_id": run_id,
+            "execution_identity": identity,
+            "path": path,
+            "size": output["bytes"],
+            "sha256": output["sha256"],
+            "offset": offset,
+            "next_offset": offset + len(content),
+            "content": base64.b64encode(content).decode(),
+        }
+
     def native_review_inputs(self, record, reference):
         if not isinstance(reference, dict) or set(reference) != {
             "operation_id",
@@ -1124,6 +1266,11 @@ class CompactWorkerRuntime(SlotRuntime):
 
 
 class CompactHandler(Handler):
+    def request_limit(self):
+        if self.path.endswith("/build-output"):
+            return 2048
+        return super().request_limit()
+
     def route(self, data):
         runtime = self.server.runtime
         if self.command == "POST":
@@ -1137,6 +1284,23 @@ class CompactHandler(Handler):
                 self.path = self.path[len(PREFIX) :]
             elif not recovery_request(self.path):
                 raise Rejected("Compact writes require the versioned worker route.")
+            parts = self.path.split("/")
+            if (
+                len(parts) == 5
+                and parts[:3] == ["", "v2", "operations"]
+                and parts[4] == "build-output"
+            ):
+                if set(data) != {"run_id", "path", "offset", "limit"}:
+                    raise Rejected(
+                        "Supply the owning run and exact build package range."
+                    )
+                return runtime.build_output_chunk(
+                    parts[3],
+                    data["run_id"],
+                    data["path"],
+                    data["offset"],
+                    data["limit"],
+                )
         if self.command == "GET" and self.path == "/v4/qualification" and not data:
             path = runtime.directory / "compact-qualification.json"
             report = json.loads(path.read_bytes()) if path.exists() else {}
@@ -1284,6 +1448,10 @@ def main():
         try:
             while not stopping.is_set():
                 server.handle_request()
+                try:
+                    runtime.build_output_store.sweep()
+                except OSError:
+                    pass
         finally:
             runtime.close()
             database.reset("")

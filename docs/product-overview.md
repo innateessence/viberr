@@ -60,6 +60,11 @@ which defaults to one. Viberr can push to an authorized fork and open the PR
 upstream. Independent work can continue while a human reviews the PR.
 [Issue selection and delivery](github-work-selection.md).
 
+Projects using Automatic checks can opt in to retain up to three packages
+already declared as evidence in the accepted checks. Operators can retrieve
+available packages from **History** after successful independent verification.
+[Configure and download build outputs](docker-operations.md#build-downloads).
+
 ### 2. Review PRs
 
 Viberr reviews existing and newly opened PRs, including contributions from forks.

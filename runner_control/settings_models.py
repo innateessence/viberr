@@ -342,11 +342,11 @@ class RunnerSettings(models.Model):
                 and previous_days != self.plan_retention_days
                 and (update_fields is None or "plan_retention_days" in update_fields)
             ):
-                from .retention import expire_retained_fixes
+                from .retention import cap_build_output_expiry, expire_retained_fixes
 
-                expire_retained_fixes(
-                    self.pk, min(previous_days, self.plan_retention_days)
-                )
+                retention_days = min(previous_days, self.plan_retention_days)
+                expire_retained_fixes(self.pk, retention_days)
+                cap_build_output_expiry(self.pk, retention_days)
             if seed:
                 with connection.cursor() as cursor:
                     for statement in connection.ops.sequence_reset_sql(

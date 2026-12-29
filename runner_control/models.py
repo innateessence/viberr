@@ -135,6 +135,7 @@ from .plan_models import ContextSnapshot, PlanVersion  # noqa: F401, E402
 from .factory_models import FactoryArtifact  # noqa: F401, E402
 from .operations_models import RunRetention  # noqa: F401, E402
 from .operations_models import RunnerHealth  # noqa: F401, E402
+from .build_output_models import RunBuildOutput  # noqa: F401, E402
 
 
 class RetainedFix(models.Model):

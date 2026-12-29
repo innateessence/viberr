@@ -15,6 +15,7 @@ from django.views.decorators.debug import sensitive_post_parameters, sensitive_v
 from django.views.decorators.http import require_http_methods, require_POST
 
 from credentials.models import APISettings, Credential
+from runner_control.build_outputs import build_output_paths_are_safe
 from runner_control.configuration import (
     configuration_document,
     configuration_for_settings,
@@ -164,6 +165,9 @@ def project_forms_valid(form, runner_form):
         form.withhold_documentation_urls(
             "Enter public documentation URLs free of credential material. Check saved credentials if URLs remain unavailable."
         )
+    paths = form.cleaned_data.get("build_outputs")
+    if paths is not None and not build_output_paths_are_safe(paths):
+        form.withhold_build_outputs("Enter package paths free of credential material.")
     fork_url = display_fork_url(form["fork_url"].value())
     if fork_url:
         try:
@@ -472,6 +476,7 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.pr_access_version,
             project.documentation_access_version,
             project.validation_profile,
+            project.build_outputs,
             effective_checks,
             project.max_open_prs,
             project.fork_url,
@@ -484,7 +489,9 @@ def project_edit_version(project, import_credential, effective_checks=None):
 
 
 @require_http_methods(["GET", "POST"])
-@sensitive_post_parameters("fork_url", "documentation_urls", "access_confirmation")
+@sensitive_post_parameters(
+    "fork_url", "documentation_urls", "build_outputs", "access_confirmation"
+)
 def project_list(request):
     route = request.resolver_match.url_name
     form = ProjectForm(request.POST if request.method == "POST" else None)
@@ -634,7 +641,9 @@ def set_monitoring(request, pk):
 
 
 @require_http_methods(["GET", "POST"])
-@sensitive_post_parameters("fork_url", "documentation_urls", "access_confirmation")
+@sensitive_post_parameters(
+    "fork_url", "documentation_urls", "build_outputs", "access_confirmation"
+)
 def edit_project(request, pk):
     data = request.POST if request.method == "POST" else None
     lock_credentials = data is not None
@@ -679,6 +688,8 @@ def edit_project(request, pk):
             project.documentation_urls
         ):
             form.withhold_documentation_urls()
+        if data is None and not build_output_paths_are_safe(project.build_outputs):
+            form.withhold_build_outputs()
         if data is not None and project_forms_valid(form, runner_form):
             saved_project, access_review = save_project_access(
                 form, runner_form, previous, choices, edit_version

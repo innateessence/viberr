@@ -94,17 +94,23 @@ class Client:
         )
         if body is not None and len(body) > self.max_bytes:
             raise ValueError("Request exceeds size limit.")
+        headers = self._headers()
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        request = Request(self.url + path, data=body, headers=headers, method=method)
+        return self._exchange(request, timeout=timeout, checkpoint=checkpoint)
+
+    def _headers(self) -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Accept": "application/json",
         }
         if self.controller_secret is not None:
             headers["X-Viberr-Controller-Secret"] = self.controller_secret
-            headers["X-Viberr-Controller-Secret"] = self.controller_secret
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        request = Request(self.url + path, data=body, headers=headers, method=method)
-        mutation = method != "GET"
+        return headers
+
+    def _exchange(self, request, *, timeout, checkpoint):
+        mutation = request.get_method() != "GET"
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("Request timeout must be finite and positive.")
         if checkpoint is not None and checkpoint() is not True:
@@ -144,6 +150,56 @@ class Client:
         if isinstance(result, Exception):
             raise result
         return result
+
+    def upload_build_output(
+        self,
+        run_id,
+        claim_token,
+        validation_id,
+        operation_id,
+        path,
+        content,
+        *,
+        timeout,
+        checkpoint,
+    ):
+        from uuid import UUID
+
+        from viberr_executor.build_outputs import (
+            MAX_BUILD_OUTPUT_BYTES,
+            parse_build_outputs,
+        )
+
+        parse_build_outputs([path])
+        if (
+            not isinstance(content, bytes)
+            or not 0 < len(content) <= MAX_BUILD_OUTPUT_BYTES
+        ):
+            raise ValueError("Build output exceeds its upload limit.")
+        endpoint = (
+            f"/api/v1/runner/runs/{UUID(run_id)}/build-outputs/"
+            f"{UUID(validation_id)}/{UUID(operation_id)}/"
+        )
+        request = Request(
+            self.url + endpoint,
+            data=content,
+            headers={
+                **self._headers(),
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(content)),
+                "X-Viberr-Claim-Token": str(UUID(claim_token)),
+                "X-Viberr-Evidence-Path": path,
+            },
+            method="POST",
+        )
+        response = self._exchange(request, timeout=timeout, checkpoint=checkpoint)
+        try:
+            if set(response) == {"id"} and isinstance(response["id"], str):
+                if str(UUID(response["id"])) == response["id"]:
+                    return
+        except ValueError:
+            pass
+        raise AmbiguousRequest("Build output acknowledgement was invalid.")
 
     def _unavailable(self, mutation: bool) -> NoReturn:
         error = AmbiguousRequest if mutation else UnavailableError

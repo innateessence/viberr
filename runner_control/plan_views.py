@@ -14,6 +14,7 @@ from viberr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
 from work_queue.models import IssueDecision, QueueItem
 from work_queue.services import review_retry_available
 
+from .build_outputs import build_output_metadata
 from .configuration import (
     without_automatic_followup_proposal,
     without_documentation_catalog,
@@ -401,10 +402,16 @@ def detail(request, run_id):
     evidence.object_list = [
         present_evidence(entry, redaction=redaction) for entry in evidence
     ]
+    snapshot = without_automatic_followup_proposal(
+        without_documentation_catalog(run.configuration_snapshot)
+    )
+    show_build_outputs = (
+        native_run
+        and not triage_run
+        and bool(run.configuration_snapshot.get("build_outputs"))
+    )
     configuration, error = redaction.present(
-        without_automatic_followup_proposal(
-            without_documentation_catalog(run.configuration_snapshot)
-        ),
+        {key: value for key, value in snapshot.items() if key != "build_outputs"},
         run=run,
         preserve_secret_versions=True,
     )
@@ -430,6 +437,8 @@ def detail(request, run_id):
             "automatic_check_summary": automatic_check_summary(
                 run, safe_run, redaction=redaction
             ),
+            "show_build_outputs": show_build_outputs,
+            "build_outputs": build_output_metadata(run) if show_build_outputs else [],
             "factory_artifacts": factory,
             "factory_error": factory_error,
             "native_run": native_run,

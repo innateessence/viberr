@@ -324,6 +324,8 @@ def validate_candidate(host):
                 key: data[key] for key in ("automatic_plan", "automatic_baseline")
             }
             options["purpose"] = purpose
+            if purpose == "independent" and host.snapshot.get("build_outputs"):
+                options["build_outputs"] = host.snapshot["build_outputs"]
         if not data.get("attempt_id"):
             data["attempt_id"] = str(uuid4())
             host.save()
@@ -431,6 +433,12 @@ def validate_candidate(host):
             return "continue"
         data["evidence"] = observed["validation"]
         if selected.is_automatic:
+            if "build_outputs" in session:
+                from .build_outputs import retain_build_outputs
+
+                retain_build_outputs(
+                    host, session, payload, data["result_id"], source.commit_sha
+                )
             if host.factory_enabled:
                 data["automatic_result"] = payload
             host.remember_automatic_baseline()

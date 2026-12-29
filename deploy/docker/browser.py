@@ -2,11 +2,13 @@
 
 import asyncio
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
+from zipfile import ZipFile, ZipInfo
 
 from playwright.async_api import async_playwright, expect
 from viberr_runner.browser_receipts import (
@@ -346,6 +348,7 @@ async def check_configuration(page, name, folder, *, disposable):
     await check_schedule_ranges(page, name)
     captures.extend(await capture_diagnostics(page, name, folder))
     captures.extend(await capture_automatic_checks(page, name, folder))
+    captures.extend(await capture_build_outputs(page, name, folder))
     captures.extend(await capture_documentation_approval(page, name, folder))
     captures.extend(await capture_issue_assessment(page, name, folder))
     captures.extend(await capture_queue_readiness(page, name, folder))
@@ -857,6 +860,7 @@ async def capture_automatic_checks(page, name, folder):
     await expect(
         add_project.get_by_role("combobox", name="Checks optional", exact=True)
     ).to_have_value("unsupported")
+    await expect(add_project.get_by_label("Build outputs")).to_have_value("")
     await add_project.get_by_role("button", name="Close add project").click()
     await page.get_by_role("link", name="Automatic checks example", exact=True).click()
     advanced = page.locator("summary").filter(has_text="Advanced settings")
@@ -912,6 +916,116 @@ async def capture_automatic_checks(page, name, folder):
     assert "fixture-redaction-segment" not in await page.content()
     await screenshot("history-automatic-pre-check", evidence)
     return captures
+
+
+async def capture_build_outputs(page, name, folder):
+    await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
+    await page.get_by_role("link", name="Build the example package", exact=True).click()
+    section = page.get_by_role("region", name="Build outputs", exact=True)
+    await expect(section.get_by_role("heading", name="site.zip")).to_be_visible()
+    await expect(section.get_by_text("Passed", exact=True)).to_be_visible()
+    await expect(section.get_by_role("status")).to_contain_text(
+        "Build downloads require JavaScript and HTTPS or a loopback address."
+    )
+    token = section.get_by_label("Operator API token")
+    await expect(token).to_be_hidden()
+
+    archive_bytes = BytesIO()
+    with ZipFile(archive_bytes, "w") as archive:
+        archive.writestr(ZipInfo("app.txt"), "Fixture package\n")
+    package = archive_bytes.getvalue()
+    digest = sha256(package).hexdigest()
+    await expect(section.get_by_text(digest, exact=True)).to_be_visible()
+    await expect(
+        section.get_by_text(f"{len(package)} bytes", exact=True)
+    ).to_be_visible()
+
+    button = section.get_by_role(
+        "button", name="Download site.zip", include_hidden=True
+    )
+    endpoint = await button.get_attribute("data-private-download")
+    assert endpoint and endpoint.startswith("/api/v1/operator/runs/")
+    blocked_token = "bad-browser-build-fixture"
+    tampered_token = "tampered-browser-build-fixture"
+    allowed_token = "accepted-browser-build-fixture"
+
+    async def routes(route):
+        if route.request.url == BROWSER_LOOPBACK + endpoint:
+            bearer = await route.request.header_value("authorization")
+            if bearer in {f"Bearer {tampered_token}", f"Bearer {allowed_token}"}:
+                body = (
+                    package
+                    if bearer == f"Bearer {allowed_token}"
+                    else b"0" * len(package)
+                )
+                await route.fulfill(
+                    status=200,
+                    content_type="application/octet-stream",
+                    headers={"X-Viberr-Sha256": digest},
+                    body=body,
+                )
+                return
+        await forward_loopback_browser(route)
+
+    loopback_routes = BROWSER_LOOPBACK + "/**"
+    await page.route(loopback_routes, routes)
+    try:
+        await page.goto(
+            BROWSER_LOOPBACK + page.url.removeprefix(BASE), wait_until="networkidle"
+        )
+        await expect(token).to_be_visible()
+        await expect(token).to_have_value("")
+        assert await page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+        if name == "mobile":
+            assert await button.evaluate(
+                """button => {
+                    const label = button.querySelector("span");
+                    const original = label.textContent;
+                    label.textContent = "Download scratch/" + "a".repeat(255) + "/site.zip";
+                    const fits = label.scrollWidth <= label.clientWidth
+                        && button.scrollWidth <= button.clientWidth
+                        && document.documentElement.scrollWidth <= window.innerWidth;
+                    label.textContent = original;
+                    return fits;
+                }"""
+            )
+        screenshot = folder / f"history-build-outputs-{name}.png"
+        await section.screenshot(path=str(screenshot))
+
+        await token.fill(blocked_token)
+        await button.click()
+        await expect(section.get_by_role("status")).to_have_text(
+            "The operator API token was rejected."
+        )
+        await expect(token).to_have_value("")
+
+        await token.fill(tampered_token)
+        await button.click()
+        await expect(section.get_by_role("status")).to_have_text(
+            "The download failed digest verification."
+        )
+        await expect(token).to_have_value("")
+
+        await token.fill(allowed_token)
+        async with page.expect_download() as downloaded:
+            await button.click()
+        download = await downloaded.value
+        assert download.suggested_filename == "site.zip"
+        assert (await download.path()).read_bytes() == package
+        await expect(token).to_have_value("")
+        await expect(section.get_by_role("status")).to_have_text("Download started.")
+        content = await page.content()
+        assert all(
+            value not in page.url and value not in content
+            for value in (blocked_token, tampered_token, allowed_token)
+        )
+    finally:
+        await page.unroute(loopback_routes, routes)
+    return [
+        {"path": str(screenshot.relative_to(ROOT)), "bytes": len(png_bytes(screenshot))}
+    ]
 
 
 async def capture_documentation_approval(page, name, folder):

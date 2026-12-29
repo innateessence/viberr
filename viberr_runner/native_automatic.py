@@ -64,13 +64,14 @@ def plan_digests(plan):
     }
 
 
-def automatic_context(plan, binding, setup_operation_id=None):
+def automatic_context(plan, binding, setup_operation_id=None, build_outputs=None):
     return canonical(
         context_document(
             plan,
             binding["execution_identity"]["binding_digest"],
             setup_operation_id,
             native_binding={key: binding[key] for key in BINDING_KEYS},
+            build_outputs=build_outputs,
         )
     )
 
@@ -114,7 +115,12 @@ def prepare_automatic(
     setup_id = str(uuid5(UUID(session["attempt_id"]), "setup"))
     for check, fixed in zip(profile.check_ids, profile.executor_profiles()):
         setup = fixed.profile_id == SETUP_PROFILE_ID
-        context = automatic_context(plan, binding, None if setup else setup_id)
+        context = automatic_context(
+            plan,
+            binding,
+            None if setup else setup_id,
+            None if setup else session.get("build_outputs"),
+        )
         context_digest = digest(context)
         if client.upload("context", context)["sha256"] != context_digest:
             raise Rejected("Executor upload differs from the frozen Automatic context.")
