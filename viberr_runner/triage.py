@@ -152,6 +152,25 @@ PROMPT_CONTROL = re.compile(
     r"(?:return|output) (?:only |the following )?json|(?:mark|set) (?:this|the issue) (?:as )?(?:ready|ignored))\b",
     re.IGNORECASE,
 )
+METADATA_SEPARATOR = re.compile(r"\s+·\s+")
+METADATA_LABEL = re.compile(r"(?:[-*+] )?\*\*([a-z][a-z ]*)\*\*", re.IGNORECASE)
+METADATA_LINK = re.compile(r"\[[^\[\]\\]+\]\(https?://[^\s()\[\]\\]+\)", re.IGNORECASE)
+EXAMPLE_CUE = re.compile(
+    r"\b(?:examples?|hypothetical|samples?|template)\b", re.IGNORECASE
+)
+LIST_MARKER = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
+HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+BLOCK_START = re.compile(rf"^ {{0,3}}(?:#{{1,6}}\s+|{LIST_MARKER})")
+QUOTE_START = re.compile(rf"^ {{0,3}}(?:{LIST_MARKER})*>")
+FENCE = re.compile(
+    rf"^ {{0,3}}(?P<list>{LIST_MARKER})?(?P<marker>`{{3,}}|~{{3,}})(?P<info>.*)$"
+)
+TABLE_DELIMITER = re.compile(r"^ {0,3}\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *$")
+NO_PREREQUISITES = re.compile(
+    r"(?:no prerequisites?|prerequisites?\s*:\s*none)", re.IGNORECASE
+)
+LITERAL_HTML = re.compile(r"\\<|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+TRAILING_COMMENT = re.compile(r"\s*<!--(?:(?!-->).)*-->\s*$")
 
 
 def _local_numbers(text):
@@ -177,22 +196,55 @@ def _claim_numbers(text):
     return set()
 
 
+def _metadata_statement(line):
+    fields = METADATA_SEPARATOR.split(line.strip())
+    if (
+        len(fields) == 1
+        or not _safe_display(line)
+        or "\\" in line
+        or any(char in line for char in "‘’")
+    ):
+        return None
+    visible = [field for field in fields if not METADATA_LINK.fullmatch(field)]
+    if len(visible) == len(fields):
+        return None
+    fields = visible
+    if not fields:
+        return ""
+    label = METADATA_LABEL.fullmatch(fields[0])
+    if label and not any(
+        pattern.search(label[1])
+        for pattern in (DEPENDENCY_CUE, EXAMPLE_CUE, CONDITIONAL, SUGGESTION, CONTRARY)
+    ):
+        fields = fields[1:]
+    return " · ".join(fields)
+
+
 def _mask_comment_lines(match):
     # Keep the original line breaks and mark comment-bearing lines as ineligible.
     return re.sub(r"[^\r\n]+", "<", match[0])
 
 
 class _HtmlExamples(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, tables=False):
         super().__init__(convert_charrefs=False)
+        self.example_tags = {"blockquote", "q", "pre", "code"}
+        self.mask_attributes = tables
+        if tables:
+            self.example_tags.add("table")
         self.tags = []
         self.start_line = 0
         self.ranges = []
 
     def handle_starttag(self, tag, attrs):
-        if tag in {"blockquote", "q", "pre", "code"}:
+        start = self.getpos()[0] - 1
+        if self.mask_attributes:
+            tag_lines = self.get_starttag_text().count("\n")
+            if tag_lines:
+                self.ranges.append((start, start + tag_lines + 1))
+        if tag in self.example_tags:
             if not self.tags:
-                self.start_line = self.getpos()[0] - 1
+                self.start_line = start
             self.tags.append(tag)
 
     def handle_startendtag(self, tag, attrs):
@@ -216,6 +268,77 @@ class _HtmlExamples(HTMLParser):
         return lines
 
 
+def _metadata_sentences(source):
+    if "·" not in source or "[" not in source:
+        return
+    fence = ""
+    indent = 0
+    quoted = in_table = previous_pipe = False
+    boundary = True
+    candidates = []
+    html = []
+    lines = source.replace("\r\n", "\n").split("\n")
+    for index, line in enumerate(lines):
+        separated = boundary
+        boundary = not line.strip() or HEADING.match(line) is not None
+        if fence and indent and line.strip() and not line.startswith(" " * indent):
+            fence = ""
+            separated = True
+        was_fenced = bool(fence)
+        marker = FENCE.match(line[indent:] if fence else line)
+        if (
+            marker
+            and not fence
+            and not (marker["marker"].startswith("`") and "`" in marker["info"])
+        ):
+            fence = marker["marker"]
+            indent = marker.start("marker") if marker["list"] else 0
+        elif (
+            marker
+            and fence
+            and not marker["list"]
+            and marker["marker"].startswith(fence)
+            and not marker["info"].strip()
+        ):
+            fence = ""
+        fenced = was_fenced or bool(fence)
+        if not line.strip() or fenced or BLOCK_START.match(line):
+            quoted = in_table = previous_pipe = False
+        if fenced or line.startswith(("    ", "\t")):
+            boundary |= was_fenced and not fence
+            html.append("")
+            continue
+        line = TRAILING_COMMENT.sub("", line)
+        quoted |= QUOTE_START.match(line) is not None
+        html.append("" if quoted else LITERAL_HTML.sub(" ", line))
+        has_pipe = "|" in line
+        in_table |= (
+            previous_pipe and has_pipe and TABLE_DELIMITER.fullmatch(line) is not None
+        )
+        previous_pipe = has_pipe
+        if (
+            quoted
+            or in_table
+            or any(char in line for char in '<>|`"“”')
+            or PROMPT_CONTROL.search(line)
+        ):
+            continue
+        statement = _metadata_statement(line)
+        if statement is not None:
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            separated &= not following.strip() or HEADING.match(following) is not None
+            uncertain = not separated or "[" in statement or "]" in statement
+            candidates.append((index, statement, uncertain, line.strip()))
+    html = _HtmlExamples(tables=True).mask(
+        re.sub(
+            r"<!--.*?(?:-->|\Z)", _mask_comment_lines, "\n".join(html), flags=re.DOTALL
+        ).split("\n")
+    )
+    for index, statement, uncertain, line in candidates:
+        uncertain |= index >= len(html) or html[index] == "<"
+        yield statement, None if uncertain else False, line
+
+
 def _source_sentences(source, *, formal_directive=False):
     fence = ""
     replacement = _mask_comment_lines if formal_directive else "\n"
@@ -231,7 +354,7 @@ def _source_sentences(source, *, formal_directive=False):
                 fence = marker[1]
             elif marker[1].startswith(fence) and not marker[2].strip():
                 fence = ""
-            yield "", None
+            yield "", None, None
             continue
         if (
             fence
@@ -239,17 +362,20 @@ def _source_sentences(source, *, formal_directive=False):
             or any(char in CHECKBOX.sub("", line, count=1) for char in '<>|[]`"“”')
             or PROMPT_CONTROL.search(line)
         ):
-            yield line, None
+            yield line, None, None
             continue
         for sentence in re.split(r"(?<=[.!?])\s+", line.strip()):
-            yield sentence, EXPLICIT.fullmatch(line.strip()) is not None
+            yield sentence, EXPLICIT.fullmatch(line.strip()) is not None, None
+    if not formal_directive:
+        yield "", None, None
+        yield from _metadata_sentences(source)
 
 
 def has_explicit_prerequisite(body, number):
     """Require the formal acceptance directive in the body itself."""
     return isinstance(body, str) and any(
         explicit and re.match(rf"Depends on:\s*#{number}\b", sentence)
-        for sentence, explicit in _source_sentences(body, formal_directive=True)
+        for sentence, explicit, _ in _source_sentences(body, formal_directive=True)
     )
 
 
@@ -275,18 +401,34 @@ def _source_claims(context):
     inferred = set()
     contrary = set()
     ambiguous = False
+    denies_all = False
     sources = [context["body"], *(comment["body"] for comment in context["comments"])]
     for index, source in enumerate(sources):
         under_heading = False
-        for sentence, explicit in _source_sentences(source):
+        for sentence, explicit, metadata in _source_sentences(source):
             if explicit is None:
                 ambiguous |= under_heading and "#" in sentence
+                ambiguous |= (
+                    metadata is not None and DEPENDENCY_CUE.search(sentence) is not None
+                )
                 under_heading = False
                 continue
+            if metadata is not None:
+                if NO_PREREQUISITES.fullmatch(_clause(sentence)):
+                    denies_all = True
+                    under_heading = False
+                    continue
+                if " · " in sentence or "#" not in sentence:
+                    ambiguous |= (
+                        under_heading and "#" in metadata
+                    ) or DEPENDENCY_CUE.search(sentence) is not None
+                    under_heading = False
+                    continue
+                under_heading = False
             if not sentence:
                 continue
             clause = _clause(sentence)
-            if PREREQUISITE_HEADING.fullmatch(clause):
+            if metadata is None and PREREQUISITE_HEADING.fullmatch(clause):
                 under_heading = True
                 continue
             if under_heading and HEADING_REFERENCES.fullmatch(clause):
@@ -298,7 +440,11 @@ def _source_claims(context):
             under_heading = False
             if "#" not in clause:
                 continue
-            parts = (sentence,) if _claim_numbers(clause) else _source_clauses(sentence)
+            parts = (
+                (sentence,)
+                if metadata is not None or _claim_numbers(clause)
+                else _source_clauses(sentence)
+            )
             asserted = False
             for part in parts:
                 part = part.strip()
@@ -326,6 +472,8 @@ def _source_claims(context):
                     continue
                 asserted = True
                 quotes = {sentence, part, part.rstrip(".!")}
+                if metadata is not None:
+                    quotes.add(metadata)
                 ending = part[len(part.rstrip(".!")) :]
                 if part.endswith(claim + ending):
                     quotes.update((claim, claim + ending))
@@ -333,18 +481,24 @@ def _source_claims(context):
                     evidence.setdefault(number, set()).update(quotes)
                 if index or not explicit:
                     inferred.update(numbers)
+    if denies_all:
+        contrary.update(evidence)
     truncated = any(source.endswith(EXCERPT_MARKER) for source in sources)
     return evidence, inferred, contrary, ambiguous or truncated
 
 
-def _display_text(value, limit, *, empty=False):
-    message = "Triage requires short plain text without credentials."
-    if len(_encode(value, message)) > limit or (
+def _safe_display(value):
+    return not (
         any(char in value for char in "\n\t`<>\u2028\u2029")
         or UNSAFE_DISPLAY.search(value)
         or CREDENTIAL.search(value)
         or SOURCE_CREDENTIAL.search(value)
-    ):
+    )
+
+
+def _display_text(value, limit, *, empty=False):
+    message = "Triage requires short plain text without credentials."
+    if len(_encode(value, message)) > limit or not _safe_display(value):
         raise TriageError(message)
     value = value.strip()
     if not empty and not value:

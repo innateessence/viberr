@@ -109,20 +109,25 @@ class IssueTriageTests(TestCase):
         item.refresh_from_db()
         self.assertIsNone(item.claim_token)
 
-    def merge(self, number):
+    def merge(self, number, *, repository_id=99):
         record_verified_merge(
-            repository_id=99,
+            repository_id=repository_id,
             issue_number=number,
             pull_number=100 + number,
             merge_sha="a" * 40,
             merged_at=timezone.now(),
             provenance="github-pr-read",
-            operation_id=f"merge-{number}",
+            operation_id=f"merge-{repository_id}-{number}",
         )
 
     def test_sixteen_issue_graph_releases_only_verified_prerequisites(self):
         for number, prerequisites in PREREQUISITES.items():
             line = "Prerequisites " + ", ".join(f"#{dep}" for dep in prerequisites)
+            if number == 2:
+                line = (
+                    "**Stack** · [Full review order](https://github.com/innateessence/TokenTock/issues/1)"
+                    f" · {line}"
+                )
             body = (
                 f"{line}\n\nSee roadmap issue #1."
                 if prerequisites
@@ -154,6 +159,13 @@ class IssueTriageTests(TestCase):
             import_issue(project=self.project, **data)
             item.refresh_from_db()
             self.assertEqual(item.assessment, reserved.assessment)
+
+        issue_two = self.project.items.get(issue_number=2)
+        self.merge(1, repository_id=100)
+        self.assertEqual(
+            issue_readiness(issue_two), ("waiting", "Waiting for verified merge of #1.")
+        )
+        self.assertIsNone(claim_item(issue_two))
 
         merged = set()
         for number in (None, 1, 2, 5, 4, 7, 6, 8, 3, 9, 11, 10, 13, 12, 14):

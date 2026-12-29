@@ -238,9 +238,11 @@ The worker receives a bounded copy of the issue body, recent comments, and
 related issue numbers and titles. It recommends readiness, clarification or
 skipping. Tools are disabled and the assessment stays private. Viberr checks
 quoted prerequisites against the supplied text. Local `#123` references in clear
-prerequisite statements or under a **Prerequisites** heading can qualify. Related
-titles, links and suggested order supply context. If the issue body or an included
-comment is clipped, a proposed Ready result needs clarification.
+prerequisite statements or under a **Prerequisites** heading can qualify. In its
+own paragraph, a summary such as `**Stack** · [Review order](https://example.com/roadmap) · Prerequisites #123`
+can be quoted in full or by its prerequisite clause. Related titles, links and
+suggested order supply context. If the issue body or an included comment is clipped,
+a proposed Ready result needs clarification.
 
 Viberr keeps explicit `Depends on: #123` directives binding and verifies merges
 for all prerequisites. A valid current assessment and satisfied prerequisites
