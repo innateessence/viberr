@@ -17,6 +17,7 @@ from runner_control.test_support import (
 )
 
 from .models import QueueItem
+from .test_fixtures import assess_issue
 from .test_selection import source_issue
 from .services import (
     claim_auto_sync,
@@ -70,7 +71,7 @@ class ClaimConcurrencyTests(TransactionTestCase):
         self.project.monitored = self.project.fix_issues = True
         self.project.save()
         import_issue(project=self.project, **source_issue(title="Imported", body=""))
-        imported = QueueItem.objects.get(source="github")
+        imported = assess_issue(QueueItem.objects.get(source="github"))
         barrier = Barrier(2)
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(self.claim, barrier) for _ in range(2)]
@@ -82,7 +83,7 @@ class ClaimConcurrencyTests(TransactionTestCase):
 
         project = selected_project()
         import_issue(project=project, **source_issue())
-        imported = QueueItem.objects.get(project=project)
+        imported = assess_issue(QueueItem.objects.get(project=project))
         barrier = Barrier(2)
         with ThreadPoolExecutor(max_workers=1) as pool:
             with transaction.atomic():
@@ -166,7 +167,7 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         self.source_credential = profile.issue_credential
         self.source_token = self.source_credential.get_secret()["secret"]
         import_issue(project=self.project, **source_issue())
-        self.item = QueueItem.objects.get(project=self.project)
+        self.item = assess_issue(QueueItem.objects.get(project=self.project))
 
     def bounded_connection(self):
         with connection.cursor() as cursor:
@@ -330,10 +331,12 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
     def test_each_run_retains_its_source_and_first_comments_after_retry(self):
         import uuid
         from unittest.mock import patch
-        from runner_control.api import run_data
+        from runner_control.api import response_data
         from runner_control.services import claim_run
         from .services import refresh_issue_for_launch, requeue_items
 
+        comments = [{"id": 123, "body": "Original discussion"}]
+        assess_issue(self.item, comments=comments)
         first = claim_run(
             runner=self.runner, run_id=uuid.uuid4(), **claim_hints(self.runner)
         )
@@ -341,7 +344,6 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
             created_at=self.item.issue_created_at.isoformat(),
             updated_at=self.item.issue_updated_at.isoformat(),
         )
-        comments = [{"id": 123, "body": "Original discussion"}]
         with (
             patch("work_queue.github.issue_comments", return_value=comments),
             patch("work_queue.github.read_issue", return_value=original),
@@ -382,12 +384,13 @@ class SourceClaimConcurrencyTests(TransactionTestCase):
         }
         import_issue(project=self.project, **changed)
         requeue_items(QueueItem.objects.filter(pk=self.item.pk))
+        assess_issue(self.project.items.get())
         second = claim_run(
             runner=self.runner, run_id=uuid.uuid4(), **claim_hints(self.runner)
         )
         first.refresh_from_db()
         self.assertEqual(first.source_snapshot, saved)
-        self.assertEqual(run_data(first)["source_snapshot"], saved)
+        self.assertEqual(response_data(first)["run"]["source_snapshot"], saved)
         self.assertEqual(second.source_snapshot["revision"], "b" * 64)
         self.assertEqual(second.source_snapshot["body"], "Second attempt instructions")
         self.assertNotIn("comments", second.source_snapshot)

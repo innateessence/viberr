@@ -21,15 +21,20 @@ from runner_control.findings import active_findings
 from runner_control.models import Run, RunnerGateEvidence
 from runner_control.plan_presentation import (
     GATE_WAIT_REASONS,
+    WorkspaceRedaction,
     activity_usage_entries,
     gate_account_key,
     gate_account_revisions,
     gate_timestamp,
+    incomplete_codex_ready,
     present_configuration_payload,
+    run_stage_label,
+    subscription_window_note,
     usage_entry_current,
     usage_observation_expired,
 )
 from runner_control.run_diagnostics import execution_diagnostics
+from runner_control.services import is_triage_run
 from viberr_runner.gates import (
     WAIT_FOR_PROCESSING_CONTROLS,
     WAIT_FOR_SUBSCRIPTION_RESERVES,
@@ -101,6 +106,8 @@ def _run_title(run):
     if item.source == QueueItem.Source.ANALYSIS:
         return "Analyzing project"
     if item.source == QueueItem.Source.GITHUB and item.issue_number:
+        if is_triage_run(run):
+            return f"Assessing issue #{item.issue_number}"
         return f"Working on issue #{item.issue_number}"
     return run.source_snapshot.get("title") or item.title
 
@@ -149,7 +156,7 @@ def _current_work(run, settings, reports, dispatch, queued, now):
                 if run.item
                 and run.item.source == QueueItem.Source.ANALYSIS
                 and run.stage == Run.Stage.REVIEW
-                else run.get_stage_display()
+                else run_stage_label(run)
             ),
             "title": _run_title(run),
             "reason": reason,
@@ -352,6 +359,10 @@ def _account_capacity(credentials, reports, now):
             account.update(status="Disconnected", tone="warning")
         elif match:
             report, reading = match
+            if report["data"]["schema_version"] == 2 and incomplete_codex_ready(
+                reading
+            ):
+                reading = {**reading, "status": "missing"}
             account["checked"] = report["checked"]
             account["age"] = _short_age(report["checked"], now)
             status = reading.get("status") if report["fresh"] else "stale"
@@ -360,6 +371,8 @@ def _account_capacity(credentials, reports, now):
             )
             if account["local"] and status in {"unsupported", "missing"}:
                 account["status"] = "Connection unknown"
+            if report["fresh"]:
+                account["window_note"] = subscription_window_note(reading, now)
             if reading.get("windows"):
                 gate = report["data"]
                 budget = (
@@ -534,6 +547,10 @@ def _redact(projects, credentials, work, records):
             names.setdefault(run.item.project_id, run.item.project.name)
     account_names = {credential.pk: credential.name for credential in credentials}
     details = [work.get(field, "") for field in ("title", "diagnostics", "reason")]
+    if active_run:
+        details[-1] = WorkspaceRedaction().redact_documentation_echoes(
+            active_run, details[-1]
+        )
     labels = [
         [
             record.evidence.run.source_snapshot.get("title")

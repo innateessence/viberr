@@ -56,13 +56,13 @@ def turn_order(profiles, cursor):
     return order[index:] + order[:index]
 
 
-def claim_selection(runner, profiles, selected, candidate, *, drain):
+def claim_selection(runner, profiles, selected, candidate, *, drain, counts_turn=True):
     profile_id = selected["runner_configuration_id"]
     order = candidate["drain_profile_ids" if drain else "profile_ids"]
     priority = [profile["runner_configuration_id"] for profile in profiles]
     first_by_priority = next(profile for profile in priority if profile in order)
     cursor = runner.drain_turn if drain else runner.ordinary_turn
-    limit = selected["global"]["tasks_per_turn"]
+    limit = selected["global"]["tasks_per_turn"] if counts_turn else None
     consecutive = (
         cursor.get("claimed", 0) + 1 if cursor.get("profile_id") == profile_id else 1
     )

@@ -302,6 +302,10 @@ class AnalysisIntegrationFixture(ReviewClaimFixture):
 
 class AnalysisIntegrationTests(AnalysisIntegrationFixture, TestCase):
     def test_scheduled_crash_is_verified_and_committed_finish_recovers(self):
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
         old_task = enqueue_item(
             project=self.project,
             title="Existing coding task",
@@ -342,6 +346,7 @@ class AnalysisIntegrationTests(AnalysisIntegrationFixture, TestCase):
         self.assertEqual(run.source_snapshot, item.source_metadata)
         self.assertEqual(run.item.source_snapshot, run.source_snapshot)
         self.assertEqual(run.configuration_snapshot["analysis"], run.source_snapshot)
+        self.assertNotIn("documentation_urls", run.configuration_snapshot)
         self.assertEqual(run.source_snapshot["branch"], BASE_BRANCH)
         self.assertEqual(run.source_snapshot["sha"], BASE_SHA)
 

@@ -39,7 +39,7 @@
     button.addEventListener('click', function () {
       var panel = button.closest('details');
       panel.open = false;
-      var opener = document.querySelector('[data-open-panel="' + panel.id + '"]');
+      var opener = document.querySelector('[data-open-panel="' + panel.id + '"]') || panel.querySelector('summary');
       if (opener) { opener.focus(); }
     });
   });

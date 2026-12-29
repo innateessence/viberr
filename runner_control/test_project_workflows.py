@@ -14,10 +14,14 @@ from django.urls import reverse
 
 from credentials.models import APISettings, RunnerPreflightGrant
 from projects.models import Project, ValidationChecks
+from viberr_executor.artifacts import unpack
 from viberr_runner import processes
 from viberr_runner.journal import Journal
+from viberr_runner.native_codex import AUTH_PROMPT
 from viberr_runner.test_factory_spec_sessions import RoleExecutor
+from viberr_runner.triage import TRIAGE_PROMPT
 from viberr_runner.workspaces import Workspace, git
+from work_queue.decisions import current_assessment
 from work_queue.github import GitHubAPIError
 from work_queue.models import QueueItem
 from work_queue.services import source_wait_reason
@@ -403,6 +407,9 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
         self.project.refresh_from_db()
         self.project.permitted_author_ids = [ACTOR_ID]
         self.project.save(update_fields=["permitted_author_ids"])
+        item.refresh_from_db()
+        self.assertEqual(source_wait_reason(item), "Awaiting issue assessment.")
+        triage = self.run_filed_issue_triage(controller, state, item)
         with (
             patch(
                 "viberr_runner.processes.subprocess.Popen",
@@ -421,6 +428,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             self.advance(controller, state, "completed")
         run.refresh_from_db()
         self.assertEqual(run.source_snapshot["body"], self.posts[0]["body"])
+        self.assertEqual(run.source_snapshot["assessment"], triage)
         self.assertEqual(run.native_outcome, "needs_info", run.error_summary)
         self.assertEqual(
             run.factory_artifacts.get(role="intake").document["payload"]["verdict"],
@@ -431,7 +439,71 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             self.settings.implementation_model,
         )
         self.assertFalse(run.plans.exists())
+        operation = self.worker.started[-1]
+        manifest = self.worker.manifests[operation]
+        context = json.loads(self.worker.artifacts[manifest["context_digest"]])
+        self.assertIn("context.source.assessment as untrusted", context["prompt"])
+        self.assertIn(triage["reason"], context["prompt"])
         return run
+
+    def run_filed_issue_triage(self, controller, state, item):
+        report = {
+            "recommendation": "ready",
+            "reason": "The issue identifies a specific crash and reproduction.",
+            "question": "",
+            "prerequisites": [],
+        }
+        self.worker.results["reviewer-code"] = report
+        self.runner.refresh_from_db()
+        turns = self.runner.ordinary_turn, self.runner.drain_turn
+        writes = self.github_delivery.call_count
+        started = len(self.worker.started)
+        run = self.claim(
+            controller, state, QueueItem.Source.GITHUB, project=self.project
+        )
+        self.assertEqual(run.configuration_snapshot["workflow"], "triage")
+        self.assertNotIn("issue_intake_required", run.configuration_snapshot)
+        item.refresh_from_db()
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
+        self.assertIsNone(item.started_at)
+        self.assertEqual(item.branch_name, "")
+        self.advance(controller, state, "completed")
+        run.refresh_from_db()
+        item.refresh_from_db()
+        self.runner.refresh_from_db()
+        self.assertEqual(run.native_outcome, "triaged", run.error_summary)
+        self.assertEqual(run.evidence.get(kind="triage_report").payload, report)
+        self.assertEqual((self.runner.ordinary_turn, self.runner.drain_turn), turns)
+        self.assertEqual(self.github_delivery.call_count, writes)
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
+        self.assertIsNone(item.claim_token)
+        self.assertEqual(item.branch_name, "")
+        self.assertFalse(run.plans.exists())
+        self.assertFalse(run.factory_artifacts.exists())
+        self.assertFalse((self.root / "workspaces" / str(run.pk) / "checkout").exists())
+        manifests = [
+            self.worker.manifests[operation]
+            for operation in self.worker.started[started:]
+        ]
+        reviewer = self.worker.role_profiles["reviewer-code"].profile_id
+        [manifest] = [entry for entry in manifests if entry["profile_id"] == reviewer]
+        for entry in manifests:
+            if entry["profile_id"] != reviewer:
+                self.assertEqual(entry["profile_id"], self.worker.agent.profile_id)
+                login_context = json.loads(
+                    self.worker.artifacts[entry["context_digest"]]
+                )
+                self.assertEqual(login_context["prompt"], AUTH_PROMPT)
+        context = json.loads(self.worker.artifacts[manifest["context_digest"]])
+        self.assertIs(context["private_triage"], True)
+        self.assertEqual(context["prompt"], TRIAGE_PROMPT)
+        source = unpack(self.worker.artifacts[manifest["source_digest"]])
+        self.assertEqual(set(source), {"triage.json"})
+        self.assertEqual(
+            json.loads(source["triage.json"][1])["body"], item.instructions
+        )
+        self.worker.results["reviewer-code"] = deepcopy(CRASH)
+        return current_assessment(item)
 
     def assert_private_model(self, run, workflow, model):
         self.assertEqual(
@@ -503,12 +575,14 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             self.assert_posted(filing)
             self.assert_private_model(filing, "analysis", self.settings.analysis_model)
 
+            APISettings.objects.filter(pk=1).update(last_auto_sync_at=None)
+            self.assertEqual(import_auto_issues(scheduled=True)["created"], 1)
+            intake = self.run_filed_issue_intake(controller, state)
+
             self.revoked_analysis.monitored = True
             self.revoked_analysis.save(update_fields=["monitored"])
             APISettings.objects.filter(pk=1).update(last_auto_sync_at=None)
-            self.assertEqual(import_auto_issues(scheduled=True)["created"], 2)
-            intake = self.run_filed_issue_intake(controller, state)
-
+            self.assertEqual(import_auto_issues(scheduled=True)["created"], 1)
             denied_filing = self.claim(
                 controller,
                 state,
@@ -535,7 +609,7 @@ class ProjectWorkflowTests(IssueFilingIntegrationFixture, TestCase):
             self.assert_receipt(denied_filing, "unknown")
             self.assertEqual(controller.cycle(state, controller.probe(state)), "wait")
 
-        self.assertEqual(Run.objects.exclude(state=Run.State.EMPTY).count(), 5)
+        self.assertEqual(Run.objects.exclude(state=Run.State.EMPTY).count(), 6)
         writes = [
             (call.args[1], call.args[2])
             for call in self.github_delivery.call_args_list

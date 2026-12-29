@@ -67,6 +67,7 @@ class ServerFactoryPublicationTests(NativeProtocolMixin, TestCase):
         records, _ = review_chain()
         source = self.run.evidence.get(kind="native_workspace")
         source.payload["factory_paths"] = ["file.py"]
+        source.payload["factory_visual_paths"] = {}
         source.save(update_fields=["payload"])
         self.source = source
         binding = {
