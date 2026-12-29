@@ -689,3 +689,38 @@ class ValidationProfileRenameMigrationTests(TransactionTestCase):
             override.objects.get(project_id=project.pk).overrides,
             {"execution_policy": {"mode": "replace", "value": expected_policy}},
         )
+
+
+class AutomaticValidationProfileMigrationTests(TransactionTestCase):
+    def test_existing_projects_keep_saved_checks_and_issue_backfill(self):
+        before = [("projects", "0012_rename_validation_profile")]
+        after = [("projects", "0013_automatic_validation_profile")]
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(leaves))
+        executor.migrate(before)
+        old_projects = executor.loader.project_state(before).apps.get_model(
+            "projects", "Project"
+        )
+        choices = ("", "viberr-python312-v1", "python312-unittest-v1", "unsupported")
+        for index, profile in enumerate(choices):
+            old_projects.objects.create(
+                name=f"Project {index}",
+                repository_url=f"https://github.com/example/project-{index}.git",
+                validation_profile=profile,
+                backfill_issues=True,
+            )
+
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        new_projects = executor.loader.project_state(after).apps.get_model(
+            "projects", "Project"
+        )
+        self.assertEqual(
+            list(
+                new_projects.objects.order_by("name").values_list(
+                    "validation_profile", "backfill_issues"
+                )
+            ),
+            [(profile, True) for profile in choices],
+        )

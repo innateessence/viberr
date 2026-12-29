@@ -30,6 +30,7 @@ DEBUG = getenv("DJANGO_DEBUG", "True").lower() == "true"
 # Machine API authentication; an unset token disables the API.
 VIBERR_API_TOKEN = getenv("VIBERR_API_TOKEN", "")
 VIBERR_CREDENTIAL_KEY = getenv("VIBERR_CREDENTIAL_KEY", "")
+VIBERR_TRIAL_SCOPE = getenv("VIBERR_TRIAL_SCOPE", "")
 
 ALLOWED_HOSTS = getenv("DJANGO_ALLOWED_HOSTS", "*").split(",")
 

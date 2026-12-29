@@ -12,7 +12,6 @@ from .validation_profile import CHECK_IDS
 from .artifacts import unpack
 
 ROOT = Path(__file__).parent
-WORK = Path("/work")
 
 
 def environment() -> None:
@@ -30,10 +29,8 @@ def environment() -> None:
     os.environ.update(
         DJANGO_SETTINGS_MODULE="viberr_app.settings",
         DJANGO_DEBUG="True",
-        TMPDIR="/work/.validation-tmp",
         PIP_CONFIG_FILE="/dev/null",
     )
-    Path(os.environ["TMPDIR"]).mkdir(mode=0o700, exist_ok=True)
     database = os.environ.get("DATABASE_URL")
     if database:
         parsed = urlsplit(database)
@@ -53,8 +50,9 @@ def main() -> int:
         raise RuntimeError("Choose one registered validation check.")
     check = sys.argv[1]
     environment()
+    work = Path.cwd()
     python_files = [
-        "/work/" + name
+        str(work / name)
         for name in unpack(Path("/input/source.tar").read_bytes())
         if name.endswith(".py")
     ]
@@ -66,7 +64,7 @@ def main() -> int:
     if not installed.exists():
         installed = Path("/opt/validation/project-requirements.txt")
     if (
-        hashlib.sha256((WORK / "requirements.txt").read_bytes()).digest()
+        hashlib.sha256((work / "requirements.txt").read_bytes()).digest()
         != hashlib.sha256(installed.read_bytes()).digest()
     ):
         raise RuntimeError(
@@ -83,15 +81,15 @@ def main() -> int:
             raise RuntimeError(
                 "The type-checking plugin must come from the trusted image."
             )
-    os.chdir(WORK)
     dependencies = Path("/opt/candidate/venv/lib/python3.12/site-packages")
     if dependencies.exists():
         sys.path.insert(0, str(dependencies))
-    sys.path.insert(0, str(WORK))
+    sys.path.insert(0, str(work))
     commands = {
         "black": [
             "/usr/local/bin/python3.12",
             "-I",
+            "-B",
             "-m",
             "black",
             "--config",
@@ -130,6 +128,7 @@ def main() -> int:
             "/opt/application-python/bin/python",
             "-I",
             "-S",
+            "-B",
             str(ROOT / "validation_app.py"),
             check,
         ],

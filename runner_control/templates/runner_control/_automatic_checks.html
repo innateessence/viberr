@@ -1,0 +1,49 @@
+<section class="panel plan-section" aria-labelledby="automatic-checks">
+  <h2 id="automatic-checks">Automatic checks</h2>
+  {% if run.automatic_outcome %}
+  <p><span class="status-pill status-blocked">{{ run.automatic_outcome }}</span></p>
+  {% if run.error_summary %}<p role="status">{{ run.error_summary }}</p>{% endif %}
+  {% endif %}
+  {% if automatic_check_summary.unavailable %}
+  <p role="status">{{ automatic_check_summary.reason|default:"Saved check evidence is unavailable." }}</p>
+  {% elif automatic_check_summary.superseded %}
+  <p>Waiting for checks on the current candidate.</p>
+  {% elif automatic_check_summary.state %}
+  {% if automatic_check_summary.purpose_label %}<h3>{{ automatic_check_summary.purpose_label }}</h3>{% endif %}
+  {% if not run.automatic_outcome or automatic_check_summary.state != 'waiting' %}
+  <p><span class="status-pill {% if automatic_check_summary.state == 'passed' %}status-succeeded{% elif automatic_check_summary.state == 'waiting' %}status-blocked{% else %}status-failed{% endif %}">{% if automatic_check_summary.state == 'waiting' %}Waiting{% else %}{{ automatic_check_summary.state|capfirst }}{% endif %}</span></p>
+  {% endif %}
+  {% if automatic_check_summary.independent_required %}<p>Independent verification is still required for this candidate.</p>{% endif %}
+  {% if automatic_check_summary.reason and automatic_check_summary.reason != run.error_summary %}<p role="status">{{ automatic_check_summary.reason }}</p>{% endif %}
+  {% if automatic_check_summary.missing_inputs %}
+  <ul>{% for path in automatic_check_summary.missing_inputs %}<li><code>{{ path }}</code></li>{% endfor %}</ul>
+  {% endif %}
+  {% if automatic_check_summary.tools %}
+  <h3>Detected tools</h3>
+  <ul>{% for tool in automatic_check_summary.tools %}<li>{{ tool.name }} <code>{{ tool.version }}</code></li>{% endfor %}</ul>
+  {% endif %}
+  {% if automatic_check_summary.checks %}
+  <h3>Verification commands</h3>
+  <ul>
+    {% for check in automatic_check_summary.checks %}
+    <li><code>{{ check.command }}</code> <span class="status-pill {% if check.state == 'passed' %}status-succeeded{% elif check.state == 'waiting' %}status-blocked{% else %}status-failed{% endif %}">{{ check.state|capfirst }}{% if check.exit_code != None %} · exit {{ check.exit_code }}{% endif %}</span>
+      {% if check.cwd != '.' %}<span class="cell-note">Working directory <code>{{ check.cwd }}</code></span>{% endif %}
+      {% if check.reason %}<p class="field-hint">{{ check.reason }}</p>{% endif %}
+      {% if check.evidence %}<ul>{% for evidence in check.evidence %}<li><code>{{ evidence.path }}</code>{% for label, count in evidence.counts %} · {{ label }} {{ count }}{% endfor %}</li>{% endfor %}</ul>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% elif not run.automatic_outcome %}
+  <p>{% if run.wait_reason %}Waiting · {{ run.wait_reason }}{% else %}No check results yet.{% endif %}</p>
+  {% endif %}
+  {% if automatic_check_summary.planned %}
+  {% if automatic_check_summary.planned.tools %}
+  <h3>Planned tools</h3>
+  <ul>{% for name, version in automatic_check_summary.planned.tools %}<li>{{ name }} <code>{{ version }}</code></li>{% endfor %}</ul>
+  {% endif %}
+  <h3>Planned verification commands</h3>
+  <p>No command results were recorded.</p>
+  <ul>{% for check in automatic_check_summary.planned.checks %}<li><code>{{ check.command }}</code>{% if check.cwd != '.' %}<span class="cell-note">Working directory <code>{{ check.cwd }}</code></span>{% endif %}</li>{% endfor %}</ul>
+  {% endif %}
+</section>

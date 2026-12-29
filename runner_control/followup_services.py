@@ -5,6 +5,8 @@ from datetime import timedelta
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
+from viberr_runner import native_contract as contract
+from viberr_runner.automatic import automatic_project, baseline_digest
 from viberr_runner.delivery import DeliveryError
 from viberr_runner.factory_contract import repair_limit
 from viberr_runner.followup import validate_followup
@@ -198,6 +200,66 @@ def original_delivery(item, previous):
     )
 
 
+def original_automatic_checks(item, previous, followup):
+    from .factory_native import automatic_baseline, latest_artifact
+    from .native_services import context, passing_workspace_validation, saved
+
+    original = original_delivery(item, previous)
+    if not automatic_project(original.configuration_snapshot):
+        return None
+    unavailable = (
+        "The original verified Automatic checks are unavailable. Restore the original "
+        "delivery evidence before retrying this follow-up."
+    )
+    try:
+        workspace, pull = verified_publication(original, canonical=False)
+        if pull["number"] != followup["pull_number"] or any(
+            workspace.get(field) != followup["workspace"].get(field)
+            for field in ("repository_id", "branch", "base_branch", "fork")
+        ):
+            raise RunConflict(unavailable)
+        publication = original.evidence.filter(
+            kind="verified_delivery", payload__workspace=workspace
+        ).last()
+        delivery = original.evidence.filter(
+            kind="native_delivery",
+            payload__workspace=workspace,
+            payload__pull_request=pull,
+        ).last()
+        if publication is None or delivery is None:
+            raise RunConflict(unavailable)
+        workspace_id = delivery.payload["workspace_id"]
+        inspected = saved(original, workspace_id, "native_workspace").payload
+        ctx = context(original, inspected["context_id"], inspected["context_digest"])
+        if inspected["workspace"] != workspace or ctx.digest != contract.digest(
+            ctx.document
+        ):
+            raise RunConflict(unavailable)
+        validation = passing_workspace_validation(
+            original, ctx, workspace_id, inspected
+        )
+        intake = latest_artifact(original, ctx, "intake")
+        if intake.digest != contract.digest(intake.document) or publication.payload[
+            "validation"
+        ] != contract.validation_evidence(validation):
+            raise RunConflict(unavailable)
+        proposal = automatic_baseline(original, ctx)
+        return {
+            "run_id": str(original.pk),
+            "digest": baseline_digest(proposal),
+            "proposal": proposal,
+        }
+    except (
+        RunConflict,
+        DeliveryError,
+        ValidationError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        raise RunConflict(unavailable) from None
+
+
 def selected_credentials(snapshot):
     versions = {
         entry["id"]: entry["secret_version"]
@@ -228,8 +290,17 @@ def matches_fork(project, expected):
 
 
 def repair_allowance(item, previous, workspace, owner_id, configuration):
+    from .retained_selection import requested_fixes
+
     project = item.project
     original = original_delivery(item, previous)
+    if (
+        requested_fixes()
+        .filter(original__item_id=item.pk)
+        .exclude(replay_id=original.pk)
+        .exists()
+    ):
+        raise RunConflict("Follow-up requires the verified retained fix publication.")
     old = original.configuration_snapshot
     source = original.source_snapshot
     policy = ExecutionPolicy.from_data(configuration["execution_policy"])
@@ -324,6 +395,16 @@ def authorize_followup(
         raise RunConflict(
             "Follow-up limit reached or this feedback was already attempted."
         )
+    if automatic_project(current):
+        baseline = original_automatic_checks(item, previous, followup)
+        if (
+            run is not None
+            and run.configuration_snapshot.get("automatic_followup_baseline")
+            != baseline
+        ):
+            raise RunConflict(
+                "Follow-up must retain the original verified Automatic checks. Queue it again."
+            )
     if run is None:
         observation = previous.native_status.get("publication_observation", {})
         oldest = (timezone.now() - timedelta(minutes=2)).isoformat()

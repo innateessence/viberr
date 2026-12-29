@@ -6,6 +6,18 @@ import signal
 import time
 
 
+NATIVE_RENDER_UID = 10004
+NATIVE_APP_UID = 10005
+JOB_UIDS = (1000, NATIVE_RENDER_UID, NATIVE_APP_UID)
+
+
+def kill_task_group(leader: int) -> None:
+    try:
+        os.killpg(leader, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def task_pids() -> list[int]:
     children = []
     for path in Path("/proc").iterdir():
@@ -18,7 +30,7 @@ def task_pids() -> list[int]:
                 for line in status.splitlines()
                 if line.startswith("Uid:")
             )
-            if uid == "1000":
+            if int(uid) in JOB_UIDS:
                 children.append(int(path.name))
         except (FileNotFoundError, ProcessLookupError):
             continue

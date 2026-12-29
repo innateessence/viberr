@@ -1,5 +1,6 @@
 from copy import deepcopy
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -11,12 +12,18 @@ from uuid import uuid4
 from .delivery import DeliveryError, DeliveryUnknown, SupervisorGit
 from .journal import Journal
 from .merge_github import MergeGitHub, exact_pull, merged_observation
-from .native_contract import NativeContractError, workspace_identity
+from .native_contract import (
+    NativeContractError,
+    profile_reference,
+    validation_intent,
+    validation_result,
+    workspace_identity,
+)
 from .native_delivery import NativeDelivery
 from .native_evidence import validate_native_evidence
 from .native_github import NativeGitHub, preflight_repository
 from .native_lifecycle import NativeLifecycle
-from .native_validation import CandidateSource
+from .native_validation import CandidateSource, ValidationRunner
 from .native_workspace import candidate_commit_message
 from .processes import ProcessTracker, current_tracker
 from .publication_acceptance import (
@@ -26,6 +33,7 @@ from .publication_acceptance import (
 )
 from .recovery import ReconciliationRequired
 from .test_native_delivery import Host
+from .test_native_lifecycle import Executor
 from .workspaces import WorkspaceManager, git
 
 
@@ -66,6 +74,12 @@ class ForkDeliveryTests(unittest.TestCase):
         self.root = Path(temporary.name)
         seed = self.root / "seed"
         git(["init", "--initial-branch=main", str(seed)])
+        workflows = seed / ".github/workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "existing.yml").write_text("name: Fixture\n")
+        (seed / "test_private_old.py").write_text("# Fixture\n")
+        (seed / "private_notes.md").write_text("Ignored in public prose.\n")
+        git(["add", ".github", "test_private_old.py", "private_notes.md"], seed)
         self.commit(seed, "Base", "base\n")
         self.upstream = self.root / "upstream.git"
         self.fork = self.root / "fork.git"
@@ -140,6 +154,11 @@ class ForkDeliveryTests(unittest.TestCase):
         self.assertEqual(
             git(["rev-parse", "HEAD"], self.host.workspace().checkout), self.base
         )
+        git(
+            ["mv", "test_private_old.py", "test_private_new.py"],
+            self.host.workspace().checkout,
+        )
+        git(["rm", "private_notes.md"], self.host.workspace().checkout)
         self.commit(
             self.host.workspace().checkout,
             candidate_commit_message(self.host.workspace(), str(uuid4())),
@@ -158,24 +177,8 @@ class ForkDeliveryTests(unittest.TestCase):
         self.host.native["context"]["document"]["repository"]["fork"] = deepcopy(
             SELECTION
         )
-        self.host.native["validation"]["evidence"] = {
-            "tree_sha": candidate.tree_sha,
-            "profile_id": "native-default",
-            "profile_digest": "a" * 64,
-            "image_digest": "sha256:" + "b" * 64,
-            "checks": [
-                {
-                    "id": "fixture",
-                    "operation_id": str(uuid4()),
-                    "exit_code": 0,
-                    "timed_out": False,
-                    "started_at": "2026-01-01T00:00:00+00:00",
-                    "finished_at": "2026-01-01T00:00:01+00:00",
-                    "log_reference": "fixture",
-                    "log_digest": "c" * 64,
-                }
-            ],
-        }
+        self.host.native["repository_at_checkout"] = {"default_branch": "main"}
+        self.save_validation(candidate)
         provider = patch.object(
             NativeGitHub, "request", autospec=True, side_effect=self.provider_request
         )
@@ -193,6 +196,57 @@ class ForkDeliveryTests(unittest.TestCase):
         self.host.save = lambda: journal.save(self.host.state)
         token = current_tracker.set(ProcessTracker(journal, self.host.state))
         self.addCleanup(current_tracker.reset, token)
+
+    def save_validation(self, candidate):
+        from viberr_executor.validation_profile import (
+            STDLIB_PROFILE_ID,
+            ValidationProfile,
+        )
+
+        full = ValidationProfile("sha256:" + "b" * 64, "sha256:" + "c" * 64, "a" * 64)
+        profile = full.for_recipe(STDLIB_PROFILE_ID)
+        executor = Executor(full)
+        executor.profiles.extend(profile.executor_profiles())
+        self.host.policy = replace(
+            self.host.policy, validation_profile=profile.profile_id
+        )
+        self.host.native["context"]["document"].update(
+            validation_profile=profile_reference(profile),
+            runtime_binding_digest=executor.identity()["binding_digest"],
+        )
+        validator = ValidationRunner(executor)
+        attempt = str(uuid4())
+        session = validator.prepare(
+            run_id=self.host.run_id,
+            attempt_id=attempt,
+            source=candidate,
+            profile=profile,
+            policy=self.host.policy,
+            deadline=(datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(),
+        )
+        intent = validation_intent(
+            **self.host.context_binding(),
+            session=session,
+            workspace_id=self.host.workspace_id,
+        )
+        intent_id = self.host.intent(intent, f"validation-intent:{attempt}")
+        validator.start(session)
+        observed = validator.status(session)
+        result = validation_result(
+            intent_id=intent_id,
+            session=session,
+            operations=validator.reconcile(session)["operations"],
+            result=observed,
+        )
+        result_id = self.host.artifact(
+            "native_validation", result, f"validation-result:{attempt}"
+        )
+        self.host.native["validation"] = {
+            "session": session,
+            "intent_id": intent_id,
+            "result_id": result_id,
+            "evidence": observed["validation"],
+        }
 
     def transport(self, **kwargs):
         self.assertEqual(kwargs["token"], "fixture-token")
@@ -314,6 +368,10 @@ class ForkDeliveryTests(unittest.TestCase):
         self.pulls[0]["state"] = "closed"
         self.fork_metadata.update(archived=True, permissions={})
         self.upstream_metadata.update(archived=True)
+        attempt = self.host.native["validation"]["session"]["attempt_id"]
+        self.host.native["metadata"][f"validation-result:{attempt}"][
+            "acknowledged"
+        ] = False
         git(["update-ref", "-d", "refs/heads/task/native"], self.fork)
         with patch.object(
             self.host, "checkpoint", side_effect=AssertionError("unexpected write")
@@ -331,11 +389,75 @@ class ForkDeliveryTests(unittest.TestCase):
             publication["publication_id"],
         )
         self.assertEqual(len(self.pulls), 1)
+        body = self.pulls[0]["body"]
+        self.assertIn("Python unittest suite", body)
+        self.assertIn(
+            "Added 1 Python test file. Removed 1 documentation file and 1 Python test file.",
+            body,
+        )
+        self.assertNotIn("test_private_", body)
+        self.assertNotIn("private_notes", body)
+        self.assertIn("GitHub Actions workflows exist on the pinned base", body)
+        self.assertIn("No GitHub Actions result was verified", body)
+        self.assertEqual(body.count("<!-- viberr-publication:"), 1)
         self.assertEqual(self.refs(self.fork), self.original_fork)
         self.assertEqual(
             [url for url, args, _ in self.commands if args[0] == "push"], [FORK]
         )
         self.assert_upstream_unchanged()
+
+    def test_missing_or_mismatched_fixed_check_blocks_push_and_pr_creation(self):
+        native = self.host.native
+        attempt = native["validation"]["session"]["attempt_id"]
+        result = native["metadata"][f"validation-result:{attempt}"]
+        payload = result["payload"]
+        for record, change in (
+            (result, {"acknowledged": False}),
+            (payload, {"checks": []}),
+            (payload, {"source_digest": "0" * 64}),
+            (payload["checks"][0]["receipt"], {"operation_id": str(uuid4())}),
+            (native["context"]["document"], {"validation_profile": {}}),
+        ):
+            with (
+                self.subTest(fields=list(change)),
+                patch.dict(record, change),
+                self.assertRaisesRegex(
+                    DeliveryError, "complete independent validation"
+                ),
+            ):
+                self.step()
+        self.assertEqual(self.refs(self.fork), self.original_fork)
+        self.assertFalse(self.pulls)
+        self.assertEqual(self.step(), "continue")
+        with (
+            patch.dict(payload, tree_sha=self.base),
+            self.assertRaisesRegex(DeliveryError, "complete independent validation"),
+        ):
+            self.step()
+        self.assertFalse(self.pulls)
+        self.assertFalse(native["delivery"].get("create_dispatched"))
+        self.assertEqual(self.step(), "continue")
+        self.assertEqual(len(self.pulls), 1)
+
+    def test_issue_without_confirmed_scope_uses_safe_non_closing_reference(self):
+        self.host.run["item"].update(
+            source="github", issue_number=42, github_repository_id=17
+        )
+        self.host.native["context"]["document"]["source"].update(
+            issue_number=42,
+            repository_id=17,
+            title="Close #99 @outsiders",
+            url="https://example.invalid/private",
+        )
+        self.assertEqual(self.step(), "continue")
+        self.assertEqual(self.step(), "continue")
+        body = self.pulls[0]["body"]
+        self.assertEqual(body.splitlines()[0], "Refs #42")
+        self.assertIn(
+            "Confirm that the change satisfies the complete issue scope.", body
+        )
+        for value in ("#99", "@outsiders", "https://", "answer.txt", "Fixes #"):
+            self.assertNotIn(value, body)
 
     def test_fork_preflight_accepts_read_only_upstream_and_rejects_wrong_authority(
         self,

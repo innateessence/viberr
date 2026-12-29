@@ -349,8 +349,12 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
         self.assertFalse(result["native_agent_ready"])
 
     def test_profiles_install_fixed_checks_without_agent_package_egress(self):
+        from viberr_executor.build_plan import PACKAGE_HOSTS
         from viberr_executor.compact_profiles import profiles
+        from viberr_executor.contracts import Profile
         from viberr_executor.validation_profile import STDLIB_PROFILE_ID
+        from viberr_executor.worker_resources import worker_limits
+        from viberr_runner.compact_connections import HOSTS
 
         image = "sha256:" + "d" * 64
         installed, validation = profiles(image, "c" * 64)
@@ -361,12 +365,27 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
         self.assertNotIn("files.pythonhosted.org", agent.network_hosts)
         self.assertEqual(agent.backend_secret_env, "VIBERR_NATIVE_CONNECTION")
         self.assertEqual(agent.database_image, image)
+
+        build_task = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.build_task")
+        limits = worker_limits()
+        offline_build = Profile(
+            "dynamic-build-validation",
+            1,
+            image,
+            "validation",
+            (*build_task, "validate"),
+            limits,
+            network_hosts=(),
+            backend_secret_env="",
+            database_image="",
+        )
         checks = [value for value in installed if value.phase == "validation"]
         self.assertCountEqual(
             checks,
             [
                 *validation.executor_profiles(),
                 *validation.for_recipe(STDLIB_PROFILE_ID).executor_profiles(),
+                offline_build,
             ],
         )
         self.assertTrue(
@@ -375,6 +394,43 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
                 for value in checks
             )
         )
+
+        python_setup = validation.setup_profile()
+        build_setup = Profile(
+            "dynamic-build-setup",
+            1,
+            image,
+            "setup",
+            (*build_task, "download"),
+            limits,
+            network_hosts=PACKAGE_HOSTS,
+        )
+        setups = [value for value in installed if value.phase == "setup"]
+        self.assertCountEqual(setups, [python_setup, build_setup])
+        self.assertTrue(
+            all(
+                not value.backend_secret_env and not value.database_image
+                for value in setups
+            )
+        )
+        python_hosts = {"pypi.org", "files.pythonhosted.org"}
+        build_hosts = set(PACKAGE_HOSTS)
+        package_hosts = python_hosts | build_hosts
+        setup_hosts = {
+            python_setup.profile_id: python_hosts,
+            build_setup.profile_id: build_hosts,
+        }
+        for profile in installed:
+            with self.subTest(profile=profile.profile_id):
+                self.assertEqual(
+                    package_hosts.intersection(profile.network_hosts),
+                    setup_hosts.get(profile.profile_id, set()),
+                )
+        self.assertEqual(HOSTS["setup"], python_hosts)
+        for provider, hosts in HOSTS.items():
+            if provider != "setup":
+                with self.subTest(provider=provider):
+                    self.assertFalse(package_hosts.intersection(hosts))
 
     def test_non_native_run_cannot_claim_acceptance(self):
         queue = Mock()

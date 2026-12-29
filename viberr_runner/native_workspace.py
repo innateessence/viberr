@@ -4,9 +4,20 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
+import tempfile
 from uuid import UUID
 
 from .workspaces import Workspace, WorkspaceError, git, private_directory
+
+
+BUILD_STORAGE_INSTRUCTIONS = (
+    "Make intended source edits in /work. Ensure new files are visible under both the base and "
+    "candidate Git ignore rules. The worker rejects a candidate with an ignored new file. "
+    "Keep generated files, caches, and credentials outside /work and use $VIBERR_BUILD_DIR for "
+    "generated output. Repository build scripts run in the credential-free validation phase. "
+    "Report any build or test you could not run."
+)
 
 
 class NoChange(WorkspaceError):
@@ -39,6 +50,11 @@ def artifact_file(workspace: Workspace, operation_id: str, name: str) -> Path:
         "result.json",
         "events.json",
         "logs.bin",
+        "review-manifest.json",
+        "prompt.txt",
+        "reference-1.txt",
+        "reference-2.txt",
+        "reference-3.txt",
     }:
         raise WorkspaceError("Unknown native artifact name.")
     return directory / name
@@ -53,8 +69,75 @@ def save_artifact(workspace, operation_id, name, content):
     return hashlib.sha256(content).hexdigest()
 
 
+def read_review_manifest(workspace, operation_id, limit):
+    path = artifact_file(workspace, operation_id, "review-manifest.json")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        details = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_nlink != 1
+            or details.st_uid != os.getuid()
+            or details.st_mode & 0o077
+            or not 0 < details.st_size <= limit
+        ):
+            raise WorkspaceError(
+                "Factory review manifest must be a bounded private regular file."
+            )
+        content = stream.read(limit + 1)
+        if len(content) != details.st_size:
+            raise WorkspaceError("Factory review manifest changed during read.")
+        return content
+
+
+def save_review_manifest(workspace, operation_id, content, limit):
+    """Persist the immutable plan while the caller holds the workspace lock."""
+    if not 0 < len(content) <= limit:
+        raise WorkspaceError("Factory review manifest exceeds its storage limit.")
+    path = artifact_file(workspace, operation_id, "review-manifest.json")
+    try:
+        original = read_review_manifest(workspace, operation_id, limit)
+    except FileNotFoundError:
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".review-manifest-", dir=path.parent
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                read_review_manifest(workspace, operation_id, limit)
+            except FileNotFoundError:
+                os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        original = read_review_manifest(workspace, operation_id, limit)
+    if original != content:
+        raise WorkspaceError("An immutable factory review manifest changed.")
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def require_visible_additions(checkout: Path, paths: set[str]) -> None:
+    if paths and git(
+        ["check-ignore", "--no-index", "-z", "--stdin"],
+        checkout,
+        input=b"".join(path.encode() + b"\0" for path in sorted(paths)),
+        success_codes=(0, 1),
+    ):
+        raise WorkspaceError(
+            "New source matches repository ignore rules. Keep generated files and secrets "
+            "in disposable storage. Intended additions must be visible under both the base "
+            "and candidate ignore rules."
+        )
+
+
 def import_files(workspace, source, result, inventory, operation_id, journal, state):
-    from viberr_executor.artifacts import extract, result_manifest, snapshot
+    from viberr_executor.artifacts import extract, result_manifest, snapshot, unpack
     from viberr_executor.contracts import canonical
 
     if canonical(result_manifest(source, result)) != canonical(inventory):
@@ -69,21 +152,31 @@ def import_files(workspace, source, result, inventory, operation_id, journal, st
     previous = state["native"].get("import")
     if previous and previous != intent:
         raise WorkspaceError("Another native import still requires reconciliation.")
-    state["native"]["import"] = intent
-    journal.save(state)
     root = private_directory(workspace.directory / "imports" / intent["operation_id"])
     target = root / "checkout"
     marker = root / "ready.json"
     if not marker.exists():
         if snapshot(workspace.checkout) != source:
             raise WorkspaceError("Trusted checkout changed before native import.")
+        additions = set(unpack(result)) - set(unpack(source))
+        require_visible_additions(workspace.checkout, additions)
         if target.exists():
             shutil.rmtree(target)
         extract(result, target)
         shutil.copytree(workspace.checkout / ".git", target / ".git")
         if snapshot(target) != result:
             raise WorkspaceError("Prepared native import did not match its artifact.")
+        try:
+            require_visible_additions(target, additions)
+        except WorkspaceError:
+            shutil.rmtree(target)
+            raise
+        state["native"]["import"] = intent
+        journal.save(state)
         atomic_bytes(marker, canonical(intent))
+    elif previous is None:
+        state["native"]["import"] = intent
+        journal.save(state)
     recover_import(workspace.directory, journal, state)
 
 
@@ -138,6 +231,7 @@ def verify_candidate_history(workspace, base, commit):
     entries = (
         git(
             [
+                "--no-replace-objects",
                 "log",
                 "--max-count=4",
                 "--format=%an%n%ae%n%cn%n%ce%n%B%x00",
@@ -174,7 +268,7 @@ def verify_candidate_history(workspace, base, commit):
 
 
 def commit_candidate(
-    workspace, *, base_tree, operation_id, journal, state, expected_parent=None
+    workspace, *, base_tree, operation_id, journal, state, source, expected_parent=None
 ):
     native = state["native"]
     record = native.get("commit")
@@ -215,9 +309,7 @@ def commit_candidate(
             if lock.is_symlink():
                 raise WorkspaceError("Linked Git lock file is forbidden.")
             lock.unlink(missing_ok=True)
-        git(
-            ["-c", "core.autocrlf=false", "add", "--all", "--", "."], workspace.checkout
-        )
+        stage_source(workspace.checkout, source)
         tree = git(["write-tree"], workspace.checkout)
         if tree == base_tree:
             raise NoChange("The native task produced no changed committed tree.")
@@ -244,3 +336,25 @@ def commit_candidate(
     record.update(commit_sha=head, phase="committed")
     journal.save(state)
     return head
+
+
+def stage_source(checkout: Path, source: bytes) -> None:
+    from viberr_executor.artifacts import snapshot, unpack
+
+    if snapshot(checkout) != source:
+        raise WorkspaceError("Trusted checkout differs from the verified candidate.")
+    files = unpack(source)
+    entries = git(["ls-tree", "-rz", "HEAD"], checkout).split("\0")
+    tracked = {entry.split("\t", 1)[1] for entry in entries if entry}
+    require_visible_additions(checkout, set(files) - tracked)
+    paths = list(files)
+    index = bytearray()
+    # Git's normal file staging lets repository ignore rules and attribute filters alter the export.
+    for offset in range(0, len(paths), 128):
+        batch = paths[offset : offset + 128]
+        hashes = git(["hash-object", "-w", "--no-filters", "--", *batch], checkout)
+        for name, blob in zip(batch, hashes.splitlines(), strict=True):
+            mode, _ = files[name]
+            index.extend(f"{0o100000 | mode:o} {blob}\t{name}\0".encode())
+    git(["read-tree", "--empty"], checkout)
+    git(["update-index", "-z", "--index-info"], checkout, input=bytes(index))

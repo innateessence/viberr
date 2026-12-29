@@ -302,6 +302,23 @@ class NativeValidationTests(unittest.TestCase):
         ):
             self.runner.status(session)
 
+    def test_validation_cannot_pass_with_a_consistent_but_different_export(self):
+        session = self.prepare()
+        operation = session["operations"][0]["manifest"]["operation_id"]
+        self.client.start(operation)
+        modified = pack({"requirements.txt": (0o644, b"Django==4.2\n")})
+        manifest = result_manifest(self.source.archive, modified)
+        self.client.states[operation]["result"]["artifact"] = manifest
+        response = {
+            "manifest": manifest,
+            "content": base64.b64encode(modified).decode(),
+        }
+        with (
+            patch.object(self.client, "operation", return_value=response),
+            self.assertRaises(Rejected),
+        ):
+            self.runner.status(session)
+
     def test_mismatched_result_identity_cannot_qualify_success(self):
         session = self.prepare()
         self.runner.start(session)

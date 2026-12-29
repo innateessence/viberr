@@ -1,0 +1,11 @@
+{
+  "name": "frame-budget-watch",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test --test-reporter=tap --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=watch-test-results.xml"
+  },
+  "dependencies": {
+    "is-number": "7.0.0"
+  }
+}

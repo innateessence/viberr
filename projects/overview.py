@@ -10,6 +10,7 @@ from django.urls import reverse
 
 from runner_control.models import Run, RunEvidence
 from runner_control.plan_presentation import (
+    AUTOMATIC_OUTCOME_LABELS,
     NO_ENABLED_RUNNER,
     analysis_queue_project_ids,
     gate_wait_reason,
@@ -26,6 +27,12 @@ from runner_control.services import (
     REVIEW_FEEDBACK_DISPATCH,
     REVIEW_FEEDBACK_RESULT,
 )
+from work_queue.decisions import (
+    dependency_wait_reason,
+    issue_dependencies,
+    issue_dependency_rows,
+    issue_readiness,
+)
 from work_queue.models import IssueDecision, MergeEvidence, QueueItem
 from work_queue.services import (
     ISSUE_AUTHOR_NOT_PERMITTED,
@@ -33,7 +40,6 @@ from work_queue.services import (
     REVIEW_WAIT_REASON,
     REVIEW_WITHDRAWN,
     analysis_wait_reason,
-    dependency_wait_reason,
     issue_selection_wait_reason,
     issue_source_wait_reason,
 )
@@ -65,6 +71,15 @@ VIEW_FIELDS = {
     "attention": "needs_attention",
     "prs": "outstanding_count",
     "findings": "finding_count",
+}
+AWAITING_ASSESSMENT = "A queued issue is awaiting assessment. See Queue."
+ISSUE_READINESS_WAITS = {
+    "awaiting_triage": (AWAITING_ASSESSMENT, False),
+    "waiting": ("A queued issue is waiting on dependencies. See Queue.", False),
+    "needs_input": ("A queued issue needs selection review. See Queue.", True),
+    "stale": ("A queued issue changed since assessment. See Queue.", True),
+    "skipped": ("A queued issue was skipped during assessment. See Queue.", False),
+    "ignored": ("A queued issue was ignored. See Queue.", False),
 }
 # These supervisor statuses describe a create request that may have reached GitHub.
 PULL_RECONCILIATION_WAITS = (
@@ -247,6 +262,10 @@ def _activity(project, run):
                     if run.item.source == QueueItem.Source.PULL
                     else f"Issue #{number}"
                 )
+            if run.is_issue_assessment:
+                workflow = (
+                    f"Issue #{number} assessment" if number else "Issue assessment"
+                )
             if run.state == Run.State.ACTIVE:
                 status = "active"
             elif run.state == Run.State.OBSOLETE:
@@ -260,6 +279,8 @@ def _activity(project, run):
                     "no_change": "made no changes",
                     "fixed_privately": "fixed privately",
                 }.get(run.native_outcome)
+                if run.native_outcome in AUTOMATIC_OUTCOME_LABELS:
+                    status = AUTOMATIC_OUTCOME_LABELS[run.native_outcome].lower()
                 if not status:
                     status = (
                         "failed"
@@ -277,7 +298,11 @@ def _activity(project, run):
                     "at": at,
                     "url": reverse("runner_plan_detail", args=[run.pk]),
                 },
-                status == "failed" and run.item.status == QueueItem.Status.FAILED,
+                not run.is_issue_assessment
+                and run.item.status == QueueItem.Status.FAILED
+                and (
+                    status == "failed" or run.native_outcome in AUTOMATIC_OUTCOME_LABELS
+                ),
             )
     if project.latest_decision_at is not None:
         history = reverse("runner_plan_history")
@@ -339,7 +364,7 @@ def _wait_reason(row, issue_wait, read_only_wait, outstanding, active_wait, queu
         return "Observe discovers work. Change project access to allow agent work."
     if row.issue_monitoring_enabled and row.issue_on_hold:
         return "A queued issue is held on GitHub."
-    if issue_wait:
+    if issue_wait and issue_wait != AWAITING_ASSESSMENT:
         return issue_wait
     read_only_work = (row.pending_review and row.review_monitoring_enabled) or (
         row.pending_analysis_id and row.analysis_monitoring_enabled
@@ -379,7 +404,7 @@ def _wait_reason(row, issue_wait, read_only_wait, outstanding, active_wait, queu
         return "Review the current Code Runner access in project settings."
     if ordinary_coding and publishes_prs and row.missing_write_approval:
         return "Review GitHub publication access in project settings."
-    return queue_wait
+    return queue_wait or issue_wait
 
 
 def _active_wait(run):
@@ -445,48 +470,38 @@ def project_publications(projects):
     }
 
 
-def _dependency_facts(items):
-    projects = {item.project_id for item in items if item.dependencies}
-    repositories = {item.github_repository_id for item in items if item.dependencies}
-    issues = defaultdict(dict)
-    merged = defaultdict(set)
-    if not projects:
-        return issues, merged
-
-    numbers = set()
-    related = QueueItem.objects.filter(
-        project_id__in=projects, github_repository_id__in=repositories
-    ).values_list(
-        "project_id",
-        "github_repository_id",
-        "issue_number",
-        "selection_error",
-        "dependencies",
-    )
-    for (
-        project_id,
-        repository_id,
-        issue_number,
-        error,
-        dependencies,
-    ) in related.iterator():
-        issues[project_id, repository_id][issue_number] = error, dependencies
-        numbers.update(dependencies)
-    for repository_id, number in MergeEvidence.objects.filter(
-        repository_id__in=repositories, issue_number__in=numbers
-    ).values_list("repository_id", "issue_number"):
-        merged[repository_id].add(number)
-    return issues, merged
+class IssueDependencyFacts:
+    def __init__(self, items):
+        dependent = [item for item in items if issue_dependencies(item)]
+        projects = {item.project_id for item in dependent}
+        repositories = {item.github_repository_id for item in dependent}
+        self.issues = issue_dependency_rows(
+            QueueItem.objects.filter(
+                project_id__in=projects, github_repository_id__in=repositories
+            )
+        )
+        numbers = {
+            number
+            for issues in self.issues.values()
+            for _, dependencies in issues.values()
+            for number in dependencies
+        }
+        self.merges = defaultdict(set)
+        for repository_id, number in MergeEvidence.objects.filter(
+            repository_id__in=repositories, issue_number__in=numbers
+        ).values_list("repository_id", "issue_number"):
+            self.merges[repository_id].add(number)
 
 
-def _issue_wait(item, related, merged):
+def _issue_wait(item, facts):
     source_wait = issue_source_wait_reason(item)
     if source_wait:
         return source_wait, source_wait == ISSUE_AUTHOR_NOT_PERMITTED
     if item.selection_error:
-        return "A queued issue needs selection review. See Queue.", True
-    if dependency_wait_reason(item, issues=related, evidence=merged):
-        return "A queued issue is waiting on dependencies. See Queue.", False
+        state = (
+            "needs_input" if item.followup else issue_readiness(item, facts=facts)[0]
+        )
+        return ISSUE_READINESS_WAITS[state]
     owned_pull = (
         item.followup.get("pull_number") if isinstance(item.followup, dict) else None
     )
@@ -495,7 +510,19 @@ def _issue_wait(item, related, merged):
     )
     if selection_wait.startswith("Open pull request #"):
         return "A queued issue already has a competing pull request. See Queue.", True
-    return selection_wait, bool(selection_wait)
+    if selection_wait:
+        return selection_wait, True
+    if item.followup:
+        reason = dependency_wait_reason(
+            item,
+            issues=facts.issues[item.project_id, item.github_repository_id],
+            evidence=facts.merges[item.github_repository_id],
+        )
+        if reason:
+            return ISSUE_READINESS_WAITS["waiting"]
+        return "", False
+    state, _ = issue_readiness(item, facts=facts)
+    return ISSUE_READINESS_WAITS.get(state, ("", False))
 
 
 def _current_issue_waits(rows):
@@ -524,24 +551,25 @@ def _current_issue_waits(rows):
             "issue_created_at",
             "issue_updated_at",
             "issue_revision",
+            "assessment_version",
+            "assessment",
+            "claim_token",
             "selection_error",
             "dependencies",
             "followup",
             "competing_pulls",
         )
     )
-    issues, merged = _dependency_facts(items)
+    facts = IssueDependencyFacts(items)
     waits = {}
     for item in items:
         item.project = projects[item.project_id]
-        reason, attention = _issue_wait(
-            item,
-            issues[item.project_id, item.github_repository_id],
-            merged[item.github_repository_id],
-        )
+        reason, attention = _issue_wait(item, facts)
+        previous_reason, previous_attention = waits.get(item.project_id, ("", False))
         if reason and (
-            item.project_id not in waits
-            or (attention and not waits[item.project_id][1])
+            not previous_reason
+            or (attention, reason != AWAITING_ASSESSMENT)
+            > (previous_attention, previous_reason != AWAITING_ASSESSMENT)
         ):
             waits[item.project_id] = reason, attention
     return waits
@@ -582,6 +610,7 @@ def fill_overview(rows, projects):
         .annotate(
             recorded_wait=~Q(wait_reason=""),
             pull_reconciliation_wait=PULL_RECONCILIATION_WAIT,
+            is_issue_assessment=Q(configuration_snapshot__workflow="triage"),
         )
     }
     analysis_items = QueueItem.objects.filter(
