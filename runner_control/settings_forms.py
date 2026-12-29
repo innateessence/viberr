@@ -325,6 +325,7 @@ class RunnerSettingsForm(forms.ModelForm):
             "polling_interval_seconds": "The shared runner checks for queued work at the shortest interval "
             "from enabled, unpaused profiles. GitHub discovery uses its own interval in Settings.",
             "issue_credential": "Reads GitHub issues and private review source. Discovery uses the GitHub import credential in Settings.",
+            "repository_credential": "Publishes changes, review feedback or verified issues when the project permits that write.",
             "workspace_retention_days": "Remove only acknowledged terminal workspaces; active, waiting, and uncertain reporting remain protected.",
             "plan_retention_days": "Expire context and plan contents after this many days. Reconciliation evidence remains protected; history keeps tombstones.",
             "log_retention_days": "Expire logs and uploaded artifacts for acknowledged terminal runs. Keep private review reports and execution summaries.",

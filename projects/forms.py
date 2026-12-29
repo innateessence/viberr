@@ -347,8 +347,8 @@ class ProjectForm(forms.ModelForm):
             "repository_url": "Use the HTTPS URL of the repository you want pull requests to target.",
             "base_branch": "Leave blank to use the repository's default branch.",
             "credential": (
-                "Reserve this credential from publication. Settings selects the issue import "
-                "credential, and Code Runners select the source read credential."
+                "Optional. Reserve this connection from GitHub publication across projects. Access for discovery "
+                "and source reads is configured in Settings and Code Runners."
             ),
             "monitored": (
                 "Turn off to pause discovery and new automatic work. "

@@ -269,6 +269,8 @@ def display_runner(choice):
             "name",
             "source_name",
             "publication_name",
+            "publication_shared",
+            "publication_reserved",
             "enabled",
             "paused",
             "fix_review_required",

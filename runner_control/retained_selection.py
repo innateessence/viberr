@@ -48,7 +48,7 @@ PROFILES_REMOVED = "The runner profiles approved for this request were removed."
 UNPUBLISHED_FAILURE = "Publication ended before any write was dispatched."
 PROFILE_UNAVAILABLE = (
     "Publication requires a current runner profile with approved fixes, "
-    "independent review and a separate GitHub publication connection."
+    "independent review and an approved GitHub publication connection."
 )
 
 

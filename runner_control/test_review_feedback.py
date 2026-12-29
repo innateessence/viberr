@@ -9,7 +9,7 @@ from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from credentials.models import Credential
+from credentials.models import APISettings, Credential
 from projects.models import Project
 from viberr_runner.native_contract import digest
 from work_queue.models import QueueItem
@@ -128,6 +128,21 @@ class FeedbackFixture(ReviewClaimFixture):
 
 
 class ReviewFeedbackTests(FeedbackFixture, TestCase):
+    def test_feedback_can_use_an_explicitly_shared_connection(self):
+        APISettings.objects.create(github_credential=self.publication)
+        self.settings.issue_credential = self.publication
+        self.settings.save(update_fields=["issue_credential"])
+        approve_test_project(self.project, self.settings, publish_reviews=True)
+
+        run = self.review(finding(), revision=pull())
+        self.assertEqual(
+            run.configuration_snapshot["effective"]["issue_credential_id"],
+            self.publication.pk,
+        )
+        prepared = self.ready(run)
+        self.assertEqual(self.dispatch(run, prepared).json()["status"], "send")
+        self.assertEqual(self.confirm(run, prepared).json()["status"], "confirmed")
+
     def test_trial_scope_prevents_feedback_writes_and_keeps_reconciliation(self):
         run = self.review(finding(), revision=pull())
         prepared = self.ready(run)

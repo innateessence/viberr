@@ -291,7 +291,7 @@ POST /api/v1/runner/runs/<run_id>/source/refresh/
 ```
 
 The endpoint uses the owned run's selected issue credential. Imports use the
-separate Settings credential.
+GitHub connection selected in Settings.
 New native issue attempts require `mode`. Use `initial` before the first native
 intent. The server re-reads the issue and bounded paginated comments, checks
 source policy and ownership, and returns `source_snapshot`. The first successful

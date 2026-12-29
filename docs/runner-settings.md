@@ -365,10 +365,9 @@ acknowledges reporting.
 Select a **Repository credential** in **Code Runners** or its project override.
 The GitHub publication account needs push access on the upstream repository,
 and the token needs permission to create issues there. The upstream repository
-must be unarchived with issues enabled. A fork credential alone is insufficient.
-Use a separate credential and token from every issue import or issue-read
-selection across projects and runner defaults. Matching token material in
-separate credential records also blocks filing.
+must be unarchived with issues enabled. The same saved GitHub connection can
+serve discovery, source reads and publication. Confirm **File verified issues
+on GitHub** for each project where you want to allow that write.
 
 Only supported, reproduced crashes qualify. The issue uses fixed wording
 for the verified calculation failure, control and reproduction evidence,
