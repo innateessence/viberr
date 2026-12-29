@@ -24,24 +24,31 @@ def approval_recipients(approvals):
     }
 
 
-def github_read_references():
+def github_credential_references(*, edited_project_id=None):
     from runner_control.settings_models import ProjectRunnerSettings, RunnerSettings
 
     overrides = (
         entry.get("issue_credential_id", {})
-        for entry in ProjectRunnerSettings.objects.values_list("overrides", flat=True)
+        for entry in ProjectRunnerSettings.objects.exclude(
+            project_id=edited_project_id
+        ).values_list("overrides", flat=True)
     )
-    references = {
-        *Project.objects.values_list("credential_id", flat=True),
+    reads = {
         *APISettings.objects.values_list("github_credential_id", flat=True),
         *RunnerSettings.objects.values_list("issue_credential_id", flat=True),
         *(entry.get("value") for entry in overrides if entry.get("mode") == "replace"),
     } - {None}
-    return set(
+    reserved = set(
+        Project.objects.exclude(pk=edited_project_id).values_list(
+            "credential_id", flat=True
+        )
+    ) - {None}
+    github = set(
         Credential.all_objects.filter(
-            pk__in=references, provider="github", kind="token"
+            pk__in=reads | reserved, provider="github", kind="token"
         ).values_list("pk", flat=True)
     )
+    return reads & github, reserved & github
 
 
 def github_token(credential):
@@ -58,7 +65,7 @@ def repository_owner_unverified(project):
 
 
 def current_recipient(
-    project, identity_id, effective, credentials, read_references, verified, stage
+    project, identity_id, effective, credentials, github_references, verified, stage
 ):
     backend = effective[f"{stage}_backend"]
     account = credentials.get(effective[f"{stage}_credential_id"])
@@ -75,17 +82,20 @@ def current_recipient(
         or not github_token(source)
     ):
         return None
+    read_references, reserved_references = github_references
     publication = None
-    if github_token(writer) and writer["id"] not in {
-        *read_references,
-        source["id"],
-        project.credential_id,
-    }:
+    if (
+        github_token(writer)
+        and writer["id"] not in reserved_references
+        and writer["id"] != project.credential_id
+    ):
         publication = {
             "credential_id": writer["id"],
             "secret_version": writer["secret_version"],
             "fork_url": project.fork_url,
         }
+        if writer["id"] == source["id"] or writer["id"] in read_references:
+            publication["shared"] = True
     return {
         "identity_id": identity_id,
         "backend": backend,
@@ -104,7 +114,7 @@ def current_recipient(
 
 
 def current_recipients(
-    project, identity_id, effective, credentials, read_references, verified
+    project, identity_id, effective, credentials, github_references, verified
 ):
     return {
         stage: current_recipient(
@@ -112,7 +122,7 @@ def current_recipients(
             identity_id,
             effective,
             credentials,
-            read_references,
+            github_references,
             verified,
             stage,
         )
@@ -120,7 +130,7 @@ def current_recipients(
     }
 
 
-def same_recipient(pinned, current):
+def same_recipient(pinned, current, *, match_source_version=True):
     if not pinned or not current:
         return False
     if pinned["repository_id"] is None:
@@ -137,23 +147,31 @@ def same_recipient(pinned, current):
         for key, value in current.items()
         if key
         not in {"publication", "repository_url", "repository_id", "repository_owner_id"}
+        and (match_source_version or key != "source_credential_version")
     )
 
 
-def recipient_approved(project, choice, stage=None):
+def recipient_approved(project, choice, stage=None, *, match_source_version=True):
     pinned = project.runner_approvals.get(str(choice["id"]))
     if not pinned:
         return False
     recipients = choice["recipients"]
     if stage is None:
-        return any(recipient_approved(project, choice, key) for key in recipients)
+        return any(
+            recipient_approved(
+                project, choice, key, match_source_version=match_source_version
+            )
+            for key in recipients
+        )
     if "routes" in pinned:
         account_pin = pinned["routes"].get(stage)
-        return bool(
-            account_pin and same_recipient({**pinned, **account_pin}, recipients[stage])
-        )
+        if not account_pin:
+            return False
+        pinned = {**pinned, **account_pin}
     # Legacy project approvals authorized their one account for all task models.
-    return same_recipient(pinned, recipients[stage])
+    return same_recipient(
+        pinned, recipients[stage], match_source_version=match_source_version
+    )
 
 
 def consistent_publication(approvals):
@@ -166,24 +184,26 @@ def consistent_publication(approvals):
 
 
 def publication_approved(project, choice, *, stage=None, match_version=True):
-    if not recipient_approved(project, choice, stage) or not consistent_publication(
-        project.runner_approvals
-    ):
+    if not consistent_publication(project.runner_approvals):
         return False
-    current = next(
-        recipient["publication"]
-        for recipient in choice["recipients"].values()
-        if recipient
+    recipient = next((entry for entry in choice["recipients"].values() if entry), None)
+    current = recipient["publication"] if recipient else None
+    pinned = project.runner_approvals.get(str(choice["id"]), {}).get("publication")
+    if not current or not pinned:
+        return False
+    # Read-only recovery can ignore rotation of one pin shared by both roles.
+    shared_source_rotation = (
+        not match_version
+        and pinned.get("shared") is True
+        and current["credential_id"] == recipient["source_credential_id"]
     )
-    pinned = project.runner_approvals[str(choice["id"])].get("publication")
-    return bool(
-        current
-        and pinned
-        and all(
-            pinned[key] == value
-            for key, value in current.items()
-            if match_version or key != "secret_version"
-        )
+    # Older publication approvals covered only credentials without a read selection.
+    return recipient_approved(
+        project, choice, stage, match_source_version=not shared_source_rotation
+    ) and all(
+        pinned.get(key) == value
+        for key, value in current.items()
+        if match_version or key != "secret_version"
     )
 
 
@@ -210,11 +230,10 @@ def runner_choices(project, overrides=None):
             "kind",
             "secret_version",
             "revoked_at",
-            "budget_conflict",
-            "token_budget_id",
         )
     }
-    read_references = github_read_references()
+    github_references = github_credential_references(edited_project_id=project.pk)
+    reserved_references = github_references[1] | {project.credential_id}
     verified, _ = subscription_authority(credentials)
     choices = []
     for saved in RunnerSettings.objects.select_related("identity").order_by(
@@ -233,10 +252,11 @@ def runner_choices(project, overrides=None):
             identity.pk if identity else None,
             effective,
             credentials,
-            read_references,
+            github_references,
             verified,
         )
         recipient = next((entry for entry in recipients.values() if entry), None)
+        publication_pin = recipient["publication"] if recipient else None
         account = credentials.get(
             recipient["credential_id"]
             if recipient
@@ -306,10 +326,12 @@ def runner_choices(project, overrides=None):
                 "source": source,
                 "source_name": source["name"] if source else "",
                 "publication": publication,
-                "publication_name": (
-                    publication["name"]
-                    if recipient and recipient["publication"]
-                    else ""
+                "publication_name": publication["name"] if publication_pin else "",
+                "publication_shared": bool(
+                    publication_pin and publication_pin.get("shared")
+                ),
+                "publication_reserved": bool(
+                    publication and publication["id"] in reserved_references
                 ),
                 "enabled": saved.enabled,
                 "paused": saved.paused,
@@ -424,9 +446,11 @@ def validate_approvals(approvals):
         writer = pin["publication"]
         if writer is not None and (
             not isinstance(writer, dict)
-            or set(writer) != {"credential_id", "secret_version", "fork_url"}
+            or set(writer) - {"shared"}
+            != {"credential_id", "secret_version", "fork_url"}
             or not positive(writer["credential_id"])
             or not positive(writer["secret_version"])
             or not isinstance(writer["fork_url"], str)
+            or ("shared" in writer and writer["shared"] is not True)
         ):
             raise ValidationError(error)

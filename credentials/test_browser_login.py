@@ -20,8 +20,9 @@ from runner_control.deletion import delete_credential
 from runner_control.models import Run, RunnerIdentity
 from runner_control.secrets import secret_document, validate_credential
 from runner_control.services import RunConflict, claim_run
-from runner_control.settings_models import RunnerSettings, TokenBudget
+from runner_control.settings_models import RunnerSettings
 from runner_control.test_support import (
+    set_test_token_budgets,
     claim_hints,
     approve_test_project,
     provision_test_profile,
@@ -192,10 +193,9 @@ class BrowserLoginFixture:
 class BrowserLoginTests(BrowserLoginFixture, TestCase):
 
     def test_duplicate_sign_in_points_to_original_without_saving_second_login(self):
-        budget = TokenBudget.objects.create(name="Original reserve")
         original = self.connection()
-        original.token_budget = budget
-        original.save(update_fields=["token_budget"])
+        profile = provision_test_profile(self.runner, account=original)
+        budgets = set_test_token_budgets(profile)
         challenge = self.begin(original)
         self.fixture.control.write_text("approve")
         self.until(original, challenge, "connected")
@@ -217,8 +217,7 @@ class BrowserLoginTests(BrowserLoginFixture, TestCase):
             self.fixture.manager.status("codex", duplicate.pk)["available"]
         )
         self.assertEqual(self.fixture.manager.status("codex", original.pk), before)
-        original.refresh_from_db()
-        self.assertEqual(original.token_budget_id, budget.pk)
+        self.assertEqual(list(profile.token_budgets.all()), budgets)
 
     def test_verify_legacy_login_offline_and_reject_restored_duplicate(self):
         original = self.connection()
@@ -284,12 +283,12 @@ class BrowserLoginTests(BrowserLoginFixture, TestCase):
             owner.account,
         )
 
-    def test_ambiguous_legacy_recovery_carries_conflicts_and_history_to_the_survivor(
+    def test_ambiguous_legacy_recovery_carries_history_to_the_survivor(
         self,
     ):
         self.assert_legacy_duplicate_history(browser=False)
 
-    def test_browser_login_confirms_legacy_aliases_and_conflicts_before_revocation(
+    def test_browser_login_confirms_legacy_aliases_before_revocation(
         self,
     ):
         self.assert_legacy_duplicate_history(browser=True)
@@ -298,12 +297,7 @@ class BrowserLoginTests(BrowserLoginFixture, TestCase):
         original = self.connection()
         redundant = self.connection(name="Redundant recovered connection")
         stored = {}
-        for connection, name in (
-            (original, "Original reserve"),
-            (redundant, "Other reserve"),
-        ):
-            connection.token_budget = TokenBudget.objects.create(name=name)
-            connection.save(update_fields=["token_budget"])
+        for connection in (original, redundant):
             path = self.legacy_login(connection, account=self.fixture.account)
             stored[path] = path.read_bytes()
 
@@ -327,23 +321,12 @@ class BrowserLoginTests(BrowserLoginFixture, TestCase):
         account = aliases.get(credential_id=original.pk).account
         self.assertTrue(account)
         self.assertEqual(aliases.get(credential_id=redundant.pk).account, account)
-        for connection in (original, redundant):
-            connection.refresh_from_db()
-            self.assertTrue(connection.budget_conflict)
 
         delete_credential(redundant.pk)
         retry_cleanup()
         response = self.action(original, "recover", self.actions(original)["recover"])
         self.assertContains(response, "stored subscription login")
-        original.refresh_from_db()
-        self.assertTrue(original.budget_conflict)
-        with self.assertRaisesMessage(ValidationError, "resolve conflicting policies"):
-            validate_credential(original, "codex")
-        response = self.client.post(
-            reverse("credential_budget", args=[original.pk]),
-            {"token_budget": original.token_budget_id},
-        )
-        self.assertEqual(response.status_code, 302)
+        validate_credential(original, "codex")
         RunnerPreflightGrant.objects.create(runner=self.runner, credential=original)
         preflight = {
             "scope": "preflight",

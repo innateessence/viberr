@@ -148,15 +148,15 @@ def execution_diagnostics(run):
         lane = snapshot.get("turn")
         if position > 1:
             reason = (
-                "Later profile in weekly drain order"
+                "Later profile in drain turn order"
                 if lane == "drain"
                 else "Later profile in ordinary order"
             )
         elif lane == "drain":
             reason = (
-                "Weekly drain · first in turn order"
+                "Subscription drain · first in turn order"
                 if decision.get("turn_changed_order") is True
-                else "Weekly drain · first in priority order"
+                else "Subscription drain · first in priority order"
             )
         elif lane == "ordinary":
             if decision.get("turn_changed_order") is True:
@@ -166,7 +166,7 @@ def execution_diagnostics(run):
             else:
                 reason = "First in priority order"
     elif snapshot.get("turn") == "drain":
-        reason = "Weekly drain claim"
+        reason = "Subscription drain claim"
     routes = stage_routes(run)
     return {
         "profile": profile,

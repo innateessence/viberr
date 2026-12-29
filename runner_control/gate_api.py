@@ -15,6 +15,11 @@ from viberr_runner.gates import (
     MAX_GATE_REPORT_BYTES,
     MAX_GATE_REPORT_READINGS,
 )
+from viberr_runner.token_budgets import (
+    WINDOW_MINUTES,
+    subscription_limits,
+    valid_policy,
+)
 
 from .auth import runner_api_view
 from .gate_models import RunnerGateEvidence
@@ -231,6 +236,9 @@ def validate_report(report):
 
 def validate_reading(reading, checked, next_check, drain_hours, *, version):
     has_drain = isinstance(reading, dict) and "weekly_drain" in reading
+    has_limits = (
+        version == 2 and isinstance(reading, dict) and "window_limits" in reading
+    )
     has_capability = (
         version == 2 and isinstance(reading, dict) and "window_capability" in reading
     )
@@ -238,6 +246,7 @@ def validate_reading(reading, checked, next_check, drain_hours, *, version):
         reading,
         {"backend", "credential_id", "status", "windows"}
         | ({"weekly_drain"} if has_drain else set())
+        | ({"window_limits"} if has_limits else set())
         | ({"window_capability"} if has_capability else set())
         | ({"token_budget"} if version == 2 else set()),
     )
@@ -247,10 +256,17 @@ def validate_reading(reading, checked, next_check, drain_hours, *, version):
         type(reference) is not int or not 1 <= reference < 2**63
     ):
         invalid()
+    modern = version == 2 and valid_policy(reading["token_budget"])
     if version == 2:
         if reading["backend"] not in {"codex", "claude", "opencode"}:
             invalid()
-        drain_hours = validate_budget(reading["token_budget"])
+        if modern:
+            if reading["backend"] == "opencode" or has_drain:
+                invalid()
+        else:
+            drain_hours = validate_budget(reading["token_budget"])
+            if has_limits:
+                invalid()
     if reading["status"] not in STATUSES:
         invalid()
     windows = reading["windows"]
@@ -282,6 +298,8 @@ def validate_reading(reading, checked, next_check, drain_hours, *, version):
             invalid()
     if version == 2 and incomplete_codex_ready(reading):
         invalid()
+    if modern:
+        validate_window_limits(reading, checked)
     if has_drain:
         required_windows = {"weekly"} if has_capability else {"weekly", "five_hour"}
         drain = reading["weekly_drain"]
@@ -345,10 +363,23 @@ def validate_weekly_only(reading, checked):
     observed = timestamp(window["observed_at"])
     reset = timestamp(window["reset_at"])
     budget = reading["token_budget"]
-    reserve = budget["five_hour_remaining_percent"] if budget is not None else 0
-    threshold = budget["weekly_remaining_percent"] if budget is not None else 0
-    if reading.get("weekly_drain", {}).get("active"):
-        threshold = budget["drain_remaining_percent"]
+    if valid_policy(budget):
+        incompatible = bool(
+            budget["five_hour"]["reserve"] or budget["five_hour"]["drains"]
+        )
+        threshold = (
+            reading.get("window_limits", {})
+            .get("weekly", {})
+            .get("target_percent", budget["weekly"]["reserve"] or 0)
+        )
+    else:
+        five_hour = budget["five_hour_remaining_percent"] if budget is not None else 0
+        if type(five_hour) is not int:
+            invalid()
+        incompatible = bool(five_hour)
+        threshold = budget["weekly_remaining_percent"] if budget is not None else 0
+        if reading.get("weekly_drain", {}).get("active"):
+            threshold = budget["drain_remaining_percent"]
     remaining = window["remaining_percent"]
     if (
         window["window_id"] != "weekly"
@@ -358,10 +389,79 @@ def validate_weekly_only(reading, checked):
         or observed > timezone.now()
         or checked - observed >= timedelta(seconds=DEFAULT_USAGE_MAX_AGE_SECONDS)
         or reset <= max(checked, observed)
-        or type(reserve) is not int
-        or reading["status"] != ("conflict" if reserve else window["status"])
+        or reading["status"] != ("conflict" if incompatible else window["status"])
     ):
         invalid()
+
+
+def validate_window_limits(reading, checked):
+    limits = reading.get("window_limits", {})
+    windows = {window["window_id"]: window for window in reading["windows"]}
+    if not isinstance(limits, dict) or len(windows) != len(reading["windows"]):
+        invalid()
+    budget = reading["token_budget"]
+    weekly_only = reading.get("window_capability") == "weekly_only"
+    expected = {"weekly"} if weekly_only else set(WINDOW_MINUTES)
+    usable = {
+        key
+        for key, window in windows.items()
+        if window["status"] in {"ready", "reserve"}
+    }
+    capability_conflict = weekly_only and bool(
+        budget["five_hour"]["reserve"] or budget["five_hour"]["drains"]
+    )
+    if (
+        set(limits) != (set() if capability_conflict else usable)
+        or set(windows) - expected
+    ):
+        invalid()
+    if (
+        not capability_conflict
+        and reading["status"] in {"ready", "reserve"}
+        and (
+            usable != expected
+            or reading["status"]
+            != (
+                "reserve"
+                if any(window["status"] == "reserve" for window in windows.values())
+                else "ready"
+            )
+        )
+    ):
+        invalid()
+    for key, limit in limits.items():
+        keys(
+            limit,
+            {"target_percent", "drain_active", "next_change_at", "suppressed_until"},
+        )
+        window = windows[key]
+        observed = timestamp(window["observed_at"])
+        reset = timestamp(window["reset_at"])
+        next_change = timestamp(limit["next_change_at"])
+        suppression = timestamp(limit["suppressed_until"], nullable=True)
+        remaining = window["remaining_percent"]
+        if (
+            remaining is None
+            or type(limit["target_percent"]) is not int
+            or type(limit["drain_active"]) is not bool
+            or observed > timezone.now()
+            or checked - observed >= timedelta(seconds=DEFAULT_USAGE_MAX_AGE_SECONDS)
+            or reset <= max(checked, observed)
+            or suppression is not None
+            and not checked
+            < suppression
+            < checked + timedelta(minutes=WINDOW_MINUTES[key])
+        ):
+            invalid()
+        expected_limit = subscription_limits(budget, key, checked, reset, suppression)
+        if (
+            limit["target_percent"] != expected_limit["target_percent"]
+            or limit["drain_active"] != expected_limit["drain_active"]
+            or next_change != timestamp(expected_limit["next_change_at"])
+            or window["status"]
+            != ("ready" if remaining > limit["target_percent"] else "reserve")
+        ):
+            invalid()
 
 
 def evidence_data(evidence):
@@ -388,28 +488,39 @@ def evidence_data(evidence):
 
 
 def account_readings(previous, report):
-    readings = {
-        (row["reading"]["backend"], row["reading"]["credential_id"]): row
-        for row in previous.get("account_readings", [])
-    }
+    def identity(row):
+        reading = row["reading"]
+        revision = (
+            row["configuration_revision"]
+            if valid_policy(reading.get("token_budget"))
+            else None
+        )
+        return reading["backend"], reading["credential_id"], revision
+
+    readings = {identity(row): row for row in previous.get("account_readings", [])}
     for reading in report["readings"]:
-        readings[reading["backend"], reading["credential_id"]] = {
+        row = {
             "reading": reading,
             "checked_at": report["checked_at"],
             "configuration_revision": report["configuration_revision"],
         }
+        readings[identity(row)] = row
     credentials = set(
         Credential.objects.filter(
-            id__in={reference for _, reference in readings}, deleted_at__isnull=True
+            id__in={reference for _, reference, _ in readings}, deleted_at__isnull=True
         ).values_list("provider", "id")
     )
-    return [row for key, row in readings.items() if key in credentials]
+    return sorted(
+        (row for key, row in readings.items() if key[:2] in credentials),
+        key=lambda row: row["checked_at"],
+        reverse=True,
+    )[:MAX_GATE_REPORT_READINGS]
 
 
 def scoped_report(report):
     for reading in report["readings"]:
         budget = reading["token_budget"]
-        if budget is not None:
+        if budget is not None and not valid_policy(budget):
             budget["name"] = f"Budget #{budget['id']}"
     return report
 
@@ -437,7 +548,7 @@ def report(request):
             raise ValidationError(
                 {"report": "Report checkpoints only for an owned active run."}
             )
-    except (TypeError, RecursionError):
+    except (TypeError, RecursionError, OverflowError):
         invalid()
     with transaction.atomic():
         RunnerIdentity.objects.select_for_update().get(pk=request.runner_identity.pk)

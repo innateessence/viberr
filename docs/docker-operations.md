@@ -163,8 +163,8 @@ git --no-pager diff --no-ext-diff --no-textconv --binary "$base" "$candidate"
 ```
 
 Inspect the saved changes and trusted checks. To authorize delivery, enable
-**Contribute** and **Open and maintain Viberr PRs** for the project with a
-separate publication credential and an approved Code Runner that can perform
+**Contribute** and **Open and maintain Viberr PRs** for the project with an
+approved publication credential and a Code Runner that can perform
 independent review. Refresh the private attempt to see its current eligibility.
 Configuring project access alone does not start publication. Enter the operator
 token again and choose **Request PR** to queue the exact retained candidate for
@@ -264,8 +264,8 @@ authorization for the installation, provider execution and GitHub writes.
    unrelated work, including new arrivals and manual tasks, is outside
    execution scope.
    [Scope and eligibility rules](github-work-selection.md#two-issue-trial-scope).
-3. With publication separately authorized, use **Contribute** and a distinct
-   GitHub publication credential. Allow only **Open and maintain Viberr pull
+3. With publication separately authorized, use **Contribute** and approve the
+   GitHub connection selected for publication. Allow only **Open and maintain Viberr pull
    requests** and set **Open pull request limit** to one. Keep review posting
    and issue filing off. After confirming scope and readiness, enable the
    authorized runner and release the drain. Inspect #1's source changes,
@@ -620,17 +620,15 @@ docker compose run --rm app python manage.py docker_bootstrap_runner docker-runn
 
 GitHub issue/read and repository/delivery grants remain separate. Saving login
 metadata is not live authentication proof. Login expiry and subscription limits
-block further prompts. Select each optional policy under **Connections → Manage →
-Subscription budget**. The trusted runner reads Codex and Claude subscription usage
-before budgeted work. Both weekly and 5-hour readings must be available and fresh
-unless Codex explicitly confirms weekly-only coverage for the selected
-subscription and its 5-hour reserve is 0%. The current Codex integration has no
-such signal, so a missing 5-hour reading still blocks budgeted work. Health
-shows missing confirmation and incompatible reserves. Weekly draining uses each
-subscription’s provider-reported reset time. An Ollama-only
-task uses no subscription budget. Existing budgets retain their reserves after
-upgrading. If a connection has conflicting old assignments, save an explicit
-selection on that connection. Set reserve and drain values in [Token Budgets](runner-settings.md#token-budgets).
+block further prompts. Create reusable entries in **Token Budgets** and assign
+them under **Code Runners → Token budgets**. The trusted runner requires fresh
+weekly and five-hour readings for Codex and Claude subscriptions. Codex can use
+the weekly reading alone when the provider explicitly confirms weekly-only
+coverage and the runner has a 0% five-hour reserve without five-hour drains.
+The current Codex integration lacks that signal. **Health** shows missing
+confirmation and incompatible reserves. Each drain follows its own
+provider-reported reset time. Ollama-only tasks run outside subscription checks.
+[Token Budgets](runner-settings.md#token-budgets).
 
 ## External Ollama for OpenCode
 
@@ -857,6 +855,12 @@ per window can become continuous work throughout an open window. Review priority
 and set turn sizes before resuming. A lone assigned profile starts first.
 Unassigned and disabled profiles stay dormant.
 
+The token-budget upgrade retains each compatible runner policy and preserves
+subscription usage and refill history across the restart. Review any runner
+held by a conflict between its saved routes and an approved project override
+in **Code Runners → Token budgets** before resuming its subscription work.
+[Token budget assignments and migration](runner-settings.md#token-budgets).
+
 If legacy profiles are assigned to several identities, review each affected
 profile. Reconcile pending work with the original controller before retiring
 its identity. When only the intended enrolled Docker identity is enabled, an
@@ -1003,11 +1007,12 @@ preferences. The report records the requested `color_preference` and the
 observed dark `theme`. With source binding, the four PNGs and `browser.json`
 share one `capture-*` directory. Form screenshots from the configuration
 checks use the corresponding `operations-*` directory.
-Disposable operations checks submit the schedule, token budget, subscription
-budget selection and runner forms. Their Queue readiness check uses synthetic
-issues to exercise keyboard disclosure, project-scoped bulk confirmation and
-individual actions. Look for `queue-readiness-*.png` and
-`queue-reset-scope-*.png` among the desktop and mobile operations screenshots.
+Disposable operations checks submit schedule, token budget and runner forms.
+The `runner-budgets-*.png` and `activity-budget-targets-*.png` pairs show
+runner budget assignments and Activity targets on desktop and mobile. Queue
+readiness checks use synthetic issues to exercise keyboard disclosure,
+project-scoped bulk confirmation and individual actions. Look for
+`queue-readiness-*.png` and `queue-reset-scope-*.png` in the operations captures.
 The `subscription-windows-*.png` pair shows Health with synthetic confirmation,
 missing coverage, and an incompatible 5-hour reserve.
 The `retained-private-*.png` captures show an eligible candidate and an expired

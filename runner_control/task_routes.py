@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError
 
 from projects.access import ACCOUNT_KINDS
+from viberr_runner.gates import SUBSCRIPTION_BACKENDS
 
 from .settings_models import RunnerSettings
 from .validators import validate_backend_model
@@ -13,6 +14,9 @@ WORKFLOW_STAGES = {
 }
 ROUTE_FIELDS = ("backend", "model", "credential_id")
 EMPTY_ROUTE = ("", "", None)
+BUDGET_CONFLICT_WAIT = (
+    "Review the subscription’s token budget assignments in Code Runners."
+)
 
 
 def workflow_stages(effective, workflow):
@@ -121,10 +125,10 @@ def route_errors(effective, stage, defaults, credentials):
         add(
             "credential_id", "revoked_credential", "The selected credential is revoked."
         )
-    if credential["budget_conflict"]:
+    if defaults.get("budget_conflict") and backend in SUBSCRIPTION_BACKENDS:
         add(
             "credential_id",
             "budget_conflict",
-            "Choose the subscription's token budget in Connections to resolve conflicting policies.",
+            BUDGET_CONFLICT_WAIT,
         )
     return issues

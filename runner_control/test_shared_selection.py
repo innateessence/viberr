@@ -37,8 +37,9 @@ from .configuration_order import update_runner_order
 from .deletion import delete_runner
 from .models import Run, RunnerIdentity
 from .plan_presentation import documentation_catalog_is_safe
-from .settings_models import RunnerSchedule, RunnerSettings, TokenBudget
+from .settings_models import RunnerSchedule, RunnerSettings
 from .test_support import (
+    set_test_token_budgets,
     CONTROLLER_SECRET,
     approve_test_project,
     provision_test_profile,
@@ -725,10 +726,7 @@ class SharedSelectionTests(SelectionFixture, TestCase):
             def configuration(inner):
                 return inner.request("GET", "/api/v1/runner/configuration/")
 
-        self.second.implementation_credential.token_budget = TokenBudget.objects.create(
-            name="Fixture weekly drain"
-        )
-        self.second.implementation_credential.save()
+        set_test_token_budgets(self.second, drains=[("weekly", 1440, 5)])
         self.enqueue()
         client = DjangoMachineClient()
         lifecycle = Mock()

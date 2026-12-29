@@ -63,16 +63,17 @@ See [installation details](docs/docker-operations.md#fresh-installation).
   the results and **Findings** shows current review and analysis findings.
 - **Contribute** adds separate switches to open and maintain Viberr PRs, post
   PR reviews and file verified issues. Each switch defaults off and each action
-  requires approved publication access. Use a separate GitHub connection for
-  publication.
+  requires publication approval for that project. You can select one saved
+  GitHub connection for discovery, source reads and publication.
 
 To prepare for processing, add a provider in **Connections** and grant its
 required access under **Manage → Runner preflight**. Configure a profile's
 GitHub read credential and **Task models** in **Code Runners**, then confirm
 the allowed runners in **Projects**. One profile can use different
 accounts and models for fixes, reviews and analysis. Use **Schedules** to
-choose processing hours and **Token Budgets** to set subscription reserves
-and an optional lower weekly reserve before reset. Fixes require supported
+choose processing hours and **Token Budgets** to create subscription reserves
+and drain stages for weekly and five-hour windows. Assign these in **Code Runners**.
+Fixes require supported
 checks. Analysis requires **Python 3.12 unittest**.
 Eligible GitHub issues need a private assessment before they can enter fix intake.
 Open **Readiness details** in Queue to see saved reasons, prerequisite links,

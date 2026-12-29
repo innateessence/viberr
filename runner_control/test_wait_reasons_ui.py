@@ -16,10 +16,13 @@ from work_queue.test_selection import source_issue
 from .configuration import shared_configuration
 from .gate_models import RunnerGateEvidence
 from .models import Run, RunnerIdentity, RunnerSettings
-from .settings_models import TokenBudget
+from .plan_presentation import WEEKLY_ONLY_RESERVE_WAIT
+from .settings_models import set_runner_token_budgets
+from .task_routes import BUDGET_CONFLICT_WAIT
 from .test_support import (
     approve_test_project,
     provision_test_profile,
+    set_test_token_budgets,
     verify_fixture_subscription,
 )
 
@@ -173,10 +176,7 @@ class WaitReasonsUITests(TestCase):
         self.assertEqual(pending.runner_wait_reason, "")
         self.assertContains(queue, "See runner waits in Health")
 
-        account.token_budget = TokenBudget.objects.create(
-            name="Review reserve", five_hour_remaining_percent=15
-        )
-        account.save(update_fields=["token_budget"])
+        set_test_token_budgets(self.settings, five_hour=15)
         [profile] = shared_configuration(self.runner)["profiles"]
         selected = next(
             row for row in profile["accounts"] if row["credential_id"] == account.pk
@@ -209,7 +209,7 @@ class WaitReasonsUITests(TestCase):
         rows = {item.pk: item for item in queue.context["items"]}
         self.assertEqual(
             rows[review.pk].runner_wait_reason,
-            "Weekly-only coverage requires a 0% 5-hour reserve.",
+            WEEKLY_ONLY_RESERVE_WAIT,
         )
         self.assertEqual(rows[self.item.pk].runner_wait_reason, "")
         self.assertEqual(rows[pending.pk].runner_wait_reason, "")
@@ -229,11 +229,11 @@ class WaitReasonsUITests(TestCase):
         rows = {item.pk: item for item in self.queue().context["items"]}
         self.assertEqual(
             rows[review.pk].runner_wait_reason,
-            "Weekly-only coverage requires a 0% 5-hour reserve.",
+            WEEKLY_ONLY_RESERVE_WAIT,
         )
         self.assertEqual(
             rows[self.item.pk].runner_wait_reason,
-            "Choose a token budget in Connections to resolve the subscription’s policy conflict.",
+            BUDGET_CONFLICT_WAIT,
         )
 
         alternate = RunnerSettings.objects.create(
@@ -261,6 +261,19 @@ class WaitReasonsUITests(TestCase):
         self.assertNotContains(queue, f"Runner wait · {RESERVE_WAIT}")
         self.assertContains(queue, "See runner waits in Health")
 
+    def test_runner_budget_conflict_holds_queued_work_until_resolved(self):
+        RunnerSettings.objects.filter(pk=self.settings.pk).update(budget_conflict=True)
+        self.assertContains(self.queue(), "0 eligible · 1 queued total")
+        [profile] = shared_configuration(self.runner)["profiles"]
+        [project] = profile["projects"]
+        self.assertIn(
+            BUDGET_CONFLICT_WAIT,
+            [issue["message"] for issue in project["errors"]],
+        )
+
+        set_runner_token_budgets(self.settings, [], resolve_conflict=True)
+        self.assertContains(self.queue(), "1 eligible · 1 queued total")
+
     def test_historical_window_limit_does_not_hold_queued_work(self):
         self.report(["window_limit"])
         queue = self.queue()
@@ -269,8 +282,7 @@ class WaitReasonsUITests(TestCase):
 
     def test_schema_two_factory_wait_excludes_informational_opencode_usage(self):
         review_account = self.settings.implementation_credential
-        review_account.token_budget = TokenBudget.objects.create(name="Review budget")
-        review_account.save(update_fields=["token_budget"])
+        set_test_token_budgets(self.settings)
         implementation = Credential(
             name="OpenCode", provider="opencode", kind="connection"
         )

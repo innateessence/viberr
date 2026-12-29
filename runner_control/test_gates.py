@@ -3,6 +3,7 @@ from .test_support import (
     approve_test_project,
     provision_controller,
     provision_test_profile,
+    set_test_token_budgets,
     verify_fixture_subscription,
 )
 import copy
@@ -17,12 +18,14 @@ from django.utils import timezone
 from credentials.models import Credential, RunnerPreflightGrant
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ProjectMode
+from viberr_runner.token_budgets import subscription_limits
 
 from .auth import token_digest
 from .configuration import configuration_document, shared_configuration
 from .gate_models import RunnerGateEvidence
 from .models import RunnerIdentity
-from .settings_models import RunnerSettings, TokenBudget
+from .plan_presentation import WEEKLY_ONLY_RESERVE_WAIT
+from .settings_models import RunnerSettings, TokenBudgetEntry, set_runner_token_budgets
 
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
@@ -102,12 +105,10 @@ class GateEvidenceTests(TestCase):
         self.assertEqual(self.post().status_code, 400)
 
     def weekly_drain_report(self, name="Keep spare usage", repository_credential=None):
-        budget = TokenBudget.objects.create(name=name, drain_remaining_percent=0)
         connection = Credential(
             name="Test subscription",
             provider="codex",
             kind="login",
-            token_budget=budget,
         )
         connection.set_secret("managed-subscription-login")
         connection.save()
@@ -115,6 +116,9 @@ class GateEvidenceTests(TestCase):
         RunnerSettings.objects.filter(pk=1).update(identity=None)
         self.profile = provision_test_profile(
             self.runner, account=connection, writer=repository_credential or True
+        )
+        budget, self.drain_entry = set_test_token_budgets(
+            self.profile, drains=[("weekly", 1440, 0)]
         )
         self.project = approve_test_project(
             Project.objects.create(
@@ -126,7 +130,14 @@ class GateEvidenceTests(TestCase):
         )
         config = shared_configuration(self.runner)["profiles"][0]
         self.report["configuration_revision"] = config["revision"]
-        self.report["token_budget"] = config["accounts"][0]["token_budget"]
+        self.report["token_budget"] = {
+            "id": budget.pk,
+            "name": name,
+            "weekly_remaining_percent": 40,
+            "five_hour_remaining_percent": 0,
+            "drain_at_hours": 24,
+            "drain_remaining_percent": 0,
+        }
         checked = datetime.fromisoformat(self.report["checked_at"])
         reading = self.report["readings"][0]
         reading.update(backend="codex", credential_id=connection.pk)
@@ -159,6 +170,103 @@ class GateEvidenceTests(TestCase):
         reading["window_capability"] = "weekly_only"
         reading["windows"].pop()
         return budget, reading
+
+    def staged_report(self):
+        self.weekly_drain_report()
+        set_test_token_budgets(
+            self.profile,
+            weekly=60,
+            five_hour=25,
+            drains=[("weekly", 720, 10), ("weekly", 180, 5), ("five_hour", 120, 20)],
+        )
+        config = shared_configuration(self.runner)["profiles"][0]
+        self.report.pop("token_budget")
+        self.report.update(
+            schema_version=2,
+            reasons=["release_disabled"],
+            configuration_revision=config["revision"],
+        )
+        [reading] = self.report["readings"]
+        reading.pop("weekly_drain")
+        reading["token_budget"] = config["accounts"][0]["token_budget"]
+        self.apply_window_limits(
+            reading, datetime.fromisoformat(self.report["checked_at"])
+        )
+        return reading
+
+    def apply_window_limits(self, reading, checked):
+        reading["window_limits"] = {
+            window["window_id"]: subscription_limits(
+                reading["token_budget"],
+                window["window_id"],
+                checked,
+                datetime.fromisoformat(window["reset_at"]),
+            )
+            for window in reading["windows"]
+        }
+
+    def test_staged_report_roundtrips_limits_and_rejects_inconsistent_targets(self):
+        reading = self.staged_report()
+        self.assertEqual(
+            [
+                (key, limits["target_percent"])
+                for key, limits in reading["window_limits"].items()
+            ],
+            [("weekly", 5), ("five_hour", 20)],
+        )
+        response = self.post()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["evidence"]["report"]["readings"], [reading])
+        for field, value in (
+            ("target_percent", 10),
+            ("drain_active", False),
+            ("next_change_at", self.report["checked_at"]),
+            ("suppressed_until", self.report["checked_at"]),
+        ):
+            with self.subTest(field=field):
+                report = copy.deepcopy(self.report)
+                report["readings"][0]["window_limits"]["weekly"][field] = value
+                self.assertEqual(self.post(report).status_code, 400)
+
+    def test_staged_report_retains_independent_policy_readings_for_a_shared_account(
+        self,
+    ):
+        first = self.staged_report()
+        self.assertEqual(self.post().status_code, 200)
+        other = RunnerSettings.objects.create(
+            name="Other runner using the same account",
+            identity=self.runner,
+            enabled=True,
+            implementation_backend="codex",
+            implementation_model=self.profile.implementation_model,
+            implementation_credential=self.profile.implementation_credential,
+            issue_credential=self.profile.issue_credential,
+            repository_credential=self.profile.repository_credential,
+        )
+        set_test_token_budgets(other, weekly=10, five_hour=5)
+        approve_test_project(self.project, other, publish_prs=True)
+        config = next(
+            profile
+            for profile in shared_configuration(self.runner)["profiles"]
+            if profile["runner_configuration_id"] == other.pk
+        )
+        report = copy.deepcopy(self.report)
+        checked = datetime.fromisoformat(report["checked_at"]) + timedelta(
+            microseconds=1
+        )
+        report.update(
+            checked_at=checked.isoformat(), configuration_revision=config["revision"]
+        )
+        [second] = report["readings"]
+        second["token_budget"] = config["accounts"][0]["token_budget"]
+        self.apply_window_limits(second, checked)
+        response = self.post(report)
+        self.assertEqual(response.status_code, 200, response.content)
+        evidence = response.json()["evidence"]["report"]["account_readings"]
+        self.assertEqual(
+            {row["configuration_revision"]: row["reading"] for row in evidence},
+            {self.report["configuration_revision"]: first, config["revision"]: second},
+        )
 
     def test_weekly_only_coverage_roundtrips_and_renders(self):
         _, reading = self.scoped_weekly_report()
@@ -193,12 +301,17 @@ class GateEvidenceTests(TestCase):
 
     def test_weekly_only_coverage_cannot_use_a_nonzero_five_hour_reserve(self):
         budget, reading = self.scoped_weekly_report()
-        budget.five_hour_remaining_percent = 15
-        budget.save()
+        five_hour = TokenBudgetEntry.objects.create(
+            name="Short reserve",
+            window="five_hour",
+            kind="reserve",
+            remaining_percent=15,
+        )
+        set_runner_token_budgets(self.profile, [budget, self.drain_entry, five_hour])
         config = shared_configuration(self.runner)["profiles"][0]
         self.report["configuration_revision"] = config["revision"]
         self.report["reasons"].append("usage_reserve")
-        reading["token_budget"] = config["accounts"][0]["token_budget"]
+        reading["token_budget"]["five_hour_remaining_percent"] = 15
         reading.pop("weekly_drain")
         reading["windows"][0]["remaining_percent"] = 64
         self.assertEqual(self.post().status_code, 400)
@@ -207,9 +320,7 @@ class GateEvidenceTests(TestCase):
         for route in ("runner_system", "home"):
             with self.subTest(route=route):
                 page = self.client.get(reverse(route))
-                self.assertContains(
-                    page, "Weekly-only coverage requires a 0% 5-hour reserve."
-                )
+                self.assertContains(page, WEEKLY_ONLY_RESERVE_WAIT)
                 self.assertNotContains(page, "Weekly drain active")
 
     def test_scoped_report_rejects_inconsistent_weekly_only_coverage(self):
@@ -530,13 +641,12 @@ class GateEvidenceTests(TestCase):
         self.assertContains(page, "Report expired. Waiting for fresh usage readings.")
         self.assertNotContains(page, "Weekly drain active")
 
-    def test_activity_hides_reports_after_drain_is_disabled(self):
+    def test_activity_hides_the_previous_target_after_drain_is_disabled(self):
         budget = self.weekly_drain_report()
         self.assertEqual(self.post().status_code, 200)
-        budget.drain_at_hours = 0
-        budget.save()
+        set_runner_token_budgets(self.profile, [budget])
         self.assertNotContains(
-            self.client.get(reverse("runner_activity")), 'id="activity-token-budgets"'
+            self.client.get(reverse("runner_activity")), "Weekly drain active"
         )
 
     @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)

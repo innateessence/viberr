@@ -5,7 +5,7 @@ from projects.access import approved_recipients, runner_choices
 from projects.models import ProjectMode
 
 from .auth import token_digest
-from .settings_models import RunnerSettings
+from .settings_models import RunnerSettings, TokenBudgetEntry, set_runner_token_budgets
 
 CONTROLLER_SECRET = "a9d0366e84fb43c7b4f68ef31905a1b0d3b105e467b24979be0c10d5449e8aa3"
 
@@ -101,3 +101,28 @@ def provision_test_profile(runner, *, writer=True, verified=True, account=None):
         ),
         repository_credential=writer or None,
     )
+
+
+def set_test_token_budgets(profile, *, weekly=40, five_hour=None, drains=()):
+    entries = [
+        TokenBudgetEntry.objects.create(
+            name=f"Runner {profile.pk} {window} reserve {percent}%",
+            window=window,
+            kind=TokenBudgetEntry.Kind.RESERVE,
+            remaining_percent=percent,
+        )
+        for window, percent in (("weekly", weekly), ("five_hour", five_hour))
+        if percent is not None
+    ]
+    entries.extend(
+        TokenBudgetEntry.objects.create(
+            name=f"Runner {profile.pk} {window} drain {minutes}m",
+            window=window,
+            kind=TokenBudgetEntry.Kind.DRAIN,
+            remaining_percent=percent,
+            before_reset_minutes=minutes,
+        )
+        for window, minutes, percent in drains
+    )
+    set_runner_token_budgets(profile, entries)
+    return entries

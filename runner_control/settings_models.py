@@ -4,6 +4,7 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import connection, models, transaction
 
 from viberr_runner.policy import default_execution_policy
+from viberr_runner.token_budgets import WINDOW_MINUTES
 
 from .validators import (
     BACKENDS,
@@ -75,43 +76,42 @@ def ensure_default_schedule():
         return saved
 
 
-class TokenBudget(models.Model):
+class TokenBudgetEntry(models.Model):
+    class Window(models.TextChoices):
+        WEEKLY = "weekly", "Weekly"
+        FIVE_HOUR = "five_hour", "5-hour"
+
+    class Kind(models.TextChoices):
+        RESERVE = "reserve", "Reserve"
+        DRAIN = "drain", "Drain"
+
     name = models.CharField(max_length=100, unique=True)
-    weekly_remaining_percent = models.PositiveSmallIntegerField(
-        default=40, validators=[MaxValueValidator(100)]
+    window = models.CharField(max_length=9, choices=Window.choices)
+    kind = models.CharField(max_length=7, choices=Kind.choices)
+    remaining_percent = models.PositiveSmallIntegerField(
+        validators=[MaxValueValidator(100)]
     )
-    five_hour_remaining_percent = models.PositiveSmallIntegerField(
-        default=0, validators=[MaxValueValidator(100)]
-    )
-    drain_at_hours = models.PositiveSmallIntegerField(
-        default=24, validators=[MaxValueValidator(167)]
-    )
-    drain_remaining_percent = models.PositiveSmallIntegerField(
-        default=5, validators=[MaxValueValidator(100)]
+    before_reset_minutes = models.PositiveSmallIntegerField(
+        default=0, validators=[MaxValueValidator(10079)]
     )
 
     class Meta:
         ordering = ["name", "pk"]
-        constraints = [
-            models.CheckConstraint(
-                condition=models.Q(drain_at_hours=0)
-                | models.Q(
-                    drain_remaining_percent__lte=models.F("weekly_remaining_percent")
-                ),
-                name="token_budget_drain_target_within_weekly_reserve",
-            )
-        ]
 
     def clean(self):
-        if (
-            self.drain_at_hours
-            and isinstance(self.drain_remaining_percent, int)
-            and isinstance(self.weekly_remaining_percent, int)
-            and self.drain_remaining_percent > self.weekly_remaining_percent
-        ):
+        super().clean()
+        minutes = self.before_reset_minutes
+        duration = WINDOW_MINUTES.get(self.window)
+        if duration is None or type(minutes) is not int:
+            return
+        if self.kind == self.Kind.RESERVE and minutes != 0:
+            raise ValidationError(
+                {"before_reset_minutes": "A reserve has no start time."}
+            )
+        if self.kind == self.Kind.DRAIN and not 0 < minutes < duration:
             raise ValidationError(
                 {
-                    "drain_remaining_percent": "Enter a target at or below the weekly reserve."
+                    "before_reset_minutes": "Enter a time greater than zero and shorter than this window."
                 }
             )
 
@@ -119,10 +119,80 @@ class TokenBudget(models.Model):
         with transaction.atomic():
             list(RunnerSettings.objects.select_for_update().filter(pk=1))
             self.full_clean()
+            if not self._state.adding:
+                if not TokenBudgetEntry.objects.filter(pk=self.pk).exists():
+                    raise ValidationError("This token budget was deleted.")
+                for runner in self.runners.prefetch_related("token_budgets"):
+                    try:
+                        validate_token_budget_entries(
+                            [
+                                self if entry.pk == self.pk else entry
+                                for entry in runner.token_budgets.all()
+                            ]
+                        )
+                    except ValidationError as exc:
+                        raise ValidationError(
+                            [
+                                f"Code runner #{runner.pk}. {error}"
+                                for error in exc.messages
+                            ]
+                        ) from None
             return super().save(*args, **kwargs)
 
     def __str__(self):
         return self.name
+
+
+def validate_token_budget_entries(entries):
+    policy = {window: {"reserve": None, "drains": []} for window in WINDOW_MINUTES}
+    for entry in entries:
+        entry.clean_fields()
+        entry.clean()
+        window = policy[entry.window]
+        label = entry.get_window_display()
+        if entry.kind == TokenBudgetEntry.Kind.RESERVE:
+            if window["reserve"] is not None:
+                raise ValidationError(f"Choose only one {label} reserve.")
+            window["reserve"] = entry.remaining_percent
+        else:
+            window["drains"].append(
+                [entry.before_reset_minutes, entry.remaining_percent]
+            )
+    for window, values in policy.items():
+        label = TokenBudgetEntry.Window(window).label
+        values["drains"].sort(reverse=True)
+        reserve = values["reserve"]
+        if values["drains"] and reserve is None:
+            raise ValidationError(f"Choose a {label} reserve before adding drains.")
+        previous_minutes, previous_target = WINDOW_MINUTES[window], reserve
+        for minutes, target in values["drains"]:
+            if minutes == previous_minutes:
+                raise ValidationError(
+                    f"Choose distinct start times for {label} drains."
+                )
+            if target > previous_target:
+                raise ValidationError(
+                    f"{label} drain targets must stay at or below the preceding reserve or drain."
+                )
+            previous_minutes, previous_target = minutes, target
+    return policy
+
+
+def set_runner_token_budgets(saved, entries, *, resolve_conflict=False):
+    with transaction.atomic():
+        list(RunnerSettings.objects.select_for_update().filter(pk=1))
+        entry_ids = {entry.pk for entry in entries}
+        current_entries = list(TokenBudgetEntry.objects.filter(pk__in=entry_ids))
+        if len(current_entries) != len(entry_ids):
+            raise ValidationError("A selected token budget is no longer available.")
+        validate_token_budget_entries(current_entries)
+        saved.token_budgets.set(current_entries)
+        if resolve_conflict:
+            RunnerSettings.objects.filter(pk=saved.pk).update(
+                budget_conflict=False, budget_conflict_details=[]
+            )
+            saved.budget_conflict = False
+            saved.budget_conflict_details = []
 
 
 class RunnerSettings(models.Model):
@@ -147,6 +217,11 @@ class RunnerSettings(models.Model):
     schedule = models.ForeignKey(
         RunnerSchedule, on_delete=models.PROTECT, default=1, related_name="runners"
     )
+    token_budgets = models.ManyToManyField(
+        TokenBudgetEntry, blank=True, related_name="runners"
+    )
+    budget_conflict = models.BooleanField(default=False, editable=False)
+    budget_conflict_details = models.JSONField(default=list, blank=True, editable=False)
     execution_policy = models.JSONField(
         default=default_execution_policy, validators=[validate_execution_policy]
     )

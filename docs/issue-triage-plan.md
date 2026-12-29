@@ -1,6 +1,6 @@
 # Viberr roadmap for the TokenTock trial
 
-**Planning only. All 14 MRs are proposed.** The first milestone is a tested
+The first milestone is a tested
 PR for [TokenTock #1](https://github.com/innateessence/TokenTock/issues/1)
 followed by [#2](https://github.com/innateessence/TokenTock/issues/2) after a
 human merges #1. Use the same worker image for an unrelated project to prove
@@ -11,7 +11,8 @@ the approach generalizes. No TokenTock-specific code belongs in Viberr.
 The numbers give the proposed review order. **Needs** lists direct dependencies.
 Each branch name below takes the prefix `feature/`. Finish the Docker rehearsal
 in MR 11 before considering a [live trial](#first-trial-after-separate-approval).
-MRs 12–14 can wait for feedback from that trial. The existing
+MRs 12–14 can wait for feedback from that trial. MR 15 builds on the window
+checks in MR 09 and can ship separately from the trial. The existing
 [live release checks](plan.md#live-checks-under-separate-authorization)
 retain their own numbering and approval requirements.
 
@@ -31,11 +32,15 @@ retain their own numbering and approval requirements.
 | [12](#mr-12-review-larger-incoming-prs) | `complete-incoming-reviews` | 07 | Extend full coverage to PRs opened by others. |
 | [13](#mr-13-publish-a-retained-private-fix) | `publish-private-fix` | 01, 10 | Let an operator request a fresh publication of a saved fix. |
 | [14](#mr-14-retrieve-build-outputs) | `build-downloads` | 01, 03 | Offer optional, expiring build downloads in History. |
+| [15](#mr-15-assign-token-budgets-by-window) | `runner-token-budgets` | 09 | Assign separate reserves and staged drains to each Code Runner. |
 
 **Start with MR 01 → 02 → 03.** First prove a fresh worker can build and test
 both example projects. If setup hits a resource or isolation limit, resolve
 it before exposing Automatic checks. The queue work in 04–05 can proceed
 independently. Coordinate edits to shared runner and network code in 02 and 08.
+
+[MR 16](#mr-16-reuse-github-connections) can proceed independently on
+`feature/reuse-github-connection`.
 
 **Keep the product small.** Retain the four containers, shared slot, project
 permissions, schedules, budgets and human-only merges. Wait for verified
@@ -410,6 +415,20 @@ Exercise two distinct evidence paths.
   Use a later eligible pair with a trusted workflow already on the base
   and the required directive, or a separately authorized acceptance project.
 
+## Connection configuration
+
+### MR 16 Reuse GitHub connections
+
+Select a saved GitHub connection for discovery, source reads and publication
+across Code Runners and projects. Show the resolved role selections in the
+project access review. Keep each publication workflow subject to the project's
+explicit confirmation and honor the **Reserved GitHub credential** setting.
+
+**Pass when** a disposable fixture can reuse one saved token for all three roles,
+confirm a GitHub write for one project and keep a second project private.
+Rotation or revocation fences new use under stale approvals. Private results
+remain private and merges require a human. No live GitHub access is needed.
+
 ## Follow-ups after the trial
 
 ### MR 12 Review larger incoming PRs
@@ -453,6 +472,57 @@ UI needs no sign-in, so a public or guessable URL cannot grant access. If a
 protected download path is unavailable, keep downloads disabled. There is no
 automatic release upload or installation.
 
+### MR 15 Assign token budgets by window
+
+Keep reusable, named entries in **Token Budgets**. Each entry is one weekly
+reserve, five-hour reserve, weekly drain or five-hour drain. In **Code
+Runners**, let a runner select up to one reserve per window and any number
+of drains for either window. Group them by window and preview the resulting
+limits in time order. Show the active target, next change and reason for
+waiting in Activity and Dashboard. Keep Connections focused on accounts.
+
+Each drain sets a time before its own reset and a target percentage remaining.
+Use hours and minutes so a five-hour window can have short stages. A stage
+starts at its threshold, inclusive. When several apply, use the one closest
+to reset, regardless of selection order. Targets replace the normal reserve
+for that window only. Never add them together.
+
+| Time until weekly reset | Weekly minimum remaining |
+| --- | --- |
+| More than 24 hours | 40% usual reserve |
+| More than 12 hours through 24 hours | 10% from the 24-hour drain |
+| More than zero through 12 hours | 5% from the 12-hour drain |
+| After reset, with a fresh reading | 40% usual reserve |
+
+Before each prompt, re-evaluate both windows against the selected account's
+fresh readings. Start only above **both** effective limits. At 10% with 13
+hours left, wait. At exactly 12 hours, the same balance permits work if the
+five-hour limit also passes. A 0% target permits work until exhausted. A
+running prompt may finish below a target. Preserve scheduling, pauses, turn
+order, drain priority and project limits. Never create work to spend tokens.
+
+Keep balances and refill history per account and window, shared across
+runners. A reset ends that window's drain. An unexpected increase during a
+drain restores its usual reserve until the original reset, even across a
+restart or a later stage. A five-hour refill cannot cancel a weekly drain.
+Apply MR 09's provider and freshness rules even when a reserve is omitted.
+Keep local models outside subscription checks.
+
+**Proposed guardrails.** An omitted reserve adds no minimum above 0%. Require
+a matching reserve for a drain. Reject duplicate start times within a window,
+offsets outside that window and targets that increase as reset approaches
+or exceed the usual reserve. Validate edits against every affected runner.
+Migrate existing combined policies without changing effective limits, shared
+usage or refill protection. Where different connections on one runner have
+incompatible policies, show the conflict and hold affected work for review.
+Never silently select the more permissive policy.
+
+**Pass when** clock-controlled tests prove the example at both boundaries,
+an independent five-hour sequence, overlapping drains, equality, exhaustion,
+stale readings, early refills and resets. Cover shared accounts, multiple
+providers, invalid assignments, upgrades and restarts. Verify the editor and
+status displays on desktop and phone. Update the operator guide and README.
+
 ## First trial after separate approval
 
 At planning time TokenTock is in **Observe**. The 16 imported issues predate
@@ -473,8 +543,8 @@ the engineering MRs.
    can enter triage. Recheck that no other work can run, including newly
    discovered work.
    A one-PR limit alone does not restrict which issues can start.
-3. **Authorize delivery separately.** Use a distinct, approved GitHub
-   publication credential. Allow only opening and maintaining PRs on
+3. **Authorize delivery separately.** Approve the GitHub connection selected
+   for publication. Allow only opening and maintaining PRs on
    TokenTock, with one open PR at a time. Leave posting reviews and filing
    issues off. Use a disposable copy for any private rehearsal before MR 13.
 4. **Observe one dependency.** Only after authorization, release the drain

@@ -129,7 +129,7 @@ def activity(request):
             "queue_wait_reason": queue_wait,
             "no_enabled_runner": no_enabled_runner,
             "drain_reports": [
-                report for report in drain_reports if report.weekly_drain_configured
+                report for report in drain_reports if report.budget_configured
             ],
             **dispatch,
             **diagnostics(now, settings, redaction),

@@ -1,425 +1,326 @@
-from django.core.exceptions import ValidationError
-from django.db import IntegrityError, connection, transaction
+from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.db.models.deletion import ProtectedError
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 
 from credentials.models import Credential, SubscriptionLogin
-from credentials.redaction import selected_credential_values
 from credentials.test_models import TEST_KEY
-from projects.models import Project
 
-from .configuration import configuration_for_settings
+from .budget_forms import RunnerBudgetForm, TokenBudgetForm
 from .deletion import delete_credential
-from .models import RunnerIdentity
-from .plan_presentation import present_project_names, present_workspace_payload
-from .settings_models import RunnerSchedule, RunnerSettings, TokenBudget
+from .settings_models import RunnerSettings, TokenBudgetEntry, set_runner_token_budgets
 from .test_multiple_runners import form_data
-from .test_support import (
-    approve_test_project,
-    provision_test_profile,
-    verify_fixture_subscription,
-)
+from .test_support import verify_fixture_subscription
 
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class TokenBudgetTests(TestCase):
-    def budget(self, **changes):
-        return TokenBudget.objects.create(name="Keep weekly reserve", **changes)
-
-    def connection(self, name, provider="codex", **fields):
-        kind = "token" if provider == "github" else "login"
-        credential = Credential(name=name, provider=provider, kind=kind, **fields)
-        credential.set_secret(
-            "fixture-token" if kind == "token" else "managed-subscription-login"
+    def budget(self, name, *, window="weekly", kind="reserve", percent=40, minutes=0):
+        return TokenBudgetEntry.objects.create(
+            name=name,
+            window=window,
+            kind=kind,
+            remaining_percent=percent,
+            before_reset_minutes=minutes,
         )
+
+    def subscription(self, name):
+        credential = Credential(name=name, provider="codex", kind="login")
+        credential.set_secret("managed-subscription-login")
         credential.save()
         return credential
 
+    def runner_form(self, runner, **assignments):
+        return {
+            **form_data(runner),
+            "budgets_present": "1",
+            "budgets-revision": RunnerBudgetForm(runner=runner).current_revision,
+            **{f"budgets-{key}": value for key, value in assignments.items()},
+        }
+
     def test_navigation_places_budgets_after_schedules(self):
         response = self.client.get(reverse("token_budget_list"))
-        self.assertContains(response, 'href="/token-budgets/" aria-current="page"')
-        content = response.content.decode()
-        self.assertLess(
-            content.index('href="/schedules/"'), content.index('href="/token-budgets/"')
-        )
         self.assertContains(response, "No token budgets yet")
-
-    def test_create_and_edit_reusable_budget(self):
-        response = self.client.post(
-            reverse("token_budget_add"),
-            {
-                "name": "Weekly reserve",
-                "weekly_remaining_percent": 40,
-                "five_hour_remaining_percent": 0,
-            },
-        )
-        budget = TokenBudget.objects.get(name="Weekly reserve")
-        self.assertRedirects(response, reverse("token_budget_edit", args=[budget.pk]))
-        self.assertEqual(budget.weekly_remaining_percent, 40)
-        self.assertEqual(budget.five_hour_remaining_percent, 0)
-        self.assertEqual(budget.drain_at_hours, 24)
-        self.client.post(
-            reverse("token_budget_edit", args=[budget.pk]),
-            {
-                "name": "Weekly reserve",
-                "weekly_remaining_percent": 20,
-                "five_hour_remaining_percent": 10,
-            },
-        )
-        budget.refresh_from_db()
-        self.assertEqual(
-            (budget.weekly_remaining_percent, budget.five_hour_remaining_percent),
-            (20, 10),
-        )
-        self.assertEqual(budget.drain_at_hours, 24)
-
-    def test_new_editor_defaults_and_explicit_zero_target(self):
-        url = reverse("token_budget_add")
-        response = self.client.get(url)
-        form = response.context["form"]
-        self.assertEqual(form["drain_at_hours"].value(), 24)
-        self.assertEqual(form["drain_remaining_percent"].value(), 5)
-        self.assertContains(response, "Drain tokens at")
-        self.assertContains(response, "Drain target (%)")
         html = response.content.decode()
         self.assertLess(
-            html.index("5-hour reserve (%)"),
-            html.index("<legend>Weekly drain</legend>"),
+            html.index('href="/schedules/"'), html.index('href="/token-budgets/"')
         )
-        data = {
-            "name": "Use all weekly usage",
-            "weekly_remaining_percent": 10,
-            "five_hour_remaining_percent": 20,
-            "drain_at_hours": 24,
-            "drain_remaining_percent": 0,
+
+    def test_create_and_edit_a_five_hour_drain_at_a_minute_offset(self):
+        form = {
+            "name": "Drain five-hour window",
+            "window": "five_hour",
+            "kind": "drain",
+            "remaining_percent": 0,
+            "hours": 1,
+            "minutes": 15,
         }
-        self.assertEqual(self.client.post(url, data).status_code, 302)
-        budget = TokenBudget.objects.get(name=data["name"])
-        self.assertEqual(
-            (budget.drain_at_hours, budget.drain_remaining_percent), (24, 0)
-        )
+        response = self.client.post(reverse("token_budget_add"), form)
+        entry = TokenBudgetEntry.objects.get(name=form["name"])
+        url = reverse("token_budget_edit", args=[entry.pk])
+        self.assertRedirects(response, url)
+        self.assertEqual(entry.before_reset_minutes, 75)
         self.assertContains(
             self.client.get(reverse("token_budget_list")),
-            "24h before reset · 0% target",
+            "1h 15m before reset · 0% target",
         )
 
-    def test_legacy_edit_preserves_drain_and_partial_edit_cannot_enable_it(self):
-        budget = self.budget(drain_at_hours=20, drain_remaining_percent=10)
-        url = reverse("token_budget_edit", args=[budget.pk])
-        data = {
-            "name": budget.name,
-            "weekly_remaining_percent": 20,
-            "five_hour_remaining_percent": 0,
-        }
-        self.assertEqual(self.client.post(url, data).status_code, 302)
-        budget.refresh_from_db()
-        self.assertEqual(
-            (budget.drain_at_hours, budget.drain_remaining_percent), (20, 10)
-        )
-        self.assertContains(
-            self.client.post(url, {**data, "drain_at_hours": ""}),
-            "Enter hours before reset",
-        )
-        self.assertContains(
-            self.client.post(url, {**data, "drain_remaining_percent": ""}),
-            "Enter a weekly drain target",
-        )
-        self.assertEqual(
-            self.client.post(
-                url, {**data, "drain_at_hours": 0, "weekly_remaining_percent": 0}
-            ).status_code,
-            302,
-        )
-        self.assertContains(
-            self.client.post(url, {**data, "drain_at_hours": 24}),
-            "Enter a weekly drain target",
-        )
-        budget.refresh_from_db()
-        self.assertEqual(
-            (budget.drain_at_hours, budget.drain_remaining_percent), (0, 10)
-        )
-
-    def test_drain_field_bounds_and_active_target_validation(self):
-        for field, value in (
-            ("drain_at_hours", -1),
-            ("drain_at_hours", 168),
-            ("drain_remaining_percent", -1),
-            ("drain_remaining_percent", 101),
-            ("drain_remaining_percent", 41),
-        ):
-            with (
-                self.subTest(field=field, value=value),
-                self.assertRaises(ValidationError),
-            ):
-                self.budget(**{field: value})
-        budget = self.budget(drain_at_hours=167, drain_remaining_percent=40)
-        self.assertEqual(budget.drain_at_hours, 167)
-
-    def test_partial_save_cannot_enable_drain_with_outdated_weekly_reserve(self):
-        budget = self.budget(drain_at_hours=0)
-        TokenBudget.objects.filter(pk=budget.pk).update(weekly_remaining_percent=0)
-        budget.drain_at_hours = 24
-        with self.assertRaises(IntegrityError), transaction.atomic():
-            budget.save(update_fields=["drain_at_hours"])
-        budget.refresh_from_db()
-        self.assertEqual(budget.drain_at_hours, 0)
-
-    def test_percentages_must_be_between_zero_and_one_hundred(self):
-        for field in ("weekly_remaining_percent", "five_hour_remaining_percent"):
-            for value in (-1, 101):
-                with (
-                    self.subTest(field=field, value=value),
-                    self.assertRaises(ValidationError),
-                ):
-                    self.budget(**{field: value})
-
-    def test_connections_select_shared_budget_and_link_to_editor(self):
-        budget = self.budget()
-        for name, provider in (
-            ("First subscription", "codex"),
-            ("Second subscription", "claude"),
-        ):
-            credential = self.connection(name, provider)
-            url = reverse("credential_budget", args=[credential.pk])
-            response = self.client.post(url, {"token_budget": budget.pk})
-            self.assertEqual(response.status_code, 302)
-            credential.refresh_from_db()
-            self.assertEqual(credential.token_budget, budget)
-            self.assertContains(self.client.get(response.url), "Edit selected budget")
-        response = self.client.get(reverse("token_budget_list"))
-        self.assertContains(response, "First")
-        self.assertContains(response, "Second")
-        self.assertContains(response, "40%")
-        self.assertContains(response, "0%")
-        self.assertContains(
-            self.client.get(reverse("token_budget_edit", args=[budget.pk])), "First"
-        )
-        with self.assertRaises(ProtectedError):
-            budget.delete()
-
-    def test_shared_edit_changes_only_assigned_configuration_revisions(self):
-        shared = self.budget()
-        other = TokenBudget.objects.create(name="Independent reserve")
-        runners = []
-        for name, provider, budget in (
-            ("First", "codex", shared),
-            ("Second", "claude", shared),
-            ("Independent", "codex", other),
-        ):
-            credential = self.connection(
-                f"{name} subscription", provider, token_budget=budget
-            )
-            verify_fixture_subscription(credential)
-            identity = RunnerIdentity.objects.create(name=f"{name.lower()}-budget")
-            profile = provision_test_profile(identity, account=credential)
-            approve_test_project(
-                Project.objects.create(
-                    name=name,
-                    repository_url=f"https://github.com/example/{name.lower()}",
-                ),
-                profile,
-                publish_prs=True,
-            )
-            runners.append(profile)
-
-        before = [configuration_for_settings(runner) for runner in runners]
-        self.assertEqual(
-            [document["accounts"][0]["token_budget"]["id"] for document in before],
-            [shared.pk, shared.pk, other.pk],
-        )
-        data = {
-            "name": shared.name,
-            "weekly_remaining_percent": 40,
-            "five_hour_remaining_percent": 0,
-            "drain_at_hours": 24,
-            "drain_remaining_percent": 5,
-        }
-        url = reverse("token_budget_edit", args=[shared.pk])
-        for field, value in (
-            ("weekly_remaining_percent", 55),
-            ("five_hour_remaining_percent", 10),
-            ("drain_at_hours", 12),
-            ("drain_remaining_percent", 0),
-        ):
-            with self.subTest(field=field):
-                data[field] = value
-                self.assertRedirects(self.client.post(url, data), url)
-                after = [configuration_for_settings(runner) for runner in runners]
-                for previous, current in zip(before[:2], after[:2]):
-                    self.assertNotEqual(previous["revision"], current["revision"])
-                    self.assertEqual(
-                        current["accounts"][0]["token_budget"],
-                        {"id": shared.pk, **data},
-                    )
-                self.assertEqual(after[2], before[2])
-                before = after
-
-    def test_conflict_requires_explicit_selection_and_allows_clearing(self):
-        budget = self.budget()
-        credential = self.connection("Migrated subscription", budget_conflict=True)
-        edit = reverse("credential_edit", args=[credential.pk])
-        select = reverse("credential_budget", args=[credential.pk])
-        self.assertContains(
-            self.client.get(edit), "Earlier runner settings assigned different budgets"
-        )
-        self.assertEqual(
-            self.client.post(edit, {"name": "Renamed subscription"}).status_code, 302
-        )
-        for data in (
-            {},
-            {"token_budget": "choose-budget"},
-            {"token_budget": "9999"},
-            {"token_budget": ["", str(budget.pk)]},
-        ):
-            with self.subTest(data=data):
-                self.assertContains(
-                    self.client.post(select, data),
-                    "Earlier runner settings assigned different budgets",
-                )
-                credential.refresh_from_db()
-                self.assertTrue(credential.budget_conflict)
-                self.assertIsNone(credential.token_budget_id)
-        self.assertEqual(
-            self.client.post(select, {"token_budget": budget.pk}).status_code, 302
-        )
-        credential.refresh_from_db()
-        self.assertFalse(credential.budget_conflict)
-        self.assertEqual(credential.token_budget, budget)
-        self.assertEqual(
-            self.client.post(edit, {"name": "Renamed again"}).status_code, 302
-        )
-        credential.refresh_from_db()
-        self.assertEqual(credential.token_budget, budget)
-        self.assertEqual(
-            self.client.post(select, {"token_budget": ""}).status_code, 302
-        )
-        credential.refresh_from_db()
-        self.assertIsNone(credential.token_budget_id)
-
-    def test_budget_selector_rejects_non_subscription_and_revoked_connections(self):
-        budget = self.budget()
-        token = self.connection("GitHub access", "github")
-        revoked = self.connection("Old subscription")
-        revoked.revoke()
-        for credential in (token, revoked):
-            with self.subTest(credential=credential):
-                self.assertNotContains(
-                    self.client.get(reverse("credential_edit", args=[credential.pk])),
-                    "Save budget selection",
-                )
-                self.assertEqual(
-                    self.client.post(
-                        reverse("credential_budget", args=[credential.pk]),
-                        {"token_budget": budget.pk},
-                    ).status_code,
-                    404,
-                )
-
-    def test_budget_selection_requires_csrf(self):
-        credential = self.connection("Budgeted subscription", budget_conflict=True)
-        url = reverse("credential_budget", args=[credential.pk])
-        client = Client(enforce_csrf_checks=True)
-        self.assertEqual(client.post(url, {"token_budget": ""}).status_code, 403)
-        credential.refresh_from_db()
-        self.assertTrue(credential.budget_conflict)
-
-    def test_subscription_status_and_private_account_redaction(self):
-        fingerprint = "42" * 32
-        budget = self.budget()
-        active = self.connection("Active " + fingerprint, token_budget=budget)
-        duplicate = self.connection("Duplicate")
-        self.connection("Needs login")
-        for credential in (active, duplicate):
-            SubscriptionLogin.objects.create(
-                credential_id=credential.pk,
-                provider=credential.provider,
-                account=fingerprint,
-                account_owner=credential == active,
-                available=credential == active,
-            )
-        connections = self.client.get(reverse("credential_list"))
-        self.assertContains(connections, "Connected")
-        self.assertContains(connections, "Duplicate sign-in")
-        self.assertContains(connections, "Unverified")
-        for response in (
-            connections,
-            self.client.get(reverse("credential_edit", args=[active.pk])),
-            self.client.get(reverse("token_budget_edit", args=[budget.pk])),
-            self.client.get(reverse("token_budget_list")),
-        ):
-            self.assertNotContains(response, fingerprint)
-
-    def test_labels_redact_fingerprint_retained_after_permanent_delete(self):
-        original = self.connection("Retired connection")
-        pin = verify_fixture_subscription(original)
-        delete_credential(original.pk)
-        self.assertFalse(Credential.all_objects.filter(pk=original.pk).exists())
-        self.assertEqual(
-            SubscriptionLogin.objects.get(credential_id=original.pk).account,
-            pin.account,
-        )
-        budget = TokenBudget.objects.create(name="Budget " + pin.account)
-        connection = self.connection("Connection " + pin.account, token_budget=budget)
-        for url in (
-            reverse("credential_list"),
-            reverse("credential_edit", args=[connection.pk]),
-            reverse("token_budget_list"),
-            reverse("token_budget_edit", args=[budget.pk]),
-        ):
-            self.assertNotContains(self.client.get(url), pin.account)
-        safe, error = present_workspace_payload("Workspace " + pin.account)
-        self.assertFalse(error)
-        self.assertNotIn(pin.account, safe)
-        self.assertNotIn(
-            pin.account, present_project_names({1: "Project " + pin.account})[1]
-        )
-        self.assertNotIn(pin.account, selected_credential_values({connection.pk}))
-
-    def test_runner_edit_preserves_schedule_turn_and_subscription_policy(self):
-        budget = self.budget()
-        connection = self.connection("Shared account", token_budget=budget)
-        schedule = RunnerSchedule.objects.create(
-            name="Weekdays",
-            schedule_mode="windows",
-            windows=[{"days": [0, 2], "start": "07:00", "end": "19:00"}],
-        )
-        runner = RunnerSettings.objects.create(
-            name="Assigned",
-            schedule=schedule,
-            tasks_per_turn=12,
-            implementation_backend="codex",
-            implementation_credential=connection,
-        )
-        url = reverse("coding_runner_edit", args=[runner.pk])
-        response = self.client.get(url)
-        for field in (
-            "token_budget",
-            "reserve_enabled",
-            "minimum_remaining_usage_percent",
-        ):
-            self.assertNotIn(field, response.context["runner_form"].fields)
         response = self.client.post(
             url,
-            form_data(
+            {
+                **form,
+                "revision": TokenBudgetForm(instance=entry).current_revision,
+                "name": "Keep weekly allowance",
+                "kind": "reserve",
+                "window": "weekly",
+                "remaining_percent": 35,
+                "minutes": 60,
+            },
+        )
+        self.assertRedirects(response, url)
+        entry.refresh_from_db()
+        self.assertEqual(
+            (
+                entry.kind,
+                entry.window,
+                entry.remaining_percent,
+                entry.before_reset_minutes,
+            ),
+            ("reserve", "weekly", 35, 0),
+        )
+
+    def test_reject_invalid_offset_and_percentage(self):
+        base = {
+            "name": "Drain",
+            "kind": "drain",
+            "window": "five_hour",
+            "remaining_percent": 5,
+        }
+        for changes, field in (
+            ({"hours": 5, "minutes": 0}, "hours"),
+            ({"hours": 0, "minutes": 0}, "hours"),
+            ({"hours": 4, "minutes": 60}, "minutes"),
+            ({"minutes": 15, "remaining_percent": 110}, "remaining_percent"),
+        ):
+            response = self.client.post(
+                reverse("token_budget_add"), {**base, **changes}
+            )
+            self.assertTrue(response.context["form"][field].errors)
+            self.assertFalse(TokenBudgetEntry.objects.exists())
+
+    def test_assign_multiple_drains_in_chronological_order_and_keep_other_settings(
+        self,
+    ):
+        runner = RunnerSettings.objects.create(name="Test profile", tasks_per_turn=6)
+        reserve = self.budget("Weekly reserve")
+        five = self.budget("Five-hour reserve", window="five_hour", percent=10)
+        early = self.budget("Starts at 24h", kind="drain", percent=10, minutes=1440)
+        final = self.budget("Starts at 12h", kind="drain", percent=5, minutes=720)
+        url = reverse("coding_runner_edit", args=[runner.pk])
+        response = self.client.post(
+            url,
+            self.runner_form(
                 runner,
-                name="Renamed runner",
-                token_budget="",
-                reserve_enabled="on",
-                minimum_remaining_usage_percent=55,
+                weekly_reserve=reserve.pk,
+                weekly_drain=[final.pk, early.pk],
+                five_hour_reserve=five.pk,
             ),
         )
-        self.assertEqual(response.status_code, 302)
-        runner.refresh_from_db()
-        schedule.refresh_from_db()
-        connection.refresh_from_db()
-        self.assertEqual(runner.schedule_id, schedule.pk)
-        self.assertEqual(runner.tasks_per_turn, 12)
-        self.assertEqual(
-            schedule.windows, [{"days": [0, 2], "start": "07:00", "end": "19:00"}]
+        self.assertRedirects(response, url)
+        self.assertCountEqual(runner.token_budgets.all(), [reserve, five, early, final])
+        page = self.client.get(url)
+        html = page.content.decode()
+        self.assertLess(
+            html.index("From 24h before reset"), html.index("From 12h before reset")
         )
-        self.assertEqual(connection.token_budget_id, budget.pk)
+        self.assertContains(page, "Usual reserve · 10% remaining")
+        self.assertEqual(RunnerSettings.objects.get(pk=runner.pk).tasks_per_turn, 6)
+        self.assertContains(
+            self.client.get(reverse("token_budget_edit", args=[early.pk])), runner.name
+        )
+
+    def test_invalid_runner_field_preserves_budget_preview_without_saving(self):
+        runner = RunnerSettings.objects.create(name="Before")
+        reserve = self.budget("Weekly reserve")
+        data = self.runner_form(runner, weekly_reserve=reserve.pk)
+        data["runner-name"] = ""
+        response = self.client.post(
+            reverse("coding_runner_edit", args=[runner.pk]), data
+        )
+        self.assertContains(response, "Usual reserve · 40% remaining")
+        self.assertTrue(response.context["runner_form"]["name"].errors)
+        self.assertFalse(runner.token_budgets.exists())
+
+    def test_invalid_assignment_keeps_config_and_all_existing_assignments(self):
+        runner = RunnerSettings.objects.create(name="Before")
+        reserve = self.budget("Weekly reserve")
+        original = self.budget("Weekly drain", kind="drain", percent=10, minutes=720)
+        duplicate = self.budget("Duplicate start", kind="drain", percent=5, minutes=720)
+        set_runner_token_budgets(runner, [reserve, original])
+        url = reverse("coding_runner_edit", args=[runner.pk])
+        data = self.runner_form(
+            runner, weekly_reserve=reserve.pk, weekly_drain=[original.pk, duplicate.pk]
+        )
+        data["runner-name"] = "After"
+        response = self.client.post(url, data)
+        self.assertContains(response, "Choose distinct start times for Weekly drains.")
+        self.assertContains(response, "Earlier than 12h before reset · 40% reserve")
+        self.assertContains(response, "From 12h before reset · 10% target")
+        self.assertEqual(RunnerSettings.objects.get(pk=runner.pk).name, "Before")
+        self.assertCountEqual(runner.token_budgets.all(), [reserve, original])
+
+    def test_edit_shared_entry_checks_assignments_for_each_runner(self):
+        large = self.budget("Large reserve")
+        small = self.budget("Small reserve", percent=10)
+        drain = self.budget("Five percent", kind="drain", percent=5, minutes=720)
+        for name, reserve in (("Large profile", large), ("Small profile", small)):
+            runner = RunnerSettings.objects.create(name=name)
+            set_runner_token_budgets(runner, [reserve, drain])
+        response = self.client.post(
+            reverse("token_budget_edit", args=[drain.pk]),
+            {
+                "name": drain.name,
+                "revision": TokenBudgetForm(instance=drain).current_revision,
+                "window": drain.window,
+                "kind": drain.kind,
+                "remaining_percent": 15,
+                "hours": 12,
+            },
+        )
+        self.assertContains(response, "drain targets must stay at or below")
+        self.assertEqual(TokenBudgetEntry.objects.get(pk=drain.pk).remaining_percent, 5)
+
+    def test_migration_hold_requires_explicit_confirmation_and_can_clear_all_assignments(
+        self,
+    ):
+        runner = RunnerSettings.objects.create(
+            name="Review budget assignments",
+            budget_conflict=True,
+            budget_conflict_details=[
+                {
+                    "connection_id": 42,
+                    "limits": [40, 0, 1440, 5],
+                    "prior_conflict": False,
+                },
+                {"connection_id": 52, "limits": None, "prior_conflict": True},
+            ],
+        )
+        url = reverse("coding_runner_edit", args=[runner.pk])
+        page = self.client.get(url)
+        self.assertContains(page, "Subscription work is on hold.")
+        self.assertContains(
+            page,
+            "Connection #42 · 40% weekly reserve · 0% five-hour reserve · Weekly drain 24h before reset · 5% target",
+        )
+        self.assertContains(
+            page,
+            "Connection #52 · Previous limits unavailable · Previously held for a budget conflict",
+        )
+        self.assertRedirects(self.client.post(url, self.runner_form(runner)), url)
+        runner.refresh_from_db()
+        self.assertTrue(runner.budget_conflict)
+        self.assertRedirects(
+            self.client.post(url, self.runner_form(runner, resolve_conflict="on")), url
+        )
+        runner.refresh_from_db()
+        self.assertFalse(runner.budget_conflict)
+        self.assertEqual(runner.budget_conflict_details, [])
+
+    def test_stale_runner_editor_cannot_overwrite_concurrent_assignment(self):
+        runner = RunnerSettings.objects.create(name="Test profile")
+        reserve = self.budget("Weekly reserve")
+        data = self.runner_form(runner)
+        set_runner_token_budgets(runner, [reserve])
+        response = self.client.post(
+            reverse("coding_runner_edit", args=[runner.pk]), data
+        )
+        self.assertContains(response, "The available budgets or assignments changed.")
+        self.assertEqual(list(runner.token_budgets.all()), [reserve])
+
+    def test_changed_budget_requires_review_before_saving_an_assignment_or_edit(self):
+        runner = RunnerSettings.objects.create(
+            name="Test profile", budget_conflict=True
+        )
+        reserve = self.budget("Weekly reserve")
+        assignment = self.runner_form(
+            runner, weekly_reserve=reserve.pk, resolve_conflict="on"
+        )
+        edit = {
+            "revision": TokenBudgetForm(instance=reserve).current_revision,
+            "name": reserve.name,
+            "window": reserve.window,
+            "kind": reserve.kind,
+            "remaining_percent": 30,
+        }
+        reserve.remaining_percent = 0
+        reserve.save()
+        response = self.client.post(
+            reverse("coding_runner_edit", args=[runner.pk]), assignment
+        )
+        self.assertContains(response, "The available budgets or assignments changed.")
+        runner.refresh_from_db()
+        self.assertTrue(runner.budget_conflict)
+        self.assertFalse(runner.token_budgets.exists())
+        response = self.client.post(
+            reverse("token_budget_edit", args=[reserve.pk]), edit
+        )
+        self.assertContains(response, "This token budget changed.")
+        self.assertEqual(
+            TokenBudgetEntry.objects.get(pk=reserve.pk).remaining_percent, 0
+        )
+
+        response = self.client.post(
+            reverse("token_budget_edit", args=[reserve.pk]),
+            {**edit, "revision": "\x00"},
+        )
+        self.assertContains(response, "This token budget changed.")
+        self.assertEqual(
+            TokenBudgetEntry.objects.get(pk=reserve.pk).remaining_percent, 0
+        )
+
+    def test_runner_assignments_require_csrf(self):
+        runner = RunnerSettings.objects.create(
+            name="Test profile", budget_conflict=True
+        )
+        response = Client(enforce_csrf_checks=True).post(
+            reverse("coding_runner_edit", args=[runner.pk]),
+            self.runner_form(runner, resolve_conflict="on"),
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(RunnerSettings.objects.get(pk=runner.pk).budget_conflict)
+
+    def test_connection_status_and_budget_labels_redact_subscription_fingerprints(self):
+        original = self.subscription("Retired connection")
+        pin = verify_fixture_subscription(original)
+        delete_credential(original.pk)
+
+        budget = self.budget("Budget " + pin.account)
+        runner = RunnerSettings.objects.create(name="Runner " + pin.account)
+        set_runner_token_budgets(runner, [budget])
+        account = self.subscription("Connection " + pin.account)
+        second = self.subscription("Another subscription")
+        verify_fixture_subscription(account)
+        login = SubscriptionLogin.objects.get(credential_id=account.pk)
+        SubscriptionLogin.objects.create(
+            credential_id=second.pk,
+            provider=account.provider,
+            account=login.account,
+            account_owner=False,
+            available=False,
+        )
+        response = self.client.get(reverse("credential_list"))
+        self.assertContains(response, "Connected")
+        self.assertContains(response, "Duplicate sign-in")
+        for url in (
+            reverse("credential_list"),
+            reverse("credential_edit", args=[account.pk]),
+            reverse("token_budget_list"),
+            reverse("token_budget_edit", args=[budget.pk]),
+            reverse("coding_runner_edit", args=[runner.pk]),
+        ):
+            page = self.client.get(url)
+            self.assertNotContains(page, pin.account)
+            self.assertNotContains(page, "Save budget selection")
 
 
 class WeeklyDrainMigrationTests(TransactionTestCase):

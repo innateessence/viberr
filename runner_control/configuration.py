@@ -14,7 +14,7 @@ from credentials.subscription_authority import subscription_authority
 from projects.access import (
     current_recipients,
     repository_owner_unverified,
-    github_read_references,
+    github_credential_references,
     publication_approved,
     recipient_approved,
 )
@@ -23,6 +23,7 @@ from projects.validators import normalize_fork_url
 from viberr_executor.build_plan import PACKAGE_HOSTS
 from viberr_runner.native_contract import NativeContractError, validate_fork
 from viberr_runner.factory_delivery import factory_enabled as frozen_factory_enabled
+from viberr_runner.gates import SUBSCRIPTION_BACKENDS
 from viberr_runner.policy import ExecutionPolicy, PolicyError
 from viberr_runner.native_evidence import native_evidence_contract
 from viberr_executor import (
@@ -34,7 +35,7 @@ from .settings_models import (
     ProjectRunnerSettings,
     RunnerSettings,
     RunnerSchedule,
-    TokenBudget,
+    validate_token_budget_entries,
 )
 from .validators import OVERRIDE_FIELDS
 from .factory_configuration import (
@@ -86,7 +87,8 @@ INVALID_FORK = {
 
 
 def settings_values(saved):
-    values = model_to_dict(saved)
+    values = model_to_dict(saved, exclude=["token_budgets"])
+    values["budget_conflict"] = saved.budget_conflict
     values["factory"] = factory_defaults()
     values.pop("id", None)
     values.pop("name", None)
@@ -241,10 +243,10 @@ def project_configuration(
     for stage in (
         ("implementation", "review") if factory_enabled else ("implementation",)
     ):
-        backend, _, reference = route(effective, stage)
+        backend, _, _ = route(effective, stage)
         if backend:
             capabilities.append(f"backend:{backend}")
-        if credentials.get(reference, {}).get("token_budget_id"):
+        if backend in SUBSCRIPTION_BACKENDS:
             capabilities.append(f"usage:{backend}")
     for field in ("issue_credential_id", "repository_credential_id"):
         reference = effective[field]
@@ -254,7 +256,7 @@ def project_configuration(
                 {
                     "field": field,
                     "code": "required",
-                    "message": "Select a runner GitHub token; import credentials are independent.",
+                    "message": "Select a GitHub token for this runner purpose.",
                 }
             )
         elif credential and (
@@ -543,7 +545,11 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
     if not read_only:
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
-    profiles = list(profile_settings(runner)) if runner.enabled else []
+    profiles = (
+        list(profile_settings(runner).prefetch_related("token_budgets"))
+        if runner.enabled
+        else []
+    )
     inputs = configuration_inputs() if profiles else None
     owned = active_factory_snapshot(runner) if profiles else None
     documents = []
@@ -591,7 +597,9 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
             polling.append(document["global"]["polling_interval_seconds"])
         for account in document["accounts"]:
             key = (account["backend"], account["credential_id"])
-            shared = accounts.setdefault(key, {**account, "project_ids": []})
+            shared = accounts.setdefault(
+                key, {**account, "project_ids": [], "token_budget": None}
+            )
             shared["project_ids"] = sorted(
                 set(shared["project_ids"] + account["project_ids"])
             )
@@ -608,7 +616,7 @@ def shared_configuration(runner, *, for_reports=False, read_only=False):
     }
     result["revision"] = configuration_revision(result)
     if for_reports and inputs is not None:
-        available, _, _, overrides, _, _ = inputs
+        available, _, overrides, _, _ = inputs
         references = {
             reference
             for profile in profiles
@@ -645,14 +653,14 @@ def configuration_for_settings(saved, *, read_only=False):
         return _configuration_document(saved)
 
 
-def account_configuration(backend, reference, credentials, budgets, verified):
+def account_configuration(backend, reference, credentials, policy, conflict, verified):
     credential = credentials.get(reference, {})
     return {
         "backend": backend,
         "credential_id": reference,
         "project_ids": [],
-        "token_budget": budgets.get(credential.get("token_budget_id")),
-        "budget_conflict": credential.get("budget_conflict", False),
+        "token_budget": policy if backend in SUBSCRIPTION_BACKENDS else None,
+        "budget_conflict": conflict and backend in SUBSCRIPTION_BACKENDS,
         "subscription_verified": reference in verified
         and credential.get("provider") == backend,
     }
@@ -667,8 +675,6 @@ def configuration_inputs():
         "updated_at",
         "revoked_at",
         "secret_version",
-        "token_budget_id",
-        "budget_conflict",
     )
     credentials = {
         row["id"]: {
@@ -682,29 +688,14 @@ def configuration_inputs():
     for reference, disconnected_at in disconnected.items():
         # The live runner must fence a reversible disconnect like a revocation.
         credentials[reference]["revoked_at"] = disconnected_at
-    budget_ids = {
-        row["token_budget_id"] for row in credentials.values() if row["token_budget_id"]
-    }
-    budgets = {
-        row["id"]: row
-        for row in TokenBudget.objects.filter(pk__in=budget_ids).values(
-            "id",
-            "name",
-            "weekly_remaining_percent",
-            "five_hour_remaining_percent",
-            "drain_at_hours",
-            "drain_remaining_percent",
-        )
-    }
     overrides = dict(
         ProjectRunnerSettings.objects.values_list("project_id", "overrides")
     )
     return (
         credentials,
         verified,
-        budgets,
         overrides,
-        github_read_references(),
+        github_credential_references(),
         list(Project.objects.order_by("pk")),
     )
 
@@ -763,7 +754,21 @@ def _configuration_document(
     owned_factory=None,
 ):
     defaults = settings_values(saved)
-    credentials, verified, budgets, overrides, read_references, all_projects = (
+    try:
+        policy = validate_token_budget_entries(
+            saved.token_budgets.all() if saved.pk else ()
+        )
+    except ValidationError:
+        policy = None
+        defaults["budget_conflict"] = True
+    if policy is not None:
+        for window in policy.values():
+            stages = []
+            for stage in window["drains"]:
+                if not stages or stage[1] != stages[-1][1]:
+                    stages.append(stage)
+            window["drains"] = stages
+    credentials, verified, overrides, read_references, all_projects = (
         inputs if inputs is not None else configuration_inputs()
     )
     identity = saved.identity if runner is None else runner
@@ -832,7 +837,9 @@ def _configuration_document(
                 key = (backend, reference)
                 account = accounts.setdefault(
                     key,
-                    account_configuration(*key, credentials, budgets, verified),
+                    account_configuration(
+                        *key, credentials, policy, defaults["budget_conflict"], verified
+                    ),
                 )
                 if project["project_id"] not in account["project_ids"]:
                     account["project_ids"].append(project["project_id"])
@@ -870,11 +877,7 @@ def _configuration_document(
         "projects": projects,
         "accounts": list(accounts.values()),
         "credentials": [
-            {
-                key: value
-                for key, value in credentials[reference].items()
-                if key not in {"token_budget_id", "budget_conflict"}
-            }
+            credentials[reference]
             for reference in sorted(selected - {None})
             if reference in credentials
         ],
@@ -920,7 +923,7 @@ def apply_project_access(
     profile_id,
     identity_id,
     credentials,
-    read_references,
+    github_references,
     verified,
 ):
     choice = {
@@ -930,7 +933,7 @@ def apply_project_access(
             identity_id,
             configuration["effective"],
             credentials,
-            read_references,
+            github_references,
             verified,
         ),
     }
@@ -956,7 +959,7 @@ def apply_project_access(
             "Confirm the current runner, account and source access for this project."
         )
     elif publish and not writing["native"]:
-        reason = "Confirm the separate GitHub publication connection and destination."
+        reason = "Confirm the GitHub publication connection and destination."
     if processing and route_approved["implementation"] and not publish:
         configuration["errors"] = private_fix_errors(configuration)
         configuration["required_capabilities"] = [

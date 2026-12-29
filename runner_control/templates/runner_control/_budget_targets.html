@@ -1,0 +1,8 @@
+{% if budget_status_note %}<p class="field-hint">{{ budget_status_note }}</p>{% endif %}
+{% for target in window_targets %}
+  <p class="field-hint">
+    <span>{{ target.label }} {% if target.active %}drain active{% else %}reserve{% endif %} · {{ target.remaining }}% remaining · {{ target.target }}% target{% if target.blocked %} · Waiting at or below target{% endif %}</span>
+    {% if target.refill %}<span class="cell-note">Allowance increased. Usual reserve applies.</span>{% endif %}
+    <span class="cell-note">{% if target.reset %}Reset{% else %}Next change{% endif %} <time datetime="{{ target.next_change|date:'c' }}">{{ target.next_change|date:"M j, H:i T" }}</time> · {{ target.next_target }}% {% if target.reset %}reserve with a fresh reading{% else %}target{% endif %}</span>
+  </p>
+{% endfor %}

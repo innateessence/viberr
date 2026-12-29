@@ -65,27 +65,17 @@ class OperationsBrowserTests(unittest.TestCase):
                 self.page.get_by_role(
                     "link", name="Manage Migrated Claude subscription"
                 ).click()
-                expect(self.page.get_by_role("alert")).to_contain_text(
-                    "Processing is on hold"
-                )
                 expect(
-                    self.page.get_by_label("Token budget", exact=True)
-                ).to_have_value("choose-budget")
-                self.assertTrue(
-                    self.page.locator("body").evaluate(
-                        "body => body.scrollWidth <= innerWidth"
-                    )
-                )
-                self.screenshot(f"connection-budget-{device}.png")
+                    self.page.get_by_role("heading", name="Subscription budget")
+                ).to_have_count(0)
+                self.screenshot(f"connection-{device}.png")
                 self.visit("/token-budgets/")
                 active = self.page.get_by_role("row").filter(
                     has_text="Use full weekly allowance"
                 )
-                off = self.page.get_by_role("row").filter(has_text="Preserve allowance")
-                expect(active).to_contain_text("24h before reset · 0% target")
-                expect(off.get_by_role("cell", name="Off", exact=True)).to_be_visible()
+                expect(active).to_contain_text("12h before reset · 0% target")
                 expect(
-                    self.page.get_by_role("link", name="Team Codex", exact=True)
+                    active.get_by_role("link", name="Subscription example")
                 ).to_be_visible()
                 self.assertTrue(
                     self.page.locator(".table-scroll").evaluate(
@@ -94,28 +84,69 @@ class OperationsBrowserTests(unittest.TestCase):
                 )
                 self.screenshot(f"token-budgets-{device}.png")
                 active.get_by_role("link", name="Use full weekly allowance").click()
-                expect(self.page.get_by_label("Drain tokens at")).to_have_value("24")
-                expect(self.page.get_by_label("Drain target (%)")).to_have_value("0")
-                expect(
-                    self.page.get_by_role("group", name="Weekly drain")
-                ).to_be_visible()
+                expect(self.page.get_by_label("Hours before reset")).to_have_value("12")
+                expect(self.page.get_by_label("Minutes before reset")).to_have_value(
+                    "0"
+                )
+                expect(self.page.get_by_label("Minimum remaining (%)")).to_have_value(
+                    "0"
+                )
                 self.screenshot(f"token-budget-edit-{device}.png")
-                self.page.get_by_label("Drain target (%)").fill("41")
+                self.page.get_by_label("Minimum remaining (%)").fill("41")
                 self.page.get_by_role("button", name="Save token budget").click()
                 expect(
                     self.page.get_by_text(
-                        "Enter a target at or below the weekly reserve."
+                        "Weekly drain targets must stay at or below", exact=False
                     )
                 ).to_be_visible()
                 self.screenshot(f"token-budget-error-{device}.png")
                 self.visit("/coding-runners/")
-                self.page.get_by_role("link", name="Subscription example").click()
+                self.page.get_by_role(
+                    "link", name="Subscription example", exact=True
+                ).click()
                 expect(self.page.get_by_label("Tasks per turn")).to_have_value("6")
-                expect(self.page.locator("#id_runner-identity")).to_have_count(0)
-                expect(self.page.locator("#id_runner-token_budget")).to_have_count(0)
                 expect(
                     self.page.locator("#id_runner-schedule option:checked")
                 ).to_have_text("Weekday mornings")
+                weekly = self.page.get_by_role(
+                    "list", name="Weekly targets in time order"
+                )
+                expect(weekly.get_by_role("listitem")).to_have_text(
+                    [
+                        "Earlier than 24h before reset · 40% reserve",
+                        "From 24h before reset · 10% target",
+                        "From 12h before reset · 0% target",
+                        "After reset with a fresh reading · 40% reserve",
+                    ]
+                )
+                five_hour = self.page.get_by_role(
+                    "list", name="Five-hour targets in time order"
+                )
+                expect(five_hour).to_contain_text("From 30m before reset · 5% target")
+                drain = self.page.get_by_label(
+                    "Use expiring five-hour allowance", exact=False
+                )
+                drain.uncheck()
+                expect(five_hour).to_have_text("Usual reserve · 25% remaining")
+                drain.check()
+                self.assertTrue(
+                    self.page.locator("body").evaluate(
+                        "body => body.scrollWidth <= innerWidth"
+                    )
+                )
+                self.screenshot(f"runner-budgets-{device}.png")
+                self.visit("/coding-runners/")
+                self.page.get_by_role(
+                    "link", name="Resolve token budget conflict"
+                ).click()
+                expect(self.page.get_by_role("alert")).to_contain_text(
+                    "Subscription work is on hold."
+                )
+                expect(
+                    self.page.get_by_label(
+                        "Resolve this budget conflict using these assignments"
+                    )
+                ).not_to_be_checked()
 
     def test_code_runner_priority_persists_and_restores_keyboard_focus(self):
         self.visit("/coding-runners/")

@@ -106,6 +106,22 @@ class PrivateFilingClaimTests(FilingFixture, TestCase):
         self.assertFalse(self.run.evidence.filter(kind=ISSUE_FILING_DISPATCH).exists())
 
 
+class SharedConnectionIssueFilingTests(FilingFixture, TestCase):
+    def prepare_analysis_claim(self):
+        APISettings.objects.create(github_credential=self.repository)
+        self.settings.issue_credential = self.repository
+        self.settings.save(update_fields=["issue_credential"])
+        approve_test_project(self.project, self.settings, file_issues=True)
+
+    def test_filing_can_use_an_explicitly_shared_connection(self):
+        self.complete()
+        prepared = self.filing().json()
+        self.assertEqual(prepared["status"], "ready")
+        self.assertEqual(prepared["token"], "analysis-publication-test-secret")
+        dispatched = self.filing("dispatch", digest=prepared["digest"], actor_id=155)
+        self.assertEqual(dispatched.json()["status"], "send")
+
+
 class IssueFilingAPITests(FilingFixture, TestCase):
     def prepare_analysis_claim(self):
         approve_test_project(self.project, self.settings, file_issues=True)
@@ -346,7 +362,7 @@ class IssueFilingAPITests(FilingFixture, TestCase):
             self.run.evidence.filter(kind=ISSUE_FILING_DISPATCH).count(), 1
         )
 
-    def test_current_credential_must_not_become_an_import_credential(self):
+    def test_selecting_publisher_for_import_requires_fresh_approval(self):
         self.complete()
         APISettings.objects.create(github_credential=self.repository)
         self.assert_done(self.filing(), "unavailable")
@@ -393,7 +409,9 @@ class IssueFilingAPITests(FilingFixture, TestCase):
         )
         self.assert_done(self.filing(), "unavailable")
 
-    def test_issue_read_default_for_another_runner_cannot_publish(self):
+    def test_selecting_publisher_as_another_runners_reader_requires_fresh_approval(
+        self,
+    ):
         self.complete()
         other = RunnerIdentity.objects.create(
             name="Other runner", token_digest=token_digest("other-runner-test-token")

@@ -14,7 +14,11 @@ Supported credential selections are:
 
 GitHub discovery uses the import connection in **Settings**. Source reads use the
 selected Code Runner's **GitHub read credential** or its project runner override.
-The project's **Reserved GitHub credential** reserves a connection from publication.
+Publication uses the Code Runner's **Repository credential**. A saved GitHub
+connection can serve all three roles across profiles and projects. Approvals for
+source recipients and each GitHub write belong to the individual project. The
+project's **Reserved GitHub credential** blocks use of that connection for
+publication across all projects.
 See [GitHub permissions](connections.md#github).
 
 GitLab, SSH keys, model API keys and uploaded subscription-session JSON are not
@@ -90,11 +94,12 @@ Reconciliation uses
 `scope: "reconciliation"` and permits only registered owned native work with an
 issue or repository read purpose. Reconciliation retains the original selected
 credential reference. The trusted runner can read back an original registered
-delivery with a rotated version of that reference when its project, source,
-fork, runner assignment and publication authorization remain pinned. The
-rotated material must stay separate from discovery and source credentials. Actual
-withdrawal of an approval or write permission fences the rotated material even
-if permission is restored. New dispatch always needs the current approval.
+delivery with a rotated version of that reference when its project, selections,
+destination, runner assignment and publication authorization remain pinned.
+When one connection served both source reads and publication, its rotated
+version can support either read-only reconciliation purpose. Actual withdrawal
+of an approval or write permission fences the rotated material even if
+permission is restored. New dispatch always needs the current approval.
 Reconciliation requires the original verified upstream owner and holds while
 GitHub discovery verifies a repository transfer.
 Selection changes, revocation, stale claims and foreign ownership fail closed.
@@ -122,8 +127,8 @@ selected runner issue-read credential to fetch the pinned pull request from
 GitHub. Review code and the runner receive the verified source bundle through
 the review source endpoint. A review has no public `issue` or `repository`
 secret grant, including during reconciliation. On a review-only project, the
-GitHub preflight endpoint grants neither credential. PR discovery still uses
-the independent import credential.
+GitHub preflight endpoint grants neither credential. PR discovery uses the
+connection selected in Settings.
 
 For projects that opt in to [GitHub review feedback](runner-settings.md#optional-github-review-feedback),
 the trusted runner obtains the pinned repository publication token through the

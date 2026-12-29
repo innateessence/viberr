@@ -16,8 +16,8 @@ Issue assessments, fixes, incoming PR reviews and project analysis share the sam
 queue and active task slot. The app builds Dashboard and Projects from saved
 discovery, queue and run records. Private PR reviews and analysis use pinned,
 read-only source. The trusted runner handles eligible GitHub posts when the
-project authorizes them, using publication credentials selected separately from
-discovery and source reads.
+project authorizes them. It uses the credential selected for publication, which
+can also be selected for discovery and source reads.
 [Runner credential boundary](runner-credentials.md).
 
 Project discovery follows monitoring and workflow switches. A claim additionally
@@ -33,7 +33,7 @@ Factory fixes need both the fixes route and an approved review route. Intake,
 specification and build use the fixes connection. Reviewers and the decision
 role use the review connection in fresh read-only sessions. The runner checks
 schedule, worker qualification and allowance for all accounts the item needs.
-An eligible subscription in weekly drain takes precedence for that item.
+An eligible subscription in either window’s drain takes precedence for that item.
 PostgreSQL commits the claim and ordinary or drain turn together. A new claim
 pins the profile, connection versions, role models and GitHub read purpose
 across reordering and restart. Pending or uncertain authentication holds the
@@ -52,9 +52,9 @@ The queue combines validated inferred prerequisites with explicit directives and
 uses verified merge records to decide readiness. Candidate selection, locked fix
 claims and source refresh all check readiness before implementation.
 
-GitHub publication requires a separate approved credential and explicit
-permission for the particular write. Read-only reconciliation retains the
-original registered effect and author.
+GitHub publication requires an approved credential for that purpose and
+explicit project permission for the particular write. Read-only reconciliation
+retains the original registered effect and author.
 When trusted GitHub source reads or delivered PR observation verify a transfer
 of the same upstream repository, the app clears approvals and rejects source
 and grants tied to the previous owner. A partial read leaves the owner
@@ -137,20 +137,21 @@ The execution lease blocks account changes during work and keeps the selected
 provider CLI's challenge and staged login private until authority is confirmed.
 Known authentication files persist in private per-provider/per-credential
 directories. The app approves one connection for each verified subscription
-before a browser login can commit. It stores the private account fingerprint
-and the connection's optional budget policy. The runner keeps weekly drain
-history per verified subscription in its journal. Tasks receive only a
+before a browser login can commit. It stores the private account fingerprint.
+The runner keeps refill history for each window of each verified subscription
+in its journal. Tasks receive only a
 selected ephemeral login copy. Subscription renewal is retained only after
 confirmed task termination. OpenCode's external Ollama endpoint/model is explicit
 configuration; redirects, metadata targets, arbitrary hosts and model-management
 requests are denied.
 
-Each verified subscription owns its usage and weekly refill history. A reusable
-budget supplies thresholds to each connection. The runner checks the accounts
+Each verified subscription owns its usage and refill history. A profile’s
+reusable reserve and drain assignments supply thresholds for those readings.
+The runner checks the accounts
 needed by the selected workflow before a claim, authentication probe or prompt.
 Its private journal retains the subscription binding and refill history across
 restarts. Dashboard and Activity read saved reports with local connection
-references and allowance windows.
+references, profile revisions and allowance windows.
 
 The claim transaction freezes the selected profile name, candidate position and
 turn information before it advances the cursor. The saved configuration pins

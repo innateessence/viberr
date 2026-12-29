@@ -306,47 +306,55 @@ async def check_configuration(page, name, folder, *, disposable):
     await page.get_by_role("link", name="Add token budget", exact=True).click()
     budget_name = "Weekly reserve " + name + " " + uuid4().hex[:8]
     await page.locator("#id_name").fill(budget_name)
-    await page.locator("#id_weekly_remaining_percent").fill("40")
-    await page.locator("#id_five_hour_remaining_percent").fill("0")
-    await expect(page.get_by_role("group", name="Weekly drain")).to_be_visible()
-    await expect(page.get_by_label("Drain tokens at")).to_have_value("24")
-    await expect(page.get_by_label("Drain target (%)")).to_have_value("5")
+    await page.get_by_label("Window", exact=True).select_option("weekly")
+    kind = page.get_by_label("Kind", exact=True)
+    await kind.select_option("drain")
+    await page.get_by_label("Minutes before reset").fill("60")
+    await kind.select_option("reserve")
+    await expect(page.get_by_label("Minutes before reset")).to_be_disabled()
+    await page.get_by_label("Minimum remaining (%)").fill("40")
     await screenshot("token-budget-edit")
     if not disposable:
         return captures
 
-    await page.get_by_label("Drain target (%)").fill("0")
     await page.get_by_role("button", name="Save token budget", exact=True).click()
     await page.get_by_role("status").filter(has_text="Token budget saved.").wait_for()
-    await page.goto(BASE + "/credentials/", wait_until="networkidle")
-    await page.get_by_role("link", name=f"Manage {account_name}").click()
-    await page.get_by_label("Token budget", exact=True).select_option(label=budget_name)
-    await page.get_by_role("button", name="Save budget selection").click()
-    await expect(page.get_by_text("Subscription token budget saved.")).to_be_visible()
-    await screenshot("subscription-budget")
-    await page.get_by_role("link", name="Edit selected budget").click()
-    await expect(page.get_by_label("Drain target (%)")).to_have_value("0")
-    await expect(
-        page.get_by_role("link", name=account_name, exact=True)
-    ).to_be_visible()
+    await page.goto(BASE + "/token-budgets/add/", wait_until="networkidle")
+    drain_name = "Final weekly stage " + name + " " + uuid4().hex[:8]
+    await page.locator("#id_name").fill(drain_name)
+    await page.get_by_label("Kind", exact=True).select_option("drain")
+    await page.get_by_label("Hours before reset").fill("12")
+    await page.get_by_label("Minutes before reset").fill("30")
+    await page.get_by_label("Minimum remaining (%)").fill("5")
+    await page.get_by_role("button", name="Save token budget", exact=True).click()
+    await page.get_by_role("status").filter(has_text="Token budget saved.").wait_for()
 
-    await page.goto(BASE + "/coding-runners/1/", wait_until="networkidle")
-    await expect(page.locator("#id_runner-token_budget")).to_have_count(0)
+    await page.goto(BASE + "/coding-runners/1/#token-budgets", wait_until="networkidle")
+    reserve = page.get_by_label("Weekly reserve", exact=True)
+    await reserve.select_option(label=budget_name + " · 40%")
+    for previous in await page.get_by_label("Final weekly stage", exact=False).all():
+        await previous.uncheck()
+    await page.get_by_label(drain_name, exact=False).check()
+    preview = page.get_by_role("list", name="Weekly targets in time order")
+    await expect(preview).to_contain_text("From 12h 30m before reset · 5% target")
     await page.get_by_role(
         "button", name="Save code runner settings", exact=True
     ).click()
     await page.get_by_role("status").filter(
         has_text="Code runner settings saved."
     ).wait_for()
+    await expect(preview).to_contain_text("From 12h 30m before reset · 5% target")
+    await screenshot("runner-budgets")
     await check_task_models(page)
 
     await page.goto(BASE + "/token-budgets/", wait_until="networkidle")
-    row = page.get_by_role("row").filter(has_text=budget_name)
-    await expect(row.get_by_role("link", name=account_name, exact=True)).to_be_visible()
-    await expect(row).to_contain_text("24h before reset · 0% target")
+    row = page.get_by_role("row").filter(has_text=drain_name)
+    await expect(row.get_by_role("link", name=drain_name, exact=True)).to_be_visible()
+    await expect(row).to_contain_text("12h 30m before reset · 5% target")
     await screenshot("token-budgets")
     await check_schedule_ranges(page, name)
     captures.extend(await capture_diagnostics(page, name, folder))
+    captures.extend(await capture_shared_github_connection(page, name, folder))
     captures.extend(await capture_automatic_checks(page, name, folder))
     captures.extend(await capture_build_outputs(page, name, folder))
     captures.extend(await capture_documentation_approval(page, name, folder))
@@ -354,6 +362,76 @@ async def check_configuration(page, name, folder, *, disposable):
     captures.extend(await capture_queue_readiness(page, name, folder))
     captures.extend(await capture_visual_review(page, name, folder))
     captures.extend(await capture_retained_history(page, name, folder))
+    return captures
+
+
+async def capture_shared_github_connection(page, name, folder):
+    connection = "Shared GitHub connection"
+    captures = []
+
+    async def screenshot(label, element):
+        path = folder / f"github-connection-{label}-{name}.png"
+        await element.screenshot(path=str(path))
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
+    await page.goto(BASE + "/credentials/", wait_until="networkidle")
+    await page.get_by_role("link", name=f"Manage {connection}").click()
+    usage = page.get_by_role("region", name="Used by", exact=True)
+    discovery = usage.get_by_role("link", name="Settings · GitHub discovery")
+    runner = usage.get_by_role(
+        "link", name="Shared GitHub profile · source read and publication"
+    )
+    await expect(discovery).to_be_visible()
+    await expect(runner).to_be_visible()
+    await screenshot("use", page.locator(".connection-layout"))
+    await discovery.click()
+    discovery_choice = page.get_by_label("GitHub API credential", exact=True)
+    await expect(discovery_choice.locator("option:checked")).to_have_text(connection)
+    await page.go_back(wait_until="networkidle")
+    await runner.click()
+    github_access = page.get_by_role("group", name="Instructions and GitHub access")
+    for label in ("GitHub read credential", "Repository credential"):
+        selected = github_access.get_by_label(label, exact=True)
+        await expect(selected.locator("option:checked")).to_have_text(connection)
+    await screenshot("runner", github_access)
+
+    await page.goto(
+        BASE + "/projects/?search=Connection+reuse", wait_until="networkidle"
+    )
+    project = f"Connection reuse {name}"
+    other = (
+        "Connection reuse mobile" if name == "desktop" else "Connection reuse desktop"
+    )
+    row = page.get_by_role("row").filter(has_text=project)
+    other_row = page.get_by_role("row").filter(has_text=other)
+    await row.get_by_role("link", name=project, exact=True).click()
+    mode = page.get_by_label("Project mode", exact=True)
+    write = page.get_by_label("Post reviews on GitHub", exact=True)
+    await expect(mode).to_have_value("private")
+    await expect(write).not_to_be_checked()
+    await mode.select_option("contribute")
+    await write.check()
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    review = page.get_by_role("region", name="Review project access", exact=True)
+    await expect(review.locator("dd").filter(has_text=connection)).to_have_count(3)
+    await expect(review).to_contain_text("Also selected for discovery or source reads")
+    await expect(review.get_by_role("listitem")).to_have_text(
+        ["Post reviews on GitHub"]
+    )
+    await expect(review).not_to_contain_text("shared-github-browser-fixture-secret")
+    await screenshot("review", review)
+    await review.get_by_role("button", name="Confirm project access").click()
+    await expect(row).to_contain_text("Contribute")
+    await expect(row).to_contain_text("GitHub reviews paused")
+    await expect(other_row).to_contain_text("Private PR reviews")
+
+    await row.get_by_role("link", name=project, exact=True).click()
+    await expect(write).to_be_checked()
+    await mode.select_option("private")
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    await expect(row).to_contain_text("Private PR reviews")
     return captures
 
 
@@ -1106,7 +1184,9 @@ async def capture_diagnostics(page, name, folder):
         for message in (
             "Weekly-only coverage confirmed.",
             "A 5-hour reading or Codex confirmation of weekly-only coverage is required.",
-            "Weekly-only coverage requires a 0% 5-hour reserve.",
+            "Weekly-only coverage requires a 0% 5-hour reserve and no 5-hour drains.",
+            "Weekly drain active · 10% remaining · 10% target · Waiting at or below target",
+            "Five-hour drain active · 20% remaining · 5% target",
         ):
             await expect(region.get_by_text(message, exact=True)).to_be_visible()
         assert await region.evaluate(
@@ -1153,6 +1233,10 @@ async def capture_diagnostics(page, name, folder):
                 assert worker["x"] > scheduler["x"] and worker["y"] < scheduler["y"]
             await capture_subscription_details(
                 "Schedule and processing diagnostics", "subscription-windows"
+            )
+        else:
+            await capture_subscription_details(
+                "Token budgets", "activity-budget-targets"
             )
         assert await page.evaluate(
             "document.documentElement.scrollWidth <= window.innerWidth"

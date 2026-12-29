@@ -2,7 +2,7 @@ from .test_support import (
     claim_hints,
     approve_test_project,
     provision_controller,
-    verify_fixture_subscription,
+    set_test_token_budgets,
 )
 from unittest.mock import patch
 import uuid
@@ -58,6 +58,18 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         )
         self.project.runner_approvals = {}
         approve_test_project(self.project, self.profile, publish_prs=True)
+
+    def another_profile(self):
+        return RunnerSettings.objects.create(
+            name="Another runner using the same account",
+            identity=self.runner,
+            enabled=True,
+            implementation_backend="codex",
+            implementation_model=self.profile.implementation_model,
+            implementation_credential=self.backend,
+            issue_credential=self.source_read,
+            repository_credential=self.github,
+        )
 
     def claim(self, hints=None):
         return self.client.post(
@@ -119,38 +131,85 @@ class RunnerConfigurationAPITests(ConfiguredProjectTestCase):
         response = self.claim()
         self.assertEqual(response.json()["item"]["id"], item.pk)
 
-    def test_conflicting_subscription_holds_only_its_own_projects(self):
-        Credential.objects.filter(pk=self.backend.pk).update(budget_conflict=True)
-        waiting = enqueue_item(project=self.project, title="Resolve this budget first")
-        other = Credential.objects.create(
-            name="Independent subscription",
-            provider="codex",
-            kind="login",
-            encrypted_payload="fixture-reference",
+    def test_migrated_conflict_holds_only_subscription_work_on_the_affected_runner(
+        self,
+    ):
+        RunnerSettings.objects.filter(pk=self.profile.pk).update(
+            budget_conflict=True,
+            budget_conflict_details=[
+                {
+                    "connection_id": self.backend.pk,
+                    "limits": None,
+                    "prior_conflict": True,
+                }
+            ],
         )
-        verify_fixture_subscription(other)
+        waiting = enqueue_item(project=self.project, title="Resolve this budget first")
+        other = self.another_profile()
         unrelated = Project.objects.create(
             name="Independent", repository_url="https://github.com/example/independent"
         )
-        ProjectRunnerSettings.objects.create(
-            project=unrelated,
-            overrides={
-                "implementation_credential_id": {"mode": "replace", "value": other.pk}
-            },
-        )
-        approve_test_project(unrelated, self.profile, publish_prs=True)
+        approve_test_project(unrelated, other, publish_prs=True)
         ready = enqueue_item(project=unrelated, title="Ready with independent account")
-        document = configuration_document()
+        document = shared_configuration(self.runner)
+        self.assertNotContains(
+            self.client.get(reverse("runner_configuration")), "prior_conflict"
+        )
         annotated = {
-            account["credential_id"]: account for account in document["accounts"]
+            profile["runner_configuration_id"]: profile["accounts"][0]
+            for profile in document["profiles"]
         }
-        self.assertTrue(annotated[self.backend.pk]["budget_conflict"])
+        self.assertTrue(annotated[self.profile.pk]["budget_conflict"])
         self.assertFalse(annotated[other.pk]["budget_conflict"])
         response = self.claim()
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["item"]["id"], ready.pk)
         waiting.refresh_from_db()
         self.assertEqual(waiting.status, QueueItem.Status.QUEUED)
+
+    def test_shared_account_has_separate_policies_bound_to_their_profiles(self):
+        set_test_token_budgets(
+            self.profile,
+            drains=[("weekly", 360, 5), ("weekly", 1440, 10), ("weekly", 720, 10)],
+        )
+        other = self.another_profile()
+        other_project = Project.objects.create(
+            name="Other project", repository_url="https://github.com/example/another"
+        )
+        approve_test_project(other_project, other, publish_prs=True)
+        set_test_token_budgets(
+            other, weekly=None, five_hour=25, drains=[("five_hour", 50, 3)]
+        )
+        document = shared_configuration(self.runner)
+        policies = {
+            profile["runner_configuration_id"]: profile["accounts"][0]["token_budget"]
+            for profile in document["profiles"]
+        }
+        self.assertEqual(
+            policies,
+            {
+                self.profile.pk: {
+                    "weekly": {"reserve": 40, "drains": [[1440, 10], [360, 5]]},
+                    "five_hour": {"reserve": None, "drains": []},
+                },
+                other.pk: {
+                    "weekly": {"reserve": None, "drains": []},
+                    "five_hour": {"reserve": 25, "drains": [[50, 3]]},
+                },
+            },
+        )
+        set_test_token_budgets(self.profile, weekly=25)
+        after = shared_configuration(self.runner)
+        revisions = {
+            profile["runner_configuration_id"]: profile["revision"]
+            for profile in document["profiles"]
+        }
+        updated = {
+            profile["runner_configuration_id"]: profile["revision"]
+            for profile in after["profiles"]
+        }
+        self.assertNotEqual(revisions[self.profile.pk], updated[self.profile.pk])
+        self.assertEqual(revisions[other.pk], updated[other.pk])
 
     def configure_fork_redaction(self, slug):
         self.github.set_secret("selected-github-token-for-fork-redaction")
