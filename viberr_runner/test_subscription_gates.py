@@ -1,4 +1,5 @@
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest import TestCase
 
 from .controller import Controller
 from .gates import (
+    CodexWeeklyOnly,
     MAX_GATE_REPORT_BYTES,
     GateEvaluator,
     SubscriptionBinding,
@@ -86,6 +88,140 @@ class SubscriptionGateTests(TestCase):
 
     def sample(self, adapter, weekly, reset, five=70):
         adapter.reading = UsageReading(True, self.allowance(reset, weekly, five))
+
+    def weekly_sample(self, adapter, weekly, reset):
+        adapter.reading = UsageReading(
+            True,
+            (UsageWindow("weekly", weekly, self.now, reset),),
+            CodexWeeklyOnly(adapter.key, self.now),
+        )
+
+    def test_confirmed_weekly_only_retains_reserve_drain_refill_and_reset(self):
+        account, usage = self.subscription()
+        account["token_budget"]["five_hour_remaining_percent"] = 0
+        reset = self.now + timedelta(hours=25)
+        self.weekly_sample(usage, 40, reset)
+        usual = self.evaluate(selected_accounts=[account])
+        self.assertEqual(usual.reasons, ("usage_reserve",))
+        self.assertFalse(usual.readings[0]["weekly_drain"]["active"])
+
+        self.now += timedelta(hours=1)
+        self.weekly_sample(usage, 35, reset)
+        draining = self.evaluate(selected_accounts=[account])
+        self.assertTrue(draining.allowed)
+        [reading] = draining.report_data()["readings"]
+        self.assertEqual(reading["window_capability"], "weekly_only")
+        self.assertEqual([row["window_id"] for row in reading["windows"]], ["weekly"])
+        self.assertTrue(reading["weekly_drain"]["active"])
+        self.assertNotIn(usage.key, repr(draining.report_data()))
+
+        self.now += timedelta(seconds=1)
+        account["token_budget"]["five_hour_remaining_percent"] = 10
+        self.weekly_sample(usage, 100, reset)
+        conflict = self.evaluate()
+        self.assertEqual(conflict.reasons, ("usage_reserve",))
+        self.assertEqual(conflict.readings[0]["status"], "conflict")
+        self.assertNotIn("weekly_drain", conflict.readings[0])
+
+        self.now += timedelta(seconds=1)
+        account["token_budget"]["five_hour_remaining_percent"] = 0
+        self.weekly_sample(usage, 35, reset)
+        self.state = self.journal.load()
+        refill = self.evaluate()
+        self.assertEqual(refill.reasons, ("usage_reserve",))
+        self.assertEqual(
+            refill.readings[0]["weekly_drain"]["suppressed_until"], reset.isoformat()
+        )
+
+        self.now = reset
+        self.assertEqual(self.evaluate().reasons, ("usage_stale",))
+        self.weekly_sample(usage, 41, reset + timedelta(days=7))
+        replenished = self.evaluate()
+        self.assertTrue(replenished.allowed)
+        self.assertFalse(replenished.readings[0]["weekly_drain"]["active"])
+        self.assertNotIn("suppressed_until", replenished.readings[0]["weekly_drain"])
+
+        self.now += timedelta(days=6)
+        self.weekly_sample(usage, 5, reset + timedelta(days=7))
+        target = self.evaluate()
+        self.assertEqual(target.reasons, ("usage_reserve",))
+        self.assertTrue(target.readings[0]["weekly_drain"]["active"])
+
+    def test_confirmed_weekly_only_refuses_incompatible_reserve_and_evidence(self):
+        account, usage = self.subscription(hours=0)
+        reset = self.now + timedelta(days=1)
+        self.weekly_sample(usage, 80, reset)
+        conflict = self.evaluate()
+        self.assertFalse(conflict.allowed)
+        self.assertFalse(conflict.accounts)
+        self.assertEqual(conflict.reasons, ("usage_reserve",))
+        self.assertEqual(conflict.readings[0]["status"], "conflict")
+        self.assertEqual(conflict.readings[0]["window_capability"], "weekly_only")
+        self.assertNotIn("weekly_drain", conflict.readings[0])
+
+        account["token_budget"]["five_hour_remaining_percent"] = False
+        invalid = self.evaluate()
+        self.assertEqual(invalid.reasons, ("usage_invalid",))
+        self.assertNotIn("window_capability", invalid.readings[0])
+
+        account["token_budget"]["five_hour_remaining_percent"] = 0
+        good = usage.reading
+        expired = self.now - timedelta(minutes=5)
+        wrong_account = CodexWeeklyOnly("b" * 64, self.now)
+        different_read = CodexWeeklyOnly(usage.key, self.now - timedelta(seconds=1))
+        stale_proof = CodexWeeklyOnly(usage.key, expired)
+        stale_weekly = replace(good.windows[0], observed_at=expired)
+        for reading, status in (
+            (replace(good, codex_weekly_only=wrong_account), "invalid"),
+            (replace(good, windows=self.allowance(reset, 80)), "invalid"),
+            (replace(good, codex_weekly_only=different_read), "invalid"),
+            (replace(good, codex_weekly_only=stale_proof), "stale"),
+            (replace(good, windows=(stale_weekly,)), "stale"),
+        ):
+            with self.subTest(reading=reading):
+                usage.reading = reading
+                decision = self.evaluate()
+                self.assertEqual(decision.reasons, (f"usage_{status}",))
+                self.assertNotIn("window_capability", decision.readings[0])
+
+    def test_weekly_only_capability_is_scoped_to_the_bound_account_and_live_read(self):
+        first, usage = self.subscription(aliases=(2,), hours=0)
+        alias, shared = self.subscription(2, aliases=(1,), hours=0)
+        separate, unrelated = self.subscription(3, key="e" * 64, hours=0)
+        for account in (first, alias, separate):
+            account["token_budget"]["five_hour_remaining_percent"] = 0
+        reset = self.now + timedelta(days=1)
+        self.weekly_sample(usage, 80, reset)
+        unrelated.reading = UsageReading(True, self.allowance(reset, weekly=80)[:1])
+
+        eligible = self.evaluate(
+            selected_accounts=[first, alias, separate], alternatives=True
+        )
+        self.assertTrue(eligible.allowed)
+        self.assertEqual([row["credential_id"] for row in eligible.accounts], [1, 2])
+        self.assertEqual(
+            [row["status"] for row in eligible.readings], ["ready", "ready", "missing"]
+        )
+        self.assertNotIn("window_capability", eligible.readings[2])
+        self.assertFalse(shared.calls)
+        self.gates.prepare_claim(self.state, "owned", eligible)
+        self.gates.record_claim(self.state, "owned", first)
+
+        self.now += timedelta(seconds=1)
+        usage.reading = UsageReading(True, self.allowance(reset, weekly=40)[:1])
+        missing = self.evaluate(
+            checkpoint="model", run_id="owned", selected_accounts=[first]
+        )
+        self.assertEqual(missing.reasons, ("usage_missing",))
+        self.assertNotIn("window_capability", missing.readings[0])
+
+        usage.key = unrelated.key
+        self.weekly_sample(usage, 80, reset)
+        replaced = self.evaluate(
+            checkpoint="model", run_id="owned", selected_accounts=[first]
+        )
+        self.assertEqual(replaced.reasons, ("usage_selection_changed",))
+        self.assertNotIn("window_capability", replaced.readings[0])
 
     def test_two_selected_aliases_bind_separately_and_read_shared_allowance_once(self):
         implementation, first = self.subscription(aliases=(2,))

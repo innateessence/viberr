@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+from .dynamic_build import SETUP_PROFILE_ID, profiles as dynamic_profiles
 from .integrated_profiles import profiles as installed_profiles
 
 
@@ -14,6 +15,7 @@ REQUIRED_BOUNDARY_CHECKS = {
     "direct-egress-denial",
     "descendant-termination",
     "cross-phase-reset",
+    "source-build-isolation",
     "pause-resume-deadline",
     "cancel-and-retry-reconciliation",
     "restart-reconciliation",
@@ -40,7 +42,11 @@ ROLES = (
 
 def source_access(profile_id):
     role = profile_id.removeprefix("factory-")
-    if profile_id == "browser-ui" or role in ROLES and role != "build":
+    if (
+        profile_id in {"browser-ui", SETUP_PROFILE_ID}
+        or role in ROLES
+        and role != "build"
+    ):
         return "read_only"
     return "read_write"
 
@@ -49,4 +55,5 @@ def profiles(image, requirements_digest):
     installed, validation = installed_profiles(image, requirements_digest)
     agent = next(profile for profile in installed if profile.phase == "agent")
     installed.extend(replace(agent, profile_id="factory-" + role) for role in ROLES)
+    installed.extend(dynamic_profiles(image, agent.limits))
     return installed, validation

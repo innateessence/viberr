@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from viberr_executor.build_plan import PACKAGE_HOSTS
 from viberr_executor.client import ExecutorRejected, ExecutorUnavailable
 from viberr_executor.contracts import (
     Conflict,
@@ -28,6 +29,7 @@ from viberr_executor.contracts import (
     identifier,
     sha256,
 )
+from viberr_executor.dynamic_build import SETUP_PROFILE_ID
 from viberr_executor.login_lease import LoginLease
 from viberr_executor.managed_login import (
     FILES,
@@ -94,6 +96,23 @@ def connection_manifest(binding):
     return {
         key: binding[key] for key in ("run_id", "manifest_digest") if key in binding
     }
+
+
+def setup_hosts(binding):
+    if "build_setup" not in binding:
+        return HOSTS["setup"]
+    setup = binding["build_setup"]
+    if (
+        not isinstance(setup, dict)
+        or set(setup) != {"profile_id", "hosts"}
+        or setup["profile_id"] != SETUP_PROFILE_ID
+        or not isinstance(setup["hosts"], list)
+        or not all(
+            isinstance(host, str) and host in PACKAGE_HOSTS for host in setup["hosts"]
+        )
+    ):
+        raise Rejected("Build setup egress differs from the registered profile.")
+    return set(setup["hosts"])
 
 
 def _verified_connection_manifest(record):
@@ -268,7 +287,7 @@ class CompactConnections:
                 raise Rejected("Selected subscription identity changed.")
             files = login_files(record)
         reading = read_subscription_usage(provider, files, datetime.now(UTC))
-        return {
+        result = {
             "supported": reading.supported,
             "windows": [
                 {
@@ -280,6 +299,21 @@ class CompactConnections:
                 for window in reading.windows
             ],
         }
+        capability = reading.codex_weekly_only
+        if capability is not None:
+            if (
+                provider != "codex"
+                or capability.account != account
+                or not self.status(provider, credential_id, account)["available"]
+            ):
+                raise Rejected(
+                    "Subscription capability differs from the selected account."
+                )
+            result["codex_weekly_only"] = {
+                "account": account,
+                "observed_at": stamp(capability.observed_at),
+            }
+        return result
 
     def _current_scope(self, scope, *, worker=None):
         checked_scope(scope)
@@ -608,6 +642,7 @@ class CompactConnections:
             if scope["phase"] == "validation":
                 raise Rejected("Validation has no public egress grant.")
             if scope["phase"] == "setup":
+                setup_hosts(bound)
                 path = self._path(scope["operation_id"])
                 if not path.exists():
                     deadline = datetime.fromisoformat(bound["deadline"]).timestamp()
@@ -729,7 +764,12 @@ class CompactConnections:
                 raise Rejected("Operation egress requires the active worker task.")
             selected = record["intent"]["connection"]
             provider = selected["provider"]
-            if host is not None and host not in HOSTS.get(provider, set()):
+            allowed = (
+                setup_hosts(bound)
+                if provider == "setup"
+                else HOSTS.get(provider, set())
+            )
+            if host is not None and host not in allowed:
                 raise Rejected("Destination is outside the active phase.")
             if model is not None and (
                 provider != "opencode" or model != record["intent"]["model"]
@@ -1385,7 +1425,7 @@ def main():
                 )
             except OSError:
                 pass
-        proxy.hosts, proxy.denied = set().union(*HOSTS.values()), denied
+        proxy.hosts, proxy.denied = set(PACKAGE_HOSTS).union(*HOSTS.values()), denied
         proxy.authorize = lambda token, host: manager.grant(token, host=host)
         relay = stack.enter_context(Relay(("0.0.0.0", 3130), RelayHandler))
         relay.select_connection = manager.relay

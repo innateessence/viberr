@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -10,7 +11,28 @@ import re
 import signal
 import stat
 import threading
+import time
 
+from .artifacts import source_tree, unpack
+from .automatic_evidence import (
+    MAX_REPORT_BYTES,
+    NATIVE_ARTIFACT,
+    native_output,
+    parse_report,
+    require_plan_report,
+    verify_native_png,
+)
+from .automatic_task import AUTOMATIC_EXITS
+from .build_cache import BuildCache, cache_key
+from .build_downloads import SETUP_WAIT_REASONS
+from .build_outputs import (
+    MAX_BUILD_OUTPUT_BYTES,
+    BuildOutputError,
+    build_output_evidence,
+    build_output_plan_paths,
+    parse_build_outputs,
+)
+from .build_plan import MAX_NATIVE_BYTES, NATIVE_EVIDENCE, validate_locks
 from .client import Client
 from .compact_profiles import (
     REQUIRED_BOUNDARY_CHECKS,
@@ -22,32 +44,54 @@ from .compact_profiles import (
 from .contracts import (
     Conflict,
     Manifest,
+    NotFound,
     Rejected,
+    VISUAL_REVIEW_PROFILES,
     canonical,
     digest,
     identifier,
     sha256,
+    visual_inputs_digest,
 )
 from .control_token import read_control_token
 from .dependency_gateway import DependencyGateway
+from .dynamic_build import (
+    SETUP_ARGV,
+    SETUP_PROFILE_ID,
+    VALIDATION_ARGV,
+    VALIDATION_PROFILE_ID,
+    WAITING_EXITS,
+    BuildWaiting,
+    check_context,
+    plan_hosts,
+)
 from .local_database import LocalDatabase
 from .private_review_task import (
     ROLE,
+    TRIAGE_PROVIDERS,
     private_isolation_qualified,
     private_stdin,
     private_workflow,
 )
 from .runtime import durable
 from .server import Handler
+from .slot_build_outputs import BuildOutputStore, build_output_range
 from .slot_http import SlotServer
 from .slot_network import configure
+from .slot_safety import ImageFacts
 from .slots import PreparationCancellation, SlotRuntime
-from .validation_profile import STDLIB_ARGV, STDLIB_PROFILE_ID, ValidationProfile
+from .validation_profile import (
+    STDLIB_ARGV,
+    STDLIB_PROFILE_ID,
+    ValidationProfile,
+    uses_validation_copy,
+)
 from .worker_resources import ceilings_match, worker_limits
+from .worker import NATIVE_APP_UID, NATIVE_RENDER_UID
 
 
 MAX_BROWSER = 16 * 1024 * 1024
-TASK_UIDS = (1000, 10003)
+TASK_UIDS = (1000, 10003, NATIVE_RENDER_UID, NATIVE_APP_UID)
 
 
 class CompactWorkerRuntime(SlotRuntime):
@@ -66,8 +110,11 @@ class CompactWorkerRuntime(SlotRuntime):
         self.connections = connections
         self.services = services
         self.pending_operation = ""
+        self.connection_controls = threading.Lock()
+        self.granted_operation = ""
         self.source_modes = {}
         self.validation_profile = validation_profile
+        self.image_facts = ImageFacts()
         if connections is not None:
             connections.bind(self)
         if services is not None and hasattr(services, "bind"):
@@ -76,6 +123,12 @@ class CompactWorkerRuntime(SlotRuntime):
         from .slot_builds import DependencyBuilds
 
         self.dependency_builds = DependencyBuilds(DependencyGateway(self))
+        self.build_cache = BuildCache(self.directory / "build-cache")
+        self.build_output_store = BuildOutputStore(self.directory / "build-outputs")
+        self.build_cache.prune_unsealed(self.successful_build_setup)
+        self.build_missing = {}
+        self.build_keys = set()
+        self.build_download_bytes = 0
         if self.validation_profile is not None:
             durable(
                 self.directory / "validation-profile.json",
@@ -88,10 +141,8 @@ class CompactWorkerRuntime(SlotRuntime):
         limits = worker_limits()
         if any(profile.limits != limits for profile in self.profiles.values()):
             raise Rejected("Worker profiles differ from the configured slot ceilings.")
-        value = binding(self)
+        value = binding(self, image_facts=self.image_facts)
         value["runtime"] = RUNTIME
-        if self.database is not None and hasattr(self.database, "provenance"):
-            value["local_database"] = self.database.provenance()
         return value
 
     def execution_identity(self, *, boundary=None):
@@ -133,13 +184,21 @@ class CompactWorkerRuntime(SlotRuntime):
 
             roles = qualified_roles(self, identity)
             browser = roles.pop("browser", None)
+        # Connection mediation must be able to inspect admission during slot startup.
+        with self.admission_lock:
+            active_operation_id = self.active or None
+            fence_reason = self.fenced
         return {
             "schema_version": 1,
             "protocol_version": 2,
             "qualification_version": 1,
             **identity,
             "qualified": qualified,
-            "accepting_work": qualified and not self.active and not self.fenced,
+            "accepting_work": qualified
+            and active_operation_id is None
+            and not fence_reason,
+            "active_operation_id": active_operation_id,
+            "fenced": bool(fence_reason),
             "profiles": [
                 {**profile.data(), "profile_digest": profile.digest}
                 for profile in self.profiles.values()
@@ -150,7 +209,7 @@ class CompactWorkerRuntime(SlotRuntime):
             "image_digest": profile.image,
             "qualification_digest": digest(canonical(report)) if qualified else "",
             "tool_provenance": boundary.get("local_database", {}),
-            "reason": self.fenced
+            "reason": fence_reason
             or (
                 "Compact worker boot qualified."
                 if qualified
@@ -159,9 +218,11 @@ class CompactWorkerRuntime(SlotRuntime):
         }
 
     def context(self, record):
-        document = json.loads(
-            (self.artifacts / record["manifest"]["context_digest"]).read_bytes()
-        )
+        checksum = record["manifest"]["context_digest"]
+        content = (self.artifacts / checksum).read_bytes()
+        if digest(content) != checksum:
+            raise Rejected("Worker context bytes differ from the prepared manifest.")
+        document = json.loads(content)
         if not isinstance(document, dict):
             raise Rejected("Worker context must be an object.")
         return document
@@ -197,6 +258,14 @@ class CompactWorkerRuntime(SlotRuntime):
                 ):
                     raise Rejected("Factory role differs from its registered profile.")
                 workflow = private_workflow(document, role)
+                self.check_visual_inputs(data, profile, document)
+                if workflow == "triage" and (
+                    not isinstance(document.get("adapter"), str)
+                    or document["adapter"] not in TRIAGE_PROVIDERS
+                ):
+                    raise Rejected(
+                        "Private triage requires a qualified tool-free provider."
+                    )
                 if workflow is not None:
                     try:
                         private_stdin(self.artifacts / data["source_digest"], workflow)
@@ -205,6 +274,131 @@ class CompactWorkerRuntime(SlotRuntime):
                             f"Upload the bound private {workflow} source first."
                         ) from None
             return super().prepare(data)
+
+    @staticmethod
+    def check_visual_inputs(manifest, profile, document):
+        selected = visual_inputs_digest(document)
+        expected = manifest.get("visual_inputs_digest")
+        if selected is not None and (
+            profile.phase != "agent" or profile.profile_id not in VISUAL_REVIEW_PROFILES
+        ):
+            raise Rejected(
+                "Only registered visual reviewers may receive visual evidence."
+            )
+        if expected is not None and selected != expected:
+            raise Rejected(
+                "Visual evidence references differ from the authorized job manifest."
+            )
+        if expected is None and "native_capture" in document:
+            raise Rejected(
+                "Native visual evidence requires authorized job manifest references."
+            )
+
+    def operation_metadata(self, manifest, profile):
+        if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
+            return super().operation_metadata(manifest, profile)
+        document = self.context({"manifest": manifest.data()})
+        identity = self.execution_identity()
+        plan, plan_digest = check_context(document, profile, identity["binding_digest"])
+        source = (self.artifacts / manifest.source_digest).read_bytes()
+        validate_locks(plan, unpack(source))
+        native_binding = document.get("native_binding")
+        if any(
+            entry.kind == NATIVE_EVIDENCE
+            for check in plan.checks
+            for entry in check.evidence
+        ):
+            if (
+                native_binding is None
+                or source_tree(source, len(native_binding["tree_sha"]))
+                != native_binding["tree_sha"]
+            ):
+                raise Rejected(
+                    "Native X11 validation requires the exact committed Git tree."
+                )
+        metadata = {"build_plan_digest": plan_digest, "build_hosts": plan_hosts(plan)}
+        if plan.version == 2:
+            metadata.update(build_plan_version=2, native_build_binding=native_binding)
+        if document.get("build_outputs"):
+            metadata["build_outputs_selected"] = True
+        if profile.argv == VALIDATION_ARGV:
+            self.require_build_setup(
+                document["setup_operation_id"],
+                manifest.data(),
+                plan_digest,
+                identity,
+                native_binding=native_binding,
+                allow_pending=plan.version == 2,
+            )
+        return metadata
+
+    def successful_build_setup(self, operation_id):
+        setup = self.record(operation_id)
+        original = setup.get("manifest", {})
+        result = setup.get("result", {})
+        identity = setup.get("execution_identity", {})
+        receipt = setup.get("receipt_digest", "")
+        plan_digest = setup.get("build_plan_digest", "")
+        if (
+            setup["state"] != "exited"
+            or setup.get("descendants_terminated") is not True
+            or original.get("profile_id") != SETUP_PROFILE_ID
+            or original.get("phase") != "setup"
+            or original.get("operation_id") != operation_id
+            or result.get("operation_id") != operation_id
+            or result.get("run_id") != original.get("run_id")
+            or result.get("execution_identity") != identity
+            or identity.get("instance_id") != self.instance
+            or identity.get("worker_boot") != setup.get("worker_boot")
+            or result.get("exit_code") != 0
+            or result.get("terminated") is not True
+            or result.get("timed_out") is not False
+            or result.get("canceled") is not False
+            or result.get("export_error")
+            or not re.fullmatch(r"[a-f0-9]{64}", plan_digest)
+            or result.get("dynamic_build", {}).get("plan_digest") != plan_digest
+            or not re.fullmatch(r"[a-f0-9]{64}", receipt)
+        ):
+            return None
+        expected = (
+            setup.get("verified_termination_digest")
+            if "source" in setup.get("resources_removed", ())
+            else self.receipt_digest(setup)
+        )
+        return setup if receipt == expected else None
+
+    def require_build_setup(
+        self,
+        operation_id,
+        manifest,
+        plan_digest,
+        identity,
+        *,
+        native_binding=None,
+        allow_pending=False,
+    ):
+        setup = self.record(operation_id)
+        original = setup.get("manifest", {})
+        if (
+            "source" in setup.get("resources_removed", ())
+            or setup.get("execution_identity") != identity
+            or setup.get("worker_boot") != self.boot
+            or original.get("profile_id") != SETUP_PROFILE_ID
+            or original.get("phase") != "setup"
+            or original.get("run_id") != manifest["run_id"]
+            or original.get("source_digest") != manifest["source_digest"]
+            or setup.get("build_plan_digest") != plan_digest
+            or setup.get("native_build_binding") != native_binding
+        ):
+            raise Conflict(
+                "Offline build validation requires a verified setup for the same run, source and plan."
+            )
+        if allow_pending and setup["state"] in {"prepared", "launching", "running"}:
+            return
+        if self.successful_build_setup(operation_id) is None:
+            raise Conflict(
+                "Offline build validation requires a successful sealed setup receipt."
+            )
 
     def check_stdlib_context(self, manifest, profile):
         selected = ValidationProfile.parse(self.validation_profile).for_recipe(
@@ -258,8 +452,9 @@ class CompactWorkerRuntime(SlotRuntime):
         identity = self.execution_identity()
         if profile is None or record.get("execution_identity") != identity:
             raise Conflict("Connection profile or boundary changed.")
-        context = self.context(record)
-        return {
+        build_setup = profile.argv == SETUP_ARGV
+        context = {} if build_setup else self.context(record)
+        binding = {
             "scope": {
                 "operation_id": operation_id,
                 "phase": profile.phase,
@@ -278,6 +473,12 @@ class CompactWorkerRuntime(SlotRuntime):
             "state": self.public(record)["state"],
             "descendants_terminated": record.get("descendants_terminated", False),
         }
+        if build_setup:
+            binding["build_setup"] = {
+                "profile_id": profile.profile_id,
+                "hosts": record["build_hosts"],
+            }
+        return binding
 
     def connection_termination(self, operation_id):
         with self.lock:
@@ -331,10 +532,34 @@ class CompactWorkerRuntime(SlotRuntime):
             configure([], blocked_ports="8791,8792,9001", task_uids=TASK_UIDS)
             return []
         if self.connections is None:
+            if profile.argv == SETUP_ARGV:
+                raise BuildWaiting("Runner package mediation is unavailable.")
             raise Rejected("Runner connection mediation is not configured.")
-        destinations = self.connections.network(self.pending_operation, profile)
+        try:
+            destinations = self.activate_network(self.pending_operation, profile)
+        except Rejected:
+            if profile.argv == SETUP_ARGV:
+                raise BuildWaiting(
+                    "The runner could not activate the build package grant."
+                ) from None
+            raise
         configure(destinations, blocked_ports="8791,8792,9001", task_uids=TASK_UIDS)
         return destinations
+
+    def activate_network(self, operation_id, profile):
+        record = self.record(operation_id)
+        deadline = datetime.fromisoformat(record["manifest"]["deadline"]).timestamp()
+        while True:
+            with self.lock:
+                self.wait_for_launch(record, deadline)
+            # Mediation callbacks may inspect the worker while its grant changes.
+            with self.connection_controls:
+                with self.lock:
+                    self.check_preparation(record)
+                    if self.record(operation_id).get("paused"):
+                        continue
+                self.granted_operation = operation_id
+                return self.connections.network(operation_id, profile)
 
     def start(self, operation_id):
         with self.lock:
@@ -343,6 +568,18 @@ class CompactWorkerRuntime(SlotRuntime):
                 return super().start(operation_id)
             if self.active or self.fenced:
                 raise Conflict("Worker phase is active or fenced.")
+            if (
+                record.get("build_plan_version") == 2
+                and record["manifest"]["phase"] == "validation"
+            ):
+                document = self.context(record)
+                self.require_build_setup(
+                    document["setup_operation_id"],
+                    record["manifest"],
+                    record["build_plan_digest"],
+                    self.execution_identity(),
+                    native_binding=record.get("native_build_binding"),
+                )
             if record["manifest"]["profile_id"] == "factory-" + ROLE:
                 workflow = private_workflow(self.context(record), ROLE)
                 if workflow is not None and not (
@@ -355,7 +592,9 @@ class CompactWorkerRuntime(SlotRuntime):
                         roles.get(ROLE, {}).get("qualification", {}).get("checks", {})
                     )
                     if not private_isolation_qualified(
-                        checks, analysis=workflow == "analysis"
+                        checks,
+                        analysis=workflow == "analysis",
+                        triage=workflow == "triage",
                     ):
                         raise Rejected(
                             f"Qualify private {workflow} isolation on this worker boot."
@@ -404,7 +643,8 @@ class CompactWorkerRuntime(SlotRuntime):
 
     def prepare_source(self, profile, record):
         self.source_modes = {}
-        if source_access(profile.profile_id) != "read_only":
+        read_only = source_access(profile.profile_id) == "read_only"
+        if not (read_only or uses_validation_copy(profile.argv)):
             return
         for path in [self.work, *sorted(self.work.rglob("*"))]:
             if path.is_symlink():
@@ -423,6 +663,20 @@ class CompactWorkerRuntime(SlotRuntime):
 
     def task_environment(self, operation_id, profile, environment):
         environment = dict(environment)
+        record = self.record(operation_id)
+        document = self.context(record)
+        self.check_visual_inputs(record["manifest"], profile, document)
+        if "browser_capture" in document and self.services is None:
+            raise Rejected("The registered browser evidence mount is unavailable.")
+        visual_mounts = (
+            {kind + "_capture": self.inputs / kind for kind in ("browser", "native")}
+            if profile.phase == "agent"
+            else {}
+        )
+        if any(path.exists() or path.is_symlink() for path in visual_mounts.values()):
+            raise Rejected(
+                "Visual input mounts already exist before reviewer preparation."
+            )
         if profile.profile_id.startswith("factory-"):
             role = profile.profile_id.removeprefix("factory-")
             if role not in ROLES:
@@ -434,19 +688,280 @@ class CompactWorkerRuntime(SlotRuntime):
             environment = self.connections.environment(
                 operation_id, profile, environment
             )
+        if profile.argv in {SETUP_ARGV, VALIDATION_ARGV}:
+            self.prepare_build_environment(operation_id, profile, environment)
+        if "native_capture" in document:
+            self.native_review_inputs(record, document["native_capture"])
         if self.services is not None:
-            record = self.record(operation_id)
             self.services.before_phase(
                 operation_id,
                 profile,
                 {
-                    "document": self.context(record),
+                    "document": document,
                     "environment": environment,
                     "manifest": record["manifest"],
                     "execution_identity": self.execution_identity(),
                 },
             )
+        for name, target in visual_mounts.items():
+            if name in document:
+                if (
+                    target.is_symlink()
+                    or not target.is_dir()
+                    or stat.S_IMODE(target.stat().st_mode) != 0o555
+                ):
+                    raise Rejected(
+                        "An authorized visual input could not be mounted read-only."
+                    )
+            elif target.exists() or target.is_symlink():
+                raise Rejected(
+                    "A visual input mount lacks an authorized capture reference."
+                )
         return environment
+
+    def prepare_build_environment(self, operation_id, profile, environment):
+        record = self.record(operation_id)
+        manifest = record["manifest"]
+        document = self.context(record)
+        identity = self.execution_identity()
+        plan, plan_digest = check_context(document, profile, identity["binding_digest"])
+        if plan_digest != record["build_plan_digest"]:
+            raise Rejected("The prepared build plan changed before launch.")
+        download = profile.argv == SETUP_ARGV
+        if not download:
+            self.require_build_setup(
+                document["setup_operation_id"],
+                manifest,
+                plan_digest,
+                identity,
+                native_binding=document.get("native_binding"),
+            )
+        directory = self.scratch / "verified-packages"
+        directory.mkdir(mode=0o700)
+        cancel = PreparationCancellation(
+            self.cancel, datetime.fromisoformat(manifest["deadline"]).timestamp()
+        )
+        missing, seeded = self.build_cache.seed(
+            directory, plan.packages, cancel, download=download
+        )
+        if download:
+            self.build_missing = missing
+            self.build_keys = {cache_key(package) for package in plan.packages}
+            unique_misses = {
+                package.sha256: package.size for package in missing.values()
+            }
+            self.build_download_bytes = sum(
+                size for sha, size in unique_misses.items() if sha not in seeded
+            )
+            os.chown(directory, 1000, 1000)
+        else:
+            directory.chmod(0o555)
+        path = self.inputs / "build-plan.json"
+        durable(path, canonical(document["plan"]), 0o444)
+        environment.update(
+            VIBERR_BUILD_PLAN=str(path), VIBERR_BUILD_PACKAGES=str(directory)
+        )
+
+    def observe_phase(self, operation_id, profile, record, result):
+        if profile.argv != VALIDATION_ARGV or record.get("build_plan_version") != 2:
+            return
+        source_digest = record["manifest"]["source_digest"]
+        plan_digest = record["build_plan_digest"]
+        with (self.path(operation_id) / "automatic-checks.json").open("rb") as stream:
+            content = stream.read(MAX_REPORT_BYTES + 1)
+        if len(content) > MAX_REPORT_BYTES:
+            raise Rejected("Automatic validation receipt exceeds its byte limit.")
+        report = parse_report(
+            json.loads(content), source_digest=source_digest, plan_digest=plan_digest
+        )
+        context = self.context(record)
+        plan, bound_digest = check_context(
+            context, profile, record["execution_identity"]["binding_digest"]
+        )
+        require_plan_report(report, plan)
+        if (
+            bound_digest != plan_digest
+            or result["exit_code"] != AUTOMATIC_EXITS[report["state"]]
+        ):
+            raise Rejected(
+                "Automatic validation receipt differs from the protected operation."
+            )
+        output = native_output(report)
+        if output is not None and report["state"] == "passed":
+            binding = context.get("native_binding")
+            if binding is None or binding != record.get("native_build_binding"):
+                raise Rejected(
+                    "Native render source differs from its prepared Git binding."
+                )
+            self.read_native_png(operation_id, output)
+            result["native_render_binding"] = binding
+        result["automatic_checks"] = report
+
+    def complete_phase(self, operation_id, profile, record, result):
+        if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
+            return
+        if (
+            profile.argv == SETUP_ARGV
+            and record.get("build_plan_version") == 2
+            and result["exit_code"] in SETUP_WAIT_REASONS
+        ):
+            raise BuildWaiting(SETUP_WAIT_REASONS[result["exit_code"]])
+        if result["exit_code"] in WAITING_EXITS:
+            reason = result.get("automatic_checks", {}).get(
+                "reason", WAITING_EXITS[result["exit_code"]]
+            )
+            raise BuildWaiting(reason)
+        if (
+            record.get("build_outputs_selected")
+            and result.get("automatic_checks", {}).get("state") == "passed"
+        ):
+            try:
+                self.stage_build_outputs(
+                    operation_id, profile, record, result["automatic_checks"]
+                )
+            except (OSError, Rejected, BuildOutputError):
+                pass
+        if profile.argv == SETUP_ARGV and result["exit_code"] == 0:
+            deadline = datetime.fromisoformat(
+                record["manifest"]["deadline"]
+            ).timestamp()
+            cancel = PreparationCancellation(self.cancel, deadline)
+            self.build_cache.stage(
+                self.scratch / "verified-packages",
+                self.build_missing,
+                self.build_keys,
+                cancel,
+            )
+            result["dynamic_build"] = {
+                "plan_digest": record["build_plan_digest"],
+                "downloaded_bytes": self.build_download_bytes,
+            }
+
+    def stage_build_outputs(self, operation_id, profile, record, report):
+        context = self.context(record)
+        if "build_outputs" not in context:
+            return
+        plan, _ = check_context(
+            context, profile, record["execution_identity"]["binding_digest"]
+        )
+        selected = parse_build_outputs(context["build_outputs"])
+        manifest = record["manifest"]
+        deadline = datetime.fromisoformat(manifest["deadline"]).timestamp()
+        # Leave the slot time to clean up and seal the required validation receipt.
+        cancel = PreparationCancellation(
+            self.cancel, min(deadline - 5, time.time() + 10)
+        )
+
+        def check():
+            if cancel.is_set():
+                raise BuildOutputError("Optional build package capture ended.")
+
+        remaining = MAX_BUILD_OUTPUT_BYTES
+        for path in build_output_plan_paths(plan, selected):
+            if cancel.is_set():
+                return
+            output = build_output_evidence(report, path)
+            if output is None or output["bytes"] > remaining:
+                continue
+            try:
+                self.build_output_store.stage(
+                    manifest["run_id"],
+                    operation_id,
+                    self.scratch / "validation",
+                    output,
+                    check,
+                )
+            except (OSError, Rejected, BuildOutputError):
+                continue
+            remaining -= output["bytes"]
+
+    def purge(self, operation_id, run_id, resources):
+        with self.lock:
+            result = super().purge(operation_id, run_id, resources)
+            if "source" in resources:
+                self.build_output_store.discard(run_id, operation_id)
+            return result
+
+    def finalize_phase(self, operation_id, record, result):
+        if (
+            record.get("build_plan_version") == 2
+            and record["manifest"]["phase"] == "validation"
+        ):
+            path = self.path(operation_id)
+            (path / "automatic-checks.json").unlink(missing_ok=True)
+            (path / "automatic-checks.pending").unlink(missing_ok=True)
+            deadline = datetime.fromisoformat(
+                record["manifest"]["deadline"]
+            ).timestamp()
+            result["ended_at"] = time.time()
+            result["timed_out"] = result["timed_out"] or result["ended_at"] >= deadline
+            report = result.get("automatic_checks", {})
+            if (
+                report.get("state") != "passed"
+                or result["timed_out"]
+                or result["canceled"]
+                or result.get("export_error")
+                or not result["terminated"]
+            ):
+                if record.get("build_outputs_selected"):
+                    try:
+                        self.build_output_store.discard(
+                            record["manifest"]["run_id"], operation_id
+                        )
+                    except OSError:
+                        # A failed or unsealed operation cannot export staged packages.
+                        pass
+                (path / NATIVE_ARTIFACT).unlink(missing_ok=True)
+                (path / NATIVE_ARTIFACT).with_suffix(".pending").unlink(missing_ok=True)
+            if result["timed_out"]:
+                result.pop("automatic_checks", None)
+            elif report.get("state") == "passed" and (
+                result["canceled"]
+                or result.get("export_error")
+                or not result["terminated"]
+            ):
+                report.update(
+                    state="failed",
+                    reason="Automatic validation did not finish with a verified source export.",
+                )
+            else:
+                return
+            result.pop("artifact", None)
+            (path / "source.tar").unlink(missing_ok=True)
+            return
+        if record["manifest"]["profile_id"] != SETUP_PROFILE_ID:
+            return
+        try:
+            if "dynamic_build" in result:
+                deadline = datetime.fromisoformat(
+                    record["manifest"]["deadline"]
+                ).timestamp()
+                result["timed_out"] = result["timed_out"] or time.time() >= deadline
+                if result["terminated"] and not (
+                    result["canceled"]
+                    or result["timed_out"]
+                    or result.get("export_error")
+                ):
+                    try:
+                        self.build_cache.publish(operation_id)
+                        return
+                    except OSError:
+                        if (self.build_cache.directory / operation_id).exists():
+                            raise
+                        result["wait_reason"] = (
+                            "The worker could not publish its verified build cache."
+                        )
+                        result["export_error"] = (
+                            "The verified build environment is unavailable."
+                        )
+                result.pop("dynamic_build")
+                result.pop("artifact", None)
+                (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
+        finally:
+            self.build_cache.discard()
+            self.build_missing = {}
+            self.build_keys = set()
+            self.build_download_bytes = 0
 
     def end_phase(self, operation_id):
         try:
@@ -456,9 +971,12 @@ class CompactWorkerRuntime(SlotRuntime):
             if self.connections is not None and not (
                 self.qualifying and operation_id == self.probe_operation
             ):
-                self.connections.finish(
-                    operation_id, self.home, self.record(operation_id)
-                )
+                with self.connection_controls:
+                    self.connections.finish(
+                        operation_id, self.home, self.record(operation_id)
+                    )
+                    if self.granted_operation == operation_id:
+                        self.granted_operation = ""
 
     def protected_material(self, secret, record):
         if self.connections is not None and not (
@@ -479,9 +997,11 @@ class CompactWorkerRuntime(SlotRuntime):
             prepared = record["state"] == "prepared"
             if operation_id == self.active:
                 self.cancel.set()
+                self.launch_changed.notify_all()
         if self.connections is not None:
             try:
-                self.connections.revoke(operation_id)
+                with self.connection_controls:
+                    self.connections.revoke(operation_id)
             except Exception:
                 self.fenced = "Connection revocation is unknown; worker remains fenced."
         result = super().stop(operation_id)
@@ -495,23 +1015,46 @@ class CompactWorkerRuntime(SlotRuntime):
         return result
 
     def pause(self, operation_id):
-        result = super().pause(operation_id)
-        if self.connections is not None:
-            try:
-                self.connections.suspend(operation_id)
-            except Exception:
-                self.fenced = "Connection suspension is unknown; worker remains fenced."
-                raise
-        return result
+        with self.connection_controls:
+            result = super().pause(operation_id)
+            if (
+                self.connections is not None
+                and result["state"] == "running"
+                and (
+                    self.granted_operation == operation_id
+                    or self.record(operation_id)["state"] == "running"
+                )
+            ):
+                try:
+                    self.connections.suspend(operation_id)
+                except Exception:
+                    self.fenced = (
+                        "Connection suspension is unknown; worker remains fenced."
+                    )
+                    raise
+            return result
 
     def resume(self, operation_id):
-        with self.lock:
-            record = self.record(operation_id)
-            if operation_id != self.active or not record.get("paused") or self.fenced:
-                raise Conflict("Operation cannot resume in this worker boot.")
-        if self.connections is not None:
-            self.connections.resume(operation_id)
-        return super().resume(operation_id)
+        with self.connection_controls:
+            with self.lock:
+                record = self.record(operation_id)
+                if self.controls_complete(record):
+                    return self.public(record)
+                if (
+                    operation_id != self.active
+                    or record.get("worker_boot") != self.boot
+                    or record["state"] not in {"launching", "running"}
+                    or self.fenced
+                    or self.cancel.is_set()
+                ):
+                    raise Conflict("Operation cannot resume in this worker boot.")
+                if not record.get("paused"):
+                    return self.public(record)
+            if self.connections is not None and (
+                self.granted_operation == operation_id or record["state"] == "running"
+            ):
+                self.connections.resume(operation_id)
+            return super().resume(operation_id)
 
     def browser_result(self, operation_id):
         identifier(operation_id)
@@ -543,8 +1086,191 @@ class CompactWorkerRuntime(SlotRuntime):
             "content": base64.b64encode(content).decode(),
         }
 
+    def read_native_png(self, operation_id, output):
+        path = self.path(operation_id) / NATIVE_ARTIFACT
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise Rejected("Native render output is not private worker evidence.")
+            content = stream.read(MAX_NATIVE_BYTES + 1)
+        verify_native_png(content, output)
+        return content
+
+    def native_capture(self, operation_id):
+        from .retention import require_available
+
+        record = self.record(identifier(operation_id))
+        require_available(record, "source")
+        manifest = record.get("manifest", {})
+        result = record.get("result", {})
+        identity = self.execution_identity()
+        binding = result.get("native_render_binding")
+        if (
+            manifest.get("phase") != "validation"
+            or manifest.get("profile_id") != VALIDATION_PROFILE_ID
+            or manifest.get("operation_id") != operation_id
+            or record.get("build_plan_version") != 2
+            or not binding
+            or binding != record.get("native_build_binding")
+            or record.get("state") != "exited"
+            or record.get("descendants_terminated") is not True
+            or result.get("exit_code") != 0
+            or result.get("terminated") is not True
+            or result.get("timed_out") is not False
+            or result.get("canceled") is not False
+            or result.get("log_truncated") is not False
+            or result.get("error")
+            or result.get("export_error")
+            or result.get("run_id") != manifest.get("run_id")
+            or result.get("operation_id") != operation_id
+            or result.get("execution_identity") != identity
+            or record.get("execution_identity") != identity
+            or record.get("receipt_digest") != self.receipt_digest(record)
+        ):
+            raise Conflict(
+                "Native render output requires a successful sealed validation on this worker boot."
+            )
+        source_digest = manifest["source_digest"]
+        plan_digest = record["build_plan_digest"]
+        report = parse_report(
+            result.get("automatic_checks"),
+            source_digest=source_digest,
+            plan_digest=plan_digest,
+        )
+        artifact = result.get("artifact", {})
+        if (
+            report["state"] != "passed"
+            or artifact.get("source_digest") != source_digest
+            or artifact.get("result_digest") != source_digest
+        ):
+            raise Conflict("Native render output lacks a verified exact-source export.")
+        output = native_output(report)
+        if output is None:
+            raise Conflict("Validation has no protected native X11 capture.")
+        try:
+            content = self.read_native_png(operation_id, output)
+        except OSError:
+            raise Conflict("Protected native render PNG is unavailable.") from None
+        return {
+            "operation_id": operation_id,
+            "run_id": manifest["run_id"],
+            "source_digest": source_digest,
+            "commit_sha": binding["commit_sha"],
+            "tree_sha": binding["tree_sha"],
+            "execution_identity": identity,
+            "evidence": output,
+            "receipt_digest": record["receipt_digest"],
+            "result_digest": digest(canonical(result)),
+        }, content
+
+    def native_result(self, operation_id):
+        with self.lock:
+            report, content = self.native_capture(operation_id)
+        return {**report, "content": base64.b64encode(content).decode()}
+
+    def build_output_chunk(self, operation_id, run_id, path, offset, limit):
+        from .retention import require_available
+
+        identifier(operation_id)
+        identifier(run_id)
+        build_output_range(path, offset, limit)
+        with self.lock:
+            record = self.record(operation_id)
+            manifest = record.get("manifest", {})
+            result = record.get("result", {})
+            if (
+                manifest.get("run_id") != run_id
+                or manifest.get("operation_id") != operation_id
+            ):
+                raise NotFound("Verified build package is unavailable.")
+            require_available(record, "source")
+            identity = self.execution_identity()
+            source_digest = manifest.get("source_digest")
+            artifact = result.get("artifact", {})
+            if (
+                manifest.get("profile_id") != VALIDATION_PROFILE_ID
+                or manifest.get("phase") != "validation"
+                or record.get("build_plan_version") != 2
+                or record["state"] != "exited"
+                or record.get("descendants_terminated") is not True
+                or result.get("exit_code") != 0
+                or result.get("terminated") is not True
+                or result.get("timed_out") is not False
+                or result.get("canceled") is not False
+                or result.get("log_truncated") is not False
+                or result.get("error")
+                or result.get("export_error")
+                or result.get("run_id") != run_id
+                or result.get("operation_id") != operation_id
+                or result.get("execution_identity") != identity
+                or record.get("execution_identity") != identity
+                or record.get("receipt_digest") != self.receipt_digest(record)
+                or artifact.get("source_digest") != source_digest
+                or artifact.get("result_digest") != source_digest
+            ):
+                raise NotFound("Verified build package is unavailable.")
+            context = self.context(record)
+            if path not in parse_build_outputs(context.get("build_outputs", [])):
+                raise NotFound("Verified build package is unavailable.")
+            report = parse_report(
+                result.get("automatic_checks"),
+                source_digest=source_digest,
+                plan_digest=record["build_plan_digest"],
+            )
+            output = build_output_evidence(report, path)
+            if output is None:
+                raise NotFound("Verified build package is unavailable.")
+            content = self.build_output_store.read(
+                run_id, operation_id, output, offset, limit
+            )
+        return {
+            "operation_id": operation_id,
+            "run_id": run_id,
+            "execution_identity": identity,
+            "path": path,
+            "size": output["bytes"],
+            "sha256": output["sha256"],
+            "offset": offset,
+            "next_offset": offset + len(content),
+            "content": base64.b64encode(content).decode(),
+        }
+
+    def native_review_inputs(self, record, reference):
+        if not isinstance(reference, dict) or set(reference) != {
+            "operation_id",
+            "artifact_digest",
+        }:
+            raise Rejected("Select one protected native render for visual review.")
+        with self.lock:
+            report, content = self.native_capture(reference["operation_id"])
+        if (
+            report["source_digest"] != record["manifest"]["source_digest"]
+            or report["run_id"] != record["manifest"]["run_id"]
+            or report["execution_identity"] != record["execution_identity"]
+            or report["evidence"]["sha256"] != reference["artifact_digest"]
+        ):
+            raise Rejected(
+                "Native render output differs from this visual review's source or run."
+            )
+        target = self.inputs / "native"
+        target.mkdir(mode=0o755)
+        durable(target / "render.png", content, 0o444)
+        durable(target / "render.json", canonical(report), 0o444)
+        target.chmod(0o555)
+
 
 class CompactHandler(Handler):
+    def request_limit(self):
+        if self.path.endswith("/build-output"):
+            return 2048
+        return super().request_limit()
+
     def route(self, data):
         runtime = self.server.runtime
         if self.command == "POST":
@@ -558,12 +1284,35 @@ class CompactHandler(Handler):
                 self.path = self.path[len(PREFIX) :]
             elif not recovery_request(self.path):
                 raise Rejected("Compact writes require the versioned worker route.")
+            parts = self.path.split("/")
+            if (
+                len(parts) == 5
+                and parts[:3] == ["", "v2", "operations"]
+                and parts[4] == "build-output"
+            ):
+                if set(data) != {"run_id", "path", "offset", "limit"}:
+                    raise Rejected(
+                        "Supply the owning run and exact build package range."
+                    )
+                return runtime.build_output_chunk(
+                    parts[3],
+                    data["run_id"],
+                    data["path"],
+                    data["offset"],
+                    data["limit"],
+                )
         if self.command == "GET" and self.path == "/v4/qualification" and not data:
             path = runtime.directory / "compact-qualification.json"
             report = json.loads(path.read_bytes()) if path.exists() else {}
             return {"report": report, "sha256": digest(canonical(report))}
         if self.command == "GET" and not data:
             parts = self.path.split("/")
+            if (
+                len(parts) == 5
+                and parts[:3] == ["", "v4", "native-render"]
+                and parts[4] == "result"
+            ):
+                return runtime.native_result(parts[3])
             if len(parts) == 5 and parts[:3] == ["", "v4", "operations"]:
                 if parts[4] == "connection-binding":
                     return runtime.connection_binding(parts[3])
@@ -699,6 +1448,10 @@ def main():
         try:
             while not stopping.is_set():
                 server.handle_request()
+                try:
+                    runtime.build_output_store.sweep()
+                except OSError:
+                    pass
         finally:
             runtime.close()
             database.reset("")

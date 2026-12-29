@@ -5,7 +5,7 @@ import json
 import math
 import urllib.request
 
-from .gates import SubscriptionBinding, UsageReading, UsageWindow
+from .gates import CodexWeeklyOnly, SubscriptionBinding, UsageReading, UsageWindow
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -24,6 +24,7 @@ def percentage(value):
 
 
 def codex_windows(payload, now):
+    # A missing window in this endpoint's telemetry does not attest account capability.
     limits = payload["rate_limit"]
     if not isinstance(limits, dict):
         raise ValueError("Subscription usage windows are missing.")
@@ -147,4 +148,10 @@ class SubscriptionUsage:
             )
             for row in result["windows"]
         )
-        return UsageReading(True, windows)
+        capability = None
+        if "codex_weekly_only" in result:
+            proof = result["codex_weekly_only"]
+            capability = CodexWeeklyOnly(
+                proof["account"], datetime.fromisoformat(proof["observed_at"])
+            )
+        return UsageReading(True, windows, capability)

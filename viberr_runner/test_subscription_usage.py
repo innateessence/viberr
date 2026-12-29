@@ -1,3 +1,5 @@
+from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import io
 import json
@@ -8,8 +10,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from .backend_registry import BackendRegistry
-from .gates import UsageReading, UsageWindow
+from .gates import CodexWeeklyOnly, GateEvaluator, UsageReading, UsageWindow
+from .journal import Journal
 from .subscription_usage import NoRedirect, SubscriptionUsage, read_subscription_usage
+from .test_gates import CONFIG
 
 
 NOW = datetime(2026, 11, 26, tzinfo=UTC)
@@ -81,6 +85,18 @@ class SubscriptionUsageTests(unittest.TestCase):
         )
         reading, _ = self.read("codex", login_files(), payload)
         self.assertEqual(reading.windows[0].window_id, "weekly")
+
+    def test_codex_missing_and_null_windows_supply_no_capability_evidence(self):
+        for primary in ({}, {"primary_window": None}):
+            payload = codex_payload()
+            del payload["rate_limit"]["primary_window"]
+            payload["rate_limit"].update(primary)
+            with self.subTest(primary=primary):
+                reading, _ = self.read("codex", login_files(), payload)
+                self.assertEqual(
+                    [window.window_id for window in reading.windows], ["weekly"]
+                )
+                self.assertIsNone(reading.codex_weekly_only)
 
     def test_claude_reads_oauth_usage_without_model_call(self):
         files = {
@@ -226,6 +242,57 @@ class SubscriptionUsageTests(unittest.TestCase):
                             {"backend": "codex", "credential_id": 7}, NOW
                         )
                     self.assertEqual(fetch.call_count, 1)
+                    queue.request.side_effect = None
+                    queue.request.return_value = {"subscription_account": fingerprint}
+                    account.update(
+                        subscription_verified=True,
+                        token_budget={
+                            "id": 1,
+                            "weekly_remaining_percent": 40,
+                            "five_hour_remaining_percent": 0,
+                            "drain_at_hours": 24,
+                            "drain_remaining_percent": 5,
+                        },
+                    )
+                    config = deepcopy(CONFIG)
+                    config.update(schema_version=2, accounts=[account])
+                    with Journal(root / "journal") as journal:
+                        state = journal.load()
+                        gate = GateEvaluator(
+                            journal, clock=lambda: NOW, adapters={("codex", 7): adapter}
+                        )
+                        self.assertTrue(gate.evaluate(config, state).allowed)
+                        payload = codex_payload()
+                        payload["rate_limit"]["primary_window"] = None
+                        partial, _ = self.read("codex", login_files(), payload)
+                        fetch.return_value = partial
+                        incomplete = gate.evaluate(config, state)
+                        self.assertEqual(incomplete.reasons, ("usage_missing",))
+                        self.assertNotIn("window_capability", incomplete.readings[0])
+
+                        attested = replace(
+                            partial, codex_weekly_only=CodexWeeklyOnly(fingerprint, NOW)
+                        )
+                        fetch.return_value = attested
+                        weekly = gate.evaluate(config, state)
+                        self.assertTrue(weekly.allowed)
+                        self.assertEqual(
+                            weekly.readings[0]["window_capability"], "weekly_only"
+                        )
+                        self.assertNotIn(fingerprint, repr(weekly.report_data()))
+
+                        def replace_login(*_):
+                            replacement = login_files()
+                            replacement[".codex/auth.json"]["tokens"][
+                                "account_id"
+                            ] = "another-account"
+                            (path / "login.json").write_text(json.dumps(replacement))
+                            return attested
+
+                        fetch.side_effect = replace_login
+                        changed = gate.evaluate(config, state)
+                        self.assertEqual(changed.reasons, ("usage_unavailable",))
+                        self.assertNotIn("window_capability", changed.readings[0])
             finally:
                 server.shutdown()
                 thread.join()

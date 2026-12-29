@@ -142,6 +142,9 @@ class FactoryBaseUpdate:
         previous_specification = deepcopy(
             self.native["factory"]["artifacts"]["specification"]
         )
+        previous_route = self.native["factory"]["artifacts"].get(
+            f"routing:{request['generation']['attempt']}"
+        )
         self.native["context"] = saved
         self.native["workspace"] = {
             **asdict(workspace),
@@ -153,6 +156,7 @@ class FactoryBaseUpdate:
             "context_request",
             "agent",
             "validation",
+            "builder_validation",
             "dependency",
             "commit",
             "candidate",
@@ -170,6 +174,12 @@ class FactoryBaseUpdate:
             "artifacts": {},
             "recovery": recovery,
             "previous_specification": previous_specification,
+            **(
+                {"previous_routing": deepcopy(previous_route["document"]["payload"])}
+                if previous_route is not None
+                and self.host.snapshot.get("factory_review_evidence_version") == 2
+                else {}
+            ),
         }
         request["stage"] = "completed"
         self.native.setdefault("factory_generations", [])[-1]["new_context"] = deepcopy(
@@ -225,6 +235,7 @@ class FactoryBaseUpdate:
                 "factory",
                 "clone",
                 "validation",
+                "builder_validation",
                 "agent",
             )
         }

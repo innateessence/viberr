@@ -12,8 +12,8 @@ credentials, subscription logins and scoped network mediation. One worker sequen
 setup, coding and reviewer roles, validation and disposable test database,
 application and browser processes.
 
-Issue fixes, incoming PR reviews and project analysis share the same queue and
-single active task slot. The app builds Dashboard and Projects from saved
+Issue assessments, fixes, incoming PR reviews and project analysis share the same
+queue and active task slot. The app builds Dashboard and Projects from saved
 discovery, queue and run records. Private PR reviews and analysis use pinned,
 read-only source. The trusted runner handles eligible GitHub posts when the
 project authorizes them, using publication credentials selected separately from
@@ -41,6 +41,17 @@ active slot until the runner can verify
 its disposition. The runner rechecks the exact item, profile, grant and
 schedule before starting or resuming an authentication probe. The app checks
 the pinned source recipient before protected actions.
+
+Issue assessment reserves the slot while the issue remains queued. It uses the
+fixes connection and intake model, charges model usage and leaves the ordinary
+claim turn available. The app pins repository and issue identity, source revision
+and assessment version. The runner journals the read-only operation and recovers
+its result on restart. The worker receives bounded issue data without a work
+branch. Before saving the result, the app verifies current authority and ownership.
+The queue combines validated inferred prerequisites with explicit directives and
+uses verified merge records to decide readiness. Candidate selection, locked fix
+claims and source refresh all check readiness before implementation.
+
 GitHub publication requires a separate approved credential and explicit
 permission for the particular write. Read-only reconciliation retains the
 original registered effect and author.
@@ -62,6 +73,61 @@ applications use a separate restricted UID. They cannot access runner journals,
 persistent logins, production networks, trusted tools or worker control state.
 Only scoped phase mediation is reachable; direct network and metadata access are
 denied. Repository content and issue text cannot add permissions.
+
+The worker exposes editable source at `/work` and gives each operation separate
+dependency, build and validation directories on the same bounded tmpfs. It
+recreates task storage after process termination and on worker startup. The
+worker exports the source tree with its existing 32 MiB limit and rejects links
+and special files. The trusted runner stages the verified files and executable
+bits directly into Git. New source ignored by the base or candidate rules
+blocks the import. Tracked changes and their exact bytes remain visible to
+review. Each fixed command-line validation check runs in a disposable copy of
+the exact commit. The original source remains read-only. The worker verifies
+the original files and their executable bits in the copy after the check, so
+relative build outputs and subprocess caches stay outside the source export.
+
+Supplied build plans use two image-owned profiles in the same worker slot.
+Setup reads the source locks and downloads only pinned files from approved
+origins through runner mediation. The downloader has no repository commands.
+The worker rechecks regular file types, sizes and digests before publishing a
+bounded private cache generation. Validation requires the successful setup
+receipt for the same run, source and plan on the current worker boot. It stages
+verified cache bytes afresh and builds offline in the disposable candidate
+copy. See [Supplied build plans](docker-operations.md#supplied-build-plans).
+
+Projects can select **Automatic** validation. The existing read-only intake
+inspects the pinned source and proposes project checks, tool versions, pinned
+packages, input paths, and expected command evidence. The runner computes input
+hashes and saves the baseline with the intake result before the implementation
+branch can be edited. Task scope and acceptance criteria stay in the separate
+intake fields. A documented first build can identify required files that the
+candidate will add. An accepted baseline remains fixed through candidate repairs.
+The runner can reuse a verified baseline for another task in the same project,
+repository, and branch when the path inventory, declared input hashes, and worker policy
+match. Baselines with anticipated inputs stay scoped to their original run.
+
+The implementation prompt gives the editing agent the frozen checks. The runner
+imports each builder export as a local Git checkpoint and sends it to the
+credential-free worker. Setup resolves inputs and downloads approved artifacts.
+The worker then exercises the frozen checks offline on a disposable copy. A
+failed check passes bounded worker diagnostics back to the builder through the
+existing repair allowance. The runner can also request a repair when it finds
+an accepted verification input missing from the committed export. Missing
+dependency inputs and unavailable tools remain setup blockers. A passing
+checkpoint triggers fresh setup and independent offline verification on the
+exact committed candidate. Review,
+private completion, and publication require the independent result. A pull
+request follow-up uses its existing single build and independent verification.
+Its claim carries the checks that the original published candidate passed, even
+when the original intake anticipated files added by that first build. Follow-up
+intake retains those commands and expected outputs. Setup resolves the original
+plan against the current candidate and checks updated dependency inputs.
+Projects with larger dependency closures can supply their artifact pins in a
+declared source manifest. Changed dependencies require a reconciled package
+closure. Mandatory outputs include JUnit results with executed tests and
+any declared lint or archive evidence. History records the discovery, verified
+results, or a precise **Waiting** or **Needs input** reason. An unresolved check
+releases the claim after resource termination and requires an explicit retry.
 
 Account login is explicit operator activity. The app binds browser login requests
 to one saved connection, version, browser session and the enrolled runner. The

@@ -2,11 +2,16 @@ from pathlib import Path
 import importlib.util
 import tempfile
 import shutil
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
 from viberr_runner.journal import Journal
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.native_delivery import NativeDelivery
+from viberr_runner.native_validation import CandidateSource
+from viberr_runner.policy import ExecutionPolicy
 from viberr_runner.native_workspace import (
     NoChange,
     commit_candidate,
@@ -33,6 +38,7 @@ class NativeWorkspaceTests(unittest.TestCase):
         self.source.mkdir()
         git(["init", "-b", "main", str(self.source)], local=True)
         (self.source / "old.py").write_text("answer = 1\n")
+        (self.source / "obsolete.txt").write_text("tracked deletion\n")
         git(["add", "."], self.source)
         git(
             [
@@ -116,6 +122,7 @@ class NativeWorkspaceTests(unittest.TestCase):
 
     def test_commit_reconciles_a_lost_response_without_another_commit(self):
         (self.workspace.checkout / "old.py").write_text("answer = 2\n")
+        source = snapshot(self.workspace.checkout)
         base_tree = git(["rev-parse", "HEAD^{tree}"], self.workspace.checkout)
         operation = str(uuid4())
         first = commit_candidate(
@@ -124,6 +131,7 @@ class NativeWorkspaceTests(unittest.TestCase):
             operation_id=operation,
             journal=self.journal,
             state=self.state,
+            source=source,
         )
         second = commit_candidate(
             self.workspace,
@@ -131,6 +139,7 @@ class NativeWorkspaceTests(unittest.TestCase):
             operation_id=operation,
             journal=self.journal,
             state=self.state,
+            source=source,
         )
         self.assertEqual(first, second)
         self.assertEqual(
@@ -146,10 +155,121 @@ class NativeWorkspaceTests(unittest.TestCase):
                 operation_id=str(uuid4()),
                 journal=self.journal,
                 state=self.state,
+                source=self.original,
             )
         self.assertEqual(
             git(["rev-list", "--count", "HEAD"], self.workspace.checkout), "1"
         )
+
+    def test_commit_stages_exact_files_without_ignore_or_filters(self):
+        operation = str(uuid4())
+        result = pack(
+            {
+                ".gitignore": (
+                    0o644,
+                    b"*\n!.gitignore\n!.gitattributes\n!package.lock\n!run*build.sh\n",
+                ),
+                ".gitattributes": (0o644, b"old.py text eol=lf\n"),
+                "old.py": (0o644, b"answer = 2\r\n"),
+                "package.lock": (0o644, b"pinned\n"),
+                "run\tbuild.sh": (0o755, b"#!/bin/sh\nexit 0\n"),
+            }
+        )
+        import_files(
+            self.workspace,
+            self.original,
+            result,
+            result_manifest(self.original, result),
+            operation,
+            self.journal,
+            self.state,
+        )
+        base_tree = git(["rev-parse", "HEAD^{tree}"], self.workspace.checkout)
+        checkout = self.workspace.checkout
+        (checkout / ".ignored-secret").write_text("unverified local data")
+        with self.assertRaisesRegex(WorkspaceError, "verified candidate"):
+            commit_candidate(
+                self.workspace,
+                base_tree=base_tree,
+                operation_id=operation,
+                journal=self.journal,
+                state=self.state,
+                source=result,
+            )
+        (checkout / ".ignored-secret").unlink()
+        commit = commit_candidate(
+            self.workspace,
+            base_tree=base_tree,
+            operation_id=operation,
+            journal=self.journal,
+            state=self.state,
+            source=result,
+        )
+        exact = CandidateSource.from_git(checkout, commit)
+        self.assertEqual(exact.archive, result)
+        host = SimpleNamespace(
+            workspace=lambda: self.workspace,
+            policy=ExecutionPolicy(),
+            native={
+                "candidate": {
+                    "source_digest": exact.digest,
+                    "workspace": {
+                        "commit_sha": commit,
+                        "base_revision": self.workspace.base_revision,
+                    },
+                },
+            },
+        )
+        delivery = NativeDelivery(host)
+        with patch("viberr_runner.native_delivery.verified_validation") as validation:
+            with self.assertRaisesRegex(DeliveryError, "Publication tree differs"):
+                delivery.verify()
+            validation.assert_not_called()
+
+            host.native["candidate"]["workspace"]["tree_sha"] = exact.tree_sha
+            delivery.verify()
+            validation.assert_called_once_with(host, exact)
+            stray = checkout / "ignored-untracked"
+            stray.touch()
+            with self.assertRaisesRegex(DeliveryError, "uncommitted changes"):
+                delivery.verify()
+            stray.unlink()
+            git(["update-index", "--force-remove", "old.py"], checkout)
+            with self.assertRaisesRegex(DeliveryError, "uncommitted changes"):
+                delivery.verify()
+
+    def test_import_rejects_a_new_path_ignored_by_either_tree(self):
+        from viberr_executor.artifacts import unpack
+
+        checkout = self.workspace.checkout
+        files = unpack(self.original)
+        for base_ignore, new_ignore in ((b"", b"private.*\n"), (b"private.*\n", b"")):
+            with self.subTest(base=base_ignore, candidate=new_ignore):
+                (checkout / ".gitignore").write_bytes(base_ignore)
+                git(["add", ".gitignore"], checkout)
+                old = snapshot(checkout)
+                new = pack(
+                    {
+                        **files,
+                        ".gitignore": (0o644, new_ignore),
+                        "private.local": (0o644, b"must never be silently committed"),
+                    }
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceError, "New source matches"
+                ) as error:
+                    import_files(
+                        self.workspace,
+                        old,
+                        new,
+                        result_manifest(old, new),
+                        str(uuid4()),
+                        self.journal,
+                        self.state,
+                    )
+                self.assertNotIn("private.local", str(error.exception))
+                self.assertNotIn("import", self.state["native"])
+                self.assertEqual(snapshot(checkout), old)
 
     def test_new_native_workspace_refuses_unrelated_remote_branch(self):
         git(["branch", "task/existing"], self.source)

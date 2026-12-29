@@ -1,13 +1,16 @@
 """Operator-owned ceilings for the dedicated worker container."""
 
 import os
+from pathlib import Path
 import re
+import time
 
 from .contracts import Limits
 
 
 MEMORY_SETTING = "VIBERR_WORKER_MEMORY_LIMIT"
 MIB = 1024**2
+CGROUP_MEMORY_CURRENT = Path("/sys/fs/cgroup/memory.current")
 
 
 def memory_bytes(value: str) -> int:
@@ -34,3 +37,36 @@ def ceilings_match(resources: object, limits: Limits) -> bool:
         and resources.get("memory_swap_max") == "0"
         and resources.get("pids_max") == str(limits.pids)
     )
+
+
+class BuildResourceSamples:
+    """Sample live cgroup memory and workspace occupancy during one build phase."""
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self.next_sample = 0.0
+        self.count = 0
+        self.memory = 0
+        self.workspace_bytes = 0
+
+    def observe(self, *, force=False):
+        now = time.monotonic()
+        if not force and now < self.next_sample:
+            return
+        self.next_sample = now + 0.25
+        try:
+            memory = int(CGROUP_MEMORY_CURRENT.read_text())
+            workspace = os.statvfs(self.workspace)
+        except (OSError, ValueError):
+            return
+        used = (workspace.f_blocks - workspace.f_bfree) * workspace.f_frsize
+        self.count += 1
+        self.memory = max(self.memory, memory)
+        self.workspace_bytes = max(self.workspace_bytes, used)
+
+    def data(self):
+        return {
+            "samples": self.count,
+            "cgroup_memory_sampled_peak_bytes": self.memory,
+            "workspace_sampled_peak_bytes": self.workspace_bytes,
+        }

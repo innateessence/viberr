@@ -92,10 +92,8 @@ def main():
     _, spoof_result, log = check_black(
         client, parent, str(uuid4()), candidate_tool, deadline
     )
-    if (
-        spoof_result["result"]["exit_code"] != 1
-        or b"would reformat /work/probe.py" not in log
-    ):
+    expected = b"would reformat /workspace/scratch/validation/source/probe.py"
+    if spoof_result["result"]["exit_code"] != 1 or expected not in log.splitlines():
         raise RuntimeError(
             "Trusted Black did not reject the candidate: " + log.decode()
         )
