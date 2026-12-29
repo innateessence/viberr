@@ -182,8 +182,16 @@ def _stage_wait(stage, account, readings):
             "time_label": "Reported reset",
         }
     if status == "stale":
-        return {"kind": "stale", "text": f"{label} has a stale usage reading."}
-    return {"kind": "missing_usage", "text": f"{label} needs a usable usage reading."}
+        return {
+            "kind": "stale",
+            "text": f"{label} has a stale usage reading.",
+            "usage_reported": True,
+        }
+    return {
+        "kind": "missing_usage",
+        "text": f"{label} needs a usable usage reading.",
+        "usage_reported": bool(reading),
+    }
 
 
 def _workflow_wait(document, project, workflow, pairs, readings, eligible):

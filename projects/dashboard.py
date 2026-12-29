@@ -235,6 +235,8 @@ def _current_work(run, settings, reports, dispatch, queued, now):
             not dispatch["workflows_truncated"]
             and kinds == {"tasks"}
             and task_kinds <= {"stale", "missing_usage"}
+            and task_waits
+            and all(wait.get("usage_reported") for wait in task_waits)
         ):
             title = "Waiting for usable subscription readings"
         elif not waiting:

@@ -644,11 +644,43 @@ class DashboardTests(TestCase):
         self.assertContains(response, "No actionable exceptions recorded.")
         with patch("django.utils.timezone.now", return_value=recheck):
             response = self.client.get("/")
-        self.assertContains(response, "Waiting for usable subscription readings")
+        self.assertContains(response, "Waiting for a current runner report")
         self.assertNotContains(response, "Next opportunity")
         settings.paused = True
         settings.save()
         self.assertContains(self.client.get("/"), "Processing is paused")
+
+    def test_reported_missing_usage_has_a_specific_wait_without_a_reserve(self):
+        project = self.project()
+        QueueItem.objects.create(project=project, title="Queued work")
+        profile = provision_test_profile(self.runner)
+        approve_test_project(project, profile, publish_prs=True)
+        [configuration] = shared_configuration(self.runner)["profiles"]
+        [account] = configuration["accounts"]
+        RunnerGateEvidence.objects.create(
+            runner=self.runner,
+            checked_at=NOW,
+            report={
+                "schema_version": 2,
+                "checkpoint": "idle",
+                "configuration_revision": configuration["revision"],
+                "checked_at": NOW.isoformat(),
+                "next_check_at": (NOW + timedelta(seconds=30)).isoformat(),
+                "readings": [
+                    {
+                        "backend": account["backend"],
+                        "credential_id": account["credential_id"],
+                        "status": "missing",
+                        "token_budget": account["token_budget"],
+                        "windows": [],
+                        "window_limits": {},
+                    }
+                ],
+            },
+        )
+        response = self.client.get("/")
+        self.assertContains(response, "Waiting for usable subscription readings")
+        self.assertNotContains(response, "Waiting for a current runner report")
 
     def test_scheduled_profile_does_not_hide_a_nonclaimable_followup(self):
         project = self.project(validation_profile=ValidationChecks.STDLIB)
