@@ -6,7 +6,6 @@ import math
 import re
 from uuid import UUID
 
-
 SERVICES = ("app", "postgres", "runner", "worker")
 EVIDENCE = (
     "trusted_validation",

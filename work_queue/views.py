@@ -50,7 +50,6 @@ from .services import (
 )
 from .import_jobs import enqueue_import
 
-
 MAX_QUEUE_RETURN_QUERY_LENGTH = 2000
 
 

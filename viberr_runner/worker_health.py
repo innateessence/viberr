@@ -1,7 +1,6 @@
 import os
 import time
 
-
 WORKER_QUALIFICATION = ("qualified", "unqualified", "unavailable")
 
 

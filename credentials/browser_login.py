@@ -36,7 +36,6 @@ from .connection_scopes import issue_grant, permits
 from .models import Credential, SubscriptionLogin
 from .references import snapshot_credential_ids
 
-
 TOKEN_FILE = Path("/run/viberr/runner/api-token")
 START_ACTIONS = {"start", "inspect", "disconnect", "recover", "cleanup"}
 FLOW_ACTIONS = {"status", "cancel", "submit"}

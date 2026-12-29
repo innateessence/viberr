@@ -12,7 +12,6 @@ from uuid import UUID
 
 from .backup_files import read_json
 
-
 TOKENS = ("control-token", "mediation-token")
 
 

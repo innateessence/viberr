@@ -7,7 +7,6 @@ from uuid import UUID
 
 from .native_contract import NativeContractError, validate_fork
 
-
 ROOT_FIELDS = {
     "schema_version",
     "execution_kind",

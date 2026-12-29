@@ -6,7 +6,6 @@ import sys
 
 from viberr_executor.worker_resources import MEMORY_SETTING, memory_bytes
 
-
 SERVICES = {"app", "postgres", "runner", "worker"}
 NETWORKS = {
     "app": {"database", "runner-api", "app-egress"},

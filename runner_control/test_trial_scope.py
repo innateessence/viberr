@@ -28,7 +28,6 @@ from .models import Run
 from .test_review_claims import ReviewClaimFixture
 from .test_support import approve_test_project, claim_hints
 
-
 SCOPE = "99:1001,1002"
 
 

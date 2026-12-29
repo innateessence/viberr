@@ -5,7 +5,6 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.artifacts import extract, unpack

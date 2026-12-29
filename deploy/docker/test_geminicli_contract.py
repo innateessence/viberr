@@ -31,7 +31,6 @@ from viberr_runner.test_geminicli_usage import OBSERVED, usage_payload
 from viberr_runner.test_review_contract import review_bundle
 from viberr_runner.test_subscription_gates import BoundUsage
 
-
 PROVIDER = "geminicli"
 MODEL = "gemini-helium-medium"
 ACCOUNT = {

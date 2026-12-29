@@ -11,7 +11,6 @@ from .contracts import canonical, digest, identifier
 from .dynamic_build import BuildWaiting
 from .worker_resources import MIB
 
-
 MAX_CACHE_BYTES = 2048 * MIB
 MAX_CACHE_FILES = 1024
 CACHE_DISK_RESERVE = 64 * MIB

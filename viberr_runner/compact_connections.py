@@ -61,7 +61,6 @@ from .connection_retention import (
 from .environment import getenv
 from .login_protocol import FINGERPRINT, PREFIX, authorization_key
 
-
 SCOPE_FIELDS = {
     "operation_id",
     "phase",

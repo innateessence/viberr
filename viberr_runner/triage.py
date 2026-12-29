@@ -8,7 +8,6 @@ from viberr_executor.private_review_task import TRIAGE_PROMPT as TRIAGE_PROMPT
 from .finding_metadata import CREDENTIAL, SOURCE_CREDENTIAL, UNSAFE_DISPLAY
 from .issue_references import ISSUE_NUMBER, REFERENCES
 
-
 MAX_TRIAGE_BUNDLE = 192 * 1024
 MAX_PREREQUISITES = 16
 EXCERPT_MARKER = "\n[Input excerpt ends here.]"

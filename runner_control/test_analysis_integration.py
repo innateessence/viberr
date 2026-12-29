@@ -29,7 +29,6 @@ from .models import Run
 from .test_review_claims import ReviewClaimFixture
 from .test_review_integration import ReviewRunnerClient, ReviewWorker, github_blob
 
-
 REPOSITORY = "/repositories/99"
 BASE_BRANCH = "release/stable"
 BRANCH_URL = f"{REPOSITORY}/branches/{quote(BASE_BRANCH, safe='')}"

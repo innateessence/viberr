@@ -15,7 +15,6 @@ from .issue_filing import ISSUE_PAGE_LIMIT, ISSUE_PAGE_SIZE, publish_issue
 from .journal import Journal
 from .native_contract import PUBLICATION_WINDOW, digest
 
-
 REPO = "example/project"
 REPO_PATH = f"/repos/{REPO}"
 ISSUES_PATH = f"{REPO_PATH}/issues"

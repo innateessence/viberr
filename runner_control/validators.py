@@ -3,7 +3,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ValidationError
 
-
 BACKENDS = ["codex", "claude", "opencode"]
 MAX_SCHEDULE_WINDOWS = 32
 WINDOW_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")

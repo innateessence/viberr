@@ -10,7 +10,6 @@ from .compact_worker import CompactHandler, main
 from .contracts import Rejected
 from . import test_compact_protocol as protocol_tests
 
-
 TARGETS = {"app": "10.41.0.2", "postgres": "172.19.0.2", "runner": "192.168.40.2"}
 
 

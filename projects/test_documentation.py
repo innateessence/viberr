@@ -8,7 +8,6 @@ from credentials.test_models import TEST_KEY
 
 from .models import Project, ProjectMode, ValidationChecks
 
-
 URLS = [
     "https://developer.android.com/reference/android/os/Parcel",
     "https://docs.python.org/3/library/pathlib.html",

@@ -5,7 +5,6 @@ from uuid import UUID
 from .models import Run, RunnerHealth
 from .plan_presentation import WorkspaceRedaction
 
-
 REPORT_LIMIT = 20
 GUIDE = "https://github.com/innateessence/viberr/blob/main/docs/docker-operations.md#troubleshooting"
 SCHEDULERS = {

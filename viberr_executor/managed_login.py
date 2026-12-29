@@ -23,7 +23,6 @@ from .runtime import durable
 from .secret_material import codex_user_identity
 from .worker import task_pids
 
-
 ROOT = Path("/logins")
 FILES = {
     "codex": (".codex/auth.json",),

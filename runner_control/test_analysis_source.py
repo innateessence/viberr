@@ -46,7 +46,6 @@ from .services import RunConflict
 from .test_review_claims import ReviewClaimFixture
 from .test_support import approve_test_project
 
-
 REPOSITORY = "/repositories/99"
 SCANNED_BRANCH = "release/stable"
 BRANCH_PATH = f"{REPOSITORY}/branches/{quote(SCANNED_BRANCH, safe='')}"

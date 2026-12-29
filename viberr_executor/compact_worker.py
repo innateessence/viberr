@@ -89,7 +89,6 @@ from .validation_profile import (
 from .worker_resources import ceilings_match, worker_limits
 from .worker import NATIVE_APP_UID, NATIVE_RENDER_UID
 
-
 MAX_BROWSER = 16 * 1024 * 1024
 TASK_UIDS = (1000, 10003, NATIVE_RENDER_UID, NATIVE_APP_UID)
 

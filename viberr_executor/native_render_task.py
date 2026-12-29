@@ -30,7 +30,6 @@ from .native_isolation import available as isolation_available
 from .slot_ipc_cleanup import cleanup as cleanup_task_ipc
 from .worker import NATIVE_APP_UID, NATIVE_RENDER_UID, terminate_children
 
-
 PYTHON = "/usr/local/bin/python"
 XVFB = "/usr/bin/Xvfb"
 START_SECONDS = 5

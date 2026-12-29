@@ -6,7 +6,6 @@ import math
 from .native_codex import MAX_EVENTS, MAX_LINE
 from .native_sessions import NativeSessionError
 
-
 TOKEN_FIELDS = (
     "input_tokens",
     "cache_creation_input_tokens",

@@ -17,7 +17,6 @@ from .models import Run, RunnerIdentity, RunnerSettings
 from .test_review_claims import ReviewClaimFixture
 from .test_support import approve_test_project, provision_test_profile
 
-
 PATH = "src/stats.py"
 
 

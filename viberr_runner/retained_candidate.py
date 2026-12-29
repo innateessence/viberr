@@ -19,7 +19,6 @@ from .native_validation import CandidateSource
 from .native_workspace import verify_candidate_history
 from .workspaces import Workspace, WorkspaceError, clean_environment, git
 
-
 # The runner HTTP client allows 1 MiB of JSON, including Base64 and metadata.
 MAX_BUNDLE_BYTES = 700 * 1024
 MAX_ENCODED_BUNDLE_BYTES = 4 * ((MAX_BUNDLE_BYTES + 2) // 3)

@@ -23,7 +23,6 @@ from .dependency_artifacts import (
 from .runtime import durable
 from .validation_profile import ValidationProfile
 
-
 MAX_STORAGE = 2 * 1024**3
 
 

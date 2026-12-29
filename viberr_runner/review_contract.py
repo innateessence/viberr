@@ -25,7 +25,6 @@ from .finding_metadata import SHA as SHA
 from .native_conformance import validate_role_binding
 from .native_sessions import NativeSessionError
 
-
 MAX_REVIEW_FILES = 8
 MAX_INCOMING_REVIEW_FILES = 32
 MAX_REVIEW_BLOB = 96 * 1024

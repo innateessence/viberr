@@ -7,7 +7,6 @@ import re
 from .contracts import Rejected, canonical, sha256
 from .private_review_task import ROLE, private_stdin, private_workflow
 
-
 UNAVAILABLE = (
     "GeminiCLI requires a qualified worker, account and model before execution."
 )

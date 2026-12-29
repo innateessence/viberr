@@ -715,12 +715,10 @@ class OperationsBrowserTests(unittest.TestCase):
                             preference,
                         )
                     )
-                    style = self.page.locator("html").evaluate(
-                        """element => {
+                    style = self.page.locator("html").evaluate("""element => {
                         const style = getComputedStyle(element);
                         return [style.colorScheme, style.backgroundColor, style.color];
-                    }"""
-                    )
+                    }""")
                     self.assertNotIn("light", style[0])
                     self.assertIn("dark", style[0])
                     self.assertEqual(

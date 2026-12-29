@@ -3,7 +3,6 @@
 import json
 import os
 
-
 READ_ONLY_ROLES = {
     "intake",
     "specification",

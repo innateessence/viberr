@@ -25,7 +25,6 @@ from .settings_forms import RunnerSettingsForm
 from .settings_models import RunnerSettings, set_runner_token_budgets
 from .validators import validate_execution_policy
 
-
 INVALID_EXECUTION_POLICY = (
     "A saved execution policy is invalid. Ask a trusted administrator to correct it."
 )

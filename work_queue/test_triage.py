@@ -29,7 +29,6 @@ from .services import (
 from .test_fixtures import assess_issue
 from .test_selection import selected_project, source_issue
 
-
 PREREQUISITES = {
     1: (),
     2: (1,),

@@ -14,7 +14,6 @@ from .finding_metadata import CREDENTIAL, SOURCE_CREDENTIAL, UNSAFE_DISPLAY
 from .native_contract import NativeContractError, fields, identifier, sha
 from .workspaces import clean_environment
 
-
 KIND = "native_private_fix"
 OUTCOME = "fixed_privately"
 MAX_DIFF_BYTES = 16 * 1024

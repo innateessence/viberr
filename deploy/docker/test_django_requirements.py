@@ -4,7 +4,6 @@ import unittest
 
 from deploy.docker.resolve_requirements import lock_pins
 
-
 ROOT = Path(__file__).resolve().parents[2]
 
 

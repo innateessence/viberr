@@ -47,7 +47,6 @@ from work_queue.services import (
 from .models import Project, ProjectMode, ValidationChecks
 from .validators import normalize_repository_url
 
-
 WORKFLOW_OPTIONS = (
     ("", "All workflows"),
     ("fix", "Fix issues"),

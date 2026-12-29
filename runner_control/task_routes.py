@@ -6,7 +6,6 @@ from viberr_runner.gates import SUBSCRIPTION_BACKENDS
 from .settings_models import RunnerSettings
 from .validators import validate_backend_model
 
-
 WORKFLOW_STAGES = {
     "native": "implementation",
     "review": "review",

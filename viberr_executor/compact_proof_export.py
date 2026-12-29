@@ -9,7 +9,6 @@ from .client import Client
 from .control_token import read_control_token
 from .runtime import durable
 
-
 ROOT = Path("/control")
 FIELDS = (
     "manifest",

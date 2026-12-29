@@ -9,7 +9,6 @@ from viberr_runner.factory_routing import factory_role_stage
 
 from .models import Project
 
-
 ACCOUNT_KINDS = {"codex": "login", "claude": "login", "opencode": "connection"}
 ACCESS_STAGES = {"fix": "implementation", "review": "review", "analysis": "analysis"}
 ACCOUNT_PIN_FIELDS = frozenset(

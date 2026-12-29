@@ -7,7 +7,6 @@ import time
 
 from .contracts import Limits
 
-
 MEMORY_SETTING = "VIBERR_WORKER_MEMORY_LIMIT"
 MIB = 1024**2
 CGROUP_MEMORY_CURRENT = Path("/sys/fs/cgroup/memory.current")

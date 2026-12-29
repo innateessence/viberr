@@ -25,7 +25,6 @@ from .native_workspace import candidate_commit_message
 from .recovery import ReconciliationRequired
 from .workspaces import WorkspaceManager, git
 
-
 UPSTREAM = "https://github.com/owner/repo.git"
 FORK = "https://github.com/contributor/fork.git"
 PULL_PATH = "/repos/owner/repo/pulls/19"

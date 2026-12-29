@@ -8,7 +8,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-
 GROUPS = (
     "requirements",
     "viberr_executor/validation-requirements",

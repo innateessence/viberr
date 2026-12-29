@@ -16,7 +16,6 @@ from viberr_app.scheduler_progress import (
     write_report,
 )
 
-
 STARTUP_LOCK = 839150276410
 logger = logging.getLogger(__name__)
 

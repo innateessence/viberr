@@ -54,7 +54,6 @@ from .task_routes import (
     workflow_stages,
 )
 
-
 SCHEMA_VERSION = 2
 SHARED_SCHEMA_VERSION = 5
 SNAPSHOT_SCHEMA_VERSION = 1

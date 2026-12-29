@@ -11,7 +11,6 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from playwright.sync_api import expect, sync_playwright
 
-
 # Chromium upgrades the `app` alias to HTTPS, but the fixture serves HTTP.
 BASE = f"http://{gethostbyname('app')}:8796"
 ARTIFACTS = Path("/artifacts")

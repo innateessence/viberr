@@ -52,7 +52,6 @@ from .test_issue_filing_integration import (
 from .test_review_integration import FINDINGS, review_source_response
 from .test_support import approve_test_project
 
-
 PAUSED_REVIEW_ID = 102
 REVOKED_ANALYSIS_ID = 103
 PRIVATE_ISSUE_BODY = "Private issue text for the mixed project test."

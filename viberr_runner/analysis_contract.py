@@ -20,7 +20,6 @@ from .finding_metadata import validate_analysis_identity as validate_analysis_id
 from .finding_metadata import validate_analysis_path as validate_analysis_path
 from .review_contract import blob_sha
 
-
 MAX_ANALYSIS_FILES = 8
 MAX_ANALYSIS_BLOB = 64 * 1024
 MAX_ANALYSIS_TOTAL = 384 * 1024

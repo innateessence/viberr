@@ -29,7 +29,6 @@ from viberr_runner.login_protocol import (
 from .managed_login import save_login
 from .provider_login import ProviderLogin
 
-
 BROWSER_KEY = "b" * 64
 STATE = "s" * 43
 MANUAL_URL = (

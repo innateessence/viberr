@@ -18,7 +18,6 @@ from .policy import ExecutionPolicy
 from .test_factory_acceptance import identity
 from .test_native_automatic import AutomaticClient
 
-
 SDK_AVAILABLE = find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.artifacts import pack

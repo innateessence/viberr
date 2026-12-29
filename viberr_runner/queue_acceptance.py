@@ -18,7 +18,6 @@ from .maintenance import Maintenance
 from .native_workspace import atomic_bytes
 from .recovery import ReconciliationRequired
 
-
 WAYPOINTS = {"agent-completed", "pushed", "pr-verified", "reporting-pending"}
 
 

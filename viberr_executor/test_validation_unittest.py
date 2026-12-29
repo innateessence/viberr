@@ -4,7 +4,6 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-
 ENTRYPOINT = Path(__file__).with_name("validation_unittest.py").resolve()
 
 

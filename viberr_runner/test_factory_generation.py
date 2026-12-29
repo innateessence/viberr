@@ -13,7 +13,6 @@ from viberr_runner.workspaces import git
 
 from . import test_factory_reviews as review_fixture
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 
 

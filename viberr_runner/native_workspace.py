@@ -10,7 +10,6 @@ from uuid import UUID
 
 from .workspaces import Workspace, WorkspaceError, git, private_directory
 
-
 BUILD_STORAGE_INSTRUCTIONS = (
     "Make intended source edits in /work. Ensure new files are visible under both the base and "
     "candidate Git ignore rules. The worker rejects a candidate with an ignored new file. "

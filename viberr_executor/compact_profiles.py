@@ -5,7 +5,6 @@ from dataclasses import replace
 from .dynamic_build import SETUP_PROFILE_ID, profiles as dynamic_profiles
 from .integrated_profiles import profiles as installed_profiles
 
-
 RUNTIME = "compact-worker-v1"
 REQUIRED_BOUNDARY_CHECKS = {
     "container-ceilings",

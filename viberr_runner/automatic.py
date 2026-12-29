@@ -10,7 +10,6 @@ from .native_contract import NativeContractError, canonical, digest
 from .native_workspace import atomic_bytes
 from .workspaces import private_directory
 
-
 MAX_PROPOSAL = 16 * 1024
 MAX_MANIFEST = 256 * 1024
 MAX_INPUTS = 128

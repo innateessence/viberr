@@ -6,7 +6,6 @@ import stat
 
 from .contracts import Rejected
 
-
 SHARED_PATHS = {
     Path("/run/viberr/worker/control-token"),
     Path("/run/viberr/worker/mediation-token"),

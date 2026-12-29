@@ -7,7 +7,6 @@ import threading
 
 from .worker_resources import MIB, ceilings_match
 
-
 CGROUP = Path("/sys/fs/cgroup")
 CODE_DIRECTORY = Path(__file__).parent
 MOUNT_TABLE = Path("/proc/self/mountinfo")

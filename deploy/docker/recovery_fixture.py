@@ -5,7 +5,6 @@ import os
 import sys
 from uuid import uuid4
 
-
 NAME = "Docker backup acceptance fixture"
 SECRET = "synthetic-backup-proof-without-provider-access"
 PROFILES = (("Restore fixture A", 45), ("Restore fixture B", 90))

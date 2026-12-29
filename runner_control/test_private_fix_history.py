@@ -13,7 +13,6 @@ from .models import Run, RunEvidence, RunRetention
 from .services import finish_run
 from .test_native_protocol import NativeProtocolMixin
 
-
 DIFF = (
     "diff --git a/player.py b/player.py\n"
     "--- a/player.py\n"

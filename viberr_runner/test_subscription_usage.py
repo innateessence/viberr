@@ -15,7 +15,6 @@ from .journal import Journal
 from .subscription_usage import NoRedirect, SubscriptionUsage, read_subscription_usage
 from .test_gates import CONFIG
 
-
 NOW = datetime(2026, 11, 26, tzinfo=UTC)
 RESET = NOW + timedelta(hours=1)
 

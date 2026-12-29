@@ -17,7 +17,6 @@ from runner_control.models import RunnerController, RunnerIdentity
 from runner_control.settings_models import RunnerSettings
 from viberr_runner.bootstrap_files import private_json
 
-
 ROOT = Path("/run/viberr/runner")
 STATE = Path("/var/lib/viberr")
 

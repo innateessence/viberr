@@ -3,7 +3,6 @@ from collections import defaultdict
 import django.core.validators
 from django.db import migrations, models
 
-
 UNBUDGETED = (0, 0, 0, 0)
 
 

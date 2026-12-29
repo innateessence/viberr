@@ -26,7 +26,6 @@ from .test_support import (
     verify_fixture_subscription,
 )
 
-
 SCHEDULE_WAIT = "Outside the processing schedule."
 RESERVE_WAIT = "Token reserve reached. New prompts are on hold."
 USAGE_WAIT = "New prompts are on hold until usage readings are available."

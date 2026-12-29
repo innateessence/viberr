@@ -15,7 +15,6 @@ from .native_contract import (
 )
 from .native_github import NativeGitHub, pull_repository_matches
 
-
 REQUEST_TIMEOUT = 3
 REVIEW_PAGE_SIZE = 100
 PULL_IDS = (

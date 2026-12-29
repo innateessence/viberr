@@ -4,7 +4,6 @@ import json
 import time
 from pathlib import Path
 
-
 REPORT_DIRECTORY = Path("/tmp")
 STALE_SECONDS = {"imports": 180, "publications": 180, "login_cleanup": 30}
 TIMESTAMPS = ("progress_at", "completed_at", "observed_at")

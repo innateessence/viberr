@@ -12,7 +12,6 @@ from viberr_runner.journal import Journal, JournalError
 from viberr_runner.controller import Controller
 from viberr_runner.test_runtime import ServerCase
 
-
 NOW = datetime(2026, 11, 16, 23, tzinfo=UTC)
 ACCOUNT = {"backend": "fake", "credential_id": 1, "project_ids": [1]}
 CONFIG = {

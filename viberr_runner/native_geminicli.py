@@ -8,7 +8,6 @@ from uuid import UUID
 from .native_codex import MAX_EVENTS, MAX_OUTPUT
 from .native_sessions import NativeSessionError
 
-
 TOKEN_FIELDS = {
     "input_tokens",
     "output_tokens",

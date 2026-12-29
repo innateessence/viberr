@@ -49,7 +49,6 @@ from .models import Run
 from .test_review_claims import ReviewClaimFixture
 from .test_support import approve_test_project
 
-
 PATH = "scripts/check.sh"
 CONTENT = b"printf '%s\\n' incompatible\n"
 PREVIOUS_CONTENT = b"printf '%s\\n' compatible\n"

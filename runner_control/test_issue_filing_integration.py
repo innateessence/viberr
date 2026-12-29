@@ -34,7 +34,6 @@ from .test_analysis_integration import (
 )
 from .test_support import approve_test_project
 
-
 ACTOR_ID = 28
 ISSUE_ID = 712
 ISSUE_NUMBER = 23

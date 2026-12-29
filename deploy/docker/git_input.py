@@ -7,7 +7,6 @@ import shutil
 import stat
 import subprocess
 
-
 SHA = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 
 

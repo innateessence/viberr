@@ -11,7 +11,6 @@ from .integrated_profiles import VERSIONS
 from .managed_login import install_login
 from .private_review_task import TRIAGE_PROVIDERS, private_stdin, private_workflow
 
-
 CODEX_DISABLED = (
     "plugins",
     "hooks",

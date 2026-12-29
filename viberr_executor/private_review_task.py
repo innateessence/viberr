@@ -5,7 +5,6 @@ import json
 from .artifacts import unpack
 from .contracts import Rejected
 
-
 ROLE = "reviewer-code"
 REVIEW_ISOLATION_CHECK = "private_review_no_execution"
 ANALYSIS_ISOLATION_CHECK = "private_analysis_no_execution"

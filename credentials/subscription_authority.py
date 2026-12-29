@@ -2,7 +2,6 @@ from viberr_runner.login_protocol import FINGERPRINT
 
 from .models import Credential, SubscriptionLogin
 
-
 SUBSCRIPTION_PROVIDERS = {Credential.Provider.CODEX, Credential.Provider.CLAUDE}
 
 

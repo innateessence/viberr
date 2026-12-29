@@ -15,7 +15,6 @@ import sys
 from viberr_executor.ollama_relay import resolve_endpoint
 from viberr_runner.opencode_connection import valid_model
 
-
 TIMEOUT = 3
 MAX_BODY = 256 * 1024
 GITHUB_REPOSITORY_PATH = re.compile(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")

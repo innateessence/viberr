@@ -11,7 +11,6 @@ import socket
 import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
 
-
 AGY = "/usr/local/bin/agy"
 PINNED_VERSION = Path("/opt/geminicli-version")
 OUTPUT_LIMIT = 8192

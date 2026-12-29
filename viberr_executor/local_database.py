@@ -12,7 +12,6 @@ import subprocess
 import sys
 import time
 
-
 BIN = Path("/usr/lib/postgresql/15/bin")
 UID = 10002
 PROCESS_INSPECTOR = """

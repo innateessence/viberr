@@ -18,7 +18,6 @@ from viberr_executor.client import (
 
 from .client import APIError, AmbiguousRequest, AuthenticationError, ConflictError
 
-
 RELAY_SECONDS = 15
 
 

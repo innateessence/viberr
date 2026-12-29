@@ -15,7 +15,6 @@ from .native_contract import NativeContractError, canonical, digest, plan_docume
 from .native_sessions import NativeSessionError
 from .native_workspace import BUILD_STORAGE_INSTRUCTIONS
 
-
 BASE_ROLES = ("intake", "specification", "build", "reviewer-code", "decision")
 ROLE_OUTPUTS = {
     "intake": {

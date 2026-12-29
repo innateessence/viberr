@@ -21,7 +21,6 @@ from .validators import (
     valid_window_time,
 )
 
-
 SCHEDULE_MODE_LABELS = {
     "continuous": "Continuous",
     "windows": "Scheduled time ranges",

@@ -33,7 +33,6 @@ from viberr_runner.recovery import ReconciliationRequired
 from viberr_runner.review_batches import Change, Hunk, ReviewFile, partition_review
 from viberr_runner.workspaces import WorkspaceError, git
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.contracts import Limits, Profile

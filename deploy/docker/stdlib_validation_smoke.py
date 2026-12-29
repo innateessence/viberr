@@ -11,7 +11,6 @@ from viberr_runner.analysis_contract import probe_source
 from viberr_runner.native_validation import CandidateSource
 from viberr_runner.validation_cli import run_candidate
 
-
 TEST = b"""\
 import importlib.util
 import os

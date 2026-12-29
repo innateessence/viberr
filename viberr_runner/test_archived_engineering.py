@@ -6,7 +6,6 @@ from uuid import uuid4
 
 from .compact_evidence import digest, validate_payload
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.contracts import Profile

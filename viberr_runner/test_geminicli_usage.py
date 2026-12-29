@@ -10,7 +10,6 @@ from .journal import Journal
 from .test_gates import CONFIG, NOW
 from .test_subscription_gates import BoundUsage, staged_budget
 
-
 OBSERVED = datetime(2026, 12, 23, 12, tzinfo=UTC)
 RESET = OBSERVED + timedelta(days=2)
 MODEL = "fixture-gemini-model"

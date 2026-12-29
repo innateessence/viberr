@@ -25,7 +25,6 @@ from .test_analysis_integration import REPOSITORY, AnalysisIntegrationFixture
 from .test_support import approve_test_project
 from .triage_evidence import DISCARDED_REPORT
 
-
 ISSUE = 4
 RELATED = 12
 ISSUE_BODY = "This report requests real-device testing. See #12 for background."
