@@ -33,7 +33,6 @@ from .plan_presentation import (
     report_run,
 )
 
-
 REPORT_FIELDS = {
     "schema_version",
     "allowed",

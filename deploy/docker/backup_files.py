@@ -8,7 +8,6 @@ import shutil
 import stat
 import tarfile
 
-
 VOLUMES = (
     "application-secrets",
     "database-secrets",

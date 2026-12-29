@@ -36,7 +36,6 @@ from .publication_acceptance import (
 )
 from .workspaces import private_directory, validate_branch
 
-
 RUNTIME = "compact-worker-v1"
 SERVICES = {"app", "postgres", "runner", "worker"}
 REVIEWERS = {"reviewer-code", "reviewer-security", "reviewer-ux", "reviewer-ui"}

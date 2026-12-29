@@ -31,7 +31,6 @@ from .settings_models import RunnerSettings
 from .test_private_fix import PrivateFixFixture
 from .test_support import approve_test_project, claim_hints
 
-
 OPERATOR_TOKEN = "fixture-private-inspection-token"
 
 

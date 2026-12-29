@@ -4,7 +4,6 @@ import os
 import stat
 from pathlib import Path
 
-
 FILES = {
     "database/password": "VIBERR_POSTGRES_PASSWORD",
     "application/api-token": "VIBERR_API_TOKEN",

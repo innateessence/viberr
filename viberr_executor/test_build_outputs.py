@@ -21,7 +21,6 @@ from .build_outputs import (
 from .contracts import ArtifactRemoved, NotFound, digest
 from .slot_build_outputs import STAGING_SECONDS, BuildOutputStore
 
-
 SELECTION = "scratch/release.zip"
 
 

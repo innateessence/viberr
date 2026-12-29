@@ -25,7 +25,6 @@ from .test_auto_import import issue
 from .test_fixtures import assess_issue
 from .test_selection import source_repository
 
-
 NEXT_PAGE = {"link": '<https://other.example/untrusted?page=50>; rel="next"'}
 
 

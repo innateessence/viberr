@@ -12,7 +12,6 @@ from zipfile import ZipFile
 
 from .client import Client
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.build_outputs import (

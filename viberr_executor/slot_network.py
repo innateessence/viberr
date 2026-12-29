@@ -6,7 +6,6 @@ import subprocess
 
 from .worker import JOB_UIDS
 
-
 CHAIN = "VIBERR_TASK"
 
 

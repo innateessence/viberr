@@ -19,7 +19,6 @@ from viberr_runner import factory_acceptance as factory
 from viberr_runner.native_contract import digest
 from viberr_runner.factory_routing import default_configuration, route
 
-
 SDK_AVAILABLE = find_spec("viberr_executor") is not None
 
 

@@ -11,7 +11,6 @@ from viberr_runner.compact_evidence import (
     validate_compact_report,
 )
 
-
 MAX_REPORT = 64 * 1024**2
 
 

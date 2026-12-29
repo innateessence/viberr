@@ -6,7 +6,6 @@ import re
 from .analysis_probe import AnalysisContractError
 from .native_contract import branch
 
-
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 IDENTITY_FIELDS = {"repository_id", "owner_id", "branch", "sha", "day"}
 UNSAFE_DISPLAY = re.compile(

@@ -10,7 +10,6 @@ from . import test_native_review as fixture
 from .client import AmbiguousRequest, ConflictError
 from .native_lifecycle import NativeLifecycle
 
-
 if fixture.SDK_AVAILABLE:
     from viberr_executor.validation_profile import STDLIB_PROFILE_ID
 

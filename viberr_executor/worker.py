@@ -5,7 +5,6 @@ from pathlib import Path
 import signal
 import time
 
-
 NATIVE_RENDER_UID = 10004
 NATIVE_APP_UID = 10005
 JOB_UIDS = (1000, NATIVE_RENDER_UID, NATIVE_APP_UID)

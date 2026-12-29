@@ -5,7 +5,6 @@ import subprocess
 import sys
 import unittest
 
-
 SUITE_ARG = "--suite"
 SUITE_COMPLETED = 86
 

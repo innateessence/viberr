@@ -3,7 +3,6 @@ from urllib.parse import urlencode, urlsplit
 from django.core.signing import BadSignature, Signer
 from django.urls import reverse
 
-
 WORKSPACE_LABELS = {
     "project_list": "Projects",
     "index": "Queue",

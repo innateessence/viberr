@@ -68,7 +68,6 @@ from .trial_scope import (
     trial_item_allowed,
 )
 
-
 ISSUE_CLOSED_CANCELLATION = "GitHub issue was closed."
 REVIEW_WAIT_REASON = "Waiting for private review."
 ANALYSIS_WAIT_REASON = "Waiting for private project analysis."

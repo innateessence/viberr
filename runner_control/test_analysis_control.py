@@ -39,7 +39,6 @@ from .test_native_protocol import NativeProtocolMixin
 from .test_review_claims import ReviewClaimFixture
 from .test_support import approve_test_project
 
-
 PAUSED = {"error": "Native execution is paused.", "code": "analysis_paused"}
 
 

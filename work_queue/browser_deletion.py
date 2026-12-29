@@ -7,7 +7,6 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright, expect
 
-
 BASE = "http://deletion-preview:8000"
 ARTIFACTS = Path("/artifacts")
 

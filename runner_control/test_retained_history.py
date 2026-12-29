@@ -17,7 +17,6 @@ from .settings_models import RunnerSettings
 from .test_native_protocol import NativeProtocolMixin
 from .test_support import approve_test_project
 
-
 OPERATOR_TOKEN = "operator-history-test-token"
 PRIVATE_BYTES = b"controlled-retained-history-bytes\x00\xff"
 

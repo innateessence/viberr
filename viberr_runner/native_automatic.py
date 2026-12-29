@@ -10,7 +10,6 @@ from viberr_executor.dynamic_build import SETUP_PROFILE_ID, context_document
 
 from .native_contract import sha, validate_execution_identity
 
-
 IDENTITY_KEYS = (
     "runtime",
     "protocol_version",

@@ -15,7 +15,6 @@ from viberr_runner.reference_docs import ReferenceError, validate_catalog
 
 from .validators import normalize_fork_url, normalize_repository_url, validate_branch
 
-
 MAX_OPEN_PRS = 32767
 
 

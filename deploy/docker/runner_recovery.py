@@ -10,7 +10,6 @@ from pathlib import Path
 import stat
 from uuid import UUID
 
-
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 RENAME_NOREPLACE = 1
 

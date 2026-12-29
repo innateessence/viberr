@@ -1,7 +1,6 @@
 import re
 from urllib.parse import urlsplit
 
-
 REPOSITORY = r"[a-z0-9_.-]+/[a-z0-9_.-]+"
 ISSUE_NUMBER = r"[1-9][0-9]{0,18}"
 REFERENCES = re.compile(

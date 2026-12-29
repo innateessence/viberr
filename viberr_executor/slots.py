@@ -45,7 +45,6 @@ from .validation_profile import BUILD_ARGV, STDLIB_ARGV, uses_validation_copy
 from .worker import JOB_UIDS, kill_task_group, terminate_children
 from .worker_resources import BuildResourceSamples, MIB
 
-
 PROTOCOL_VERSION = 2
 RUNTIME = "compose-slot-v2"
 MAX_ARTIFACT_STORAGE = 512 * 1024**2

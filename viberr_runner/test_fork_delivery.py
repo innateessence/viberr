@@ -36,7 +36,6 @@ from .test_native_delivery import Host
 from .test_native_lifecycle import Executor
 from .workspaces import WorkspaceManager, git
 
-
 UPSTREAM = "https://github.com/owner/repo.git"
 FORK = "https://github.com/contributor/repo-fork.git"
 SELECTION = {"repository": "contributor/repo-fork", "repository_id": 23, "owner_id": 7}

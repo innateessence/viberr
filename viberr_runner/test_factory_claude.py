@@ -23,7 +23,6 @@ from viberr_runner.native_codex import MAX_EVENTS, MAX_LINE, MAX_OUTPUT
 from viberr_runner.native_sessions import NativeSessionError
 from viberr_runner.policy import default_execution_policy
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.claude_task import ALTERNATE_AUTH, READ_ONLY_ROLES

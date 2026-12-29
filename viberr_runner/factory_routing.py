@@ -9,7 +9,6 @@ import re
 
 from .automatic import BUILD_FILENAMES, dependency_path
 
-
 AGENT_ROLES = (
     "intake",
     "specification",

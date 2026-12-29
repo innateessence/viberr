@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta
 
-
 WINDOW_MINUTES = {"weekly": 7 * 24 * 60, "five_hour": 5 * 60}
 
 

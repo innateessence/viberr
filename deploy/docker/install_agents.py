@@ -8,7 +8,6 @@ import platform
 import tarfile
 import urllib.request
 
-
 RELEASES = {
     "x86_64": (
         "x64",

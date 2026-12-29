@@ -6,7 +6,6 @@ from django.conf import settings
 
 from .models import QueueItem
 
-
 TRIAL_SCOPE_CONFLICT = (
     "This work no longer matches the operator's two-issue trial scope."
 )

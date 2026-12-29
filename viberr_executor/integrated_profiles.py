@@ -4,7 +4,6 @@ from .contracts import Profile
 from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 from .worker_resources import worker_limits
 
-
 VERSIONS = {"codex": "0.169.0", "claude": "2.1.118", "opencode": "1.19.5"}
 MODEL_HOSTS = (
     "chatgpt.com",

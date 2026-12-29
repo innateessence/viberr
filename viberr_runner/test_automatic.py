@@ -19,7 +19,6 @@ from .automatic import (
 )
 from .native_validation import CandidateSource
 
-
 PACKAGE = {
     "name": "fixture-tool",
     "version": "1.0",

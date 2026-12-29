@@ -30,7 +30,6 @@ from .test_native_protocol import NativeProtocolMixin
 from .test_review_claims import ReviewClaimFixture
 from .test_support import approve_test_project
 
-
 REPORT = {
     "recommendation": "ready",
     "reason": "The scope is clear.",

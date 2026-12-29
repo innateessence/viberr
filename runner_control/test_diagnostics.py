@@ -21,7 +21,6 @@ from .settings_models import RunnerSchedule, TokenBudgetEntry, set_runner_token_
 from .test_shared_selection import SelectionFixture
 from .test_support import approve_test_project, set_test_token_budgets
 
-
 NOW = datetime(2026, 6, 5, 15, 0, tzinfo=UTC)
 
 

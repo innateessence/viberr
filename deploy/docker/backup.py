@@ -21,7 +21,6 @@ from .backup_files import (
     restore,
 )
 
-
 ROOT = Path("/var/lib/viberr-backups")
 RUNTIME = "compact-worker-v1"
 

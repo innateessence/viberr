@@ -48,7 +48,6 @@ from .plan_presentation import (
 )
 from .services import json_digest
 
-
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 MAX_ANALYSIS_REPORTS_PER_PROJECT = 10
 

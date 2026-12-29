@@ -49,7 +49,6 @@ from .recovery_services import request_cancellation
 from .services import RunConflict, append_evidence, lock_controller
 from .settings_models import RunnerSettings
 
-
 PROVIDER_CLOCK_SKEW = timedelta(seconds=5)
 
 

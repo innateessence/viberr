@@ -8,7 +8,6 @@ import socket
 import ssl
 from urllib.parse import urlsplit
 
-
 PATHS = {
     "/api/tags",
     "/api/show",

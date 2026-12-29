@@ -46,7 +46,6 @@ from .decisions import (
 from .models import QueueItem
 from .services import REVIEW_WAIT_REASON, item_capacity_wait_reason, source_wait_reason
 
-
 ROW_SALT = "queue-issue-readiness"
 BULK_SALT = "queue-stale-issue-snapshot"
 

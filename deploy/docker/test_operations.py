@@ -4,7 +4,6 @@ import subprocess
 import tempfile
 import unittest
 
-
 FAKE_DOCKER = """#!/bin/bash
 printf '%s\\0' "$*" >> "$CALL_LOG"
 case "$*" in

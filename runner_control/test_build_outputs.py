@@ -40,7 +40,6 @@ from .test_support import (
     provision_test_profile,
 )
 
-
 OUTPUT_PATH = "scratch/example.zip"
 OPERATOR_TOKEN = "operator-authorization-fixture"
 RUNNER_TOKEN = "build-output-runner-fixture"

@@ -3,7 +3,6 @@ import importlib.util
 
 from .compact_evidence import boundary_proof, digest
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.compact_profiles import REQUIRED_BOUNDARY_CHECKS

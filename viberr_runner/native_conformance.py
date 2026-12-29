@@ -17,7 +17,6 @@ from uuid import UUID
 
 from .native_sessions import NativeSession, NativeSessionError
 
-
 FACTORY_ROLES = (
     "intake",
     "specification",

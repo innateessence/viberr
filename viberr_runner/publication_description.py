@@ -24,7 +24,6 @@ from .native_contract import (
 from .native_validation import candidate_dependency_digest
 from .workspaces import WorkspaceError, git
 
-
 FIXED_CHECKS = {
     "black": "Black formatting",
     "ruff": "Ruff lint",

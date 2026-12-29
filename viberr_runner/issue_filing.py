@@ -25,7 +25,6 @@ from .native_contract import (
 from .native_github import NativeGitHub, pull_repository_matches
 from .review_feedback import REQUEST_TIMEOUT
 
-
 ISSUE_PAGE_SIZE = 50
 ISSUE_PAGE_LIMIT = 6
 ISSUE_SCOPE = {

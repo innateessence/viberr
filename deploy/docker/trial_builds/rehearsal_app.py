@@ -19,7 +19,6 @@ from django.core.serializers.json import DjangoJSONEncoder
 from django.http import JsonResponse
 from django.utils.crypto import constant_time_compare
 
-
 RUNNER_TOKEN = "trial-rehearsal-runner"
 OPERATOR_TOKEN = "trial-rehearsal-operator"
 TRIAL_SCOPE = "99:1001,1002"

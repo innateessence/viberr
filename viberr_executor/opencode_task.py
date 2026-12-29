@@ -6,7 +6,6 @@ import os
 import re
 from urllib.parse import urlsplit
 
-
 ROLES = {
     "intake",
     "specification",

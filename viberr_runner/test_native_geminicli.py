@@ -11,7 +11,6 @@ from .native_codex import AUTH_PROMPT, MAX_EVENTS, MAX_OUTPUT, auth_source
 from .native_geminicli import GeminiEvents
 from .native_sessions import NativeSession, NativeSessionError
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.artifacts import result_manifest

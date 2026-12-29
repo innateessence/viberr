@@ -27,7 +27,6 @@ from viberr_runner.test_native_evidence import receipt as delivery_receipt
 from viberr_runner.test_native_conformance import transcript
 from viberr_runner.publication_acceptance import timestamp
 
-
 SDK_AVAILABLE = find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.validation_profile import CHECK_IDS, ValidationProfile

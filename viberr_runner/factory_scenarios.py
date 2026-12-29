@@ -31,7 +31,6 @@ from .publication_acceptance import (
     timestamp,
 )
 
-
 FAILURE_CASES = frozenset(
     {
         "failed-check-repair",

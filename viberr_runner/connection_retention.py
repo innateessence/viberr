@@ -7,7 +7,6 @@ from viberr_executor.contracts import Conflict, canonical, identifier, sha256
 from viberr_executor.managed_login import bounded_json
 from viberr_executor.runtime import durable
 
-
 CONNECTION_LIMIT = 1000
 CONNECTION_BATCH = 100
 CAPACITY_REASON = (

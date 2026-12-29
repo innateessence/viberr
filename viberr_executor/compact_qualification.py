@@ -23,7 +23,6 @@ from .slots import BASELINE_REQUIREMENTS
 from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 from .worker_resources import MIB, worker_limits
 
-
 PROBE = r"""import os,pathlib,socket,subprocess
 assert os.getuid() == os.geteuid() == 1000
 assert os.getgroups() == []

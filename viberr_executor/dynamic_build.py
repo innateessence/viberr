@@ -6,7 +6,6 @@ from .build_outputs import BuildOutputError, parse_build_outputs
 from .build_plan import PACKAGE_HOSTS, package_host, parse_build_plan
 from .contracts import Profile, Rejected, canonical, digest, identifier, sha256
 
-
 SETUP_PROFILE_ID = "dynamic-build-setup"
 VALIDATION_PROFILE_ID = "dynamic-build-validation"
 TASK_ARGV = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.build_task")

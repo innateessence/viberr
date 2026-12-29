@@ -29,7 +29,6 @@ from .plan_presentation import (
 from .services import RunConflict, json_digest, lock_controller
 from .task_routes import route, workflow_stages
 
-
 PAGE_SIZE = 32
 WORKFLOWS = {QueueItem.Source.PULL: "review", QueueItem.Source.ANALYSIS: "analysis"}
 

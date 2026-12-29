@@ -7,7 +7,6 @@ import subprocess
 
 from deploy.docker.install_agents import install
 
-
 GEMINICLI_VERSION = "1.6.3"
 GEMINICLI_RELEASE = f"{GEMINICLI_VERSION}-6436761342181376"
 GEMINICLI_ARTIFACTS = {

@@ -8,7 +8,6 @@ from projects.models import Project
 
 from .models import Credential
 
-
 TEST_KEY = Fernet.generate_key().decode("ascii")
 
 

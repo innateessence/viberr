@@ -6,7 +6,6 @@ import secrets
 import stat
 import tempfile
 
-
 ROOT = Path("/run/viberr")
 
 

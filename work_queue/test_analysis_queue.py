@@ -44,7 +44,6 @@ from .test_auto_import import issue
 from .test_review_sync import raw_pull
 from .test_selection import source_repository
 
-
 NOW = datetime(2026, 12, 17, 23, 30, tzinfo=UTC)
 TOMORROW = NOW + timedelta(hours=1)
 

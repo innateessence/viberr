@@ -12,7 +12,6 @@ from runner_control.retention import purge_expired_build_outputs, purge_retained
 from viberr_app.scheduler_progress import STALE_SECONDS, write_report
 from work_queue.import_jobs import tick
 
-
 logger = logging.getLogger(__name__)
 
 

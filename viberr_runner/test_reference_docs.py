@@ -10,7 +10,6 @@ from unittest.mock import call, patch
 
 from viberr_runner import reference_docs as docs
 
-
 HOST = "docs.example.com"
 URL = f"https://{HOST}/devices/Device_v1.0-guide.html"
 PUBLIC_IPV4 = "93.184.216.34"

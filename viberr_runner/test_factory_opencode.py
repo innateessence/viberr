@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 from viberr_runner.native_sessions import NativeSessionError
 
-
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.artifacts import pack, result_manifest

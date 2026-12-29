@@ -20,7 +20,6 @@ from .build_plan import MIB, BuildPlanError, parse_build_plan, validate_locks
 from .build_task import DOWNLOAD_WAIT, _run_checks, _verify_locks, run
 from .contracts import digest
 
-
 LOCK = b"version=1.0\n"
 PACKAGE = b"package content"
 TOKEN = "grant_" + "a" * 48

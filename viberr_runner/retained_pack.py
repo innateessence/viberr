@@ -6,7 +6,6 @@ import zlib
 
 from .private_fix import safe_diff
 
-
 MAX_PACK_OBJECTS = 12_000
 MAX_EXPANDED_BYTES = 24 * 1024 * 1024
 MAX_TREE_ENTRIES = 50_000

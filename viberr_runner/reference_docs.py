@@ -15,7 +15,6 @@ from unicodedata import category
 
 from .finding_metadata import CREDENTIAL, SOURCE_CREDENTIAL
 
-
 MAX_CATALOG_URLS = 6
 MAX_URL_LENGTH = 2048
 MAX_TEXT_BYTES = 24 * 1024

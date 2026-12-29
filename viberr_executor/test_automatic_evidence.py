@@ -41,7 +41,6 @@ from .slot_build_outputs import BuildOutputStore
 from .slot_processes import task_states
 from .worker import NATIVE_RENDER_UID, kill_task_group, task_pids, terminate_children
 
-
 GRADLE_JUNIT = b"""<?xml version="1.0" encoding="UTF-8"?>
 <testsuite name="FrameBudgetTest" tests="2" skipped="0" failures="0" errors="0">
  <properties/><testcase name="primary" classname="FrameBudgetTest"/>
@@ -591,8 +590,7 @@ class AutomaticSubprocessTests(unittest.TestCase):
             )
 
         status, report = self.execute(
-            SAFE_TEST
-            + """
+            SAFE_TEST + """
     def test_produce_package(self):
         import os
         from pathlib import Path
@@ -610,9 +608,7 @@ class AutomaticSubprocessTests(unittest.TestCase):
         self.assertEqual(status, 0, report)
 
     def test_task_uid_generates_fresh_evidence_for_root_receipt(self):
-        status, report = self.execute(
-            SAFE_TEST
-            + """
+        status, report = self.execute(SAFE_TEST + """
     def test_unprivileged_and_receipt_protected(self):
         import os
         from pathlib import Path
@@ -624,8 +620,7 @@ class AutomaticSubprocessTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             (private / "result.json").write_text("forged")
         subprocess.Popen(["python", "-c", "import time; time.sleep(30)"], start_new_session=True)
-"""
-        )
+""")
         self.assertEqual(status, 0)
         self.assertEqual(report["checks"][0]["evidence"][0]["tests"], 2)
 
@@ -711,13 +706,10 @@ time.sleep(30)
         self.assertEqual(task_pids(), [])
 
     def test_native_interruption_reaps_candidate_and_renderer_without_a_receipt(self):
-        screen = (
-            NATIVE_SCREEN.removesuffix(b"time.sleep(30)\n")
-            + b"""
+        screen = NATIVE_SCREEN.removesuffix(b"time.sleep(30)\n") + b"""
 (Path(os.environ["VIBERR_BUILD_DIR"]) / "ready").touch()
 time.sleep(30)
 """
-        )
         for stage in ("early", "render"):
             with self.subTest(stage=stage):
                 status, report = self.execute(
@@ -791,11 +783,9 @@ exit 31
         self.assertEqual(report["checks"][0]["exit_code"], 31)
 
     def test_source_edit_cannot_influence_a_later_test(self):
-        files, step = self.shell_step(
-            b"""printf 'pass\n' > check.py
+        files, step = self.shell_step(b"""printf 'pass\n' > check.py
 printf changed > "$VIBERR_BUILD_DIR/done"
-"""
-        )
+""")
         status, report = self.execute(extra=files, before=(step,))
         self.assertEqual(status, 1)
         self.assertIn("original candidate source", report["reason"])
@@ -828,15 +818,12 @@ printf changed > "$VIBERR_BUILD_DIR/done"
                 self.assertIsNone(report["checks"][1]["exit_code"])
 
     def test_earlier_command_can_prepare_scratch_inputs_for_a_later_test(self):
-        files, step = self.shell_step(
-            b"""mkdir "$VIBERR_BUILD_DIR/deps"
+        files, step = self.shell_step(b"""mkdir "$VIBERR_BUILD_DIR/deps"
 printf input > "$VIBERR_BUILD_DIR/deps/data"
 printf done > "$VIBERR_BUILD_DIR/done"
-"""
-        )
+""")
         status, report = self.execute(
-            SAFE_TEST
-            + """
+            SAFE_TEST + """
     def test_generated_dependency(self):
         import os
         from pathlib import Path

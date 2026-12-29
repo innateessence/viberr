@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 from .journal import Journal, JournalError
 from .token_budgets import subscription_limits, valid_policy
 
-
 AccountKey = tuple[str, int | None]
 SUBSCRIPTION_BACKENDS = {"codex", "claude", "geminicli"}
 DEFAULT_USAGE_MAX_AGE_SECONDS = 300

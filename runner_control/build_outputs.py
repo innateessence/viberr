@@ -33,7 +33,6 @@ from .services import (
     verify_active,
 )
 
-
 UNAVAILABLE = "This build output is unavailable."
 DOCUMENT_DAYS = "plan_retention_days"
 

@@ -31,7 +31,6 @@ from .github import pull_revision
 from .models import MergeEvidence, QueueItem
 from .trial_scope import current_trial_scope, restrict_trial_items
 
-
 ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
 ISSUE_HOLD_LABELS = ("viberr:hold", "vibearr:hold")
 ISSUE_AUTHOR_NOT_PERMITTED = "Issue author is not permitted."

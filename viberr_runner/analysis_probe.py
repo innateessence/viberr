@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import unittest
 
-
 PROBE_FIELDS = {"function", "control", "args", "error"}
 MAX_SUBJECT_BYTES = 64 * 1024
 MAX_PROBE_BYTES = 4096

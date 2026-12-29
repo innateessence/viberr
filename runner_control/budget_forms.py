@@ -4,7 +4,6 @@ from django.utils.crypto import salted_hmac
 
 from .settings_models import TokenBudgetEntry, validate_token_budget_entries
 
-
 BUDGET_WINDOWS = (
     (TokenBudgetEntry.Window.WEEKLY, "Weekly"),
     (TokenBudgetEntry.Window.FIVE_HOUR, "Five-hour"),

@@ -18,7 +18,6 @@ from .drain import change
 from .journal import Journal
 from .review_feedback import publish_review
 
-
 ACTOR = 50
 TOKEN = "repository-publication-fixture"
 REPOSITORY = "example/project"

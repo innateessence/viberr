@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 from struct import pack
 
-
 CREATE_RULESET = 444
 ADD_RULE = 445
 RESTRICT_SELF = 446

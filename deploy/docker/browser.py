@@ -21,7 +21,6 @@ from viberr_runner.browser_receipts import (
     validate_capture_receipts,
 )
 
-
 ROOT = Path("/artifacts")
 BASE = os.environ.get("VIBERR_BROWSER_BASE_URL", "http://viberr:8000")
 BROWSER_LOOPBACK = "http://127.0.0.1:8000"
@@ -80,13 +79,11 @@ for (const [id, model] of [["90001", "first:latest"], ["90002", "second:latest"]
     await analysis.get_by_label("Custom model ID", exact=True).fill(
         "custom-analysis:v2"
     )
-    submitted = await fix_connection.evaluate(
-        """connection => {
+    submitted = await fix_connection.evaluate("""connection => {
         const data = new FormData(connection.form);
         return ["implementation_model", "review_model", "analysis_model"]
             .map(field => data.getAll(`runner-${field}`));
-    }"""
-    )
+    }""")
     if submitted != [["first:latest"], ["gpt-6.3-astra"], ["custom-analysis:v2"]]:
         raise RuntimeError("Task model controls did not submit the selected IDs.")
 
@@ -1057,8 +1054,7 @@ async def capture_build_outputs(page, name, folder):
             "document.documentElement.scrollWidth <= window.innerWidth"
         )
         if name == "mobile":
-            assert await button.evaluate(
-                """button => {
+            assert await button.evaluate("""button => {
                     const label = button.querySelector("span");
                     const original = label.textContent;
                     label.textContent = "Download scratch/" + "a".repeat(255) + "/site.zip";
@@ -1067,8 +1063,7 @@ async def capture_build_outputs(page, name, folder):
                         && document.documentElement.scrollWidth <= window.innerWidth;
                     label.textContent = original;
                     return fits;
-                }"""
-            )
+                }""")
         screenshot = folder / f"history-build-outputs-{name}.png"
         await section.screenshot(path=str(screenshot))
 
