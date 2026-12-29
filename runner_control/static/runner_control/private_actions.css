@@ -1,0 +1,7 @@
+.private-action-controls { margin: 12px 0; }
+.private-action-controls[hidden] { display: none; }
+.private-action-controls[aria-busy="true"] button { cursor: progress; }
+
+@media (max-width: 800px) {
+  .private-action-controls button { min-height: 44px; }
+}

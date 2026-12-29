@@ -1591,6 +1591,118 @@ class StdlibLifecycleTests(unittest.TestCase):
             [entry["outcome"] for entry in self.queue.finishes], ["fixed_privately"]
         )
 
+    def prepare_private_retention(self):
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["fix_intent"] = "private"
+        snapshot["effective"]["issue_credential_id"] = 2
+        snapshot["credential_references"] = [{"id": 2, "secret_version": 1}]
+        self.queue.private_source_reader = True
+        self.advance("finish_private_fix")
+
+    def assert_confirmed_private_retention(self, submitted):
+        from hashlib import sha256
+
+        from viberr_runner.retained_candidate import (
+            RetainedCandidate,
+            decode_bundle,
+            validate_bundle,
+        )
+
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "fixed_privately")
+        binding = RetainedCandidate(**submitted["binding"])
+        self.assertEqual(binding.workspace_id, self.run_id)
+        self.assertEqual(
+            binding.head_sha, git(["rev-parse", "HEAD"], self.workspace.checkout)
+        )
+        bundle = decode_bundle(submitted["bundle"], submitted["bundle_digest"])
+        self.assertEqual(sha256(bundle).hexdigest(), submitted["bundle_digest"])
+        validate_bundle(bundle, binding)
+        self.state = self.journal.load()
+        self.assertNotIn(submitted["bundle"], json.dumps(self.state))
+        self.assertEqual(
+            self.state["native"]["retention"],
+            {
+                "state": "confirmed",
+                "attempts": 2,
+                "bundle_digest": submitted["bundle_digest"],
+            },
+        )
+        recovered = self.engine()
+        recovered.state = self.state
+        self.assertEqual(recovered.retain_private_candidate(), "confirmed")
+
+    def test_retention_restarts_after_interruption_before_upload(self):
+        self.prepare_private_retention()
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            self.assertEqual(run_id, self.run_id)
+            self.assertTrue(checkpoint())
+            self.assertEqual(self.queue.artifacts[-1]["kind"], PRIVATE_FIX)
+            uploads.append(deepcopy(payload))
+            if len(uploads) == 1:
+                raise KeyboardInterrupt(
+                    "Fixture stopped before sending the first upload."
+                )
+            return {"bundle_digest": payload["bundle_digest"]}
+
+        self.queue.upload_retained_fix = upload
+        with self.assertRaises(KeyboardInterrupt):
+            self.engine().step(self.state)
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["retention"]["state"], "pending")
+        self.assertFalse(self.queue.finishes)
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        first, second = uploads
+        self.assertEqual(first, second)
+        self.assert_confirmed_private_retention(second)
+        self.assertEqual(len(uploads), 2)
+
+    def test_retention_restarts_and_reads_idempotent_receipt_after_commit(self):
+        self.prepare_private_retention()
+        stored = []
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            self.assertEqual(run_id, self.run_id)
+            self.assertTrue(checkpoint())
+            uploads.append(deepcopy(payload))
+            if not stored:
+                stored.append(deepcopy(payload))
+                raise AmbiguousRequest(
+                    "Fixture lost the response after storing the bundle."
+                )
+            self.assertEqual(payload, stored[0])
+            return {"bundle_digest": payload["bundle_digest"]}
+
+        self.queue.upload_retained_fix = upload
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.state = self.journal.load()
+        self.assertEqual(self.state["native"]["retention"]["state"], "pending")
+        self.assertNotIn(stored[0]["bundle"], json.dumps(self.state))
+        self.assertFalse(self.queue.finishes)
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assert_confirmed_private_retention(stored[0])
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual(len(stored), 1)
+
+    def test_private_result_finishes_after_invalid_retention_receipts(self):
+        self.prepare_private_retention()
+        uploads = []
+
+        def upload(run_id, payload, *, checkpoint):
+            uploads.append(deepcopy(payload))
+            return {"bundle_digest": "1" * 64}
+
+        self.queue.upload_retained_fix = upload
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.assertEqual(self.engine().step(self.state), "continue")
+        self.assertEqual(self.engine().step(self.state), "reporting_pending")
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "fixed_privately")
+        self.assertEqual(self.state["native"]["retention"]["state"], "unavailable")
+        self.assertEqual(len(uploads), 3)
+        self.assertTrue(all(payload == uploads[0] for payload in uploads))
+
     def test_withheld_private_manual_instructions_stop_paused_worker_after_restart(
         self,
     ):

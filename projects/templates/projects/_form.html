@@ -80,10 +80,11 @@
   {% include "projects/_field.html" with field=form.publish_reviews publication_workflow="review_prs" %}
   {% include "projects/_field.html" with field=form.file_issues publication_workflow="analyze_project" %}
 </fieldset>
-<details{% if runner_form.errors or form.credential.errors or form.validation_profile.errors or form.max_open_prs.errors or form.documentation_urls.errors or form.permitted_author_ids.errors or form.backfill_issues.errors %} open{% endif %}>
+<details{% if runner_form.errors or form.credential.errors or form.validation_profile.errors or form.build_outputs.errors or form.max_open_prs.errors or form.documentation_urls.errors or form.permitted_author_ids.errors or form.backfill_issues.errors %} open{% endif %}>
   <summary>Advanced settings</summary>
   {% include "projects/_field.html" with field=form.credential %}
   {% include "projects/_field.html" with field=form.validation_profile %}
+  {% include "projects/_field.html" with field=form.build_outputs %}
   {% include "projects/_field.html" with field=form.max_open_prs %}
   {% include "projects/_field.html" with field=form.documentation_urls %}
   {% include "projects/_field.html" with field=form.permitted_author_ids %}

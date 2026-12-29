@@ -83,6 +83,34 @@ be a valid branch ref, differ from the base branch, and avoid other work-item
 branches. Claim freezes branch identity; retry retains it. Fallbacks are
 `viberr/issue-N` and `viberr/manual-ID`.
 
+## Two-issue trial scope
+
+In a separately authorized trial, set `VIBERR_TRIAL_SCOPE=99:1001,1002` on the
+app service. Use the positive numeric repository ID verified by GitHub followed
+by two distinct positive GitHub issue IDs. Use the issue objects' `id` values
+and the repository object's `id` value. GitHub displays issue numbers such as
+`#1` and `#2` separately. Enter the IDs in decimal without spaces or leading
+zeros. Each ID must fit in a signed 64-bit integer. The order of the issue IDs
+is immaterial. An unset or empty setting uses ordinary selection. A malformed
+nonempty setting blocks new execution across all projects while discovery
+continues and triggers Django check `work_queue.W001`.
+
+The scope permits triage and fixes for the two issues, including independent
+review within a fix. Selection, claim and launch check the verified repository
+and issue identities. Claims pin the whole scope, so changing or clearing it
+blocks further launches and grants under the earlier scope. Read-only
+reconciliation, cancellation and recovery remain available. Discovery can still
+show other work in Queue. All ordinary project, readiness, runner, schedule,
+budget and publication requirements apply to the selected issues.
+
+For the bootstrap pair, **Readiness details** records the text that supports an
+inferred prerequisite without editing the source issue. Issue #2 waits for a
+verified merge of #1 into the configured base. It stays waiting after a private
+fix, an open PR, or closure without a merge. Formal release acceptance requires
+a literal `Depends on: #1` directive on its own line when #1 is the prerequisite.
+[Operator procedure](docker-operations.md#two-issue-trial),
+[formal evidence requirements](factory-acceptance.md#freeze-two-actual-source-tasks).
+
 ## Approved documentation for issue fixes
 
 In **Projects**, open the project editor and expand **Advanced settings**.

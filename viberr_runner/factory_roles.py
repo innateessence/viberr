@@ -134,6 +134,7 @@ def prompt(
     stable_inputs=False,
     documentation_urls=(),
     references=(),
+    retained_replay=False,
 ):
     expected = ROLE_OUTPUTS.get(
         role, REVIEW_OUTPUT if role.startswith("reviewer-") else None
@@ -184,7 +185,13 @@ def prompt(
         "Accepted intake must carry every context.acceptance_criteria string verbatim in its criteria, then add the concrete task criteria. Preserve those criterion IDs and descriptions in specification.",
         "When a previous specification accompanies a base refresh, retain every prior criterion ID and description; the changed base does not narrow accepted work.",
         "For specification, retain every accepted intake criterion ID and description, and add concrete verification steps. Scope exclusions cannot remove accepted work.",
-        "For build, map every saved criterion ID to its concrete implemented change; do not use criterion descriptions as IDs or omit accepted criteria.",
+        *(
+            [
+                "For build, map every saved criterion ID to its concrete implemented change; do not use criterion descriptions as IDs or omit accepted criteria."
+            ]
+            if not retained_replay
+            else []
+        ),
         "For UI/UX review, inspect the authenticated screenshot bundle under /input/browser when supplied. "
         "Verify that it covers the affected page or interaction and block when the root-page capture is missing or irrelevant.",
         "For native UI/UX review, inspect the authenticated capture under /input/native when supplied. "
@@ -193,8 +200,19 @@ def prompt(
         "or irrelevant. Device-specific behavior needs its own verification.",
         "Required result schema: " + json.dumps(expected, ensure_ascii=False),
     ]
-    if role == "build":
+    if role == "build" and retained_replay:
+        text.append(
+            "The complete candidate is already present under /work. Inspect the retained changes and attest to "
+            "each saved criterion ID with concrete evidence from the existing candidate. "
+            "Keep every file byte and mode unchanged. Report unsupported criteria in the attestation."
+        )
+    elif role == "build":
         text.append(BUILD_STORAGE_INSTRUCTIONS)
+    if retained_replay and role in {"intake", "specification"}:
+        text.append(
+            "The source already includes the retained candidate. Independently assess the frozen request and "
+            "its acceptance criteria against this candidate. Preserve every prior criterion and required check."
+        )
     if describe_publication:
         text.append(
             "For accepted intake, select the publication action and area that best describe the scope. "
@@ -232,7 +250,12 @@ def prompt(
         data["automatic_checks"] = automatic_baseline
     if automatic and role == "intake":
         if automatic_baseline is not None:
-            if append_visual:
+            if retained_replay:
+                text.append(
+                    "Preserve the original verified Automatic checks exactly as supplied. Record the scope and "
+                    "criteria independently against the retained candidate."
+                )
+            elif append_visual:
                 text.append(
                     "Keep every verified baseline check and input. If the requested native screen needs "
                     "visual verification and the baseline has no native-x11 check, supply the full automatic_checks "
@@ -300,7 +323,7 @@ def prompt(
                 "offline validation. Tool setup must use pins and cannot invoke repository scripts."
             )
             data["approved_package_origins"] = PACKAGE_ORIGINS
-    elif automatic and role == "build":
+    elif automatic and role == "build" and not retained_replay:
         text.append(
             "Keep every frozen Automatic command and its evidence contract. Add any anticipated inputs, "
             "keep exact artifact locks current, and refresh the npm package manifest paths, hashes and pins "

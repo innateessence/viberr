@@ -29,6 +29,7 @@ from viberr_runner.triage import MAX_PREREQUISITES, triage_context
 
 from .github import pull_revision
 from .models import MergeEvidence, QueueItem
+from .trial_scope import current_trial_scope, restrict_trial_items
 
 
 ISSUE_MONITORING_DISABLED = "Project issue monitoring is disabled."
@@ -789,9 +790,11 @@ def claimable_items(
     item_ids=None,
     include_triage=False,
     triage_project_ids=None,
+    include_retained=False,
 ):
     # Preview uses the same checks without the claim-only follow-up lock.
     from .services import source_wait_reason
+    from runner_control.retained_selection import requested_fixes
 
     coding = ~Q(source__in=READ_ONLY_SOURCES)
     if not native or manual_only:
@@ -821,6 +824,11 @@ def claimable_items(
     queued = QueueItem.objects.filter(
         selection, status=QueueItem.Status.QUEUED
     ).select_related("project")
+    queued = restrict_trial_items(queued, current_trial_scope())
+    if not include_retained:
+        queued = queued.exclude(
+            pk__in=requested_fixes(without_followup=True).values("original__item_id")
+        )
     if source is not None:
         queued = queued.filter(source=source)
     if item_ids is not None:
@@ -839,9 +847,19 @@ def claimable_items(
         )
     eligible_ids = []
     triage_ids = []
+    retained_ids = (
+        set(
+            requested_fixes()
+            .filter(original__item_id__in=[item.pk for item in items])
+            .values_list("original__item_id", flat=True)
+        )
+        if include_retained
+        else set()
+    )
     for item in items:
         if (
             include_triage
+            and item.pk not in retained_ids
             and not manual_only
             and (triage_project_ids is None or item.project_id in triage_project_ids)
             and item.source == QueueItem.Source.GITHUB

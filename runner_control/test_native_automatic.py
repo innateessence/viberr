@@ -19,6 +19,7 @@ from .native_services import (
     validate_automatic_dispatch,
     validation_profile_binding,
 )
+from .retained_selection import retained_checks_digest
 from .services import RunConflict
 
 
@@ -81,6 +82,46 @@ class AutomaticBindingTests(SimpleTestCase):
         self.proposal["inputs"][0]["sha256"] = "0" * 64
         with self.assertRaisesMessage(RunConflict, "accepted baseline"):
             self.verify(self.value)
+
+    def test_retained_delivery_validates_from_its_own_evidence_after_original_expires(
+        self,
+    ):
+        binding = {"original_run_id": str(uuid4()), "request_id": str(uuid4())}
+        self.run.configuration_snapshot = {
+            "execution_policy": {"validation_profile": ValidationChecks.AUTOMATIC},
+            "retained_fix": binding,
+            "retained_checks_digest": retained_checks_digest(
+                self.run.pk, binding, self.proposal
+            ),
+        }
+        intake = SimpleNamespace(
+            document={
+                "payload": {"verdict": "accept", "automatic_checks": self.proposal}
+            }
+        )
+        with patch(
+            "runner_control.factory_native.latest_artifact", return_value=intake
+        ):
+            validate_automatic_binding(
+                self.run, self.value, self.workspace, self.context
+            )
+            binding["request_id"] = str(uuid4())
+            with self.assertRaisesMessage(
+                RunConflict, "original verified Automatic checks"
+            ):
+                validate_automatic_binding(
+                    self.run, self.value, self.workspace, self.context
+                )
+            self.run.configuration_snapshot["retained_checks_digest"] = (
+                retained_checks_digest(self.run.pk, binding, self.proposal)
+            )
+            self.proposal["checks"].pop()
+            with self.assertRaisesMessage(
+                RunConflict, "original verified Automatic checks"
+            ):
+                validate_automatic_binding(
+                    self.run, self.value, self.workspace, self.context
+                )
 
     def test_rejects_changed_commit_worker_and_expected_outputs(self):
         for change in ("commit", "worker", "command", "output", "truncated"):

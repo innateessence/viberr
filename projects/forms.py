@@ -1,5 +1,6 @@
 from django import forms
 
+from viberr_executor.build_outputs import BuildOutputError, parse_build_outputs
 from viberr_runner.reference_docs import (
     MAX_CATALOG_URLS,
     MAX_URL_LENGTH,
@@ -53,6 +54,36 @@ class DocumentationURLsField(forms.CharField):
             )
         except ReferenceError as exc:
             raise forms.ValidationError(str(exc)) from None
+
+
+class BuildOutputsField(forms.CharField):
+    withheld = False
+
+    def bound_data(self, data, initial):
+        return initial if data is None else super().bound_data(data, initial)
+
+    def prepare_value(self, value):
+        if not self.withheld:
+            try:
+                paths = (
+                    parse_build_outputs(value)
+                    if isinstance(value, list)
+                    else self.clean(value)
+                )
+                return "\n".join(paths)
+            except (forms.ValidationError, BuildOutputError):
+                pass
+        return "Invalid build output paths"
+
+    def clean(self, value):
+        value = super().clean(value)
+        paths = [line for line in value.replace("\r\n", "\n").split("\n") if line]
+        try:
+            return list(parse_build_outputs(paths))
+        except BuildOutputError:
+            raise forms.ValidationError(
+                "Enter up to three distinct package paths, one per line, starting with scratch/ or source/."
+            ) from None
 
 
 class ProjectForm(forms.ModelForm):
@@ -109,6 +140,20 @@ class ProjectForm(forms.ModelForm):
             "Automatic discovers build and test requirements for fixes. "
             "Python 3.12 unittest runs tests in tests/ without third-party packages. "
             "Reviews work with any checks selection."
+        ),
+    )
+    build_outputs = BuildOutputsField(
+        label="Build outputs",
+        required=False,
+        strip=False,
+        widget=forms.Textarea(
+            attrs={"rows": 3, "spellcheck": "false", "autocomplete": "off"}
+        ),
+        help_text=(
+            "Leave blank to keep downloads off. With Automatic selected for Checks, enter up to three exact "
+            "scratch/ or source/ package paths, one per line. Only matching ZIP evidence or file evidence with "
+            "a ZIP prefix already declared in the accepted checks can be retained. The accepted checks determine "
+            "what is built. Use unsigned APK, AAB and JAR packages. Signed debug APKs are withheld."
         ),
     )
     max_open_prs = forms.IntegerField(
@@ -223,6 +268,23 @@ class ProjectForm(forms.ModelForm):
             raise forms.ValidationError("Submit a single documentation list.")
         return self.cleaned_data["documentation_urls"]
 
+    def clean_build_outputs(self):
+        name = self.add_prefix("build_outputs")
+        if name not in self.data:
+            return self.instance.build_outputs
+        if hasattr(self.data, "getlist") and len(self.data.getlist(name)) != 1:
+            self.fields["build_outputs"].withheld = True
+            raise forms.ValidationError("Submit a single build output list.")
+        return self.cleaned_data["build_outputs"]
+
+    def withhold_build_outputs(self, error=None):
+        field = self.fields["build_outputs"]
+        field.withheld = True
+        if error:
+            self.add_error("build_outputs", error)
+        else:
+            field.help_text = "The saved paths are unavailable. Enter approved package paths or clear the field."
+
     def withhold_documentation_urls(self, error=None):
         field = self.fields["documentation_urls"]
         field.withheld = True
@@ -262,6 +324,7 @@ class ProjectForm(forms.ModelForm):
             "file_issues",
             "credential",
             "validation_profile",
+            "build_outputs",
             "max_open_prs",
             "documentation_urls",
             "permitted_author_ids",

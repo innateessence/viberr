@@ -12,6 +12,7 @@ from .native_contract import (
     digest,
     identifier,
     sha,
+    timestamp,
 )
 from .processes import ProcessTracker
 from .reference_docs import frozen_instruction_texts, withheld_catalog_snapshot
@@ -48,6 +49,53 @@ def private_instruction_claim(claim):
     )
 
 
+def _matches_completed_followup_projection(saved, current, recorded, remote):
+    if (
+        saved.get("state") != "completed"
+        or current.get("state") != "completed"
+        or saved.get("finish_digest") != current.get("finish_digest")
+        or saved.get("finished_at") != current.get("finished_at")
+        or not isinstance(recorded, dict)
+        or not isinstance(remote, dict)
+        or recorded.get("execution_kind") != "native"
+        or not isinstance(recorded.get("execution_policy"), dict)
+    ):
+        return False
+    baseline = recorded.get("automatic_followup_baseline")
+    if not isinstance(baseline, dict) or set(baseline) != {
+        "run_id",
+        "digest",
+        "proposal",
+    }:
+        return False
+
+    from .automatic import AutomaticChecksError, automatic_project, baseline_digest
+    from .delivery import DeliveryError
+    from .followup import validate_followup
+
+    try:
+        run_id = identifier(saved.get("id"))
+        sha(saved.get("finish_digest"))
+        timestamp(saved.get("finished_at"))
+        original = identifier(baseline["run_id"])
+        previous = validate_followup(recorded.get("followup"))["run_id"]
+        if run_id in {original, previous} or not automatic_project(recorded):
+            return False
+        projection = {
+            **recorded,
+            "automatic_followup_baseline": {
+                "run_id": original,
+                "digest": baseline["digest"],
+            },
+        }
+        return (
+            canonical(remote) == canonical(projection)
+            and baseline_digest(baseline["proposal"]) == baseline["digest"]
+        )
+    except (AutomaticChecksError, DeliveryError, NativeContractError):
+        return False
+
+
 def verify_claim_identity(saved, current, *, saved_item=None, current_item=None):
     if any(
         saved.get(key) != current.get(key)
@@ -65,7 +113,9 @@ def verify_claim_identity(saved, current, *, saved_item=None, current_item=None)
         "documentation_catalog_withheld" not in saved
         and "documentation_catalog_withheld" not in current
     ):
-        if recorded != remote:
+        if recorded != remote and not _matches_completed_followup_projection(
+            saved, current, recorded, remote
+        ):
             raise ReconciliationRequired(
                 "Owned claim identity or configuration changed."
             )

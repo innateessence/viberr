@@ -192,6 +192,13 @@ def branch(value):
     return value
 
 
+def checkout_branch(value):
+    name = branch(value)
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", name) is None:
+        raise NativeContractError("Invalid checkout branch.")
+    return name
+
+
 def repository(value):
     text(value, 201)
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value) is None:
@@ -601,7 +608,11 @@ def validation_intent(
 
     ValidationRunner.checked(session)
     data = copied(
-        {key: value for key, value in session.items() if key != "automatic_plan"}
+        {
+            key: value
+            for key, value in session.items()
+            if key not in {"automatic_plan", "build_outputs"}
+        }
     )
     data["profile"] = profile_reference(profile_from_data(data["profile"]))
     data["workspace_id"] = workspace_id

@@ -10,7 +10,15 @@ import time
 from uuid import uuid4
 
 from .automatic import AutomaticChecksError, TERMINAL_OUTCOMES, automatic_project
-from .client import APIError, ConflictError, NotFoundError, SupersededSourceError
+from .client import (
+    APIError,
+    AmbiguousRequest,
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    SupersededSourceError,
+    UnavailableError,
+)
 from .backends import BackendInterrupted
 from .budgets import BudgetExceeded
 from .delivery import DeliveryError, DeliveryReadUnavailable, SupervisorGit
@@ -52,6 +60,9 @@ class NativeFailure(Exception):
 
 class NativeMetadataRejected(NativeFailure):
     pass
+
+
+MAX_RETENTION_UPLOAD_ATTEMPTS = 3
 
 
 class NativeLifecycle:
@@ -170,6 +181,14 @@ class NativeLifecycle:
     @property
     def private_fix(self):
         return not self.read_only and self.snapshot.get("fix_intent") == "private"
+
+    @property
+    def retained_candidate(self):
+        if "retained_fix" not in self.snapshot:
+            return None
+        from .retained_candidate import replay_candidate
+
+        return replay_candidate(self.snapshot["retained_fix"], self.run_id)
 
     @property
     def followup(self):
@@ -768,7 +787,7 @@ class NativeLifecycle:
                 self.require_factory_role_registration(factory_role, capabilities)
             self.require_runtime(
                 capabilities,
-                supervising=active_prompt
+                supervising=(active_prompt or self.native["phase"] == "validation")
                 and not force_source
                 and publication_intent is None,
             )
@@ -888,15 +907,37 @@ class NativeLifecycle:
             not idle and not isinstance(active_operation_id, str)
         ):
             return None
-        if self.native["phase"] == "agent":
+        phase = self.native["phase"]
+        kind = "agent"
+        if phase == "agent":
             agent = self.native.get("agent", {})
             if agent.get("start_intent") is not True:
                 return None
             frozen_operation_id = agent.get("request", {}).get("operation_id")
             session = agent.get("session") or {}
-        elif self.native["phase"] == "factory":
+        elif phase == "factory":
             frozen_operation_id, operation = self.active_factory_operation()
             session = operation.get("session") or {}
+        elif phase == "validation" and not (allow_exited or self.native.get("paused")):
+            validation = self.native.get("validation", {}).get("session", {})
+            if "automatic" not in validation:
+                return None
+            manifest = next(
+                (
+                    entry["manifest"]
+                    for entry in self.validator.checked(validation)
+                    if entry["manifest"]["operation_id"] == active_operation_id
+                ),
+                None,
+            )
+            if manifest is None:
+                return None
+            kind = "validation"
+            frozen_operation_id = manifest["operation_id"]
+            session = {
+                "manifest": manifest,
+                "execution_identity": validation["automatic"]["execution_identity"],
+            }
         else:
             return None
         operation_id = frozen_operation_id if idle else active_operation_id
@@ -907,7 +948,7 @@ class NativeLifecycle:
         manifest = session.get("manifest", {})
         if (
             frozen_operation_id != operation_id
-            or record["kind"] != "agent"
+            or record["kind"] != kind
             or record["manifest"] != manifest
             or manifest.get("operation_id") != operation_id
             or manifest.get("run_id") != self.run_id
@@ -1090,6 +1131,24 @@ class NativeLifecycle:
             (time.monotonic() + remaining, self.local_checkpoint, process_checkpoint)
         )
         try:
+            if self.retained_candidate is not None and (
+                self.read_only
+                or self.private_fix
+                or self.followup
+                or not self.factory_enabled
+                or self.native["attempt"] != 0
+                or stage
+                not in {
+                    "context",
+                    "factory",
+                    "import_candidate",
+                    "validation",
+                    "delivery",
+                }
+            ):
+                raise NativeFailure(
+                    "Retained publication requires one fresh factory attempt."
+                )
             private_workflow = None
             configuration_withheld = bool(
                 self.run["run"].get("documentation_catalog_withheld")
@@ -1277,10 +1336,11 @@ class NativeLifecycle:
     def checkout_identity(self, github, repository, branch):
         selection = None if self.private_fix else self.snapshot.get("fork")
         followup = self.followup
+        replay = self.retained_candidate is not None
         identity, _ = github.repository(
             repository_id=repository["repository_id"],
-            require_available=selection is not None,
-            require_push=followup is not None and selection is None,
+            require_available=selection is not None or replay,
+            require_push=(followup is not None or replay) and selection is None,
         )
         if (
             identity["repository_url"] != repository["repository_url"]
@@ -1347,6 +1407,70 @@ class NativeLifecycle:
                 "The task branch already exists in the authorized GitHub fork."
             )
 
+    def restore_retained_fix(self, workspace, candidate):
+        from .retained_candidate import decode_bundle, restore_candidate
+
+        load = getattr(self.client, "read_retained_fix", None)
+        if not callable(load):
+            raise NativeFailure("The runner cannot read the retained candidate.")
+
+        def collect():
+            try:
+                return load(self.run_id, self.token, checkpoint=self.local_checkpoint)
+            except (AmbiguousRequest, UnavailableError):
+                raise DeliveryReadUnavailable(
+                    "Retained candidate read is temporarily unavailable."
+                ) from None
+            except APIError:
+                raise NativeFailure(
+                    "The claimed retained candidate is unavailable."
+                ) from None
+
+        response = self.read("retained-fix", collect)
+        expected = self.snapshot["retained_fix"]["bundle_digest"]
+        if (
+            set(response) != {"bundle_digest", "bundle"}
+            or response["bundle_digest"] != expected
+        ):
+            raise NativeFailure(
+                "Retained candidate read differs from the frozen digest."
+            )
+        bundle = decode_bundle(response["bundle"], expected)
+        return restore_candidate(workspace, candidate, bundle, expected)
+
+    def freeze_retained_requirements(self, response):
+        from .automatic import validate_automatic_checks
+        from .native_contract import criteria
+
+        requirements = response.get("retained_requirements")
+        if not isinstance(requirements, dict) or set(requirements) != {
+            "acceptance_criteria",
+            "automatic_checks",
+        }:
+            raise NativeFailure(
+                "Original retained acceptance and validation requirements are unavailable."
+            )
+        required = requirements["acceptance_criteria"]
+        if not criteria(required):
+            raise NativeFailure(
+                "Original retained acceptance criteria are unavailable."
+            )
+        proposal = requirements["automatic_checks"]
+        if self.selected_profile.is_automatic:
+            validate_automatic_checks(proposal)
+        elif proposal is not None:
+            raise NativeFailure(
+                "Retention requirements differ from the frozen validation recipe."
+            )
+        if (
+            self.native.setdefault("retained_requirements", requirements)
+            != requirements
+        ):
+            raise NativeFailure(
+                "Original retained acceptance or validation requirements changed."
+            )
+        return required
+
     def context(self):
         from .native_contract import context_document
         from .native_validation import CandidateSource
@@ -1360,6 +1484,12 @@ class NativeLifecycle:
             raise NativeFailure(
                 source_response.get("reason") or "Source is not eligible."
             )
+        retained_candidate = self.retained_candidate
+        retained_criteria = (
+            self.freeze_retained_requirements(source_response)
+            if retained_candidate is not None
+            else None
+        )
         source = source_response["source_snapshot"]
         if len(json.dumps(source).encode()) > 384 * 1024:
             raise NativeFailure(
@@ -1412,7 +1542,11 @@ class NativeLifecycle:
             (time.monotonic() + remaining, self.local_checkpoint, self.host.checkpoint)
         )
         try:
-            options = {"detached": True} if self.issue_intake_required else {}
+            options = (
+                {"detached": True}
+                if self.issue_intake_required or retained_candidate is not None
+                else {}
+            )
             if followup is not None:
                 prior = followup["workspace"]
                 head_url = (
@@ -1440,9 +1574,27 @@ class NativeLifecycle:
             elif fork is not None or self.private_fix:
                 options["start_from_base"] = True
             workspace = manager.prepare(self.run_id, item, **options)
+            if retained_candidate is not None:
+                self.checkout_identity(github, repository, item["branch_name"])
+                if (
+                    workspace.base_revision != retained_candidate.base_sha
+                    or github.base_sha(
+                        {
+                            "repository": identity["repository"],
+                            "base_branch": workspace.resolved_base_branch,
+                        }
+                    )
+                    != retained_candidate.base_sha
+                ):
+                    raise NativeFailure(
+                        "Publication base changed since the retained candidate was verified."
+                    )
+                with workspace.locked():
+                    candidate = self.restore_retained_fix(workspace, retained_candidate)
         finally:
             current_execution.reset(execution)
-        self.checkout_identity(github, repository, item["branch_name"])
+        if retained_candidate is None:
+            self.checkout_identity(github, repository, item["branch_name"])
         self.native["workspace"] = {
             **asdict(workspace),
             "directory": str(workspace.directory),
@@ -1452,9 +1604,10 @@ class NativeLifecycle:
         if feedback is not None:
             self.native["followup_feedback"] = feedback
         self.save()
-        candidate = CandidateSource.from_git(
-            workspace.checkout, git(["rev-parse", "HEAD"], workspace.checkout)
-        )
+        if retained_candidate is None:
+            candidate = CandidateSource.from_git(
+                workspace.checkout, git(["rev-parse", "HEAD"], workspace.checkout)
+            )
         grant = self.secret("implementation")
         account = {
             "backend": self.snapshot["effective"]["implementation_backend"],
@@ -1465,6 +1618,8 @@ class NativeLifecycle:
         criteria = [
             "Complete the frozen task instructions and pass every configured validation check."
         ]
+        if retained_criteria is not None:
+            criteria = retained_criteria
         if followup is not None:
             criteria.append(
                 "Address the current pull request feedback and preserve the original task's accepted behavior."
@@ -1499,7 +1654,14 @@ class NativeLifecycle:
         pending = self.native.setdefault(
             "context_request", {"operation_id": str(uuid4()), "document": data}
         )
-        if pending["document"]["repository"] != data["repository"]:
+        if (
+            pending["document"]["repository"] != data["repository"]
+            or retained_candidate is not None
+            and any(
+                pending["document"][key] != data[key]
+                for key in ("source", "source_digest", "acceptance_criteria")
+            )
+        ):
             raise ReconciliationRequired(
                 "Checkout differs from the original native context request."
             )
@@ -1562,12 +1724,20 @@ class NativeLifecycle:
                 "Follow-up intake changed the original verified Automatic checks. Queue it again.",
                 "waiting",
             )
+        if (
+            self.retained_candidate is not None
+            and proposal != self.native["retained_requirements"]["automatic_checks"]
+        ):
+            raise AutomaticChecksError(
+                "The retained replay changed the original verified Automatic checks.",
+                "waiting",
+            )
         return proposal
 
     def remember_automatic_baseline(self):
         from .automatic import save_baseline
 
-        if self.followup:
+        if self.followup or self.retained_candidate is not None:
             return
         proposal = self.automatic_checks
         cached = self.native["factory"].get("automatic_baseline")
@@ -1655,6 +1825,7 @@ class NativeLifecycle:
             self.issue_intake_required
             and self.native["attempt"] == 0
             and self.followup is None
+            and self.retained_candidate is None
         ):
             self.workspace().start_task_branch()
 
@@ -2034,6 +2205,11 @@ class NativeLifecycle:
             raise ReconciliationRequired(
                 "Private fix evidence differs from the original candidate."
             )
+        if (
+            evidence_data.get("diff_status") != "withheld"
+            and self.retain_private_candidate() == "pending"
+        ):
+            return "continue"
         self.status("validation", validation_status="passed", force=True)
         self.terminate()
         try:
@@ -2053,6 +2229,99 @@ class NativeLifecycle:
                 "Private fix authority or evidence changed before completion."
             ) from None
         return "reporting_pending"
+
+    def retain_private_candidate(self):
+        from hashlib import sha256
+
+        from .retained_candidate import (
+            RetainedCandidate,
+            RetainedCandidateError,
+            capture_candidate,
+            encode_bundle,
+        )
+
+        upload = getattr(self.client, "upload_retained_fix", None)
+        if not callable(upload):
+            return "unavailable"
+        retention = self.native.setdefault(
+            "retention", {"state": "pending", "attempts": 0}
+        )
+        if retention["state"] != "pending":
+            return retention["state"]
+
+        def record(state):
+            retention["state"] = state
+            self.save()
+            return state
+
+        if retention["attempts"] >= MAX_RETENTION_UPLOAD_ATTEMPTS:
+            return record("unavailable")
+        execution = current_execution.get()
+        deadline = time.monotonic() + 30
+        if execution:
+            # Leave time for the controller to finish the already verified private fix.
+            deadline = min(deadline, execution[0] - 20)
+        if deadline <= time.monotonic():
+            return record("unavailable")
+        if not self.local_checkpoint():
+            return "pending"
+        repository = self.native["context"]["document"]["repository"]
+        candidate = self.native["candidate"]
+        workspace = self.workspace()
+        control = (
+            self.token,
+            self.token.replace("-", ""),
+            getattr(self.client, "token", ""),
+            getattr(self.client, "controller_secret", ""),
+        )
+        try:
+            binding = RetainedCandidate(
+                workspace.workspace_id,
+                repository["base_revision"],
+                repository["base_tree_sha"],
+                candidate["workspace"]["commit_sha"],
+                candidate["workspace"]["tree_sha"],
+                candidate["source_digest"],
+            )
+            if candidate["workspace"]["base_revision"] != binding.base_sha:
+                return record("unavailable")
+            bundle = capture_candidate(
+                workspace,
+                binding,
+                secrets=(*self.preview_secrets, *control),
+                deadline=deadline,
+            )
+            encoded = encode_bundle(bundle)
+        except (RetainedCandidateError, OSError):
+            return record("unavailable")
+        digest = sha256(bundle).hexdigest()
+        if retention.setdefault("bundle_digest", digest) != digest:
+            return record("unavailable")
+        retention["attempts"] += 1
+        self.save()
+        try:
+            response = upload(
+                self.run_id,
+                {
+                    "claim_token": self.token,
+                    "binding": asdict(binding),
+                    "bundle_digest": digest,
+                    "bundle": encoded,
+                },
+                checkpoint=lambda: self.local_checkpoint()
+                and time.monotonic() < deadline,
+            )
+        except (AuthenticationError, NotFoundError, ValueError):
+            return record("unavailable")
+        except APIError:
+            # The claim-scoped endpoint accepts the identical upload after a lost response.
+            pass
+        else:
+            if response == {"bundle_digest": digest}:
+                return record("confirmed")
+        if retention["attempts"] >= MAX_RETENTION_UPLOAD_ATTEMPTS:
+            return record("unavailable")
+        return "pending"
 
     def automatic_block(self, error):
         self.native.update(outcome=error.outcome, failure=str(error)[:2000])
