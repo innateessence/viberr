@@ -285,7 +285,9 @@ class CompactConnections:
             if account != record["account"]:
                 raise Rejected("Selected subscription identity changed.")
             files = login_files(record)
-        reading = read_subscription_usage(provider, files, datetime.now(UTC))
+        reading = read_subscription_usage(
+            provider, files, datetime.now(UTC), account=account
+        )
         result = {
             "supported": reading.supported,
             "windows": [

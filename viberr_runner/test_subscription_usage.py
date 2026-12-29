@@ -1,5 +1,4 @@
 from copy import deepcopy
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import io
 import json
@@ -17,6 +16,7 @@ from .test_gates import CONFIG
 
 NOW = datetime(2026, 11, 26, tzinfo=UTC)
 RESET = NOW + timedelta(hours=1)
+ACCOUNT = "a" * 64
 
 
 def codex_payload():
@@ -36,6 +36,27 @@ def codex_payload():
     }
 
 
+def codex_weekly_payload(plan="prolite"):
+    return {
+        "plan_type": plan,
+        "account_id": "selected-account",
+        "rate_limit": {
+            "allowed": True,
+            "limit_reached": False,
+            "primary_window": {
+                "used_percent": 20,
+                "limit_window_seconds": 604800,
+                "reset_after_seconds": 3600,
+                "reset_at": int(RESET.timestamp()),
+            },
+            "secondary_window": None,
+        },
+        "additional_rate_limits": [
+            {"limit_name": "Spark", "rate_limit": codex_payload()["rate_limit"]}
+        ],
+    }
+
+
 def login_files():
     return {
         ".codex/auth.json": {
@@ -51,10 +72,12 @@ def login_files():
 
 
 class SubscriptionUsageTests(unittest.TestCase):
-    def read(self, provider, files, payload):
+    def read(self, provider, files, payload, *, account=""):
         opener = Mock()
         opener.open.return_value = io.BytesIO(json.dumps(payload).encode())
-        reading = read_subscription_usage(provider, files, NOW, opener=opener)
+        reading = read_subscription_usage(
+            provider, files, NOW, account=account, opener=opener
+        )
         request = opener.open.call_args.args[0]
         self.assertEqual(opener.open.call_args.kwargs["timeout"], 5)
         self.assertEqual(request.get_method(), "GET")
@@ -97,6 +120,120 @@ class SubscriptionUsageTests(unittest.TestCase):
                 )
                 self.assertIsNone(reading.codex_weekly_only)
 
+    def test_codex_personal_pro_confirms_the_ordinary_weekly_primary(self):
+        for plan in ("pro", "prolite", "promax"):
+            with self.subTest(plan=plan):
+                payload = codex_weekly_payload(plan)
+                reading, _ = self.read("codex", login_files(), payload, account=ACCOUNT)
+                self.assertEqual(
+                    reading.windows, (UsageWindow("weekly", 80, NOW, RESET),)
+                )
+                self.assertEqual(
+                    reading.codex_weekly_only, CodexWeeklyOnly(ACCOUNT, NOW)
+                )
+
+    def test_codex_other_or_missing_plan_evidence_leaves_a_partial_read(self):
+        for plan in (
+            None,
+            "Pro",
+            "plus",
+            "pro_future",
+            "business",
+            "self_serve_business_prolite",
+            [],
+        ):
+            with self.subTest(plan=plan):
+                payload = codex_weekly_payload(plan)
+                if plan is None:
+                    del payload["plan_type"]
+                reading, _ = self.read("codex", login_files(), payload, account=ACCOUNT)
+                self.assertEqual(
+                    reading.windows, (UsageWindow("weekly", 80, NOW, RESET),)
+                )
+                self.assertIsNone(reading.codex_weekly_only)
+
+    def test_codex_unbound_or_inconsistent_weekly_read_cannot_confirm_coverage(self):
+        for field, value in (
+            ("account_id", "another-account"),
+            ("account_id", ""),
+            ("account_id", None),
+            ("rate_limit_reached_type", {"type": "rate_limit_reached"}),
+            ("spend_control", {"reached": True}),
+            ("spend_control", {}),
+        ):
+            with self.subTest(field=field, value=value):
+                payload = codex_weekly_payload()
+                payload[field] = value
+                reading, _ = self.read("codex", login_files(), payload, account=ACCOUNT)
+                self.assertIsNone(reading.codex_weekly_only)
+        payload = codex_weekly_payload()
+        del payload["account_id"]
+        reading, _ = self.read("codex", login_files(), payload, account=ACCOUNT)
+        self.assertIsNone(reading.codex_weekly_only)
+        reading, _ = self.read("codex", login_files(), codex_weekly_payload())
+        self.assertIsNone(reading.codex_weekly_only)
+
+    def test_codex_incomplete_or_conflicting_ordinary_windows_do_not_confirm_coverage(
+        self,
+    ):
+        weekly = codex_weekly_payload()["rate_limit"]["primary_window"]
+        five_hour = codex_payload()["rate_limit"]["primary_window"]
+        for updates, omitted in (
+            ({}, "secondary_window"),
+            ({}, "allowed"),
+            ({}, "limit_reached"),
+            ({"allowed": False}, None),
+            ({"allowed": 1}, None),
+            ({"limit_reached": True}, None),
+            ({"limit_reached": 0}, None),
+            ({"primary_window": None}, None),
+            ({"primary_window": five_hour}, None),
+            ({"secondary_window": five_hour}, None),
+            ({"primary_window": None, "secondary_window": weekly}, None),
+            ({"tertiary_window": five_hour}, None),
+            ({"primary_window": {**weekly, "used_percent": 100}}, None),
+            ({"primary_window": {**weekly, "reset_at": int(NOW.timestamp())}}, None),
+            (
+                {
+                    "primary_window": {
+                        **weekly,
+                        "reset_at": int((NOW + timedelta(days=8)).timestamp()),
+                    }
+                },
+                None,
+            ),
+        ):
+            with self.subTest(updates=updates, omitted=omitted):
+                payload = codex_weekly_payload()
+                limits = payload["rate_limit"]
+                limits.update(updates)
+                if omitted:
+                    del limits[omitted]
+                reading, _ = self.read("codex", login_files(), payload, account=ACCOUNT)
+                self.assertIsNone(reading.codex_weekly_only)
+
+    def test_codex_weekly_confirmation_needs_a_valid_relative_reset(self):
+        for value in (None, True, 0, -1, 1.0, 604801):
+            with self.subTest(value=value):
+                payload = codex_weekly_payload()
+                weekly = payload["rate_limit"]["primary_window"]
+                if value is None:
+                    del weekly["reset_after_seconds"]
+                else:
+                    weekly["reset_after_seconds"] = value
+                reading, _ = self.read("codex", login_files(), payload, account=ACCOUNT)
+                self.assertIsNone(reading.codex_weekly_only)
+
+    def test_codex_weekly_confirmation_requires_the_two_reset_times_to_agree(self):
+        for difference, agrees in ((-31, False), (-30, True), (30, True), (31, False)):
+            with self.subTest(difference=difference):
+                payload = codex_weekly_payload()
+                payload["rate_limit"]["primary_window"][
+                    "reset_after_seconds"
+                ] += difference
+                reading, _ = self.read("codex", login_files(), payload, account=ACCOUNT)
+                self.assertEqual(reading.codex_weekly_only is not None, agrees)
+
     def test_claude_reads_oauth_usage_without_model_call(self):
         files = {
             ".claude/.credentials.json": {
@@ -118,13 +255,31 @@ class SubscriptionUsageTests(unittest.TestCase):
             ("used_percent", -1),
             ("used_percent", 101),
             ("used_percent", float("nan")),
+            ("used_percent", 10**400),
             ("limit_window_seconds", 3600),
             ("reset_at", "tomorrow"),
+            ("reset_at", 10**400),
         ):
-            payload = codex_payload()
-            payload["rate_limit"]["primary_window"][field] = value
-            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
-                self.read("codex", login_files(), payload)
+            for payload in (codex_payload(), codex_weekly_payload()):
+                payload["rate_limit"]["primary_window"][field] = value
+                with (
+                    self.subTest(field=field, value=value),
+                    self.assertRaises(ValueError),
+                ):
+                    self.read("codex", login_files(), payload, account=ACCOUNT)
+
+    def test_codex_does_not_hide_an_ordinary_window_behind_a_duplicate_field(self):
+        five_hour = json.dumps(codex_payload()["rate_limit"]["primary_window"])
+        content = json.dumps(codex_weekly_payload()).replace(
+            '"secondary_window": null',
+            f'"secondary_window": {five_hour}, "secondary_window": null',
+        )
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(content.encode())
+        with self.assertRaisesRegex(ValueError, "duplicate fields"):
+            read_subscription_usage(
+                "codex", login_files(), NOW, account=ACCOUNT, opener=opener
+            )
 
     def test_redirects_and_oversized_responses_are_rejected(self):
         with self.assertRaises(ValueError):
@@ -218,6 +373,7 @@ class SubscriptionUsageTests(unittest.TestCase):
                     actual = adapter.read_usage(account, NOW, binding=binding)
                     self.assertEqual(actual, reading)
                     self.assertEqual(fetch.call_args.args[:2], ("codex", login_files()))
+                    self.assertEqual(fetch.call_args.kwargs["account"], fingerprint)
                     self.assertNotIn("selected-access-token", repr(actual))
                     with self.assertRaises(Rejected):
                         MediationClient(origin, "w" * 48).request(
@@ -243,55 +399,108 @@ class SubscriptionUsageTests(unittest.TestCase):
                     self.assertEqual(fetch.call_count, 1)
                     queue.request.side_effect = None
                     queue.request.return_value = {"subscription_account": fingerprint}
-                    account.update(
-                        subscription_verified=True,
-                        token_budget={
-                            "id": 1,
-                            "weekly_remaining_percent": 40,
-                            "five_hour_remaining_percent": 0,
-                            "drain_at_hours": 24,
-                            "drain_remaining_percent": 5,
-                        },
+                    fetch.return_value = UsageReading(
+                        True,
+                        (UsageWindow("weekly", 80, NOW, RESET),),
+                        CodexWeeklyOnly(ACCOUNT, NOW),
                     )
-                    config = deepcopy(CONFIG)
-                    config.update(schema_version=2, accounts=[account])
-                    with Journal(root / "journal") as journal:
-                        state = journal.load()
-                        gate = GateEvaluator(
-                            journal, clock=lambda: NOW, adapters={("codex", 7): adapter}
-                        )
-                        self.assertTrue(gate.evaluate(config, state).allowed)
-                        payload = codex_payload()
-                        payload["rate_limit"]["primary_window"] = None
-                        partial, _ = self.read("codex", login_files(), payload)
-                        fetch.return_value = partial
-                        incomplete = gate.evaluate(config, state)
-                        self.assertEqual(incomplete.reasons, ("usage_missing",))
-                        self.assertNotIn("window_capability", incomplete.readings[0])
+                    with self.assertRaises(Rejected):
+                        adapter.read_usage(account, NOW, binding=binding)
 
-                        attested = replace(
-                            partial, codex_weekly_only=CodexWeeklyOnly(fingerprint, NOW)
-                        )
-                        fetch.return_value = attested
-                        weekly = gate.evaluate(config, state)
-                        self.assertTrue(weekly.allowed)
-                        self.assertEqual(
-                            weekly.readings[0]["window_capability"], "weekly_only"
-                        )
-                        self.assertNotIn(fingerprint, repr(weekly.report_data()))
+                account.update(
+                    subscription_verified=True,
+                    token_budget={
+                        "weekly": {"reserve": 60, "drains": [[1440, 10], [720, 5]]},
+                        "five_hour": {"reserve": 0, "drains": []},
+                    },
+                )
+                config = deepcopy(CONFIG)
+                config.update(schema_version=2, accounts=[account])
+                payload = codex_payload()
+                payload["rate_limit"]["secondary_window"]["used_percent"] = 20
+                opener = Mock()
+                opener.open.side_effect = lambda *_args, **_options: io.BytesIO(
+                    json.dumps(payload).encode()
+                )
+                with (
+                    patch(
+                        "viberr_runner.subscription_usage.urllib.request.build_opener",
+                        return_value=opener,
+                    ),
+                    patch("viberr_runner.compact_connections.datetime") as clock,
+                    Journal(root / "journal") as journal,
+                ):
+                    clock.now.return_value = NOW
+                    state = journal.load()
+                    gate = GateEvaluator(
+                        journal, clock=lambda: NOW, adapters={("codex", 7): adapter}
+                    )
+                    self.assertTrue(gate.evaluate(config, state).allowed)
+                    payload = codex_weekly_payload("plus")
+                    incomplete = gate.evaluate(config, state)
+                    self.assertEqual(incomplete.reasons, ("usage_missing",))
+                    self.assertNotIn("window_capability", incomplete.readings[0])
 
-                        def replace_login(*_):
-                            replacement = login_files()
-                            replacement[".codex/auth.json"]["tokens"][
-                                "account_id"
-                            ] = "another-account"
-                            (path / "login.json").write_text(json.dumps(replacement))
-                            return attested
+                    payload["plan_type"] = "prolite"
+                    actual = adapter.read_usage(account, NOW, binding=binding)
+                    self.assertEqual(
+                        actual.windows, (UsageWindow("weekly", 80, NOW, RESET),)
+                    )
+                    self.assertEqual(
+                        actual.codex_weekly_only, CodexWeeklyOnly(fingerprint, NOW)
+                    )
+                    request = opener.open.call_args.args[0]
+                    self.assertEqual(
+                        request.full_url, "https://chatgpt.com/backend-api/wham/usage"
+                    )
+                    self.assertEqual(
+                        request.get_header("Chatgpt-account-id"), "selected-account"
+                    )
+                    weekly = gate.evaluate(config, state)
+                    self.assertTrue(weekly.allowed)
+                    self.assertEqual(
+                        weekly.readings[0]["window_capability"], "weekly_only"
+                    )
+                    limits = weekly.readings[0]["window_limits"]
+                    self.assertEqual(limits["weekly"]["target_percent"], 5)
+                    self.assertNotIn("five_hour", limits)
+                    report = repr(weekly.report_data())
+                    for private in (
+                        fingerprint,
+                        "selected-account",
+                        "selected-access-token",
+                        "prolite",
+                    ):
+                        self.assertNotIn(private, report)
 
-                        fetch.side_effect = replace_login
-                        changed = gate.evaluate(config, state)
-                        self.assertEqual(changed.reasons, ("usage_unavailable",))
-                        self.assertNotIn("window_capability", changed.readings[0])
+                    budget = account["token_budget"]
+                    payload["rate_limit"]["primary_window"]["used_percent"] = 95
+                    self.assertEqual(
+                        gate.evaluate(config, state).reasons, ("usage_reserve",)
+                    )
+                    payload["rate_limit"]["primary_window"]["used_percent"] = 20
+                    for five_hour in (
+                        {"reserve": 10, "drains": []},
+                        {"reserve": 0, "drains": [[10, 0]]},
+                    ):
+                        budget["five_hour"] = five_hour
+                        conflict = gate.evaluate(config, state)
+                        self.assertEqual(conflict.reasons, ("usage_reserve",))
+                        self.assertEqual(conflict.readings[0]["status"], "conflict")
+                    budget["five_hour"] = {"reserve": 0, "drains": []}
+
+                    def replace_login(*_args, **_options):
+                        replacement = login_files()
+                        replacement[".codex/auth.json"]["tokens"][
+                            "account_id"
+                        ] = "another-account"
+                        (path / "login.json").write_text(json.dumps(replacement))
+                        return io.BytesIO(json.dumps(payload).encode())
+
+                    opener.open.side_effect = replace_login
+                    changed = gate.evaluate(config, state)
+                    self.assertEqual(changed.reasons, ("usage_unavailable",))
+                    self.assertNotIn("window_capability", changed.readings[0])
             finally:
                 server.shutdown()
                 thread.join()
