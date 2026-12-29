@@ -21,6 +21,7 @@ have their own authenticated POST contracts and idempotency identities.
 | --- | --- |
 | `identity/`, `configuration/` | Scoped identity, capabilities, frozen configuration inputs |
 | `candidates/` | Exact queued items and profile turn orders |
+| `gates/`, `gates/report/` | Read and report processing eligibility and subscription limits |
 | `runs/claim/`, `runs/active/`, `runs/<UUID>/` | Claim intent, current ownership and reconciliation |
 | `runs/<UUID>/claim/` | Recover an existing owned claim token |
 | `runs/<UUID>/progress/`, `runs/<UUID>/artifacts/`, `runs/<UUID>/evidence/` | Versioned progress and immutable evidence |
@@ -42,8 +43,15 @@ and model strings and a null credential ID. Check `native_dispatch_available`,
 `review_dispatch_available` or `analysis_dispatch_available` for the selected
 workflow. Profile revisions include applicable preflight grants, so
 revoking one invalidates earlier selections. Shared account and credential
-inventories are deduplicated. An identity with no assigned profiles receives an
-empty list.
+inventories are deduplicated. A profile’s subscription account includes a
+`token_budget` with independent `weekly` and `five_hour` objects. Each object
+contains `reserve` (a percentage or null) and `drains` (pairs of minutes before
+reset and target percentages in time order). A drain becomes eligible at its
+threshold, and the eligible stage closest to reset sets the target.
+A null reserve has a 0% target. The supervisor still requires fresh provider
+readings and a balance above each applicable target. Use each profile’s budget
+for its selected account because different profiles can share an account.
+An identity with no assigned profiles receives an empty list.
 
 Configurations that fit in the response limit arrive in one JSON object. Larger
 configurations arrive as `{revision, offset, size, chunk}` envelopes, starting at
@@ -62,7 +70,7 @@ across all pages.
 contains `item_id`, `project_id`, `workflow` (`native`, `review` or `analysis`),
 `profile_ids` in ordinary turn order, and `drain_profile_ids` in drain turn
 order. The latter contains only profiles with a relevant subscription that
-supports weekly drain. The trusted supervisor applies the current schedule,
+supports a configured drain. The trusted supervisor applies the current schedule,
 qualification, account and usage checks before selecting a profile. For the same
 item, an eligible draining account takes precedence. Set `manual_only=true`
 to limit issue fixes to manual submissions. Approved reviews and analysis retain
@@ -138,6 +146,22 @@ public/redacted display documents or agent-created URLs cannot grant success.
 Read complete paginated artifacts and
 original authenticated worker statuses for recovery, rather than treating a
 truncated inline history as complete evidence.
+
+## Processing reports
+
+`POST gates/report/` records a checkpoint and its profile configuration
+revision. A current subscription reading can include `window_limits` keyed by
+`weekly` or `five_hour`. Each entry gives `target_percent`, `drain_active`,
+`next_change_at` and a timestamp or null in `suppressed_until`. Suppression restores
+that window’s usual reserve after the authenticated account allowance increases
+during a drain. The runner shares the observation and refill history across
+profiles using that account.
+
+`GET gates/` returns the latest checkpoint and retained profile readings.
+Use the observation times, reported reset times and configuration revision
+when presenting a current target or balance. These reports are observations.
+The supervisor checks its current schedule, authority and fresh usage before
+starting a prompt.
 
 ## Retention
 

@@ -10,6 +10,7 @@ from typing import Any, Callable, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from .journal import Journal, JournalError
+from .token_budgets import subscription_limits, valid_policy
 
 
 AccountKey = tuple[str, int | None]
@@ -304,6 +305,7 @@ class GateEvaluator:
         retry_claim_id: str | None = None,
         selected_accounts: list[dict[str, Any]] | None = None,
         alternatives: bool = False,
+        usage_cache: dict[str, UsageReading] | None = None,
     ) -> GateDecision:
         owned_checkpoint = checkpoint in {"stage", "model", "periodic"}
         if checkpoint not in {"claim", "idle"} and not owned_checkpoint:
@@ -374,6 +376,7 @@ class GateEvaluator:
                 selected_accounts,
                 frozen,
                 alternatives,
+                {} if usage_cache is None else usage_cache,
             )
         else:
             readings, usage_reasons = self._legacy_usage(
@@ -396,27 +399,7 @@ class GateEvaluator:
                 and account_key(reading) not in permitted_keys
             ):
                 continue
-            drain = reading.get("weekly_drain")
-            if drain:
-                start = datetime.fromisoformat(drain["starts_at"])
-                if now < start:
-                    next_check = min(next_check, start)
-                if drain.get("suppressed_until"):
-                    next_check = min(
-                        next_check, datetime.fromisoformat(drain["suppressed_until"])
-                    )
-            for window in reading["windows"]:
-                expiry = datetime.fromisoformat(window["observed_at"]) + timedelta(
-                    seconds=self.max_usage_age_seconds
-                )
-                if now < expiry:
-                    next_check = min(next_check, expiry)
-                if window["reset_at"] and now < datetime.fromisoformat(
-                    window["reset_at"]
-                ):
-                    next_check = min(
-                        next_check, datetime.fromisoformat(window["reset_at"])
-                    )
+            next_check = min((next_check, *self.usage_check_boundaries(reading, now)))
         if not now <= utc(self.clock()) < next_check:
             reasons.append("checkpoint_expired")
         decision = GateDecision(
@@ -453,6 +436,32 @@ class GateEvaluator:
         self.journal.save(state)
         return decision
 
+    def usage_check_boundaries(
+        self, reading: dict[str, Any], now: datetime
+    ) -> Iterable[datetime]:
+        drain = reading.get("weekly_drain", {})
+        changes = [drain.get("starts_at"), drain.get("suppressed_until")]
+        changes.extend(
+            limits["next_change_at"]
+            for limits in reading.get("window_limits", {}).values()
+        )
+        for change in changes:
+            if change and (at := datetime.fromisoformat(change)) > now:
+                yield at
+        for window in reading["windows"]:
+            if window["status"] not in {"ready", "reserve"}:
+                continue
+            expiry = datetime.fromisoformat(window["observed_at"]) + timedelta(
+                seconds=self.max_usage_age_seconds
+            )
+            if expiry > now:
+                yield expiry
+            if (
+                window["reset_at"]
+                and (reset := datetime.fromisoformat(window["reset_at"])) > now
+            ):
+                yield reset
+
     def _legacy_usage(self, configuration, gate, now, pending, run_id):
         usage_configuration = {
             **configuration,
@@ -466,7 +475,7 @@ class GateEvaluator:
         return self._usage(usage_configuration, gate, now)
 
     def _subscription_usage(
-        self, configuration, gate, now, selected, frozen, alternatives
+        self, configuration, gate, now, selected, frozen, alternatives, usage
     ):
         accounts = {
             account_key(account): account for account in configuration["accounts"]
@@ -488,12 +497,21 @@ class GateEvaluator:
             for key, entry in gate.get("weekly_drain_history", {}).items()
             if now < datetime.fromisoformat(entry["reset_at"])
         }
+        replay_cutoff = now - timedelta(seconds=self.max_usage_age_seconds)
+        window_history = {}
+        for key, entries in gate.get("subscription_window_history", {}).items():
+            live = {
+                window: entry
+                for window, entry in entries.items()
+                if replay_cutoff < datetime.fromisoformat(entry["reset_at"])
+            }
+            if live:
+                window_history[key] = live
         reports, reasons, permitted = [], [], []
-        usage = {}
         for key in refs:
             account = None if key[1] in disconnected else accounts.get(key)
             budget = account.get("token_budget") if account else None
-            if budget:
+            if isinstance(budget, dict) and "id" in budget:
                 budget = {**budget, "name": f"Budget #{budget['id']}"}
             report = {
                 "backend": key[0],
@@ -509,6 +527,7 @@ class GateEvaluator:
                 pin,
                 now,
                 history,
+                window_history,
                 None if frozen is None else fixed.get(key, {}),
                 usage,
             )
@@ -525,28 +544,51 @@ class GateEvaluator:
             gate["weekly_drain_history"] = history
         else:
             gate.pop("weekly_drain_history", None)
+        if window_history:
+            gate["subscription_window_history"] = window_history
+        else:
+            gate.pop("subscription_window_history", None)
         return reports, reasons, permitted
 
-    def _subscription_account(self, account, report, pin, now, history, fixed, usage):
+    def _subscription_account(
+        self, account, report, pin, now, history, window_history, fixed, usage
+    ):
         if fixed is not None and not fixed:
             report["status"] = "disconnected"
             return "usage_selection_changed"
         if account is None:
             report["status"] = "disconnected"
             return "usage_disconnected"
-        if account.get("budget_conflict"):
-            report["status"] = "conflict"
-            return "usage_conflict"
         if account["backend"] not in SUBSCRIPTION_BACKENDS:
             report["status"] = "unsupported"
             return None
+        if account.get("budget_conflict"):
+            report["status"] = "conflict"
+            return "usage_conflict"
         if account.get("subscription_verified") is not True:
             report["status"] = "unverified"
             return "usage_unverified"
         budget = report["token_budget"]
         gemini = account["backend"] == "geminicli"
         is_codex = account["backend"] == "codex"
-        if gemini and budget is not None:
+        staged = budget is not None and (
+            not isinstance(budget, dict) or "id" not in budget
+        )
+        if staged and not valid_policy(budget):
+            report.update(status="conflict", token_budget=None)
+            return "usage_conflict"
+        if (
+            gemini
+            and staged
+            and (
+                budget["weekly"]["drains"]
+                or budget["five_hour"]["reserve"]
+                or budget["five_hour"]["drains"]
+            )
+        ):
+            report["status"] = "conflict"
+            return "usage_conflict"
+        if gemini and budget is not None and not staged:
             weekly_reserve = budget.get("weekly_remaining_percent")
             five_hour_reserve = budget.get("five_hour_remaining_percent")
             configured_drain = budget.get("drain_at_hours", 0)
@@ -582,6 +624,14 @@ class GateEvaluator:
             if gemini
             else self._fold_drain_history(history, history_key, account, binding)
         )
+        if staged and previous is not None:
+            windows = window_history.setdefault(history_key, {})
+            windows["weekly"] = {
+                **self._merge_drain_history(
+                    windows.get("weekly"), history.pop(history_key)
+                ),
+                "drain_started": True,
+            }
         hours = 0 if gemini else drain_hours(budget)
         target = budget.get("drain_remaining_percent", 0) if budget else 0
         try:
@@ -603,39 +653,51 @@ class GateEvaluator:
             required_windows = (
                 ("weekly",) if gemini or capability else ("weekly", "five_hour")
             )
-            thresholds = {
-                window: budget[f"{window}_remaining_percent"] if budget else 0
-                for window in required_windows
-            }
+            if staged:
+                thresholds = {
+                    window: budget[window]["reserve"] or 0
+                    for window in required_windows
+                }
+            else:
+                thresholds = {
+                    window: budget[f"{window}_remaining_percent"] if budget else 0
+                    for window in required_windows
+                }
             valid = self._reading(
                 report,
                 reading,
                 checked_at,
                 0,
                 thresholds,
-                prioritize_unusable=is_codex or bool(hours),
+                prioritize_unusable=staged or is_codex or bool(hours),
                 require_reset=True,
             )
             if capability is not None and valid:
                 five_hour_reserve = (
-                    budget.get("five_hour_remaining_percent") if budget else 0
+                    budget["five_hour"]["reserve"] or 0
+                    if staged
+                    else (budget.get("five_hour_remaining_percent") if budget else 0)
                 )
                 if (
                     reading.windows[0].observed_at != capability.observed_at
                     or type(five_hour_reserve) is not int
                     or not 0 <= five_hour_reserve <= 100
                 ):
-                    report["status"] = "invalid"
+                    report.update(status="invalid", windows=[])
                     return "usage_invalid"
                 report["window_capability"] = "weekly_only"
-                if five_hour_reserve > 0:
+                if five_hour_reserve > 0 or staged and budget["five_hour"]["drains"]:
                     report["status"] = "conflict"
                     valid = False
         except Exception:
             report["status"] = "unavailable"
             report["windows"] = []
         else:
-            if hours or previous:
+            if staged:
+                self._apply_window_limits(
+                    report, now, window_history, history_key, valid
+                )
+            elif hours or previous:
                 current = self._track_weekly_drain(
                     report, now, hours, target, valid, previous
                 )
@@ -652,6 +714,70 @@ class GateEvaluator:
             if (gemini or budget is not None) and report["status"] != "ready"
             else None
         )
+
+    def _apply_window_limits(self, report, now, history, history_key, valid):
+        policy = report["token_budget"]
+        account = history.get(history_key, {})
+        limits_by_window = {}
+        conflict = report["status"] == "conflict"
+        for window in report["windows"]:
+            if window["status"] not in {"ready", "reserve"}:
+                continue
+            name = window["window_id"]
+            observed = datetime.fromisoformat(window["observed_at"])
+            reset = datetime.fromisoformat(window["reset_at"])
+            remaining = window["remaining_percent"]
+            previous = account.get(name)
+            if previous:
+                original_reset = datetime.fromisoformat(previous["reset_at"])
+                # A replay cannot lower a target or demonstrate a new allowance cycle.
+                if (
+                    observed < datetime.fromisoformat(previous["observed_at"])
+                    or observed < original_reset <= now
+                ):
+                    window["status"] = "stale"
+                    if report.pop("window_capability", None) or valid:
+                        report["status"] = "stale"
+                    valid = False
+                    continue
+                if original_reset <= now:
+                    previous = None
+            drain_started = bool(previous and previous["drain_started"])
+            refilled = drain_started and (
+                previous["suppressed"] or remaining > previous["remaining_percent"]
+            )
+            suppressed_until = (
+                datetime.fromisoformat(previous["reset_at"]) if refilled else None
+            )
+            limits = subscription_limits(policy, name, now, reset, suppressed_until)
+            account[name] = {
+                "observed_at": window["observed_at"],
+                "remaining_percent": remaining,
+                # Provider corrections during a drain do not move its original refill deadline.
+                "reset_at": (
+                    previous["reset_at"] if drain_started else window["reset_at"]
+                ),
+                "drain_started": drain_started or limits["drain_active"],
+                "suppressed": refilled,
+            }
+            if not conflict:
+                limits_by_window[name] = limits
+                window["status"] = (
+                    "ready" if remaining > limits["target_percent"] else "reserve"
+                )
+        if account:
+            history[history_key] = account
+        if limits_by_window:
+            report["window_limits"] = limits_by_window
+        if valid:
+            report["status"] = next(
+                (
+                    window["status"]
+                    for window in report["windows"]
+                    if window["status"] != "ready"
+                ),
+                "ready",
+            )
 
     def _codex_capability_error(self, reading, capability, binding, now):
         if (
@@ -672,21 +798,23 @@ class GateEvaluator:
             return "stale"
         return None
 
+    def _merge_drain_history(self, previous, other):
+        if previous is None or previous == other:
+            return other
+        # Conflicting records may disagree about an in-progress refill.
+        return {
+            **max((previous, other), key=lambda entry: entry["observed_at"]),
+            "reset_at": max(previous["reset_at"], other["reset_at"]),
+            "suppressed": True,
+        }
+
     def _fold_drain_history(self, history, history_key, account, binding):
         previous = history.get(history_key)
         for reference in binding.credential_ids:
             old = history.pop(f"{account['backend']}:{reference}", None)
             if old is None:
                 continue
-            if previous is None:
-                previous = old
-            elif previous != old:
-                # Multiple live legacy records can disagree about an in-progress refill.
-                previous = {
-                    **max((previous, old), key=lambda entry: entry["observed_at"]),
-                    "reset_at": max(previous["reset_at"], old["reset_at"]),
-                    "suppressed": True,
-                }
+            previous = self._merge_drain_history(previous, old)
         if previous:
             history[history_key] = previous
         return previous

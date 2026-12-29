@@ -5,6 +5,7 @@ from django.views.decorators.debug import sensitive_variables
 from credentials.models import RunnerPreflightGrant, SubscriptionLogin
 from viberr_runner.automatic import automatic_project
 from viberr_runner.reference_docs import ReferenceError, validate_catalog
+from viberr_runner.token_budgets import valid_policy
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 from work_queue.trial_scope import current_trial_scope
@@ -115,10 +116,14 @@ def eligible_pairs(documents):
 
 def can_drain(account):
     budget = account["token_budget"]
+    if valid_policy(budget):
+        return account["subscription_verified"] and any(
+            target < 100 for window in budget.values() for _, target in window["drains"]
+        )
     return bool(
         account["subscription_verified"]
         and budget
-        and budget["drain_at_hours"] > 0
+        and budget.get("drain_at_hours", 0) > 0
         and budget["drain_remaining_percent"] < 100
     )
 

@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import timedelta
 
 from viberr_runner.gates import schedule
+from viberr_runner.token_budgets import has_active_drain, valid_policy
 from work_queue.models import QueueItem
 
 from .configuration import shared_configuration
@@ -14,11 +15,13 @@ from .plan_presentation import (
     GATE_WAIT_REASONS,
     WEEKLY_ONLY_RESERVE_WAIT,
     activity_usage_entries,
+    budget_window_targets,
     eligible_queue_items,
     gate_account_key,
     gate_account_revisions,
     gate_timestamp,
     incomplete_codex_ready,
+    latest_budget_observations,
     present_workspace_payload,
     queue_project_access,
     usage_entry_current,
@@ -27,7 +30,7 @@ from .plan_presentation import (
 )
 from .settings_models import RunnerSettings
 from .shared_selection import PAGE_SIZE, eligible_pairs, item_workflow
-from .task_routes import WORKFLOW_STAGES, workflow_stages
+from .task_routes import BUDGET_CONFLICT_WAIT, WORKFLOW_STAGES, workflow_stages
 
 WORKFLOW_LIMIT = 12
 WORKFLOW_LABELS = {
@@ -81,7 +84,7 @@ def current_checkpoint(evidence, document, now):
     return data if checked <= now < min(next_check, checked + interval) else None
 
 
-def account_readings(evidence, configuration, now):
+def account_readings(evidence, configuration, profile, now, latest):
     if evidence is None or not isinstance(evidence.report, dict):
         return {}
     report = evidence.report
@@ -92,7 +95,10 @@ def account_readings(evidence, configuration, now):
     for entry in activity_usage_entries(report):
         reading = entry["reading"]
         key = gate_account_key(reading)
-        if key not in revisions:
+        modern = valid_policy(reading.get("token_budget"))
+        if key not in revisions or (
+            modern and entry["configuration_revision"] != profile["revision"]
+        ):
             continue
         checked = gate_timestamp(entry.get("checked_at"))
         if checked is None or not checked <= min(now, evidence.checked_at):
@@ -117,15 +123,26 @@ def account_readings(evidence, configuration, now):
                 or observed > now
                 or usage_observation_expired(observed, now, reset)
             )
-        drain = reading.get("weekly_drain") or {}
         status = reading.get("status")
         if report["schema_version"] == 2 and incomplete_codex_ready(reading):
             status = "missing"
+        targets = (
+            budget_window_targets(reading, now, latest)
+            if modern and not expired
+            else []
+        )
+        if modern and len(targets) < len(reading.get("window_limits", {})):
+            expired = True
         readings[key] = {
             "status": "stale" if expired else status,
             "reset": max(resets, default=None) if not expired else None,
             "checked": checked,
-            "drain": not expired and drain.get("active") is True,
+            "drain": not expired and has_active_drain(reading),
+            "modern": modern,
+            "next_target_change": min(
+                (target["next_change"] for target in targets if target["blocked"]),
+                default=None,
+            ),
             "weekly_only_reserve_conflict": not expired
             and weekly_only_reserve_conflict(reading),
         }
@@ -137,6 +154,8 @@ def _stage_wait(stage, account, readings):
     backend = account["backend"]
     if backend not in {"codex", "claude"}:
         return None
+    if account.get("budget_conflict"):
+        return {"kind": "configuration", "text": f"{label} · {BUDGET_CONFLICT_WAIT}"}
     if account["token_budget"] is None:
         return None
     reading = readings.get(gate_account_key(account), {})
@@ -149,6 +168,13 @@ def _stage_wait(stage, account, readings):
             "text": f"{label} · {WEEKLY_ONLY_RESERVE_WAIT}",
         }
     if status == "reserve":
+        if reading.get("modern"):
+            return {
+                "kind": "reserve",
+                "text": f"{label} reached its subscription target.",
+                "next_at": reading.get("next_target_change"),
+                "time_label": "Next target check",
+            }
         return {
             "kind": "reserve",
             "text": f"{label} reached its subscription reserve.",
@@ -156,8 +182,16 @@ def _stage_wait(stage, account, readings):
             "time_label": "Reported reset",
         }
     if status == "stale":
-        return {"kind": "stale", "text": f"{label} has a stale usage reading."}
-    return {"kind": "missing_usage", "text": f"{label} needs a usable usage reading."}
+        return {
+            "kind": "stale",
+            "text": f"{label} has a stale usage reading.",
+            "usage_reported": True,
+        }
+    return {
+        "kind": "missing_usage",
+        "text": f"{label} needs a usable usage reading.",
+        "usage_reported": bool(reading),
+    }
 
 
 def _workflow_wait(document, project, workflow, pairs, readings, eligible):
@@ -170,6 +204,13 @@ def _workflow_wait(document, project, workflow, pairs, readings, eligible):
     ):
         return {"kind": "configuration", "text": "Task route is disabled."}
     stages = workflow_stages(project["effective"], workflow)
+    if any(error["code"] == "budget_conflict" for error in errors) or (
+        "review" in stages
+        and any(
+            error["code"] == "budget_conflict" for error in project["review_errors"]
+        )
+    ):
+        return {"kind": "configuration", "text": BUDGET_CONFLICT_WAIT}
     for stage in stages:
         if not project["route_approved"][stage]:
             return {
@@ -205,13 +246,21 @@ def _workflow_wait(document, project, workflow, pairs, readings, eligible):
         wait = _stage_wait(stage, account, readings)
         if wait:
             return {**wait, "item_matches_profile": True}
-    if any(
-        readings.get(gate_account_key(account), {}).get("drain") for account in pair[1]
-    ):
+    drains = [
+        readings[gate_account_key(account)]
+        for account in pair[1]
+        if readings.get(gate_account_key(account), {}).get("drain")
+    ]
+    if drains:
+        text = (
+            "Saved usage is in a subscription drain for this workflow."
+            if any(reading["modern"] for reading in drains)
+            else "Saved usage is in weekly drain for this workflow."
+        )
         return {
             "kind": "drain",
             "item_matches_profile": True,
-            "text": "Saved usage is in weekly drain for this workflow.",
+            "text": text,
         }
     return {
         "kind": "unknown",
@@ -415,9 +464,23 @@ def dispatch_overview(
         }
         for pk, shared in configurations.items()
     }
+    samples = []
+    for pk, configuration in configurations.items():
+        report = by_identity.get(pk)
+        if report and report.report.get("checked_at"):
+            revisions = gate_account_revisions(configuration)
+            samples.extend(
+                entry["reading"]
+                for entry in activity_usage_entries(report.report)
+                if usage_entry_current(entry, revisions, report.checked_at, now)
+            )
+    latest = latest_budget_observations(samples, now)
     readings = {
-        pk: account_readings(by_identity.get(pk), configuration, now)
+        profile["runner_configuration_id"]: account_readings(
+            by_identity.get(pk), configuration, profile, now, latest
+        )
         for pk, configuration in configurations.items()
+        for profile in configuration["profiles"]
     }
     rows = [
         _profile_row(
@@ -426,7 +489,7 @@ def dispatch_overview(
             groups.get(profile.identity_id, {}).get(profile.pk),
             configurations.get(profile.identity_id),
             by_identity.get(profile.identity_id),
-            readings.get(profile.identity_id, {}),
+            readings.get(profile.pk, {}),
             queued,
             eligible,
             now,

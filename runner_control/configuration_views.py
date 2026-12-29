@@ -12,6 +12,7 @@ from viberr_runner.policy import PolicyError
 from credentials.connection_scopes import ollama_model_choices
 from projects.models import ProjectMode
 
+from .budget_forms import RunnerBudgetForm
 from .configuration import configuration_for_settings, runner_settings
 from .configuration_order import assign_runner_profile, update_runner_order
 from .deletion import lock_configuration
@@ -21,7 +22,7 @@ from .plan_presentation import (
     present_workspace_payload,
 )
 from .settings_forms import RunnerSettingsForm
-from .settings_models import RunnerSettings
+from .settings_models import RunnerSettings, set_runner_token_budgets
 from .validators import validate_execution_policy
 
 
@@ -134,6 +135,7 @@ def render_index(request, *, order_error="", status=200):
                 "enabled": saved.enabled,
                 "paused": saved.paused,
                 "tasks_per_turn": saved.tasks_per_turn,
+                "budget_conflict": saved.budget_conflict,
                 "name": (safe or {}).get("name") or f"Code runner #{saved.pk}",
                 "metadata": safe,
                 "error": policy_error,
@@ -248,19 +250,36 @@ def edit(request, settings_id=None):
     form = RunnerSettingsForm(
         data, instance=saved, prefix="runner", ollama_models=ollama_models
     )
-    if request.method == "POST" and form.is_valid():
+    budget_data = data if data is not None and "budgets_present" in data else None
+    budgets = RunnerBudgetForm(budget_data, runner=saved, prefix="budgets")
+    budgets_valid = not budgets.is_bound or budgets.is_valid()
+    if request.method == "POST" and form.is_valid() and budgets_valid:
         try:
-            saved = form.save(commit=False)
-            assign_runner_profile(saved)
-            saved.save()
+            with transaction.atomic():
+                candidate = form.save(commit=False)
+                assign_runner_profile(candidate)
+                candidate.save()
+                if budgets.is_bound:
+                    set_runner_token_budgets(
+                        candidate,
+                        budgets.cleaned_data["entries"],
+                        resolve_conflict=budgets.cleaned_data.get(
+                            "resolve_conflict", False
+                        ),
+                    )
         except ValidationError as exc:
             form.add_error(None, exc)
+            saved = (
+                RunnerSettings.objects.get(pk=settings_id)
+                if settings_id
+                else RunnerSettings(name="")
+            )
         else:
             messages.success(
                 request,
                 "Code runner settings saved.",
             )
-            return redirect("coding_runner_edit", settings_id=saved.pk)
+            return redirect("coding_runner_edit", settings_id=candidate.pk)
     try:
         configuration = configuration_for_settings(saved)
     except PolicyError:
@@ -277,7 +296,17 @@ def edit(request, settings_id=None):
         "ollama_models": ollama_models,
         "ollama_catalog_hidden": ollama_catalog_hidden,
         "runner_form": form,
-        "runner_form_unavailable": form_presentation_error(form, configuration),
+        "runner_form_unavailable": form_presentation_error(form, configuration)
+        or form_presentation_error(budgets, configuration),
+        "budget_form": budgets,
+        "budget_windows": budgets.windows(),
+        "budget_preview_options": {
+            entry.pk: {
+                "minutes": entry.before_reset_minutes,
+                "target": entry.remaining_percent,
+            }
+            for entry in budgets.available
+        },
         "project_workflows": list(
             project_workflows(present_configuration(configuration))
         ),

@@ -230,8 +230,6 @@ def runner_choices(project, overrides=None):
             "kind",
             "secret_version",
             "revoked_at",
-            "budget_conflict",
-            "token_budget_id",
         )
     }
     github_references = github_credential_references(edited_project_id=project.pk)

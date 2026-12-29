@@ -1,47 +1,32 @@
 from django.contrib import messages
+from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods
 
-from credentials.models import Credential
-
+from .budget_forms import TokenBudgetForm, budget_rule
+from .deletion import lock_configuration
 from .plan_presentation import present_workspace_payload
-from .services import lock_controller
-from .settings_forms import TokenBudgetForm
-from .settings_models import TokenBudget
+from .settings_models import TokenBudgetEntry
+
+
+def assigned_runners(budget):
+    return [{"pk": runner.pk, "name": runner.name} for runner in budget.runners.all()]
 
 
 @never_cache
 @require_GET
 def index(request):
-    budgets = list(
-        TokenBudget.objects.prefetch_related(
-            Prefetch(
-                "subscriptions",
-                queryset=Credential.objects.only(
-                    "pk", "name", "revoked_at", "token_budget"
-                ),
-            )
-        )
-    )
+    budgets = list(TokenBudgetEntry.objects.prefetch_related("runners"))
     metadata, error = present_workspace_payload(
         [
             {
                 "name": budget.name,
-                "weekly": budget.weekly_remaining_percent,
-                "five_hour": budget.five_hour_remaining_percent,
-                "drain_at_hours": budget.drain_at_hours,
-                "drain_remaining_percent": budget.drain_remaining_percent,
-                "subscriptions": [
-                    {
-                        "pk": credential.pk,
-                        "name": credential.name,
-                        "revoked": bool(credential.revoked_at),
-                    }
-                    for credential in budget.subscriptions.all()
-                ],
+                "window": budget.get_window_display(),
+                "kind": budget.get_kind_display(),
+                "rule": budget_rule(budget),
+                "runners": assigned_runners(budget),
             }
             for budget in budgets
         ]
@@ -58,35 +43,39 @@ def index(request):
 @transaction.atomic
 def edit(request, budget_id=None):
     if request.method == "POST":
-        lock_controller()
-    saved = get_object_or_404(TokenBudget, pk=budget_id) if budget_id else TokenBudget()
+        lock_configuration()
+    saved = (
+        get_object_or_404(TokenBudgetEntry, pk=budget_id)
+        if budget_id
+        else TokenBudgetEntry(
+            window=TokenBudgetEntry.Window.WEEKLY, kind=TokenBudgetEntry.Kind.RESERVE
+        )
+    )
     form = TokenBudgetForm(
         request.POST if request.method == "POST" else None, instance=saved
     )
     if request.method == "POST" and form.is_valid():
-        form.save()
-        messages.success(
-            request,
-            "Token budget saved. It applies to assigned subscriptions at their next usage check.",
-        )
-        return redirect("token_budget_edit", budget_id=saved.pk)
+        try:
+            form.save()
+        except ValidationError as exc:
+            form.add_error(None, exc)
+        else:
+            messages.success(
+                request,
+                "Token budget saved. It applies to assigned runners at their next usage check.",
+            )
+            return redirect("token_budget_edit", budget_id=saved.pk)
     assigned, error = present_workspace_payload(
-        (
-            [
-                {
-                    "pk": credential.pk,
-                    "name": credential.name,
-                    "revoked": bool(credential.revoked_at),
-                }
-                for credential in saved.subscriptions.only("pk", "name", "revoked_at")
-            ]
-            if saved.pk
-            else []
-        ),
+        assigned_runners(saved) if saved.pk else []
     )
-    name = form["name"].value()
-    safe_name, form_error = present_workspace_payload(name)
-    if not form_error and name != safe_name:
+    revision = (
+        form.cleaned_data.get("revision", "")
+        if form.is_bound
+        else form.current_revision
+    )
+    form_values = [form["name"].value(), revision]
+    safe_values, form_error = present_workspace_payload(form_values)
+    if not form_error and form_values != safe_values:
         form_error = "Selected credential content is withheld. Ask a trusted administrator to rename this budget."
     return render(
         request,
@@ -94,8 +83,9 @@ def edit(request, budget_id=None):
         {
             "budget_id": saved.pk,
             "form": form,
+            "revision": revision,
             "form_unavailable": form_error,
-            "assigned_subscriptions": assigned or [],
+            "assigned_runners": assigned or [],
             "assigned_error": error,
         },
     )

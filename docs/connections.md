@@ -82,14 +82,11 @@ replacement.
 
 Viberr keeps one active connection per verified provider subscription. A
 duplicate sign-in points to the existing connection. Renewing that connection
-preserves its token budget and weekly reset history. An account awaiting
+preserves its allowance and refill history for both windows. An account awaiting
 verification may hold processing until you check its stored login or reconnect.
 
-Under **Subscription budget**, select a reusable policy or **No token budget**,
-then choose **Save budget selection**. Use **Edit selected budget** to change its
-reserves and weekly drain. If an upgrade found conflicting assignments, the
-connection holds processing until you explicitly save a selection here. See
-[Token Budgets](runner-settings.md#token-budgets).
+Choose reserves and drain stages in **Code Runners** for the profiles that use
+this subscription. See [Token Budgets](runner-settings.md#token-budgets).
 
 **Disconnect** blocks the subscription in Viberr immediately and requests
 cancellation and egress revocation for active work using it. Requests already
@@ -143,6 +140,5 @@ Subscription usage reads require this preflight grant. Removing it makes the
 configured usage budget unavailable for that connection, including future
 budget checks on a run already in progress.
 
-See the synthetic [Connections list](screenshots/shared-07/connections-desktop.png),
-[Ollama model list](screenshots/shared-05/ollama-models-desktop.png) and
-[subscription budget on a phone](screenshots/shared-07/connection-budget-mobile.png).
+See the synthetic [Connections list](screenshots/shared-07/connections-desktop.png)
+and [Ollama model list](screenshots/shared-05/ollama-models-desktop.png).

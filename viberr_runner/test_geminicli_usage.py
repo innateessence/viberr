@@ -8,7 +8,7 @@ from .gates import GateEvaluator, UsageReading, UsageWindow
 from .geminicli_usage import parse_geminicli_usage
 from .journal import Journal
 from .test_gates import CONFIG, NOW
-from .test_subscription_gates import BoundUsage
+from .test_subscription_gates import BoundUsage, staged_budget
 
 
 OBSERVED = datetime(2026, 12, 23, 12, tzinfo=UTC)
@@ -214,6 +214,24 @@ class GeminiCLIGateTests(TestCase):
         self.assertTrue(decision.allowed)
         self.assertNotIn("weekly_drain", decision.readings[0])
         self.assertNotIn("weekly_drain_history", self.state["gates"])
+
+    def test_staged_policy_accepts_only_a_gemini_weekly_reserve(self):
+        self.account["token_budget"] = staged_budget(weekly=25, five_hour=None)
+        self.adapter.reading = UsageReading(True, (self.weekly(25),))
+        decision = self.evaluate()
+        self.assertEqual(decision.reasons, ("usage_reserve",))
+        self.assertEqual(
+            decision.readings[0]["window_limits"]["weekly"]["target_percent"], 25
+        )
+        self.assertEqual(len(self.adapter.calls), 1)
+        for policy in (
+            staged_budget(weekly=25, five_hour=5),
+            staged_budget(weekly=25, five_hour=None, weekly_drains=([90, 5],)),
+            staged_budget(weekly=25, five_hour=0, five_hour_drains=([90, 0],)),
+        ):
+            self.account["token_budget"] = policy
+            self.assertEqual(self.evaluate().reasons, ("usage_conflict",))
+        self.assertEqual(len(self.adapter.calls), 1)
 
     def test_unavailable_or_incompatible_reading_holds_the_account(self):
         five_hour = UsageWindow("five_hour", 90, self.now, self.reset)

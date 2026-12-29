@@ -687,35 +687,38 @@ def add_subscription_windows():
     from runner_control.gate_api import validate_report
     from runner_control.gate_models import RunnerGateEvidence
     from runner_control.models import RunnerIdentity
-    from runner_control.settings_models import RunnerSettings, TokenBudget
+    from runner_control.settings_models import (
+        RunnerSettings,
+        TokenBudgetEntry,
+        set_runner_token_budgets,
+    )
     from runner_control.test_support import (
         approve_test_project,
         verify_fixture_subscription,
     )
+    from viberr_runner.token_budgets import subscription_limits
 
-    runner, _ = RunnerIdentity.objects.get_or_create(
-        name="Subscription coverage fixture", defaults={"token_digest": "e" * 64}
-    )
-    if RunnerGateEvidence.objects.filter(runner=runner).exists():
+    if RunnerSettings.objects.filter(name="Weekly subscription").exists():
         return
-
     source = Credential(
         name="Subscription fixture source", provider="github", kind="token"
     )
     source.set_secret("disposable-subscription-source-fixture")
     source.save()
-    scenarios = {}
-    for label, status, reserve in (
-        ("Weekly subscription", "ready", 0),
-        ("Incomplete usage", "missing", 0),
-        ("Incompatible reserve", "conflict", 15),
+    scenarios = []
+    for index, (label, status, five_reserve) in enumerate(
+        (
+            ("Weekly subscription", "ready", 0),
+            ("Incomplete usage", "missing", 0),
+            ("Incompatible reserve", "conflict", 15),
+            ("Staged subscription", "reserve", 25),
+        ),
+        start=10,
     ):
-        budget = TokenBudget.objects.create(
-            name=label, five_hour_remaining_percent=reserve
+        runner = RunnerIdentity.objects.create(
+            name=f"{label} worker", token_digest=f"{index:064x}"
         )
-        account = Credential(
-            name=label, provider="codex", kind="login", token_budget=budget
-        )
+        account = Credential(name=label, provider="codex", kind="login")
         account.set_secret("managed-subscription-login")
         account.save()
         verify_fixture_subscription(account)
@@ -729,59 +732,103 @@ def add_subscription_windows():
             implementation_credential=account,
             issue_credential=source,
         )
+        specs = [
+            ("weekly", "reserve", 40, 0),
+            ("five_hour", "reserve", five_reserve, 0),
+        ]
+        if status == "reserve":
+            specs.extend(
+                [
+                    ("weekly", "drain", 10, 1440),
+                    ("weekly", "drain", 5, 720),
+                    ("five_hour", "drain", 5, 30),
+                ]
+            )
+        entries = [
+            TokenBudgetEntry.objects.create(
+                name=f"{label} {window} {kind} {offset}",
+                window=window,
+                kind=kind,
+                remaining_percent=target,
+                before_reset_minutes=offset,
+            )
+            for window, kind, target, offset in specs
+        ]
+        set_runner_token_budgets(profile, entries)
         project = Project.objects.create(
             name=label,
             repository_url=f"https://github.com/example/usage-{account.pk}",
             fix_issues=True,
         )
         approve_test_project(project, profile)
-        scenarios[account.pk] = status
+        scenarios.append((runner, account.pk, status))
 
     # The build output project is approved for the weekly subscription profile.
     add_build_outputs()
-    configuration = shared_configuration(runner)
     now = timezone.now()
-    reset = now + timedelta(days=2)
-    readings = []
-    for account in configuration["accounts"]:
-        status = scenarios[account["credential_id"]]
-        readings.append(
-            {
-                "backend": "codex",
-                "credential_id": account["credential_id"],
-                "status": status,
-                "token_budget": account["token_budget"],
-                "windows": [
-                    {
-                        "window_id": "weekly",
-                        "remaining_percent": 64,
-                        "observed_at": now.isoformat(),
-                        "reset_at": reset.isoformat(),
-                        "unit": "percent",
-                        "status": "ready",
-                    }
-                ],
-                **({"window_capability": "weekly_only"} if status != "missing" else {}),
-            }
-        )
-    report = {
-        "schema_version": 2,
-        "allowed": False,
-        "reasons": ["release_disabled", "usage_missing", "usage_reserve"],
-        "checked_at": now.isoformat(),
-        "checkpoint": "idle",
-        "run_id": None,
-        "configuration_revision": configuration["revision"],
-        "interval": None,
-        "next_boundary": None,
-        "next_check_at": (now + timedelta(minutes=5)).isoformat(),
-        "reserve_enabled": True,
-        "minimum_remaining_usage_percent": 0,
-        "tasks_started": 0,
-        "readings": readings,
-    }
-    validate_report(report)
-    RunnerGateEvidence.objects.create(runner=runner, checked_at=now, report=report)
+    for runner, account_id, status in scenarios:
+        [configuration] = shared_configuration(runner)["profiles"]
+        budget = configuration["accounts"][0]["token_budget"]
+        staged = status == "reserve"
+        windows = [
+            (
+                "weekly",
+                10 if staged else 64,
+                now + timedelta(hours=13 if staged else 48),
+            )
+        ]
+        if staged:
+            windows.append(("five_hour", 20, now + timedelta(minutes=20)))
+        limits = {
+            key: subscription_limits(budget, key, now, reset)
+            for key, _, reset in windows
+        }
+        report = {
+            "schema_version": 2,
+            "allowed": False,
+            "reasons": ["release_disabled"],
+            "checked_at": now.isoformat(),
+            "checkpoint": "idle",
+            "run_id": None,
+            "configuration_revision": configuration["revision"],
+            "interval": None,
+            "next_boundary": None,
+            "next_check_at": (now + timedelta(minutes=5)).isoformat(),
+            "reserve_enabled": True,
+            "minimum_remaining_usage_percent": 0,
+            "tasks_started": 0,
+            "readings": [
+                {
+                    "backend": "codex",
+                    "credential_id": account_id,
+                    "status": status,
+                    "token_budget": budget,
+                    "windows": [
+                        {
+                            "window_id": key,
+                            "remaining_percent": percent,
+                            "observed_at": now.isoformat(),
+                            "reset_at": reset.isoformat(),
+                            "unit": "percent",
+                            "status": (
+                                "ready"
+                                if percent > limits[key]["target_percent"]
+                                else "reserve"
+                            ),
+                        }
+                        for key, percent, reset in windows
+                    ],
+                    "window_limits": {} if status == "conflict" else limits,
+                    **(
+                        {"window_capability": "weekly_only"}
+                        if status in {"ready", "conflict"}
+                        else {}
+                    ),
+                }
+            ],
+        }
+        validate_report(report)
+        RunnerGateEvidence.objects.create(runner=runner, checked_at=now, report=report)
 
 
 def add_shared_github_connection():

@@ -250,7 +250,7 @@ class RunnerSettingsTests(TestCase):
     def test_settings_page_shows_runner_controls(self):
         response = self.client.get("/coding-runners/1/")
         self.assertContains(response, "Code runner")
-        self.assertContains(response, "Set a subscription’s token budget")
+        self.assertContains(response, 'id="token-budgets"')
         self.assertContains(response, 'name="runner-tasks_per_turn"')
         self.assertContains(response, 'placeholder="Disabled"')
         self.assertContains(response, "Leave blank for unlimited work while eligible.")
@@ -610,7 +610,10 @@ class EffectiveConfigurationTests(ConfiguredProjectTestCase):
                 "backend": "claude",
                 "credential_id": other.pk,
                 "project_ids": [self.project.pk],
-                "token_budget": None,
+                "token_budget": {
+                    "weekly": {"reserve": None, "drains": []},
+                    "five_hour": {"reserve": None, "drains": []},
+                },
                 "budget_conflict": False,
                 "subscription_verified": True,
             },

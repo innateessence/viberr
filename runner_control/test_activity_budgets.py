@@ -9,11 +9,12 @@ from django.utils import timezone
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project
+from viberr_runner.token_budgets import subscription_limits
 
 from .configuration import shared_configuration
 from .gate_models import RunnerGateEvidence
 from .models import RunnerIdentity
-from .settings_models import RunnerSettings, TokenBudget
+from .settings_models import RunnerSettings, TokenBudgetEntry, set_runner_token_budgets
 from .test_support import (
     approve_test_project,
     provision_test_profile,
@@ -28,12 +29,17 @@ class ActivityBudgetTests(TestCase):
         self.checked = self.now - timedelta(seconds=30)
         latest = self.now - timedelta(seconds=5)
         reset = self.now + timedelta(hours=3)
-        budget = TokenBudget.objects.create(
-            name="Shared budget", drain_remaining_percent=0
+        reserve = TokenBudgetEntry.objects.create(
+            name="Usual limit", kind="reserve", window="weekly", remaining_percent=40
         )
-        credential = Credential(
-            name="Shared account", provider="codex", kind="login", token_budget=budget
+        drain = TokenBudgetEntry.objects.create(
+            name="Use weekly allowance",
+            kind="drain",
+            window="weekly",
+            remaining_percent=0,
+            before_reset_minutes=1440,
         )
+        credential = Credential(name="Shared account", provider="codex", kind="login")
         credential.set_secret("managed-subscription-login")
         credential.save()
         verify_fixture_subscription(credential)
@@ -41,6 +47,7 @@ class ActivityBudgetTests(TestCase):
             name="Fixture runner", token_digest="a" * 64
         )
         settings = provision_test_profile(identity, account=credential)
+        set_runner_token_budgets(settings, [reserve, drain])
         self.project = approve_test_project(
             Project.objects.create(
                 name="Activity fixture",
@@ -70,10 +77,14 @@ class ActivityBudgetTests(TestCase):
                     ("five_hour", 70, self.now + timedelta(hours=1)),
                 )
             ],
-            "weekly_drain": {
-                "active": True,
-                "starts_at": (reset - timedelta(hours=24)).isoformat(),
-            },
+            "window_limits": {},
+        }
+        reading["window_limits"] = {
+            key: subscription_limits(reading["token_budget"], key, self.checked, end)
+            for key, end in (
+                ("weekly", reset),
+                ("five_hour", self.now + timedelta(hours=1)),
+            )
         }
         self.evidence = RunnerGateEvidence.objects.create(
             runner=identity,
@@ -119,7 +130,7 @@ class ActivityBudgetTests(TestCase):
                 self.evidence.save(update_fields=["report"])
                 activity = self.client.get(reverse("runner_activity"))
                 self.assertContains(
-                    activity, "Weekly drain active · 23% weekly remaining · 0% target"
+                    activity, "Weekly drain active · 23% remaining · 0% target"
                 )
                 [reading] = activity.context["drain_reports"][0].activity_readings
                 self.assertEqual(reading["activity_checked_at"], self.checked)
@@ -138,7 +149,6 @@ class ActivityBudgetTests(TestCase):
             name="Second profile account",
             provider="codex",
             kind="login",
-            token_budget=self.settings.implementation_credential.token_budget,
         )
         second.set_secret("managed-subscription-login")
         second.save()
@@ -147,6 +157,7 @@ class ActivityBudgetTests(TestCase):
         values.pop("id")
         values.update(name="Second profile", implementation_credential_id=second.pk)
         alternate = RunnerSettings.objects.create(**values)
+        set_runner_token_budgets(alternate, list(self.settings.token_budgets.all()))
         approve_test_project(self.project, alternate, publish_prs=True)
         profiles = {
             profile["runner_configuration_id"]: profile
@@ -164,14 +175,69 @@ class ActivityBudgetTests(TestCase):
         self.evidence.report["account_readings"] = [first, second_entry]
         self.evidence.save(update_fields=["report"])
         wrong_profile = self.client.get(reverse("runner_activity"))
-        self.assertNotContains(wrong_profile, "23% weekly remaining")
-        self.assertContains(wrong_profile, "31% weekly remaining")
+        self.assertNotContains(wrong_profile, "Weekly drain active · 23% remaining")
+        self.assertContains(wrong_profile, "Weekly drain active · 31% remaining")
 
         first["configuration_revision"] = first_revision
         self.evidence.save(update_fields=["report"])
         correct_profiles = self.client.get(reverse("runner_activity"))
-        self.assertContains(correct_profiles, "23% weekly remaining", count=1)
-        self.assertContains(correct_profiles, "31% weekly remaining", count=1)
+        self.assertContains(
+            correct_profiles, "Weekly drain active · 23% remaining", count=1
+        )
+        self.assertContains(
+            correct_profiles, "Weekly drain active · 31% remaining", count=1
+        )
+
+    def test_shared_account_targets_remain_specific_to_each_runner(self):
+        values = RunnerSettings.objects.values().get(pk=self.settings.pk)
+        values.pop("id")
+        values["name"] = "Conserve allowance"
+        alternate = RunnerSettings.objects.create(**values)
+        reserve = self.settings.token_budgets.get(kind="reserve")
+        set_runner_token_budgets(alternate, [reserve])
+        approve_test_project(self.project, alternate, publish_prs=True)
+        configs = {
+            row["runner_configuration_id"]: row
+            for row in shared_configuration(self.evidence.runner)["profiles"]
+        }
+        [first] = self.evidence.report["account_readings"]
+        second = deepcopy(first)
+        first["configuration_revision"] = configs[self.settings.pk]["revision"]
+        second["configuration_revision"] = configs[alternate.pk]["revision"]
+        second_reading = second["reading"]
+        second_reading["token_budget"] = configs[alternate.pk]["accounts"][0][
+            "token_budget"
+        ]
+        second_reading["status"] = second_reading["windows"][0]["status"] = "reserve"
+        second_reading["window_limits"]["weekly"].update(
+            target_percent=40, drain_active=False
+        )
+        self.evidence.report["account_readings"] = [first, second]
+        self.evidence.save(update_fields=["report"])
+        for route in (reverse("runner_activity"), "/"):
+            with self.subTest(route=route):
+                page = self.client.get(route)
+                self.assertContains(
+                    page, "Weekly drain active · 23% remaining · 0% target"
+                )
+                self.assertContains(
+                    page,
+                    "Weekly reserve · 23% remaining · 40% target · Waiting at or below target",
+                )
+                self.assertContains(page, "Conserve allowance")
+
+        later = self.checked + timedelta(seconds=10)
+        second["checked_at"] = later.isoformat()
+        second_reading["windows"][0].update(
+            remaining_percent=20, observed_at=later.isoformat()
+        )
+        self.evidence.save(update_fields=["report"])
+        for route in (reverse("runner_activity"), "/"):
+            with self.subTest(later_observation=route):
+                page = self.client.get(route)
+                self.assertNotContains(page, "23% remaining")
+                self.assertContains(page, "Weekly reserve · 20% remaining · 40% target")
+                self.assertContains(page, "Waiting for fresh usage readings.")
 
     def test_activity_hides_expired_or_mismatched_retained_usage(self):
         original = deepcopy(self.evidence.report)
@@ -208,13 +274,14 @@ class ActivityBudgetTests(TestCase):
                     five_hour["reset_at"] = self.now.isoformat()
                 elif case == "start":
                     weekly["reset_at"] = (self.now + timedelta(hours=24)).isoformat()
-                    reading["weekly_drain"] = {
-                        "active": False,
-                        "starts_at": self.now.isoformat(),
-                    }
+                    reading["window_limits"]["weekly"].update(
+                        drain_active=False, next_change_at=self.now.isoformat()
+                    )
                 else:
-                    reading["weekly_drain"].update(
-                        active=False, suppressed_until=self.now.isoformat()
+                    reading["window_limits"]["weekly"].update(
+                        drain_active=False,
+                        suppressed_until=self.now.isoformat(),
+                        next_change_at=self.now.isoformat(),
                     )
                 self.evidence.save(update_fields=["report"])
                 page = self.client.get(reverse("runner_activity"))
@@ -224,6 +291,9 @@ class ActivityBudgetTests(TestCase):
                     else "Waiting for fresh usage readings."
                 )
                 self.assertContains(page, message)
-                self.assertNotContains(page, "Weekly drain active")
-                self.assertNotContains(page, "Weekly allowance increased")
-                self.assertNotContains(page, "Drain starts")
+                if case == "reset":
+                    self.assertContains(page, "Weekly drain active")
+                    self.assertNotContains(page, "Five-hour reserve")
+                else:
+                    self.assertNotContains(page, "Weekly drain active")
+                self.assertNotContains(page, "Allowance increased")
