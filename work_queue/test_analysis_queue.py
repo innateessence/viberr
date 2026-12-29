@@ -239,6 +239,8 @@ class AnalysisQueueTests(TestCase):
 
     @override_settings(VIBERR_API_TOKEN="manual-token")
     def test_explicit_analysis_selector_and_claim_api(self):
+        self.project.documentation_urls = ["https://docs.example.com/manual-token"]
+        self.project.save(update_fields=["documentation_urls"])
         manual = enqueue_item(project=self.project, title="Explicit manual task")
         self.assertEqual(list(claimable_items(native=True)), [])
         self.assertEqual(
@@ -286,7 +288,8 @@ class AnalysisQueueTests(TestCase):
             response, "not eligible for the selected work", status_code=409
         )
         self.assertFalse(Run.objects.filter(pk=rejected_id).exists())
-        self.start()
+        run = self.start()
+        self.assertNotIn("documentation_urls", run.configuration_snapshot)
         manual.refresh_from_db()
         self.assertEqual(manual.status, QueueItem.Status.QUEUED)
 

@@ -81,6 +81,29 @@ discovery independently of [Code Runners](runner-settings.md). **Sync GitHub
 now** queues a durable import and shows its result in **Queue** at `/queue/`.
 [Sync intervals and retry rules](github-work-selection.md#synchronization).
 
+### Queue readiness
+
+Use the **Readiness** filter to find Awaiting triage, Waiting, Needs input,
+Skipped, Stale, Ignored or Ready items. A row shows its current reason.
+Open **Readiness details** for current blockers, linked prerequisites from
+the saved assessment, questions and recent decisions. **Waiting** can indicate
+a prerequisite that still needs a verified merge. A **Ready** issue can face a temporary
+runner wait. The **Project setup** notice links to Projects when setup needs
+attention.
+
+Edits make a prior assessment **Stale**. Open the row’s details and choose
+**Reset** to return that issue to Awaiting triage. **Reset stale issues (N)**
+shows the count and lets you confirm the scope. The scope is the selected
+project or **All projects**. It includes stale queued issues across pages,
+even when search or other filters hide some of those rows. Issues that changed
+after the page loaded are skipped. The next authorized triage pass uses the
+latest GitHub text. Reset leaves existing holds, eligibility rules and backfill
+settings in effect.
+
+**Ignore** locally excludes an issue across GitHub edits, closure and reopening.
+**Restore** puts an open issue back in Awaiting triage. Questions and decisions
+stay private to Viberr.
+
 Open an attempt from Queue, Activity, Findings or History to review its saved
 evidence. The return link keeps the source view's filters and page. Queue return links
 omit unusually long searches and restart at page 1. From
@@ -97,6 +120,169 @@ retention. The attempt reports when a diff is expired, withheld, oversized,
 binary or unavailable. Use the code area's scrollbars to inspect long lines.
 See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
 and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
+
+### Inspect and publish a retained private fix
+
+In **History**, open **View private result** on a **Fixed privately** attempt.
+When the complete candidate was retained, enter the installation's
+`VIBERR_API_TOKEN` under **Retained candidate** and choose **Download bundle**.
+Open the app over HTTPS for remote access or use `http://127.0.0.1:7777/` on the
+Docker host. The browser sends the token in an authorization header for one action,
+clears the field and checks the SHA-256 digest before saving the download.
+Ordinary History remains accessible without entering the token.
+
+The Git bundle preserves the exact candidate commit chain and includes binary
+changes. It can contain sensitive project contents. Store it in a private location
+and remove local copies when you finish. A bundle larger than 700 KiB is
+unavailable for retention. A candidate without verifiable evidence or withheld
+under the private-evidence rules may also have only a redacted preview.
+The bundle expires with the attempt's context and plan retention window. An
+expired or unavailable candidate cannot be requested for publication.
+
+Inspect the download in a disposable Docker tools container with networking
+disabled, a read-only filesystem and a bounded `/tmp` tmpfs. Copy the candidate
+bundle and a trusted local bundle containing the exact **Base commit** into a
+private named volume and attach it read-only at `/input`. The candidate bundle
+contains objects relative to that base. In the container, substitute the base
+and candidate commits shown in History and the name of the downloaded bundle.
+
+```sh
+set -eu
+base="BASE_COMMIT_FROM_HISTORY"
+candidate="CANDIDATE_COMMIT_FROM_HISTORY"
+bundle="/input/DOWNLOADED_FILENAME"
+git init --bare /tmp/inspect.git
+cd /tmp/inspect.git
+git fetch --no-tags /input/base.bundle 'refs/heads/*:refs/heads/base/*'
+git bundle verify "$bundle"
+git fetch --no-tags "$bundle" HEAD:refs/heads/candidate
+test "$(git rev-parse refs/heads/candidate)" = "$candidate"
+git merge-base --is-ancestor "$base" "$candidate"
+git --no-pager log --format=fuller "$base..$candidate"
+git --no-pager diff --no-ext-diff --no-textconv --binary "$base" "$candidate"
+```
+
+Inspect the saved changes and trusted checks. To authorize delivery, enable
+**Contribute** and **Open and maintain Viberr PRs** for the project with a
+separate publication credential and an approved Code Runner that can perform
+independent review. Refresh the private attempt to see its current eligibility.
+Configuring project access alone does not start publication. Enter the operator
+token again and choose **Request PR** to queue the exact retained candidate for
+fresh validation and independent review. The app rechecks access, repository,
+base, issue and PR capacity for the request. If a check blocks the request,
+History shows the current wait or unavailable state after refresh.
+
+The original attempt keeps its **Fixed privately** result. It shows **PR
+requested** once queued, with a link to the publication attempt after a runner
+claims it. If the request outcome is uncertain, refresh the original attempt
+before trying again. Use the linked attempt and the [recovery procedure](runner-recovery.md)
+to reconcile an uncertain external write. A human reviews and merges the PR.
+
+### Build downloads
+
+In **Projects → Advanced settings**, choose **Automatic** for **Checks**. In
+**Build outputs**, enter up to three exact package paths, one per line. Use a
+`scratch/` or `source/` path such as `scratch/app-unsigned.apk` or
+`source/dist/site.zip`. Leave the list blank to keep retention off.
+
+The accepted Automatic checks determine what gets built. Only paths already
+declared as ZIP evidence (`kind: zip`) or file evidence with the ZIP
+header prefix (`kind: file`, `prefix: 504b0304`) are eligible. Viberr can
+retain fresh, verified packages that match those paths after successful
+independent checks, up to 64 MiB per run. Use unsigned APK, AAB and JAR
+packages or WHL and ZIP packages. Signed debug APKs are withheld. Keep
+signing material, secrets and caches out of packages.
+
+Retention requires a configured operator API token (`VIBERR_API_TOKEN`).
+The worker stages eligible packages for up to one hour. The runner can
+upload while it holds the active claim and project approval, within one
+hour of the saved independent validation receipt and before the package's
+retention deadline.
+
+When a retained package is available, **History → Build outputs** shows its
+filename, size, SHA-256, tested commit, verification result and expiry.
+Open the app over HTTPS or at a loopback address and enter the token to download.
+The browser verifies the byte length and SHA-256 before saving.
+
+The app stores a package under the context and plan retention policy. Its
+deadline runs from the saved independent validation receipt and is capped
+by the shorter of the retention periods at claim and at upload. A later
+reduction permanently shortens the stored deadline. Downloads stop at the
+deadline even if cleanup is still pending.
+
+Ordinary workspace cleanup leaves an eligible retained package available.
+A replacement workspace or newer validation supersedes the earlier package
+and makes it unavailable, as does context and plan cleanup. Clear a path or
+revoke project access to stop the corresponding downloads immediately.
+
+## Two-issue trial
+
+Run the bootstrap rehearsal against a fresh disposable four-container
+installation. The controlled GitHub API and synthetic provider responses use a
+fixture repository beginning with only `PLAN.md`.
+
+```sh
+bash deploy/docker/checks.sh trial-rehearsal
+```
+
+The check output directory contains `trial-rehearsal.json` and a `browser/`
+directory with Queue and History screenshots. Set `VIBERR_CHECK_OUTPUT` to
+choose a fresh directory.
+
+The rehearsal checks repeated discovery, backfill, triage, scoped execution,
+Automatic checks, independent review and publication recovery. It downloads the
+saved private candidate using the operator API and verifies the bundle against
+an independent base checkout. The mode change alone starts no new attempt.
+Repeated explicit requests create one publication attempt, which revalidates and
+reviews the exact retained commit. The second issue waits through the private fix
+and any unmerged PR. A simulated human merge into the base releases it. The first
+candidate's checks run without existing GitHub CI. Any workflow it adds can
+serve later changes once a human merges it and it has been approved on the base.
+
+Both protocol suites read the same tab-separated `protocol/vectors.txt` file.
+During a real trial, an unclassified file format can block review even after
+Automatic checks pass. Inspect the changed paths and configure the affected
+paths for the appropriate web or native review in the project factory settings,
+with matching visual evidence for those requirements.
+
+The following procedure applies to a real project only with separate
+authorization for the installation, provider execution and GitHub writes.
+
+1. Keep processing disabled. Request maintenance drain and wait for confirmed
+   idle using the [drain procedure](#drain-backup-and-upgrade). Verify the
+   current worker boot and get acceptance for the selected provider, account
+   and models. Confirm source access, schedule and subscription reserves.
+   [Qualification and readiness](#qualification-and-readiness).
+2. Keep the drain in place. Set `VIBERR_TRIAL_SCOPE=99:1001,1002` in the
+   installation's `.env` or equivalent Compose environment and recreate the
+   app service using that environment. Substitute the verified repository ID
+   and the two distinct GitHub issue IDs. Run discovery twice and confirm the
+   expected issues appear once each. Use **Ignore** for preexisting #3 through #16 before
+   enabling **Backfill issues**. Select **Automatic** checks, enable **Fix
+   issues** and **Require independent review**, and approve only the intended
+   Code Runner. Confirm that only the selected pair can enter triage and that
+   unrelated work, including new arrivals and manual tasks, is outside
+   execution scope.
+   [Scope and eligibility rules](github-work-selection.md#two-issue-trial-scope).
+3. With publication separately authorized, use **Contribute** and a distinct
+   GitHub publication credential. Allow only **Open and maintain Viberr pull
+   requests** and set **Open pull request limit** to one. Keep review posting
+   and issue filing off. After confirming scope and readiness, enable the
+   authorized runner and release the drain. Inspect #1's source changes,
+   check results, independent review and PR description. For a first PR
+   with no trusted CI on the base, record that CI is absent along with the
+   worker check results. Humans decide whether to merge each PR. Verify #2
+   waits for #1's merge into the configured base and then builds from that base.
+4. When the trial ends, disable processing and restore the drain. Record
+   commits, checks, usage, waits, screenshots and any uncertain writes. Use
+   the original attempt for recovery before any retry. Keep other work on hold
+   until authorized to expand scope. Clear the setting and recreate the app
+   only after reconciling the trial and while processing is still disabled.
+   [Runner recovery](runner-recovery.md).
+
+Use a later eligible pair with trusted CI already on its base and the explicit
+dependency directive, or a separately authorized acceptance project, for the
+[formal release observer](factory-acceptance.md#freeze-two-actual-source-tasks).
 
 ## Python dependency pins
 
@@ -266,8 +452,9 @@ Validation stages read-only verified inputs and expands tools in the 2 GiB
 worker workspace. In version 2, the worker seals the tool tree before launching
 checks in the writable workspace. Validation receives no connection, database
 or provider credential. Reusing downloads leaves the existing source archive,
-command and slot limits in force. Dynamic build outputs are discarded when the
-operation ends.
+command and slot limits in force. The worker discards the build workspace
+after the operation. Selected, verified packages can be retained separately
+for [build downloads](#build-downloads).
 
 Downloads pass through the runner's HTTPS tunnel. The worker keeps the cache
 under `/control/build-cache` and never serializes its blobs through the app or
@@ -435,8 +622,12 @@ GitHub issue/read and repository/delivery grants remain separate. Saving login
 metadata is not live authentication proof. Login expiry and subscription limits
 block further prompts. Select each optional policy under **Connections → Manage →
 Subscription budget**. The trusted runner reads Codex and Claude subscription usage
-before budgeted work. Both weekly and 5-hour readings must be available and fresh.
-Weekly draining uses each subscription’s provider-reported reset time. An Ollama-only
+before budgeted work. Both weekly and 5-hour readings must be available and fresh
+unless Codex explicitly confirms weekly-only coverage for the selected
+subscription and its 5-hour reserve is 0%. The current Codex integration has no
+such signal, so a missing 5-hour reading still blocks budgeted work. Health
+shows missing confirmation and incompatible reserves. Weekly draining uses each
+subscription’s provider-reported reset time. An Ollama-only
 task uses no subscription budget. Existing budgets retain their reserves after
 upgrading. If a connection has conflicting old assignments, save an explicit
 selection on that connection. Set reserve and drain values in [Token Budgets](runner-settings.md#token-budgets).
@@ -812,8 +1003,18 @@ preferences. The report records the requested `color_preference` and the
 observed dark `theme`. With source binding, the four PNGs and `browser.json`
 share one `capture-*` directory. Form screenshots from the configuration
 checks use the corresponding `operations-*` directory.
-Only disposable CI runs submit the schedule, token budget, subscription budget
-selection and runner forms.
+Disposable operations checks submit the schedule, token budget, subscription
+budget selection and runner forms. Their Queue readiness check uses synthetic
+issues to exercise keyboard disclosure, project-scoped bulk confirmation and
+individual actions. Look for `queue-readiness-*.png` and
+`queue-reset-scope-*.png` among the desktop and mobile operations screenshots.
+The `subscription-windows-*.png` pair shows Health with synthetic confirmation,
+missing coverage, and an incompatible 5-hour reserve.
+The `retained-private-*.png` captures show an eligible candidate and an expired
+request in desktop and mobile History. The disposable browser checks a rejected
+token against the app. It uses controlled responses to test download verification
+and keyboard submission. The two-issue rehearsal separately exercises the
+authenticated API and publication recovery.
 The ordinary browser smoke previews forms without saving them.
 Export selected captures with explicit operator Docker copy and retain them with
 release evidence. The worker's model-free `qualify-roles` step separately runs the

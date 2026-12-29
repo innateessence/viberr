@@ -583,6 +583,46 @@ def freeze_automatic_checks(proposal, source):
     return validate_automatic_checks(proposal)
 
 
+def append_native_visual_check(baseline, proposed):
+    from viberr_executor.build_plan import NATIVE_EVIDENCE, native_entrypoint
+
+    if proposed is None or proposed == baseline:
+        return baseline
+    validate_automatic_checks(proposed)
+    existing = baseline["checks"]
+    if (
+        len(proposed["checks"]) != len(existing) + 1
+        or proposed["checks"][:-1] != existing
+        or {
+            key: value
+            for key, value in proposed.items()
+            if key not in {"checks", "inputs"}
+        }
+        != {
+            key: value
+            for key, value in baseline.items()
+            if key not in {"checks", "inputs"}
+        }
+    ):
+        raise AutomaticChecksError(
+            "Keep the verified Automatic baseline and append only one native visual check."
+        )
+    added = proposed["checks"][-1]
+    if len(added["evidence"]) != 1 or added["evidence"][0]["kind"] != NATIVE_EVIDENCE:
+        raise AutomaticChecksError(
+            "The added Automatic check must be a native-x11 capture."
+        )
+    entrypoint = native_entrypoint(tuple(added["argv"]))
+    inputs = baseline["inputs"]
+    if entrypoint not in {entry["path"] for entry in inputs}:
+        inputs = [*inputs, {"path": entrypoint, "sha256": "", "dependency": False}]
+    if proposed["inputs"] != inputs:
+        raise AutomaticChecksError(
+            "Keep the verified inputs and add only the native capture entrypoint."
+        )
+    return proposed
+
+
 def baseline_digest(proposal):
     return digest(validate_automatic_checks(proposal))
 

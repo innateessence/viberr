@@ -1,15 +1,30 @@
 from django.db import transaction
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 
 from credentials.models import RunnerPreflightGrant, SubscriptionLogin
 from viberr_runner.automatic import automatic_project
+from viberr_runner.reference_docs import ReferenceError, validate_catalog
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
+from work_queue.trial_scope import current_trial_scope
 
 from .configuration import shared_configuration
 from .configuration_order import turn_order
 from .followup_services import followup_wait_reason
 from .models import Run
+from .retained_fixes import available_fix
+from .retained_selection import (
+    close_pending_requests,
+    eligible_request,
+    requested_fixes,
+)
+from .plan_presentation import (
+    DOCUMENTATION_CATALOG_INVALID,
+    DOCUMENTATION_CATALOG_UNAVAILABLE,
+    WorkspaceRedaction,
+    documentation_catalog_is_safe,
+)
 from .services import RunConflict, json_digest, lock_controller
 from .task_routes import route, workflow_stages
 
@@ -19,7 +34,37 @@ WORKFLOWS = {QueueItem.Source.PULL: "review", QueueItem.Source.ANALYSIS: "analys
 
 
 def item_workflow(item):
+    if getattr(item, "needs_triage", False):
+        return "triage"
     return WORKFLOWS.get(item.source, "native")
+
+
+class DocumentationCatalogChecks:
+    def __init__(self):
+        self.reasons: dict[int, str] = {}
+        self.redaction = WorkspaceRedaction()
+
+    def wait_reason(self, item, workflow):
+        if (
+            workflow != "native"
+            or item.source != QueueItem.Source.GITHUB
+            or item.followup
+            or not item.project.documentation_urls
+        ):
+            return ""
+        if item.project_id not in self.reasons:
+            self.reasons[item.project_id] = self._check(item.project.documentation_urls)
+        return self.reasons[item.project_id]
+
+    @sensitive_variables()
+    def _check(self, urls):
+        try:
+            validated = validate_catalog(urls)
+        except ReferenceError:
+            return DOCUMENTATION_CATALOG_INVALID
+        if not documentation_catalog_is_safe(validated, redaction=self.redaction):
+            return DOCUMENTATION_CATALOG_UNAVAILABLE
+        return ""
 
 
 def eligible_account(account):
@@ -34,7 +79,7 @@ def eligible_account(account):
 
 
 def eligible_pairs(documents):
-    choices = {workflow: {} for workflow in ("native", "review", "analysis")}
+    choices = {workflow: {} for workflow in ("native", "review", "analysis", "triage")}
     for document in documents:
         controls = document["global"]
         if not controls["enabled"] or controls["paused"]:
@@ -48,7 +93,7 @@ def eligible_pairs(documents):
         for project in document["projects"]:
             for workflow, projects in choices.items():
                 errors = "errors" if workflow == "native" else f"{workflow}_errors"
-                if not project[f"{workflow}_dispatch_available"] or project[errors]:
+                if not project.get(f"{workflow}_dispatch_available") or project[errors]:
                     continue
                 effective = project["effective"]
                 required = []
@@ -78,7 +123,7 @@ def can_drain(account):
     )
 
 
-def item_binding(item):
+def item_binding(item, *, retained_request_id=None):
     return json_digest(
         [
             item.pk,
@@ -86,6 +131,9 @@ def item_binding(item):
             item.source,
             item.priority,
             item.issue_revision,
+            item.assessment_version,
+            item.github_repository_id,
+            item.github_issue_id,
             item.repository_url,
             item.base_branch,
             item.requested_branch,
@@ -95,6 +143,7 @@ def item_binding(item):
             item.followup,
             item.title,
             item.instructions,
+            *([str(retained_request_id)] if retained_request_id else []),
         ]
     )
 
@@ -131,6 +180,9 @@ def selections(runner, configuration, *, manual_only):
         project_ids=choices["native"],
         review_project_ids=choices["review"],
         analysis_project_ids=choices["analysis"],
+        include_triage=True,
+        include_retained=True,
+        triage_project_ids=choices["triage"],
         followup_configurations={
             project_id: configs.values()
             for project_id, configs in followup_configurations.items()
@@ -138,9 +190,31 @@ def selections(runner, configuration, *, manual_only):
     )
     result = []
     automatic_intake_blocked = False
+    documentation = DocumentationCatalogChecks()
+    retained = {
+        fix.original.item_id: fix
+        for fix in requested_fixes(without_followup=True)
+        .filter(original__item__status=QueueItem.Status.QUEUED)
+        .select_related("original")
+        .defer("bundle")
+    }
     for item in items.iterator():
         workflow = item_workflow(item)
+        if documentation.wait_reason(item, workflow):
+            continue
         eligible = choices[workflow][item.project_id]
+        marker = retained.get(item.pk)
+        if marker is not None:
+            if manual_only or marker.replay_id is not None:
+                continue
+            fix = available_fix(marker.original)
+            if fix is None:
+                continue
+            eligible = {
+                profile_id: (project, accounts)
+                for profile_id, (project, accounts) in eligible.items()
+                if eligible_request(item, fix, project, documents[profile_id])
+            }
         if item.followup:
             eligible = {
                 profile_id: (project, account)
@@ -185,18 +259,22 @@ def selections(runner, configuration, *, manual_only):
                             )
                         ],
                     },
-                    item_binding(item),
+                    item_binding(
+                        item, retained_request_id=marker.request_id if marker else None
+                    ),
                 )
             )
     return result, documents, automatic_intake_blocked
 
 
 def selection_token(configuration, choices, manual_only):
+    scope = current_trial_scope()
     return json_digest(
         [
             configuration["revision"],
             manual_only,
             [(row, binding) for _, row, binding in choices],
+            *([scope] if scope is not None else []),
         ]
     )
 
@@ -225,6 +303,7 @@ def selected_item(
 def candidates(runner, *, manual_only=False, after=None):
     runner = lock_controller(runner)
     configuration = shared_configuration(runner)
+    close_pending_requests()
     choices, _, automatic_intake_blocked = selections(
         runner, configuration, manual_only=manual_only
     )
@@ -249,6 +328,7 @@ def candidates(runner, *, manual_only=False, after=None):
         result["automatic_intake_blocked"] = True
     if (
         not choices
+        and current_trial_scope() != ()
         and not Run.objects.filter(state=Run.State.ACTIVE).exists()
         and not SubscriptionLogin.objects.filter(expires_at__gt=timezone.now()).exists()
     ):

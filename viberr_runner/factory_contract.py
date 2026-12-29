@@ -8,14 +8,50 @@ from uuid import UUID
 
 from . import native_contract as native
 from .automatic import AutomaticChecksError, validate_automatic_checks
+from .browser_receipts import validate_binding, validate_worker_binding
+from .factory_routing import SURFACES, SURFACE_REVIEWERS, visual_requirements
+from .reference_docs import ReferenceError, validate_selection
 
 MAX_ARTIFACT_BYTES = 256 * 1024
 MAX_DEPTH = 20
 MAX_ROUND = 100
 MAX_EXECUTION_TIMESTAMP = 253402300799
+MAX_REVIEW_REPORT_BYTES = 12 * 1024
+REVIEW_RESULT_FIELDS = {"verdict", "findings", "coverage"}
+REVIEW_RECEIPT_FIELDS = {
+    "intent_id",
+    "result_id",
+    "operation_id",
+    "receipt_digest",
+    "result_digest",
+}
+REVIEW_INPUT_FIELDS = {"plan_digest", "inputs_digest", "routing_id", "routing_digest"}
 REVIEWERS = {"reviewer-code", "reviewer-security", "reviewer-ux", "reviewer-ui"}
 AGENT_ROLES = {"intake", "specification", "build", "decision"} | REVIEWERS
-ROLES = AGENT_ROLES | {"checks", "routing"}
+ROLES = AGENT_ROLES | {"checks", "routing", "visual"}
+PUBLICATION_ACTIONS = {"fix", "implement", "update"}
+PUBLICATION_AREAS = {
+    "automation": "automation",
+    "build": "build and dependency setup",
+    "configuration": "configuration",
+    "data": "data handling",
+    "docs": "documentation",
+    "general": "project behavior",
+    "integration": "platform integration",
+    "native-ui": "native interface",
+    "protocol": "protocol handling",
+    "security": "security controls",
+    "tests": "test coverage",
+    "web-ui": "web interface",
+}
+PUBLICATION_VERIFICATION = {
+    "browser": "Verify the affected behavior in the target browser.",
+    "ci": "Verify the change in the required external CI environment.",
+    "device": "Verify the affected behavior on physical hardware.",
+    "external-service": "Verify the affected behavior against the target external service.",
+    "maintainer": "Ask a maintainer to confirm the remaining acceptance criteria.",
+    "other": "Confirm the remaining acceptance criteria with the appropriate verifier.",
+}
 FIELDS = {
     "schema_version",
     "run_id",
@@ -185,6 +221,8 @@ def validate_role_intent(value):
     }
     if isinstance(value, dict) and "specification_id" in value:
         expected.update({"specification_id", "specification_digest"})
+    if isinstance(value, dict) and "review_stage" in value:
+        expected.add("review_stage")
     if not isinstance(value, dict) or set(value) != expected:
         raise FactoryContractError("Record the exact factory role dispatch descriptor.")
     if value["role"] not in AGENT_ROLES:
@@ -204,12 +242,279 @@ def validate_role_intent(value):
         else:
             identifier(value["specification_id"])
             sha(value["specification_digest"])
+    if "review_stage" in value:
+        if value["role"] not in REVIEWERS or not value.get("specification_id"):
+            raise FactoryContractError(
+                "A staged review requires a reviewer and frozen specification."
+            )
+        validate_review_stage(value["review_stage"])
     return deepcopy(value)
+
+
+def validate_review_stage(value):
+    from .review_batches import MAX_REVIEW_BATCHES
+
+    common = REVIEW_INPUT_FIELDS | {"kind"}
+    if not isinstance(value, dict):
+        raise FactoryContractError("Record a bounded factory review stage.")
+    if value.get("kind") in {"batch", "single"} and set(value) == common | {
+        "number",
+        "batch_digest",
+    }:
+        if (
+            type(value["number"]) is not int
+            or not 1 <= value["number"] <= MAX_REVIEW_BATCHES
+            or value["kind"] == "single"
+            and value["number"] != 1
+        ):
+            raise FactoryContractError("Record the planned review batch number.")
+        sha(value["batch_digest"])
+    elif value.get("kind") == "synthesis" and set(value) == common | {"batches_digest"}:
+        sha(value["batches_digest"])
+    else:
+        raise FactoryContractError(
+            "Record the exact single, batch or synthesis dispatch binding."
+        )
+    identifier(value["routing_id"])
+    for key in ("plan_digest", "inputs_digest", "routing_digest"):
+        sha(value[key])
+
+
+def validate_review_report(report, kind):
+    if kind not in {"single", "batch", "synthesis"}:
+        raise FactoryContractError("Choose a single, batch or synthesis review report.")
+    fields = REVIEW_RESULT_FIELDS | (
+        {"summary", "references"} if kind == "batch" else set()
+    )
+    if not isinstance(report, dict) or set(report) != fields:
+        raise FactoryContractError("Review stage must use the exact result schema.")
+    bounded(report)
+    validate_payload("reviewer-code", report)
+    if (
+        report["verdict"] == "pass"
+        and report["findings"]
+        or (report["verdict"] != "pass" and not report["findings"])
+    ):
+        raise FactoryContractError(
+            "A review stage verdict must agree with its findings."
+        )
+    if len(set(report["coverage"])) != len(report["coverage"]):
+        raise FactoryContractError("Review stage criterion IDs must be unique.")
+    if any(
+        set(finding) != {"id", "summary", "evidence", "criterion_ids"}
+        for finding in report["findings"]
+    ):
+        raise FactoryContractError("Review findings must use the exact result schema.")
+    if kind == "batch":
+        text(report["summary"], limit=2000)
+        paths = text_list(report["references"], limit=24)
+        if len(set(paths)) != len(paths) or any(
+            len(path) > 4096
+            or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            for path in paths
+        ):
+            raise FactoryContractError(
+                "Review references must be unique repository-relative paths."
+            )
+    if len(native.canonical(report)) > MAX_REVIEW_REPORT_BYTES:
+        raise FactoryContractError("Review stage output exceeds its byte limit.")
+    return report
+
+
+def combine_review_reports(batch_reports, synthesis_report):
+    validate_review_report(synthesis_report, "synthesis")
+    verdict = synthesis_report["verdict"]
+    findings = []
+    stages = [
+        (f"batch-{number}", report)
+        for number, report in enumerate(batch_reports, start=1)
+    ]
+    for prefix, report in [*stages, ("synthesis", synthesis_report)]:
+        if prefix != "synthesis":
+            validate_review_report(report, "batch")
+        if (
+            report["verdict"] == "blocked"
+            or report["verdict"] == "changes"
+            and verdict == "pass"
+        ):
+            verdict = report["verdict"]
+        for finding in report["findings"]:
+            identity = f"{prefix}:{finding['id']}"
+            if len(identity) > 100:
+                identity = identity[:75] + ":" + native.digest(identity)[:24]
+            findings.append({**finding, "id": identity})
+    if len(findings) > 100:
+        raise FactoryContractError(
+            "Complete review findings exceed the factory artifact finding limit."
+        )
+    return {
+        "verdict": verdict,
+        "findings": findings,
+        "coverage": synthesis_report["coverage"],
+    }
+
+
+def coverage_receipt(stage, intent_id, result_id, native_agent):
+    receipt = native_agent["receipt"]
+    return {
+        "intent_id": intent_id,
+        "result_id": result_id,
+        "operation_id": receipt["operation_id"],
+        "receipt_digest": native.digest(receipt),
+        "result_digest": native.digest(native_agent),
+        **(
+            {"number": stage["number"], "batch_digest": stage["batch_digest"]}
+            if stage["kind"] in {"single", "batch"}
+            else {}
+        ),
+    }
+
+
+def validate_review_coverage(value, *, plan=None, routing=None, final_execution=None):
+    from .review_batches import MAX_REVIEW_BATCHES, REVIEW_COVERAGE_VERSION
+
+    if (
+        not isinstance(value, dict)
+        or set(value)
+        != REVIEW_INPUT_FIELDS | {"schema_version", "batches", "synthesis"}
+        or type(value["schema_version"]) is not int
+        or value["schema_version"] != REVIEW_COVERAGE_VERSION
+        or not isinstance(value["batches"], list)
+        or not 2 <= len(value["batches"]) <= MAX_REVIEW_BATCHES
+    ):
+        raise FactoryContractError(
+            "Record every batch and the mandatory review synthesis."
+        )
+    identifier(value["routing_id"])
+    for key in ("plan_digest", "inputs_digest", "routing_digest"):
+        sha(value[key])
+    batches = value["batches"]
+    for number, receipt in enumerate(batches, start=1):
+        if (
+            not isinstance(receipt, dict)
+            or set(receipt) != REVIEW_RECEIPT_FIELDS | {"number", "batch_digest"}
+            or type(receipt["number"]) is not int
+            or receipt["number"] != number
+        ):
+            raise FactoryContractError(
+                "Review batch receipts must be complete and ordered."
+            )
+        sha(receipt["batch_digest"])
+    synthesis = value["synthesis"]
+    if not isinstance(synthesis, dict) or set(synthesis) != REVIEW_RECEIPT_FIELDS:
+        raise FactoryContractError("Record the complete review synthesis receipt.")
+    receipts = [*batches, synthesis]
+    for key in ("intent_id", "result_id", "operation_id"):
+        identities = [identifier(receipt[key]) for receipt in receipts]
+        if len(identities) != len(set(identities)):
+            raise FactoryContractError(
+                "Review stages require distinct native operations and receipts."
+            )
+    for receipt in receipts:
+        sha(receipt["result_digest"])
+        sha(receipt["receipt_digest"])
+    if plan is not None and (
+        value["plan_digest"] != plan["manifest_digest"]
+        or [
+            {"number": record["number"], "digest": record["batch_digest"]}
+            for record in batches
+        ]
+        != plan["batches"]
+    ):
+        raise FactoryContractError(
+            "Review coverage differs from the frozen candidate batch plan."
+        )
+    if routing is not None and (value["routing_id"], value["routing_digest"]) != (
+        routing["id"],
+        routing["digest"],
+    ):
+        raise FactoryContractError(
+            "Review coverage belongs to different routing evidence."
+        )
+    if final_execution is not None and any(
+        synthesis[key] != final_execution[key]
+        for key in ("intent_id", "result_id", "operation_id")
+    ):
+        raise FactoryContractError(
+            "Final reviewer evidence must come from the synthesis execution."
+        )
+
+
+def validate_reference_receipts(urls, payload):
+    try:
+        selected = validate_selection(urls, payload.get("required_references", []))
+    except ReferenceError:
+        raise FactoryContractError(
+            "Intake must select up to three distinct approved documentation reference IDs."
+        ) from None
+    receipts = payload.get("documentation")
+    if not selected and "documentation" not in payload:
+        return
+    if (
+        payload.get("verdict") != "accept"
+        or not selected
+        or not isinstance(receipts, list)
+        or len(receipts) != len(selected)
+    ):
+        raise FactoryContractError(
+            "Accepted intake requires every selected documentation receipt."
+        )
+    for url, receipt in zip(selected, receipts, strict=True):
+        if (
+            not isinstance(receipt, dict)
+            or set(receipt) != {"url", "sha256", "text_sha256"}
+            or receipt["url"] != url
+        ):
+            raise FactoryContractError(
+                "Intake documentation receipts must match the approved references."
+            )
+        sha(receipt["sha256"])
+        sha(receipt["text_sha256"])
+
+
+def validate_publication_scope(value):
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"action", "area", "pending_verification"}
+        or not isinstance(value["action"], str)
+        or value["action"] not in PUBLICATION_ACTIONS
+        or not isinstance(value["area"], str)
+        or value["area"] not in PUBLICATION_AREAS
+    ):
+        raise FactoryContractError("Invalid intake publication scope.")
+    validate_pending_verification(value["pending_verification"])
+    return value
+
+
+def validate_pending_verification(value):
+    pending = text_list(value, limit=len(PUBLICATION_VERIFICATION))
+    if (
+        len(set(pending)) != len(pending)
+        or set(pending) - PUBLICATION_VERIFICATION.keys()
+    ):
+        raise FactoryContractError("Invalid pending verification choices.")
 
 
 def validate_payload(role, payload):
     if not isinstance(payload, dict):
         raise FactoryContractError("Factory role payload must be an object.")
+    if role != "intake" and {"required_references", "documentation"} & payload.keys():
+        raise FactoryContractError(
+            "Only intake can select and record documentation references."
+        )
+    if "publication" in payload:
+        if role != "intake" or payload.get("verdict") != "accept":
+            raise FactoryContractError(
+                "Only accepted intake can describe publication scope."
+            )
+        validate_publication_scope(payload["publication"])
+    if "pending_verification" in payload:
+        if role != "decision" or payload.get("verdict") != "ready":
+            raise FactoryContractError(
+                "Only a ready decision can report remaining verification."
+            )
+        validate_pending_verification(payload["pending_verification"])
     if role == "intake":
         if payload.get("verdict") not in {"accept", "needs_info", "reject"}:
             raise FactoryContractError("Unknown intake verdict.")
@@ -228,6 +533,12 @@ def validate_payload(role, payload):
         ):
             raise FactoryContractError(
                 "Automatic checks questions require a needs-information verdict."
+            )
+        if payload["verdict"] != "accept" and (
+            payload.get("required_references", []) != [] or "documentation" in payload
+        ):
+            raise FactoryContractError(
+                "Only accepted intake can select documentation references."
             )
     elif role == "specification":
         criteria(payload.get("criteria"))
@@ -251,6 +562,39 @@ def validate_payload(role, payload):
         for field in ("paths_digest", "settings_digest"):
             if field in payload:
                 sha(payload[field])
+        if "visual_requirements" in payload:
+            visual_requirements(payload)
+    elif role == "visual":
+        if not payload or set(payload) - {"web", "native"}:
+            raise FactoryContractError("Record the required candidate visual evidence.")
+        if "web" in payload:
+            record = payload["web"]
+            if not isinstance(record, dict) or set(record) != {
+                "receipt",
+                "archive_digest",
+                "report_digest",
+                "source_binding",
+                "worker_binding",
+            }:
+                raise FactoryContractError(
+                    "Record the protected browser capture receipt."
+                )
+            sha(record["archive_digest"])
+            sha(record["report_digest"])
+            native.validate_receipt(record["receipt"])
+            validate_binding(record["source_binding"])
+            validate_worker_binding(record["worker_binding"])
+        if "native" in payload:
+            record = payload["native"]
+            if not isinstance(record, dict) or set(record) != {
+                "operation_id",
+                "artifact_digest",
+            }:
+                raise FactoryContractError(
+                    "Record the protected native capture reference."
+                )
+            identifier(record["operation_id"])
+            sha(record["artifact_digest"])
     elif role == "checks":
         if "workspace_id" in payload:
             identifier(payload["workspace_id"])
@@ -282,7 +626,15 @@ def validate_payload(role, payload):
         if len(set(identities)) != len(identities):
             raise FactoryContractError("Finding IDs must be unique.")
         text_list(payload.get("coverage"))
+        if "review_coverage" in payload:
+            validate_review_coverage(payload["review_coverage"])
     elif role == "decision":
+        if set(payload) - {"pending_verification"} != {
+            "verdict",
+            "rationale",
+            "artifact_ids",
+        }:
+            raise FactoryContractError("Decision must use the exact result schema.")
         if payload.get("verdict") not in {"ready", "unresolved"}:
             raise FactoryContractError("Unknown readiness decision.")
         text(payload.get("rationale"))
@@ -291,10 +643,9 @@ def validate_payload(role, payload):
     if role in {"intake", "routing"}:
         if payload.get("risk") not in {"low", "medium", "high"}:
             raise FactoryContractError("Record a known risk level.")
-        surfaces = text_list(payload.get("surfaces"), limit=2)
-        if not set(surfaces) <= {"ui", "security"} or len(set(surfaces)) != len(
-            surfaces
-        ):
+        allowed = SURFACES if role == "intake" else SURFACE_REVIEWERS
+        surfaces = text_list(payload.get("surfaces"), limit=len(allowed))
+        if not set(surfaces) <= set(allowed) or len(set(surfaces)) != len(surfaces):
             raise FactoryContractError("Unknown or duplicate affected surface.")
 
 
@@ -343,6 +694,14 @@ def validate_artifact(value):
         if role in AGENT_ROLES:
             execution(value["execution"])
         validate_payload(role, value["payload"])
+        if role in REVIEWERS and "review_coverage" in value["payload"]:
+            if set(value["payload"]) != REVIEW_RESULT_FIELDS | {"review_coverage"}:
+                raise FactoryContractError(
+                    "Final review must use the exact result schema."
+                )
+            validate_review_coverage(
+                value["payload"]["review_coverage"], final_execution=value["execution"]
+            )
         if role == "intake" and "automatic_checks" in value["payload"]:
             if value["payload"]["verdict"] != "accept":
                 raise FactoryContractError(

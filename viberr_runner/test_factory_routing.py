@@ -10,6 +10,7 @@ from viberr_runner.factory_routing import (
     FactoryRoutingError,
     REVIEWERS,
     default_configuration,
+    content_visual_kinds,
     normalize_configuration,
     require_factory_capabilities,
     require_route_capabilities,
@@ -92,6 +93,182 @@ class FactoryRoutingTests(unittest.TestCase):
             result["required_reviewers"],
             ["reviewer-code", "reviewer-ui", "reviewer-ux"],
         )
+        self.assertEqual(result["visual_requirements"], ["web"])
+
+    def test_kotlin_codec_and_javascript_unit_tests_do_not_require_visual_proof(self):
+        result = route(
+            self.configuration,
+            self.intake,
+            ["android/app/src/main/kotlin/Codec.kt", "extension/test/codec.test.js"],
+        )
+        self.assertEqual(result["required_reviewers"], ["reviewer-code"])
+        self.assertEqual(result["visual_requirements"], [])
+
+    def test_gradle_and_javascript_build_configuration_keep_security_review(self):
+        paths = [
+            "android/build.gradle.kts",
+            "gradle/libs.versions.toml",
+            "extension/vite.config.js",
+        ]
+        result = route(self.configuration, self.intake, paths)
+        self.assertEqual(
+            result["required_reviewers"], ["reviewer-code", "reviewer-security"]
+        )
+        self.assertEqual(result["visual_requirements"], [])
+
+    def test_native_code_intake_and_renamed_web_path_are_additive(self):
+        paths = [
+            {
+                "path": "extension/test/renamed.test.js",
+                "old_path": "extension/static/ui.js",
+            },
+            "android/app/src/main/kotlin/Codec.kt",
+            "android/app/src/main/kotlin/Auth.kt",
+        ]
+        native = "android/app/src/main/kotlin/Codec.kt"
+        inspected = content_visual_kinds(
+            [native],
+            {native: (0o644, b"import androidx.compose.runtime.Composable")},
+            {native: (0o644, b"class Codec")},
+        )
+        result = route(self.configuration, self.intake, paths, visual_paths=inspected)
+        self.assertEqual(set(result["required_reviewers"]), set(REVIEWERS))
+        self.assertEqual(result["visual_requirements"], ["native", "web"])
+        repaired = route(self.configuration, self.intake, ["Codec.kt"], previous=result)
+        self.assertEqual(repaired["visual_requirements"], result["visual_requirements"])
+
+    def test_native_path_and_intake_cannot_substitute_for_each_other(self):
+        result = route(
+            self.configuration,
+            {"surfaces": ["web-ui"], "risk": "low"},
+            ["android/app/src/main/res/layout/view.xml", "src/MainActivity.kt"],
+        )
+        self.assertEqual(result["visual_requirements"], ["native", "web"])
+
+    def test_bootstrap_inventory_routes_native_and_security_without_a_browser(self):
+        paths = [
+            "android/build.gradle",
+            "android/gradle.properties",
+            "android/settings.gradle",
+            "android/src/main/AndroidManifest.xml",
+            "android/src/main/kotlin/viberr/trial/MainActivity.kt",
+            "android/src/main/res/layout/frame_budget.xml",
+            "android/src/main/res/values/strings.xml",
+            "android/src/test/kotlin/viberr/trial/FrameBudgetTest.kt",
+            "check.sh",
+            "outputs.py",
+            "watch/package.json",
+            "watch/package-lock.json",
+            "watch/watch.mjs",
+            "watch/watch.test.mjs",
+        ]
+        result = route(self.configuration, self.intake, paths)
+        self.assertEqual(result["visual_requirements"], ["native"])
+        self.assertEqual(set(result["required_reviewers"]), set(REVIEWERS))
+
+    def test_plain_script_logic_and_explicit_project_ui_rules(self):
+        paths = [
+            "src/components/Codec.test.js",
+            "watch/watch.mjs",
+            "watch/api.js",
+            "watch/watch.test.js",
+        ]
+        result = route(self.configuration, self.intake, paths)
+        self.assertEqual(result["visual_requirements"], [])
+        self.configuration["path_rules"].append({"pattern": "*.js", "surfaces": ["ui"]})
+        result = route(self.configuration, self.intake, paths)
+        self.assertEqual(result["visual_requirements"], ["web"])
+
+    def test_other_code_suffixes_keep_security_and_detect_ui_content(self):
+        paths = ["auth/session.go", "src/App.js", "src/screen.py"]
+        inspected = content_visual_kinds(
+            paths,
+            {},
+            {
+                "src/App.js": (
+                    0o644,
+                    b"export default () => React.createElement('main');",
+                ),
+                "src/screen.py": (0o644, b"import tkinter\nroot = tkinter.Tk()"),
+            },
+        )
+        result = route(self.configuration, self.intake, paths, visual_paths=inspected)
+        self.assertEqual(result["visual_requirements"], ["native", "web"])
+        self.assertEqual(set(result["required_reviewers"]), set(REVIEWERS))
+
+    def test_ctypes_x11_window_routes_native_without_an_intake_hint(self):
+        path = "src/screen.py"
+        code = (
+            b'import ctypes\nx11 = ctypes.CDLL("libX11.so.6")\nx11.XOpenDisplay(None)\n'
+        )
+        visual = content_visual_kinds([path], {}, {path: (0o644, code)})
+        routed = route(self.configuration, self.intake, [path], visual_paths=visual)
+        self.assertEqual(routed["visual_requirements"], ["native"])
+        self.assertEqual(
+            routed["required_reviewers"],
+            ["reviewer-code", "reviewer-ui", "reviewer-ux"],
+        )
+
+    @unittest.skipUnless(
+        SDK_AVAILABLE, "Install the native-runtime extra for the worker fixture"
+    )
+    def test_worker_screen_fixture_routes_native_with_quoted_x11_symbols(self):
+        from viberr_executor.test_automatic_evidence import NATIVE_SCREEN
+
+        path = "src/screen.py"
+        inspected = content_visual_kinds([path], {}, {path: (0o644, NATIVE_SCREEN)})
+        result = route(self.configuration, self.intake, [path], visual_paths=inspected)
+        self.assertEqual(inspected, {"native": [path]})
+        self.assertEqual(result["visual_requirements"], ["native"])
+        self.assertEqual(
+            result["required_reviewers"],
+            ["reviewer-code", "reviewer-ui", "reviewer-ux"],
+        )
+
+    def test_legacy_security_and_browser_routes_survive_a_new_candidate(self):
+        old = route(
+            self.configuration, self.intake, ["legacy.js", "auth.py"], legacy=True
+        )
+        current = route(
+            self.configuration,
+            self.intake,
+            ["lib/Codec.kt"],
+            previous=old,
+            visual_paths={},
+        )
+        self.assertEqual(current["visual_requirements"], ["web"])
+        self.assertEqual(set(current["required_reviewers"]), set(REVIEWERS))
+
+    def test_dom_usage_and_changed_android_manifest_activities_add_visual_proof(self):
+        web = "test/module.test.js"
+        native = "android/AndroidManifest.xml"
+        manifest = b'<manifest><application><activity android:name=".Screen"/></application></manifest>'
+        inspected = content_visual_kinds(
+            [web, native],
+            {
+                web: (0o644, b"window.document.body.appendChild(node);"),
+                native: (0o644, manifest),
+            },
+            {
+                web: (0o644, b"const value = 1;"),
+                native: (0o644, manifest.replace(b".Screen", b".Other")),
+            },
+        )
+        self.assertEqual(inspected, {"native": [native], "web": [web]})
+        result = route(
+            self.configuration, self.intake, [web, native], visual_paths=inspected
+        )
+        self.assertEqual(result["visual_requirements"], ["native", "web"])
+
+    def test_unknown_and_generic_ui_intake_require_conservative_coverage(self):
+        for intake, path in (
+            (self.intake, "first.bin"),
+            ({"surfaces": ["ui"]}, "Codec.kt"),
+        ):
+            with self.subTest(path=path):
+                result = route(self.configuration, intake, [path])
+                self.assertEqual(result["visual_requirements"], ["unknown"])
+                self.assertEqual(set(result["required_reviewers"]), set(REVIEWERS))
 
     def test_security_paths_override_low_risk_intake(self):
         result = route(self.configuration, self.intake, ["credentials/models.py"])
@@ -290,6 +467,37 @@ class FactoryGitRoutingTests(unittest.TestCase):
         result = route({}, {"risk": "low", "surfaces": []}, paths)
         self.assertIn("reviewer-ui", result["required_reviewers"])
         self.assertIn("reviewer-ux", result["required_reviewers"])
+
+    @unittest.skipUnless(
+        SDK_AVAILABLE, "Install the native-runtime extra for Git source capture"
+    )
+    def test_deleted_native_content_routes_ui_even_with_logic_filename(self):
+        from viberr_runner.factory_reviews import (
+            collect_factory_paths,
+            collect_visual_paths,
+        )
+        from viberr_runner.native_validation import CandidateSource
+
+        (self.repository / "Codec.kt").write_text(
+            "import androidx.compose.runtime.Composable\n"
+        )
+        (self.repository / "test.test.js").write_text("const expected = 1;\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Original source")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        (self.repository / "Codec.kt").unlink()
+        (self.repository / "test.test.js").write_text("const expected = 2;\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "Remove the native surface")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        paths = collect_factory_paths(self.repository, base, head)
+        source = CandidateSource.from_git(self.repository, head)
+        inspected = collect_visual_paths(self.repository, base, source, paths)
+        self.assertEqual(inspected, {"native": ["Codec.kt"]})
+        result = route(
+            {}, {"surfaces": [], "risk": "low"}, paths, visual_paths=inspected
+        )
+        self.assertEqual(result["visual_requirements"], ["native"])
 
     def test_real_git_inventory_preserves_protected_rename(self):
         original = ".github/workflows/test.yml"

@@ -23,6 +23,7 @@ from credentials.models import (
 from credentials.test_models import TEST_KEY
 from projects.models import Project
 from work_queue.services import enqueue_item, requeue_items
+from work_queue.test_fixtures import assess_issue
 
 from .auth import token_digest
 from .configuration import configuration_document, settings_values
@@ -758,6 +759,9 @@ class SelectedSecretTests(TestCase):
         )
         original = source_issue()
         import_issue(project=self.project, **original)
+        assess_issue(
+            QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
+        )
         self.claim()
         before_item = QueueItem.objects.values().get(pk=self.run.item_id)
         before_run = Run.objects.values().get(pk=self.run.pk)

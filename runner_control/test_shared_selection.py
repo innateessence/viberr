@@ -28,13 +28,15 @@ from work_queue.services import (
     import_issue,
     source_wait_reason,
 )
-from work_queue.test_selection import source_issue
+from work_queue.test_fixtures import assess_issue
+from work_queue.test_selection import selected_project, source_issue
 
 from .auth import token_digest
 from .configuration import configuration_for_run
 from .configuration_order import update_runner_order
 from .deletion import delete_runner
 from .models import Run, RunnerIdentity
+from .plan_presentation import documentation_catalog_is_safe
 from .settings_models import RunnerSchedule, RunnerSettings, TokenBudget
 from .test_support import (
     CONTROLLER_SECRET,
@@ -137,6 +139,96 @@ class SelectionFixture:
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class SharedSelectionTests(SelectionFixture, TestCase):
+    def test_unsafe_catalog_skips_initial_fixes_and_offers_next_project(self):
+        token = "fixture-rotated-documentation-token"
+        unsafe_url = f"https://docs.example.com/{token}"
+        public_url = "https://docs.python.org/3/library/pathlib.html"
+        rotating = Credential(
+            name="Rotating unrelated token", kind=Credential.Kind.TOKEN
+        )
+        rotating.set_secret("fixture-original-token")
+        rotating.save()
+        Project.objects.filter(pk=self.project.pk).update(
+            github_repository_id=99, github_owner_id=42, github_default_branch="main"
+        )
+        self.project.refresh_from_db()
+        self.project.monitored = self.project.fix_issues = True
+        self.project.documentation_urls = [unsafe_url]
+        for profile in (self.first, self.second):
+            approve_test_project(self.project, profile)
+        other = selected_project(
+            repository_url="https://github.com/fixture/next",
+            github_repository_id=100,
+            validation_profile=ValidationChecks.STDLIB,
+            documentation_urls=[public_url],
+        )
+        approve_test_project(other, self.first)
+        for number in (1, 2, 3):
+            import_issue(project=self.project, **source_issue(number))
+        first = assess_issue(self.project.items.get(issue_number=1))
+        second = assess_issue(self.project.items.get(issue_number=2))
+        triage = self.project.items.get(issue_number=3)
+        self.project.items.filter(pk__in=(first.pk, second.pk)).update(
+            priority=QueueItem.Priority.HIGH
+        )
+        import_issue(project=other, **source_issue(4))
+        next_issue = assess_issue(other.items.get(issue_number=4))
+        manual = self.enqueue()
+        original = self.page()
+        self.assertEqual(original["items"][0]["item_id"], first.pk)
+
+        rotating.set_secret(token)
+        rotating.save()
+        with patch(
+            "runner_control.shared_selection.documentation_catalog_is_safe",
+            wraps=documentation_catalog_is_safe,
+        ) as check:
+            page = self.page()
+        self.assertEqual(
+            [(row["item_id"], row["workflow"]) for row in page["items"]],
+            [(next_issue.pk, "native"), (manual.pk, "native"), (triage.pk, "triage")],
+        )
+        self.assertEqual(
+            [call.args[0] for call in check.call_args_list],
+            [[unsafe_url], [public_url]],
+        )
+        self.assertIs(
+            check.call_args_list[0].kwargs["redaction"],
+            check.call_args_list[1].kwargs["redaction"],
+        )
+        self.assertNotIn(token, str(page))
+        self.assertNotIn(public_url, str(page))
+        stale = self.claim(self.payload(original))
+        self.assertContains(stale, "Candidate selection changed", status_code=409)
+        self.assertNotContains(stale, token, status_code=409)
+        response = self.claim(self.payload(page))
+        self.assertEqual(response.status_code, 200, response.content)
+        run = Run.objects.get(pk=response.json()["run"]["id"])
+        self.assertEqual(run.item_id, next_issue.pk)
+        self.assertEqual(run.configuration_snapshot["documentation_urls"], [public_url])
+
+    @override_settings(VIBERR_API_TOKEN="fixture-unavailable-catalog-token")
+    def test_invalid_or_unsafe_catalog_can_leave_an_empty_selection(self):
+        project = selected_project(
+            validation_profile=ValidationChecks.STDLIB,
+            documentation_urls=[
+                "https://docs.example.com/fixture-unavailable-catalog-token"
+            ],
+        )
+        approve_test_project(project, self.first)
+        import_issue(project=project, **source_issue())
+        assess_issue(project.items.get(issue_number=1))
+        unsafe = self.page()
+        self.assertEqual(unsafe["items"], [])
+        self.assertIsNone(unsafe["next_after"])
+        self.assertNotIn("automatic_intake_blocked", self.page(manual_only="true"))
+
+        Project.objects.filter(pk=project.pk).update(documentation_urls=["invalid"])
+        self.assertEqual(self.page()["items"], [])
+        settled = self.claim({"run_id": str(uuid4()), "settle_empty": True})
+        self.assertEqual(settled.status_code, 200, settled.content)
+        self.assertEqual(settled.json()["run"]["state"], Run.State.EMPTY)
+
     def test_manual_only_marks_eligible_automatic_imports_and_excludes_them_from_claims(
         self,
     ):
@@ -154,6 +246,7 @@ class SharedSelectionTests(SelectionFixture, TestCase):
 
         self.assertTrue(import_issue(project=self.project, **source_issue(2)))
         issue = QueueItem.objects.get(project=self.project, issue_number=2)
+        assess_issue(issue)
         self.assertEqual(source_wait_reason(issue), "")
         [item] = self.page()["items"]
         self.assertEqual(item["item_id"], issue.pk)

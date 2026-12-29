@@ -19,9 +19,16 @@ from viberr_runner.private_fix import (
     OUTCOME as PRIVATE_FIX_OUTCOME,
 )
 from viberr_runner.private_fix import operation_id as private_fix_operation
+from viberr_runner.reference_docs import ReferenceError, validate_catalog
 
 from work_queue.models import QueueItem
-from work_queue.services import claim_item, finish_item
+from work_queue.services import claim_item, finish_item, reserve_triage
+from work_queue.trial_scope import (
+    TRIAL_SCOPE_CONFLICT,
+    current_trial_scope,
+    trial_claim_allowed,
+    trial_claim_binding,
+)
 
 from .auth import token_digest
 from .configuration import locked_configuration_snapshot
@@ -34,6 +41,7 @@ REVIEW_FEEDBACK_RESULT = "review_feedback_result"
 ISSUE_FILING_DISPATCH = "issue_filing_dispatch"
 ISSUE_FILING_RESULT = "issue_filing_result"
 ANALYSIS_EVIDENCE = {"analysis_input", "analysis_probe", "analysis_report"}
+TRIAGE_EVIDENCE = {"triage_input", "triage_report", "triage_discard"}
 PUBLICATION_RECEIPTS = {
     REVIEW_FEEDBACK_DISPATCH,
     REVIEW_FEEDBACK_RESULT,
@@ -80,18 +88,30 @@ def owned_run(runner, run_id):
         raise RunNotFound("Run not found.") from None
 
 
-def verify_active(run, claim_token, *, allow_cancellation=False):
+def verify_active(run, claim_token, *, allow_cancellation=False, allow_triage=False):
     if run.state != Run.State.ACTIVE or run.item is None:
         raise RunConflict("Run no longer owns active work.")
     if run.cancellation_requested_at and not allow_cancellation:
         raise RunConflict("Cancellation requested; stop execution before continuing.")
     item = run.item
-    if item.status != QueueItem.Status.RUNNING or item.claim_token is None:
+    statuses = {QueueItem.Status.RUNNING}
+    if is_triage_run(run):
+        if not allow_triage:
+            raise RunConflict("Issue assessment requires a triage operation.")
+        statuses = {QueueItem.Status.QUEUED, QueueItem.Status.CLOSED}
+    if item.status not in statuses or item.claim_token is None:
         raise RunConflict("Run no longer owns active work.")
     if not constant_time_compare(token_digest(str(item.claim_token)), run.claim_digest):
         raise RunConflict("Run no longer owns active work.")
     if not constant_time_compare(str(item.claim_token), str(claim_token)):
         raise RunConflict("Item is not running under this claim.")
+    if not allow_cancellation:
+        authorize_trial_claim(run)
+
+
+def authorize_trial_claim(run):
+    if not trial_claim_allowed(run.item, run.configuration_snapshot.get("trial_scope")):
+        raise RunConflict(TRIAL_SCOPE_CONFLICT)
 
 
 def is_review_run(run):
@@ -104,11 +124,16 @@ def is_analysis_run(run):
     )
 
 
+def is_triage_run(run):
+    return run.configuration_snapshot.get("workflow") == "triage"
+
+
 def is_private_run(run):
-    return is_review_run(run) or is_analysis_run(run)
+    return is_review_run(run) or is_analysis_run(run) or is_triage_run(run)
 
 
 @transaction.atomic
+@sensitive_variables()
 def claim_run(
     *,
     runner,
@@ -141,14 +166,27 @@ def claim_run(
                 {field: "Use at most 1000 unique positive project IDs."}
             )
     runner = lock_controller(runner)
+    from .plan_presentation import (
+        DOCUMENTATION_CATALOG_INVALID,
+        DOCUMENTATION_CATALOG_UNAVAILABLE,
+        documentation_catalog_is_safe,
+        present_workspace_payload,
+    )
+
     exact = item_id is not None or profile_id is not None
     previous = Run.objects.filter(pk=run_id).first()
     if previous is not None:
         if previous.runner_id != runner.pk:
             raise RunNotFound("Run not found.")
         run = owned_run(runner, run_id)
+        if run.state == Run.State.ACTIVE:
+            from .retained_selection import authorize_replay
+
+            authorize_replay(run)
         if settle_empty or run.state == Run.State.EMPTY:
             return run
+        if run.state == Run.State.ACTIVE:
+            authorize_trial_claim(run)
         if exact:
             if (
                 run.item_id != item_id
@@ -170,6 +208,8 @@ def claim_run(
             raise RunConflict(
                 "Project analysis requires an explicit native analysis claim."
             )
+        elif is_triage_run(run):
+            raise RunConflict("Issue assessment requires an exact candidate selection.")
         return run
     if settle_empty:
         if (
@@ -215,9 +255,15 @@ def claim_run(
 
     from projects.models import Project
     from viberr_runner.gates import schedule
+    from work_queue.decisions import triage_identity
     from .configuration import shared_configuration
     from .configuration_order import advance_turn, claim_selection
-    from .plan_presentation import present_workspace_payload
+    from .retained_fixes import replay_snapshot
+    from .retained_selection import (
+        claim_request,
+        retained_checks_digest,
+        retained_requirements,
+    )
     from .shared_selection import item_binding, selected_item
 
     document = shared_configuration(runner)
@@ -240,34 +286,61 @@ def claim_run(
         Project.objects.select_for_update().filter(pk=candidate.project_id).first()
     )
     current = QueueItem.objects.select_for_update().filter(pk=candidate.pk).first()
-    if project is None or current is None or item_binding(current) != binding:
+    if project is None or current is None:
+        raise RunConflict("Candidate work changed; fetch candidates again.")
+    current.project = project
+    configured = next(
+        entry for entry in profile["projects"] if entry["project_id"] == project.pk
+    )
+    retained = claim_request(current, configured, profile)
+    retained_request_id = retained.request_id if retained else None
+    if item_binding(current, retained_request_id=retained_request_id) != binding:
         raise RunConflict("Candidate work changed; fetch candidates again.")
     review = current.source == QueueItem.Source.PULL
     analysis = current.source == QueueItem.Source.ANALYSIS
+    triage = selection["workflow"] == "triage"
     revision, snapshot = locked_configuration_snapshot(
         project,
         profile["revision"],
         runner,
         review=review,
         analysis=analysis,
+        triage=triage,
         document=profile,
     )
-    item = claim_item(
-        current,
-        execution_ref=f"runner:{run_id}",
-        native=True,
-        manual_only=manual_only,
-        review=review,
-        analysis=analysis,
-        followup_configuration=snapshot if current.followup else None,
-    )
+    if triage:
+        item = reserve_triage(current, run_id=run_id)
+    else:
+        item = claim_item(
+            current,
+            execution_ref=f"runner:{run_id}",
+            native=True,
+            manual_only=manual_only,
+            review=review,
+            analysis=analysis,
+            followup_configuration=snapshot if current.followup else None,
+            retained_request_id=retained_request_id,
+        )
     if item is None:
         raise RunConflict("Candidate work changed; fetch candidates again.")
+    trial_scope = current_trial_scope()
+    if trial_scope:
+        snapshot["trial_scope"] = trial_claim_binding(item, trial_scope)
+    if retained:
+        binding = replay_snapshot(retained)
+        snapshot["retained_fix"] = binding
+        proposal = retained_requirements(retained.original)["automatic_checks"]
+        if proposal is not None:
+            snapshot["retained_checks_digest"] = retained_checks_digest(
+                run_id, binding, proposal
+            )
     if schedule(profile["global"], timezone.now())[0] is None:
         raise RunConflict(
             "The selected profile's processing window closed before claim."
         )
-    if review:
+    if triage:
+        snapshot.update(workflow="triage", triage=triage_identity(item))
+    elif review:
         snapshot["review"] = deepcopy(item.source_snapshot)
     elif analysis:
         snapshot["analysis"] = deepcopy(item.source_snapshot)
@@ -280,9 +353,26 @@ def claim_run(
             snapshot["automatic_followup_baseline"] = original_automatic_checks(
                 item, previous, item.followup
             )
-    if snapshot.get("execution_kind") == "native" and (
-        item.source == QueueItem.Source.GITHUB
-        or (not review and not analysis and automatic_project(snapshot))
+    if (
+        not (triage or review or analysis)
+        and automatic_project(snapshot)
+        and project.build_outputs
+    ):
+        from .build_outputs import snapshot_build_outputs
+
+        outputs = snapshot_build_outputs(
+            project, secrets=(str(item.claim_token), item.claim_token.hex)
+        )
+        if outputs:
+            snapshot["build_outputs"] = outputs
+    if (
+        not triage
+        and snapshot.get("execution_kind") == "native"
+        and (
+            retained is not None
+            or item.source == QueueItem.Source.GITHUB
+            or (not review and not analysis and automatic_project(snapshot))
+        )
     ):
         snapshot = {**snapshot, "issue_intake_required": True}
         effective = deepcopy(snapshot["effective"])
@@ -293,17 +383,46 @@ def claim_run(
                 "instructions": effective["implementation_instructions"],
             }
             snapshot["effective"] = effective
+        if (
+            item.source == QueueItem.Source.GITHUB
+            and not item.followup
+            and project.documentation_urls
+        ):
+            try:
+                urls = validate_catalog(project.documentation_urls)
+            except ReferenceError:
+                raise RunConflict(DOCUMENTATION_CATALOG_INVALID) from None
+            if not documentation_catalog_is_safe(
+                urls, secrets=(str(item.claim_token), item.claim_token.hex)
+            ):
+                raise RunConflict(DOCUMENTATION_CATALOG_UNAVAILABLE)
+            snapshot["documentation_urls"] = urls
+            snapshot["documentation_access_version"] = (
+                project.documentation_access_version
+            )
     snapshot["turn"] = "drain" if drain else "ordinary"
+    if (
+        not (triage or review or analysis)
+        and snapshot.get("effective", {}).get("factory", {}).get("enabled") is True
+    ):
+        snapshot["factory_review_evidence_version"] = 2
+        snapshot["factory_review_coverage_version"] = 1
     snapshot["selection"] = claim_selection(
-        runner, document["profiles"], profile, selection, drain=drain
+        runner,
+        document["profiles"],
+        profile,
+        selection,
+        drain=drain,
+        counts_turn=not triage,
     )
     name, _ = present_workspace_payload(
         snapshot["selection"]["profile_name"],
         secrets=(str(item.claim_token), item.claim_token.hex),
     )
     snapshot["selection"]["profile_name"] = name or f"Profile #{profile_id}"
-    advance_turn(runner, profile_id, drain=drain)
-    return Run.objects.create(
+    if not triage:
+        advance_turn(runner, profile_id, drain=drain)
+    run = Run.objects.create(
         id=run_id,
         runner=runner,
         item=item,
@@ -311,9 +430,15 @@ def claim_run(
         active_slot=1,
         configuration_revision=revision,
         configuration_snapshot=snapshot,
-        source_snapshot=deepcopy(item.source_snapshot),
+        source_snapshot=deepcopy(
+            snapshot["triage"] if triage else item.source_snapshot
+        ),
         claim_digest=token_digest(str(item.claim_token)),
     )
+    if retained:
+        retained.replay = run
+        retained.save(update_fields=["replay"])
+    return run
 
 
 @transaction.atomic
@@ -321,7 +446,7 @@ def recover_claim(*, runner, run_id):
     lock_controller(runner)
     run = owned_run(runner, run_id)
     token = run.item.claim_token if run.item else None
-    verify_active(run, token, allow_cancellation=True)
+    verify_active(run, token, allow_cancellation=True, allow_triage=True)
     return run
 
 
@@ -420,7 +545,10 @@ def record_evidence(
         )
     if (
         kind
-        in {"review_input", "review_report"} | PUBLICATION_RECEIPTS | ANALYSIS_EVIDENCE
+        in {"review_input", "review_report"}
+        | PUBLICATION_RECEIPTS
+        | ANALYSIS_EVIDENCE
+        | TRIAGE_EVIDENCE
     ):
         raise RunConflict(
             "This evidence is written only by its dedicated trusted workflow."
@@ -434,6 +562,8 @@ def record_evidence(
         raise RunConflict("This operation ID is reserved for optional publication.")
     if any(operation_id == uuid.uuid5(run.pk, kind) for kind in ANALYSIS_EVIDENCE):
         raise RunConflict("This operation ID is reserved for private analysis.")
+    if any(operation_id == uuid.uuid5(run.pk, kind) for kind in TRIAGE_EVIDENCE):
+        raise RunConflict("This operation ID is reserved for issue assessment.")
     if operation_id == private_fix_operation(run.pk) and kind != PRIVATE_FIX:
         raise RunConflict("This operation ID is reserved for private fix evidence.")
     from viberr_runner.native_contract import ARTIFACT_KINDS, FACT_KINDS
@@ -453,6 +583,14 @@ def record_evidence(
         raise RunConflict(
             "Private analysis accepts only reviewer and probe operation evidence."
         )
+    triage = is_triage_run(run)
+    if triage and (
+        progress is not None
+        or kind not in {"native_intent", "native_agent", "native_termination"}
+    ):
+        raise RunConflict(
+            "Issue assessment accepts only private reviewer operation evidence."
+        )
     if run.configuration_snapshot.get("fix_intent") == "private" and kind in {
         "delivery",
         "native_delivery",
@@ -463,7 +601,10 @@ def record_evidence(
         "execution_kind"
     ) == "native" and kind in FACT_KINDS | {"verified_delivery"}
     verify_active(
-        run, claim_token, allow_cancellation=reporting and kind != PRIVATE_FIX
+        run,
+        claim_token,
+        allow_cancellation=reporting and kind != PRIVATE_FIX,
+        allow_triage=triage,
     )
     if kind == PRIVATE_FIX:
         if run.configuration_snapshot.get(
@@ -479,6 +620,10 @@ def record_evidence(
     values = [progress[field] for field in progress_fields]
     safe_kind, payload, values = redact_run_payload(run, [kind, payload, values])
     if safe_kind != kind:
+        if kind == "native_termination":
+            raise RunConflict(
+                "Native termination evidence kind conflicts with selected credential material."
+            )
         if is_review_run(run):
             raise RunConflict(
                 "Review evidence kind conflicts with selected credential material."
@@ -486,6 +631,10 @@ def record_evidence(
         if is_analysis_run(run):
             raise RunConflict(
                 "Analysis evidence kind conflicts with selected credential material."
+            )
+        if triage:
+            raise RunConflict(
+                "Issue assessment evidence kind conflicts with selected credential material."
             )
     kind = safe_kind
     if progress is not None:
@@ -531,6 +680,7 @@ def finish_run(
     outcome="",
     review_report=None,
     analysis_report=None,
+    triage_report=None,
 ):
     result = {
         "status": status,
@@ -539,6 +689,16 @@ def finish_run(
         "outcome": outcome,
     }
     run = owned_run(runner, run_id)
+    if is_triage_run(run):
+        if review_report is not None or analysis_report is not None:
+            raise RunConflict(
+                "Issue assessment cannot report a review or analysis result."
+            )
+        from .triage_evidence import finish_triage_run
+
+        return finish_triage_run(runner, run, claim_token, result, triage_report)
+    if triage_report is not None or outcome == "triaged":
+        raise RunConflict("An issue assessment result requires an owned triage run.")
     if is_analysis_run(run):
         if review_report is not None:
             raise RunConflict("A private review result requires an owned review run.")
@@ -646,7 +806,8 @@ def _finish_run(
             run,
             claim_token,
             reporting=True,
-            require_configuration=status == QueueItem.Status.SUCCEEDED,
+            require_configuration=status == QueueItem.Status.SUCCEEDED
+            and "retained_fix" not in run.configuration_snapshot,
         )
         require_termination(run)
         if run.cancellation_requested_at and (

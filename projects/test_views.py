@@ -19,6 +19,7 @@ from work_queue.services import (
     import_issue,
     source_wait_reason,
 )
+from work_queue.test_fixtures import assess_issue
 from work_queue.test_review_queue import pull, review_project
 from work_queue.test_selection import source_issue
 
@@ -965,6 +966,8 @@ class ProjectViewTests(TestCase):
         imported = QueueItem.objects.get(
             project=project, source=QueueItem.Source.GITHUB
         )
+        self.assertEqual(source_wait_reason(imported), "Awaiting issue assessment.")
+        assess_issue(imported)
         self.assertEqual(source_wait_reason(imported), "")
         url = reverse("set_monitoring", args=[project.pk])
         self.client.post(url, self.monitoring_data(project, "off"))

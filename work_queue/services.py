@@ -18,8 +18,10 @@ from viberr_runner.analysis_contract import (
     AnalysisContractError,
     validate_analysis_identity,
 )
+from viberr_runner.triage import TriageError
 
 from .decisions import (
+    HISTORY_LIMIT,
     ISSUE_AUTHOR_NOT_PERMITTED as ISSUE_AUTHOR_NOT_PERMITTED,
     ISSUE_HOLD_LABELS as ISSUE_HOLD_LABELS,
     ISSUE_LABEL_REASONS as ISSUE_LABEL_REASONS,
@@ -28,11 +30,17 @@ from .decisions import (
     REVIEW_ID_FIELDS as REVIEW_ID_FIELDS,
     REVIEW_PULL_FIELDS as REVIEW_PULL_FIELDS,
     REVIEW_WITHDRAWN as REVIEW_WITHDRAWN,
+    TRIAGE_FAILED_REASON,
+    TRIAGE_STOPPED_REASON,
     analysis_revision_matches,
     analysis_wait_reason as analysis_wait_reason,
+    assessment_input_digest,
+    assessment_matches_issue,
+    assessment_state,
     branch_wait_reason as branch_wait_reason,
     claimable_items as claimable_items,
     coding_source_wait_reason,
+    current_assessment,
     dependency_wait_reason as dependency_wait_reason,
     issue_priority as issue_priority,
     issue_selection_wait_reason as issue_selection_wait_reason,
@@ -41,11 +49,24 @@ from .decisions import (
     item_capacity_wait_reason as item_capacity_wait_reason,
     native_delivery_exists as native_delivery_exists,
     owned_review_pulls as _owned_review_pulls,
+    readiness_actions,
+    readiness_history,
+    terminal_assessment_event,
     review_wait_reason as review_wait_reason,
+    triage_identity,
+    triage_wait_reason,
+    valid_assessment,
+    valid_recommendation,
     work_branch as work_branch,
 )
 from .github import issue_revision
 from .models import IssueDecision, MergeEvidence, QueueItem
+from .trial_scope import (
+    TRIAL_SCOPE_CONFLICT,
+    current_trial_scope,
+    trial_claim_allowed,
+    trial_item_allowed,
+)
 
 
 ISSUE_CLOSED_CANCELLATION = "GitHub issue was closed."
@@ -369,6 +390,25 @@ def import_issue(
         "requested_branch": branch,
         "selection_error": error,
     }
+    if not created and (
+        item.issue_revision != revision
+        or item.github_issue_id != metadata.get("issue_id")
+        or item.issue_state != state
+    ):
+        values["assessment_version"] = item.assessment_version + 1
+        assessment, _ = assessment_state(item)
+        if assessment not in ("stale", "ignored") and (
+            item.assessment
+            or item.claim_token
+            and item.status == QueueItem.Status.QUEUED
+        ):
+            values["assessment_history"] = _record_readiness(item, "stale", observed_at)
+        if (
+            item.status == QueueItem.Status.QUEUED
+            and item.claim_token
+            and item.assessment == {}
+        ):
+            values["assessment"] = {"identity": triage_identity(item)}
     QueueItem.objects.filter(pk=item.pk).update(**values)
     priority = issue_priority(labels)
     if state == QueueItem.IssueState.OPEN:
@@ -405,6 +445,8 @@ def source_wait_reason(
     run=None,
     lock_followup=False,
     followup_configuration=None,
+    check_assessment=True,
+    facts=None,
 ):
     if item.deleted_at or item.project.deleted_at:
         return "This work item or project was deleted."
@@ -412,6 +454,8 @@ def source_wait_reason(
         return review_wait_reason(item)
     if item.source == QueueItem.Source.ANALYSIS:
         return analysis_wait_reason(item)
+    if item.source not in (QueueItem.Source.MANUAL, QueueItem.Source.GITHUB):
+        return "Unsupported queue source."
     followup = None
     if item.status == QueueItem.Status.QUEUED:
         if item.followup:
@@ -423,18 +467,109 @@ def source_wait_reason(
             if reason:
                 return reason
             followup = item.followup
-        elif native_delivery_exists(item):
+        elif native_delivery_exists(item, facts=facts):
             return "Prior native delivery requires reconciliation before another execution."
     elif run is not None:
         followup = run.configuration_snapshot.get("followup")
     return coding_source_wait_reason(
-        item, followup=followup, check_issue_work=check_issue_work
+        item,
+        followup=followup,
+        check_issue_work=check_issue_work,
+        check_assessment=check_assessment,
+        facts=facts,
     )
 
 
 def save_issue_decision(item, reason):
     IssueDecision.objects.get_or_create(
         item=item, revision=item.issue_revision, reason=reason
+    )
+
+
+def _record_readiness(item, event, at=None):
+    history = readiness_history(item)
+    if not history:
+        receipt = item.assessment
+        previous = terminal_assessment_event(item, receipt)
+        if valid_assessment(receipt) and assessment_matches_issue(item, receipt):
+            previous = receipt["recommendation"]
+        if previous:
+            history = [{"event": previous, "at": receipt["assessed_at"]}]
+    return [
+        {"event": event, "at": (at or timezone.now()).isoformat()},
+        *history[: HISTORY_LIMIT - 1],
+    ]
+
+
+def _owns_triage_reservation(item):
+    from runner_control.auth import token_digest
+    from runner_control.models import Run
+
+    return Run.objects.filter(
+        item=item,
+        state=Run.State.ACTIVE,
+        active_slot=1,
+        configuration_snapshot__workflow="triage",
+        claim_digest=token_digest(str(item.claim_token)),
+    ).exists()
+
+
+def _apply_readiness_action(item, action, version):
+    if item.assessment_version != version or action not in readiness_actions(item):
+        return False
+    if item.claim_token and not _owns_triage_reservation(item):
+        return False
+    assessment = {}
+    if action == "ignore":
+        assessment = {
+            **(item.assessment if isinstance(item.assessment, dict) else {}),
+            "ignored": True,
+        }
+    event = {"ignore": "ignored", "restore": "restored", "reset": "reset"}[action]
+    QueueItem.objects.filter(pk=item.pk).update(
+        assessment=assessment,
+        assessment_version=version + 1,
+        assessment_history=_record_readiness(item, event),
+    )
+    return True
+
+
+@transaction.atomic
+def change_issue_readiness(*, item_id, project_id, version, action):
+    project = Project.objects.select_for_update().filter(pk=project_id).first()
+    if project is None:
+        return False
+    item = (
+        QueueItem.objects.select_for_update()
+        .filter(pk=item_id, project_id=project_id)
+        .first()
+    )
+    return item is not None and _apply_readiness_action(item, action, version)
+
+
+@transaction.atomic
+def _reset_project_stale_issues(project_id, versions):
+    if not Project.objects.select_for_update().filter(pk=project_id).first():
+        return 0
+    items = (
+        QueueItem.objects.select_for_update()
+        .filter(project_id=project_id, pk__in=versions)
+        .order_by("pk")
+    )
+    return sum(
+        _apply_readiness_action(item, "reset", versions[item.pk]) for item in items
+    )
+
+
+def reset_stale_issues(snapshot, *, project_id=None):
+    """Apply only the shown versions, under the same locks as sync and claiming."""
+    projects = {}
+    for item_id, owner_id, version in snapshot:
+        if project_id is None or project_id == owner_id:
+            projects.setdefault(owner_id, {})[item_id] = version
+    return sum(
+        _reset_project_stale_issues(owner_id, versions)
+        for owner_id, versions in projects.items()
     )
 
 
@@ -485,7 +620,7 @@ def reconcile_issue_selection(project, competing_pulls):
             continue
         reason = issue_work_wait_reason(item)
         if (reason or reconsider) and not source_wait_reason(
-            item, check_issue_work=False
+            item, check_issue_work=False, check_assessment=False
         ):
             if item.followup:
                 reason = issue_work_wait_reason(
@@ -820,6 +955,119 @@ def claim_next(*, execution_ref="", source=None):
             return claimed
 
 
+def queue_retained_publication(item, source):
+    # The caller holds the controller, project and item locks.
+    QueueItem.objects.filter(pk=item.pk).update(
+        **{**_retry_values(), "source_snapshot": source}
+    )
+
+
+def settle_retained_publication(item, reason):
+    QueueItem.objects.filter(pk=item.pk, status=QueueItem.Status.QUEUED).update(
+        status=QueueItem.Status.FAILED, finished_at=timezone.now(), error_summary=reason
+    )
+
+
+@transaction.atomic
+def reserve_triage(item, *, run_id):
+    """Reserve an issue for read-only assessment under the caller's controller lock."""
+    from runner_control.models import Run
+    from runner_control.retained_selection import requested_fixes
+
+    project = Project.all_objects.select_for_update().get(pk=item.project_id)
+    current = QueueItem.all_objects.select_for_update().get(pk=item.pk)
+    if current.project_id != project.pk or triage_identity(current) != triage_identity(
+        item
+    ):
+        return None
+    current.project = project
+    if (
+        not trial_item_allowed(current, current_trial_scope())
+        or requested_fixes().filter(original__item_id=current.pk).exists()
+        or Run.objects.filter(Q(pk=run_id) | Q(state=Run.State.ACTIVE)).exists()
+        or triage_wait_reason(current)
+        or item_capacity_wait_reason(current)
+    ):
+        return None
+    current.claim_token = uuid.uuid4()
+    QueueItem.objects.filter(pk=current.pk).update(claim_token=current.claim_token)
+    return current
+
+
+@transaction.atomic
+def finish_triage(
+    item, *, claim_token, run, assessment=None, context=None, error="", discard=False
+):
+    """Release the owned reservation and retain only a current, validated result."""
+    from runner_control.auth import token_digest
+
+    project = Project.all_objects.select_for_update().get(pk=item.project_id)
+    current = QueueItem.all_objects.select_for_update().get(pk=item.pk)
+    canceled = run.cancellation_requested_at is not None
+    if (
+        current.project_id != project.pk
+        or current.source != QueueItem.Source.GITHUB
+        or current.status not in (QueueItem.Status.QUEUED, QueueItem.Status.CLOSED)
+        or not claim_token
+        or str(current.claim_token) != str(claim_token)
+        or run.item_id != current.pk
+        or run.configuration_snapshot.get("workflow") != "triage"
+        or run.claim_digest != token_digest(str(claim_token))
+        or (canceled and run.cancellation_confirmed_at is None)
+    ):
+        return False
+    current.project = project
+    values = {"claim_token": None}
+    has_recommendation = (
+        assessment is not None and not canceled and not discard and not error
+    )
+    if (
+        (canceled or not discard or bool(error))
+        and trial_claim_allowed(current, run.configuration_snapshot.get("trial_scope"))
+        and run.source_snapshot == triage_identity(current)
+        and run.configuration_snapshot.get("access_version") == project.access_version
+        and not triage_wait_reason(
+            current, claim_token=claim_token, check_reconciliation=has_recommendation
+        )
+    ):
+        current.assessment_version += 1
+        payload = {"error": TRIAGE_STOPPED_REASON if canceled else TRIAGE_FAILED_REASON}
+        if has_recommendation:
+            payload = _issue_assessment_receipt(current, assessment, context) or payload
+        assessed_at = timezone.now()
+        event = payload.get("recommendation", "stopped" if canceled else "failed")
+        values.update(
+            assessment={
+                **payload,
+                "identity": triage_identity(current),
+                "assessed_at": assessed_at.isoformat(),
+            },
+            assessment_version=current.assessment_version,
+            assessment_history=_record_readiness(current, event, assessed_at),
+        )
+    return QueueItem.all_objects.filter(pk=current.pk).update(**values) == 1
+
+
+def _issue_assessment_receipt(item, assessment, context):
+    if not valid_recommendation(assessment) or not isinstance(context, dict):
+        return None
+    try:
+        comments = context["comments"]
+        input_digest = assessment_input_digest(context, comments)
+        issue = {**item.source_metadata, "number": item.issue_number}
+        if input_digest != assessment_input_digest(issue, comments):
+            return None
+    except (TriageError, KeyError):
+        return None
+    return {
+        **{
+            key: assessment[key]
+            for key in ("recommendation", "reason", "question", "prerequisites")
+        },
+        "input_digest": input_digest,
+    }
+
+
 @transaction.atomic
 def claim_item(
     item,
@@ -830,8 +1078,16 @@ def claim_item(
     review=False,
     analysis=False,
     followup_configuration=None,
+    retained_request_id=None,
 ):
+    from runner_control.retained_selection import requested_fixes
+
     project_id = item.project_id
+    expected_assessment = (
+        triage_identity(item)
+        if item.source == QueueItem.Source.GITHUB and not item.followup
+        else None
+    )
     project = Project.all_objects.select_for_update().get(pk=item.project_id)
     if project.deleted_at:
         return None
@@ -844,11 +1100,26 @@ def claim_item(
         item.project_id != project_id
         or item.deleted_at
         or item.status != QueueItem.Status.QUEUED
+        or (
+            expected_assessment is not None
+            and expected_assessment != triage_identity(item)
+        )
     ):
         return None
     item.project = project
+    request = (
+        requested_fixes(without_followup=True)
+        .filter(original__item_id=item.pk)
+        .values_list("request_id", "replay_id")
+        .first()
+    )
+    if request != ((retained_request_id, None) if retained_request_id else None):
+        return None
+    if retained_request_id and (not native or manual_only or item.followup):
+        return None
     if (
-        review != (item.source == QueueItem.Source.PULL)
+        not trial_item_allowed(item, current_trial_scope())
+        or review != (item.source == QueueItem.Source.PULL)
         or analysis != (item.source == QueueItem.Source.ANALYSIS)
         or (review or analysis)
         and not native
@@ -920,6 +1191,12 @@ def claim_item(
         "revision": item.issue_revision,
         "metadata": item.source_metadata,
     }
+    if (
+        item.source == QueueItem.Source.GITHUB
+        and not item.followup
+        and not retained_request_id
+    ):
+        snapshot = {**snapshot, "assessment": current_assessment(item)}
     token = uuid.uuid4()
     QueueItem.objects.filter(pk=item.pk, status=QueueItem.Status.QUEUED).update(
         status=QueueItem.Status.RUNNING,
@@ -1175,6 +1452,10 @@ def _retry_values():
 
 
 def reset_retry_item(item):
+    from runner_control.retained_selection import requested_fixes
+
+    if requested_fixes().filter(original__item_id=item.pk).exists():
+        return 0
     values = _retry_values()
     if item.source == QueueItem.Source.GITHUB and item.source_metadata:
         values.update(
@@ -1221,9 +1502,15 @@ def review_retry_available(item, run):
 
 
 @transaction.atomic
-def requeue_items(items, *, return_summary=False, expected_run_id=None):
+def requeue_items(
+    items, *, return_summary=False, expected_run_id=None, retry_retained=False
+):
     """Stop the previous workflow before requeuing."""
-    from runner_control.models import Run
+    from runner_control.models import RetainedFix, Run
+    from runner_control.retained_selection import (
+        close_pending_requests,
+        retained_retry_allowed,
+    )
     from runner_control.services import lock_controller
 
     lock_controller()
@@ -1282,6 +1569,8 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
             raise RunConflict(
                 "This retry refers to an older attempt; inspect the current run."
             )
+    if retry_retained:
+        close_pending_requests(items=items)
     statuses = [QueueItem.Status.RUNNING, QueueItem.Status.FAILED]
     retryable = items.filter(status__in=statuses).exclude(source__in=READ_ONLY_SOURCES)
     project_ids = retryable.values_list("project_id", flat=True)
@@ -1289,6 +1578,9 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
     list(retryable.select_for_update().order_by("pk"))
     immediate = []
     for item in retryable:
+        if not retained_retry_allowed(item, permitted=retry_retained):
+            summary["held"] += 1
+            continue
         active = Run.objects.filter(item=item, state=Run.State.ACTIVE).first()
         if active and active.configuration_snapshot.get("followup"):
             summary["held"] += 1
@@ -1325,7 +1617,13 @@ def requeue_items(items, *, return_summary=False, expected_run_id=None):
         immediate.append(item)
     item_ids = [item.pk for item in immediate]
     previous = Run.objects.filter(item_id__in=item_ids).exclude(
-        state=Run.State.OBSOLETE
+        Q(state=Run.State.OBSOLETE)
+        | Q(pk__in=RetainedFix.objects.values("original_id"))
+        | Q(
+            pk__in=RetainedFix.objects.filter(replay_id__isnull=False).values(
+                "replay_id"
+            )
+        )
     )
     previous.filter(finished_at__isnull=True).update(finished_at=timezone.now())
     previous.update(
@@ -1359,6 +1657,10 @@ def verify_source_read_credential(selected, token, credential):
         )
 
 
+def _requires_assessed_discussion(item, mode):
+    return mode in {"initial", "continuation"} and "assessment" in item.source_snapshot
+
+
 @sensitive_variables()
 def refresh_issue_for_launch(
     *,
@@ -1390,6 +1692,7 @@ def refresh_issue_for_launch(
     )
     from runner_control.secrets import issue_source_credential
     from runner_control.services import RunConflict, owned_run, verify_active
+    from runner_control.retained_selection import is_replay, require_fresh_issue
 
     if mode is not None and (
         not isinstance(mode, str)
@@ -1406,6 +1709,7 @@ def refresh_issue_for_launch(
             "Owned source refresh requires its runner and run identity."
         )
     followup = owner.configuration_snapshot.get("followup") if owner else None
+    retained = owner is not None and is_replay(owner)
     if runner is not None:
         run = owned_run(runner, run_id)
         verify_active(run, claim_token)
@@ -1485,7 +1789,7 @@ def refresh_issue_for_launch(
             ),
         )
         verify_observed_owner(repository)
-    if publication or followup:
+    if publication or followup or retained:
         frozen_owner = (
             followup["owner_id"]
             if followup
@@ -1505,7 +1809,11 @@ def refresh_issue_for_launch(
             )
     read_issue_after_pulls = publication or bool(followup)
     if issue_source and not read_issue_after_pulls:
-        if not continuation and "comments" not in item.source_snapshot:
+        if (
+            (not continuation and "comments" not in item.source_snapshot)
+            or _requires_assessed_discussion(item, mode)
+            or retained
+        ):
             comments = issue_comments(
                 item.project, item.issue_number, token, repository=repository
             )
@@ -1526,10 +1834,16 @@ def refresh_issue_for_launch(
     if issue_source and read_issue_after_pulls:
         if publication:
             verify_publication_read()
+        if retained:
+            comments = issue_comments(
+                item.project, item.issue_number, token, repository=repository
+            )
         fresh = read_issue(
             item.project, item.issue_number, token, repository=repository
         )
-    if issue_source or publication or followup:
+    if retained and issue_source:
+        require_fresh_issue(owner.source_snapshot, fresh, comments)
+    if issue_source or publication or followup or retained:
         if issue_source and (
             fresh["number"] != item.issue_number
             or fresh["issue_id"] != item.github_issue_id
@@ -1539,7 +1853,7 @@ def refresh_issue_for_launch(
             item.project.repository_url, token, repository["repository_id"]
         )
         verify_observed_owner(current_repository)
-        if (publication or followup) and current_repository != repository:
+        if (publication or followup or retained) and current_repository != repository:
             raise GitHubAPIError(
                 "Repository identity changed during publication source collection."
                 if publication
@@ -1582,6 +1896,8 @@ def verify_source_claim(item, claim_token):
         claim_token
     ):
         raise ValidationError("Item is not running under this claim.")
+    if not trial_item_allowed(item, current_trial_scope()):
+        raise ValidationError(TRIAL_SCOPE_CONFLICT)
 
 
 @sensitive_variables()
@@ -1739,6 +2055,31 @@ def _apply_source_refresh(
         item.refresh_from_db()
         item.project = project
         reason = source_wait_reason(item, run=run)
+        discussion_required = not followup and _requires_assessed_discussion(item, mode)
+        if discussion_required and comments is None:
+            reason = (
+                reason or "Fresh issue discussion is required for the assessment check."
+            )
+        if (
+            comments is not None
+            and not followup
+            and (discussion_required or mode is None)
+        ):
+            assessed = current_assessment(item)
+            if assessed is not None and frozen.get("assessment") == assessed:
+                try:
+                    matches = (
+                        assessment_input_digest(fresh, comments)
+                        == assessed["input_digest"]
+                    )
+                except TriageError:
+                    matches = False
+                if not matches:
+                    QueueItem.objects.filter(pk=item.pk).update(
+                        assessment_version=item.assessment_version + 1,
+                        assessment_history=_record_readiness(item, "stale"),
+                    )
+                    reason = "Issue or discussion changed since assessment."
         if competing_pulls is not None and (publication or check_competing_work(owner)):
             if item.competing_pulls != competing_pulls:
                 QueueItem.objects.filter(pk=item.pk).update(

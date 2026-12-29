@@ -5,6 +5,7 @@ import hashlib
 import json
 from uuid import uuid4
 
+from .automatic import automatic_project
 from .client import APIError, ConflictError
 from .delivery import DeliveryError
 from .factory_roles import BASE_ROLES
@@ -24,6 +25,7 @@ from .shared_dispatch import (
     TaskSelection,
     WORKFLOWS as SHARED_WORKFLOWS,
     grant_matches,
+    task_available,
     task_project,
     task_route,
 )
@@ -35,6 +37,7 @@ WORKFLOWS = {
     "coding": ("project_ids", "projects"),
     "review": ("review_project_ids", "reviews"),
     "analysis": ("analysis_project_ids", "analyses"),
+    "triage": ("triage_project_ids", "triages"),
 }
 
 
@@ -74,6 +77,8 @@ def workflow_enabled(project, workflow):
             not project.get("errors")
             and project.get("native_dispatch_available") is not False
         )
+    if workflow == "triage":
+        return task_available(project, workflow)
     return project.get(f"{workflow}_dispatch_available") is True and not project.get(
         f"{workflow}_errors"
     )
@@ -95,10 +100,15 @@ def selected_roles(project, capabilities):
             "Enabled factory requires a resolved model for each role."
         )
     selected = list(BASE_ROLES)
-    for reviewers in SURFACE_REVIEWERS.values():
+    visual_kind = "native" if automatic_project(project) else "web"
+    for surface, reviewers in SURFACE_REVIEWERS.items():
         try:
             require_route_capabilities(
-                {"required_reviewers": ["reviewer-code", *reviewers]}, capabilities
+                {
+                    "required_reviewers": ["reviewer-code", *reviewers],
+                    "visual_requirements": [visual_kind] if surface == "ui" else [],
+                },
+                capabilities,
             )
         except NativeSessionError:
             continue
@@ -226,6 +236,7 @@ class NativePreflight:
         self.intake_readiness_error = ""
         self.review_projects = []
         self.analysis_projects = []
+        self.triage_projects = []
         self.selection = None
         self.scoped = False
         self.ready_worker = None
@@ -309,8 +320,10 @@ class NativePreflight:
         data["projects"] = {}
         data["reviews"] = {}
         data["analyses"] = {}
+        data["triages"] = {}
         self.review_projects = []
         self.analysis_projects = []
+        self.triage_projects = []
         if selection is not None and not selection.matches_profile(configuration):
             return []
         try:
@@ -347,6 +360,7 @@ class NativePreflight:
             return []
         self.review_projects = ready["review"]
         self.analysis_projects = ready["analysis"]
+        self.triage_projects = ready["triage"]
         return ready["coding"]
 
     def claim_ready(self):
@@ -368,6 +382,8 @@ class NativePreflight:
 
         data = state["native_preflight"]
         reports = data[WORKFLOWS[workflow][1]]
+        if workflow == "triage" and not self.scoped:
+            return []
         if not valid_identities(identities):
             reports["candidates"] = {
                 "ready": False,
@@ -403,7 +419,12 @@ class NativePreflight:
                     reviewer = require_roles(capabilities, ["reviewer-code"])[
                         "reviewer-code"
                     ]
-                    require_private_review(reviewer, analysis=workflow == "analysis")
+                    if workflow == "triage":
+                        require_private_review(reviewer, triage=True)
+                    else:
+                        require_private_review(
+                            reviewer, analysis=workflow == "analysis"
+                        )
                     if capabilities.get("accepting_work") is not True:
                         raise NativeSessionError(
                             "Worker capacity blocks a new read-only session."

@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 import stat
@@ -68,6 +69,41 @@ def pack(files: dict[str, tuple[int, bytes]]) -> bytes:
     value = output.getvalue()
     unpack(value)
     return value
+
+
+def source_tree(content: bytes, object_length: int) -> str:
+    """Compute the Git tree identity of a validated source archive."""
+    algorithm = "sha1" if object_length == 40 else "sha256"
+
+    def object_id(kind, body):
+        header = kind + b" " + str(len(body)).encode() + b"\0"
+        return hashlib.new(algorithm, header + body).digest()
+
+    root: dict = {}
+    for name, (mode, data) in unpack(content).items():
+        directory = root
+        parts = name.split("/")
+        for part in parts[:-1]:
+            directory = directory.setdefault(part, {})
+        directory[parts[-1]] = (mode, data)
+
+    def tree_id(directory):
+        def order(entry):
+            name, value = entry
+            return (name + ("/" if isinstance(value, dict) else "")).encode()
+
+        entries = []
+        for name, value in sorted(directory.items(), key=order):
+            if isinstance(value, dict):
+                mode, identity = b"40000", tree_id(value)
+            else:
+                permissions, data = value
+                mode = b"100755" if permissions & 0o111 else b"100644"
+                identity = object_id(b"blob", data)
+            entries.append(mode + b" " + name.encode() + b"\0" + identity)
+        return object_id(b"tree", b"".join(entries))
+
+    return tree_id(root).hex()
 
 
 def extract(data: bytes, directory: Path) -> None:

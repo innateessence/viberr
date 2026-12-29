@@ -10,7 +10,8 @@ from django.utils import timezone
 from credentials.redaction import redact_run_payload
 from projects.models import Project
 from viberr_runner import native_contract as contract
-from viberr_runner.factory_contract import repair_limit
+from viberr_runner.factory_contract import repair_limit, validate_review_report
+from viberr_runner.factory_coverage import MAX_BATCHED_RUN_OPERATIONS
 from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.factory_routing import AGENT_ROLES
 from viberr_runner.policy import ExecutionPolicy
@@ -37,6 +38,7 @@ from .services import (
     RunConflict,
     is_analysis_run,
     is_review_run,
+    is_triage_run,
     lock_controller,
     owned_run,
     verify_active,
@@ -121,10 +123,14 @@ def selected_account(run, stage="implementation"):
     }
 
 
-def lock_scope(run, claim_token, *, reporting=False, require_configuration=True):
+def lock_scope(
+    run, claim_token, *, reporting=False, require_configuration=True, allow_triage=False
+):
+    if run.item_id is None:
+        raise RunConflict("Run no longer owns active work.")
     analysis = is_analysis_run(run)
     document = None
-    if analysis or not require_configuration:
+    if analysis or allow_triage or not require_configuration:
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
     else:
@@ -154,7 +160,9 @@ def lock_scope(run, claim_token, *, reporting=False, require_configuration=True)
         raise RunConflict("Project changed during native authorization.")
     item.project = projects[item.project_id]
     current.item = item
-    verify_active(current, claim_token, allow_cancellation=reporting)
+    verify_active(
+        current, claim_token, allow_cancellation=reporting, allow_triage=allow_triage
+    )
     native_policy(current)
     if document is None and require_configuration:
         document = configuration_for_run(current)
@@ -220,13 +228,15 @@ def authorize_fork(run, document=None):
         )
 
 
-def pin_context_fork(run, fork):
-    if fork is None or run.item.project.github_fork_repository_id is not None:
+def pin_verified_fork(project, fork):
+    if fork is None or project.github_fork_repository_id is not None:
         return
-    # Called only after validating the trusted context under the live project lock.
-    Project.objects.filter(pk=run.item.project_id).update(
-        github_fork_repository_id=fork["repository_id"],
-        github_fork_owner_id=fork["owner_id"],
+    # The caller holds the project lock and has verified the selected fork.
+    project.github_fork_repository_id = fork["repository_id"]
+    project.github_fork_owner_id = fork["owner_id"]
+    Project.objects.filter(pk=project.pk).update(
+        github_fork_repository_id=project.github_fork_repository_id,
+        github_fork_owner_id=project.github_fork_owner_id,
     )
 
 
@@ -278,10 +288,14 @@ def authorize_factory_models(snapshot, project):
 
 
 def authorize(run, document=None):
+    from .retained_selection import authorize_replay
+
     if is_review_run(run):
         raise RunConflict("Private reviews cannot start coding or publication.")
     if is_analysis_run(run):
         raise RunConflict("Private analysis cannot start coding or publication.")
+    if is_triage_run(run):
+        raise RunConflict("Private triage cannot start coding or publication.")
     policy = native_policy(run)
     document = document or configuration_for_run(run)
     if run.configuration_snapshot.get("runner_configuration_id", 1) != document.get(
@@ -292,6 +306,7 @@ def authorize(run, document=None):
     if not controls["enabled"] or controls["paused"]:
         raise RunConflict("Native execution is disabled or paused.")
     project = authorize_project_access(run, document, "native")
+    authorize_replay(run, document, project)
     private = run.configuration_snapshot.get("fix_intent") == "private"
     errors = private_fix_errors(project) if private else project["errors"]
     if errors:
@@ -392,7 +407,8 @@ def authorize(run, document=None):
 def update_status(*, runner, run_id, claim_token, data):
     lock_controller(runner)
     run = owned_run(runner, run_id)
-    verify_active(run, claim_token, allow_cancellation=True)
+    triage = is_triage_run(run)
+    verify_active(run, claim_token, allow_cancellation=True, allow_triage=triage)
     native_policy(run)
     value = contract.status_document(**data)
     role = value.pop("factory_role", "")
@@ -402,6 +418,7 @@ def update_status(*, runner, run_id, claim_token, data):
         if (
             is_review_run(run)
             or is_analysis_run(run)
+            or triage
             or role not in factory.get("roles", {})
             or (
                 factory.get("enabled") is not True
@@ -412,13 +429,13 @@ def update_status(*, runner, run_id, claim_token, data):
             )
         ):
             raise RunConflict("Native status role is unavailable for this attempt.")
-    if is_review_run(run) and (
+    if (is_review_run(run) or triage) and (
         value["stage"] not in {"claimed", "review", "waiting"}
         or value["repair_count"] != 0
         or value["validation_status"] != "not_started"
     ):
         raise RunConflict(
-            "Private reviews cannot enter coding stages or count repair attempts."
+            "Read-only reviewer operations cannot enter coding stages or count repair attempts."
         )
     if is_analysis_run(run):
         from .analysis_evidence import validate_status
@@ -514,6 +531,8 @@ def check_workspace(run, value, ctx, *, current_namespace=False):
 
 @checked
 def validate_context_binding(run, value, base_commit, resolved_base_branch):
+    from .retained_selection import is_replay, require_replay_context
+
     document = contract.validate_context(value)
     native_policy(run)
     if document["run_id"] != str(run.pk) or document["source"] != run.source_snapshot:
@@ -523,6 +542,8 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
     ] or document["account"] != selected_account(run):
         raise RunConflict("Native context differs from the frozen policy/account.")
     selected = document["repository"]
+    if is_replay(run):
+        require_replay_context(run, document)
     fork = selected.get("fork")
     validate_claimed_fork(run, fork)
     if run.context_reference and fork is not None:
@@ -639,13 +660,22 @@ def all_intents(run):
 
 
 def require_unused_operations(run, value):
+    intents = all_intents(run)
     existing = {
         operation
-        for entry in all_intents(run)
+        for entry in intents
         for operation in contract.intent_operations(entry.payload)
     }
-    if set(contract.intent_operations(value)) & existing:
+    proposed = set(contract.intent_operations(value))
+    if proposed & existing:
         raise RunConflict("Native operation identity was already registered.")
+    if len(existing | proposed) > MAX_BATCHED_RUN_OPERATIONS and any(
+        "review_stage" in intent["data"].get("factory", {})
+        for intent in [value, *(entry.payload for entry in intents)]
+    ):
+        raise RunConflict(
+            "Batched review exhausted the run's termination evidence capacity."
+        )
 
 
 def resolved(run):
@@ -742,12 +772,17 @@ def workspace_fact(run, operation_id, ctx):
 
 def validate_publication_workspace(run, data, ctx, workspace):
     from .factory_delivery import validate_factory_workspace
+    from .retained_selection import is_replay, require_replay_workspace
 
     if contract.workspace_identity(data["workspace"]) != contract.workspace_identity(
         workspace["workspace"]
     ):
         raise RunConflict("Native publication differs from its inspected commit.")
     check_workspace(run, data["workspace"], ctx, current_namespace=True)
+    if is_replay(run):
+        require_replay_workspace(
+            run, data["workspace"], source_digest=workspace["source_digest"]
+        )
     validate_followup_push(run, data)
     if (
         workspace["workspace"]["tree_sha"]
@@ -840,6 +875,8 @@ def pending_publication(run, operation_id):
 
 
 def require_publication_intent(run):
+    if is_triage_run(run):
+        raise RunConflict("Private triage cannot publish or reconcile publication.")
     if run.configuration_snapshot.get("fix_intent") == "private":
         raise RunConflict("Private fixes cannot publish or reconcile publication.")
 
@@ -1069,6 +1106,7 @@ def validate_automatic_dispatch(run, value):
 
 def validate_intent_binding(run, value, operation_id=None):
     from .factory_delivery import validate_delivery_policy
+    from .retained_selection import is_replay
 
     validate_delivery_policy(run, value)
     ctx = context(run, value["context_id"], value["context_digest"])
@@ -1094,6 +1132,10 @@ def validate_intent_binding(run, value, operation_id=None):
     ):
         raise RunConflict("Native dispatch exceeds its frozen policy/repair limit.")
     kind, data = value["kind"], value["data"]
+    if is_replay(run) and value["attempt"] != 0:
+        raise RunConflict(
+            "Retained fix publication permits only the original candidate."
+        )
     if kind == "delivery":
         require_publication_intent(run)
     followup = run.configuration_snapshot.get("followup")
@@ -1320,7 +1362,9 @@ def receipt_binding(run, receipt, manifest, *, passed):
         raise RunConflict("Native passing receipt exceeds its original deadline.")
 
 
-def validate_agent_binding(run, value):
+def validate_agent_binding(run, value, *, allow_empty_source=False):
+    from .retained_selection import is_replay
+
     intent = saved(run, value["intent_id"], "native_intent").payload
     if intent["kind"] != "agent":
         raise RunConflict("Agent result does not reference an agent intent.")
@@ -1332,17 +1376,27 @@ def validate_agent_binding(run, value):
         or receipt["operation_id"] != session["manifest"]["operation_id"]
     ):
         raise RunConflict("Agent receipt belongs to another invocation.")
+    sources = {session["manifest"]["source_digest"]}
+    if allow_empty_source and not value["successful"] and not receipt["export_digest"]:
+        sources.add("")
     if (
-        receipt["source_digest"] != session["manifest"]["source_digest"]
+        receipt["source_digest"] not in sources
         or value["agent_version"] != session["agent_version"]
     ):
         raise RunConflict("Agent result differs from its prepared source/version.")
     identity = session["execution_identity"]
     if receipt["execution_identity"] != identity:
         raise RunConflict("Agent result differs from its prepared worker identity.")
+    if is_replay(run) and intent["data"].get("factory", {}).get("role") == "build":
+        if value["successful"] and receipt["export_digest"] != receipt["source_digest"]:
+            raise RunConflict(
+                "Retained fix attestation must preserve the candidate export."
+            )
 
 
 def validate_workspace_binding(run, value):
+    from .retained_selection import is_replay, require_replay_workspace
+
     ctx = context(run, value["context_id"], value["context_digest"])
     intent = saved(run, value["agent_intent_id"], "native_intent").payload
     factory_enabled = (
@@ -1353,6 +1407,22 @@ def validate_workspace_binding(run, value):
         raise RunConflict(
             "Factory candidate import requires its trusted changed-path inventory."
         )
+    if (
+        factory_enabled
+        and run.configuration_snapshot.get("factory_review_evidence_version") == 2
+        and "factory_visual_paths" not in value
+    ):
+        raise RunConflict(
+            "Factory candidate import requires its inspected visual path inventory."
+        )
+    if (
+        factory_enabled
+        and run.configuration_snapshot.get("factory_review_coverage_version") == 1
+        and "review_plan" not in value
+    ):
+        raise RunConflict("Factory workspace requires its frozen review plan.")
+    if "review_plan" in value and not factory_enabled:
+        raise RunConflict("Only a factory workspace can declare a review plan.")
     role = intent["data"].get("factory", {}).get("role")
     if (factory_enabled or role is not None) and role != "build":
         raise RunConflict("Only a factory builder may import candidate changes.")
@@ -1384,6 +1454,10 @@ def validate_workspace_binding(run, value):
     if value["export_digest"] != result.payload["receipt"]["export_digest"]:
         raise RunConflict("Native workspace differs from the verified agent export.")
     check_workspace(run, value["workspace"], ctx)
+    if is_replay(run):
+        require_replay_workspace(
+            run, value["workspace"], source_digest=value["source_digest"]
+        )
     profile = contract.profile_from_reference(ctx.document["validation_profile"])
     missing_inputs = value.get("missing_automatic_inputs")
     if missing_inputs:
@@ -1400,13 +1474,12 @@ def validate_workspace_binding(run, value):
                 "Missing inputs are outside the accepted Automatic verification files."
             )
     if (
-        profile.is_automatic
-        and run.evidence.filter(
-            kind="native_workspace", payload__agent_intent_id=value["agent_intent_id"]
-        ).exists()
-    ):
+        profile.is_automatic or factory_enabled and "review_plan" in value
+    ) and run.evidence.filter(
+        kind="native_workspace", payload__agent_intent_id=value["agent_intent_id"]
+    ).exists():
         raise RunConflict(
-            "Reconcile the inspected workspace for this Automatic builder export."
+            "Reconcile the original inspected workspace for this builder export."
         )
     if (
         not profile.requires_dependencies
@@ -1611,14 +1684,28 @@ def require_termination(run):
 @checked
 def bind_artifact(run, claim_token, kind, value, operation_id=None):
     contract.validate_native_artifact(kind, value)
+    triage = is_triage_run(run)
     # These records settle existing bindings even when the current profile is invalid.
     run, document = lock_scope(
         run,
         claim_token,
         reporting=kind != "native_intent",
-        require_configuration=kind not in {"native_delivery", "native_termination"},
+        require_configuration=kind not in {"native_delivery", "native_termination"}
+        and (not triage or kind == "native_intent"),
+        allow_triage=triage,
     )
-    if is_analysis_run(run):
+    if triage or is_analysis_run(run) or is_review_run(run):
+        staged_intent = kind == "native_intent" and "review_stage" in value["data"].get(
+            "factory", {}
+        )
+        staged_result = kind == "native_agent" and "review_report" in value
+        if staged_intent or staged_result:
+            raise RunConflict("Factory review stages require a batched fix reviewer.")
+    if triage:
+        from .triage_evidence import bind_artifact as bind_triage_artifact
+
+        bind_triage_artifact(run, document, kind, value)
+    elif is_analysis_run(run):
         from .analysis_evidence import bind_artifact as bind_analysis_artifact
 
         bind_analysis_artifact(run, document, kind, value)
@@ -1653,8 +1740,36 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
         authorize(run, document)
         validate_intent_binding(run, value, operation_id)
     elif kind == "native_agent":
-        if "report_digest" in value:
+        intent = saved(run, value["intent_id"], "native_intent").payload
+        factory = intent["data"].get("factory", {})
+        stage = factory.get("review_stage")
+        if stage is not None:
+            if run.evidence.filter(
+                kind="native_agent", payload__intent_id=value["intent_id"]
+            ).exists():
+                raise RunConflict("Reconcile the original factory review stage result.")
+            if "review_report" in value:
+                validate_review_report(value["review_report"], stage["kind"])
+            if value["successful"] and (
+                "review_report" not in value
+                or value.get("report_digest") != contract.digest(value["review_report"])
+                or value["receipt"]["export_digest"]
+                != value["receipt"]["source_digest"]
+            ):
+                raise RunConflict(
+                    "Factory review stage requires its protected read-only report."
+                )
+        elif "report_digest" in value or "review_report" in value:
             raise RunConflict("Only private workflows can bind a report digest.")
+        if (
+            factory
+            and run.configuration_snapshot.get("factory_review_coverage_version") == 1
+            and value["session_id"]
+            and run.evidence.filter(
+                kind="native_agent", payload__session_id=value["session_id"]
+            ).exists()
+        ):
+            raise RunConflict("Factory role cannot reuse a provider session.")
         validate_agent_binding(run, value)
     elif kind == "native_workspace":
         authorize_fork(run, document)

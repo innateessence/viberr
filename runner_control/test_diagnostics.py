@@ -137,6 +137,31 @@ class DispatchDiagnosticsTests(SelectionFixture, TestCase):
         self.assertEqual(names.count(self.second.implementation_credential.name), 1)
         self.assertFalse(ImportJob.objects.exists())
 
+    def test_weekly_only_reserve_conflict_is_scoped_to_the_connection(self):
+        self.enqueue()
+        first = self.reading(self.first, "ready")
+        second = self.reading(self.second, "ready")
+        budget = self.first.implementation_credential.token_budget
+        budget.five_hour_remaining_percent = 15
+        budget.save(update_fields=["five_hour_remaining_percent"])
+        reading = first["reading"]
+        reading["token_budget"]["five_hour_remaining_percent"] = 15
+        reading["windows"].pop()
+        reading.pop("weekly_drain")
+        reading.update(status="conflict", window_capability="weekly_only")
+        self.save_report(first, second, reasons=["usage_reserve"])
+        activity = self.activity()
+        profiles = {row["pk"]: row for row in activity.context["profiles"]}
+        [first_wait] = profiles[self.first.pk]["waits"]
+        self.assertEqual(first_wait["kind"], "configuration")
+        self.assertEqual(
+            first_wait["text"],
+            "Fix connection · Weekly-only coverage requires a 0% 5-hour reserve.",
+        )
+        [second_wait] = profiles[self.second.pk]["waits"]
+        self.assertEqual(second_wait["kind"], "unknown")
+        self.assertContains(activity, first_wait["text"], count=1)
+
     def test_stale_and_missing_account_usage_do_not_show_saved_drain(self):
         self.enqueue()
         stale = self.reading(self.first, "ready", age=900, drain=True)

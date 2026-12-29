@@ -37,7 +37,11 @@ from .settings_models import (
     TokenBudget,
 )
 from .validators import OVERRIDE_FIELDS
-from .factory_configuration import effective_factory_configuration, factory_defaults
+from .factory_configuration import (
+    effective_factory_configuration,
+    factory_defaults,
+    validate_factory_configuration,
+)
 from .task_routes import (
     EMPTY_ROUTE,
     ROUTE_FIELDS,
@@ -194,7 +198,13 @@ def project_configuration(
         isinstance(effective["factory"], dict)
         and effective["factory"].get("enabled") is True
     )
+    effective["triage_model"] = effective["implementation_model"]
     try:
+        if factory_enabled:
+            settings = validate_factory_configuration(effective["factory"])
+            intake_model = settings["roles"].get("intake", {}).get("model")
+            if intake_model:
+                effective["triage_model"] = intake_model
         if factory_enabled and review_errors:
             effective["factory"] = {**factory_defaults(), "enabled": True}
             errors.append(
@@ -217,6 +227,7 @@ def project_configuration(
                 "message": "; ".join(exc.messages),
             }
         )
+    triage_errors = route_errors(effective, "triage", defaults, credentials)
     capabilities = [
         "isolated_runtime",
         "native_session",
@@ -277,6 +288,7 @@ def project_configuration(
     ]
     review_errors.extend(source_errors)
     analysis_errors.extend(source_errors)
+    triage_errors.extend(source_errors)
     if not project.github_repository_id or not project.github_owner_id:
         repository_error = {
             "field": "repository_url",
@@ -285,6 +297,7 @@ def project_configuration(
         }
         review_errors.append(repository_error)
         analysis_errors.append(repository_error)
+        triage_errors.append(repository_error)
     policy = ExecutionPolicy.from_data(effective["execution_policy"])
     if project.validation_profile:
         policy = replace(policy, validation_profile=project.validation_profile)
@@ -324,6 +337,7 @@ def project_configuration(
             }
         )
         analysis_errors.append(errors[-1])
+        triage_errors.append(errors[-1])
     if not checks_supported:
         errors = [
             {
@@ -363,6 +377,9 @@ def project_configuration(
         "analysis_errors": analysis_errors,
         "analysis_dispatch_available": project.analysis_monitoring_enabled
         and not analysis_errors,
+        "triage_errors": triage_errors,
+        "triage_dispatch_available": project.issue_monitoring_enabled
+        and not triage_errors,
         "source_policy": {
             "repository_id": project.github_repository_id,
             "owner_id": project.github_owner_id,
@@ -444,6 +461,7 @@ def configuration_for_run(run, *, validate_schedule=True):
             factory_project_id=(
                 run.item.project_id
                 if frozen_factory_enabled(run.configuration_snapshot)
+                and "retained_fix" not in run.configuration_snapshot
                 else None
             ),
         )
@@ -696,6 +714,43 @@ def configuration_revision(document):
     return hashlib.sha256(encoded).hexdigest()
 
 
+@sensitive_variables()
+def withhold_unsafe_configuration_instructions(defaults, projects):
+    from .plan_presentation import (
+        IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE,
+        WorkspaceRedaction,
+    )
+
+    redaction = WorkspaceRedaction()
+    message = IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE
+
+    def withhold(values, key):
+        if redaction.unsafe_instruction_urls(values.get(key)):
+            values[key] = ""
+            return True
+        return False
+
+    withhold(defaults, "implementation_instructions")
+    for project in projects:
+        effective = project["effective"]
+        affected = withhold(effective, "implementation_instructions")
+        factory = effective["factory"]
+        for role in factory["roles"].values():
+            affected_role = withhold(role, "instructions")
+            affected |= factory["enabled"] and affected_role
+        if affected:
+            project["native_dispatch_available"] = False
+            project["structurally_valid"] = False
+            project["access_wait_reason"] = message
+            project["errors"].append(
+                {
+                    "field": "implementation_instructions",
+                    "code": "unsafe_documentation_instructions",
+                    "message": message,
+                }
+            )
+
+
 @sensitive_variables("projects")
 def _configuration_document(
     saved,
@@ -739,6 +794,8 @@ def _configuration_document(
         )
         if not scoped or configuration["access_approved"]:
             projects.append(configuration)
+    if scoped:
+        withhold_unsafe_configuration_instructions(defaults, projects)
     exclude_unsafe_forks(projects, lock=lock_credentials)
     selected = set()
     accounts = {}
@@ -759,10 +816,14 @@ def _configuration_document(
                 set_route(effective, stage, EMPTY_ROUTE)
                 if stage == "implementation":
                     effective["implementation_instructions"] = ""
+                    effective["triage_model"] = ""
                 continue
             selected.add(reference)
             if (
                 not project[f"{workflow}_dispatch_available"]
+                and not (
+                    stage == "implementation" and project["triage_dispatch_available"]
+                )
                 and stage not in native_stages
                 and not (stage == "review" and retain_review)
             ):
@@ -938,6 +999,9 @@ def apply_project_access(
         analysis_dispatch_available=configuration["analysis_dispatch_available"]
         and processing
         and route_approved["analysis"],
+        triage_dispatch_available=configuration["triage_dispatch_available"]
+        and processing
+        and route_approved["implementation"],
         access_wait_reason=reason,
     )
 
@@ -948,6 +1012,26 @@ def private_fix_errors(project):
         for error in project["errors"]
         if error["field"] not in {"repository_credential_id", "fork_url"}
     ]
+
+
+def without_documentation_catalog(snapshot):
+    return {
+        key: value
+        for key, value in snapshot.items()
+        if key not in {"documentation_urls", "documentation_access_version"}
+    }
+
+
+def without_automatic_followup_proposal(snapshot):
+    baseline = snapshot.get("automatic_followup_baseline")
+    if not isinstance(baseline, dict) or "proposal" not in baseline:
+        return snapshot
+    return {
+        **snapshot,
+        "automatic_followup_baseline": {
+            key: value for key, value in baseline.items() if key != "proposal"
+        },
+    }
 
 
 def authorize_project_access(run, document, workflow):
@@ -963,7 +1047,7 @@ def authorize_project_access(run, document, workflow):
     )
     snapshot = run.configuration_snapshot
     private = workflow == "native" and snapshot.get("fix_intent") == "private"
-    stage = WORKFLOW_STAGES[workflow]
+    stage = "implementation" if workflow == "triage" else WORKFLOW_STAGES[workflow]
     if (
         project is None
         or project["access_version"] != snapshot.get("access_version")
@@ -988,9 +1072,43 @@ def authorize_project_access(run, document, workflow):
         raise RunConflict(
             "Project access changed or is unavailable; confirm access and retry explicitly."
         )
-    if route(project["effective"], stage) != route(
-        snapshot["effective"], "implementation"
-    ):
+    if workflow == "native":
+        from .plan_presentation import (
+            IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE,
+            WorkspaceRedaction,
+        )
+
+        redaction = WorkspaceRedaction()
+        if redaction.unsafe_frozen_instruction_urls(run):
+            raise RunConflict(IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE)
+    if "documentation_urls" in snapshot:
+        from .plan_presentation import (
+            DOCUMENTATION_CATALOG_UNAVAILABLE,
+            documentation_catalog_is_safe,
+        )
+
+        current = run.item.project
+        if (
+            workflow != "native"
+            or snapshot.get("project_id") != current.pk
+            or snapshot.get("issue_intake_required") is not True
+            or run.item.source != "github"
+            or snapshot.get("followup")
+            or run.item.followup
+            or snapshot["documentation_urls"] != current.documentation_urls
+            or snapshot.get("documentation_access_version")
+            != current.documentation_access_version
+        ):
+            raise RunConflict(
+                "Project documentation approval changed; retry explicitly."
+            )
+        if not documentation_catalog_is_safe(
+            snapshot["documentation_urls"], redaction=redaction
+        ):
+            raise RunConflict(DOCUMENTATION_CATALOG_UNAVAILABLE)
+    if route(
+        project["effective"], "triage" if workflow == "triage" else stage
+    ) != route(snapshot["effective"], "implementation"):
         raise RunConflict(
             "The selected task account or model changed; retry explicitly."
         )
@@ -1018,6 +1136,7 @@ def locked_configuration_snapshot(
     *,
     review=False,
     analysis=False,
+    triage=False,
     document=None,
 ):
     # The caller owns the claim transaction; configuration writers share this lock.
@@ -1026,6 +1145,16 @@ def locked_configuration_snapshot(
     list(Credential.objects.select_for_update().values_list("pk", flat=True))
     if document is None:
         document = configuration_document(runner)
+    elif triage:
+        profile_id = document["runner_configuration_id"]
+        document = next(
+            (
+                profile
+                for profile in shared_configuration(runner)["profiles"]
+                if profile["runner_configuration_id"] == profile_id
+            ),
+            {"revision": ""},
+        )
     if expected_revision != document["revision"]:
         raise ValidationError(
             {
@@ -1035,7 +1164,11 @@ def locked_configuration_snapshot(
     effective = next(
         entry for entry in document["projects"] if entry["project_id"] == project.pk
     )
-    mode = "analysis" if analysis else "review" if review else "native"
+    mode = (
+        "triage"
+        if triage
+        else "analysis" if analysis else "review" if review else "native"
+    )
     errors = effective[f"{mode}_errors" if mode != "native" else "errors"]
     dispatch = effective[f"{mode}_dispatch_available"]
     if errors or not dispatch:
@@ -1047,6 +1180,10 @@ def locked_configuration_snapshot(
                     or "Project workflow is unavailable."
                 ]
             }
+        )
+    if triage and (not document["global"]["enabled"] or document["global"]["paused"]):
+        raise ValidationError(
+            {"configuration": "Issue assessment is disabled or paused."}
         )
     stages = workflow_stages(effective["effective"], mode)
     for stage in stages:
@@ -1060,6 +1197,10 @@ def locked_configuration_snapshot(
             raise ValidationError(
                 {"configuration": "Verify the selected subscription in Connections."}
             )
+    if triage:
+        return document["revision"], review_configuration_snapshot(
+            document, effective, stage="triage"
+        )
     if analysis:
         snapshot = analysis_configuration_snapshot(document, effective)
         if effective["file_issues"]:
