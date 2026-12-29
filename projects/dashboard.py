@@ -23,10 +23,15 @@ from runner_control.plan_presentation import (
     GATE_WAIT_REASONS,
     WorkspaceRedaction,
     activity_usage_entries,
+    budget_status_note,
+    budget_window_superseded,
+    budget_window_targets,
     gate_account_key,
     gate_account_revisions,
+    gate_profile_labels,
     gate_timestamp,
     incomplete_codex_ready,
+    latest_budget_observations,
     present_configuration_payload,
     run_stage_label,
     subscription_window_note,
@@ -40,6 +45,7 @@ from viberr_runner.gates import (
     WAIT_FOR_SUBSCRIPTION_RESERVES,
     permits_active_prompt,
 )
+from viberr_runner.token_budgets import valid_policy
 from work_queue.models import QueueItem
 
 from .dashboard_publications import contributions
@@ -213,11 +219,18 @@ def _current_work(run, settings, reports, dispatch, queued, now):
             and task_kinds == {"reserve"}
         ):
             title = "Token reserve reached. New prompts are on hold."
-            work["next_at"] = min(
-                (wait["next_at"] for wait in task_waits if wait.get("next_at")),
+            next_wait = min(
+                (wait for wait in task_waits if wait.get("next_at")),
+                key=lambda wait: wait["next_at"],
                 default=None,
             )
-            work["next_label"] = "Earliest reported reset"
+            if next_wait:
+                work["next_at"] = next_wait["next_at"]
+                work["next_label"] = (
+                    "Earliest reported reset"
+                    if next_wait["time_label"] == "Reported reset"
+                    else next_wait["time_label"]
+                )
         elif (
             not dispatch["workflows_truncated"]
             and kinds == {"tasks"}
@@ -275,6 +288,7 @@ def _gate_reports(run, now, evidence_entries, configurations):
                 "checked": evidence.checked_at,
                 "runner_id": evidence.runner_id,
                 "account_revisions": gate_account_revisions(configuration),
+                "profiles": gate_profile_labels(configuration),
             }
         )
     return reports
@@ -311,6 +325,7 @@ def _capacity_window(window, label, reserve, report_fresh, now):
 
 def _account_capacity(credentials, reports, now):
     readings = {}
+    profile_readings = {}
     disconnected = set(
         SubscriptionLogin.objects.filter(disconnected_at__isnull=False).values_list(
             "credential_id", flat=True
@@ -332,12 +347,32 @@ def _account_capacity(credentials, reports, now):
                 fresh = fresh and report["fresh"]
             saved = {**report, "fresh": fresh, "checked": checked}
             key = gate_account_key(reading)
+            profile = report["profiles"].get(entry["configuration_revision"])
+            if (
+                profile
+                and valid_policy(reading.get("token_budget"))
+                and entry["configuration_revision"]
+                in report["account_revisions"].get(key, ())
+            ):
+                profiles = profile_readings.setdefault(key, {})
+                previous_profile = profiles.get(profile["id"])
+                if previous_profile is None or checked > previous_profile[0]["checked"]:
+                    profiles[profile["id"]] = saved, reading
             previous = readings.get(key)
             if previous is None or (saved["fresh"], saved["checked"]) > (
                 previous[0]["fresh"],
                 previous[0]["checked"],
             ):
                 readings[key] = saved, reading
+    latest = latest_budget_observations(
+        (
+            reading
+            for profiles in profile_readings.values()
+            for report, reading in profiles.values()
+            if report["fresh"]
+        ),
+        now,
+    )
     accounts = []
     for credential in credentials:
         if credential.provider == Credential.Provider.GITHUB:
@@ -366,6 +401,12 @@ def _account_capacity(credentials, reports, now):
             account["checked"] = report["checked"]
             account["age"] = _short_age(report["checked"], now)
             status = reading.get("status") if report["fresh"] else "stale"
+            if valid_policy(reading.get("token_budget")) and any(
+                (boundary := gate_timestamp(window.get("next_change_at"))) is not None
+                and boundary <= now
+                for window in reading.get("window_limits", {}).values()
+            ):
+                status = "stale"
             account["status"], account["tone"] = USAGE_STATES.get(
                 status, ("Unknown", "neutral")
             )
@@ -373,6 +414,33 @@ def _account_capacity(credentials, reports, now):
                 account["status"] = "Connection unknown"
             if report["fresh"]:
                 account["window_note"] = subscription_window_note(reading, now)
+            active_profiles = profile_readings.get(
+                (credential.provider, credential.pk), {}
+            )
+            account["budget_profiles"] = []
+            for pk, (profile_report, profile_reading) in active_profiles.items():
+                targets = (
+                    budget_window_targets(profile_reading, now, latest)
+                    if profile_report["fresh"]
+                    else []
+                )
+                note = (
+                    budget_status_note(profile_reading, targets, now)
+                    if profile_report["fresh"]
+                    else "Waiting for fresh usage readings."
+                )
+                account["budget_profiles"].append(
+                    {
+                        "id": pk,
+                        "targets": targets,
+                        "note": note,
+                        "checked": profile_report["checked"],
+                    }
+                )
+                if account.get("window_note") == note:
+                    account["window_note"] = ""
+            if len(active_profiles) > 1 and status in {"ready", "reserve"}:
+                account.update(status="Usage reported", tone="neutral")
             if reading.get("windows"):
                 gate = report["data"]
                 budget = (
@@ -380,6 +448,7 @@ def _account_capacity(credentials, reports, now):
                     if gate.get("schema_version") == 2
                     else gate.get("token_budget")
                 ) or {}
+                account["profile_budgets"] = valid_policy(budget)
                 legacy_reserve = (
                     gate.get("minimum_remaining_usage_percent")
                     if gate.get("schema_version") == 1 and gate.get("reserve_enabled")
@@ -393,7 +462,8 @@ def _account_capacity(credentials, reports, now):
                         window,
                         label,
                         budget.get(f"{key}_remaining_percent", legacy_reserve),
-                        report["fresh"],
+                        report["fresh"]
+                        and not budget_window_superseded(reading, window, latest),
                         now,
                     )
                     for key, label in WINDOWS
@@ -636,8 +706,13 @@ def _context(period):
             }
         )
     accounts = _account_capacity(credentials, reports, now)
+    profile_names = {profile["pk"]: profile["name"] for profile in dispatch["profiles"]}
     for account in accounts:
         account["name"] = account_names[account["pk"]]
+        for profile in account.get("budget_profiles", []):
+            profile["name"] = profile_names.get(
+                profile["id"], f"Code runner #{profile['id']}"
+            )
     rows, attention = _project_rows(
         projects, run, names, has_import_connection, dispatch
     )

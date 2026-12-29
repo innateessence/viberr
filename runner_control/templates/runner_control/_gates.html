@@ -14,6 +14,7 @@
     {% for reading in evidence.report.readings %}
       {% include "runner_control/_subscription_gate.html" %}
       {% include "runner_control/_weekly_drain_status.html" %}
+      {% include "runner_control/_budget_targets.html" with window_targets=reading.window_targets budget_status_note=reading.budget_status_note %}
       {% for window in reading.windows %}
         <p class="field-hint">{{ window.window_id }}: {{ window.remaining_percent|default_if_none:"unknown" }}% remaining · {{ window.status }} · Refreshed {{ window.observed_at }} · Reset {{ window.reset_at|default_if_none:"not reported" }}</p>
       {% endfor %}

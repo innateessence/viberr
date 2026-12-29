@@ -12,6 +12,7 @@ from credentials.subscription_authority import verified_subscription_owner
 from projects.access import github_read_references
 from viberr_app.api import read_body, string_field
 from viberr_runner.factory_routing import AGENT_ROLES, factory_role_stage
+from viberr_runner.gates import SUBSCRIPTION_BACKENDS
 from work_queue.models import QueueItem
 from work_queue.trial_scope import current_trial_scope
 
@@ -33,7 +34,7 @@ from .services import (
     verify_active,
 )
 from .settings_models import RunnerSettings
-from .task_routes import WORKFLOW_STAGES, route, workflow_stages
+from .task_routes import BUDGET_CONFLICT_WAIT, WORKFLOW_STAGES, route, workflow_stages
 
 PURPOSES = ("implementation", "review", "issue", "repository")
 PREFLIGHT_SELECTION_FIELDS = {
@@ -150,7 +151,9 @@ def selected_reference(data, runner, document):
             )
         else:
             selected = any(
-                account["backend"] == backend and account["credential_id"] == reference
+                account["backend"] == backend
+                and account["credential_id"] == reference
+                and not account["budget_conflict"]
                 for account in document["accounts"]
             )
         granted = (
@@ -314,6 +317,8 @@ def selected_reference(data, runner, document):
                 pin_version = False
     provider_purpose = purpose in {"implementation", "review"}
     backend = effective.get(f"{purpose}_backend") if provider_purpose else "github"
+    if backend in SUBSCRIPTION_BACKENDS and document["global"].get("budget_conflict"):
+        unavailable(BUDGET_CONFLICT_WAIT)
     if (
         provider_purpose
         and project["effective"].get(f"{current_purpose}_backend") != backend
@@ -339,10 +344,6 @@ def validate_credential(credential, backend):
         unavailable("The selected credential type is unsupported for its purpose.")
     if credential.kind != Credential.Kind.LOGIN:
         return None
-    if credential.budget_conflict:
-        unavailable(
-            "Choose the subscription's token budget in Connections to resolve conflicting policies."
-        )
     login = SubscriptionLogin.objects.filter(
         credential_id=credential.pk, provider=backend
     ).first()

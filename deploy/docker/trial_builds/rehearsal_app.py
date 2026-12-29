@@ -280,8 +280,11 @@ class Trial:
         from projects.models import Project, ValidationChecks
         from runner_control.auth import token_digest
         from runner_control.models import RunnerIdentity
-        from runner_control.settings_models import RunnerSettings, TokenBudget
-        from runner_control.test_support import verify_fixture_subscription
+        from runner_control.settings_models import RunnerSettings
+        from runner_control.test_support import (
+            set_test_token_budgets,
+            verify_fixture_subscription,
+        )
         from work_queue.models import QueueItem
 
         if self.issues:
@@ -301,10 +304,6 @@ class Trial:
             account = credential(
                 "Trial fixes and review", "codex", "login", "managed-subscription-login"
             )
-            account.token_budget = TokenBudget.objects.create(
-                name="Trial weekly reserve", five_hour_remaining_percent=0
-            )
-            account.save(update_fields=["token_budget"])
             verify_fixture_subscription(account)
             issue_credential = credential("Trial source", "github", "token", READ_TOKEN)
             import_credential = credential(
@@ -327,6 +326,7 @@ class Trial:
             profile.issue_credential = issue_credential
             profile.repository_credential = writer
             profile.save()
+            set_test_token_budgets(profile, drains=[("weekly", 1440, 5)])
             now = timezone.now()
             Project.objects.create(
                 name="Paired frame readers",

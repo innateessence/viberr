@@ -210,8 +210,6 @@ def runner_choices(project, overrides=None):
             "kind",
             "secret_version",
             "revoked_at",
-            "budget_conflict",
-            "token_budget_id",
         )
     }
     read_references = github_read_references()

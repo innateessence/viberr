@@ -6,8 +6,8 @@ roadmap has its own MR numbering. Keep processing disabled until the installatio
 and its selected accounts and models pass acceptance.
 
 - [Hardening work](#hardening-work) records the merged changes and their acceptance criteria.
-- [TokenTock trial roadmap](issue-triage-plan.md#merge-order) proposes 14 MRs
-  for issue triage, automatic builds, reviews and delivery.
+- [TokenTock trial roadmap](issue-triage-plan.md#merge-order) covers the MRs
+  for issue triage, automatic builds, reviews, delivery and per-runner token budgets.
 - [GeminiCLI pilot](#geminicli-pilot) remains blocked on provider evidence.
 - [Release acceptance](#release-acceptance) separates Docker evidence from the
   live checks that still require authorization.

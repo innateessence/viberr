@@ -11,6 +11,7 @@ from uuid import uuid5
 
 from django.test import Client as DjangoClient, TestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from credentials.models import APISettings
 from projects.models import ValidationChecks
@@ -198,6 +199,7 @@ class ReviewWorker(RoleExecutor):
             f"fixture:{credential_id}".encode()
         ).hexdigest()
         self.no_change = True
+        self.usage_supported = True
         self.results["reviewer-code"] = deepcopy(FINDINGS)
         self.after_review = None
 
@@ -209,7 +211,24 @@ class ReviewWorker(RoleExecutor):
                 "account": self.subscription,
             }:
                 raise AssertionError("Usage requested a different subscription.")
-            return {"supported": False}
+            if not self.usage_supported:
+                return {"supported": False}
+            now = timezone.now()
+            return {
+                "supported": True,
+                "windows": [
+                    {
+                        "window_id": window,
+                        "remaining_percent": 80,
+                        "observed_at": now.isoformat(),
+                        "reset_at": (now + duration).isoformat(),
+                    }
+                    for window, duration in (
+                        ("weekly", timedelta(days=2)),
+                        ("five_hour", timedelta(hours=2)),
+                    )
+                ],
+            }
         if path != f"/v3/logins/codex/{self.credential_id}":
             raise AssertionError("Worker requested an unrelated login or endpoint.")
         if payload is not None and payload != {"account": self.subscription}:

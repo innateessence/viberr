@@ -24,7 +24,7 @@ from runner_control.services import (
     REVIEW_FEEDBACK_DISPATCH,
     REVIEW_FEEDBACK_RESULT,
 )
-from runner_control.settings_models import RunnerSchedule, RunnerSettings, TokenBudget
+from runner_control.settings_models import RunnerSchedule, RunnerSettings
 from runner_control.test_findings import completed_review, finding
 from runner_control.test_support import (
     approve_test_project,
@@ -381,8 +381,6 @@ class DashboardTests(TestCase):
         settings.implementation_backend = "codex"
         settings.implementation_model = "gpt-6.2-sol"
         settings.implementation_credential = account
-        account.token_budget = TokenBudget.objects.create(name="Sample budget")
-        account.save(update_fields=["token_budget"])
         settings.save()
         approve_test_project(project, settings, publish_prs=True)
         run = self.run_for(
@@ -646,7 +644,7 @@ class DashboardTests(TestCase):
         self.assertContains(response, "No actionable exceptions recorded.")
         with patch("django.utils.timezone.now", return_value=recheck):
             response = self.client.get("/")
-        self.assertContains(response, "Waiting for a current runner report")
+        self.assertContains(response, "Waiting for usable subscription readings")
         self.assertNotContains(response, "Next opportunity")
         settings.paused = True
         settings.save()

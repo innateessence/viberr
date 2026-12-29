@@ -21,7 +21,6 @@ from work_queue.test_auto_import import issue
 from .gate_models import RunnerGateEvidence
 from .models import Run
 from .recovery_services import request_cancellation
-from .settings_models import TokenBudget
 from .test_analysis_integration import REPOSITORY, AnalysisIntegrationFixture
 from .test_support import approve_test_project
 from .triage_evidence import DISCARDED_REPORT
@@ -325,8 +324,7 @@ class TriageIntegrationTests(AnalysisIntegrationFixture, TestCase):
 
     def test_unsupported_subscription_usage_blocks_triage_reservation(self):
         item = self.discover()
-        self.login.token_budget = TokenBudget.objects.create(name="Fixture reserve")
-        self.login.save(update_fields=["token_budget"])
+        self.worker.usage_supported = False
         with Journal(self.root) as journal:
             controller, state = self.controller(journal)
             self.assertEqual(controller.cycle(state, controller.probe(state)), "wait")

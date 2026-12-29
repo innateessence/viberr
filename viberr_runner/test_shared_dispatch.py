@@ -17,7 +17,7 @@ from .recovery import ReconciliationRequired, RecoveryCoordinator
 from .shared_dispatch import ROUTE_STAGES
 from .test_gates import CONFIG, NOW
 from .test_recovery import Queue
-from .test_subscription_gates import BoundUsage
+from .test_subscription_gates import BoundUsage, staged_budget
 
 
 def profile(identity, backend, credential, *projects):
@@ -692,6 +692,16 @@ class SharedDispatchTests(TestCase):
 
     def test_drain_precedes_ordinary_for_the_same_task(self):
         self.allowance()
+        self.wire([candidate(71, 1, [1, 2], drain=[2])])
+        self.assertEqual(self.cycle(), "claimed")
+        self.assertEqual(self.queue.claims[0]["profile_id"], 2)
+        self.assertTrue(self.queue.claims[0]["drain"])
+
+    def test_five_hour_drain_has_the_same_priority_as_a_weekly_drain(self):
+        self.allowance(weekly=60, five_hour=11)
+        self.backup["accounts"][0]["token_budget"] = staged_budget(
+            five_hour_drains=([120, 10], [15, 0]),
+        )
         self.wire([candidate(71, 1, [1, 2], drain=[2])])
         self.assertEqual(self.cycle(), "claimed")
         self.assertEqual(self.queue.claims[0]["profile_id"], 2)

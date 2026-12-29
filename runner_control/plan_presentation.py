@@ -53,6 +53,7 @@ from viberr_runner.policy import PolicyError
 from viberr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
 from viberr_runner.reference_docs import frozen_instruction_texts
 from viberr_runner.review_contract import git_sha
+from viberr_runner.token_budgets import subscription_limits, valid_policy
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 
@@ -62,6 +63,7 @@ from .configuration import (
     validate_machine_profile,
 )
 from .models import Run, RunEvidence, RunnerIdentity, RunnerSettings
+from .task_routes import BUDGET_CONFLICT_WAIT
 from .services import (
     ISSUE_FILING_DISPATCH,
     ISSUE_FILING_RESULT,
@@ -105,7 +107,9 @@ GATE_BUDGET_FIELDS = {
     "five_hour_remaining_percent",
 }
 GATE_DRAIN_FIELDS = {"drain_at_hours", "drain_remaining_percent"}
-WEEKLY_ONLY_RESERVE_WAIT = "Weekly-only coverage requires a 0% 5-hour reserve."
+WEEKLY_ONLY_RESERVE_WAIT = (
+    "Weekly-only coverage requires a 0% 5-hour reserve and no 5-hour drains."
+)
 GATE_WAIT_REASONS = (
     (("release_disabled",), "Execution is disabled pending release qualification."),
     (("paused",), "Processing is paused."),
@@ -113,7 +117,7 @@ GATE_WAIT_REASONS = (
     (("capacity",), "Waiting for runner capacity."),
     (
         ("usage_conflict",),
-        "Choose a token budget in Connections to resolve the subscription’s policy conflict.",
+        BUDGET_CONFLICT_WAIT,
     ),
     (
         ("usage_unverified", "usage_disconnected"),
@@ -375,13 +379,15 @@ def _reports_account_blocker(reading, profile_accounts):
         return False
     if reading.get("status") in ("conflict", "disconnected", "unverified"):
         return True
-    # Usability readings without a budget can be informational.
     configured_budget = account.get("token_budget")
     reported_budget = reading.get("token_budget")
+    if valid_policy(configured_budget):
+        return configured_budget == reported_budget
     return (
         isinstance(configured_budget, dict)
         and isinstance(reported_budget, dict)
-        and configured_budget["id"] == reported_budget.get("id")
+        and configured_budget.get("id") is not None
+        and configured_budget.get("id") == reported_budget.get("id")
     )
 
 
@@ -1632,6 +1638,8 @@ def gate_budget_metadata(container):
     budget = container.get("token_budget")
     if not isinstance(budget, dict):
         return None
+    if valid_policy(budget):
+        return budget
     metadata = {
         key: budget[key]
         for key in GATE_BUDGET_FIELDS | GATE_DRAIN_FIELDS
@@ -1664,7 +1672,8 @@ def present_gate_payload(
         if runner_name is not None
         else {}
     )
-    payload = [runner_name, report, names, budgets]
+    profiles = gate_profile_labels(configuration) if runner_name is not None else {}
+    payload = [runner_name, report, names, budgets, profiles]
     if lock_credentials:
         safe, error = present_configuration_payload(configuration, payload, run=run)
     else:
@@ -1698,9 +1707,23 @@ def gate_account_key(reading):
     return reading.get("backend"), reading.get("credential_id")
 
 
+def gate_profile_labels(configuration):
+    return {
+        profile["revision"]: {
+            "id": profile["runner_configuration_id"],
+            "name": profile.get("profile_name")
+            or f"Code runner #{profile['runner_configuration_id']}",
+        }
+        for profile in configuration.get("profiles", [])
+    }
+
+
 def activity_usage_entries(report):
     cached = report.get("account_readings", [])
-    retained = {gate_account_key(entry["reading"]) for entry in cached}
+    retained = {
+        (gate_account_key(entry["reading"]), entry["configuration_revision"])
+        for entry in cached
+    }
     return [
         *cached,
         *(
@@ -1710,7 +1733,8 @@ def activity_usage_entries(report):
                 "configuration_revision": report["configuration_revision"],
             }
             for reading in report.get("readings", [])
-            if gate_account_key(reading) not in retained
+            if (gate_account_key(reading), report["configuration_revision"])
+            not in retained
         ),
     ]
 
@@ -1789,6 +1813,101 @@ def subscription_window_note(reading, now):
     return ""
 
 
+def latest_budget_observations(readings, now):
+    latest = {}
+    for reading in readings:
+        if not valid_policy(reading.get("token_budget")):
+            continue
+        for window in reading.get("windows", []):
+            observed = gate_timestamp(window.get("observed_at"))
+            reset = gate_timestamp(window.get("reset_at"))
+            if (
+                window.get("status") not in {"ready", "reserve"}
+                or observed is None
+                or observed > now
+                or reset is None
+                or usage_observation_expired(observed, now, reset)
+            ):
+                continue
+            key = (*gate_account_key(reading), window["window_id"])
+            if key not in latest or latest[key] < observed:
+                latest[key] = observed
+    return latest
+
+
+def budget_window_superseded(reading, window, latest):
+    newest = latest.get((*gate_account_key(reading), window["window_id"]))
+    observed = gate_timestamp(window.get("observed_at"))
+    return newest is not None and (observed is None or observed < newest)
+
+
+def budget_window_targets(reading, now, latest):
+    policy = reading.get("token_budget")
+    if not valid_policy(policy):
+        return []
+    windows = {window["window_id"]: window for window in reading.get("windows", [])}
+    targets = []
+    for key, label in (("weekly", "Weekly"), ("five_hour", "Five-hour")):
+        window = windows.get(key)
+        limit = reading.get("window_limits", {}).get(key)
+        if not window or not limit or window.get("status") not in {"ready", "reserve"}:
+            continue
+        observed = gate_timestamp(window.get("observed_at"))
+        reset = gate_timestamp(window.get("reset_at"))
+        next_change = gate_timestamp(limit.get("next_change_at"))
+        if (
+            observed is None
+            or observed > now
+            or reset is None
+            or next_change is None
+            or next_change <= now
+            or usage_observation_expired(observed, now, reset)
+            or budget_window_superseded(reading, window, latest)
+        ):
+            continue
+        suppressed_until = gate_timestamp(limit.get("suppressed_until"))
+        next_target = (
+            subscription_limits(policy, key, next_change, reset, suppressed_until)[
+                "target_percent"
+            ]
+            if next_change < reset
+            else policy[key]["reserve"] or 0
+        )
+        targets.append(
+            {
+                "window": key,
+                "label": label,
+                "remaining": window["remaining_percent"],
+                "target": limit["target_percent"],
+                "active": limit["drain_active"],
+                "blocked": window["status"] == "reserve",
+                "refill": suppressed_until is not None,
+                "next_change": next_change,
+                "next_target": next_target,
+                "reset": next_change == reset,
+            }
+        )
+    return targets
+
+
+def budget_status_note(reading, targets, now):
+    status = reading["status"]
+    if note := subscription_window_note(reading, now):
+        if status != "ready" or not targets:
+            return note
+    if status == "conflict":
+        return BUDGET_CONFLICT_WAIT
+    if status in {"unverified", "disconnected"}:
+        return "Verify the subscription in Connections before processing resumes."
+    if status in {"ready", "reserve"}:
+        if len(targets) < len(reading.get("window_limits", {})) or not targets:
+            return "Waiting for fresh usage readings."
+        return ""
+    if status == "stale":
+        return "Waiting for fresh usage readings."
+    return "Waiting for usable subscription readings."
+
+
 def activity_usage_fresh(reading, checked, now):
     windows = {window["window_id"]: window for window in reading["windows"]}
     required = (
@@ -1819,13 +1938,22 @@ def activity_usage_fresh(reading, checked, now):
     return start <= checked or now < start
 
 
-def activity_gate_readings(report, current_accounts, revisions, latest_checked, now):
+def activity_gate_readings(report, revisions, latest_checked, now):
     readings = []
     for entry in activity_usage_entries(report):
         reading = entry["reading"]
-        if not current_accounts.get(gate_account_key(reading), {}).get(
-            "drain_at_hours"
-        ):
+        revision = entry["configuration_revision"]
+        if valid_policy(reading.get("token_budget")):
+            if usage_entry_current(entry, revisions, latest_checked, now):
+                readings.append(
+                    {
+                        **reading,
+                        "activity_checked_at": gate_timestamp(entry.get("checked_at")),
+                        "budget_revision": revision,
+                    }
+                )
+            continue
+        if not (reading.get("token_budget") or {}).get("drain_at_hours"):
             continue
         checked = gate_timestamp(entry.get("checked_at"))
         if (
@@ -1879,11 +2007,6 @@ def present_gates(
             current["revision"],
             *(profile["revision"] for profile in current.get("profiles", [])),
         }
-        current_accounts = {
-            (account["backend"], account["credential_id"]): account.get("token_budget")
-            or {}
-            for account in current.get("accounts", [])
-        }
         raw_readings = entry.report.get("readings", [])
         safe.activity_readings = safe.report.get("readings", [])
         if for_activity and entry.report.get("schema_version") == 2:
@@ -1892,14 +2015,14 @@ def present_gates(
             matching = any(
                 row["configuration_revision"]
                 in revisions.get(gate_account_key(row["reading"]), ())
-                and current_accounts.get(gate_account_key(row["reading"]), {}).get(
-                    "drain_at_hours"
+                and (
+                    valid_policy(row["reading"].get("token_budget"))
+                    or (row["reading"].get("token_budget") or {}).get("drain_at_hours")
                 )
                 for row in usage_entries
             )
             safe.activity_readings = activity_gate_readings(
                 safe.report,
-                current_accounts,
                 revisions,
                 entry.checked_at,
                 now,
@@ -1913,8 +2036,11 @@ def present_gates(
                 if entry.report["configuration_revision"]
                 in revisions.get(gate_account_key(reading), ())
             ]
-        safe.weekly_drain_configured = any(
-            current_accounts.get(gate_account_key(reading), {}).get("drain_at_hours")
+        safe.budget_configured = any(
+            valid_policy(reading.get("token_budget"))
+            or (
+                reading.get("token_budget") or safe.report.get("token_budget") or {}
+            ).get("drain_at_hours")
             for reading in raw_readings
         )
         readings = (
@@ -1932,6 +2058,11 @@ def present_gates(
             )
             if not safe.stale and not safe.configuration_changed:
                 reading["window_note"] = subscription_window_note(reading, now)
+                if valid_policy(reading.get("token_budget")):
+                    revision = reading.get(
+                        "budget_revision", entry.report["configuration_revision"]
+                    )
+                    reading["budget_profile"] = data[4].get(revision)
             drain = reading.get("weekly_drain")
             if drain:
                 checked = reading.get("activity_checked_at", entry.checked_at)
@@ -1940,6 +2071,27 @@ def present_gates(
                 )
                 reading["weekly_drain_start"] = gate_timestamp(drain.get("starts_at"))
         result.append(safe)
+    eligible_readings = [
+        reading
+        for entry in result
+        if not entry.stale and not entry.configuration_changed
+        for reading in (
+            entry.activity_readings
+            if for_activity
+            else entry.report.get("readings", [])
+        )
+        if valid_policy(reading.get("token_budget"))
+    ]
+    latest = latest_budget_observations(eligible_readings, now)
+    for reading in eligible_readings:
+        reading["window_targets"] = budget_window_targets(reading, now, latest)
+        reading["budget_status_note"] = budget_status_note(
+            reading, reading["window_targets"], now
+        )
+        reading["budget_superseded"] = any(
+            budget_window_superseded(reading, window, latest)
+            for window in reading.get("windows", [])
+        )
     seen = set()
     for entry in sorted(
         result, key=lambda entry: entry.stale or entry.configuration_changed
@@ -1951,7 +2103,7 @@ def present_gates(
         )
         unique = []
         for reading in readings:
-            key = gate_account_key(reading)
+            key = (gate_account_key(reading), reading.get("budget_revision"))
             if key not in seen:
                 unique.append(reading)
                 seen.add(key)
