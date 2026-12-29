@@ -8,9 +8,6 @@ import venv
 from pip._vendor.packaging.requirements import Requirement
 
 
-DIRECTORY = Path("/work/.viberr-dependencies")
-
-
 def main() -> None:
     if os.environ.get("VIBERR_PHASE") != "setup" or os.environ.get(
         "VIBERR_BACKEND_SECRET_FILE"
@@ -30,19 +27,16 @@ def main() -> None:
             raise RuntimeError(
                 "This build recipe supports index requirements, without URLs, includes, or pip options."
             )
-    DIRECTORY.mkdir(mode=0o700)
-    temporary = Path("/work/.viberr-build-tmp")
-    temporary.mkdir(mode=0o700)
+    directory = Path(os.environ["VIBERR_DEPENDENCY_DIR"])
     os.environ.update(
-        TMPDIR=str(temporary),
         PIP_CONFIG_FILE="/dev/null",
         PIP_DISABLE_PIP_VERSION_CHECK="1",
     )
-    venv.EnvBuilder(with_pip=True, symlinks=False).create(DIRECTORY)
-    linked = DIRECTORY / "lib64"
+    venv.EnvBuilder(with_pip=True, symlinks=False).create(directory)
+    linked = directory / "lib64"
     if linked.is_symlink():
         linked.unlink()
-    executable = DIRECTORY / "bin/python"
+    executable = directory / "bin/python"
     command = [
         str(executable),
         "-I",
@@ -61,7 +55,7 @@ def main() -> None:
         check=True,
         capture_output=True,
     )
-    (DIRECTORY / "resolved.txt").write_bytes(result.stdout)
+    (directory / "resolved.txt").write_bytes(result.stdout)
     print("Candidate dependencies resolved inside the isolated setup task.", flush=True)
 
 

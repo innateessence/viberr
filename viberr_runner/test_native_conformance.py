@@ -440,7 +440,7 @@ class NativeRoleResultTests(unittest.TestCase):
     SDK_AVAILABLE, "Install the native-runtime extra for native executor tests"
 )
 class FactoryNativeAdapterTests(unittest.TestCase):
-    def prepare(self, provider="codex", role="reviewer-code", browser_capture=None):
+    def prepare(self, provider="codex", role="reviewer-code", **visual_inputs):
         self.executor = RecordedExecutor()
         delegate = NativeCLIAdapter(self.executor, provider)
         self.adapter = FactoryNativeAdapter(
@@ -466,7 +466,7 @@ class FactoryNativeAdapterTests(unittest.TestCase):
             "policy": default_execution_policy(),
             "deadline": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
             "credential": {"credential": reference, "material": material},
-            "browser_capture": browser_capture,
+            **visual_inputs,
         }
         return self.adapter.prepare(**request)
 
@@ -616,6 +616,28 @@ class FactoryNativeAdapterTests(unittest.TestCase):
         self.assertEqual(
             json.loads(self.executor.uploads["context"])["browser_capture"], capture
         )
+
+    def test_mixed_visual_review_manifest_binds_both_uploaded_captures(self):
+        from viberr_executor.contracts import visual_inputs_digest
+
+        browser = {"operation_id": str(uuid4()), "archive_digest": "d" * 64}
+        native = {"operation_id": str(uuid4()), "artifact_digest": "e" * 64}
+        inputs = {"browser_capture": browser, "native_capture": native}
+        expected = visual_inputs_digest(inputs)
+        session = self.prepare(
+            role="reviewer-ui",
+            expected_visual_inputs_digest=expected,
+            **inputs,
+        )
+        context = json.loads(self.executor.uploads["context"])
+        self.assertEqual(visual_inputs_digest(context), expected)
+        self.assertEqual(session.manifest["visual_inputs_digest"], expected)
+        with self.assertRaisesRegex(NativeSessionError, "required capture inputs"):
+            self.prepare(
+                role="reviewer-ux",
+                expected_visual_inputs_digest=expected,
+                browser_capture=browser,
+            )
 
 
 class PermissionAndExecutableTests(unittest.TestCase):

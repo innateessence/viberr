@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta, timezone
 import json
-import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -14,11 +13,12 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
-from .artifacts import extract, pack, snapshot, unpack
+from .artifacts import extract, pack, snapshot, source_tree
 from .contracts import (
     PhaseEvidenceRejected,
     Profile,
     Rejected,
+    VISUAL_REVIEW_PROFILES,
     canonical,
     digest,
     identifier,
@@ -41,40 +41,6 @@ ARGV = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.local_browser_task
 
 class BrowserEvidenceError(PhaseEvidenceRejected):
     pass
-
-
-def source_tree(content, object_length):
-    algorithm = "sha1" if object_length == 40 else "sha256"
-
-    def object_id(kind, body):
-        header = kind + b" " + str(len(body)).encode() + b"\0"
-        return hashlib.new(algorithm, header + body).digest()
-
-    root = {}
-    for name, (mode, data) in unpack(content).items():
-        directory = root
-        parts = name.split("/")
-        for part in parts[:-1]:
-            directory = directory.setdefault(part, {})
-        directory[parts[-1]] = (mode, data)
-
-    def tree_id(directory):
-        def order(entry):
-            name, value = entry
-            return (name + ("/" if isinstance(value, dict) else "")).encode()
-
-        entries = []
-        for name, value in sorted(directory.items(), key=order):
-            if isinstance(value, dict):
-                mode, identity = b"40000", tree_id(value)
-            else:
-                permissions, data = value
-                mode = b"100755" if permissions & 0o111 else b"100644"
-                identity = object_id(b"blob", data)
-            entries.append(mode + b" " + name.encode() + b"\0" + identity)
-        return object_id(b"tree", b"".join(entries))
-
-    return tree_id(root).hex()
 
 
 def read_report(path):
@@ -154,7 +120,6 @@ class LocalServices:
         self.root = root
         self.runtime = None
         self.active = ""
-        self.processes = []
         self.binding = None
         self.worker_binding = None
 
@@ -181,6 +146,13 @@ class LocalServices:
         if profile.profile_id != PROFILE_ID:
             reference = context["document"].get("browser_capture")
             if reference is not None:
+                if (
+                    profile.phase != "agent"
+                    or profile.profile_id not in VISUAL_REVIEW_PROFILES
+                ):
+                    raise Rejected(
+                        "Only registered visual reviewers may receive browser evidence."
+                    )
                 self._review_inputs(context, reference)
             return
         if self.active or service_processes():
@@ -277,9 +249,9 @@ class LocalServices:
             "VIBERR_BROWSER_APP_ROOT": str(directory),
         }
         try:
-            prepare = self._spawn("prepare", app_environment, directory)
+            prepare = self._spawn("prepare", app_environment, deadline)
             self._wait(prepare, deadline)
-            app = self._spawn("serve", app_environment, directory)
+            app = self._spawn("serve", app_environment, deadline)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             while time.time() < deadline and not runtime.cancel.is_set():
                 if app.poll() is not None:
@@ -301,12 +273,15 @@ class LocalServices:
             self.after_phase(operation_id, capture=False)
             raise
 
-    def _spawn(self, mode, environment, directory):
-        path = self._runtime().path(self.active) / f"app-{mode}-{uuid4().hex}.log"
+    def _spawn(self, mode, environment, deadline):
+        runtime = self._runtime()
+        operation_id = self.active
+        path = runtime.path(operation_id) / f"app-{mode}-{uuid4().hex}.log"
         descriptor = os.open(
             path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
         )
-        with os.fdopen(descriptor, "wb") as log:
+        with os.fdopen(descriptor, "wb") as log, runtime.lock:
+            runtime.wait_for_launch(runtime.record(operation_id), deadline)
             process = subprocess.Popen(
                 [
                     "/usr/local/bin/python",
@@ -321,8 +296,8 @@ class LocalServices:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        self.processes.append(process)
-        return process
+            runtime.auxiliary_processes.append(process)
+            return process
 
     def _wait(self, process, deadline):
         runtime = self._runtime()
@@ -341,7 +316,7 @@ class LocalServices:
         if operation_id != self.active:
             raise Rejected("Browser cleanup cannot stop a different operation.")
         runtime = self._runtime()
-        stop_services(self.processes)
+        stop_services(runtime.auxiliary_processes)
         try:
             if capture and not runtime.cancel.is_set():
                 self._preserve(operation_id)
@@ -351,7 +326,8 @@ class LocalServices:
             ) from error
         finally:
             shutil.rmtree(self.root / operation_id)
-            self.processes = []
+            with runtime.lock:
+                runtime.auxiliary_processes.clear()
             self.active = ""
             self.binding = self.worker_binding = None
 

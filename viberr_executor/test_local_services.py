@@ -1,11 +1,15 @@
 import copy
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import random
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import struct
 import zlib
@@ -23,6 +27,7 @@ from viberr_executor.local_services import (
     stop_services,
     source_tree,
 )
+from viberr_executor.slots import SlotRuntime
 from viberr_runner.browser_receipts import (
     VIEWPORTS,
     capture_worker_receipt,
@@ -298,26 +303,102 @@ class WorkerBrowserReceiptTests(unittest.TestCase):
             services._validate_window(operation, self.report)
 
 
-class LocalServiceTests(unittest.TestCase):
-    def test_candidate_log_symlink_cannot_overwrite_trusted_state(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            app, control = root / "app", root / "control"
-            app.mkdir()
-            control.mkdir()
-            sentinel = control / "sentinel"
-            sentinel.write_text("private control")
-            (app / "serve.log").symlink_to(sentinel)
-            services = LocalServices()
-            services.runtime = SimpleNamespace(path=lambda operation: control)
-            services.active = str(uuid4())
-            with patch("viberr_executor.local_services.subprocess.Popen"):
-                services._spawn("serve", {}, app)
-            self.assertEqual(sentinel.read_text(), "private control")
-            logs = list(control.glob("app-serve-*.log"))
-            self.assertEqual(len(logs), 1)
-            self.assertEqual(logs[0].stat().st_mode & 0o777, 0o600)
+class BrowserLaunchTests(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(temporary)
+        profile = browser_profile("sha256:" + "a" * 64, Limits(2, 4096, 128, 2048))
+        with (
+            patch("viberr_executor.slots.terminate_children"),
+            patch.object(SlotRuntime, "reset"),
+        ):
+            self.runtime = SlotRuntime(self.root / "worker", [profile])
+        # The helper shares the test runner's UID in nested validation.
+        self.runtime.task_uids = ()
+        self.addCleanup(self.runtime.close)
+        self.operation = str(uuid4())
+        self.runtime.path(self.operation).mkdir()
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=10)
+        self.deadline = deadline.timestamp()
+        self.runtime.save(
+            {
+                "operation_id": self.operation,
+                "worker_boot": self.runtime.boot,
+                "state": "launching",
+                "paused": False,
+                "manifest": {"deadline": deadline.isoformat()},
+            }
+        )
+        self.runtime.active = self.operation
+        self.services = LocalServices()
+        self.services.runtime, self.services.active = self.runtime, self.operation
 
+    def test_candidate_log_symlink_cannot_overwrite_trusted_state(self):
+        app = self.root / "app"
+        app.mkdir()
+        control = self.runtime.path(self.operation)
+        sentinel = control / "sentinel"
+        sentinel.write_text("private control")
+        (app / "serve.log").symlink_to(sentinel)
+        with patch("viberr_executor.local_services.subprocess.Popen"):
+            self.services._spawn("serve", {}, self.deadline)
+        self.assertEqual(sentinel.read_text(), "private control")
+        logs = list(control.glob("app-serve-*.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0].stat().st_mode & 0o777, 0o600)
+
+    def test_launching_pause_stops_a_browser_prepare_already_started(self):
+        popen = subprocess.Popen
+
+        def prepare(_command, **options):
+            return popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"], **options
+            )
+
+        with patch(
+            "viberr_executor.local_services.subprocess.Popen", side_effect=prepare
+        ):
+            process = self.services._spawn("prepare", {}, self.deadline)
+        self.addCleanup(process.wait, timeout=3)
+        self.addCleanup(process.kill)
+        self.assertIsNone(process.poll())
+        self.assertTrue(self.runtime.pause(self.operation)["paused"])
+        status = os.waitid(os.P_PID, process.pid, os.WSTOPPED | os.WNOWAIT | os.WNOHANG)
+        self.assertIsNotNone(status)
+        self.assertEqual(status.si_status, signal.SIGSTOP)
+        self.assertFalse(self.runtime.resume(self.operation)["paused"])
+
+    def test_launching_pause_holds_the_pending_serve_step_until_resume(self):
+        with patch("viberr_executor.local_services.subprocess.Popen"):
+            prepare = self.services._spawn("prepare", {}, self.deadline)
+            prepare.poll.return_value = prepare.returncode = 0
+            self.services._wait(prepare, self.deadline)
+
+        waiting = threading.Event()
+        wait_for_launch = self.runtime.wait_for_launch
+
+        def observe_wait(record, deadline):
+            waiting.set()
+            return wait_for_launch(record, deadline)
+
+        with (
+            patch.object(self.runtime, "wait_for_launch", side_effect=observe_wait),
+            patch("viberr_executor.local_services.subprocess.Popen") as launch,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            self.assertTrue(self.runtime.pause(self.operation)["paused"])
+            pending = pool.submit(self.services._spawn, "serve", {}, self.deadline)
+            try:
+                self.assertTrue(waiting.wait(2))
+                with self.runtime.lock:
+                    launch.assert_not_called()
+            finally:
+                self.assertFalse(self.runtime.resume(self.operation)["paused"])
+            pending.result(timeout=2)
+            launch.assert_called_once()
+
+
+class LocalServiceTests(unittest.TestCase):
     def test_source_tree_matches_the_git_empty_tree(self):
         self.assertEqual(
             source_tree(pack({}), 40), "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -367,7 +448,10 @@ class LocalServiceTests(unittest.TestCase):
             (root / operation).mkdir()
             services = LocalServices(root=root)
             services.runtime = SimpleNamespace(
-                home=root / "home", cancel=SimpleNamespace(is_set=lambda: False)
+                home=root / "home",
+                cancel=SimpleNamespace(is_set=lambda: False),
+                auxiliary_processes=[],
+                lock=threading.RLock(),
             )
             services.active = operation
             with self.assertRaises(BrowserEvidenceError):
@@ -414,7 +498,7 @@ class LocalServiceTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         services = LocalServices(root=Path(temporary.name))
-        services.runtime = object()
+        services.runtime = SimpleNamespace(auxiliary_processes=[])
         operation = str(uuid4())
         services.active = operation
         with patch(

@@ -11,6 +11,7 @@ class Lifecycle:
     ):
         self.client, self.journal = client, journal
         self.checkpoint, self.stop = checkpoint, stop or threading.Event()
+        self.intake_readiness_error = ""
         self.workspaces = workspace_manager or WorkspaceManager(
             journal.directory / "workspaces"
         )
@@ -49,6 +50,7 @@ class Lifecycle:
         try:
             engine = self.native_engine()
             engine.preflight.select_candidate_mode(engine.executor.capabilities())
+            self.intake_readiness_error = engine.preflight.intake_readiness_error
             return engine.preflight.manual_only
         except (ExecutorUnavailable, ImportError, OSError, ValueError):
             return None

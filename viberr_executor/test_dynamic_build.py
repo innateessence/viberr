@@ -1,0 +1,704 @@
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import errno
+import os
+from pathlib import Path
+import stat
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from viberr_runner.dynamic_build import DynamicBuild
+
+from .artifacts import extract, pack, snapshot
+from .automatic_evidence import inspect_output, report_for
+from .build_cache import BuildCache, cache_key
+from .build_downloads import SETUP_WAIT_REASONS
+from .build_plan import Package, parse_build_plan
+from .compact_profiles import profiles
+from .compact_worker import CompactHandler, CompactWorkerRuntime
+from .client import Client, ExecutorRejected
+from .contracts import Rejected, canonical, digest
+from .dynamic_build import (
+    SETUP_ARGV,
+    SETUP_PROFILE_ID,
+    VALIDATION_ARGV,
+    VALIDATION_PROFILE_ID,
+    BuildWaiting,
+    context_document,
+)
+from .server import Server
+from .slot_child import descriptor_limit
+from .slots import SlotRuntime
+from .test_build_outputs import (
+    SELECTION,
+    malformed_utf8_package,
+    package as output_package,
+)
+
+
+def package(name, content):
+    return Package(
+        name,
+        "1.0.0",
+        f"https://repo.maven.apache.org/maven2/demo/{name}.jar",
+        digest(content),
+        len(content),
+        "file",
+        f"lib/{name}.jar",
+        0,
+    )
+
+
+class BuildProfileLimitTests(unittest.TestCase):
+    def test_only_the_exact_offline_recipe_uses_the_larger_descriptor_limit(self):
+        self.assertEqual(descriptor_limit(VALIDATION_ARGV), 512)
+        self.assertEqual(descriptor_limit(SETUP_ARGV), 128)
+        self.assertEqual(descriptor_limit((*VALIDATION_ARGV, "another-argument")), 128)
+        self.assertEqual(descriptor_limit(("/usr/bin/false",)), 128)
+
+
+class BuildCacheTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.cache = BuildCache(self.root / "cache")
+        self.downloads = self.root / "downloads"
+        self.downloads.mkdir()
+        self.cancel = threading.Event()
+
+    def stage(self, packages, *, protected=()):
+        missing = {cache_key(value): value for value in packages}
+        self.cache.stage(
+            self.downloads, missing, set(missing) | set(protected), self.cancel
+        )
+
+    def populate(self, name, content):
+        value = package(name, content)
+        (self.downloads / value.sha256).write_bytes(content)
+        return value
+
+    def seed(self, packages, *, download=False):
+        directory = self.root / str(uuid4())
+        directory.mkdir()
+        missing, seeded = self.cache.seed(
+            directory, packages, self.cancel, download=download
+        )
+        return directory, missing, seeded
+
+    def test_verified_cache_is_private_and_each_seed_is_a_fresh_file(self):
+        value = self.populate("artifact", b"fixture")
+        self.stage([value])
+        self.cache.publish(str(uuid4()))
+        first, _, _ = self.seed([value])
+        second, missing, seeded = self.seed([value])
+        self.assertEqual(missing, {})
+        self.assertEqual(seeded, {value.sha256})
+        cached = next(self.cache.directory.glob(f"*/{cache_key(value)}"))
+        self.assertEqual(stat.S_IMODE(self.cache.directory.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(cached.stat().st_mode), 0o444)
+        self.assertEqual(
+            len(
+                {
+                    (first / value.sha256).stat().st_ino,
+                    (second / value.sha256).stat().st_ino,
+                    cached.stat().st_ino,
+                }
+            ),
+            3,
+        )
+        (first / value.sha256).unlink()
+        self.assertEqual((second / value.sha256).read_bytes(), b"fixture")
+
+    def test_corrupt_and_linked_cache_entries_are_not_warm_hits(self):
+        value = self.populate("artifact", b"fixture")
+        for kind in ("same-size corruption", "symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                self.stage([value])
+                self.cache.publish(str(uuid4()))
+                cached = next(self.cache.directory.glob(f"*/{cache_key(value)}"))
+                if kind == "same-size corruption":
+                    cached.chmod(0o644)
+                    cached.write_bytes(b"badblob")
+                    cached.chmod(0o444)
+                else:
+                    cached.unlink()
+                    if kind == "symlink":
+                        cached.symlink_to(self.downloads / value.sha256)
+                    else:
+                        os.link(self.downloads / value.sha256, cached)
+                with self.assertRaisesRegex(BuildWaiting, "missing or corrupt"):
+                    self.seed([value])
+                self.assertFalse(cached.exists())
+
+    def test_bad_blob_discards_other_staged_downloads(self):
+        valid = self.populate("valid", b"valid")
+        invalid = self.populate("invalid", b"expect")
+        (self.downloads / invalid.sha256).write_bytes(b"actual")
+        with self.assertRaisesRegex(BuildWaiting, "size and digest"):
+            self.stage([valid, invalid])
+        self.assertEqual(list(self.cache.directory.iterdir()), [])
+
+    def test_capacity_reclaims_old_blobs_and_never_evicts_current_inputs(self):
+        old = self.populate("old", b"old")
+        keep = self.populate("keep", b"keep")
+        new = self.populate("new", b"new")
+        for value in (old, keep):
+            self.stage([value])
+            self.cache.publish(str(uuid4()))
+        with patch("viberr_executor.build_cache.MAX_CACHE_FILES", 2):
+            self.stage([new], protected={cache_key(keep)})
+            self.cache.publish(str(uuid4()))
+            with self.assertRaisesRegex(BuildWaiting, "cache limit"):
+                self.stage([old], protected={cache_key(keep), cache_key(new)})
+        self.seed([keep, new])
+        _, missing, _ = self.seed([old], download=True)
+        self.assertEqual(set(missing), {cache_key(old)})
+
+    def test_stop_disk_failure_and_restart_remove_pending_downloads(self):
+        value = self.populate("artifact", b"fixture")
+        self.cancel.set()
+        with self.assertRaisesRegex(BuildWaiting, "stopped or expired"):
+            self.stage([value])
+        self.assertFalse(self.cache.pending.exists())
+        self.cancel.clear()
+        with (
+            patch(
+                "viberr_executor.build_cache.verified_copy",
+                side_effect=OSError(errno.ENOSPC, "full"),
+            ),
+            self.assertRaisesRegex(BuildWaiting, "could not store"),
+        ):
+            self.stage([value])
+        self.assertFalse(self.cache.pending.exists())
+        self.stage([value])
+        BuildCache(self.cache.directory)
+        self.assertEqual(list(self.cache.directory.iterdir()), [])
+
+
+class DynamicBuildContractTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.installed, _ = profiles("sha256:" + "a" * 64, "b" * 64)
+        self.runtime = self.open_runtime()
+        self.addCleanup(lambda: self.runtime.close())
+        self.server = server = Server(("127.0.0.1", 0), CompactHandler)
+        server.runtime, server.token = self.runtime, "fixture-control-token-" + "1" * 40
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = Client(f"http://127.0.0.1:{server.server_port}", server.token)
+        self.build = DynamicBuild(client)
+        self.run_id = str(uuid4())
+        self.source = pack({"fixture.lock": (0o644, b"pinned")})
+        self.plan = {
+            "schema_version": 1,
+            "locks": [{"path": "fixture.lock", "sha256": digest(b"pinned")}],
+            "packages": [
+                {
+                    key: value
+                    for key, value in vars(package("artifact", b"fixture")).items()
+                    if key != "sha512"
+                }
+            ],
+            "checks": [{"cwd": ".", "argv": ["./check"]}],
+        }
+        self.deadline = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+
+    def open_runtime(self):
+        with (
+            patch("viberr_executor.slots.terminate_children"),
+            patch.object(SlotRuntime, "reset"),
+        ):
+            runtime = CompactWorkerRuntime(self.root, self.installed)
+        self.enterContext(
+            patch.object(runtime, "boundary", return_value={"fixture": "dynamic-build"})
+        )
+        get_capabilities = runtime.capabilities
+        self.enterContext(
+            patch.object(
+                runtime,
+                "capabilities",
+                side_effect=lambda: {**get_capabilities(), "qualified": True},
+            )
+        )
+        return runtime
+
+    def reboot(self):
+        self.runtime.close()
+        self.server.runtime = self.runtime = self.open_runtime()
+
+    def setup(self, source=None, plan=None):
+        operation_id = str(uuid4())
+        self.build.prepare_setup(
+            self.run_id,
+            source or self.source,
+            plan or self.plan,
+            operation_id=operation_id,
+            deadline=self.deadline,
+        )
+        return operation_id
+
+    def validation(self, setup_operation_id, *, source=None, plan=None, run_id=None):
+        return self.build.prepare_validation(
+            run_id or self.run_id,
+            source or self.source,
+            plan or self.plan,
+            setup_operation_id=setup_operation_id,
+            operation_id=str(uuid4()),
+            deadline=self.deadline,
+        )
+
+    def setup_result(self, operation_id):
+        record = self.runtime.record(operation_id)
+        return {
+            "operation_id": operation_id,
+            "run_id": record["manifest"]["run_id"],
+            "execution_identity": record["execution_identity"],
+            "exit_code": 0,
+            "terminated": True,
+            "timed_out": False,
+            "canceled": False,
+            "dynamic_build": {
+                "plan_digest": record["build_plan_digest"],
+                "downloaded_bytes": len(b"fixture"),
+            },
+        }
+
+    def seal_setup(self, operation_id, result=None):
+        record = self.runtime.record(operation_id)
+        record.update(
+            state="exited",
+            descendants_terminated=True,
+            result=result if result is not None else self.setup_result(operation_id),
+        )
+        self.runtime.seal(record)
+
+    def stage_generation(self):
+        value = Package(**self.plan["packages"][0])
+        downloads = self.root / "downloads"
+        downloads.mkdir(exist_ok=True)
+        (downloads / value.sha256).write_bytes(b"fixture")
+        key = cache_key(value)
+        self.runtime.build_cache.stage(
+            downloads, {key: value}, {key}, threading.Event()
+        )
+        return value
+
+    def automatic_plan(self):
+        plan = deepcopy(self.plan)
+        plan["schema_version"] = 2
+        plan["checks"][0].update(
+            argv=["${TOOLS}/bin/test-runner"],
+            evidence=[{"kind": "junit", "path": "scratch/tests.xml"}],
+        )
+        return plan
+
+    def test_build_output_policy_is_separate_from_the_plan_and_setup(self):
+        binding = self.runtime.execution_identity()["binding_digest"]
+        setup = str(uuid4())
+        plan = self.automatic_plan()
+        self.assertNotIn(
+            "build_outputs", context_document(plan, binding, setup, build_outputs=[])
+        )
+        for raw, operation, selected in (
+            (plan, None, [SELECTION]),
+            (self.plan, setup, [SELECTION]),
+            (plan, setup, ["scratch/.hidden.zip"]),
+        ):
+            with self.assertRaises(Rejected):
+                context_document(raw, binding, operation, build_outputs=selected)
+
+    def test_worker_transfers_only_sealed_selected_package_until_source_purge(self):
+        selected = "scratch/release.jar"
+        unavailable = "scratch/unavailable.zip"
+        unselected = "scratch/unselected.zip"
+        plan = self.automatic_plan()
+        plan["checks"][0]["evidence"].extend(
+            {"kind": "file", "path": path, "prefix": "504b0304"}
+            for path in (selected, unavailable, unselected)
+        )
+        setup = self.setup(plan=plan)
+        self.seal_setup(setup)
+        identity = self.runtime.execution_identity()
+        context = context_document(
+            plan,
+            identity["binding_digest"],
+            setup,
+            build_outputs=[unavailable, selected],
+        )
+        client = self.build.client
+        context_digest = client.upload("context", canonical(context))["handle"]
+        profile = self.runtime.profiles[VALIDATION_PROFILE_ID]
+        operation = str(uuid4())
+        client.prepare(
+            {
+                "schema_version": 1,
+                "run_id": self.run_id,
+                "operation_id": operation,
+                "profile_id": profile.profile_id,
+                "profile_digest": profile.digest,
+                "source_digest": digest(self.source),
+                "context_digest": context_digest,
+                "phase": profile.phase,
+                "deadline": self.deadline,
+                "limits": profile.data()["limits"],
+                "network_hosts": [],
+            }
+        )
+        record = self.runtime.record(operation)
+        validation = self.root / "validation"
+        self.runtime.scratch = self.root
+        (validation / "scratch").mkdir(parents=True)
+        payload = output_package(
+            {
+                "META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\n",
+                "payload.txt": b"release",
+            }
+        )
+        files = {
+            selected: payload,
+            unavailable: malformed_utf8_package(),
+            unselected: payload,
+            "scratch/tests.xml": b'<testsuite><testcase name="fixture"/></testsuite>',
+        }
+        for name, content in files.items():
+            (validation / name).write_bytes(content)
+        parsed = parse_build_plan(plan)
+        report = report_for(parsed, digest(self.source), record["build_plan_digest"])
+        report["checks"].append(
+            {
+                **plan["checks"][0],
+                "state": "passed",
+                "exit_code": 0,
+                "evidence": [
+                    inspect_output(validation, item)
+                    for item in parsed.checks[0].evidence
+                ],
+            }
+        )
+        result = {
+            "operation_id": operation,
+            "run_id": self.run_id,
+            "execution_identity": identity,
+            "exit_code": 0,
+            "terminated": True,
+            "timed_out": False,
+            "canceled": False,
+            "log_truncated": False,
+            "automatic_checks": report,
+            "artifact": {
+                "source_digest": digest(self.source),
+                "result_digest": digest(self.source),
+                "manifest": {},
+            },
+        }
+        self.runtime.complete_phase(operation, profile, record, result)
+        with self.assertRaises(ExecutorRejected) as error:
+            client.build_output_chunk(operation, self.run_id, selected, 0, 10)
+        self.assertEqual(error.exception.http_status, 404)
+        (validation / selected).unlink()
+        self.runtime.finalize_phase(operation, record, result)
+        record.update(state="exited", descendants_terminated=True, result=result)
+        self.runtime.seal(record)
+        self.assertEqual(client.status(operation)["result"]["automatic_checks"], report)
+        self.assertEqual(result["exit_code"], 0)
+        for run, path in (
+            (self.run_id, unavailable),
+            (self.run_id, unselected),
+            (str(uuid4()), selected),
+        ):
+            with self.subTest(path=path), self.assertRaises(ExecutorRejected) as error:
+                client.build_output_chunk(operation, run, path, 0, 10)
+            self.assertEqual(error.exception.http_status, 404)
+        wrong_token = Client(client.url, "x" * 48)
+        with self.assertRaises(ExecutorRejected) as error:
+            wrong_token.build_output_chunk(operation, self.run_id, selected, 0, 10)
+        self.assertEqual(error.exception.http_status, 401)
+        reply = client.build_output_chunk(operation, self.run_id, selected, 10, 25)
+        self.assertEqual(reply["content"], payload[10:35])
+        self.assertEqual(reply["size"], len(payload))
+        self.assertEqual(reply["next_offset"], 35)
+        self.assertEqual(reply["sha256"], digest(payload))
+        self.assertEqual(reply["execution_identity"], identity)
+        self.assertEqual(
+            len(list(self.runtime.build_output_store.directory.glob("*/*"))), 1
+        )
+        client.purge(operation, run_id=self.run_id, resources=("source",))
+        with self.assertRaises(ExecutorRejected) as error:
+            client.build_output_chunk(operation, self.run_id, selected, 0, 10)
+        self.assertEqual(error.exception.http_status, 410)
+        self.assertFalse(
+            self.runtime.build_output_store.operation_path(
+                self.run_id, operation
+            ).exists()
+        )
+
+    def test_setup_checks_locks_and_exposes_only_derived_hosts(self):
+        source = pack({"fixture.lock": (0o644, b"changed")})
+        with self.assertRaises(ExecutorRejected) as error:
+            self.setup(source=source)
+        self.assertEqual(error.exception.http_status, 400)
+        bad = deepcopy(self.plan)
+        bad["packages"][0]["url"] = "https://example.org/artifact"
+        with self.assertRaisesRegex(ValueError, "outside the approved"):
+            self.setup(plan=bad)
+        operation_id = self.setup()
+        self.assertEqual(
+            self.runtime.connection_binding(operation_id)["build_setup"]["hosts"],
+            ["repo.maven.apache.org"],
+        )
+
+    def test_missing_runner_mediation_is_a_recoverable_build_wait(self):
+        setup = self.runtime.profiles[SETUP_PROFILE_ID]
+        with self.assertRaisesRegex(BuildWaiting, "mediation is unavailable"):
+            self.runtime.network(setup)
+
+    def test_automatic_download_reasons_require_the_fixed_version_two_setup(self):
+        setup = self.runtime.profiles[SETUP_PROFILE_ID]
+        offline = next(
+            profile for profile in self.installed if profile.argv == VALIDATION_ARGV
+        )
+        for code, reason in SETUP_WAIT_REASONS.items():
+            with self.subTest(code=code):
+                result = {"exit_code": code}
+                automatic = {"build_plan_version": 2}
+                with self.assertRaises(BuildWaiting) as error:
+                    self.runtime.complete_phase("", setup, automatic, result)
+                self.assertEqual(str(error.exception), reason)
+                self.runtime.complete_phase("", setup, {}, result)
+                self.runtime.complete_phase("", offline, automatic, result)
+
+    def test_offline_validation_binds_successful_setup_run_source_plan_and_boot(self):
+        setup_operation_id = self.setup()
+        with self.assertRaises(ExecutorRejected) as error:
+            self.validation(setup_operation_id)
+        self.assertEqual(error.exception.http_status, 409)
+        self.seal_setup(setup_operation_id)
+        self.assertEqual(self.validation(setup_operation_id)["state"], "not-started")
+        changed = deepcopy(self.plan)
+        changed["checks"][0]["argv"] = ["./different-check"]
+        other = pack({"fixture.lock": (0o644, b"pinned"), "main": (0o644, b"changed")})
+        for change in ({"plan": changed}, {"source": other}, {"run_id": str(uuid4())}):
+            with (
+                self.subTest(changed=tuple(change)),
+                self.assertRaises(ExecutorRejected) as error,
+            ):
+                self.validation(setup_operation_id, **change)
+            self.assertEqual(error.exception.http_status, 409)
+        self.runtime.boot = str(uuid4())
+        with self.assertRaises(ExecutorRejected) as error:
+            self.validation(setup_operation_id)
+        self.assertEqual(error.exception.http_status, 409)
+
+    def test_automatic_validation_can_be_prepared_but_start_requires_sealed_setup(self):
+        plan = self.automatic_plan()
+        setup = self.setup(plan=plan)
+        changed = deepcopy(plan)
+        changed["checks"][0]["evidence"][0]["path"] = "scratch/different.xml"
+        for mismatch in ({"plan": changed}, {"run_id": str(uuid4())}):
+            with self.assertRaises(ExecutorRejected) as error:
+                self.validation(setup, **({"plan": plan} | mismatch))
+            self.assertEqual(error.exception.http_status, 409)
+        pending = self.validation(setup, plan=plan)
+        operation = pending["operation_id"]
+        self.assertEqual(pending["state"], "not-started")
+        with self.assertRaises(ExecutorRejected) as error:
+            self.build.client.start(operation)
+        self.assertEqual(error.exception.http_status, 409)
+        self.seal_setup(setup, {**self.setup_result(setup), "exit_code": 1})
+        with self.assertRaises(ExecutorRejected) as error:
+            self.build.client.start(operation)
+        self.assertEqual(error.exception.http_status, 409)
+        stopped = self.build.client.stop(operation)
+        self.assertEqual(stopped["state"], "exited")
+        self.assertTrue(stopped["result"]["canceled"])
+        self.assertFalse(self.runtime.record(operation)["task_launch_intent"])
+
+    def test_automatic_validation_does_not_read_report_from_command_logs(self):
+        plan = self.automatic_plan()
+        setup = self.setup(plan=plan)
+        self.seal_setup(setup)
+        operation = self.validation(setup, plan=plan)["operation_id"]
+        record = self.runtime.record(operation)
+        profile = self.runtime.profile_for(record["manifest"])
+        (self.runtime.path(operation) / "logs.bin").write_text('{"state":"passed"}')
+        result = {"exit_code": 0}
+        with self.assertRaises(FileNotFoundError):
+            self.runtime.observe_phase(operation, profile, record, result)
+        self.assertNotIn("automatic_checks", result)
+
+    def test_automatic_validation_expires_during_source_export(self):
+        plan = self.automatic_plan()
+        setup = self.setup(plan=plan)
+        self.seal_setup(setup)
+        operation = self.validation(setup, plan=plan)["operation_id"]
+        record = self.runtime.record(operation)
+        profile = self.runtime.profile_for(record["manifest"])
+        self.runtime.work = self.root / "work"
+        self.runtime.scratch = self.root / "scratch"
+        extract(self.source, self.runtime.work)
+        extract(self.source, self.runtime.scratch / "validation" / "source")
+        parsed = parse_build_plan(plan)
+        evidence = parsed.checks[0].evidence[0]
+        output = self.root / evidence.path
+        output.write_text('<testsuite><testcase name="fixture"/></testsuite>')
+        report = report_for(parsed, digest(self.source), record["build_plan_digest"])
+        report["checks"].append(
+            {
+                **plan["checks"][0],
+                "state": "passed",
+                "exit_code": 0,
+                "evidence": [inspect_output(self.root, evidence)],
+            }
+        )
+        path = self.runtime.path(operation)
+        (path / "automatic-checks.json").write_bytes(canonical(report))
+        deadline = datetime.fromisoformat(self.deadline).timestamp()
+        clock = Mock(return_value=deadline - 1)
+
+        def export(directory, *, exclude_git):
+            clock.return_value = deadline
+            return snapshot(directory, exclude_git=exclude_git)
+
+        with (
+            tempfile.TemporaryFile() as stdout,
+            patch("viberr_executor.slots.subprocess.Popen") as launch,
+            patch("viberr_executor.slots.terminate_children"),
+            patch(
+                "viberr_executor.slots.snapshot", side_effect=export
+            ) as export_source,
+            patch("viberr_executor.slots.time.time", clock),
+            patch.object(
+                self.runtime, "complete_phase", wraps=self.runtime.complete_phase
+            ) as complete,
+            patch.object(self.runtime, "reset"),
+        ):
+            launch.return_value = Mock(stdout=stdout)
+            launch.return_value.wait.return_value = 0
+            self.runtime.run(operation, profile, environment={})
+
+        export_source.assert_called_once_with(self.runtime.work, exclude_git=False)
+        complete.assert_called_once()
+        observed = self.runtime.status(operation)
+        self.assertEqual(observed["state"], "exited")
+        result = observed["result"]
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["ended_at"], deadline)
+        self.assertTrue(result["timed_out"])
+        self.assertTrue(result["terminated"])
+        self.assertFalse(result["canceled"])
+        self.assertNotIn("automatic_checks", result)
+        self.assertNotIn("artifact", result)
+        self.assertFalse((path / "source.tar").exists())
+        self.assertFalse((path / "automatic-checks.json").exists())
+
+    def test_late_stop_discards_a_complete_pending_cache_generation(self):
+        operation_id = self.setup()
+        record = self.runtime.record(operation_id)
+        cache = self.runtime.build_cache
+        cache.pending.mkdir(mode=0o700)
+        (cache.pending / "complete").write_bytes(b"verified fixture")
+        result = {
+            "exit_code": 0,
+            "terminated": True,
+            "timed_out": False,
+            "canceled": True,
+            "dynamic_build": {"plan_digest": record["build_plan_digest"]},
+        }
+        self.runtime.finalize_phase(operation_id, record, result)
+        self.assertNotIn("dynamic_build", result)
+        self.assertEqual(list(cache.directory.iterdir()), [])
+
+    def test_reboot_discards_a_generation_published_before_setup_receipt_was_sealed(
+        self,
+    ):
+        operation_id = self.setup()
+        record = self.runtime.record(operation_id)
+        record["state"] = "running"
+        self.runtime.save(record)
+        value = self.stage_generation()
+        self.runtime.build_cache.publish(operation_id)
+        generation = self.runtime.build_cache.directory / operation_id
+        self.assertTrue((generation / cache_key(value)).is_file())
+        self.reboot()
+        self.assertTrue(
+            self.build.client.status(operation_id)["result"]["worker_restart"]
+        )
+        self.assertFalse(generation.exists())
+
+    def test_prior_boot_keeps_generations_from_successful_and_compacted_setups(self):
+        complete = self.setup()
+        compacted = self.setup()
+        for operation_id in (complete, compacted):
+            record = self.runtime.record(operation_id)
+            self.stage_generation()
+            result = self.setup_result(operation_id)
+            self.runtime.finalize_phase(operation_id, record, result)
+            self.seal_setup(operation_id, result)
+        self.build.client.purge(compacted, run_id=self.run_id)
+        self.reboot()
+        for operation_id in (complete, compacted):
+            self.assertTrue(
+                (self.runtime.build_cache.directory / operation_id).is_dir()
+            )
+            with self.assertRaises(ExecutorRejected) as error:
+                self.validation(operation_id)
+            self.assertEqual(error.exception.http_status, 409)
+        marker = self.build.client.status(compacted)["result"]["dynamic_build"]
+        self.assertEqual(set(marker), {"plan_digest"})
+
+    def test_cache_publish_enospc_cannot_seed_validation_or_survive_retention(self):
+        operation_id = self.setup()
+        record = self.runtime.record(operation_id)
+        self.stage_generation()
+        result = self.setup_result(operation_id)
+        with patch.object(
+            self.runtime.build_cache,
+            "publish",
+            side_effect=OSError(errno.ENOSPC, "full"),
+        ):
+            self.runtime.finalize_phase(operation_id, record, result)
+        self.seal_setup(operation_id, result)
+        observed = self.build.client.status(operation_id)["result"]
+        self.assertIn("could not publish", observed["wait_reason"])
+        self.assertNotIn("dynamic_build", observed)
+        self.assertEqual(list(self.runtime.build_cache.directory.iterdir()), [])
+        with self.assertRaises(ExecutorRejected) as error:
+            self.validation(operation_id)
+        self.assertEqual(error.exception.http_status, 409)
+        self.build.client.purge(operation_id, run_id=self.run_id)
+        self.stage_generation()
+        self.runtime.build_cache.publish(operation_id)
+        self.reboot()
+        self.assertFalse((self.runtime.build_cache.directory / operation_id).exists())
+
+    def test_terminal_receipt_write_failure_fences_the_original_slot(self):
+        operation_id = self.setup()
+        record = self.runtime.record(operation_id)
+        record["state"] = "launching"
+        self.runtime.save(record)
+        self.runtime.active = operation_id
+        with (
+            patch("viberr_executor.slots.terminate_children"),
+            patch.object(
+                self.runtime,
+                "prepare_phase",
+                side_effect=BuildWaiting("test preparation"),
+            ),
+            patch.object(self.runtime, "reset"),
+            patch.object(
+                self.runtime, "seal", side_effect=OSError(errno.ENOSPC, "full")
+            ),
+            self.assertRaises(OSError),
+        ):
+            self.runtime.run(operation_id, self.runtime.profiles[SETUP_PROFILE_ID])
+        self.assertEqual(self.runtime.active, operation_id)
+        self.assertIn("receipt could not be sealed", self.runtime.fenced)
+        self.assertEqual(self.build.client.status(operation_id)["state"], "running")

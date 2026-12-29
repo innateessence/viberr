@@ -18,6 +18,7 @@ from work_queue.services import (
     import_issue,
     requeue_items,
 )
+from work_queue.test_fixtures import assess_issue
 from work_queue.test_selection import selected_project, source_issue
 
 from .auth import token_digest
@@ -228,7 +229,7 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         monitored = selected_project()
         self.approve(monitored)
         import_issue(project=monitored, **source_issue(labels=["viberr:priority-high"]))
-        queued_issue = QueueItem.objects.get(project=monitored)
+        queued_issue = assess_issue(QueueItem.objects.get(project=monitored))
         unavailable = enqueue_item(
             project=unsupported, title="No recipe", priority="high"
         )
@@ -272,6 +273,7 @@ class ClaimOrderTests(ClaimOrderMixin, TestCase):
         import_issue(
             project=monitored, **source_issue(2, labels=high, body="Depends on: #123")
         )
+        assess_issue(QueueItem.objects.get(project=monitored, issue_number=2))
         import_issue(project=paused, **source_issue(3, labels=high))
         eligible = enqueue_item(project=self.project, title="Unblocked", priority="low")
 

@@ -1,6 +1,8 @@
 {% with budget=reading.token_budget %}
 {% if budget.drain_at_hours and not evidence.stale and not evidence.configuration_changed %}
-  {% if reading.weekly_drain.suppressed_until %}
+  {% if reading.weekly_drain_stale %}
+    <p class="field-hint">Waiting for fresh usage readings.</p>
+  {% elif reading.weekly_drain.suppressed_until %}
     <p class="field-hint">Weekly allowance increased{% for window in reading.windows %}{% if window.window_id == "weekly" %} · {{ window.remaining_percent }}% weekly remaining{% if window.status == "reserve" %} · Weekly reserve reached{% else %} · Usual {{ budget.weekly_remaining_percent }}% weekly reserve applies{% endif %}{% endif %}{% endfor %}
       {% for window in reading.windows %}{% if window.window_id == "five_hour" and window.status == "reserve" %} · 5-hour reserve reached{% endif %}{% endfor %}
     </p>
@@ -13,7 +15,7 @@
         {% endif %}
       {% endfor %}
     </p>
-  {% else %}
+  {% elif reading.weekly_drain_start or not reading.window_note %}
     <p class="field-hint">{% if reading.weekly_drain_start %}Drain starts {{ reading.weekly_drain_start|date:"M j, H:i T" }}{% else %}Waiting for reset readings{% endif %}</p>
   {% endif %}
 {% endif %}

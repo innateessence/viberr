@@ -5,7 +5,7 @@ from django.views.decorators.http import require_POST
 
 from viberr_app.workspace_navigation import return_link
 
-from .services import RunConflict, RunNotFound
+from .services import RunConflict, RunNotFound, is_triage_run
 
 
 def attempt_redirect(request, run_id):
@@ -44,6 +44,12 @@ def retry(request, run_id):
     from .models import Run
 
     run = get_object_or_404(Run, pk=run_id)
+    if is_triage_run(run):
+        return HttpResponse(
+            "Issue assessments cannot be retried from History.",
+            status=409,
+            content_type="text/plain",
+        )
     if run.item_id and (run.item.deleted_at or run.item.project.deleted_at):
         return HttpResponse(
             "This work item or project was deleted and cannot be retried.",

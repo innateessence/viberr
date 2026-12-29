@@ -29,6 +29,7 @@ services:
       VIBERR_POSTGRES_PASSWORD: "${VIBERR_POSTGRES_PASSWORD-}"
       VIBERR_API_TOKEN: "${VIBERR_API_TOKEN-}"
       VIBERR_CREDENTIAL_KEY: "${VIBERR_CREDENTIAL_KEY-}"
+      VIBERR_TRIAL_SCOPE: "${VIBERR_TRIAL_SCOPE-}"
       DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY-}"
       VIBERR_POSTGRES_HOST: postgres
       VIBERR_POSTGRES_PORT: "5432"
@@ -57,7 +58,7 @@ services:
 
   postgres:
     <<: *security
-    image: postgres:17@sha256:31ba9c94a03ada9988f2bb493a22a75eef3a185884533e5cdbcd498ea835b08f
+    image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
     cap_add: [CHOWN, FOWNER, DAC_OVERRIDE, SETUID, SETGID]
     mem_limit: 1024m
     memswap_limit: 1024m
@@ -133,7 +134,7 @@ services:
     memswap_limit: "${VIBERR_WORKER_MEMORY_LIMIT-8g}"
     cpus: 2
     tmpfs:
-      - "/work:rw,nosuid,nodev,exec,size=2048m,uid=1000,gid=1000,mode=0700"
+      - "/workspace:rw,nosuid,nodev,exec,size=2048m,mode=0711"
       - "/home/task:rw,nosuid,nodev,exec,size=32m,uid=1000,gid=1000,mode=0700"
       - "/tmp:rw,nosuid,nodev,exec,size=128m,mode=1777"
       - "/input:rw,nosuid,nodev,noexec,size=40m,mode=0711"

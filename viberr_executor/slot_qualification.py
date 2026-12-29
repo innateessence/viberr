@@ -11,6 +11,42 @@ from .contracts import Conflict, Manifest, Rejected, canonical, digest
 from .runtime import durable
 
 ARGV = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.slot_probe")
+BUILD_SCRIPT = b"""#!/usr/local/bin/python3.12
+from pathlib import Path
+from zipfile import ZipFile
+
+assert Path.cwd() != Path('/work').resolve()
+assert Path('package.lock').read_text() == 'locked\\n'
+assert Path('check.sh').stat().st_mode & 0o100
+command = Path('node_modules/.bin/build')
+command.parent.mkdir(parents=True)
+command.symlink_to('../../build-fixture')
+apk = Path('build/outputs/apk/debug/fixture-debug.apk')
+apk.parent.mkdir(parents=True)
+with ZipFile(apk, 'w') as archive:
+    archive.writestr('AndroidManifest.xml', '<manifest package="org.viberr.fixture"/>')
+    with archive.open('assets/content.bin', 'w') as output:
+        block = bytes(1024 * 1024)
+        for _ in range(34):
+            output.write(block)
+"""
+BUILD_TEST = b"""import subprocess
+import unittest
+from pathlib import Path
+from zipfile import ZipFile
+
+
+class TestBuild(unittest.TestCase):
+    def test_relative_outputs(self):
+        subprocess.run(['./check.sh'], check=True)
+        self.assertTrue(Path('node_modules/.bin/build').is_symlink())
+        apk = Path('build/outputs/apk/debug/fixture-debug.apk')
+        self.assertGreater(apk.stat().st_size, 32 * 1024 * 1024)
+        with ZipFile(apk) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertIn('AndroidManifest.xml', archive.namelist())
+        print('Disposable build produced package links and a >32 MiB APK fixture.', flush=True)
+"""
 
 
 def wait(runtime, operation, *, terminal=True, seconds=45):
@@ -33,10 +69,24 @@ def prepare(runtime, case, *, seconds=30):
         argv=ARGV,
         backend_secret_env="",
     )
+    if case == "validation-change":
+        profile = replace(
+            profile, phase="validation", network_hosts=(), database_image=""
+        )
     operation = str(uuid4())
     runtime.probe_operation, runtime.probe_profile = operation, profile
     runtime.qualifying = True
-    source = pack({"payload.txt": (0o644, b"fresh candidate\n")})
+    files = {"payload.txt": (0o644, b"fresh candidate\n")}
+    if case == "source-build":
+        files.update(
+            {
+                ".gitignore": (0o644, b"build/\nnode_modules/\n"),
+                "build-fixture": (0o755, BUILD_SCRIPT),
+                "obsolete.txt": (0o644, b"removed by fixture\n"),
+                "tests/test_build.py": (0o644, BUILD_TEST),
+            }
+        )
+    source = pack(files)
     context = canonical({"case": case})
     for kind, content in (("source", source), ("context", context)):
         runtime.upload(kind, content, digest(content))

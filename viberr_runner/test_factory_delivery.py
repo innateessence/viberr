@@ -69,6 +69,15 @@ class FactoryDeliveryTests(unittest.TestCase):
 
     def test_current_complete_chain_permits_only_its_ready_decision(self):
         self.assertEqual(self.check()["decision_id"], self.records[-1]["id"])
+        self.assertNotIn("pending_verification", self.check())
+
+    def test_stale_completion_decision_cannot_authorize_publication(self):
+        decision = self.records[-1]["document"]
+        decision["payload"]["pending_verification"] = []
+        self.assertEqual(self.check()["pending_verification"], [])
+        decision["head_sha"] = "1" * 40
+        with self.assertRaises(DeliveryError):
+            self.check()
 
     def test_missing_review_prevents_publication(self):
         del self.records[-2]

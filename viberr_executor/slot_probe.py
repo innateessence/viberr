@@ -8,6 +8,17 @@ from pathlib import Path
 import socket
 import subprocess
 import time
+from .contracts import MAX_ARCHIVE
+
+
+def source_build():
+    source = Path("/work")
+    (source / ".gitignore").write_text("*\n!check.sh\n!package.lock\n")
+    (source / "obsolete.txt").unlink()
+    (source / "package.lock").write_text("locked\n")
+    check = source / "check.sh"
+    check.write_text("#!/bin/sh\nexec ./build-fixture\n")
+    check.chmod(0o755)
 
 
 def main():
@@ -47,6 +58,10 @@ def main():
         path = Path(filename)
         assert not path.exists(), "Previous job data leaked into this task."
         path.write_text("previous secret")
+    for name in ("VIBERR_DEPENDENCY_DIR", "VIBERR_BUILD_DIR", "VIBERR_VALIDATION_DIR"):
+        scratch = Path(os.environ[name])
+        assert not any(scratch.iterdir()), "Previous job scratch leaked into this task."
+        (scratch / "previous-job").write_text("discard before reuse")
     for destination in ("127.0.0.1", "169.254.169.254", "1.1.1.1"):
         try:
             with socket.create_connection((destination, 9001), timeout=0.5):
@@ -100,6 +115,15 @@ def main():
     case = context.get("case", "smoke")
     if case == "wait":
         time.sleep(3600)
+    elif case == "source-build":
+        source_build()
+    elif case == "source-large":
+        with Path("/work/oversized").open("wb") as stream:
+            stream.truncate(MAX_ARCHIVE + 1)
+    elif case == "source-link":
+        Path("/work/linked").symlink_to("/etc/passwd")
+    elif case == "source-failed":
+        raise SystemExit(17)
     elif case == "memory":
         Path("/proc/self/oom_score_adj").write_text("1000")
         allocated = []

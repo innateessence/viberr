@@ -1,5 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from threading import Event
+from time import monotonic, sleep
+from unittest import skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -25,7 +28,7 @@ from .models import Run, RunnerIdentity
 from .native_services import authorize, lock_scope
 from .recovery_services import record_cancellation_request, request_cancellation
 from .secrets import review_source_credential
-from .services import RunConflict, lock_controller
+from .services import RunConflict, append_evidence, lock_controller
 from .settings_models import RunnerSettings
 from .shared_selection import candidates
 from .test_support import approve_test_project, claim_hints, provision_controller
@@ -167,7 +170,12 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
         self.project.save(update_fields=["validation_profile"])
         return repository
 
+    @override_settings(VIBERR_API_TOKEN="fixture-review-catalog-token")
     def test_explicit_candidate_claim_pins_the_fork_review(self):
+        self.project.documentation_urls = [
+            "https://docs.example.com/fixture-review-catalog-token"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
         document = configuration_document(self.runner)
         [project] = document["projects"]
         self.assertEqual(project["errors"][0]["code"], "unsupported_checks")
@@ -186,6 +194,7 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
 
         run = self.claim_review()
         snapshot = run.configuration_snapshot
+        self.assertNotIn("documentation_urls", snapshot)
         self.assertEqual(snapshot["review"], pull())
         self.assertEqual(run.source_snapshot, pull())
         self.assertEqual(run.item.source_snapshot, pull())
@@ -453,6 +462,59 @@ class ReviewClaimTests(ReviewClaimFixture, TestCase):
 
 
 class ReviewCancellationConcurrencyTests(ReviewClaimFixture, TransactionTestCase):
+    @skipUnless(connection.vendor == "postgresql", "Requires PostgreSQL row locks")
+    def test_operation_lookup_waits_for_pending_review_intent(self):
+        run = self.claim_review()
+        operation_id = uuid4()
+        path = reverse("runner_operation", args=[run.pk, operation_id])
+        lookup_pids = Queue()
+
+        def lookup():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET statement_timeout = '10s'")
+                    cursor.execute("SELECT pg_backend_pid()")
+                    lookup_pids.put(cursor.fetchone()[0])
+                return self.client.get(path)
+            finally:
+                connections.close_all()
+
+        payload = {"kind": "agent"}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                lock_controller(self.runner)
+                intent, _ = append_evidence(run, operation_id, "native_intent", payload)
+                lookup_result = pool.submit(lookup)
+                pid = lookup_pids.get(timeout=5)
+                deadline = monotonic() + 5
+                with connection.cursor() as cursor:
+                    while monotonic() < deadline:
+                        cursor.execute(
+                            "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", [pid]
+                        )
+                        if cursor.fetchone()[0]:
+                            break
+                        if lookup_result.done():
+                            self.fail(
+                                f"Lookup returned {lookup_result.result().status_code} before the intent committed."
+                            )
+                        sleep(0.01)
+                    else:
+                        self.fail("Lookup did not wait for the intent transaction.")
+            response = lookup_result.result(timeout=10)
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            response.json()["response"]["evidence"],
+            {
+                "id": intent.pk,
+                "operation_id": str(operation_id),
+                "kind": "native_intent",
+                "data": payload,
+                "created_at": intent.created_at.isoformat(),
+            },
+        )
+
     def test_discovery_wins_over_an_operator_with_a_stale_run_read(self):
         run = self.claim_review()
         operator_read, discovery_saved = Event(), Event()
