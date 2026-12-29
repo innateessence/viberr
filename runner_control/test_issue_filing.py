@@ -5,7 +5,7 @@ from datetime import UTC, timedelta
 from uuid import uuid4, uuid5
 
 from django.db import transaction
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -106,6 +106,22 @@ class PrivateFilingClaimTests(FilingFixture, TestCase):
         self.assertFalse(self.run.evidence.filter(kind=ISSUE_FILING_DISPATCH).exists())
 
 
+class SharedConnectionIssueFilingTests(FilingFixture, TestCase):
+    def prepare_analysis_claim(self):
+        APISettings.objects.create(github_credential=self.repository)
+        self.settings.issue_credential = self.repository
+        self.settings.save(update_fields=["issue_credential"])
+        approve_test_project(self.project, self.settings, file_issues=True)
+
+    def test_filing_can_use_an_explicitly_shared_connection(self):
+        self.complete()
+        prepared = self.filing().json()
+        self.assertEqual(prepared["status"], "ready")
+        self.assertEqual(prepared["token"], "analysis-publication-test-secret")
+        dispatched = self.filing("dispatch", digest=prepared["digest"], actor_id=155)
+        self.assertEqual(dispatched.json()["status"], "send")
+
+
 class IssueFilingAPITests(FilingFixture, TestCase):
     def prepare_analysis_claim(self):
         approve_test_project(self.project, self.settings, file_issues=True)
@@ -139,6 +155,30 @@ class IssueFilingAPITests(FilingFixture, TestCase):
 
     def dispatch(self, prepared):
         return self.filing("dispatch", digest=prepared["digest"], actor_id=155)
+
+    def test_trial_scope_prevents_issue_filing_and_keeps_reconciliation(self):
+        self.complete()
+        prepared = self.ready()
+        with override_settings(VIBERR_TRIAL_SCOPE="99:1001,1002"):
+            self.assert_done(self.dispatch(prepared))
+            self.assertFalse(
+                self.run.evidence.filter(kind=ISSUE_FILING_DISPATCH).exists()
+            )
+        self.assertEqual(self.dispatch(prepared).json()["status"], "send")
+        with override_settings(VIBERR_TRIAL_SCOPE="99:1001,1002"):
+            self.assert_done(
+                self.filing("confirm", digest=prepared["digest"], actor_id=155)
+            )
+            self.assertEqual(self.filing().json()["status"], "reconcile")
+
+    def test_documentation_edit_does_not_invalidate_prepared_filing(self):
+        self.complete()
+        prepared = self.ready()
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save(update_fields=["documentation_urls"])
+        self.assertEqual(self.dispatch(prepared).json()["status"], "send")
 
     def test_verified_run_keeps_private_result_and_records_one_dispatch(self):
         snapshot = self.run.configuration_snapshot
@@ -322,7 +362,7 @@ class IssueFilingAPITests(FilingFixture, TestCase):
             self.run.evidence.filter(kind=ISSUE_FILING_DISPATCH).count(), 1
         )
 
-    def test_current_credential_must_not_become_an_import_credential(self):
+    def test_selecting_publisher_for_import_requires_fresh_approval(self):
         self.complete()
         APISettings.objects.create(github_credential=self.repository)
         self.assert_done(self.filing(), "unavailable")
@@ -369,7 +409,9 @@ class IssueFilingAPITests(FilingFixture, TestCase):
         )
         self.assert_done(self.filing(), "unavailable")
 
-    def test_issue_read_default_for_another_runner_cannot_publish(self):
+    def test_selecting_publisher_as_another_runners_reader_requires_fresh_approval(
+        self,
+    ):
         self.complete()
         other = RunnerIdentity.objects.create(
             name="Other runner", token_digest=token_digest("other-runner-test-token")

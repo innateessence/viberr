@@ -1,10 +1,13 @@
 # Viberr project plan
 
 The eleven MRs for review items 2–11 and worker memory (item 15) have merged.
-Items 12–14 remain separate live checks. Keep processing disabled until the
-installation and its selected accounts and models pass acceptance.
+Hardening items 12–14 remain separate live checks. The proposed TokenTock
+roadmap has its own MR numbering. Keep processing disabled until the installation
+and its selected accounts and models pass acceptance.
 
 - [Hardening work](#hardening-work) records the merged changes and their acceptance criteria.
+- [TokenTock trial roadmap](issue-triage-plan.md#merge-order) covers the MRs
+  for issue triage, automatic builds, reviews, delivery and per-runner token budgets.
 - [GeminiCLI pilot](#geminicli-pilot) remains blocked on provider evidence.
 - [Release acceptance](#release-acceptance) separates Docker evidence from the
   live checks that still require authorization.

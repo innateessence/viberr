@@ -15,7 +15,6 @@ from .client import (
 from .journal import Journal, JournalError
 from .gates import (
     CheckpointExpired,
-    DEFAULT_USAGE_MAX_AGE_SECONDS,
     GateEvaluator,
     account_key,
     effective_account,
@@ -44,6 +43,7 @@ from .shared_dispatch import (
     task_route,
     workflow_of_snapshot,
 )
+from .token_budgets import has_active_drain
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +79,12 @@ def verify_fix_review(project, credentials, snapshot, account):
 
 
 def verify_project_access(configuration, snapshot):
-    if "access_version" not in snapshot:
+    workflow = workflow_of_snapshot(snapshot)
+    if "access_version" not in snapshot and workflow != "triage":
         return
     from .native_lifecycle import NativeFailure
 
     project = task_project(configuration, snapshot["project_id"])
-    workflow = workflow_of_snapshot(snapshot)
     account = pinned_account(
         task_route(snapshot["effective"], "native"), snapshot["credential_references"]
     )
@@ -109,7 +109,7 @@ def verify_project_access(configuration, snapshot):
             or (project["review_prs"] or project["analyze_project"])
             and not project["fix_issues"]
         )
-        or project["access_version"] != snapshot["access_version"]
+        or snapshot.get("access_version") != project["access_version"]
         or configuration["runner_configuration_id"]
         != snapshot["runner_configuration_id"]
         or (
@@ -164,6 +164,7 @@ class Controller:
         self.connection_maintenance = connection_maintenance
         self.lifecycle_factory = lifecycle_factory
         self.state: dict[str, Any] = {}
+        self.next_gate_check: datetime | None = None
 
     def probe(self, state: dict[str, Any]) -> dict[str, Any]:
         self.check_shutdown()
@@ -199,9 +200,16 @@ class Controller:
         remote = self.client.reconcile(run_id)
         if remote["run"]["state"] != "active":
             raise OwnershipLost("Remote run no longer owns execution.")
-        verify_claim_identity(state["run"]["run"], remote["run"])
-        state["run"]["run"] = remote["run"]
-        if remote["run"].get("cancellation_requested_at"):
+        current = verify_claim_identity(
+            state["run"]["run"],
+            remote["run"],
+            saved_item=state["run"].get("item"),
+            current_item=remote.get("item"),
+        )
+        state["run"]["run"] = current
+        if current.get("cancellation_requested_at") or current.get(
+            "documentation_catalog_withheld"
+        ):
             self.journal.save(state)
             return False
         return True
@@ -268,6 +276,7 @@ class Controller:
         checkpoint="claim",
         run_id=None,
         selected_accounts=None,
+        usage_cache=None,
     ):
         self.check_shutdown()
         if run_id is not None:
@@ -288,11 +297,21 @@ class Controller:
             checkpoint=checkpoint,
             run_id=run_id,
             selected_accounts=selected_accounts,
+            usage_cache=usage_cache,
         )
+        if checkpoint != "idle" and any(
+            reading.get("window_limits") or reading.get("weekly_drain")
+            for reading in decision.readings
+        ):
+            self.wake_for_gate_check(datetime.fromisoformat(decision.next_check_at))
         self.check_shutdown()
         self.client.gate_report(decision.report_data())
         self.check_shutdown()
         return decision
+
+    def wake_for_gate_check(self, at: datetime) -> None:
+        if self.next_gate_check is None or at < self.next_gate_check:
+            self.next_gate_check = at
 
     def reconcile(self, state: dict[str, Any]) -> None:
         self.check_shutdown()
@@ -303,45 +322,77 @@ class Controller:
     def refresh_idle_usage(self, configuration, state, authorized):
         if not authorized:
             return
-        profiles = profile_documents(configuration).values()
-        accounts = {
-            str(account["credential_id"]): (profile, account)
-            for profile in profiles
-            if self.profile_open(profile)
-            for account in profile["accounts"]
-            if account["credential_id"] in authorized
-            and account.get("subscription_verified")
-            and not account.get("budget_conflict")
-        }
-        gate = state.get("gates", {})
-        checked = {
-            key: time
-            for key, time in gate.get("idle_usage_checked", {}).items()
-            if key in accounts
-        }
+        accounts: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        for profile in profile_documents(configuration).values():
+            if not self.profile_open(profile):
+                continue
+            for account in profile["accounts"]:
+                reference = account["credential_id"]
+                if (
+                    reference in authorized
+                    and account.get("subscription_verified")
+                    and not account.get("budget_conflict")
+                ):
+                    accounts.setdefault(str(reference), []).append((profile, account))
+        if not accounts:
+            return
+        revision = configuration["revision"]
+        saved = state.get("gates", {}).get("idle_usage_schedule", {})
+        scheduled = (
+            saved["accounts"] if saved.get("configuration_revision") == revision else {}
+        )
         now = utc(self.gates.clock())
-        interval = timedelta(seconds=DEFAULT_USAGE_MAX_AGE_SECONDS // 2)
-        due = [
-            key
+        deadlines = {
+            key: datetime.fromisoformat(scheduled[key]) if key in scheduled else now
             for key in accounts
-            if key not in checked
-            or now >= datetime.fromisoformat(checked[key]) + interval
-        ]
-        if not due:
+        }
+        key = min(deadlines, key=deadlines.__getitem__)
+        if now < deadlines[key]:
+            self.wake_for_gate_check(deadlines[key])
             return
-        current = self.client.configuration()
-        if current["revision"] != configuration["revision"]:
+        if self.client.configuration()["revision"] != revision:
             return
-        key = min(due, key=lambda ref: checked.get(ref, ""))
-        profile, account = accounts[key]
-        if (
-            not self.profile_open(profile)
-            or drain_requested(self.journal.directory) is not None
-        ):
+        usage = {}
+        decisions = []
+        for profile, account in accounts[key]:
+            if drain_requested(self.journal.directory) is not None:
+                break
+            if self.profile_open(profile):
+                decisions.append(
+                    self.gate(
+                        profile,
+                        state,
+                        checkpoint="idle",
+                        selected_accounts=[account],
+                        usage_cache=usage,
+                    )
+                )
+        if not decisions:
             return
-        checked[key] = stamp(now)
-        self.gate(profile, state, checkpoint="idle", selected_accounts=[account])
-        state["gates"]["idle_usage_checked"] = checked
+        finished = utc(self.gates.clock())
+        interval = timedelta(seconds=self.gates.max_usage_age_seconds / 2)
+        boundaries = (
+            boundary
+            for decision in decisions
+            for reading in decision.readings
+            for boundary in self.gates.usage_check_boundaries(
+                reading, datetime.fromisoformat(decision.checked_at)
+            )
+        )
+        deadlines[key] = min((finished + interval, *boundaries))
+        next_check = min(deadlines.values())
+        # Refresh one credential per cycle and give overdue credentials a bounded retry cadence.
+        self.wake_for_gate_check(
+            next_check if next_check > finished else finished + timedelta(seconds=1)
+        )
+        gate = state["gates"]
+        gate.pop("idle_usage_checked", None)
+        gate["idle_usage_schedule"] = {
+            "configuration_revision": revision,
+            "accounts": {
+                reference: stamp(deadline) for reference, deadline in deadlines.items()
+            },
+        }
         self.journal.save(state)
 
     def publication_gate(self, configuration, snapshot=None):
@@ -546,6 +597,7 @@ class Controller:
         visited = set()
         decisions = {}
         selection_revision = None
+        intake_reason = ""
         while True:
             self.check_shutdown()
             page = candidate_page(self.client, manual_only, after)
@@ -555,6 +607,15 @@ class Controller:
             ):
                 return "wait"
             selection_revision = page["selection_revision"]
+            if (
+                after is None
+                and manual_only
+                and page.get("automatic_intake_blocked") is True
+            ):
+                intake_reason = (
+                    "Automatic checks require qualified intake. "
+                    + lifecycle.intake_readiness_error
+                )
             for item in page["items"]:
                 if not set(item["profile_ids"]).issubset(profiles):
                     raise InvalidResponse("Candidates named an unknown runner profile.")
@@ -618,6 +679,8 @@ class Controller:
                             drain,
                         )
                         if result is not None:
+                            if self.maintenance and intake_reason:
+                                self.maintenance.blocked(state, intake_reason)
                             return result
             if not page["items"] and after is None:
                 usage_ids = page.get("usage_credential_ids", [])
@@ -626,8 +689,11 @@ class Controller:
                 self.refresh_idle_usage(configuration, state, set(usage_ids))
             after = page["next_after"]
             if after is None:
-                if self.maintenance and state.get("native_readiness_error"):
-                    self.maintenance.blocked(state, state["native_readiness_error"])
+                reason = state.get("native_readiness_error", "")
+                if intake_reason:
+                    reason = f"{reason} {intake_reason}".strip()
+                if self.maintenance and reason:
+                    self.maintenance.blocked(state, reason)
                 return "wait"
             if after in visited:
                 raise InvalidResponse(
@@ -637,10 +703,7 @@ class Controller:
 
     @staticmethod
     def draining(decision):
-        return any(
-            reading.get("weekly_drain", {}).get("active") is True
-            for reading in decision.readings
-        )
+        return any(has_active_drain(reading) for reading in decision.readings)
 
     def try_shared_task(self, state, lifecycle, recovery, profile, selection, drain):
         def checkpoint(
@@ -690,6 +753,7 @@ class Controller:
     def cycle(self, state, configuration):
         self.check_shutdown()
         self.state = state
+        self.next_gate_check = None
         profile_documents(configuration)
         recovery = RecoveryCoordinator(
             self.client, self.journal, self.gates, check_shutdown=self.check_shutdown
@@ -710,9 +774,11 @@ class Controller:
             return "preflight_pending"
         if local:
             if local["run"]["state"] == "completed":
-                self.publish_review_feedback(local, configuration)
-                if not self.publish_issue_filing(local, configuration):
-                    return "publication_pending"
+                snapshot = local["run"].get("configuration_snapshot", {})
+                if workflow_of_snapshot(snapshot) != "triage":
+                    self.publish_review_feedback(local, configuration)
+                    if not self.publish_issue_filing(local, configuration):
+                        return "publication_pending"
                 if self.completed:
                     self.completed(
                         state,
@@ -768,7 +834,6 @@ class Controller:
                         "Authenticated startup check passed; no work was claimed."
                     )
                     return
-                previous_gate = state.get("gates", {}).get("checkpoint")
                 result = self.cycle(state, configuration)
                 poll = configuration["global"].get("polling_interval_seconds", 30)
                 if type(poll) is not int or not 1 <= poll <= 86400:
@@ -787,19 +852,12 @@ class Controller:
                 }:
                     self.stop.wait(0.01)
                 else:
-                    gate = state.get("gates", {}).get("checkpoint")
-                    if (
-                        gate is not previous_gate
-                        and gate
-                        and any(
-                            reading.get("weekly_drain") for reading in gate["readings"]
-                        )
-                    ):
-                        next_check = datetime.fromisoformat(gate["next_check_at"])
-                        seconds = (next_check - self.gates.clock()).total_seconds()
-                        self.stop.wait(min(poll, max(0.01, seconds)))
-                    else:
-                        self.stop.wait(poll)
+                    if self.next_gate_check is not None:
+                        seconds = (
+                            self.next_gate_check - self.gates.clock()
+                        ).total_seconds()
+                        poll = min(poll, max(0.01, seconds))
+                    self.stop.wait(poll)
             except AuthenticationError:
                 self.suspend_owned(state, ownership_lost=True)
                 raise

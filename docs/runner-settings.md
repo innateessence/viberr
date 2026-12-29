@@ -57,8 +57,7 @@ model ID** to use another installed or accessible model. Explore the editor on
 [desktop](screenshots/shared-14/task-models-desktop.png) and
 [mobile](screenshots/shared-14/task-models-mobile.png).
 
-Each workflow uses the profile’s schedule. A subscription’s connection supplies
-its token budget. In **Projects**, review the provider, connection and model for
+Each workflow uses the profile’s schedule. The profile supplies the token budgets for its subscription connections. In **Projects**, review the provider, connection and model for
 each workflow before confirming source access. Changing the recipient can require
 new approval. An unverified login appears with a warning and cannot receive source.
 Open **History** to see the connection and model pinned to an attempt.
@@ -100,69 +99,63 @@ The default **Always on** schedule remains available for new runners.
 
 ## Token Budgets
 
-Open **Configuration → Token Budgets**, below Schedules, to create reusable named
-budgets. Open a subscription under **Connections → Manage** to choose its policy.
-Each budget sets weekly and five-hour usage reserves, defaulting to 40% and 0%
-respectively. Under those reserves, new work requires more than 40% weekly
-and more than 0% five-hour remaining. Equality blocks work. Profiles that use
-the same subscription share its readings and reset history. Separate subscriptions
-using the same policy each keep their own allowance. Editing a budget applies to
-every assigned connection at its next gate. The
-runner checks current processing controls and live usage before starting each
-prompt, including an authentication probe, issue intake, private pull request
-review or pull request repair.
-It checks again after preparing source and reading any pull request feedback.
-An active prompt may finish while usage is blocked, subject to cancellation,
-runner controls and its existing deadlines. A prepared operation on a claimed
-task keeps its identity and can start when fresh readings pass both thresholds
-within its deadline. If an authentication diagnostic loses permission before its
-first start and the worker proves it never started, the runner retires it so a
-different eligible task can proceed.
+Open **Configuration → Token Budgets** to create reusable named entries. Each
+entry controls one window and has one type, reserve or drain. A reserve is the
+usual minimum percentage remaining. A drain replaces that minimum starting at
+a specified number of hours and minutes before the account's reset.
 
-**Weekly drain** sits below the reserves in the editor. **Drain tokens at**
-sets how many hours before each account’s provider-reported
-weekly reset the lower **Drain target (%)** takes effect. New budgets in the
-editor start at 24 hours and 5% remaining. Use 1–167 hours to drain or 0 hours
-to turn draining off. The budget list shows each policy’s timing and target. The target can
-be as low as 0% and must be at or below the usual weekly reserve while draining
-is enabled. New prompts wait when usage remaining reaches the target. A prompt
-already running may finish below the target. The 5-hour reserve applies throughout,
-including across a 5-hour reset. Fresh readings after the weekly reset restore
-the usual weekly reserve. If the weekly allowance increases during an observed
-drain, the runner restores the usual weekly reserve for that account until the
-reset time first observed during that drain passes. An active prompt can finish, and
-new tasks and prompts follow the usual limits during that time.
+Open the profile in **Code Runners** and find **Token budgets**. For each
+window, choose one reserve and any number of drains, then save the profile.
+An omitted reserve uses a 0% minimum. Drains require a reserve for the same
+window. Give each drain a different start time within the window, and keep its
+target at or below the preceding reserve or drain. The preview shows targets in
+time order. An entry can be assigned to several runners. An edit must be valid
+for every assigned runner and applies at their next gate.
 
-When a profile can use expiring allowance for the task at hand, it takes
-priority over profiles using regular allowance. Eligible draining profiles
-follow their own turn order. The ordinary turn resumes when drain no longer
-applies. Pauses, schedules, project limits and publication rules still apply.
-**Activity** and **Dashboard** show remaining allowances and drain state from saved
-per-connection reports. During an open processing window with no eligible work or
-pending authentication, the runner refreshes one authorized subscription per
-poll. Idle polling checks each account at most once every 150 seconds and can
-detect a refill without starting a model. The pages show stale readings when a
-connection has missed its freshness window.
+For example, combine a 40% weekly reserve with a 24-hour drain at 10% and a
+12-hour drain at 5%. A prompt with exactly 10% remaining waits with 13 hours
+left. At exactly 12 hours, the 5% target takes effect and the same balance
+allows work if its five-hour limit also passes. A five-hour drain can start
+minutes before its own reset. Only the latest applicable stage sets the target
+for that window.
 
-The trusted runner reads the selected Codex or Claude subscription's live usage
-endpoint through its private controller API. The runner journals the private
-subscription binding and uses local connection references in reports. Both
-windows must be present and fresh for every budgeted subscription that the task
-requires. Missing, invalid, expired, unsupported or failed readings block new
-prompts on the affected account.
-An Ollama-only task uses no subscription budget. Every participating subscription
-with a budget must meet its own thresholds.
-Provider login expiry requires renewing the selected login. Budget changes do not
-enable processing or bypass runtime/account qualification.
+The runner checks live usage before each prompt. Remaining allowance must
+exceed the applicable target in each required window. A 0% target permits
+work until the balance reaches zero. A fix that requires a separate reviewer
+must pass the configured checks for both the builder and reviewer accounts.
+An active prompt can finish after reaching
+a limit, subject to runner controls, cancellation and deadlines. Fresh readings
+after a reset restore that window’s usual reserve. If the provider increases
+the allowance during a drain, the usual reserve returns for that account and
+window until the original reset, including across runner restarts. The other
+window follows its own reset and drain schedule.
 
-The upgrade carries a runner’s saved policy to its subscription when the assignment
-is unambiguous. When old runners assigned different policies to the same subscription,
-open its connection and save a budget selection to resume processing.
-Keep the app and runner images on matching releases. The shared runner payload
-uses schema version 5, profile configuration uses version 2 and claim snapshots
-use version 1. [Configuration API](runner-run-api.md#selection-and-claim).
-See the [budget list](screenshots/shared-07/token-budgets-desktop.png) and
-[mobile editor](screenshots/shared-07/token-budget-edit-mobile.png).
+Profiles using expiring allowance take priority for eligible work and follow
+their own turn order. Pauses, schedules, project limits and publication rules
+still apply. **Activity** and **Dashboard** show each runner’s target and the
+next change alongside its account’s saved usage, with reasons when processing
+waits. Profiles that share a subscription share its readings and refill history
+and can have different limits. During an open schedule with no eligible work
+or pending authentication, the runner can refresh usage without starting a
+model. Idle polling checks each account at most once every 150 seconds.
+
+Codex and Claude subscriptions require fresh usable readings even when no
+reserve is assigned. Codex can use the weekly window alone when the provider
+explicitly confirms weekly-only coverage and the runner has a 0% effective
+five-hour reserve without five-hour drains. The current Codex integration lacks
+that confirmation. See **Health → Schedule and processing diagnostics** for
+missing confirmation or incompatible assignments. Ollama uses its local
+connection without subscription checks. Changes to budgets do not bypass
+worker and account qualification.
+
+The upgrade converts existing combined policies into reusable entries. It
+compares each runner’s saved task connections with the project overrides
+approved for that runner. Its default connections still count when all approved
+projects override them because a future project can use those defaults. The
+runner holds subscription work if the policies disagree or a source policy
+needs review. Open **Code Runners → Token budgets** to review the previous
+limits, choose the limits for both windows, and select **Resolve this budget
+conflict using these assignments** before saving.
 
 ## Execution settings
 
@@ -194,12 +187,17 @@ or [mobile](screenshots/shared-14/schedule-ranges-mobile.png).
 Project fields can inherit runner settings, use a project value, or clear a value.
 A blank input with inheritance selected inherits from whichever runner claims the
 task. Clearing a required value produces structural errors. Overrides cannot
-change runner pause, schedules, or connection budget policies. The project editor previews
+change runner pause, schedules, or token budget assignments. The project editor previews
 the default runner; each runner's editor shows its own effective project
 configuration. Setup/validation commands are lists of strings, executed only
 inside the configured isolated task policy.
 
-Choose **Checks** on the project editor. **Viberr** runs its installed eight-check
+Choose **Checks** in the project editor. **Automatic** discovers build and test
+requirements during intake for fixes, including manually queued fixes. The worker
+prepares tools and dependencies from approved package sources and runs the required
+checks offline against the candidate. Open the attempt in **History** to see the
+detected tools, check commands and results, and any setup or verification blocker.
+Private project analysis requires **Python 3.12 unittest**. **Viberr** runs its installed eight-check
 recipe. **Python 3.12 unittest** discovers tests in `tests/` for standard-library
 projects, including projects with source in `src/`. The worker runs those checks
 without third-party packages. Missing or failing tests block pull request delivery.
@@ -207,8 +205,8 @@ New projects start with **No supported checks**, which allows issue monitoring a
 sync while native work waits for a recipe. The queue API accepts manual submissions.
 New claims require an approved managed runner and current project access.
 Existing projects can keep **Use runner settings** to inherit their assigned
-runner's validation policy. The editor previews the default runner. Selecting one
-of the three explicit options applies it to every runner for that project.
+runner's validation policy. The editor previews the default runner. Selecting
+an explicit option applies it to every runner for that project.
 Changing the recipe invalidates preflight for future claims and prevents further
 execution or publication under an incompatible active policy.
 
@@ -221,6 +219,36 @@ require no repository publication credential.
 They share the runner's schedule, reserves, turns and claim slot with coding
 work. The runner verifies the current revision before the prompt and before it
 saves a private report in History.
+
+## Issue assessment
+
+In **Private** and **Contribute**, eligible GitHub issues receive a read-only
+assessment before fix intake. The runner uses the approved fixes account and
+intake model, GitHub read access, and the same processing slot, schedule,
+preflight and token budget. Assessment uses model allowance and leaves fix turns
+available for implementation. **Observe** continues to discover issues without
+model calls.
+
+The worker receives a bounded copy of the issue body, recent comments, and
+related issue numbers and titles. It recommends readiness, clarification or
+skipping. Tools are disabled and the assessment stays private. Viberr checks
+quoted prerequisites against the supplied text. Local `#123` references in clear
+prerequisite statements or under a **Prerequisites** heading can qualify. Related
+titles, links and suggested order supply context. If the issue body or an included
+comment is clipped, a proposed Ready result needs clarification.
+
+Viberr keeps explicit `Depends on: #123` directives binding and verifies merges
+for all prerequisites. A valid current assessment and satisfied prerequisites
+allow ordinary fix intake to check scope and acceptance against the source.
+Failed or malformed assessments block implementation. Edits make a prior
+assessment stale until an operator resets the issue in Queue. A later merge can
+release an unchanged issue without another assessment.
+[Queue readiness and operator actions](docker-operations.md#queue-readiness).
+
+The app migration leaves queued GitHub issues awaiting assessment and preserves
+active runs and completed work. Keep processing disabled until the current worker
+boot and the selected provider, account and model pass acceptance.
+[Upgrade procedure](docker-operations.md#drain-backup-and-upgrade).
 
 ## Optional GitHub review feedback
 
@@ -324,10 +352,9 @@ acknowledges reporting.
 Select a **Repository credential** in **Code Runners** or its project override.
 The GitHub publication account needs push access on the upstream repository,
 and the token needs permission to create issues there. The upstream repository
-must be unarchived with issues enabled. A fork credential alone is insufficient.
-Use a separate credential and token from every issue import or issue-read
-selection across projects and runner defaults. Matching token material in
-separate credential records also blocks filing.
+must be unarchived with issues enabled. The same saved GitHub connection can
+serve discovery, source reads and publication. Confirm **File verified issues
+on GitHub** for each project where you want to allow that write.
 
 Only supported, reproduced crashes qualify. The issue uses fixed wording
 for the verified calculation failure, control and reproduction evidence,

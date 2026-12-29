@@ -1,30 +1,37 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Token budget · Viberr{% endblock %}
 {% block budgets_current %} aria-current="page"{% endblock %}
 {% block heading %}
-<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">{% if budget_id %}Edit token budget{% else %}Add token budget{% endif %}</h1><p class="subtitle">Choose how much subscription usage to keep available.</p></div><a class="button-filter" href="{% url 'token_budget_list' %}">All token budgets</a></section>
+<section class="page-heading" aria-labelledby="page-title"><div><h1 id="page-title">{% if budget_id %}Edit token budget{% else %}Add token budget{% endif %}</h1><p class="subtitle">Set one limit for one subscription window.</p></div><a class="button-filter" href="{% url 'token_budget_list' %}">All token budgets</a></section>
 {% endblock %}
 {% block content %}
-<div class="settings-layout"><nav class="section-nav" aria-label="Token budget sections"><a href="#budget">Token budget</a><a href="#weekly-drain">Weekly drain</a><a href="#assigned">Connections</a></nav><div class="settings-content">
-  <section class="panel composer" id="budget"><h2>Usage reserves</h2>
-    <p class="field-hint">New tasks and prompts wait at or below either reserve.</p>
+<div class="settings-layout"><nav class="section-nav" aria-label="Token budget sections"><a href="#budget">Token budget</a>{% if budget_id %}<a href="#assigned">Code runners</a>{% endif %}</nav><div class="settings-content">
+  <section class="panel composer" id="budget"><h2>Usage limit</h2>
     {% if form_unavailable %}<p role="status">{{ form_unavailable }}</p>{% else %}
     <form method="post" class="settings-fields">{% csrf_token %}{{ form.non_field_errors }}
+      <input type="hidden" name="{{ form.revision.html_name }}" value="{{ revision }}">
       {% include "runner_control/_field.html" with field=form.name %}
-      {% include "runner_control/_field.html" with field=form.weekly_remaining_percent %}
-      {% include "runner_control/_field.html" with field=form.five_hour_remaining_percent %}
-      <fieldset class="settings-group" id="weekly-drain"><legend>Weekly drain</legend>
-        {% include "runner_control/_field.html" with field=form.drain_at_hours %}
-        {% include "runner_control/_field.html" with field=form.drain_remaining_percent %}
+      {% include "runner_control/_field.html" with field=form.window %}
+      <div data-budget-kind>{% include "runner_control/_field.html" with field=form.kind %}</div>
+      {% include "runner_control/_field.html" with field=form.remaining_percent %}
+      <fieldset class="settings-group" data-budget-timing><legend>Drain starts</legend>
+        <p class="field-hint">For a drain, enter the time before the account’s reset when this target takes effect.</p>
+        {% include "runner_control/_field.html" with field=form.hours %}
+        {% include "runner_control/_field.html" with field=form.minutes %}
       </fieldset>
       <div class="form-actions"><button class="button-primary" type="submit">Save token budget</button></div>
-    </form>{% endif %}
-  </section>
-  <section class="panel plan-section" id="assigned"><h2>Assigned connections</h2>
-    {% if assigned_error %}<p role="status">{{ assigned_error }}</p>{% else %}
-    {% for subscription in assigned_subscriptions %}<p><a href="{% url 'credential_edit' subscription.pk %}{% if not subscription.revoked %}#subscription-budget{% endif %}">{{ subscription.name }}</a>{% if subscription.revoked %} · Revoked{% endif %}</p>{% empty %}<p class="field-hint">No subscriptions use this budget yet.</p>{% endfor %}
+    </form>
+    <script src="{% static 'runner_control/token_budgets.js' %}" defer></script>
     {% endif %}
-    <a href="{% url 'credential_list' %}">Manage connections</a>
   </section>
+  {% if budget_id %}
+  <section class="panel plan-section" id="assigned"><h2>Assigned code runners</h2>
+    {% if assigned_error %}<p role="status">{{ assigned_error }}</p>{% else %}
+    {% for runner in assigned_runners %}<p><a href="{% url 'coding_runner_edit' runner.pk %}#token-budgets">{{ runner.name }}</a></p>{% empty %}<p class="field-hint">No runners use this budget yet.</p>{% endfor %}
+    {% endif %}
+    <a href="{% url 'coding_runner_list' %}">Open Code Runners</a>
+  </section>
+  {% endif %}
 </div></div>
 {% endblock %}

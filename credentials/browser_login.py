@@ -208,12 +208,9 @@ def connection_changed(credential):
 
 @sensitive_variables()
 def remember_local_aliases(live, matches, provider, account, *, owner):
-    connections = list(
-        live.filter(pk__in=matches)
-        .select_for_update()
-        .values_list("pk", "token_budget_id", "budget_conflict")
+    references = set(
+        live.filter(pk__in=matches).select_for_update().values_list("pk", flat=True)
     )
-    references = {reference for reference, _, _ in connections}
     pins = SubscriptionLogin.objects.filter(credential_id__in=references)
     recorded = {login.credential_id: login for login in pins.select_for_update()}
     eligible = {
@@ -238,14 +235,6 @@ def remember_local_aliases(live, matches, provider, account, *, owner):
             for reference in eligible - recorded.keys()
         ]
     )
-    known_policies = {
-        budget for reference, budget, _ in connections if reference in eligible
-    }
-    conflicts = any(held for reference, _, held in connections if reference in eligible)
-    if owner is None and len(eligible) > 1 and (len(known_policies) > 1 or conflicts):
-        live.filter(pk__in=eligible).update(
-            budget_conflict=True, updated_at=timezone.now()
-        )
     return True
 
 

@@ -11,6 +11,7 @@ RUN (getent passwd 10002 >/dev/null || useradd --uid 10002 --no-create-home test
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /browser-services \
     && chmod 0711 /browser-services
+RUN rmdir /work && mkdir /workspace && ln -s /workspace/source /work
 COPY viberr_executor /opt/executor/viberr_executor
 COPY viberr_runner /opt/executor/viberr_runner
 RUN ln -sfn /opt/executor/viberr_executor /usr/local/lib/python3.12/site-packages/viberr_executor \

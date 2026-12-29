@@ -17,6 +17,7 @@ from runner_control.settings_models import RunnerSettings
 from runner_control.test_support import verify_fixture_subscription
 from work_queue.models import IssueDecision, QueueItem
 from work_queue.services import import_issue, record_verified_merge
+from work_queue.test_fixtures import assess_issue
 from work_queue.test_review_queue import pull, review_project
 from work_queue.test_selection import source_issue
 
@@ -354,6 +355,23 @@ class ProjectOverviewTests(TestCase):
             reverse("runner_plan_detail", args=[latest.pk]),
         )
 
+    def test_assessment_activity_does_not_claim_a_fix_completed(self):
+        project = self.issue_project("Music")
+        item = self.issue(project, 3)
+        run = self.run_for(
+            item,
+            configuration_snapshot={"workflow": "triage"},
+            native_outcome="triaged",
+        )
+        _, rows = self.rows()
+        self.assertEqual(
+            rows[project.pk].last_activity["label"], "Issue #3 assessment completed"
+        )
+        self.assertEqual(
+            rows[project.pk].last_activity["url"],
+            reverse("runner_plan_detail", args=[run.pk]),
+        )
+
     def test_unconfirmed_dispatch_or_receipt_stays_in_attention(self):
         project = self.project("Music", analyze_project=True)
         item = QueueItem.objects.create(
@@ -548,10 +566,30 @@ class ProjectOverviewTests(TestCase):
         _, rows = self.rows(view="attention")
         self.assertEqual(list(rows), [held.pk, scan.pk])
 
+    def test_awaiting_assessment_keeps_project_setup_reasons_visible(self):
+        project = self.issue_project("Music")
+        self.issue(project)
+        QueueItem.objects.create(project=project, title="Manual work")
+        _, rows = self.rows(view="waiting")
+        self.assertEqual(
+            rows[project.pk].wait_reason,
+            "Native work is waiting for an enabled runner.",
+        )
+
+        RunnerSettings.objects.filter(pk=1).update(enabled=True)
+        Project.objects.filter(pk=project.pk).update(
+            validation_profile=ValidationChecks.UNSUPPORTED
+        )
+        _, rows = self.rows(view="waiting")
+        self.assertEqual(
+            rows[project.pk].wait_reason, "Queued coding work needs supported checks."
+        )
+
     def test_closed_competing_pr_clears_wait_without_changing_issue_revision(self):
         RunnerSettings.objects.filter(pk=1).update(enabled=True)
         project = self.issue_project("Music")
         item = self.issue(project)
+        assess_issue(item)
         QueueItem.objects.filter(pk=item.pk).update(competing_pulls=[22])
         IssueDecision.objects.create(
             item=item, revision=item.issue_revision, reason="Historical decision"
@@ -571,7 +609,8 @@ class ProjectOverviewTests(TestCase):
     def test_assignment_wait_clears_when_github_unassigns_the_issue(self):
         RunnerSettings.objects.filter(pk=1).update(enabled=True)
         project = self.issue_project("Music")
-        self.issue(project, assigned=True)
+        item = self.issue(project, assigned=True)
+        assess_issue(item)
         _, rows = self.rows(view="attention")
         self.assertEqual(
             rows[project.pk].wait_reason, "Issue is already assigned on GitHub."
@@ -601,26 +640,86 @@ class ProjectOverviewTests(TestCase):
         RunnerSettings.objects.filter(pk=1).update(enabled=True)
         project = self.issue_project("Music")
         self.issue(project, 1, state="closed")
-        self.issue(project, 2, body="Depends on: #1")
-        _, rows = self.rows(view="waiting")
+        self.issue(project, 2, state="closed")
+        body = "Depends on: #1\n\nPrerequisites #2"
+        item = self.issue(project, 3, body=body)
+        assess_issue(
+            item, prerequisites=[{"number": 2, "evidence": "Prerequisites #2"}]
+        )
+        QueueItem.objects.filter(pk=item.pk).update(
+            source_metadata=item.source_metadata | {"assigned": True}
+        )
+        _, rows = self.rows(view="attention")
+        self.assertEqual(
+            rows[project.pk].wait_reason, "Issue is already assigned on GitHub."
+        )
+        QueueItem.objects.filter(pk=item.pk).update(
+            source_metadata=item.source_metadata
+        )
+        response, rows = self.rows(view="waiting")
         self.assertIn("waiting on dependencies", rows[project.pk].wait_reason)
+        self.assertNotContains(response, "Prerequisites #2")
+        self.assertNotContains(response, item.assessment["reason"])
 
-        record_verified_merge(
-            repository_id=99,
-            issue_number=1,
-            pull_number=22,
-            merge_sha="a" * 40,
-            merged_at=timezone.now(),
-            provenance="github-pr-read",
-            operation_id="overview-merge",
+        for number in (1, 2):
+            _, rows = self.rows(view="waiting")
+            self.assertIn("waiting on dependencies", rows[project.pk].wait_reason)
+            record_verified_merge(
+                repository_id=99,
+                issue_number=number,
+                pull_number=20 + number,
+                merge_sha="a" * 40,
+                merged_at=timezone.now(),
+                provenance="github-pr-read",
+                operation_id=f"overview-merge-{number}",
+            )
+        _, rows = self.rows(view="waiting")
+        self.assertNotIn(project.pk, rows)
+
+        self.issue(project, 3, body=body + "\nEdited.", revision="b" * 64)
+        _, rows = self.rows(view="attention")
+        self.assertIn("changed since assessment", rows[project.pk].wait_reason)
+
+    def test_issue_followup_keeps_its_existing_eligibility_without_assessment(self):
+        RunnerSettings.objects.filter(pk=1).update(enabled=True)
+        project = self.issue_project("Music")
+        item = self.issue(project)
+        QueueItem.objects.filter(pk=item.pk).update(
+            followup={"pull_number": 22}, competing_pulls=[22]
         )
         _, rows = self.rows(view="waiting")
         self.assertNotIn(project.pk, rows)
 
+    def test_malformed_directive_preserves_stale_and_ignored_assessment_states(self):
+        project = self.issue_project("Music")
+        item = assess_issue(self.issue(project))
+        edited = self.issue(project, body="Depends on: other/repo#1", revision="b" * 64)
+        self.assertTrue(edited.selection_error)
+        _, rows = self.rows(view="attention")
+        self.assertEqual(
+            rows[project.pk].wait_reason,
+            "A queued issue changed since assessment. See Queue.",
+        )
+
+        QueueItem.objects.filter(pk=item.pk).update(assessment={"ignored": True})
+        self.issue(project, body="Depends on: #1 or #2", revision="c" * 64)
+        _, rows = self.rows(view="waiting")
+        self.assertEqual(
+            rows[project.pk].wait_reason, "A queued issue was ignored. See Queue."
+        )
+
+        QueueItem.objects.filter(pk=item.pk).update(followup={"pull_number": 22})
+        _, rows = self.rows(view="attention")
+        self.assertEqual(
+            rows[project.pk].wait_reason,
+            "A queued issue needs selection review. See Queue.",
+        )
+
     def test_author_restriction_explains_the_wait(self):
         RunnerSettings.objects.filter(pk=1).update(enabled=True)
         project = self.issue_project("Music")
-        self.issue(project, author_id=73)
+        item = self.issue(project, author_id=73)
+        assess_issue(item)
         _, rows = self.rows(view="attention")
         self.assertEqual(rows[project.pk].wait_reason, "Issue author is not permitted.")
 
@@ -748,7 +847,10 @@ class ProjectOverviewTests(TestCase):
         def add_project_with_runs(index):
             project = self.issue_project(f"Library {index}")
             self.issue(project, 1, state="closed")
-            item = self.issue(project, 2, body="Depends on: #1")
+            item = self.issue(project, 2, body="Prerequisites #1")
+            assess_issue(
+                item, prerequisites=[{"number": 1, "evidence": "Prerequisites #1"}]
+            )
             self.run_for(item)
             self.run_for(item)
 

@@ -5,7 +5,17 @@ from uuid import UUID
 
 from .client import ConflictError, NotFoundError
 from .journal import Journal, JournalError
+from .native_contract import (
+    ARTIFACT_KINDS,
+    NativeContractError,
+    canonical,
+    digest,
+    identifier,
+    sha,
+    timestamp,
+)
 from .processes import ProcessTracker
+from .reference_docs import frozen_instruction_texts, withheld_catalog_snapshot
 from .context import check_deadline
 
 
@@ -13,7 +23,80 @@ class ReconciliationRequired(JournalError):
     pass
 
 
-def verify_claim_identity(saved, current):
+def private_instruction_claim(claim):
+    run, item = claim.get("run", {}), claim.get("item")
+    snapshot = run.get("configuration_snapshot")
+    item_id = run.get("item_id")
+    return (
+        isinstance(snapshot, dict)
+        and type(item_id) is int
+        and item_id > 0
+        and isinstance(item, dict)
+        and type(item.get("id")) is int
+        and item["id"] == item_id
+        and item.get("source") in ("manual", "github")
+        and snapshot.get("execution_kind") == "native"
+        and snapshot.get("fix_intent") == "private"
+        and snapshot.get("workflow") != "triage"
+        and not {
+            "documentation_urls",
+            "documentation_access_version",
+            "followup",
+            "review",
+            "analysis",
+            "triage",
+        }.intersection(snapshot)
+    )
+
+
+def _matches_completed_followup_projection(saved, current, recorded, remote):
+    if (
+        saved.get("state") != "completed"
+        or current.get("state") != "completed"
+        or saved.get("finish_digest") != current.get("finish_digest")
+        or saved.get("finished_at") != current.get("finished_at")
+        or not isinstance(recorded, dict)
+        or not isinstance(remote, dict)
+        or recorded.get("execution_kind") != "native"
+        or not isinstance(recorded.get("execution_policy"), dict)
+    ):
+        return False
+    baseline = recorded.get("automatic_followup_baseline")
+    if not isinstance(baseline, dict) or set(baseline) != {
+        "run_id",
+        "digest",
+        "proposal",
+    }:
+        return False
+
+    from .automatic import AutomaticChecksError, automatic_project, baseline_digest
+    from .delivery import DeliveryError
+    from .followup import validate_followup
+
+    try:
+        run_id = identifier(saved.get("id"))
+        sha(saved.get("finish_digest"))
+        timestamp(saved.get("finished_at"))
+        original = identifier(baseline["run_id"])
+        previous = validate_followup(recorded.get("followup"))["run_id"]
+        if run_id in {original, previous} or not automatic_project(recorded):
+            return False
+        projection = {
+            **recorded,
+            "automatic_followup_baseline": {
+                "run_id": original,
+                "digest": baseline["digest"],
+            },
+        }
+        return (
+            canonical(remote) == canonical(projection)
+            and baseline_digest(baseline["proposal"]) == baseline["digest"]
+        )
+    except (AutomaticChecksError, DeliveryError, NativeContractError):
+        return False
+
+
+def verify_claim_identity(saved, current, *, saved_item=None, current_item=None):
     if any(
         saved.get(key) != current.get(key)
         for key in (
@@ -21,10 +104,179 @@ def verify_claim_identity(saved, current):
             "item_id",
             "created_at",
             "configuration_revision",
-            "configuration_snapshot",
         )
     ):
         raise ReconciliationRequired("Owned claim identity or configuration changed.")
+    recorded = saved.get("configuration_snapshot")
+    remote = current.get("configuration_snapshot")
+    if (
+        "documentation_catalog_withheld" not in saved
+        and "documentation_catalog_withheld" not in current
+    ):
+        if recorded != remote and not _matches_completed_followup_projection(
+            saved, current, recorded, remote
+        ):
+            raise ReconciliationRequired(
+                "Owned claim identity or configuration changed."
+            )
+        return current
+
+    private_instructions = (
+        private_instruction_claim({"run": saved, "item": saved_item})
+        and private_instruction_claim({"run": current, "item": current_item})
+        and saved_item["source"] == current_item["source"]
+    )
+
+    def catalog_binding(run, snapshot):
+        if not isinstance(snapshot, dict):
+            raise ReconciliationRequired("Owned documentation approval changed.")
+        catalog = (
+            type(snapshot.get("documentation_access_version")) is int
+            and snapshot.get("issue_intake_required") is True
+        )
+        if not (catalog or private_instructions):
+            raise ReconciliationRequired("Owned documentation approval changed.")
+        projected = withheld_catalog_snapshot(snapshot)
+        if "documentation_catalog_withheld" in run:
+            try:
+                mark = sha(run["documentation_catalog_withheld"])
+            except NativeContractError:
+                raise ReconciliationRequired(
+                    "Owned documentation approval binding is invalid."
+                ) from None
+            if snapshot != projected:
+                raise ReconciliationRequired(
+                    "Withheld documentation approval contains URL or instruction data."
+                )
+            return mark, projected
+        if catalog:
+            urls = snapshot.get("documentation_urls")
+            if not isinstance(urls, list) or not urls:
+                raise ReconciliationRequired("Owned documentation approval changed.")
+        elif not frozen_instruction_texts(snapshot):
+            raise ReconciliationRequired(
+                "Owned run has no frozen instructions to withhold."
+            )
+        return digest(snapshot), projected
+
+    pinned = catalog_binding(saved, recorded)
+    if pinned != catalog_binding(current, remote):
+        raise ReconciliationRequired(
+            "Owned documentation approval or configuration changed."
+        )
+    mark, safe_snapshot = pinned
+    return {
+        **current,
+        "configuration_snapshot": safe_snapshot,
+        "documentation_catalog_withheld": mark,
+    }
+
+
+def documentation_claim(claim):
+    run = claim.get("run", {})
+    snapshot = run.get("configuration_snapshot", {})
+    if (
+        claim.get("item", {}).get("source") != "github"
+        or snapshot.get("execution_kind") != "native"
+        or snapshot.get("issue_intake_required") is not True
+        or type(snapshot.get("documentation_access_version")) is not int
+        or snapshot.get("workflow") == "triage"
+        or any(key in snapshot for key in ("followup", "triage", "review", "analysis"))
+    ):
+        return False
+    if "documentation_catalog_withheld" in run:
+        try:
+            sha(run["documentation_catalog_withheld"])
+        except NativeContractError:
+            return False
+        return snapshot == withheld_catalog_snapshot(snapshot)
+    urls = snapshot.get("documentation_urls")
+    return isinstance(urls, list) and bool(urls)
+
+
+def native_artifact_request(run_id, claim_token, record):
+    return f"/api/v1/runner/runs/{run_id}/artifacts/", {
+        "operation_id": record["operation_id"],
+        "claim_token": claim_token,
+        "kind": record["kind"],
+        "data": record["payload"],
+    }
+
+
+def operation_response(response, path, payload):
+    if path.endswith("/artifacts/") and payload.get("kind") in ARTIFACT_KINDS | {
+        "verified_delivery"
+    }:
+        # An incomplete 200 must stay distinguishable from an absent operation.
+        return response.get("response")
+    return response["response"]
+
+
+def check_native_acknowledgement(
+    state, run_id, claim_token, record, response, *, refresh_private_claim=None
+):
+    operation, kind, payload = record["operation_id"], record["kind"], record["payload"]
+    evidence = response.get("evidence") if isinstance(response, dict) else None
+    error = "Native metadata acknowledgement differs from the frozen operation."
+    if (
+        not isinstance(evidence, dict)
+        or evidence.get("operation_id") != operation
+        or evidence.get("kind") != kind
+        or "data" not in evidence
+    ):
+        raise ReconciliationRequired(error)
+    pending = state.get("request") or {}
+    if pending.get("payload", {}).get("operation_id") != operation:
+        pending = None
+    elif (pending["path"], pending["payload"]) != native_artifact_request(
+        run_id, claim_token, record
+    ):
+        raise ReconciliationRequired(error)
+    if "withheld_digest" in evidence:
+        claim = state.get("run", {})
+        try:
+            identifier(operation)
+            expected_digest = digest(payload)
+        except NativeContractError:
+            raise ReconciliationRequired(error) from None
+        if (
+            evidence["data"] is not None
+            or kind not in ARTIFACT_KINDS | {"verified_delivery"}
+            or not isinstance(claim_token, str)
+            or not claim_token
+            or claim.get("run", {}).get("id") != run_id
+            or claim.get("item", {}).get("claim_token") != claim_token
+            or evidence["withheld_digest"] != expected_digest
+        ):
+            raise ReconciliationRequired(error)
+        if not documentation_claim(claim):
+            if kind not in ARTIFACT_KINDS - {
+                "native_delivery",
+                "native_private_fix",
+            } or not private_instruction_claim(claim):
+                raise ReconciliationRequired(error)
+            if (
+                "documentation_catalog_withheld" not in claim["run"]
+                and refresh_private_claim is not None
+            ):
+                refresh_private_claim()
+                claim = state["run"]
+            run = claim["run"]
+            snapshot = run["configuration_snapshot"]
+            try:
+                sha(run.get("documentation_catalog_withheld"))
+            except NativeContractError:
+                raise ReconciliationRequired(error) from None
+            if snapshot != withheld_catalog_snapshot(snapshot):
+                raise ReconciliationRequired(error)
+    else:
+        try:
+            matches = canonical(evidence["data"]) == canonical(payload)
+        except NativeContractError:
+            raise ReconciliationRequired(error) from None
+        if not matches:
+            raise ReconciliationRequired(error)
+    return pending
 
 
 class DurableClient:
@@ -44,7 +296,9 @@ class DurableClient:
         lookup = f"/api/v1/runner/runs/{run_id}/operations/{body['operation_id']}/"
         try:
             limits = self._limits(deadline, checkpoint)
-            result = self.client.request("GET", lookup, **limits)["response"]
+            result = operation_response(
+                self.client.request("GET", lookup, **limits), operation["path"], body
+            )
         except NotFoundError:
             limits = self._limits(deadline, checkpoint)
             result = self.client.request("POST", operation["path"], body, **limits)
@@ -181,7 +435,12 @@ class RecoveryCoordinator:
             return None
         run_id = local["run"]["id"]
         remote = self.remote_run(run_id)
-        verify_claim_identity(local["run"], remote["run"])
+        remote["run"] = verify_claim_identity(
+            local["run"],
+            remote["run"],
+            saved_item=local.get("item"),
+            current_item=remote.get("item"),
+        )
         if remote["run"]["state"] == "obsolete":
             from .controller import OwnershipLost
 
@@ -231,6 +490,55 @@ class RecoveryCoordinator:
                 ) from None
         self.accept_claim(state, result)
 
+    def check_withheld_pending_claim(
+        self, state, result, operation, pending, selection
+    ):
+        from .gates import account_key
+
+        run, item = result["run"], result["item"]
+        run_id, expected = run["id"], operation.get("payload", {})
+        drain = expected.get("drain")
+        try:
+            identifier(run_id)
+            sha(state.get("controller_secret"))
+        except NativeContractError:
+            raise ReconciliationRequired(
+                "Withheld claim lacks original controller ownership."
+            ) from None
+        if (
+            selection is None
+            or selection.workflow != "native"
+            or type(state.get("runner_id")) is not int
+            or type(run.get("runner_id")) is not int
+            or run["runner_id"] != state["runner_id"]
+            or state.get("remote_active_run_id") not in (None, run_id)
+            or operation.get("kind") != "claim"
+            or operation.get("run_id") != run_id
+            or state.get("native")
+            or state.get("processes")
+            or state.get("request")
+            or run.get("context_reference")
+            or run.get("plan_reference")
+            or run.get("evidence_count")
+            or pending.get("run_id") != run_id
+            or pending.get("configuration_revision") != selection.profile_revision
+            or run.get("state") != "active"
+            or type(drain) is not bool
+            or expected != {"run_id": run_id, **selection.claim_data(), "drain": drain}
+            or run.get("configuration_revision") != selection.profile_revision
+            or item["id"] != selection.item_id
+            or item.get("project", {}).get("id") != selection.project_id
+            or item.get("status") != "running"
+            or item.get("execution_ref") != f"runner:{run_id}"
+            or selection.manual_only
+            and item["source"] != "manual"
+            or {account_key(row) for row in pending["accounts"]}
+            != {account_key(row) for row in selection.accounts}
+        ):
+            raise ReconciliationRequired(
+                "Withheld claim differs from the original owned selection."
+            )
+
     def accept_claim(self, state, result):
         from .gates import account_key, effective_account
         from .shared_dispatch import (
@@ -252,11 +560,27 @@ class RecoveryCoordinator:
             )
         if run["state"] == "active":
             expected = operation.get("payload", {})
+            saved = state.get("run")
+            saved_item = saved.get("item") if saved else None
+            selection = TaskSelection.restore(pending.get("selection"))
+            withheld_observation = (
+                not saved
+                and "documentation_catalog_withheld" in run
+                and private_instruction_claim(result)
+            )
+            if withheld_observation:
+                self.check_withheld_pending_claim(
+                    state, result, operation, pending, selection
+                )
+                saved_item = result["item"]
+            run = result["run"] = verify_claim_identity(
+                saved["run"] if saved else run,
+                run,
+                saved_item=saved_item,
+                current_item=result.get("item"),
+            )
             snapshot = run.get("configuration_snapshot", {})
             account = effective_account(snapshot.get("effective", {}))
-            saved = state.get("run")
-            if saved:
-                verify_claim_identity(saved["run"], run)
             if "profile_id" in expected:
                 if (
                     type(run.get("item_id")) is not int
@@ -279,7 +603,6 @@ class RecoveryCoordinator:
                     raise ReconciliationRequired(
                         "Claim response differs from the selected item, profile or account."
                     )
-            selection = TaskSelection.restore(pending.get("selection"))
             if selection is not None:
                 references = snapshot.get("credential_references", [])
                 effective = snapshot.get("effective", {})
@@ -299,6 +622,11 @@ class RecoveryCoordinator:
                     or snapshot.get("revision") != selection.profile_revision
                     or workflow_of_snapshot(snapshot) != selection.workflow
                     or actual != selection.account
+                    or selection.workflow == "triage"
+                    and (
+                        not isinstance(snapshot.get("triage"), dict)
+                        or type(snapshot.get("access_version")) is not int
+                    )
                     or routed_fix(snapshot) != (selection.review_account is not None)
                     or review != selection.review_account
                     or routed_fix(snapshot)
@@ -316,10 +644,26 @@ class RecoveryCoordinator:
                     "The pending claim has no exact task route; retain the original claim for reconciliation."
                 )
             if not result.get("item", {}).get("claim_token"):
+                original_item = saved_item or result.get("item")
                 result = self.request(
                     "POST", f"/api/v1/runner/runs/{run_id}/claim/", {}
                 )
-                verify_claim_identity(run, result["run"])
+                result["run"] = verify_claim_identity(
+                    run,
+                    result["run"],
+                    saved_item=original_item,
+                    current_item=result.get("item"),
+                )
+            if withheld_observation:
+                self.check_withheld_pending_claim(
+                    state, result, operation, pending, selection
+                )
+                try:
+                    identifier(result["item"].get("claim_token"))
+                except NativeContractError:
+                    raise ReconciliationRequired(
+                        "Withheld claim lacks its owned completion token."
+                    ) from None
             state["run"] = result
             state["remote_active_run_id"] = run_id
             self.gates.record_claim(

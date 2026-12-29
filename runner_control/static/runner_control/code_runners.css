@@ -138,6 +138,30 @@
   border-color: var(--danger);
 }
 
+.budget-windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 12px;
+}
+
+.budget-window {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.budget-window [data-budget-drains] label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-block: 4px;
+}
+
+.budget-preview {
+  margin: 0;
+  padding-inline-start: 1.5rem;
+  color: var(--muted);
+}
+
 @container code-runners (max-width: 38rem) {
   .code-runner-row {
     grid-template-columns: minmax(2rem, max-content) minmax(0, 1fr) auto;

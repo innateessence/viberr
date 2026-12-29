@@ -49,6 +49,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.dispatch()
 
+    def request_limit(self):
+        return MAX_ARCHIVE * 4 // 3 + 65536
+
     def dispatch(self):
         supplied = self.headers.get("Authorization", "")
         if not hmac.compare_digest(
@@ -60,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if (
                 length < 0
-                or length > MAX_ARCHIVE * 4 // 3 + 65536
+                or length > self.request_limit()
                 or self.headers.get("Transfer-Encoding")
             ):
                 raise Rejected("Invalid request body length.")

@@ -65,4 +65,7 @@ def compact_result(record: dict) -> None:
     dependency = result.get("dependency_artifact")
     if dependency:
         summary["dependency_artifact_digest"] = digest(canonical(dependency))
+    dynamic_build = result.get("dynamic_build", {})
+    if "plan_digest" in dynamic_build:
+        summary["dynamic_build"] = {"plan_digest": dynamic_build["plan_digest"]}
     record["result"] = summary

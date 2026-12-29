@@ -1,5 +1,6 @@
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.http import JsonResponse
 from django.utils.crypto import constant_time_compare
 from django.views.decorators.cache import never_cache
@@ -8,10 +9,12 @@ from django.views.decorators.debug import sensitive_variables
 from credentials.models import Credential, RunnerPreflightGrant, SubscriptionLogin
 from credentials.redaction import selected_credential_values
 from credentials.subscription_authority import verified_subscription_owner
-from projects.access import github_read_references
+from projects.access import github_credential_references
 from viberr_app.api import read_body, string_field
 from viberr_runner.factory_routing import AGENT_ROLES, factory_role_stage
+from viberr_runner.gates import SUBSCRIPTION_BACKENDS
 from work_queue.models import QueueItem
+from work_queue.trial_scope import current_trial_scope
 
 from .api import run_response
 from .auth import runner_api_view
@@ -24,13 +27,14 @@ from .models import Run
 from .services import (
     RunConflict,
     is_analysis_run,
+    is_triage_run,
     lock_controller,
     owned_run,
     uuid_field,
     verify_active,
 )
 from .settings_models import RunnerSettings
-from .task_routes import WORKFLOW_STAGES, route, workflow_stages
+from .task_routes import BUDGET_CONFLICT_WAIT, WORKFLOW_STAGES, route, workflow_stages
 
 PURPOSES = ("implementation", "review", "issue", "repository")
 PREFLIGHT_SELECTION_FIELDS = {
@@ -39,6 +43,7 @@ PREFLIGHT_SELECTION_FIELDS = {
     "selection_revision",
     "manual_only",
 }
+PUBLICATION_UNAVAILABLE = "The GitHub publication connection is unavailable or duplicates another saved read credential."
 
 
 def unavailable(message="The selected credential is unavailable."):
@@ -77,7 +82,7 @@ def preflight_configuration(data, runner):
         )
         backend, reference = data.get("backend"), data.get("credential_id")
         workflow = item_workflow(item)
-        stage = WORKFLOW_STAGES[workflow]
+        stage = workflow_stages(project["effective"], workflow)[0]
         if "purpose" in data:
             if (
                 data["purpose"] != "review"
@@ -96,6 +101,11 @@ def preflight_configuration(data, runner):
         elif (backend, reference) != (selected_backend, selected_reference):
             unavailable("The preflight account does not match the selected task.")
         return {**profile, "projects": [project]}
+    scope = current_trial_scope()
+    if scope is not None and (
+        not scope or data.get("backend") not in {"codex", "claude"}
+    ):
+        unavailable("Trial task preflight requires an exact scoped candidate.")
     profiles = [
         profile
         for profile in configuration["profiles"]
@@ -142,7 +152,9 @@ def selected_reference(data, runner, document):
             )
         else:
             selected = any(
-                account["backend"] == backend and account["credential_id"] == reference
+                account["backend"] == backend
+                and account["credential_id"] == reference
+                and not account["budget_conflict"]
                 for account in document["accounts"]
             )
         granted = (
@@ -164,10 +176,12 @@ def selected_reference(data, runner, document):
         unavailable("Use a configured preflight account or an owned active run.")
     run = owned_run(runner, uuid_field(data, "run_id"))
     reconciliation = scope == "reconciliation"
+    triage = is_triage_run(run)
     verify_active(
         run,
         uuid_field(data, "claim_token"),
         allow_cancellation=reconciliation,
+        allow_triage=triage,
     )
     purpose = string_field(data, "purpose", max_length=30)
     review = (
@@ -179,6 +193,8 @@ def selected_reference(data, runner, document):
     analysis = is_analysis_run(run)
     if analysis and (reconciliation or purpose != "implementation"):
         unavailable("Private analysis grants permit the implementation purpose only.")
+    if triage and (reconciliation or purpose != "implementation" or "role" in data):
+        unavailable("Private triage grants permit only its selected reviewer account.")
     if run.configuration_snapshot.get("fix_intent") == "private" and (
         reconciliation or purpose == "repository"
     ):
@@ -196,7 +212,11 @@ def selected_reference(data, runner, document):
             )
     if purpose not in PURPOSES:
         unavailable("Choose a supported credential purpose.")
-    workflow = "review" if review else "analysis" if analysis else "native"
+    workflow = (
+        "triage"
+        if triage
+        else "review" if review else "analysis" if analysis else "native"
+    )
     split_factory = run.configuration_snapshot.get("fix_review_routing") is True
     if purpose == "review" or "role" in data:
         role = data.get("role")
@@ -213,7 +233,9 @@ def selected_reference(data, runner, document):
                 "The selected grant purpose does not match a frozen factory role."
             )
     current_purpose = (
-        WORKFLOW_STAGES[workflow] if purpose == "implementation" else purpose
+        WORKFLOW_STAGES[workflow]
+        if purpose == "implementation" and not triage
+        else purpose
     )
     effective = run.configuration_snapshot.get("effective", {})
     reference = effective.get(f"{purpose}_credential_id")
@@ -237,8 +259,10 @@ def selected_reference(data, runner, document):
     if not reconciliation:
         if workflow == "native":
             from .native_services import authorize_fork
+            from .retained_selection import authorize_replay
 
             authorize_fork(run, document)
+            authorize_replay(run, document, project)
         authorize_project_access(run, document, workflow)
     else:
         snapshot = run.configuration_snapshot
@@ -278,11 +302,19 @@ def selected_reference(data, runner, document):
             unavailable(
                 "Revoked access permits read-only reconciliation of an original registered publication."
             )
+        selected = project["effective"]
+        shared_source = (
+            reference
+            == effective.get("issue_credential_id")
+            == effective.get("repository_credential_id")
+            == selected["issue_credential_id"]
+            == selected["repository_credential_id"]
+        )
         if (
             delivery
             and same_access
             and project["reconcile_prs"]
-            and purpose == "repository"
+            and (purpose == "repository" or shared_source)
         ):
             from .native_services import authorize_fork
 
@@ -294,6 +326,8 @@ def selected_reference(data, runner, document):
                 pin_version = False
     provider_purpose = purpose in {"implementation", "review"}
     backend = effective.get(f"{purpose}_backend") if provider_purpose else "github"
+    if backend in SUBSCRIPTION_BACKENDS and document["global"].get("budget_conflict"):
+        unavailable(BUDGET_CONFLICT_WAIT)
     if (
         provider_purpose
         and project["effective"].get(f"{current_purpose}_backend") != backend
@@ -319,10 +353,6 @@ def validate_credential(credential, backend):
         unavailable("The selected credential type is unsupported for its purpose.")
     if credential.kind != Credential.Kind.LOGIN:
         return None
-    if credential.budget_conflict:
-        unavailable(
-            "Choose the subscription's token budget in Connections to resolve conflicting policies."
-        )
     login = SubscriptionLogin.objects.filter(
         credential_id=credential.pk, provider=backend
     ).first()
@@ -350,8 +380,8 @@ def verify_run_credential_version(run, credential):
 
 @sensitive_variables()
 def publication_token(reference, version):
-    read_references = github_read_references()
-    if not reference or reference in read_references:
+    read_references, reserved_references = github_credential_references()
+    if not reference or reference in reserved_references:
         return None
     credential = (
         Credential.objects.select_for_update()
@@ -368,9 +398,10 @@ def publication_token(reference, version):
         return None
     try:
         token = credential.get_secret()["secret"]
+        other_references = (read_references | reserved_references) - {reference}
         if any(
             constant_time_compare(token, value)
-            for value in selected_credential_values(read_references)
+            for value in selected_credential_values(other_references)
         ):
             return None
         return token
@@ -416,10 +447,14 @@ def secret_document(data, runner):
             data.get("scope") == "preflight"
             and data.get("backend") == "github"
             and Run.objects.filter(
-                state=Run.State.ACTIVE, configuration_snapshot__fix_intent="private"
+                Q(configuration_snapshot__fix_intent="private")
+                | Q(configuration_snapshot__workflow="triage"),
+                state=Run.State.ACTIVE,
             ).exists()
         ):
-            unavailable("GitHub preflight waits while an owned private fix is active.")
+            unavailable(
+                "GitHub preflight waits while an owned private fix or assessment is active."
+            )
         RunnerSettings.objects.get_or_create(pk=1)
         RunnerSettings.objects.select_for_update().get(pk=1)
         from django.utils import timezone
@@ -452,8 +487,23 @@ def secret_document(data, runner):
                 not run_credential_version_matches(run, credential)
                 and publication_token(reference, credential.secret_version) is None
             ):
-                unavailable("Select a separate GitHub publication connection.")
-        if data["scope"] == "run" and is_analysis_run(run):
+                unavailable(PUBLICATION_UNAVAILABLE)
+        if data["scope"] == "run" and is_triage_run(run):
+            from .native_services import lock_scope
+            from .triage_authority import (
+                authorize_triage,
+                require_triage_reconciliation,
+            )
+            from .triage_source import triage_input
+
+            run, document = lock_scope(
+                run, uuid_field(data, "claim_token"), allow_triage=True
+            )
+            authorize_triage(run, document, check_reconciliation=False)
+            triage_input(run)
+            verify_run_credential_version(run, credential)
+            require_triage_reconciliation(run.item.project)
+        elif data["scope"] == "run" and is_analysis_run(run):
             from .analysis_authority import authorize_analysis
             from .native_services import lock_scope
 
@@ -478,13 +528,15 @@ def secret_document(data, runner):
 
             if data["purpose"] == "repository":
                 if publication_token(reference, credential.secret_version) is None:
-                    unavailable("Select a separate GitHub publication connection.")
+                    unavailable(PUBLICATION_UNAVAILABLE)
                 authorize_pending_repository_grant(run, uuid_field(data, "claim_token"))
             elif data["purpose"] in {
                 "implementation",
                 "review",
-            } and "review" in workflow_stages(
-                run.configuration_snapshot["effective"], "native"
+            } and (
+                "trial_scope" in run.configuration_snapshot
+                or "review"
+                in workflow_stages(run.configuration_snapshot["effective"], "native")
             ):
                 run, document = lock_scope(run, uuid_field(data, "claim_token"))
                 authorize(run, document)
@@ -500,6 +552,8 @@ def secret_document(data, runner):
             )
         if data["scope"] == "reconciliation":
             result["access_mode"] = "reconciliation-read-only"
+        elif run is not None and is_triage_run(run):
+            result["access_mode"] = "triage-read-only"
         elif data.get("purpose") == "review" and data["scope"] == "run":
             result["access_mode"] = "review-read-only"
         elif (
@@ -518,7 +572,7 @@ def secret_document(data, runner):
                 )
                 and publication_token(reference, credential.secret_version) is None
             ):
-                unavailable("Select a separate GitHub publication connection.")
+                unavailable(PUBLICATION_UNAVAILABLE)
             result["access_mode"] = "preflight-read-only"
         return result
 
@@ -541,6 +595,19 @@ def analysis_source_credential(run, document):
     from .analysis_authority import authorize_analysis
 
     authorize_analysis(run, document)
+    reference = run.configuration_snapshot["effective"]["issue_credential_id"]
+    credential = Credential.objects.select_for_update().filter(pk=reference).first()
+    validate_credential(credential, Credential.Provider.GITHUB)
+    verify_run_credential_version(run, credential)
+    return credential_document(credential)
+
+
+@sensitive_variables()
+def triage_source_credential(run, document):
+    """Read the issue credential for this app process under the triage claim lock."""
+    from .triage_authority import authorize_triage
+
+    authorize_triage(run, document)
     reference = run.configuration_snapshot["effective"]["issue_credential_id"]
     credential = Credential.objects.select_for_update().filter(pk=reference).first()
     validate_credential(credential, Credential.Provider.GITHUB)

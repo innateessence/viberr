@@ -24,7 +24,7 @@ from runner_control.services import (
     REVIEW_FEEDBACK_DISPATCH,
     REVIEW_FEEDBACK_RESULT,
 )
-from runner_control.settings_models import RunnerSchedule, RunnerSettings, TokenBudget
+from runner_control.settings_models import RunnerSchedule, RunnerSettings
 from runner_control.test_findings import completed_review, finding
 from runner_control.test_support import (
     approve_test_project,
@@ -381,8 +381,6 @@ class DashboardTests(TestCase):
         settings.implementation_backend = "codex"
         settings.implementation_model = "gpt-6.2-sol"
         settings.implementation_credential = account
-        account.token_budget = TokenBudget.objects.create(name="Sample budget")
-        account.save(update_fields=["token_budget"])
         settings.save()
         approve_test_project(project, settings, publish_prs=True)
         run = self.run_for(
@@ -651,6 +649,38 @@ class DashboardTests(TestCase):
         settings.paused = True
         settings.save()
         self.assertContains(self.client.get("/"), "Processing is paused")
+
+    def test_reported_missing_usage_has_a_specific_wait_without_a_reserve(self):
+        project = self.project()
+        QueueItem.objects.create(project=project, title="Queued work")
+        profile = provision_test_profile(self.runner)
+        approve_test_project(project, profile, publish_prs=True)
+        [configuration] = shared_configuration(self.runner)["profiles"]
+        [account] = configuration["accounts"]
+        RunnerGateEvidence.objects.create(
+            runner=self.runner,
+            checked_at=NOW,
+            report={
+                "schema_version": 2,
+                "checkpoint": "idle",
+                "configuration_revision": configuration["revision"],
+                "checked_at": NOW.isoformat(),
+                "next_check_at": (NOW + timedelta(seconds=30)).isoformat(),
+                "readings": [
+                    {
+                        "backend": account["backend"],
+                        "credential_id": account["credential_id"],
+                        "status": "missing",
+                        "token_budget": account["token_budget"],
+                        "windows": [],
+                        "window_limits": {},
+                    }
+                ],
+            },
+        )
+        response = self.client.get("/")
+        self.assertContains(response, "Waiting for usable subscription readings")
+        self.assertNotContains(response, "Waiting for a current runner report")
 
     def test_scheduled_profile_does_not_hide_a_nonclaimable_followup(self):
         project = self.project(validation_profile=ValidationChecks.STDLIB)

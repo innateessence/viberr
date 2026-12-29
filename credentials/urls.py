@@ -37,11 +37,6 @@ urlpatterns = [
         name="credential_edit",
     ),
     path(
-        "credentials/<int:credential_id>/budget/",
-        views.credential_budget,
-        name="credential_budget",
-    ),
-    path(
         "credentials/<int:credential_id>/revoke/",
         views.credential_revoke,
         name="credential_revoke",

@@ -17,10 +17,10 @@ from work_queue.services import enqueue_item
 from .auth import token_digest
 from .models import Run, RunnerIdentity
 from .gate_models import RunnerGateEvidence
-from .settings_models import TokenBudget
 from .test_support import (
     approve_test_project,
     provision_test_profile,
+    set_test_token_budgets,
     verify_fixture_subscription,
 )
 
@@ -64,12 +64,12 @@ class RunnerStartupIntegrationTests(LiveServerTestCase):
             name="Synthetic subscription",
             provider="codex",
             kind="login",
-            token_budget=TokenBudget.objects.create(name="Weekly policy"),
         )
         connection.set_secret("managed-subscription-login")
         connection.save()
         verify_fixture_subscription(connection)
         settings = provision_test_profile(self.runner, account=connection)
+        set_test_token_budgets(settings, drains=[("weekly", 1440, 5)])
         approve_test_project(self.item.project, settings, publish_prs=True)
         client = Client(self.live_server_url, self.token)
         stop = Event()

@@ -5,6 +5,9 @@ from fnmatch import fnmatchcase
 import hashlib
 import json
 from pathlib import PurePosixPath
+import re
+
+from .automatic import BUILD_FILENAMES, dependency_path
 
 
 AGENT_ROLES = (
@@ -32,6 +35,9 @@ SURFACE_REVIEWERS = {
     "security": ("reviewer-security",),
     "ui": ("reviewer-ux", "reviewer-ui"),
 }
+VISUAL_SURFACES = {"web-ui": "web", "native-ui": "native"}
+VISUAL_KINDS = {"native", "unknown", "web"}
+SURFACES = {*SURFACE_REVIEWERS, *VISUAL_SURFACES}
 PROTECTED_PATHS = (
     ".github/workflows/**",
     "viberr_executor/validation*",
@@ -46,7 +52,6 @@ PATH_RULES = (
     {"pattern": "static/**", "surfaces": ["ui"]},
     {"pattern": "*.html", "surfaces": ["ui"]},
     {"pattern": "*.css", "surfaces": ["ui"]},
-    {"pattern": "*.js", "surfaces": ["ui"]},
     {"pattern": "*.jsx", "surfaces": ["ui"]},
     {"pattern": "*.tsx", "surfaces": ["ui"]},
     {"pattern": "*.vue", "surfaces": ["ui"]},
@@ -78,6 +83,7 @@ PATH_RULES = (
     {"pattern": "deploy/**", "surfaces": ["security"]},
     {"pattern": ".github/**", "surfaces": ["security"]},
 )
+LEGACY_JS_RULE = {"pattern": "*.js", "surfaces": ["ui"]}
 KNOWN_PATHS = (
     "*.py",
     "*.md",
@@ -95,6 +101,44 @@ KNOWN_PATHS = (
     "deploy/**",
     ".github/**",
 )
+SCRIPT_SUFFIXES = {".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx", ".cts", ".mts"}
+NATIVE_CODE_SUFFIXES = {".kt", ".kts", ".java", ".swift"}
+CODE_SUFFIXES = SCRIPT_SUFFIXES | NATIVE_CODE_SUFFIXES | {".go", ".py"}
+ANDROID_MANIFEST = "androidmanifest.xml"
+NATIVE_SOURCE = re.compile(
+    r"@(?:androidx\.compose\.[\w.]+\.)?(?:Composable|Preview)\b"
+    r"|\b(?:import\s+(?:androidx\.(?:compose|activity|fragment)|android\.(?:app|view|widget)"
+    r"|SwiftUI|UIKit)\b|androidx\.compose\.|(?:Component|AppCompat|Fragment)Activity\b)"
+    r"|['\"]react-native(?:/[^'\"]+)?['\"]"
+    r"|\b(?:setContentView|UIKit\.UIView|SwiftUI\.View)\b"
+    r"|\b(?:from|import)\s+(?:tkinter|PyQt[56]|PySide[26]|wx)\b"
+)
+X11_WINDOW = re.compile(r"\bX(?:OpenDisplay|CreateSimpleWindow)\b")
+WEB_SCRIPT = re.compile(
+    r"\b(?:document|window|customElements)\s*[.\[]"
+    r"|\b(?:HTMLElement|HTMLCanvasElement|createRoot|ReactDOM)\b"
+    r"|\bReact\s*\.\s*createElement\s*\("
+    r"|['\"](?:react-dom(?:/[^'\"]+)?|vue|svelte)['\"]"
+)
+ANDROID_VISUAL = re.compile(
+    r"<(?:activity|activity-alias)\b[^>]*>|\bandroid:(?:theme|icon|roundIcon|label|banner)\s*=\s*['\"][^'\"]+['\"]"
+)
+SECURITY_COMPONENT = re.compile(
+    r"(?:auth|credential|security|middleware|permission|oauth|secret)"
+)
+NATIVE_RESOURCE_DIRS = {
+    "anim",
+    "animator",
+    "color",
+    "drawable",
+    "font",
+    "layout",
+    "menu",
+    "mipmap",
+    "navigation",
+    "transition",
+    "values",
+}
 
 
 class FactoryRoutingError(ValueError):
@@ -168,7 +212,7 @@ def text_list(value, name, allowed=None, maximum=100):
     return result
 
 
-def normalize_configuration(value):
+def normalize_configuration(value, *, legacy=False):
     defaults = default_configuration()
     if not isinstance(value, dict) or set(value) - set(defaults):
         raise FactoryRoutingError("Enter supported factory configuration fields.")
@@ -205,11 +249,12 @@ def normalize_configuration(value):
     if not isinstance(rules, list) or len(rules) > 100:
         raise FactoryRoutingError("Configure at most 100 factory path rules.")
     normalized = {}
-    for rule in [*PATH_RULES, *rules]:
+    required = (*PATH_RULES, LEGACY_JS_RULE) if legacy else PATH_RULES
+    for rule in [*required, *rules]:
         if not isinstance(rule, dict) or set(rule) != {"pattern", "surfaces"}:
             raise FactoryRoutingError("Factory rules need pattern and surfaces.")
         pattern = checked_pattern(rule["pattern"])
-        surfaces = text_list(rule["surfaces"], "surface", SURFACE_REVIEWERS)
+        surfaces = text_list(rule["surfaces"], "surface", SURFACES)
         if not surfaces:
             raise FactoryRoutingError("Factory path rules need at least one surface.")
         normalized.setdefault(pattern, set()).update(surfaces)
@@ -252,20 +297,155 @@ def changed_paths(paths):
     return sorted(result)
 
 
-def route(configuration, intake, paths, *, previous=None):
-    settings = normalize_configuration(configuration)
+def inspectable_visual_path(path):
+    name = PurePosixPath(path.lower())
+    return name.name == ANDROID_MANIFEST or name.suffix in CODE_SUFFIXES
+
+
+def content_visual_kinds(paths, before, after):
+    result = {}
+    for path in paths:
+        if not inspectable_visual_path(path):
+            continue
+        sources = []
+        for files in (before, after):
+            try:
+                source = files[path][1].decode() if path in files else ""
+                if "\x00" in source:
+                    raise ValueError
+            except ValueError:
+                result.setdefault("unknown", set()).add(path)
+            else:
+                sources.append(source)
+        name = PurePosixPath(path.lower())
+        if name.name == ANDROID_MANIFEST:
+            if len(sources) == 2 and ANDROID_VISUAL.findall(
+                sources[0]
+            ) != ANDROID_VISUAL.findall(sources[1]):
+                result.setdefault("native", set()).add(path)
+            continue
+        for source in sources:
+            if NATIVE_SOURCE.search(source) or (
+                name.suffix == ".py"
+                and "libX11" in source
+                and X11_WINDOW.search(source)
+            ):
+                result.setdefault("native", set()).add(path)
+            if name.suffix in SCRIPT_SUFFIXES and WEB_SCRIPT.search(source):
+                result.setdefault("web", set()).add(path)
+    return {kind: sorted(entries) for kind, entries in result.items()}
+
+
+def validate_visual_paths(value, paths):
+    if not isinstance(value, dict) or set(value) - VISUAL_KINDS:
+        raise FactoryRoutingError("Invalid inspected visual path inventory.")
+    for entries in value.values():
+        if changed_paths(entries) != entries or not set(entries) <= set(paths):
+            raise FactoryRoutingError("Visual paths must match the inspected change.")
+    return value
+
+
+def path_requirements(path):
+    parts = PurePosixPath(path.lower()).parts
+    name = parts[-1]
+    suffix = PurePosixPath(name).suffix
+    stem = PurePosixPath(name).stem
+    build = (
+        dependency_path(path)
+        or name
+        in BUILD_FILENAMES
+        | {
+            "gradlew",
+            "gradlew.bat",
+            "gradle-wrapper.jar",
+            "gradle-wrapper.properties",
+            "libs.versions.toml",
+        }
+        or suffix in {".gradle", ".sh"}
+        or (suffix in SCRIPT_SUFFIXES and ".config." in name)
+    )
+    script_test = suffix in SCRIPT_SUFFIXES and (
+        stem.endswith((".test", ".spec", "_test", "_spec"))
+        or any(part in {"test", "tests", "__tests__"} for part in parts[:-1])
+    )
+    web = (
+        suffix in SCRIPT_SUFFIXES
+        and not script_test
+        and any(part in {"components", "pages", "views"} for part in parts[:-1])
+    )
+    native = (
+        (
+            "res" in parts[:-1]
+            and any(
+                part.split("-", 1)[0] in NATIVE_RESOURCE_DIRS for part in parts[:-1]
+            )
+        )
+        or suffix in {".storyboard", ".xib"}
+        or (
+            suffix in NATIVE_CODE_SUFFIXES
+            and stem.endswith(
+                (
+                    "screen",
+                    "activity",
+                    "fragment",
+                    "view",
+                    "viewcontroller",
+                    "composable",
+                )
+            )
+        )
+    )
+    security = (
+        build
+        or name == ANDROID_MANIFEST
+        or (
+            suffix in CODE_SUFFIXES
+            and any(SECURITY_COMPONENT.search(part) for part in parts)
+        )
+    )
+    return web, native, security
+
+
+def visual_requirements(routing):
+    value = routing.get("visual_requirements")
+    if value is None:
+        return ["web"] if "ui" in routing.get("surfaces", []) else []
+    if value != sorted(set(text_list(value, "visual requirement", VISUAL_KINDS))):
+        raise FactoryRoutingError("Visual requirements must be sorted and unique.")
+    return value
+
+
+def route(
+    configuration, intake, paths, *, previous=None, visual_paths=None, legacy=False
+):
+    settings = normalize_configuration(configuration, legacy=legacy)
     paths = changed_paths(paths)
+    inspected = (
+        {} if visual_paths is None else validate_visual_paths(visual_paths, paths)
+    )
     if not isinstance(intake, dict):
         raise FactoryRoutingError("Record the accepted intake assessment.")
     surfaces = set(text_list(intake.get("surfaces", []), "intake surface", maximum=16))
     risk = intake.get("risk", "high")
     if risk not in ("low", "medium", "high"):
         risk = "high"
-    unknown = bool(surfaces - set(SURFACE_REVIEWERS))
+    unknown = bool(surfaces - (set(SURFACE_REVIEWERS) if legacy else SURFACES))
+    visual = set(inspected)
+    generic_ui = "ui" in surfaces
     reviewers = {"reviewer-code"}
     if previous is not None:
-        if not isinstance(previous, dict) or previous.get("settings_digest") != digest(
-            settings
+        candidate_settings = {digest(settings)}
+        if (
+            not legacy
+            and isinstance(previous, dict)
+            and "visual_requirements" not in previous
+        ):
+            candidate_settings.add(
+                digest(normalize_configuration(configuration, legacy=True))
+            )
+        if (
+            not isinstance(previous, dict)
+            or previous.get("settings_digest") not in candidate_settings
         ):
             raise FactoryRoutingError(
                 "Previous routing belongs to different factory settings."
@@ -276,29 +456,55 @@ def route(configuration, intake, paths, *, previous=None):
         surfaces.update(
             text_list(previous.get("surfaces"), "surface", SURFACE_REVIEWERS)
         )
+        visual.update(visual_requirements(previous))
         if previous.get("risk") == "high":
             risk = "high"
         elif previous.get("risk") == "medium" and risk == "low":
             risk = "medium"
     protected = []
     for path in paths:
-        matched = False
+        web, native, security = (
+            (False, False, False) if legacy else path_requirements(path)
+        )
+        native = native or path in inspected.get("native", [])
+        matched = web or native or security
+        if web:
+            visual.add("web")
+        if native:
+            visual.add("native")
+        if security:
+            surfaces.add("security")
         for rule in settings["path_rules"]:
             if fnmatchcase(path, rule["pattern"]):
-                surfaces.update(rule["surfaces"])
-                matched = True
-        if not matched and not any(
-            fnmatchcase(path, pattern) for pattern in settings["known_paths"]
+                matches = set(rule["surfaces"])
+                if "ui" in matches:
+                    visual.add("web")
+                surfaces.update(matches)
+                matched = matched or bool(matches)
+        if (
+            not matched
+            and not (not legacy and PurePosixPath(path.lower()).suffix in CODE_SUFFIXES)
+            and not any(
+                fnmatchcase(path, pattern) for pattern in settings["known_paths"]
+            )
         ):
             unknown = True
         if any(fnmatchcase(path, pattern) for pattern in settings["protected_paths"]):
             protected.append(path)
             surfaces.add("security")
             risk = "high"
-    if unknown:
+    for surface, kind in VISUAL_SURFACES.items():
+        if surface in surfaces:
+            visual.add(kind)
+    if generic_ui and not visual:
+        visual.add("web" if legacy else "unknown")
+    if unknown or "unknown" in visual:
         reviewers.update(settings["unknown_path_reviewers"])
         surfaces.update(SURFACE_REVIEWERS)
         risk = "high"
+        visual.add("unknown")
+    if visual:
+        surfaces.add("ui")
     for surface in surfaces & set(SURFACE_REVIEWERS):
         reviewers.update(SURFACE_REVIEWERS[surface])
     surfaces.intersection_update(SURFACE_REVIEWERS)
@@ -308,18 +514,22 @@ def route(configuration, intake, paths, *, previous=None):
         "required_reviewers": sorted(reviewers),
         "rule_digest": digest(
             {
-                key: settings[key]
-                for key in (
-                    "path_rules",
-                    "known_paths",
-                    "protected_paths",
-                    "unknown_path_reviewers",
-                )
+                **{
+                    key: settings[key]
+                    for key in (
+                        "path_rules",
+                        "known_paths",
+                        "protected_paths",
+                        "unknown_path_reviewers",
+                    )
+                },
+                **({} if legacy else {"classification_version": 2}),
             }
         ),
         "paths_digest": digest(paths),
         "settings_digest": digest(settings),
         "protected_paths": protected,
+        **({} if legacy else {"visual_requirements": sorted(visual)}),
     }
 
 
@@ -346,5 +556,5 @@ def require_route_capabilities(routing, capabilities):
     reviewers = text_list(routing.get("required_reviewers"), "reviewer", REVIEWERS)
     if "reviewer-code" not in reviewers:
         raise FactoryRoutingError("Code review is always required.")
-    browser = any(role in reviewers for role in ("reviewer-ux", "reviewer-ui"))
+    browser = "web" in visual_requirements(routing)
     return capability_checker()(capabilities, reviewers, browser=browser)

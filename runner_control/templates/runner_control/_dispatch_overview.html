@@ -1,7 +1,7 @@
 <section class="panel plan-section" aria-labelledby="profile-eligibility">
   <h2 id="profile-eligibility">Current runner eligibility</h2>
   {% if profiles %}
-  <p class="field-hint">Profiles are listed by configured priority. Turns and weekly drain can change the order for an eligible task.</p>
+  <p class="field-hint">Profiles are listed by configured priority. Turns and drains can change the order for an eligible task.</p>
   {% if workflows_truncated %}<p class="field-hint">Showing waits for up to {{ workflow_limit }} project workflows from a sample of queued work. <a href="{% url 'index' %}?status=queued">View all queued work</a>.</p>{% endif %}
   <ul class="diagnostics-list">
     {% for profile in profiles %}

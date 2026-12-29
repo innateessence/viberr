@@ -8,7 +8,7 @@
 {% endblock %}
 {% block content %}
 <div class="settings-layout">
-  <nav class="section-nav" aria-label="Runner settings sections"><a href="#runner-title">Runner &amp; schedule</a><a href="#task-models">Task models</a><a href="#retention">Retention</a><a href="{% url 'runner_system' %}#runner-gates">Diagnostics</a></nav>
+  <nav class="section-nav" aria-label="Runner settings sections"><a href="#runner-title">Runner &amp; schedule</a><a href="#task-models">Task models</a><a href="#token-budgets">Token budgets</a><a href="#retention">Retention</a><a href="{% url 'runner_system' %}#runner-gates">Diagnostics</a></nav>
   <div class="settings-content">
     <section class="panel composer" aria-labelledby="runner-title">
       <div class="section-heading"><div><h2 id="runner-title">Code runner</h2><p>Choose when this profile can work and which connection and models it uses.</p></div></div>
@@ -21,6 +21,7 @@
         <div class="form-actions"><button class="button-primary" type="submit">Save code runner settings</button></div>
       </form>
       <script src="{% static 'runner_control/model_choices.js' %}" defer></script>
+      <script src="{% static 'runner_control/token_budgets.js' %}" defer></script>
       {% endif %}
     </section>
     <section class="panel composer" aria-labelledby="project-configuration">

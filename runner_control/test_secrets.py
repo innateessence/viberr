@@ -23,9 +23,10 @@ from credentials.models import (
 from credentials.test_models import TEST_KEY
 from projects.models import Project
 from work_queue.services import enqueue_item, requeue_items
+from work_queue.test_fixtures import assess_issue
 
 from .auth import token_digest
-from .configuration import configuration_document, settings_values
+from .configuration import configuration_document, settings_values, shared_configuration
 from .models import Run, RunnerIdentity
 from .services import claim_run
 from .settings_models import ProjectRunnerSettings, RunnerSettings
@@ -178,6 +179,136 @@ class SelectedSecretTests(TestCase):
             {"secret": "repository-private-secret"},
         )
         self.assertNotIn("issue-private-secret", response.content.decode())
+
+    def test_existing_publisher_selected_for_discovery_requires_fresh_approval(self):
+        imports = APISettings.objects.get(pk=1)
+        imports.github_credential = self.repository
+        imports.save()
+        project = configuration_document()["projects"][0]
+        self.assertTrue(project["access_approved"])
+        self.assertFalse(project["publish_prs"])
+        self.assertEqual(self.preflight().status_code, 400)
+
+        approve_test_project(self.project, self.settings, publish_prs=True)
+        publisher = self.project.runner_approvals["1"]["publication"]
+        self.assertIs(publisher["shared"], True)
+        self.assertEqual(self.preflight().status_code, 200)
+
+    def test_one_connection_serves_explicit_discovery_read_and_publication_roles(self):
+        imports = APISettings.objects.get(pk=1)
+        imports.github_credential = self.repository
+        imports.save()
+        self.settings.issue_credential = self.repository
+        self.settings.save(update_fields=["issue_credential"])
+        approve_test_project(self.project, self.settings, publish_prs=True)
+        self.project.runner_approvals["1"]["publication"] = None
+        self.project.save(update_fields=["runner_approvals"])
+        project = configuration_document()["projects"][0]
+        self.assertTrue(project["access_approved"])
+        self.assertFalse(project["native_dispatch_available"])
+        self.assertEqual(self.preflight().status_code, 400)
+
+        approve_test_project(self.project, self.settings, publish_prs=True)
+        response = self.preflight()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["access_mode"], "preflight-read-only")
+        RunnerPreflightGrant.objects.filter(credential=self.repository).delete()
+        self.assertEqual(self.preflight().status_code, 400)
+
+        self.claim()
+        self.assertEqual(
+            [
+                entry["id"]
+                for entry in self.run.configuration_snapshot["credential_references"]
+            ],
+            sorted((self.login.pk, self.repository.pk)),
+        )
+        for purpose in ("issue", "repository"):
+            with self.subTest(purpose=purpose):
+                response = self.run_secret(purpose)
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertEqual(
+                    response.json()["credential"]["id"], self.repository.pk
+                )
+
+    def test_shared_connection_does_not_give_a_private_run_publication_purpose(self):
+        self.settings.issue_credential = self.repository
+        self.settings.save(update_fields=["issue_credential"])
+        approve_test_project(self.project, self.settings)
+        self.claim()
+        source = self.run_secret("issue")
+        self.assertEqual(source.status_code, 200, source.content)
+        self.assertEqual(source.json()["access_mode"], "source-read-only")
+        self.assertEqual(self.run_secret("repository").status_code, 400)
+
+    def test_one_connection_can_be_approved_independently_by_project_and_profile(self):
+        profile = RunnerSettings.objects.create(
+            name="Another runner profile",
+            identity=self.runner,
+            enabled=True,
+            implementation_backend="codex",
+            implementation_model="test-model",
+            implementation_credential=self.login,
+            issue_credential=self.repository,
+            repository_credential=self.repository,
+        )
+        other = Project.objects.create(
+            name="Other", repository_url="https://github.com/example/other"
+        )
+        approve_test_project(self.project, self.settings, publish_prs=True)
+        approve_test_project(other, profile)
+
+        def writes():
+            return {
+                (document["runner_configuration_id"], project["project_id"]): project[
+                    "publish_prs"
+                ]
+                for document in shared_configuration(self.runner)["profiles"]
+                for project in document["projects"]
+            }
+
+        first = (self.settings.pk, self.project.pk)
+        second = (profile.pk, other.pk)
+        self.assertEqual(writes(), {first: True, second: False})
+        approve_test_project(other, profile, publish_prs=True)
+        self.assertEqual(writes(), {first: True, second: True})
+
+    def test_shared_connection_requires_each_runners_grant_and_write_approval(self):
+        profile = RunnerSettings.objects.create(
+            name="Other runner profile",
+            identity=self.other,
+            enabled=True,
+            implementation_backend="codex",
+            implementation_model="test-model",
+            implementation_credential=self.login,
+            issue_credential=self.repository,
+            repository_credential=self.repository,
+        )
+        self.settings.issue_credential = self.repository
+        self.settings.save(update_fields=["issue_credential"])
+        approve_test_project(self.project, self.settings, publish_prs=True)
+        approve_test_project(self.project, profile, publish_prs=True)
+        self.project.runner_approvals[str(profile.pk)]["publication"] = None
+        self.project.save(update_fields=["runner_approvals"])
+
+        self.assertEqual(self.preflight().status_code, 200)
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer other-token"
+        other_grant = RunnerPreflightGrant.objects.create(
+            runner=self.other, credential=self.repository
+        )
+        self.assertEqual(self.preflight().status_code, 400)
+        approve_test_project(self.project, profile, publish_prs=True)
+        response = self.preflight()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["access_mode"], "preflight-read-only")
+
+        other_grant.delete()
+        self.assertEqual(self.preflight().status_code, 400)
+        self.claim()
+        self.assertEqual(self.run_secret().status_code, 404)
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer owner-token"
+        self.assertEqual(self.preflight().status_code, 200)
+        self.assertEqual(self.run_secret().status_code, 200)
 
     def test_selected_backend_preflight_delivers_only_login_reference(self):
         RunnerPreflightGrant.objects.create(runner=self.runner, credential=self.login)
@@ -758,6 +889,9 @@ class SelectedSecretTests(TestCase):
         )
         original = source_issue()
         import_issue(project=self.project, **original)
+        assess_issue(
+            QueueItem.objects.get(project=self.project, source=QueueItem.Source.GITHUB)
+        )
         self.claim()
         before_item = QueueItem.objects.values().get(pk=self.run.item_id)
         before_run = Run.objects.values().get(pk=self.run.pk)

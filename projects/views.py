@@ -15,6 +15,7 @@ from django.views.decorators.debug import sensitive_post_parameters, sensitive_v
 from django.views.decorators.http import require_http_methods, require_POST
 
 from credentials.models import APISettings, Credential
+from runner_control.build_outputs import build_output_paths_are_safe
 from runner_control.configuration import (
     configuration_document,
     configuration_for_settings,
@@ -23,6 +24,7 @@ from runner_control.configuration import (
 from runner_control.findings import active_findings
 from runner_control.plan_presentation import (
     NO_ENABLED_RUNNER,
+    documentation_catalog_is_safe,
     form_presentation_error,
     present_configuration_payload,
     present_workspace_payload,
@@ -154,9 +156,18 @@ def overview_access(projects, default_configuration):
     return approved, writes
 
 
+@sensitive_variables()
 def project_forms_valid(form, runner_form):
     project_valid = form.is_valid()
     runner_valid = runner_form.is_valid()
+    documentation_urls = form.cleaned_data.get("documentation_urls")
+    if not documentation_catalog_is_safe(documentation_urls):
+        form.withhold_documentation_urls(
+            "Enter public documentation URLs free of credential material. Check saved credentials if URLs remain unavailable."
+        )
+    paths = form.cleaned_data.get("build_outputs")
+    if paths is not None and not build_output_paths_are_safe(paths):
+        form.withhold_build_outputs("Enter package paths free of credential material.")
     fork_url = display_fork_url(form["fork_url"].value())
     if fork_url:
         try:
@@ -258,6 +269,8 @@ def display_runner(choice):
             "name",
             "source_name",
             "publication_name",
+            "publication_shared",
+            "publication_reserved",
             "enabled",
             "paused",
             "fix_review_required",
@@ -435,7 +448,12 @@ def save_project_access(form, runner_form, previous, choices, edit_version=""):
             return None, summary
     project = form.save(commit=False)
     project.runner_approvals = approvals
-    project.save()
+    saved_overrides = runner_form.instance.overrides if runner_form.instance else {}
+    overrides_changed = any(
+        value != saved_overrides.get(key, {"mode": "inherit"})
+        for key, value in runner_form.overrides.items()
+    )
+    project.save(touch_updated_at=overrides_changed)
     runner_form.save(project)
     return project, None
 
@@ -458,7 +476,9 @@ def project_edit_version(project, import_credential, effective_checks=None):
             project.runner_approvals,
             project.access_version,
             project.pr_access_version,
+            project.documentation_access_version,
             project.validation_profile,
+            project.build_outputs,
             effective_checks,
             project.max_open_prs,
             project.fork_url,
@@ -471,7 +491,9 @@ def project_edit_version(project, import_credential, effective_checks=None):
 
 
 @require_http_methods(["GET", "POST"])
-@sensitive_post_parameters("fork_url", "access_confirmation")
+@sensitive_post_parameters(
+    "fork_url", "documentation_urls", "build_outputs", "access_confirmation"
+)
 def project_list(request):
     route = request.resolver_match.url_name
     form = ProjectForm(request.POST if request.method == "POST" else None)
@@ -621,7 +643,9 @@ def set_monitoring(request, pk):
 
 
 @require_http_methods(["GET", "POST"])
-@sensitive_post_parameters("fork_url", "access_confirmation")
+@sensitive_post_parameters(
+    "fork_url", "documentation_urls", "build_outputs", "access_confirmation"
+)
 def edit_project(request, pk):
     data = request.POST if request.method == "POST" else None
     lock_credentials = data is not None
@@ -662,6 +686,12 @@ def edit_project(request, pk):
             and not project_fork_url(project, effective)
         ):
             form.withhold_fork_url()
+        if data is None and not documentation_catalog_is_safe(
+            project.documentation_urls
+        ):
+            form.withhold_documentation_urls()
+        if data is None and not build_output_paths_are_safe(project.build_outputs):
+            form.withhold_build_outputs()
         if data is not None and project_forms_valid(form, runner_form):
             saved_project, access_review = save_project_access(
                 form, runner_form, previous, choices, edit_version

@@ -18,7 +18,7 @@ while (($#)); do
     *) break ;;
   esac
 done
-case "$mode" in full|unit|integration|boundary|candidate|operations) ;; *) echo 'Choose full, unit, integration, boundary, candidate, or operations.' >&2; exit 2 ;; esac
+case "$mode" in full|unit|integration|boundary|candidate|operations|trial-builds|trial-rehearsal) ;; *) echo 'Choose full, unit, integration, boundary, candidate, operations, trial-builds, or trial-rehearsal.' >&2; exit 2 ;; esac
 # CI runs the unit suite in its own required job on the same SHA.
 run_unit=false
 if [[ $mode == full || $mode == unit ]]; then run_unit=true; fi
@@ -42,7 +42,7 @@ export BUILDX_CONFIG=${BUILDX_CONFIG:-$scratch/buildx}
 unset VIBERR_API_TOKEN VIBERR_POSTGRES_PASSWORD
 unset VIBERR_CREDENTIAL_KEY DJANGO_SECRET_KEY VIBERR_RUNNER_API_TOKEN
 unset COMPOSE_PROFILES COMPOSE_ENV_FILES
-unset VIBERR_WORKER_MEMORY_LIMIT
+unset VIBERR_WORKER_MEMORY_LIMIT VIBERR_TRIAL_SCOPE
 export COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_PROJECT_NAME=$project VIBERR_DATA_PROJECT=$project
 export COMPOSE_FILE="$recipe/docker-compose.yml"
 export PORT=0 VIBERR_BIND=127.0.0.1 DJANGO_ALLOWED_HOSTS='*'
@@ -137,6 +137,84 @@ observe_phase() {
   ((${#phase_ids[@]} == 4)) || { echo "Expected four running services after $phase." >&2; return 1; }
   printf '%s\n' "${phase_ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -I -c 'import json,re,sys; ids=sys.stdin.read().splitlines(); assert len(set(ids)) == 4 and all(re.fullmatch("[a-f0-9]{64}", value) for value in ids); print(json.dumps({"phase":sys.argv[1],"containers":ids},sort_keys=True))' "$phase" >> "$output/phase-counts.jsonl"
 }
+qualify_trial_worker() {
+  compose exec -T worker python -I -m viberr_executor.compact_worker restart-witness > "$output/restart-witness.json" 2>&1
+  compose kill -s SIGKILL worker > "$output/restart.log" 2>&1
+  start_runtime >> "$output/restart.log" 2>&1
+  qualify_worker > "$output/qualification.json" 2>> "$output/qualification-stages.log"
+}
+copy_trial_fixture() {
+  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint tar "$VIBERR_TOOLS_IMAGE" -C /app/deploy/docker/trial_builds -cf - . |
+    compose exec -T --user 10001:10001 runner sh -ec 'mkdir /tmp/trial-builds && tar --no-same-owner -xf - -C /tmp/trial-builds'
+}
+run_trial_builds() {
+  local fixture=$scratch/source/deploy/docker/trial_builds
+  qualify_trial_worker
+  observe_phase trial-build-boundary
+  copy_trial_fixture > "$output/trial-builds-input.log" 2>&1
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds < "$fixture/acceptance.py" > "$output/trial-builds.json" 2> "$output/trial-builds.log"
+  observe_phase trial-builds
+}
+create_rehearsal_browser() {
+  local phase=$1
+  docker create --rm -i --cidfile "$scratch/rehearsal-$phase.cid" --network "${project}_runner-api" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 1g --pids-limit 128 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,exec,size=256m --volume "${project}_browser-artifacts:/artifacts" --entrypoint python "$VIBERR_BROWSER_IMAGE" -I - "$phase" >/dev/null
+}
+rehearsal_browser() {
+  local phase=$1 container
+  container=$(<"$scratch/rehearsal-$phase.cid")
+  [[ $container =~ ^[a-f0-9]{64}$ ]] || return 1
+  docker start --attach --interactive "$container" < "$recipe/deploy/docker/trial_builds/rehearsal_browser.py"
+}
+run_trial_rehearsal() {
+  local fixture=$recipe/deploy/docker/trial_builds
+  local scope=99:1001,1002 app address app_pid waiting_pid
+  qualify_trial_worker
+  compose exec -T worker python -I -m viberr_executor.compact_worker qualify-roles > "$output/role-qualification.json" 2>&1
+  observe_phase trial-rehearsal-boundary
+  copy_trial_fixture > "$output/trial-rehearsal-input.log" 2>&1
+  docker build --file deploy/docker/Browser.Dockerfile --tag "$VIBERR_BROWSER_IMAGE" . > "$output/browser-build.log" 2>&1
+  docker volume create "${project}_browser-artifacts" > "$output/browser-volume.log"
+  docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges:true --user 0:0 --memory 128m --pids-limit 16 --cpus 1 --volume "${project}_browser-artifacts:/artifacts" --entrypoint python "$VIBERR_TOOLS_IMAGE" -I -c 'import os; os.chmod("/artifacts",0o700); os.chown("/artifacts",10001,10001)'
+  app=$(compose ps -q app)
+  address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"${project}_runner-api\").IPAddress}}" "$app")
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 -e "VIBERR_TRIAL_SCOPE=$scope" app python -m deploy.docker.entrypoint python -m deploy.docker.trial_builds.rehearsal_app "$address" > "$output/trial-rehearsal-app.log" 2>&1 &
+  app_pid=$!
+  compose exec -T --user 10001:10001 runner python -I -c '
+from time import monotonic, sleep
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
+
+deadline = monotonic() + 120
+opener = build_opener(ProxyHandler({}))
+while monotonic() < deadline:
+    try:
+        with opener.open("http://app:8796/queue/", timeout=5) as response:
+            if response.status == 200:
+                break
+    except URLError:
+        sleep(1)
+else:
+    raise SystemExit("The disposable rehearsal app did not become ready.")
+' > "$output/trial-rehearsal-ready.log" 2>&1
+  # Cleanup must know the exact container before the driver can fail or be stopped.
+  create_rehearsal_browser waiting > "$output/trial-rehearsal-browser-waiting.log" 2>&1
+  rehearsal_browser waiting >> "$output/trial-rehearsal-browser-waiting.log" 2>&1 &
+  waiting_pid=$!
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 -e "VIBERR_TRIAL_SCOPE=$scope" -e VIBERR_REHEARSAL_WAIT_CAPTURES=1 runner python -I - /tmp/trial-builds < "$fixture/rehearsal_runner.py" > "$output/trial-rehearsal.json" 2> "$output/trial-rehearsal.log"
+  wait "$waiting_pid"
+  create_rehearsal_browser history > "$output/trial-rehearsal-browser-history.log" 2>&1
+  rehearsal_browser history >> "$output/trial-rehearsal-browser-history.log" 2>&1
+  compose exec -T --user 10001:10001 runner python -I -c '
+import json
+from urllib.request import ProxyHandler, Request, build_opener
+
+request = Request("http://app:8796/rehearsal/stop/", data=b"{}", headers={"Authorization": "Bearer trial-rehearsal-runner"})
+with build_opener(ProxyHandler({})).open(request, timeout=10) as response:
+    assert json.load(response) == {"stopped": True}
+' > "$output/trial-rehearsal-stop.log" 2>&1
+  wait "$app_pid"
+  observe_phase trial-rehearsal
+}
 export_volume() {
   local volume=$1 destination=$2
   if ! docker volume inspect "$volume" >/dev/null 2>&1; then return; fi
@@ -162,6 +240,15 @@ cleanup() {
     failure_state restored > "$output/failure-restored-state.jsonl" 2> "$output/failure-restored-state.log" || true
   fi
   compose logs --no-color --tail 100 > "$output/services.log" 2>&1 || true
+  if [[ ${mode:-} == trial-rehearsal ]]; then
+    for phase in waiting history; do
+      [[ -s $scratch/rehearsal-$phase.cid ]] || continue
+      container=$(<"$scratch/rehearsal-$phase.cid")
+      if [[ $container =~ ^[a-f0-9]{64}$ ]] && docker container inspect "$container" >/dev/null 2>&1; then
+        docker rm -f "$container" >> "$output/browser-cleanup.log" 2>&1 || ! docker container inspect "$container" >/dev/null 2>&1 || cleanup_status=1
+      fi
+    done
+  fi
   export_volume "${project}_browser-artifacts" "$output/browser" || cleanup_status=1
   restored down --volumes --remove-orphans > "$output/restore-cleanup.log" 2>&1 || cleanup_status=1
   compose down --volumes --remove-orphans > "$output/cleanup.log" 2>&1 || cleanup_status=1
@@ -241,6 +328,10 @@ VIBERR_WORKER_IMAGE_ID=$(docker image inspect "$VIBERR_WORKER_IMAGE" --format '{
 export VIBERR_RUNNER_IMAGE_ID VIBERR_WORKER_IMAGE_ID
 recipe=$scratch/source
 cd "$recipe"
+if [[ $mode == full || $mode == unit || $mode == boundary || $mode == candidate ]]; then
+  stage='worker subprocess tests (automatic-subprocess-tests.log)'
+  docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --security-opt no-new-privileges:true --user 0:0 --memory 512m --memory-swap 512m --pids-limit 64 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,exec,size=64m -e VIBERR_TEST_AUTOMATIC_SUBPROCESS=1 --entrypoint python "$VIBERR_WORKER_IMAGE" -I -m unittest -v viberr_executor.test_automatic_evidence.AutomaticSubprocessTests > "$output/automatic-subprocess-tests.log" 2>&1
+fi
 stage='Compose audit and startup (compose-audit.log, start.log)'
 check_worker_memory default "$((8 * 1024**3))"
 VIBERR_WORKER_MEMORY_LIMIT=32g check_worker_memory override "$((32 * 1024**3))"
@@ -261,6 +352,14 @@ mapfile -t ids <<< "$id_listing"
 docker inspect "${ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -m deploy.docker.audit --inspect > "$output/runtime-inspection.json"
 docker stats --no-stream --no-trunc --format '{{json .}}' "${ids[@]}" > "$output/idle-resources.jsonl"
 observe_phase startup
+if [[ $mode == trial-builds ]]; then
+  stage='trial builds (qualification-stages.log, trial-builds-input.log, trial-builds.log)'
+  run_trial_builds
+fi
+if [[ $mode == trial-rehearsal ]]; then
+  stage='trial rehearsal (qualification-stages.log and trial-rehearsal logs)'
+  run_trial_rehearsal
+fi
 if [[ $run_unit == true ]]; then
   stage='Django checks (application-tests.log)'
   docker run --rm --network "${project}_database" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 10001:10001 --memory 2g --pids-limit 128 --cpus 2 --tmpfs /tmp:rw,nosuid,nodev,exec,size=2048m --volume "${project}_application-secrets:/run/viberr/application:ro" --volume "${project}_database-secrets:/run/viberr/database:ro" -e DJANGO_DEBUG=True -e VIBERR_POSTGRES_HOST=postgres -e "VIBERR_POSTGRES_DB=$VIBERR_POSTGRES_DB" -e "VIBERR_POSTGRES_USER=$VIBERR_POSTGRES_USER" --entrypoint sh "$VIBERR_TOOLS_IMAGE" -c 'cp -R /app /tmp/test-source && cd /tmp/test-source && if [ "$#" -gt 0 ]; then set -- "$@" deploy.docker; fi; python -m deploy.docker.entrypoint python manage.py test "$@" --noinput && python -m deploy.docker.entrypoint python manage.py makemigrations --check --dry-run && python -m deploy.docker.entrypoint python manage.py check' sh "$@" > "$output/application-tests.log" 2>&1
@@ -272,7 +371,7 @@ if [[ $mode == full || $mode == unit || $mode == candidate ]]; then
   package_image=$project-packaging:checks
   docker build --file "$recipe/deploy/docker/Packaging.Dockerfile" --build-arg "SOURCE_IMAGE=$source_image" --build-arg "WORKER_IMAGE=$VIBERR_WORKER_IMAGE" --build-arg "TOOLS_IMAGE=$VIBERR_TOOLS_IMAGE" --tag "$package_image" "$recipe" > "$output/packaging-build.log" 2>&1
   package_id=$(docker image inspect "$package_image" --format '{{.Id}}')
-  docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --security-opt no-new-privileges:true --memory 2g --memory-swap 2g --pids-limit 128 --cpus 2 --tmpfs /work:rw,nosuid,nodev,exec,size=1024m,uid=1000,gid=1000,mode=0700 --tmpfs /home/task:rw,nosuid,nodev,exec,size=32m,uid=1000,gid=1000,mode=0700 --tmpfs /tmp:rw,nosuid,nodev,exec,size=128m --tmpfs /input:rw,nosuid,nodev,noexec,size=40m,mode=0711 --tmpfs /secrets:rw,nosuid,nodev,noexec,size=64k,mode=0711 --tmpfs /control:rw,nosuid,nodev,noexec,size=128m,mode=0700 --tmpfs /opt/candidate:rw,nosuid,nodev,exec,size=4m,mode=0755 -e "VIBERR_CHECK_IMAGE_ID=$package_id" -e "VIBERR_CHECK_COMMIT=$commit" -e "VIBERR_CHECK_BASE=$base" -e "VIBERR_CHECK_INTRODUCTION=$introduction" "$package_image" > "$output/packaging.log" 2>&1
+  docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --security-opt no-new-privileges:true --memory 2g --memory-swap 2g --pids-limit 128 --cpus 2 --tmpfs /workspace:rw,nosuid,nodev,exec,size=1024m,mode=0711 --tmpfs /home/task:rw,nosuid,nodev,exec,size=32m,uid=1000,gid=1000,mode=0700 --tmpfs /tmp:rw,nosuid,nodev,exec,size=128m --tmpfs /input:rw,nosuid,nodev,noexec,size=40m,mode=0711 --tmpfs /secrets:rw,nosuid,nodev,noexec,size=64k,mode=0711 --tmpfs /control:rw,nosuid,nodev,noexec,size=128m,mode=0700 --tmpfs /opt/candidate:rw,nosuid,nodev,exec,size=4m,mode=0755 -e "VIBERR_CHECK_IMAGE_ID=$package_id" -e "VIBERR_CHECK_COMMIT=$commit" -e "VIBERR_CHECK_BASE=$base" -e "VIBERR_CHECK_INTRODUCTION=$introduction" "$package_image" > "$output/packaging.log" 2>&1
 fi
 if [[ $mode == full || $mode == boundary || $mode == candidate || $mode == operations ]]; then
   stage='worker restart and qualification (qualification-stages.log, restart.log)'

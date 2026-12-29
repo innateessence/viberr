@@ -37,14 +37,6 @@ class Credential(models.Model):
     encrypted_payload = models.TextField(editable=False)
     secret_version = models.PositiveIntegerField(default=1, editable=False)
     revoked_at = models.DateTimeField(null=True, blank=True, editable=False)
-    token_budget = models.ForeignKey(
-        "runner_control.TokenBudget",
-        on_delete=models.PROTECT,
-        null=True,
-        blank=True,
-        related_name="subscriptions",
-    )
-    budget_conflict = models.BooleanField(default=False, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -84,10 +76,6 @@ class Credential(models.Model):
         if not self.encrypted_payload:
             raise ValidationError("Enter a secret before saving the credential.")
         self.validate_provider_kind()
-        if self.kind != self.Kind.LOGIN and self.token_budget_id:
-            raise ValidationError(
-                {"token_budget": "Choose a budget on a subscription connection."}
-            )
         if not self.pk:
             return
         original = (

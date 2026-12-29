@@ -1,8 +1,10 @@
 from pathlib import Path
+from runpy import run_path
 import shlex
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 
 class CommandFailureTests(unittest.TestCase):
@@ -123,6 +125,31 @@ failure_state() { echo '{"oom_killed":false}'; }
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(evidence, "")
 
+    def test_rehearsal_cleanup_removes_only_the_recorded_browser_container(self):
+        stub = """
+mode=trial-rehearsal
+mkdir "$scratch"
+printf -v owned '%064d' 1
+printf '%s' "$owned" > "$scratch/rehearsal-waiting.cid"
+printf 'unrelated-container' > "$scratch/rehearsal-history.cid"
+removed=''
+docker() {
+  if [[ $* == "container inspect $owned" ]]; then return 0; fi
+  if [[ $1 == rm ]]; then removed+="$3"; return 0; fi
+  return 1
+}
+compose() {
+  if [[ $1 == down ]]; then [[ $removed == "$owned" ]]; fi
+}
+restored() { :; }
+export_volume() { :; }
+"""
+        result, evidence = self.failed_cleanup(0, stub)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            evidence, '{"original_status":0,"cleanup_status":0,"final_status":0}\n'
+        )
+
     def test_failed_phase_listing_does_not_write_count_proof(self):
         function = self.section("checks.sh", "observe_phase() {", "export_volume() {")
         stub = "project=probe; docker() { printf '%064d\\n' 1 2 3 4; return 24; };\n"
@@ -137,6 +164,205 @@ failure_state() { echo '{"oom_killed":false}'; }
             )
             self.assertFalse((Path(directory) / "phase-counts.jsonl").exists())
         self.assertEqual(result.returncode, 24, result.stderr)
+
+    def trial_builds(
+        self,
+        *,
+        qualification_status=0,
+        archive_status=0,
+        transfer_status=0,
+        driver_status=0,
+    ):
+        function = self.section(
+            "checks.sh", "qualify_trial_worker() {", "create_rehearsal_browser() {"
+        )
+        stub = """
+VIBERR_TOOLS_IMAGE=exported-tools
+docker() {
+  [[ $* == *'--network none --read-only --cap-drop ALL'* ]]
+  [[ $* == *'--entrypoint tar exported-tools -C /app/deploy/docker/trial_builds -cf - .' ]]
+  tar -C "$scratch/source/deploy/docker/trial_builds" -cf - .
+  return "$ARCHIVE_STATUS"
+}
+compose() {
+  if [[ $* == *'tar --no-same-owner -xf - -C /tmp/trial-builds' ]]; then
+    printf '%s\n' "$*" >> "$output/trace"
+    tar -tf -
+    return "$TRANSFER_STATUS"
+  fi
+  if [[ $* == *'python -I - /tmp/trial-builds' ]]; then
+    [[ $* == *'--user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner'* ]]
+    cat >/dev/null
+    echo 'driver diagnostics' >&2
+    if ((DRIVER_STATUS == 0)); then echo '{"passed":true}'; fi
+    return "$DRIVER_STATUS"
+  fi
+  printf '%s\n' "$*" >> "$output/trace"
+}
+start_runtime() { :; }
+qualify_worker() { return "$QUALIFICATION_STATUS"; }
+observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
+"""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "source/deploy/docker/trial_builds"
+            fixture.mkdir(parents=True)
+            (fixture / "acceptance.py").write_text("trusted acceptance input")
+            result = self.run_shell(
+                f"scratch={shlex.quote(directory)}\noutput=$scratch\n"
+                f"QUALIFICATION_STATUS={qualification_status}\nARCHIVE_STATUS={archive_status}\n"
+                f"TRANSFER_STATUS={transfer_status}\nDRIVER_STATUS={driver_status}\n"
+                + stub
+                + function
+                + "\nrun_trial_builds\n"
+            )
+            evidence = {
+                path.name: path.read_text() for path in root.iterdir() if path.is_file()
+            }
+        return result, evidence
+
+    def test_trial_builds_require_worker_qualification_before_copying_fixtures(self):
+        result, evidence = self.trial_builds(qualification_status=41)
+        self.assertEqual(result.returncode, 41, result.stderr)
+        self.assertNotIn("/tmp/trial-builds", evidence["trace"])
+        self.assertNotIn("trial-builds.json", evidence)
+
+    def test_trial_builds_stop_before_driver_when_fixture_transfer_fails(self):
+        for command in ("archive_status", "transfer_status"):
+            with self.subTest(command=command):
+                result, evidence = self.trial_builds(**{command: 43})
+                self.assertEqual(result.returncode, 43, result.stderr)
+                self.assertNotIn("trial-builds.json", evidence)
+
+    def test_trial_builds_preserve_driver_failure_and_keep_diagnostics_separate(self):
+        result, evidence = self.trial_builds(driver_status=42)
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertEqual(evidence["trial-builds.json"], "")
+        self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
+        self.assertNotIn("\ntrial-builds\n", evidence["trace"])
+
+    def test_trial_builds_report_clean_json_and_the_exported_fixture_stream(self):
+        result, evidence = self.trial_builds()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
+        self.assertIn("./acceptance.py\n", evidence["trial-builds-input.log"])
+        self.assertIn("exec -T --user 10001:10001 runner sh -ec", evidence["trace"])
+        self.assertIn("\ntrial-builds\n", evidence["trace"])
+
+    def test_trial_rehearsal_requires_current_qualified_roles_before_copying(self):
+        function = self.section(
+            "checks.sh", "run_trial_rehearsal() {", "export_volume() {"
+        )
+        stub = """
+qualify_trial_worker() { printf 'boundary\n' >> "$output/trace"; }
+compose() {
+  [[ $* == 'exec -T worker python -I -m viberr_executor.compact_worker qualify-roles' ]]
+  printf 'roles\n' >> "$output/trace"
+  return 44
+}
+observe_phase() { printf 'observe\n' >> "$output/trace"; }
+copy_trial_fixture() { printf 'copy\n' >> "$output/trace"; }
+"""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self.run_shell(
+                f"recipe={shlex.quote(directory)}\noutput=$recipe\n"
+                + stub
+                + function
+                + "\nrun_trial_rehearsal\n"
+            )
+            self.assertEqual(result.returncode, 44, result.stderr)
+            self.assertEqual((root / "trace").read_text(), "boundary\nroles\n")
+
+    def test_rehearsal_browser_navigates_to_the_resolved_app_address(self):
+        script = Path(__file__).with_name("trial_builds") / "rehearsal_browser.py"
+        playwright = {"playwright": Mock(), "playwright.sync_api": Mock()}
+        with (
+            patch.dict("sys.modules", playwright),
+            patch("socket.gethostbyname", return_value="192.0.2.10") as resolve,
+        ):
+            browser = run_path(str(script))
+        resolve.assert_called_once_with("app")
+
+        url = "http://192.0.2.10:8796/queue/"
+        page = Mock(url=url)
+        page.goto.return_value.status = 200
+        browser["open_page"](page, "/queue/", "Queue")
+        page.goto.assert_called_once_with(url, wait_until="load", timeout=12000)
+        page.get_by_role.assert_called_once_with(
+            "heading", name="Queue", exact=True, level=1
+        )
+
+    def test_rehearsal_registers_the_waiting_browser_before_abrupt_driver_exit(self):
+        functions = self.section(
+            "checks.sh", "create_rehearsal_browser() {", "export_volume() {"
+        ) + self.section("checks.sh", "cleanup() {", "trap cleanup EXIT")
+        stub = """
+mode=trial-rehearsal
+project=probe
+VIBERR_TOOLS_IMAGE=tools
+VIBERR_BROWSER_IMAGE=browser
+owner_shell=$BASHPID
+printf -v owned '%064d' 1
+qualify_trial_worker() { :; }
+observe_phase() { :; }
+copy_trial_fixture() { :; }
+restored() { :; }
+failure_state() { :; }
+export_volume() { :; }
+compose() {
+  if [[ $1 == ps ]]; then
+    echo app-id
+  elif [[ $* == *'VIBERR_REHEARSAL_WAIT_CAPTURES=1 runner'* ]]; then
+    [[ $(<"$scratch/rehearsal-waiting.cid") == "$owned" ]] || return 91
+    printf 'driver\n' >> "$output/trace"
+    if ((expected == 143)); then kill -TERM "$$"; fi
+    return 42
+  fi
+}
+docker() {
+  case "$1:$2" in
+    create:--rm)
+      [[ $BASHPID == "$owner_shell" && $4 == --cidfile ]]
+      [[ $5 == "$scratch/rehearsal-waiting.cid" && $* == *'--network probe_runner-api --read-only --cap-drop ALL'* ]]
+      printf '%s' "$owned" > "$5"
+      printf 'register\n' >> "$output/trace"
+      ;;
+    start:--attach) [[ $3 == --interactive && $4 == "$owned" ]]; cat >/dev/null ;;
+    inspect:--format) echo 172.30.0.10 ;;
+    container:inspect) [[ $3 == "$owned" ]] ;;
+    rm:-f)
+      [[ $3 == "$owned" ]]
+      printf 'remove\n' >> "$output/trace"
+      ;;
+    *:inspect) return 1 ;;
+  esac
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+run_trial_rehearsal
+"""
+        for expected in (42, 143):
+            with self.subTest(expected=expected), TemporaryDirectory() as directory:
+                root = Path(directory)
+                fixture = root / "deploy/docker/trial_builds"
+                fixture.mkdir(parents=True)
+                (fixture / "rehearsal_runner.py").touch()
+                (fixture / "rehearsal_browser.py").touch()
+                (root / "scratch").mkdir()
+                result = self.run_shell(
+                    f"recipe={shlex.quote(directory)}\noutput=$recipe\nscratch=$recipe/scratch\nexpected={expected}\n"
+                    + functions
+                    + stub
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(
+                    (root / "trace").read_text(), "register\ndriver\nremove\n"
+                )
+                self.assertEqual(
+                    (root / "exit-status.json").read_text(),
+                    f'{{"original_status":{expected},"cleanup_status":0,"final_status":{expected}}}\n',
+                )
 
     def test_failed_initial_listing_stops_before_audit(self):
         section = self.section("checks.sh", "id_listing=", "((${#ids[@]}")

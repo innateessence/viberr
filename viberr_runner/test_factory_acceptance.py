@@ -1,6 +1,8 @@
+from base64 import b64encode
 from contextlib import redirect_stdout
 from copy import deepcopy
 from datetime import timedelta
+from hashlib import sha256
 from importlib.util import find_spec
 import io
 import json
@@ -10,7 +12,7 @@ import socket
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from uuid import UUID
 
 from viberr_runner import factory_acceptance as factory
@@ -172,7 +174,7 @@ def chain(allowance=100):
         },
     }
     paths = ["work_queue/models.py"]
-    payloads["routing"] = route(configuration, payloads["intake"], paths)
+    payloads["routing"] = route(configuration, payloads["intake"], paths, legacy=True)
     plan = {
         "id": identity(3),
         "context_id": identity(2),
@@ -476,6 +478,21 @@ class FactoryChainTests(unittest.TestCase):
         self.assertEqual(result["required_reviewers"], ["reviewer-code"])
         self.assertEqual(result["rounds"], 1)
 
+    def test_visual_inputs_on_a_code_reviewer_cannot_qualify(self):
+        reviewer = next(
+            entry["document"]
+            for entry in self.entries
+            if entry["role"] == "reviewer-code"
+        )
+        intent = next(
+            entry["data"]
+            for entry in self.native
+            if entry["operation_id"] == reviewer["execution"]["intent_id"]
+        )
+        intent["data"]["session"]["manifest"]["visual_inputs_digest"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "exact required capture inputs"):
+            self.check()
+
     def test_missing_reviewer_does_not_become_a_pass(self):
         self.entries = [
             entry for entry in self.entries if entry["role"] != "reviewer-code"
@@ -754,6 +771,293 @@ class ObserveTests(unittest.TestCase):
         self.assertFalse(report["qualified"])
         self.assertEqual(report["merge_writes"], 0)
         self.client.request.assert_not_called()
+
+
+@unittest.skipUnless(
+    SDK_AVAILABLE, "Executor SDK is required for issue directive parsing."
+)
+class FactoryCollectionTests(unittest.TestCase):
+    def setUp(self):
+        selected, _, first, _, _ = chain()
+        second = deepcopy(first)
+        second.update(
+            run_id=identity(2),
+            issue_number=11,
+            claimed_at="2026-11-22T00:04:00+00:00",
+            finished_at="2026-11-22T00:05:00+00:00",
+        )
+        second["delivery"]["workspace"].update(
+            base_revision="d" * 40, commit_sha="e" * 40
+        )
+        second["delivery"]["delivery"]["pull_request"]["number"] = 21
+        self.state = {
+            "scenario": selected,
+            "scenario_digest": digest(selected),
+            "operation_id": identity(99),
+            "runs": [first["run_id"], second["run_id"]],
+        }
+        self.issues = {10: {"body": "first"}, 11: {"body": "Depends on: #10"}}
+        self.runs = {
+            record["run_id"]: {
+                "run": {"state": "completed", "native_outcome": "delivered"}
+            }
+            for record in (first, second)
+        }
+        self.client = SimpleNamespace(request=self.queue_response)
+        self.comparison = {
+            "status": "identical",
+            "merge_base_commit": {"sha": "d" * 40},
+        }
+        pulls = {
+            number: {
+                "state": "closed",
+                "merged": True,
+                "head": {"sha": record["delivery"]["workspace"]["commit_sha"]},
+                "merge_commit_sha": merge_sha,
+                "merged_at": timestamp,
+                "merged_by": {"id": 8, "login": "operator", "type": "User"},
+            }
+            for number, record, merge_sha, timestamp in (
+                (20, first, "d" * 40, "2026-11-22T00:03:00+00:00"),
+                (21, second, "f" * 40, "2026-11-22T00:06:00+00:00"),
+            )
+        }
+        self.github = SimpleNamespace(
+            read_only=True,
+            request=self.github_response,
+            pull=lambda _repository, number: pulls[number],
+        )
+        self.records = {record["run_id"]: record for record in (first, second)}
+
+    def queue_response(self, method, path):
+        self.assertEqual(method, "GET")
+        run_id = path.split("/")[-2]
+        return {"run": None} if run_id == "active" else self.runs[run_id]
+
+    def github_response(self, method, path):
+        self.assertEqual(method, "GET")
+        if path.startswith("/repos/owner/repo/issues/"):
+            return self.issues[int(path.rsplit("/", 1)[1])]
+        self.assertEqual(path, f"/repos/owner/repo/compare/{'d' * 40}...{'d' * 40}")
+        return self.comparison
+
+    def set_second_body(self, body):
+        self.issues[11]["body"] = body
+        self.state["scenario"]["tasks"][1]["body_digest"] = digest(body)
+        self.state["scenario_digest"] = digest(self.state["scenario"])
+
+    def collect(self, *, evidence_kind="live"):
+        state = {**self.state, "snapshots": {}, "evidence_kind": evidence_kind}
+        with patch.multiple(
+            factory,
+            collect_run=lambda _queue, _github, run_id, *_args, **_kwargs: self.records[
+                run_id
+            ],
+            evidence_entries=Mock(return_value=[]),
+            factory_artifacts=Mock(),
+            factory_documents=Mock(),
+            check_factory_chain=Mock(return_value={"visual_requirements": []}),
+            verify_native_receipts=Mock(),
+            verify_checks=Mock(return_value=[]),
+            verify_stack=Mock(),
+            verify_failures=Mock(return_value=[]),
+        ):
+            return factory.collect(
+                self.client, self.github, state, stack_report={}, capabilities={}
+            )
+
+    def test_inferred_prerequisite_cannot_replace_the_explicit_directive(self):
+        from viberr_runner.triage import triage_context, validate_triage
+
+        body = "This work depends on #10."
+        self.set_second_body(body)
+        context = triage_context(
+            number=11,
+            title="Second source task",
+            body=body,
+            comments=[],
+            related=[{"number": 10, "title": "First source task"}],
+        )
+        self.runs[identity(2)]["item"] = {
+            "assessment": validate_triage(
+                {
+                    "recommendation": "ready",
+                    "reason": "The scope is clear.",
+                    "question": "",
+                    "prerequisites": [{"number": 10, "evidence": body}],
+                },
+                context,
+            )
+        }
+        self.assertEqual(
+            self.runs[identity(2)]["item"]["assessment"]["prerequisites"],
+            [{"number": 10, "evidence": body}],
+        )
+        with self.assertRaisesRegex(ValueError, "must declare its actual prerequisite"):
+            self.collect()
+
+    def test_directive_examples_and_negations_do_not_qualify(self):
+        for body in (
+            "Example:\n```text\nDepends on: #10\n```",
+            "Example:\n~~~text\nDepends on: #10\n~~~",
+            "> Depends on: #10",
+            '"Depends on: #10"',
+            "<blockquote>\nDepends on: #10\n</blockquote>",
+            "<PRE class='example'>\nDepends on: #10\n</PRE>",
+            "<code>\nDepends on: #10\n</code>",
+            "<q>\nDepends on: #10\n</q>",
+            "<blockquote>\n<blockquote>Example</blockquote>\nDepends on: #10\n</blockquote>",
+            '<pre title="</pre>">\nDepends on: #10\n</pre>',
+            "<!--\nDepends on: #10\n-->",
+            "Example: <!-- note -->Depends on: #10",
+            "Depends on: #10 <!-- note --> is no longer required.",
+            "    Depends on: #10",
+            "Do not write Depends on: #10.",
+            "Depends on: #10 is no longer required.",
+            "depends on: #10",
+            "Depends on: #100",
+        ):
+            with self.subTest(body=body):
+                self.set_second_body(body)
+                with self.assertRaisesRegex(
+                    ValueError, "must declare its actual prerequisite"
+                ):
+                    self.collect()
+
+    def test_body_directive_allows_a_comma_separated_list_after_the_prerequisite(self):
+        body = (
+            "Implement the second source task.\n\n"
+            "<pre>\nExample text\n</pre>\n"
+            "<!-- note -->\nDepends on: #10, #12\n<!--\nAnother note\n-->"
+        )
+        self.set_second_body(body)
+        self.assertTrue(self.collect()["qualified"])
+
+    def test_merge_status_without_ancestry_cannot_qualify(self):
+        del self.comparison["merge_base_commit"]
+        with self.assertRaisesRegex(
+            ValueError, "does not contain A's actual human merge"
+        ):
+            self.collect()
+
+    def test_fixture_collection_cannot_qualify_even_with_complete_observations(self):
+        for evidence_kind, expected in (
+            ("live", "qualified"),
+            ("fixture", "not-qualified"),
+        ):
+            with self.subTest(evidence_kind=evidence_kind):
+                report = self.collect(evidence_kind=evidence_kind)
+                self.assertEqual(report["stage"], "complete")
+                self.assertEqual(report["missing_prerequisites"], [])
+                self.assertEqual(report["qualified"], evidence_kind == "live")
+                self.assertEqual(report["release_status"], expected)
+
+
+class FactoryCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.scenario, _, self.collected, _, _ = chain()
+        self.workspace = self.collected["delivery"]["workspace"]
+        self.workflow_path = self.scenario["required_checks"][0]["workflow_path"]
+        self.trusted_workflow = self.workflow(b"name: Trusted validation\n")
+        self.changed_workflow = self.workflow(b"name: Candidate validation\n")
+        self.scenario["required_checks"][0]["workflow_digest"] = sha256(
+            b"name: Trusted validation\n"
+        ).hexdigest()
+        self.github = factory.MergeGitHub("test-token", read_only=True)
+
+    def workflow(self, content):
+        return {
+            "type": "file",
+            "encoding": "base64",
+            "path": self.workflow_path,
+            "content": b64encode(content).decode(),
+        }
+
+    def verify(self):
+        return factory.verify_checks(self.github, self.collected, self.scenario)
+
+    def test_candidate_workflow_cannot_supply_missing_base_ci(self):
+        with (
+            patch.object(
+                self.github,
+                "request",
+                side_effect=[{"message": "Not Found"}, self.trusted_workflow],
+            ) as request,
+            patch.object(self.github, "checks") as checks,
+            self.assertRaisesRegex(
+                factory.DeliveryError, "Trusted provider file could not be read"
+            ),
+        ):
+            self.verify()
+        request.assert_called_once_with(
+            "GET",
+            f"/repos/owner/repo/contents/{self.workflow_path}?ref={self.workspace['base_revision']}",
+        )
+        checks.assert_not_called()
+
+    def test_missing_or_changed_head_ci_cannot_satisfy_required_checks(self):
+        for candidate, message in (
+            ({"message": "Not Found"}, "Trusted provider file could not be read"),
+            (self.changed_workflow, "Trusted workflow definition changed"),
+        ):
+            with (
+                self.subTest(candidate=candidate),
+                patch.object(
+                    self.github,
+                    "request",
+                    side_effect=[self.trusted_workflow, candidate],
+                ),
+                patch.object(self.github, "checks") as checks,
+                self.assertRaisesRegex((factory.DeliveryError, ValueError), message),
+            ):
+                self.verify()
+            checks.assert_not_called()
+
+    def test_identical_base_and_head_workflow_must_match_the_frozen_digest(self):
+        with (
+            patch.object(
+                self.github, "request", side_effect=[self.changed_workflow] * 2
+            ),
+            patch.object(self.github, "checks") as checks,
+            self.assertRaisesRegex(ValueError, "differs from its pinned digest"),
+        ):
+            self.verify()
+        checks.assert_not_called()
+
+    def test_trusted_workflow_without_required_check_result_cannot_qualify(self):
+        with (
+            patch.object(
+                self.github,
+                "request",
+                side_effect=[
+                    self.trusted_workflow,
+                    self.trusted_workflow,
+                    {"check_runs": []},
+                ],
+            ) as request,
+            self.assertRaisesRegex(
+                factory.MergeWait, "Required remote check is missing"
+            ),
+        ):
+            self.verify()
+        repository_path = "/repos/owner/repo"
+        base = self.workspace["base_revision"]
+        head = self.workspace["commit_sha"]
+        self.assertEqual(
+            request.call_args_list,
+            [
+                call(
+                    "GET", f"{repository_path}/contents/{self.workflow_path}?ref={base}"
+                ),
+                call(
+                    "GET", f"{repository_path}/contents/{self.workflow_path}?ref={head}"
+                ),
+                call(
+                    "GET",
+                    f"{repository_path}/commits/{head}/check-runs?filter=latest&per_page=100&page=1",
+                ),
+            ],
+        )
 
 
 class FailureCheckpointTests(unittest.TestCase):
@@ -1268,9 +1572,25 @@ class BrowserProofTests(unittest.TestCase):
         }
 
     def verify(self):
+        archive = self.capture.archive()
         return factory.verify_browser(
             self.collected,
-            {"source_digest": self.capture.binding["source_digest"]},
+            {
+                "source_digest": self.capture.binding["source_digest"],
+                "visual_evidence": {
+                    "web": {
+                        "receipt": factory.receipt_summary(self.status),
+                        "archive_digest": getattr(
+                            self,
+                            "archive_digest",
+                            factory.hashlib.sha256(archive).hexdigest(),
+                        ),
+                        "report_digest": digest(self.capture.report),
+                        "source_binding": self.capture.binding,
+                        "worker_binding": self.capture.worker,
+                    }
+                },
+            },
             {"report": self.capture.report, "storage_root": str(self.capture.root)},
             self.client,
             self.capabilities,
@@ -1296,6 +1616,13 @@ class BrowserProofTests(unittest.TestCase):
     def test_supplied_report_cannot_replace_the_authenticated_original_export(self):
         self.client.browser_result.return_value = ({}, self.capture.archive())
         with self.assertRaisesRegex(ValueError, "authenticated original export"):
+            self.verify()
+
+    def test_browser_archive_must_match_the_evidence_used_by_the_decision(self):
+        self.archive_digest = "0" * 64
+        with self.assertRaisesRegex(
+            ValueError, "visual evidence used by the factory decision"
+        ):
             self.verify()
 
     def test_screenshot_profile_must_match_the_registered_browser_profile(self):

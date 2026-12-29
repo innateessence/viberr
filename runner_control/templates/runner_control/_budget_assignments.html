@@ -1,0 +1,33 @@
+<fieldset class="settings-group" id="token-budgets"><legend>Token budgets</legend>
+  <input type="hidden" name="budgets_present" value="1">
+  {{ budget_form.revision }}
+  <p class="field-hint">These limits apply to each subscription this runner uses. A drain replaces its window’s reserve starting at the selected time before reset.</p>
+  {% if budget_form.resolve_conflict %}
+    <p class="notice notice-warning" role="alert">This runner inherited conflicting subscription budgets. Subscription work is on hold. Review both windows and confirm the assignments below. Leaving a window without a reserve uses a 0% target.</p>
+    {% with conflicts=budget_form.conflicts %}{% if conflicts %}
+      <ul aria-label="Previous connection limits">
+        {% for conflict in conflicts %}
+          <li>Connection #{{ conflict.connection_id }} · {% if conflict.weekly != None %}{{ conflict.weekly }}% weekly reserve · {{ conflict.five_hour }}% five-hour reserve{% if conflict.drain %} · Weekly drain {{ conflict.drain }}{% endif %}{% else %}Previous limits unavailable{% endif %}{% if conflict.prior_conflict %} · Previously held for a budget conflict{% endif %}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}{% endwith %}
+    {% include "runner_control/_field.html" with field=budget_form.resolve_conflict %}
+  {% endif %}
+  {{ budget_form.non_field_errors }}
+  <div class="budget-windows">
+    {% for window in budget_windows %}
+      <fieldset class="settings-group budget-window" data-budget-window><legend>{{ window.label }}</legend>
+        <div data-budget-reserve>{% include "runner_control/_field.html" with field=window.reserve %}</div>
+        <fieldset class="settings-group" data-budget-drains><legend>{{ window.drains.label }}</legend>
+          {% if window.drains.field.choices %}{{ window.drains }}{% else %}<span class="field-hint">No saved drains for this window.</span>{% endif %}
+          {{ window.drains.errors }}
+        </fieldset>
+        <div aria-live="polite"><ol class="budget-preview" aria-label="{{ window.label }} targets in time order" data-budget-preview>
+          {% for line in window.preview %}<li>{{ line }}</li>{% endfor %}
+        </ol></div>
+      </fieldset>
+    {% endfor %}
+  </div>
+  <p class="field-hint"><a href="{% url 'token_budget_list' %}">Manage token budgets</a></p>
+  {{ budget_preview_options|json_script:"budget-preview-options" }}
+</fieldset>

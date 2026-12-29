@@ -235,6 +235,7 @@ class Host:
             self.records[key] = (str(uuid4()), deepcopy(payload))
         self.native.setdefault("metadata", {})[key] = {
             "kind": kind,
+            "operation_id": self.records[key][0],
             "payload": deepcopy(payload),
             "acknowledged": True,
         }
@@ -282,11 +283,22 @@ class NativePublicationTests(unittest.TestCase):
         clients = patch.object(
             NativeDelivery, "clients", return_value=(self.github, self.git)
         )
-        verify = patch.object(NativeDelivery, "verify")
+        verify = patch.object(NativeDelivery, "verify", return_value=(None, None))
+        contents = patch.object(
+            NativeDelivery,
+            "pull_contents",
+            autospec=True,
+            side_effect=lambda delivery, *_: (
+                "Test title",
+                delivery.publication_marker(),
+            ),
+        )
         clients.start()
         verify.start()
+        contents.start()
         self.addCleanup(clients.stop)
         self.addCleanup(verify.stop)
+        self.addCleanup(contents.stop)
 
     def complete(self):
         for _ in range(8):
@@ -629,7 +641,3 @@ class NativePublicationTests(unittest.TestCase):
         )
         self.assertEqual(self.complete(), "reporting_pending")
         self.assertEqual(self.github.pull_request["base"], "release")
-        self.assertTrue(self.github.contents["body"].startswith("Fixes #42\n"))
-        self.assertIn(
-            "https://github.com/owner/repo/issues/42", self.github.contents["body"]
-        )

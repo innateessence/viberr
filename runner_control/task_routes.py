@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError
 
 from projects.access import ACCOUNT_KINDS
+from viberr_runner.gates import SUBSCRIPTION_BACKENDS
 
 from .settings_models import RunnerSettings
 from .validators import validate_backend_model
@@ -13,9 +14,14 @@ WORKFLOW_STAGES = {
 }
 ROUTE_FIELDS = ("backend", "model", "credential_id")
 EMPTY_ROUTE = ("", "", None)
+BUDGET_CONFLICT_WAIT = (
+    "Review the subscription’s token budget assignments in Code Runners."
+)
 
 
 def workflow_stages(effective, workflow):
+    if workflow == "triage":
+        return ("triage",)
     primary = WORKFLOW_STAGES[workflow]
     if workflow == "native" and effective.get("factory", {}).get("enabled") is True:
         return (primary, "review")
@@ -23,6 +29,9 @@ def workflow_stages(effective, workflow):
 
 
 def route(effective, stage):
+    if stage == "triage":
+        backend, _, reference = route(effective, "implementation")
+        return backend, effective["triage_model"], reference
     return tuple(effective[f"{stage}_{field}"] for field in ROUTE_FIELDS)
 
 
@@ -68,7 +77,7 @@ def route_errors(effective, stage, defaults, credentials):
     mode = defaults.get(f"{stage}_mode")
     if (
         mode == RunnerSettings.RouteMode.DISABLED
-        or stage == "implementation"
+        or stage in {"implementation", "triage"}
         and not enabled
     ):
         add("backend", "disabled_route", "This task is disabled on this code runner.")
@@ -116,10 +125,10 @@ def route_errors(effective, stage, defaults, credentials):
         add(
             "credential_id", "revoked_credential", "The selected credential is revoked."
         )
-    if credential["budget_conflict"]:
+    if defaults.get("budget_conflict") and backend in SUBSCRIPTION_BACKENDS:
         add(
             "credential_id",
             "budget_conflict",
-            "Choose the subscription's token budget in Connections to resolve conflicting policies.",
+            BUDGET_CONFLICT_WAIT,
         )
     return issues

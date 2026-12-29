@@ -1,9 +1,17 @@
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from .contracts import Limits, Manifest, Profile, Rejected
+from .contracts import (
+    Limits,
+    Manifest,
+    Profile,
+    Rejected,
+    canonical,
+    digest,
+    visual_inputs_digest,
+)
 
 
 def smoke_profiles(image):
@@ -47,6 +55,42 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(
             Manifest.parse(self.manifest, self.profile).data(), self.manifest
         )
+
+    def test_visual_input_digest_uses_only_exact_capture_references(self):
+        captures = {
+            "native_capture": {
+                "operation_id": str(uuid4()),
+                "artifact_digest": "a" * 64,
+            },
+            "browser_capture": {
+                "operation_id": str(uuid4()),
+                "archive_digest": "b" * 64,
+            },
+        }
+        self.assertEqual(
+            visual_inputs_digest({**captures, "prompt": "untrusted text"}),
+            digest(canonical(captures)),
+        )
+        self.assertIsNone(visual_inputs_digest({"prompt": "untrusted text"}))
+        for reference in (
+            None,
+            {"operation_id": "bad", "archive_digest": "b" * 64},
+            {**captures["browser_capture"], "path": "/tmp"},
+        ):
+            with self.subTest(reference=reference), self.assertRaises(Rejected):
+                visual_inputs_digest({"browser_capture": reference})
+
+    def test_only_visual_agent_manifests_accept_an_optional_nonempty_digest(self):
+        bound = {**self.manifest, "visual_inputs_digest": "a" * 64}
+        with self.assertRaisesRegex(Rejected, "Only registered visual reviewer"):
+            Manifest.parse(bound, self.profile)
+        for role in ("factory-reviewer-ux", "factory-reviewer-ui"):
+            visual = replace(self.profile, profile_id=role)
+            manifest = {**bound, "profile_id": role, "profile_digest": visual.digest}
+            self.assertEqual(Manifest.parse(manifest, visual).data(), manifest)
+            for value in (None, "", 1, "bad"):
+                with self.subTest(role=role, value=value), self.assertRaises(Rejected):
+                    Manifest.parse({**manifest, "visual_inputs_digest": value}, visual)
 
     def test_manifest_cannot_supply_executable_mount_or_host_path(self):
         for key in ("argv", "command", "mounts", "workspace_path", "image", "secret"):

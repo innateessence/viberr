@@ -2,6 +2,7 @@ import json
 import re
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.core.paginator import Paginator
 from django.db.models import Case, Exists, OuterRef, When, prefetch_related_objects
 from django.shortcuts import get_object_or_404, render
@@ -10,10 +11,15 @@ from django.views.decorators.http import require_GET
 from viberr_app.workspace_navigation import return_link, return_query
 from viberr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
 
-from work_queue.models import IssueDecision
+from work_queue.models import IssueDecision, QueueItem
 from work_queue.services import review_retry_available
 
-from .models import Run, RunRetention
+from .build_outputs import build_output_metadata
+from .configuration import (
+    without_automatic_followup_proposal,
+    without_documentation_catalog,
+)
+from .models import RetainedFix, Run, RunRetention
 from .health_presentation import diagnostics
 from .dispatch_presentation import (
     current_configurations,
@@ -27,6 +33,7 @@ from .plan_presentation import (
     MIXED_RUNNER_WAITS,
     WorkspaceRedaction,
     analysis_report_evidence,
+    automatic_check_summary,
     gate_wait_reason,
     is_analysis_run,
     is_review_run,
@@ -37,8 +44,18 @@ from .plan_presentation import (
     present_project_names,
     review_feedback,
     review_report_evidence,
+    visible_factory_documents,
 )
 from .private_fix_evidence import private_fix_summary
+from .retained_fixes import available_fix, fix_expired
+from .retained_selection import (
+    BUNDLE_EXPIRED,
+    failed_replay_without_dispatch,
+    is_replay,
+    pending_request_status,
+    request_wait_reason,
+)
+from .services import is_triage_run
 from .factory_presentation import (
     ARTIFACT_PAGE_SIZE,
     artifact_data,
@@ -112,7 +129,7 @@ def activity(request):
             "queue_wait_reason": queue_wait,
             "no_enabled_runner": no_enabled_runner,
             "drain_reports": [
-                report for report in drain_reports if report.weekly_drain_configured
+                report for report in drain_reports if report.budget_configured
             ],
             **dispatch,
             **diagnostics(now, settings, redaction),
@@ -253,6 +270,44 @@ def system(request):
     return response
 
 
+def _retained_fix_detail(run):
+    fix = available_fix(run)
+    marker = fix or RetainedFix.objects.defer("bundle").filter(original=run).first()
+    publication = (
+        {
+            "request_id": marker.request_id,
+            "replay_id": marker.replay_id,
+            "request_closed_reason": marker.request_closed_reason,
+        }
+        if marker is not None
+        else {}
+    )
+    can_download = fix is not None and bool(settings.VIBERR_API_TOKEN)
+    can_request = can_download and not publication.get("request_id")
+    retry_admin = False
+    if marker and marker.request_id and not marker.replay_id:
+        wait_reason, retry_admin = pending_request_status(run, marker)
+    else:
+        wait_reason = request_wait_reason(run) if can_request else ""
+    expired = fix is None and marker is not None and fix_expired(run)
+    expiry_notice = ""
+    if expired and BUNDLE_EXPIRED not in (
+        wait_reason,
+        publication.get("request_closed_reason"),
+    ):
+        expiry_notice = BUNDLE_EXPIRED
+    return {
+        **publication,
+        "available": fix is not None,
+        "expired": expired,
+        "expiry_notice": expiry_notice,
+        "can_download": can_download,
+        "can_request": can_request and not wait_reason,
+        "wait_reason": wait_reason,
+        "retry_admin": retry_admin,
+    }
+
+
 @require_GET
 def detail(request, run_id):
     run = get_object_or_404(
@@ -296,14 +351,19 @@ def detail(request, run_id):
         return response
     redaction = WorkspaceRedaction()
     safe_run = present_run(prepare_factory_runs([run])[0], redaction=redaction)
+    retention = RunRetention.objects.filter(run=run).first()
+    retained_fix = None
     if safe_run.private_fix_attempt:
         safe_run.private_fix = private_fix_summary(run)
+        if safe_run.private_fix:
+            retained_fix = _retained_fix_detail(run)
     factory = Paginator(
         run.factory_artifacts.order_by("-sequence"), ARTIFACT_PAGE_SIZE
     ).get_page(request.GET.get("factory_page"))
-    documents, factory_error = redaction.present(
-        [artifact_data(entry) for entry in factory], run=run
+    artifact_rows = visible_factory_documents(
+        run, [artifact_data(entry) for entry in factory], redaction=redaction
     )
+    documents, factory_error = redaction.present(artifact_rows, run=run)
     factory.object_list = (
         [
             present_artifact(
@@ -329,6 +389,9 @@ def detail(request, run_id):
     ]
     plans.object_list = [document_data(entry, redaction=redaction) for entry in plans]
     evidence_entries = run.evidence.exclude(kind=PRIVATE_FIX_EVIDENCE)
+    triage_run = is_triage_run(run)
+    if triage_run:
+        evidence_entries = evidence_entries.exclude(kind="triage_input")
     if safe_run.private_fix_attempt:
         evidence_entries = evidence_entries.exclude(
             kind__in=("delivery", "verified_delivery", "native_delivery")
@@ -339,8 +402,16 @@ def detail(request, run_id):
     evidence.object_list = [
         present_evidence(entry, redaction=redaction) for entry in evidence
     ]
+    snapshot = without_automatic_followup_proposal(
+        without_documentation_catalog(run.configuration_snapshot)
+    )
+    show_build_outputs = (
+        native_run
+        and not triage_run
+        and bool(run.configuration_snapshot.get("build_outputs"))
+    )
     configuration, error = redaction.present(
-        run.configuration_snapshot,
+        {key: value for key, value in snapshot.items() if key != "build_outputs"},
         run=run,
         preserve_secret_versions=True,
     )
@@ -363,12 +434,35 @@ def detail(request, run_id):
         "runner_control/plan_detail.html",
         {
             "run": safe_run,
+            "automatic_check_summary": automatic_check_summary(
+                run, safe_run, redaction=redaction
+            ),
+            "show_build_outputs": show_build_outputs,
+            "build_outputs": build_output_metadata(run) if show_build_outputs else [],
             "factory_artifacts": factory,
             "factory_error": factory_error,
             "native_run": native_run,
+            "triage_run": triage_run,
             "contexts": contexts,
             "plans": plans,
-            "retention": RunRetention.objects.filter(run=run).first(),
+            "retention": retention,
+            "retained_fix": retained_fix,
+            "retained_replay": is_replay(run),
+            "retained_retry_admin": bool(
+                run.item_id
+                and (
+                    (retained_fix and retained_fix["retry_admin"])
+                    or (
+                        run.item.status == QueueItem.Status.FAILED
+                        and not run.item.result_url
+                        and failed_replay_without_dispatch(run)
+                    )
+                )
+                and run.item.runs.order_by("-created_at", "-pk")
+                .values_list("pk", flat=True)
+                .first()
+                == run.pk
+            ),
             "evidence_page": evidence,
             "configuration_json": (
                 json.dumps(configuration, indent=2)

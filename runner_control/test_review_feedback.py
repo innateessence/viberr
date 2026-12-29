@@ -5,11 +5,11 @@ from threading import Barrier
 from uuid import uuid4, uuid5
 
 from django.db import connections
-from django.test import Client, TestCase, TransactionTestCase
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from credentials.models import Credential
+from credentials.models import APISettings, Credential
 from projects.models import Project
 from viberr_runner.native_contract import digest
 from work_queue.models import QueueItem
@@ -128,6 +128,43 @@ class FeedbackFixture(ReviewClaimFixture):
 
 
 class ReviewFeedbackTests(FeedbackFixture, TestCase):
+    def test_feedback_can_use_an_explicitly_shared_connection(self):
+        APISettings.objects.create(github_credential=self.publication)
+        self.settings.issue_credential = self.publication
+        self.settings.save(update_fields=["issue_credential"])
+        approve_test_project(self.project, self.settings, publish_reviews=True)
+
+        run = self.review(finding(), revision=pull())
+        self.assertEqual(
+            run.configuration_snapshot["effective"]["issue_credential_id"],
+            self.publication.pk,
+        )
+        prepared = self.ready(run)
+        self.assertEqual(self.dispatch(run, prepared).json()["status"], "send")
+        self.assertEqual(self.confirm(run, prepared).json()["status"], "confirmed")
+
+    def test_trial_scope_prevents_feedback_writes_and_keeps_reconciliation(self):
+        run = self.review(finding(), revision=pull())
+        prepared = self.ready(run)
+        with override_settings(VIBERR_TRIAL_SCOPE="99:1001,1002"):
+            self.assertEqual(self.dispatch(run, prepared).json(), {"status": "done"})
+            self.assertFalse(
+                run.evidence.filter(kind=REVIEW_FEEDBACK_DISPATCH).exists()
+            )
+        self.assertEqual(self.dispatch(run, prepared).json()["status"], "send")
+        with override_settings(VIBERR_TRIAL_SCOPE="99:1001,1002"):
+            self.assertEqual(self.confirm(run, prepared).json(), {"status": "done"})
+            self.assertEqual(self.request(run).json()["status"], "reconcile")
+
+    def test_documentation_edit_does_not_invalidate_prepared_feedback(self):
+        run = self.review(finding(), revision=pull())
+        prepared = self.ready(run)
+        self.project.documentation_urls = [
+            "https://docs.python.org/3/library/pathlib.html"
+        ]
+        self.project.save()
+        self.assertEqual(self.dispatch(run, prepared).json()["status"], "send")
+
     def test_dispatch_once_records_receipt_and_result_surviving_retention(self):
         removed = finding(
             path="src/moved.py", line=9, impact="Removing this lookup skips the retry."
