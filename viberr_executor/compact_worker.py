@@ -33,8 +33,10 @@ from .build_outputs import (
     parse_build_outputs,
 )
 from .build_plan import (
+    MAX_DOWNLOAD_BYTES,
     MAX_NATIVE_BYTES,
     NATIVE_EVIDENCE,
+    parse_build_plan,
     require_separate_tool_targets,
     validate_locks,
 )
@@ -62,6 +64,7 @@ from .control_token import read_control_token
 from .dependency_gateway import DependencyGateway
 from .dynamic_build import (
     BUILD_WAITING_EXPORT_ERROR,
+    PREPARATION_MAVEN_MISSING,
     SETUP_ARGV,
     SETUP_PROFILE_ID,
     VALIDATION_ARGV,
@@ -99,6 +102,13 @@ from .tool_resolution import (
     validate_resolved_pins,
     validate_tool_resolution,
 )
+from .tool_resolution_jvm import (
+    MAX_MAVEN_ROUNDS,
+    maven_identities,
+    maven_repository_overlap,
+)
+from .gradle_environment import checked_gradle_roots
+from .tool_resolution_jvm_download import validate_maven_pins
 from .tool_resolution_task import TOOL_WAIT_REASONS, read_resolved_pins
 from .validation_profile import (
     STDLIB_ARGV,
@@ -113,6 +123,12 @@ MAX_BROWSER = 16 * 1024 * 1024
 TASK_UIDS = (1000, 10003, NATIVE_RENDER_UID, NATIVE_APP_UID)
 PACKAGE_SETUP_ARGV = {SETUP_ARGV, TOOL_RESOLUTION_ARGV}
 PACKAGE_SETUP_PROFILES = {SETUP_PROFILE_ID, TOOL_RESOLUTION_PROFILE_ID}
+
+
+def setup_evidence_key(record):
+    if record["manifest"]["profile_id"] != TOOL_RESOLUTION_PROFILE_ID:
+        return "dynamic_build"
+    return "maven_resolution" if record.get("maven_acquisition") else "tool_resolution"
 
 
 class CompactWorkerRuntime(SlotRuntime):
@@ -323,6 +339,12 @@ class CompactWorkerRuntime(SlotRuntime):
                 self.execution_identity()["binding_digest"],
             )
             unpack((self.artifacts / manifest.source_digest).read_bytes())
+            if "maven_round" in document:
+                return {
+                    "build_hosts": self.require_maven_round(document, manifest.data()),
+                    "maven_acquisition": True,
+                    "tool_catalog_digest": catalog_digest(),
+                }
             return {
                 "build_hosts": tool_resolution_hosts(document["requests"]),
                 "tool_catalog_digest": catalog_digest(),
@@ -374,6 +396,146 @@ class CompactWorkerRuntime(SlotRuntime):
                 allow_pending=plan.version == 2,
             )
         return metadata
+
+    def sealed_maven_result(self, entry, manifest, resolution):
+        operation = self.successful_build_setup(entry["operation_id"])
+        result = (
+            operation.get("result", {}).get("maven_resolution") if operation else None
+        )
+        if (
+            operation is None
+            or "source" in operation.get("resources_removed", ())
+            or not isinstance(result, dict)
+            or operation["receipt_digest"] != entry["receipt_digest"]
+            or operation["execution_identity"] != resolution["execution_identity"]
+            or any(
+                operation["manifest"].get(key) != manifest[key]
+                for key in ("run_id", "source_digest", "deadline")
+            )
+            or type(result.get("downloaded_bytes")) is not int
+            or not 0 <= result["downloaded_bytes"] <= MAX_DOWNLOAD_BYTES
+        ):
+            raise Rejected(
+                "Gradle preparation requires a sealed Maven acquisition from this source and worker."
+            )
+        request = self.context(operation)["maven_round"]
+        if result.get("round") != request:
+            raise Rejected(
+                "The Maven acquisition differs from its authenticated request."
+            )
+        validate_maven_pins(
+            request["requests"], result["packages"], remaining=request["remaining"]
+        )
+        return result
+
+    def require_maven_round(self, document, manifest):
+        round = document["maven_round"]
+        preparation = self.record(round["operation_id"])
+        outcome = preparation.get("result", {})
+        report = outcome.get("environment_preparation", {})
+        original = preparation.get("manifest", {})
+        if (
+            preparation.get("state") != "exited"
+            or outcome.get("terminated") is not True
+            or any(
+                outcome.get(key) is not False
+                for key in ("canceled", "timed_out", "log_truncated")
+            )
+            or type(outcome.get("exit_code")) is not int
+            or outcome["exit_code"] != AUTOMATIC_EXITS["waiting"]
+            or outcome.get("export_error") != BUILD_WAITING_EXPORT_ERROR
+            or outcome.get("wait_reason") != PREPARATION_MAVEN_MISSING
+            or outcome.get("error")
+            or report.get("state") != "waiting"
+            or report.get("reason") != PREPARATION_MAVEN_MISSING
+            or preparation.get("descendants_terminated") is not True
+            or preparation.get("receipt_digest") != self.receipt_digest(preparation)
+            or preparation.get("receipt_digest") != round["receipt_digest"]
+            or preparation.get("execution_identity") != self.execution_identity()
+            or any(
+                original.get(key) != manifest[key]
+                for key in ("run_id", "source_digest", "deadline")
+            )
+            or type(outcome.get("ended_at")) not in {int, float}
+            or outcome["ended_at"]
+            >= datetime.fromisoformat(manifest["deadline"]).timestamp()
+            or any(
+                report.get("binding", {}).get(key) != document["proposal"][key]
+                for key in ("policy_digest", "proposal_digest")
+            )
+            or not report.get("maven_requests")
+            or not set(maven_identities(round["requests"]))
+            <= set(maven_identities(report["maven_requests"]))
+        ):
+            raise Rejected(
+                "Maven acquisition requires the exact sealed offline dependency request."
+            )
+        preparation_context = self.context(preparation)
+        binding = preparation_context["environment_preparation"]
+        resolution_id = binding["resolution_operation_id"]
+        resolution = self.successful_build_setup(resolution_id)
+        if resolution is None or "source" in resolution.get("resources_removed", ()):
+            raise Rejected(
+                "Maven acquisition requires its original verified tool resolution."
+            )
+        previous = binding.get("maven_operations", [])
+        if len(previous) >= MAX_MAVEN_ROUNDS:
+            raise Rejected(
+                "Gradle preparation exceeds its Maven acquisition round limit."
+            )
+        previous_ids = [row["operation_id"] for row in previous]
+        existing = resolution.get("maven_followups", [])
+        operation_id = manifest["operation_id"]
+        if existing not in (previous_ids, [*previous_ids, operation_id]):
+            raise Rejected(
+                "This offline Maven request has already authorized an acquisition."
+            )
+        sizes = {
+            item["sha256"]: item["size"]
+            for item in preparation_context["plan"]["packages"]
+        }
+        latest = resolution["result"]["tool_resolution"]["downloaded_bytes"]
+        stage_id = preparation_context["setup_operation_id"]
+        if stage_id != resolution_id:
+            original_setup = self.successful_build_setup(stage_id)
+            if original_setup is None or "source" in original_setup.get(
+                "resources_removed", ()
+            ):
+                raise Rejected(
+                    "The original extra package setup is no longer available."
+                )
+            latest += original_setup["result"]["dynamic_build"]["downloaded_bytes"]
+        attempted = set()
+        for entry in previous:
+            prior = self.sealed_maven_result(entry, manifest, resolution)
+            latest += prior["downloaded_bytes"]
+            attempted.update(
+                maven_identities(prior["round"]["requests"], include_module=True)
+            )
+        potential = maven_identities(round["requests"], include_module=True)
+        if attempted & set(potential):
+            raise Rejected(
+                "This Maven artifact was already requested for the same Gradle root."
+            )
+        if len(preparation_context["plan"]["packages"]) + len(potential) > 512:
+            raise Rejected(
+                "Maven acquisition exceeds the aggregate package count limit."
+            )
+        if round["remaining"] != min(
+            MAX_DOWNLOAD_BYTES - sum(sizes.values()), MAX_DOWNLOAD_BYTES - latest
+        ):
+            raise Rejected(
+                "Maven acquisition differs from the remaining cumulative transfer budget."
+            )
+        if existing == previous_ids:
+            resolution["maven_followups"] = [*existing, operation_id]
+            self.save(resolution)
+        return sorted(
+            {
+                artifact.publisher[0]
+                for _, artifact in maven_identities(round["requests"])
+            }
+        )
 
     def require_preparation_setup(
         self, document, manifest, plan, plan_digest, identity
@@ -434,18 +596,56 @@ class CompactWorkerRuntime(SlotRuntime):
             raise Rejected(
                 "Environment preparation differs from the required JUnit launchers."
             )
+        maven_operations = binding.get("maven_operations", [])
+        if [row["operation_id"] for row in maven_operations] != setup.get(
+            "maven_followups", []
+        ):
+            raise Rejected(
+                "Gradle preparation differs from its authenticated Maven acquisition sequence."
+            )
+        maven_packages = []
+        current = {}
+        for entry in maven_operations:
+            acquired = self.sealed_maven_result(entry, manifest, setup)
+            for pin in acquired["packages"]:
+                if pin["target"] in current and current[pin["target"]] != pin:
+                    raise Rejected(
+                        "Maven acquisition contains conflicting pins for the same target."
+                    )
+                if pin["target"] not in current:
+                    current[pin["target"]] = pin
+                    maven_packages.append(pin)
+        original_packages = document["plan"]["packages"]
+        if maven_packages:
+            if original_packages[-len(maven_packages) :] != maven_packages:
+                raise Rejected(
+                    "Gradle preparation differs from its sealed Maven artifacts."
+                )
+            original_packages = original_packages[: -len(maven_packages)]
+        gradle_roots = checked_gradle_roots(
+            plan.packages[:count], [check.argv for check in plan.checks]
+        )
+        if any(
+            maven_repository_overlap(pin["target"], gradle_roots)
+            for pin in original_packages[count:]
+        ):
+            raise Rejected(
+                "Maven repository paths require sealed JVM acquisition receipts."
+            )
         setup_id = document["setup_operation_id"]
         if setup_id != resolution_id:
-            self.require_build_setup(setup_id, manifest, plan_digest, identity)
+            original_plan = {**document["plan"], "packages": original_packages}
+            original_digest = digest(canonical(original_plan))
+            self.require_build_setup(setup_id, manifest, original_digest, identity)
             if self.record(setup_id)["manifest"]["deadline"] != manifest["deadline"]:
                 raise Rejected(
                     "Preparation must use the original package setup allowance."
                 )
-        elif len(plan.packages) != count:
+        elif len(original_packages) != count:
             raise Rejected(
                 "Environment preparation requires verified setup for its additional packages."
             )
-        return count
+        return count, len(maven_packages)
 
     def require_pinned_preparation_setup(
         self, document, manifest, plan_digest, identity
@@ -471,7 +671,7 @@ class CompactWorkerRuntime(SlotRuntime):
             native_binding=document["native_binding"],
             scoped_tool_count=count,
         )
-        return count
+        return count, 0
 
     def successful_build_setup(self, operation_id):
         setup = self.record(operation_id)
@@ -484,7 +684,8 @@ class CompactWorkerRuntime(SlotRuntime):
         if resolution:
             catalog = setup.get("tool_catalog_digest", "")
             verified = bool(re.fullmatch(r"[a-f0-9]{64}", catalog)) and (
-                result.get("tool_resolution", {}).get("catalog_digest") == catalog
+                result.get(setup_evidence_key(setup), {}).get("catalog_digest")
+                == catalog
             )
         else:
             verified = bool(re.fullmatch(r"[a-f0-9]{64}", plan_digest)) and (
@@ -899,6 +1100,7 @@ class CompactWorkerRuntime(SlotRuntime):
             packages = tuple(
                 package
                 for row in document["requests"]
+                if "maven_round" not in document
                 for package in reviewed_packages().get(
                     (row["name"], row["version"]), ()
                 )
@@ -911,11 +1113,12 @@ class CompactWorkerRuntime(SlotRuntime):
                 raise Rejected("The prepared build plan changed before launch.")
             packages = plan.packages
         if record.get("environment_preparation"):
-            count = self.require_preparation_setup(
+            count, maven_count = self.require_preparation_setup(
                 document, manifest, plan, plan_digest, identity
             )
             environment["VIBERR_PREPARE_ENVIRONMENT"] = "1"
             environment["VIBERR_RESOLVED_TOOL_COUNT"] = str(count)
+            environment["VIBERR_ATTESTED_MAVEN_COUNT"] = str(maven_count)
         elif not download:
             self.require_build_setup(
                 document["setup_operation_id"],
@@ -975,7 +1178,11 @@ class CompactWorkerRuntime(SlotRuntime):
                 and not reason.isprintable()
                 or report
                 != preparation_report(
-                    context, source_digest, plan_digest, reason=reason
+                    context,
+                    source_digest,
+                    plan_digest,
+                    reason=reason,
+                    maven=report.get("maven_requests", ()),
                 )
                 or result["exit_code"]
                 != AUTOMATIC_EXITS["waiting" if reason else "passed"]
@@ -1071,7 +1278,12 @@ class CompactWorkerRuntime(SlotRuntime):
         )
         directory = self.scratch / "verified-packages"
         pins = read_resolved_pins(directory)
-        packages = validate_resolved_pins(pins, document["requests"])
+        round = document.get("maven_round")
+        packages = (
+            validate_maven_pins(round["requests"], pins, remaining=round["remaining"])
+            if round is not None
+            else validate_resolved_pins(pins, document["requests"])
+        )
         known_digests = {
             package.sha256
             for package in packages
@@ -1087,7 +1299,32 @@ class CompactWorkerRuntime(SlotRuntime):
                 self.build_keys.add(key)
         deadline = datetime.fromisoformat(record["manifest"]["deadline"]).timestamp()
         cancel = PreparationCancellation(self.cancel, deadline)
-        self.build_cache.stage(directory, self.build_missing, self.build_keys, cancel)
+        protected_keys = self.build_keys
+        if round is not None:
+            preceding = self.record(round["operation_id"])
+            if preceding.get("receipt_digest") != round[
+                "receipt_digest"
+            ] or "source" in preceding.get("resources_removed", ()):
+                raise BuildWaiting(
+                    "Maven acquisition lost its preceding sealed offline plan."
+                )
+            previous_plan = parse_build_plan(
+                self.context(preceding)["plan"], preparation=True
+            )
+            protected_keys = protected_keys | {
+                cache_key(package) for package in previous_plan.packages
+            }
+        self.build_cache.stage(directory, self.build_missing, protected_keys, cancel)
+        if round is not None:
+            result["maven_resolution"] = {
+                "round": round,
+                "packages": pins,
+                "catalog_digest": catalog_digest(),
+                "downloaded_bytes": sum(
+                    {package.url: package.size for package in packages}.values()
+                ),
+            }
+            return
         result["tool_resolution"] = {
             "schema_version": TOOL_RESOLUTION_SCHEMA,
             "requests": document["requests"],
@@ -1215,11 +1452,7 @@ class CompactWorkerRuntime(SlotRuntime):
         profile_id = record["manifest"]["profile_id"]
         if profile_id not in PACKAGE_SETUP_PROFILES:
             return
-        evidence = (
-            "tool_resolution"
-            if profile_id == TOOL_RESOLUTION_PROFILE_ID
-            else "dynamic_build"
-        )
+        evidence = setup_evidence_key(record)
         try:
             if evidence in result:
                 deadline = datetime.fromisoformat(

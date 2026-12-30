@@ -10,6 +10,7 @@ from unittest import TestCase, skipUnless
 from .automatic import (
     AutomaticChecksError,
     AutomaticEnvironmentError,
+    GradleResolutionRequired,
     MissingAutomaticVerificationInputs,
     append_native_visual_check,
     baseline_digest,
@@ -925,4 +926,89 @@ class AutomaticChecksTests(TestCase):
                 load_baseline(
                     root, binding, source({**files, "requirements.txt": b"deps2"})
                 )
+            )
+
+
+@skipUnless(find_spec("viberr_executor") is not None, "The worker package is required")
+class GradleCandidatePlanTests(TestCase):
+    def test_changed_gradle_dependencies_require_fresh_worker_resolution(self):
+        from viberr_executor.tool_resolution_jvm import MavenArtifact
+
+        base = source({"build.gradle": b"old dependency\n"})
+        requests = [{"name": "gradle", "version": "8.14.3"}]
+        proposal = proposed_checks()
+        proposal.update(
+            inputs=[{"path": "build.gradle", "sha256": ""}], tool_requests=requests
+        )
+        tools = [
+            {
+                **PACKAGE,
+                "name": "gradle",
+                "url": "https://mirrors.huaweicloud.com/gradle/gradle-8.14.3-bin.zip",
+                "version": "8.14.3",
+                "target": "gradle",
+                "format": "zip",
+                "strip_components": 1,
+            }
+        ]
+        legacy = legacy_tool_receipt(base, tools)
+        binding = {
+            "operation_id": legacy["operation_id"],
+            "source_digest": base.digest,
+            "policy_digest": "d" * 64,
+            "proposal_digest": digest(proposal),
+            "worker_boot": "00000000-0000-0000-0000-000000000002",
+        }
+        receipt = {
+            **legacy,
+            **binding,
+            "schema_version": 2,
+            "request_digest": digest(requests),
+        }
+        baseline = with_resolved_tools(proposal, tools, receipt, binding=binding)
+        artifact = MavenArtifact("central", "fixture/app/1.0/app-1.0.pom")
+        packages = [
+            {
+                **PACKAGE,
+                "name": artifact.name,
+                "version": artifact.version,
+                "url": artifact.url,
+                "format": "file",
+                "target": artifact.target(),
+            }
+        ]
+        baseline["jvm_resolution"] = {
+            "packages": packages,
+            "packages_digest": digest(packages),
+            "receipt_digest": "e" * 64,
+            "operation_id": "00000000-0000-0000-0000-000000000003",
+            "plan_digest": "e" * 64,
+            "policy_digest": binding["policy_digest"],
+            "proposal_digest": binding["proposal_digest"],
+            "worker_boot": binding["worker_boot"],
+            "maven_operations": [
+                {
+                    "operation_id": "00000000-0000-0000-0000-000000000004",
+                    "receipt_digest": "e" * 64,
+                }
+            ],
+            "source_digest": base.digest,
+        }
+        frozen = freeze_automatic_checks(baseline, base)
+        self.assertEqual(
+            resolve_automatic_checks(frozen, base)["packages"], tools + packages
+        )
+        with self.assertRaises(GradleResolutionRequired):
+            resolve_automatic_checks(
+                frozen, source({"build.gradle": b"new dependency\n"})
+            )
+        with self.assertRaisesRegex(AutomaticChecksError, "exact lock inputs"):
+            resolve_automatic_checks(
+                frozen,
+                source(
+                    {
+                        "build.gradle": b"old dependency\n",
+                        "requirements.txt": b"new unrelated input",
+                    }
+                ),
             )

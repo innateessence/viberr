@@ -5,13 +5,15 @@ import ctypes
 import errno
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
 import stat
 import subprocess
 import sys
-from typing import Any, Mapping, Sequence
+from threading import Thread
+from typing import BinaryIO, Any, Mapping, Sequence
 
 from .artifacts import require_original_files, unpack
 from .automatic_evidence import (
@@ -51,10 +53,24 @@ from .build_task import (
 from .contracts import MAX_ARCHIVE, MAX_CONTEXT, Rejected, canonical, digest, sha256
 from .dynamic_build import (
     PREPARATION_LAUNCHER_MISSING,
+    PREPARATION_MAVEN_MISSING,
     BuildWaiting,
     preparation_report,
 )
+from .gradle_environment import (
+    GRADLE_INIT_NAME,
+    gradle_arguments,
+    gradle_package_root,
+    package_distribution,
+    stage_gradle_init,
+)
 from .runtime import durable
+from .tool_resolution_jvm import (
+    MAX_RESOLUTION_DIAGNOSTIC,
+    maven_requests,
+    missing_maven_artifacts,
+)
+from .tool_resolution_jvm_inputs import authorized_maven_misses
 from .worker import terminate_children
 
 AUTOMATIC_ARGV = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.automatic_task")
@@ -92,7 +108,12 @@ def _limit_events() -> tuple[int, ...]:
 
 
 def _launch(
-    argv: Sequence[str], cwd: Path, environment: Mapping[str, str], file_limit: int
+    argv: Sequence[str],
+    cwd: Path,
+    environment: Mapping[str, str],
+    file_limit: int,
+    *,
+    capture: BinaryIO | None = None,
 ) -> tuple[int, int | None]:
     # The root supervisor and its receipt location never become task state.
     read_end, write_end = os.pipe()
@@ -101,6 +122,8 @@ def _launch(
             result = subprocess.run(
                 [*CHILD_ARGV, str(write_end), str(file_limit), str(cwd), *argv],
                 stdin=subprocess.DEVNULL,
+                stdout=capture,
+                stderr=subprocess.STDOUT if capture is not None else None,
                 env=environment,
                 pass_fds=(write_end,),
                 check=False,
@@ -358,7 +381,7 @@ def _run_checks(
 
 
 def _materialize(
-    validation: Path, environment: Mapping[str, str], file_limit: int
+    plan: BuildPlan, validation: Path, environment: Mapping[str, str], file_limit: int
 ) -> None:
     scratch = validation / "scratch"
     for part in (scratch, scratch / "home", scratch / "tmp"):
@@ -381,6 +404,18 @@ def _materialize(
         raise BuildWaiting(
             "Locked tools or dependencies could not be materialized within the worker."
         )
+    tool_count = int(
+        environment.get(
+            "VIBERR_RESOLVED_TOOL_COUNT",
+            environment.get("VIBERR_SCOPED_BUILD_TOOLS", "0"),
+        )
+    )
+    stage_gradle_init(
+        validation / "source",
+        validation / "tools",
+        plan.packages[:tool_count],
+        [check.argv for check in plan.checks],
+    )
     _seal_tools(validation)
 
 
@@ -585,31 +620,210 @@ def _probe_npm_cli(
             )
 
 
+def _executed_gradle_failure(check: Check, validation: Path) -> bool:
+    for evidence in check.evidence:
+        if evidence.kind != "junit":
+            continue
+        try:
+            report = inspect_output(validation, evidence)
+        except EvidenceError:
+            continue
+        if report["failures"] or report["errors"]:
+            return True
+    return False
+
+
+def _gradle_diagnostics(argv, cwd, settings, file_limit):
+    output = bytearray()
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as received, os.fdopen(writer, "wb") as capture:
+
+        def drain():
+            while block := received.read(64 * 1024):
+                available = MAX_RESOLUTION_DIAGNOSTIC + 1 - len(output)
+                if available:
+                    output.extend(block[:available])
+
+        reader_thread = Thread(target=drain)
+        reader_thread.start()
+        try:
+            status, error = _launch(argv, cwd, settings, file_limit, capture=capture)
+        finally:
+            capture.close()
+            reader_thread.join()
+    if len(output) > MAX_RESOLUTION_DIAGNOSTIC:
+        raise BuildWaiting(
+            "The offline Gradle dependency diagnostic exceeds its byte limit."
+        )
+    return status, error, bytes(output)
+
+
+def _require_gradle_launcher(
+    argv: list[str], expected: list[str], init: Path, scratch: Path
+) -> None:
+    try:
+        main = argv.index("org.gradle.launcher.GradleMain")
+        cache = Path(argv[argv.index("--project-cache-dir") + 1])
+        script = Path(argv[argv.index("--init-script") + 1])
+    except (ValueError, IndexError):
+        raise BuildWaiting(
+            "A Gradle check requires the verified launcher, local init script and scratch cache."
+        ) from None
+    if (
+        main < 3
+        or argv[0] != expected[0]
+        or argv[main - 2] not in {"-cp", "-classpath"}
+        or argv[main - 1] != expected[3]
+        or script != init
+        or not cache.is_relative_to(scratch)
+        or ".." in cache.parts
+        or not {"--offline", "--no-daemon"} <= set(argv[main + 1 :])
+        or any(
+            not re.fullmatch(
+                r"(?:-XX:ActiveProcessorCount=[1-4]|-Xmx[0-9]{2,4}m|-Dfile.encoding=UTF-8)",
+                arg,
+            )
+            for arg in argv[1 : main - 2]
+        )
+    ):
+        raise BuildWaiting(
+            "The frozen Gradle command differs from its verified offline launch configuration."
+        )
+
+
+def _probe_gradle(
+    plan: BuildPlan,
+    validation: Path,
+    file_limit: int,
+    source_files: Mapping[str, tuple[int, bytes]],
+    maven_packages: Sequence[Package],
+    approved_tools: tuple[Package, ...],
+) -> list[dict[str, str]]:
+    source, tools, scratch = (
+        validation / part for part in ("source", "tools", "scratch")
+    )
+    for package in approved_tools:
+        root = gradle_package_root(package)
+        if root is None:
+            continue
+        project = source / root
+        if not any(
+            (project / name).is_file()
+            for name in (
+                "build.gradle",
+                "build.gradle.kts",
+                "settings.gradle",
+                "settings.gradle.kts",
+            )
+        ):
+            continue
+        root_tools = (tools / package.target).parent
+        init = "${TOOLS}/" + package.target + "/" + GRADLE_INIT_NAME
+        distribution = package_distribution(package)
+        if distribution is None or not any(init in check.argv for check in plan.checks):
+            continue
+        init_path = tools / package.target / GRADLE_INIT_NAME
+        expected = gradle_arguments(distribution, root_tools, scratch, init_path)
+        settings = project_environment(source, tools, scratch, root, approved_tools)
+        version_status, version_error, _ = _gradle_diagnostics(
+            [*expected, "--version"], scratch, settings, file_limit
+        )
+        if version_status or version_error is not None:
+            raise BuildWaiting(
+                "The verified Gradle launcher cannot run with the staged JDK."
+            )
+        for check in plan.checks:
+            if init not in check.argv:
+                continue
+            settings = project_environment(
+                source, tools, scratch, check.cwd, approved_tools
+            )
+            argv = check_argv(check.argv, source, tools, scratch)
+            _require_gradle_launcher(argv, expected, init_path, scratch)
+            verify_junit_tool(validation, check.argv[0])
+            require_absent(validation, check.evidence)
+            status, error, output = _gradle_diagnostics(
+                argv, _cwd(validation, check.cwd), settings, file_limit
+            )
+            if error is not None:
+                raise BuildWaiting("The staged Gradle check could not launch offline.")
+            if not status:
+                for evidence in check.evidence:
+                    require_passing(inspect_output(validation, evidence))
+                continue
+            missing = missing_maven_artifacts(output, root_tools)
+            if missing:
+                missing = tuple(
+                    authorized_maven_misses(
+                        missing, source_files, root, tools, maven_packages
+                    )
+                )
+                if not missing:
+                    raise BuildWaiting(
+                        "Gradle requested artifacts outside the declared or verified dependency metadata."
+                    )
+                return maven_requests(
+                    [
+                        {"root": root, "origin": item.origin, "path": item.path}
+                        for item in missing
+                    ]
+                )
+            if (
+                b"Dependency verification failed" in output
+                or b"signature didn't match" in output
+            ):
+                raise BuildWaiting(
+                    "Gradle dependency verification failed for an artifact or its signature."
+                )
+            if (
+                b"SDK location not found" in output
+                or b"Failed to find target with hash string 'android-" in output
+            ):
+                raise BuildWaiting(
+                    "Android SDK components require license approval and an approved package source."
+                )
+            if not _executed_gradle_failure(check, validation):
+                raise BuildWaiting(
+                    "The staged Gradle check failed within the offline environment."
+                )
+    return []
+
+
 def _prepare(
     plan: BuildPlan,
     validation: Path,
     environment: Mapping[str, str],
     file_limit: int,
     source: bytes,
-) -> str:
+) -> tuple[str, list[dict[str, str]]]:
     try:
         _verify_source(validation, source)
-        _materialize(validation, environment, file_limit)
+        _materialize(plan, validation, environment, file_limit)
         _probe_tools(
             plan, int(environment["VIBERR_RESOLVED_TOOL_COUNT"]), validation, file_limit
         )
+        package_count = int(environment.get("VIBERR_ATTESTED_MAVEN_COUNT", "0"))
+        maven_packages = plan.packages[-package_count:] if package_count else ()
+        missing = _probe_gradle(
+            plan,
+            validation,
+            file_limit,
+            unpack(source),
+            maven_packages,
+            plan.packages[: int(environment["VIBERR_RESOLVED_TOOL_COUNT"])],
+        )
         _verify_source(validation, source)
     except (BuildWaiting, EvidenceError, PackageError) as exc:
-        return str(exc)[:256]
+        return str(exc)[:256], []
     except OSError as exc:
         if exc.errno in STORAGE_ERRORS or exc.errno in {
             errno.EAGAIN,
             errno.ENOMEM,
             errno.EMFILE,
         }:
-            return "Required worker resources are unavailable during preparation."
-        return "Required preparation files are missing or unreadable."
-    return ""
+            return "Required worker resources are unavailable during preparation.", []
+        return "Required preparation files are missing or unreadable.", []
+    return PREPARATION_MAVEN_MISSING if missing else "", missing
 
 
 def run(
@@ -657,14 +871,18 @@ def run(
             raise BuildWaiting(
                 "The preparation source archive differs from its protected digest."
             )
-        reason = _prepare(plan, validation, environment, file_limit, source)
+        reason, missing = _prepare(plan, validation, environment, file_limit, source)
         if reason:
             print(f"Environment preparation waiting. {reason}", flush=True)
         durable(
             receipt,
             canonical(
                 preparation_report(
-                    json.loads(content), source_digest, plan_digest, reason=reason
+                    json.loads(content),
+                    source_digest,
+                    plan_digest,
+                    reason=reason,
+                    maven=missing,
                 )
             ),
         )
@@ -677,7 +895,7 @@ def run(
             raise EvidenceError(
                 "The validation source archive does not match its protected digest."
             )
-        _materialize(validation, environment, file_limit)
+        _materialize(plan, validation, environment, file_limit)
         _run_checks(
             plan,
             report,

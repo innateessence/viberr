@@ -377,6 +377,7 @@ def validate_candidate(host):
         if selected.is_automatic:
             from .automatic import (
                 AutomaticChecksError,
+                GradleResolutionRequired,
                 candidate_plan,
                 uses_bound_resolution,
             )
@@ -391,6 +392,21 @@ def validate_candidate(host):
             if "automatic_plan" not in data:
                 try:
                     plan, baseline = candidate_plan(host, source)
+                except GradleResolutionRequired:
+                    from .automatic_setup import prepare_candidate_jvm
+
+                    try:
+                        refreshed = prepare_candidate_jvm(
+                            host,
+                            data.setdefault("jvm_preparation", {}),
+                            source,
+                            deadline,
+                        )
+                    except AutomaticChecksError as exc:
+                        return host.automatic_block(exc)
+                    if refreshed is None:
+                        return None
+                    plan, baseline = refreshed
                 except AutomaticChecksError as exc:
                     return host.automatic_block(exc)
                 data.update(automatic_plan=plan, automatic_baseline=baseline)

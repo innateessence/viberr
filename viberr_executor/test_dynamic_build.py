@@ -26,6 +26,7 @@ from .client import Client, ExecutorRejected
 from .contracts import Rejected, canonical, digest
 from .dynamic_build import (
     BUILD_WAITING_EXPORT_ERROR,
+    PREPARATION_MAVEN_MISSING,
     SETUP_ARGV,
     SETUP_PROFILE_ID,
     VALIDATION_ARGV,
@@ -33,6 +34,8 @@ from .dynamic_build import (
     BuildWaiting,
     context_document,
 )
+from .retention import compact_result
+from .tool_resolution_jvm import MavenArtifact
 from .server import Server
 from .slot_child import descriptor_limit
 from .slots import SlotRuntime
@@ -44,6 +47,7 @@ from .test_build_outputs import (
 from .tool_resolution import (
     TOOL_RESOLUTION_PROFILE_ID,
     catalog_digest,
+    package_pin,
     reviewed_tool_pins,
     tool_resolution_context,
 )
@@ -165,6 +169,75 @@ class BuildCacheTests(unittest.TestCase):
         (first / value.sha256).unlink()
         self.assertEqual((second / value.sha256).read_bytes(), b"fixture")
 
+    def test_sealed_maven_rounds_publish_verified_blobs_and_survive_source_expiry(self):
+        worker = object.__new__(CompactWorkerRuntime)
+        worker.build_cache = self.cache
+        worker.operations = self.root / "operations"
+        worker.instance = str(uuid4())
+        worker.boot = str(uuid4())
+        run_id = str(uuid4())
+        identity = {"instance_id": worker.instance, "worker_boot": worker.boot}
+        published = []
+        for round_number in range(2):
+            operation_id = str(uuid4())
+            content = f"verified Maven round {round_number}".encode()
+            artifact = self.populate(f"artifact-{round_number}", content)
+            worker.path(operation_id).mkdir(parents=True)
+            self.stage([artifact])
+            record = {
+                "operation_id": operation_id,
+                "state": "exited",
+                "descendants_terminated": True,
+                "worker_boot": worker.boot,
+                "execution_identity": identity,
+                "maven_acquisition": True,
+                "tool_catalog_digest": catalog_digest(),
+                "manifest": {
+                    "operation_id": operation_id,
+                    "run_id": run_id,
+                    "phase": "setup",
+                    "profile_id": TOOL_RESOLUTION_PROFILE_ID,
+                    "deadline": (
+                        datetime.now(timezone.utc) + timedelta(minutes=1)
+                    ).isoformat(),
+                },
+            }
+            result = {
+                "operation_id": operation_id,
+                "run_id": run_id,
+                "execution_identity": identity,
+                "exit_code": 0,
+                "terminated": True,
+                "canceled": False,
+                "timed_out": False,
+                "maven_resolution": {
+                    "catalog_digest": catalog_digest(),
+                    "packages": [artifact.name],
+                },
+            }
+            worker.finalize_phase(operation_id, record, result)
+            self.assertTrue(
+                (self.cache.directory / operation_id / cache_key(artifact)).is_file()
+            )
+            record["result"] = result
+            worker.seal(record)
+            record["resources_removed"] = ["source"]
+            record["verified_termination_digest"] = record["receipt_digest"]
+            compact_result(record)
+            worker.save(record)
+            self.assertEqual(
+                worker.record(operation_id)["result"]["maven_resolution"],
+                {"catalog_digest": catalog_digest()},
+            )
+            published.append(artifact)
+        self.cache.prune_unsealed(worker.successful_build_setup)
+        directory, missing, seeded = self.seed(published)
+        self.assertEqual(missing, {})
+        self.assertEqual(seeded, {artifact.sha256 for artifact in published})
+        self.assertTrue(
+            all((directory / artifact.sha256).is_file() for artifact in published)
+        )
+
     def test_corrupt_and_linked_cache_entries_are_not_warm_hits(self):
         value = self.populate("artifact", b"fixture")
         for kind in ("same-size corruption", "symlink", "hardlink"):
@@ -209,6 +282,88 @@ class BuildCacheTests(unittest.TestCase):
         self.seed([keep, new])
         _, missing, _ = self.seed([old], download=True)
         self.assertEqual(set(missing), {cache_key(old)})
+
+    def test_next_maven_round_protects_the_preceding_plan_when_cache_is_full(self):
+        previous = self.populate("required-before-new-maven-round", b"active package")
+        unrelated = self.populate("unrelated", b"other generation")
+        for artifact in (previous, unrelated):
+            self.stage([artifact])
+            self.cache.publish(str(uuid4()))
+        worker = object.__new__(CompactWorkerRuntime)
+        worker.build_cache = self.cache
+        worker.cancel = self.cancel
+        worker.build_keys = set()
+        worker.build_missing = {}
+        worker.scratch = self.root / "scratch"
+        staged = worker.scratch / "verified-packages"
+        staged.mkdir(parents=True)
+        current = MavenArtifact("central", "fixture/library/1.0/library-1.0.pom")
+        content = b"<project/>"
+        artifact = Package(
+            current.name,
+            current.version,
+            current.url,
+            digest(content),
+            len(content),
+            "file",
+            current.target(),
+            0,
+        )
+        (staged / artifact.sha256).write_bytes(content)
+        (staged / "resolved-pins.json").write_bytes(canonical([package_pin(artifact)]))
+        round = {
+            "operation_id": str(uuid4()),
+            "receipt_digest": "6" * 64,
+            "remaining": 100,
+            "requests": [{"root": ".", "origin": current.origin, "path": current.path}],
+        }
+        binding = "7" * 64
+        document = tool_resolution_context(
+            [{"name": "gradle", "version": "8.14.3"}],
+            binding,
+            proposal={"policy_digest": "1" * 64, "proposal_digest": "2" * 64},
+            maven_round=round,
+        )
+        existing_plan = {
+            "schema_version": 2,
+            "packages": [package_pin(previous)],
+            "locks": [],
+            "checks": [
+                {
+                    "cwd": ".",
+                    "argv": ["${TOOLS}/fixture/bin/tool", "--test"],
+                    "evidence": [{"kind": "junit", "path": "scratch/fixture.xml"}],
+                }
+            ],
+        }
+        result = {"exit_code": 0}
+        with (
+            patch.object(
+                worker, "context", side_effect=(document, {"plan": existing_plan})
+            ),
+            patch.object(
+                worker,
+                "record",
+                return_value={"receipt_digest": round["receipt_digest"]},
+            ),
+            patch("viberr_executor.build_cache.MAX_CACHE_FILES", 2),
+        ):
+            worker.complete_tool_resolution(
+                {
+                    "execution_identity": {"binding_digest": binding},
+                    "manifest": {
+                        "deadline": (
+                            datetime.now(timezone.utc) + timedelta(minutes=1)
+                        ).isoformat()
+                    },
+                },
+                result,
+            )
+        self.assertIn("maven_resolution", result)
+        self.cache.publish(str(uuid4()))
+        self.seed([previous, artifact], download=False)
+        _, missing, _ = self.seed([unrelated], download=True)
+        self.assertEqual(set(missing), {cache_key(unrelated)})
 
     def test_stop_disk_failure_and_restart_remove_pending_downloads(self):
         value = self.populate("artifact", b"fixture")
@@ -322,6 +477,83 @@ class DynamicBuildContractTests(unittest.TestCase):
             "deadline": self.deadline,
         }
         return profile, manifest, context
+
+    def test_maven_acquisition_rejects_expired_prior_setup_before_using_transfer_data(
+        self,
+    ):
+        original = str(uuid4())
+        preparation_id = str(uuid4())
+        request = [
+            {
+                "root": ".",
+                "origin": "central",
+                "path": "fixture/library/1.0/library-1.0.pom",
+            }
+        ]
+        policy = {"policy_digest": "1" * 64, "proposal_digest": "2" * 64}
+        manifest = {
+            "run_id": str(uuid4()),
+            "source_digest": "4" * 64,
+            "deadline": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(),
+        }
+        preparation = {
+            "state": "exited",
+            "descendants_terminated": True,
+            "execution_identity": self.runtime.execution_identity(),
+            "worker_boot": self.runtime.boot,
+            "manifest": manifest,
+            "result": {
+                "exit_code": 21,
+                "terminated": True,
+                "canceled": False,
+                "timed_out": False,
+                "log_truncated": False,
+                "ended_at": datetime.now(timezone.utc).timestamp(),
+                "export_error": BUILD_WAITING_EXPORT_ERROR,
+                "wait_reason": PREPARATION_MAVEN_MISSING,
+                "environment_preparation": {
+                    "state": "waiting",
+                    "reason": PREPARATION_MAVEN_MISSING,
+                    "binding": policy,
+                    "maven_requests": request,
+                },
+            },
+        }
+        preparation["receipt_digest"] = self.runtime.receipt_digest(preparation)
+        round = {
+            "operation_id": preparation_id,
+            "receipt_digest": preparation["receipt_digest"],
+            "remaining": 100,
+            "requests": request,
+        }
+        document = {"maven_round": round, "proposal": policy}
+        compacted = {
+            "resources_removed": ["source"],
+            "result": {"tool_resolution": {"catalog_digest": "3" * 64}},
+        }
+        fresh = {"result": {"tool_resolution": {"downloaded_bytes": 0}}}
+        context = {
+            "environment_preparation": {"resolution_operation_id": original},
+            "plan": {"packages": []},
+            "setup_operation_id": str(uuid4()),
+        }
+        cases = (
+            ([compacted], "original verified tool resolution"),
+            ([fresh, compacted], "extra package setup is no longer available"),
+        )
+        for receipts, reason in cases:
+            with (
+                self.subTest(reason=reason),
+                patch.object(self.runtime, "record", return_value=preparation),
+                patch.object(self.runtime, "context", return_value=context),
+                patch.object(
+                    self.runtime, "successful_build_setup", side_effect=receipts
+                ),
+                self.assertRaisesRegex(Rejected, reason),
+            ):
+                self.runtime.require_maven_round(
+                    document, {**manifest, "operation_id": str(uuid4())}
+                )
 
     def test_tool_resolution_preparation_binds_exact_source_context_and_hosts(self):
         client = self.build.client

@@ -437,6 +437,86 @@ class AutomaticRoleExecutor(RoleExecutor):
         )
 
 
+class AutomaticGradleExecutor(AutomaticRoleExecutor):
+    def start(self, identity):
+        if self.states[identity]["state"] != "not-started":
+            return self.status(identity)
+        super().start(identity)
+        manifest = self.manifests[identity]
+        observed = self.states[identity]
+        result = observed["result"]
+        context = json.loads(self.artifacts[manifest["context_digest"]])
+        artifact = {
+            "name": "fixture:demo",
+            "version": "1.0",
+            "url": "https://repo.maven.apache.org/maven2/fixture/demo/1.0/demo-1.0.pom",
+            "sha256": "4" * 64,
+            "size": 49,
+            "format": "file",
+            "target": "maven/central/fixture/demo/1.0/demo-1.0.pom",
+            "strip_components": 0,
+        }
+        if manifest["profile_id"] == TOOL_RESOLUTION_PROFILE_ID:
+            if "maven_round" in context:
+                del result["tool_resolution"]
+                result["maven_resolution"] = {
+                    "round": context["maven_round"],
+                    "catalog_digest": catalog_digest(),
+                    "downloaded_bytes": artifact["size"],
+                    "packages": [artifact],
+                }
+            else:
+                (jdk,) = reviewed_packages()["corretto", "11.0.28.6.1"]
+                result["tool_resolution"]["packages"] = [
+                    package_pin(jdk),
+                    {
+                        "name": "gradle",
+                        "version": "8.14.3",
+                        "url": "https://mirrors.huaweicloud.com/gradle/gradle-8.14.3-bin.zip",
+                        "sha256": "5" * 64,
+                        "size": 100,
+                        "format": "zip",
+                        "target": "gradle",
+                        "strip_components": 1,
+                    },
+                ]
+        elif (
+            "environment_preparation" in context
+            and artifact not in context["plan"]["packages"]
+        ):
+            from viberr_executor.dynamic_build import (
+                BUILD_WAITING_EXPORT_ERROR,
+                PREPARATION_MAVEN_MISSING,
+            )
+
+            result.update(
+                exit_code=21,
+                export_error=BUILD_WAITING_EXPORT_ERROR,
+                wait_reason=PREPARATION_MAVEN_MISSING,
+                environment_preparation=preparation_report(
+                    context,
+                    manifest["source_digest"],
+                    digest(context["plan"]),
+                    reason=PREPARATION_MAVEN_MISSING,
+                    maven=[
+                        {
+                            "root": ".",
+                            "origin": "central",
+                            "path": "fixture/demo/1.0/demo-1.0.pom",
+                        }
+                    ],
+                ),
+            )
+        if (report := result.get("automatic_checks")) is not None:
+            for row in report["checks"]:
+                for evidence in row["evidence"]:
+                    evidence["tests"] = 2
+        observed["receipt_digest"] = digest(
+            {"manifest": manifest, "result": result, "boot": self.boot}
+        )
+        return self.status(identity)
+
+
 @unittest.skipUnless(
     SDK_AVAILABLE, "Install the native-runtime extra for native executor tests"
 )
@@ -1897,6 +1977,164 @@ class FactorySpecSessionTests(unittest.TestCase):
         build = self.state["native"]["factory"]["roles"]["build:1"]["request"]["prompt"]
         self.assertIn(frozen["inputs"][0]["sha256"], build)
         self.assertEqual(self.task_branch(), self.workspace.branch_name)
+
+    def test_gradle_preparation_acquires_only_the_offline_maven_requests(self):
+        self.executor = AutomaticGradleExecutor(self.profile)
+        self.automatic_issue(factory=True)
+        proposal = proposed_checks()
+        proposal["tool_requests"] = [
+            {"name": "gradle", "version": "8.14.3"},
+            {"name": "corretto", "version": "11.0.28.6.1"},
+        ]
+        proposal["checks"] = [
+            {
+                "cwd": ".",
+                "argv": [
+                    "${TOOLS}/jdk/bin/java",
+                    "-classpath",
+                    "${TOOLS}/gradle/lib/gradle-gradle-cli-main-8.14.3.jar",
+                    "org.gradle.launcher.GradleMain",
+                    "--init-script",
+                    "${TOOLS}/gradle/viberr-offline.init.gradle",
+                    "test",
+                ],
+                "evidence": [{"kind": "junit", "path": "scratch/reports/test.xml"}],
+            }
+        ]
+        self.executor.results["intake"]["automatic_checks"] = proposal
+        self.advance(
+            lambda: self.state["native"].get("factory", {}).get("stage") == "build"
+        )
+        self.assertEqual(
+            self.started_profiles(),
+            [
+                "factory-intake",
+                TOOL_RESOLUTION_PROFILE_ID,
+                VALIDATION_PROFILE_ID,
+                TOOL_RESOLUTION_PROFILE_ID,
+                VALIDATION_PROFILE_ID,
+                "factory-specification",
+            ],
+        )
+        frozen = self.queue.factory_artifacts[0]["document"]["payload"][
+            "automatic_checks"
+        ]
+        self.assertEqual(
+            frozen["jvm_resolution"]["packages"][0]["target"],
+            "maven/central/fixture/demo/1.0/demo-1.0.pom",
+        )
+        operations = [
+            self.executor.manifests[operation]
+            for operation in self.executor.started[1:5]
+        ]
+        self.assertEqual(len({row["deadline"] for row in operations}), 1)
+        self.assertEqual(len({row["source_digest"] for row in operations}), 1)
+
+    def test_worker_jvm_probe_uses_the_runner_interfaces(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        # The standalone wheels omit the Docker operator rehearsal and its source fixture.
+        trial_builds = (
+            Path(__file__).resolve().parents[1] / "deploy/docker/trial_builds"
+        )
+        if not trial_builds.parent.is_dir():
+            self.skipTest(
+                "The Docker JVM rehearsal requires the repository source tree."
+            )
+
+        from deploy.docker.trial_builds.acceptance import (
+            automatic_validation,
+            candidate_source,
+            source_files,
+        )
+        from deploy.docker.trial_builds.jvm.worker_probe import (
+            PreparationHost,
+            proposed_checks,
+            verify,
+        )
+        from viberr_runner.automatic import (
+            baseline_digest,
+            freeze_automatic_checks,
+            resolve_automatic_checks,
+        )
+        from viberr_runner.automatic_setup import (
+            prepare_candidate_jvm,
+            prepare_intake_tools,
+        )
+        from viberr_runner.workspaces import git
+
+        self.executor = AutomaticGradleExecutor(self.profile)
+        self.automatic_issue(factory=True)
+        capabilities = self.executor.capabilities()
+        profile, policy = automatic_validation(capabilities)
+        proposal = proposed_checks()
+        fixtures = trial_builds / "jvm" / "fixture"
+        self.assertTrue(
+            (fixtures / "build.gradle").is_file(), "Missing Docker JVM fixture."
+        )
+        files = {
+            **source_files(fixtures),
+            "build.plan": (0o644, b"worker proof simulation\n"),
+            "check": (0o755, b"fixed\n"),
+        }
+        with TemporaryDirectory() as location:
+            base = Path(location)
+            checkout = base / "checkout"
+            checkout.mkdir()
+            git(["init", "--quiet"], cwd=checkout)
+            source = candidate_source(checkout, files)
+            baseline_host = PreparationHost(
+                self.executor, profile, policy, capabilities, base / "baseline"
+            )
+            prepared = baseline_host.await_preparation(
+                lambda: prepare_intake_tools(
+                    baseline_host,
+                    baseline_host.entry,
+                    source,
+                    proposal,
+                    proposal["tool_requests"],
+                    self.executor.capabilities(),
+                    announce=False,
+                )
+            )
+            frozen = freeze_automatic_checks(prepared, source)
+            baseline_plan = resolve_automatic_checks(frozen, source)
+            self.assertEqual(
+                verify(
+                    baseline_host,
+                    source,
+                    baseline_plan,
+                    baseline_digest(frozen),
+                    frozen["packages"],
+                )["state"],
+                "passed",
+            )
+            mode, gradle = files["build.gradle"]
+            changed = candidate_source(
+                checkout,
+                {**files, "build.gradle": (mode, gradle.replace(b"5.12.2", b"5.13.4"))},
+                base=source.commit_sha,
+            )
+            candidate_host = PreparationHost(
+                self.executor, profile, policy, capabilities, base / "candidate"
+            )
+            candidate_host.automatic_checks = frozen
+            plan, digest = candidate_host.await_preparation(
+                lambda: prepare_candidate_jvm(
+                    candidate_host,
+                    candidate_host.entry,
+                    changed,
+                    candidate_host.expires.isoformat(),
+                )
+            )
+            self.assertEqual(
+                verify(candidate_host, changed, plan, digest, frozen["packages"])[
+                    "state"
+                ],
+                "passed",
+            )
+            self.assertEqual(digest, baseline_digest(frozen))
 
     def test_automatic_missing_tools_wait_before_any_builder(self):
         self.automatic_issue(factory=True)

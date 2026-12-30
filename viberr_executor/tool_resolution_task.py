@@ -19,15 +19,24 @@ from .build_downloads import (
 )
 from .build_plan import MAX_DOWNLOAD_BYTES, MAX_PACKAGE_BYTES, MAX_PLAN_BYTES, BuildPlan
 from .contracts import Rejected, canonical
+from .gradle_environment import JvmWaiting, read_gradle_wrapper
 from .tool_resolution import (
     ToolUnavailable,
     check_tool_resolution_context,
     npm_tool_pin,
+    package_pin,
     publisher_archive,
     publisher_pin,
     reviewed_tool_pins,
     tool_target,
     validate_resolved_pins,
+)
+from .tool_resolution_jvm_download import (
+    acquire_maven_round,
+    corretto_package,
+    gradle_package,
+    scoped_reader,
+    validate_maven_pins,
 )
 from .tool_resolution_npm import (
     NpmRelease,
@@ -140,12 +149,13 @@ def _release_pin(name, version, endpoint):
         ) from None
 
 
-def resolve_pins(requests, directory, proxy):
+def resolve_pins(requests, directory, proxy, *, source=None):
     endpoint = _proxy(proxy)
     prepared = []
     npm_requests = {}
     npm_releases = {}
     publisher_pins = {}
+    jvm_pins = {}
     known_bytes = {}
     for row in requests:
         name, version = row["name"], row["version"]
@@ -167,6 +177,37 @@ def resolve_pins(requests, directory, proxy):
                     )
                 npm_requests[key] = release
             prepared.append((root, npm_requests[key]))
+        elif (
+            name == "gradle"
+            or name == "corretto"
+            and not reviewed_tool_pins(name, version, root)
+        ):
+            reader = scoped_reader(endpoint)
+            remaining = min(
+                MAX_PACKAGE_BYTES, MAX_DOWNLOAD_BYTES - sum(known_bytes.values())
+            )
+            distribution = (
+                read_gradle_wrapper((source or Path.cwd()) / root, version)
+                if name == "gradle"
+                else None
+            )
+            key = name, version, distribution.kind if distribution else ""
+            pin = jvm_pins.get(key)
+            if pin is None:
+                package = (
+                    gradle_package(distribution, directory, reader, limit=remaining)
+                    if distribution
+                    else corretto_package(version, directory, reader, limit=remaining)
+                )
+                pin = jvm_pins[key] = package_pin(package)
+            if distribution and distribution.wrapper_sha256 not in {"", pin["sha256"]}:
+                raise JvmWaiting(
+                    "The wrapper SHA-256 conflicts with the verified Gradle archive."
+                )
+            known_bytes[pin["sha256"]] = pin["size"]
+            prepared.append(
+                (root, [{**pin, "target": tool_target(root, pin["target"])}])
+            )
         else:
             known = reviewed_tool_pins(name, version, root)
             if not known:
@@ -242,8 +283,18 @@ def run(environment):
         document = check_tool_resolution_context(document, document["worker_binding"])
         proxy = environment.get("HTTPS_PROXY", "")
         directory = Path(environment["VIBERR_BUILD_PACKAGES"])
-        pins = resolve_pins(document["requests"], directory, proxy)
-        packages = validate_resolved_pins(pins, document["requests"])
+        if (round := document.get("maven_round")) is not None:
+            packages = acquire_maven_round(
+                round["requests"],
+                directory,
+                scoped_reader(_proxy(proxy)),
+                remaining=round["remaining"],
+            )
+            pins = [package_pin(package) for package in packages]
+            validate_maven_pins(round["requests"], pins, remaining=round["remaining"])
+        else:
+            pins = resolve_pins(document["requests"], directory, proxy)
+            packages = validate_resolved_pins(pins, document["requests"])
         receipt = canonical(pins)
         if len(receipt) > MAX_PLAN_BYTES:
             raise Rejected("The verified tool pins exceed their receipt byte limit.")
@@ -255,7 +306,7 @@ def run(environment):
         return 0
     except NpmReleaseMissing:
         return TOOL_RELEASE_MISSING_EXIT
-    except ToolUnavailable as error:
+    except (ToolUnavailable, JvmWaiting) as error:
         print(str(error), flush=True)
         return TOOL_METADATA_EXIT
     except Rejected as error:

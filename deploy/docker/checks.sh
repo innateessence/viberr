@@ -18,7 +18,7 @@ while (($#)); do
     *) break ;;
   esac
 done
-case "$mode" in full|unit|integration|boundary|candidate|operations|trial-builds|trial-rehearsal) ;; *) echo 'Choose full, unit, integration, boundary, candidate, operations, trial-builds, or trial-rehearsal.' >&2; exit 2 ;; esac
+case "$mode" in full|unit|integration|boundary|candidate|operations|trial-builds|trial-rehearsal|trial-jvm) ;; *) echo 'Choose full, unit, integration, boundary, candidate, operations, trial-builds, trial-rehearsal, or trial-jvm.' >&2; exit 2 ;; esac
 # CI runs the unit suite in its own required job on the same SHA.
 run_unit=false
 if [[ $mode == full || $mode == unit ]]; then run_unit=true; fi
@@ -157,6 +157,14 @@ run_trial_builds() {
   local first_version=3.19.2 second_version=${VIBERR_ENVIRONMENT_INTAKE_SECOND_VERSION:-3.19.3}
   compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds "$first_version" "$second_version" < "$fixture/environment_intake_runner.py" > "$output/environment-intake.json" 2> "$output/environment-intake.log"
   observe_phase trial-builds
+}
+run_trial_jvm() {
+  local fixture=$scratch/source/deploy/docker/trial_builds
+  qualify_trial_worker
+  observe_phase trial-jvm-boundary
+  copy_trial_fixture > "$output/trial-jvm-input.log" 2>&1
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds < "$fixture/jvm/worker_probe.py" > "$output/trial-jvm.json" 2> "$output/trial-jvm.log"
+  observe_phase trial-jvm
 }
 create_rehearsal_browser() {
   local phase=$1
@@ -355,6 +363,10 @@ mapfile -t ids <<< "$id_listing"
 docker inspect "${ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -m deploy.docker.audit --inspect > "$output/runtime-inspection.json"
 docker stats --no-stream --no-trunc --format '{{json .}}' "${ids[@]}" > "$output/idle-resources.jsonl"
 observe_phase startup
+if [[ $mode == trial-jvm ]]; then
+  stage='trial JVM (qualification-stages.log, trial-jvm-input.log, trial-jvm.log)'
+  run_trial_jvm
+fi
 if [[ $mode == trial-builds ]]; then
   stage='trial builds (qualification-stages.log, trial-builds-input.log, trial-builds.log)'
   run_trial_builds
