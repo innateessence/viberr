@@ -9,6 +9,7 @@ from .factory_contract import (
     PUBLICATION_ACTIONS,
     PUBLICATION_AREAS,
     PUBLICATION_VERIFICATION,
+    SETUP_CORRECTION_REASONS,
 )
 from .factory_references import DOCUMENTATION_INSTRUCTIONS
 from .native_contract import NativeContractError, canonical, digest, plan_document
@@ -135,6 +136,7 @@ def prompt(
     references=(),
     retained_replay=False,
     platform_verification=False,
+    setup_correction=None,
 ):
     expected = ROLE_OUTPUTS.get(
         role, REVIEW_OUTPUT if role.startswith("reviewer-") else None
@@ -165,7 +167,13 @@ def prompt(
     if role == "intake" and automatic and (automatic_baseline is None or append_visual):
         automatic_schema = {
             **PROMPT_SCHEMA,
-            "tool_requests": [{"name": "tool ID", "version": "exact release"}],
+            "tool_requests": [
+                {
+                    "name": "runtime ID or npm:package",
+                    "version": "release or bounded npm range",
+                    "root": ".",
+                }
+            ],
         }
         if append_visual and resolved_tools:
             automatic_schema = {"native_check": PROMPT_SCHEMA["checks"][0]}
@@ -334,12 +342,18 @@ def prompt(
                 "If the project checks cannot be determined, use verdict needs_info, set questions_about "
                 "to automatic_checks and ask a concrete question in questions. Omit questions_about "
                 "for missing task information, and omit automatic_checks unless the verdict is accept. "
-                "For supported tools, set packages to [] and supply tool_requests using exact tool names and "
-                "releases from supported_tool_resolution. The worker obtains the verified package metadata "
-                "and prepares the tools before implementation. Select a compatible release for the documented "
-                "stack. Use early project files and planned check commands to choose the tool paths and "
-                "releases. If the resolver cannot provide a tool, use exact package pins already verified "
-                "from the inspected source or report the required unavailable tool. Each existing package pin "
+                "Prefer versions declared in the inspected repository. For a new project choose compatible "
+                "starting versions from the repository instructions and planned checks. Ask about conflicting "
+                "requirements in the same root when the source cannot resolve them. Use root to scope each "
+                "request to its repository-relative project, with . for the top-level project. "
+                "Set packages to [] when supplying tool_requests. Use npm:package for a standalone public npm "
+                "CLI and npm:@scope/package for a scoped one. Use an exact stable release, a caret range or a "
+                "tilde range. The worker resolves eligible packages from the approved registry, including "
+                "packages absent from supported_tool_resolution. Use the named runtime IDs for platform tools "
+                "and prefer the source's declared runtime releases. Invoke a standalone npm CLI with "
+                "${TOOLS}/node/bin/node and its published entrypoint under ${TOOLS}/npm/<package>/. "
+                "Use exact package pins already verified from the inspected source for an existing pinned closure. "
+                "Each existing package pin "
                 "needs name, version, url, sha256, size, format, target and strip_components. Omit tool_requests "
                 "with an existing pinned closure. Never guess package URLs, sizes or digests. A source path ending in .lock.json "
                 "can hold a generic exact artifact lock with schema_version 1 and artifacts containing "
@@ -372,7 +386,23 @@ def prompt(
             )
             data["approved_package_origins"] = PACKAGE_ORIGINS
             data["supported_tool_resolution"] = tool_resolution_catalog()
-    elif automatic and role == "build" and not retained_replay:
+    if setup_correction is not None:
+        data["automatic_setup_correction"] = {
+            "previous_intake": setup_correction["intake"],
+            "diagnostic": SETUP_CORRECTION_REASONS[
+                setup_correction["failure"]["reason"]
+            ],
+        }
+        text.append(
+            "The worker authenticated an Automatic setup failure. Inspect the same frozen source "
+            "and return one revised intake object. Copy the previous intake fields and Automatic "
+            "checks exactly. Change only automatic_checks.tool_requests to supply the missing tool "
+            "or a compatible release consistent with the project's source. Preserve every input, "
+            "command, expected output, criterion and documentation selection. The worker will resolve "
+            "and test the revision within the original deadline. If the failure cannot be corrected, "
+            "return needs_info, set questions_about to automatic_checks, and ask a concrete question."
+        )
+    if automatic and role == "build" and not retained_replay:
         text.append(
             "Keep every frozen Automatic command and its evidence contract. Add any anticipated inputs, "
             "keep exact artifact locks current, and refresh the npm package manifest paths, hashes and pins "

@@ -790,6 +790,241 @@ class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
 class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
     project_checks = AUTOMATIC_PROFILE_ID
 
+    def test_fresh_tool_receipt_must_match_context_and_worker_without_a_correction(
+        self,
+    ):
+        from viberr_executor.tool_resolution import catalog_digest, reviewed_tool_pins
+        from viberr_runner.automatic import with_resolved_tools
+
+        self.save_context()
+        intent, result = self.record_role("intake")
+        source = CandidateSource("c" * 40, "d" * 40, self.original)
+        requests = [{"name": "node", "version": "22.14.0"}]
+        draft = {**proposed_checks(), "tool_requests": requests}
+        draft["checks"][0]["argv"] = ["${TOOLS}/node/bin/node", "--test"]
+        packages = reviewed_tool_pins("node", "22.14.0", ".")
+        binding = {
+            "operation_id": str(uuid4()),
+            "source_digest": source.digest,
+            "policy_digest": self.common()["policy_digest"],
+            "worker_boot": self.worker_identity["worker_boot"],
+            "proposal_digest": contract.digest(draft),
+        }
+        checks = freeze_automatic_checks(
+            with_resolved_tools(
+                draft,
+                packages,
+                {
+                    **binding,
+                    "schema_version": 2,
+                    "request_digest": contract.digest(requests),
+                    "catalog_digest": catalog_digest(),
+                    "receipt_digest": "a" * 64,
+                    "packages_digest": contract.digest(packages),
+                },
+                binding=binding,
+            ),
+            source,
+        )
+        document = self.bootstrap_artifact(
+            "intake", {**self.intake, "automatic_checks": checks}, intent, result
+        )
+        for key, value in (
+            ("source_digest", "b" * 64),
+            ("policy_digest", "c" * 64),
+            ("worker_boot", str(uuid4())),
+        ):
+            with self.subTest(field=key):
+                moved = copy.deepcopy(document)
+                moved["payload"]["automatic_checks"]["tool_resolution"][key] = value
+                with self.assertRaisesMessage(
+                    RunConflict, "receipt for its source, policy and worker"
+                ):
+                    self.save_role_document(moved)
+        self.assertEqual(self.save_role_document(document).document, document)
+
+    def test_setup_correction_requires_an_owned_completed_initial_intake(self):
+        from viberr_executor.contracts import Limits
+        from viberr_executor.dynamic_build import BUILD_WAITING_EXPORT_ERROR
+        from viberr_executor.tool_resolution import (
+            tool_resolution_context,
+            tool_resolution_profile,
+        )
+        from viberr_executor.tool_resolution_task import (
+            TOOL_RELEASE_MISSING_EXIT,
+            TOOL_WAIT_REASONS,
+        )
+        from .native_services import require_unused_operations
+
+        self.save_context()
+        duplicate = self.role_intent()
+        _, result = self.record_role("intake")
+        with self.assertRaisesMessage(
+            RunConflict, "Reconcile the original factory role"
+        ):
+            self.write("native_intent", duplicate)
+
+        correction = self.role_intent()
+        session = NativeSession.from_data(correction["data"]["session"])
+        profile = tool_resolution_profile(
+            session.image_digest, Limits.parse(session.manifest["limits"])
+        )
+        context = tool_resolution_context(
+            [{"name": "npm:uglify-js", "version": "9999.9999.9999"}],
+            self.worker_identity["binding_digest"],
+            proposal={
+                "proposal_digest": "a" * 64,
+                "policy_digest": self.common()["policy_digest"],
+            },
+        )
+        manifest = {
+            **session.manifest,
+            "operation_id": str(uuid4()),
+            "profile_id": profile.profile_id,
+            "profile_digest": profile.digest,
+            "phase": profile.phase,
+            "network_hosts": list(profile.network_hosts),
+            "context_digest": contract.digest(context),
+        }
+        started = result.payload["receipt"]["ended_at"]
+        sealed_failure = {
+            "schema_version": 1,
+            "run_id": manifest["run_id"],
+            "operation_id": manifest["operation_id"],
+            "execution_identity": self.worker_identity,
+            "exit_code": TOOL_RELEASE_MISSING_EXIT,
+            "terminated": True,
+            "timed_out": False,
+            "canceled": False,
+            "log_truncated": False,
+            "started_at": started,
+            "ended_at": started,
+            "log_digest": "b" * 64,
+            "log_bytes": 22,
+            "build_resources": {
+                "samples": 3,
+                "cgroup_memory_sampled_peak_bytes": 4096,
+                "workspace_sampled_peak_bytes": 4096,
+            },
+            "wait_reason": TOOL_WAIT_REASONS[TOOL_RELEASE_MISSING_EXIT],
+            "export_error": BUILD_WAITING_EXPORT_ERROR,
+        }
+        failure = {
+            "operation_id": manifest["operation_id"],
+            "receipt_digest": contract.digest(
+                {
+                    "manifest": manifest,
+                    "result": sealed_failure,
+                    "boot": self.worker_identity["worker_boot"],
+                }
+            ),
+            "deadline": self.deadline,
+            "reason": "release_unavailable",
+            "original_result_id": str(result.operation_id),
+            "proof": {
+                "manifest": manifest,
+                "result": sealed_failure,
+                "resolution_context": context,
+            },
+        }
+        correction["data"]["factory"]["setup_correction"] = failure
+        wrong = copy.deepcopy(correction)
+        wrong["data"]["factory"]["setup_correction"]["operation_id"] = wrong["data"][
+            "session"
+        ]["manifest"]["operation_id"]
+        with self.assertRaisesMessage(
+            ValidationError, "Native metadata violates its versioned contract."
+        ):
+            self.write("native_intent", wrong)
+        tampered = copy.deepcopy(correction)
+        tampered["data"]["factory"]["setup_correction"]["proof"]["result"][
+            "canceled"
+        ] = True
+        with self.assertRaisesMessage(
+            ValidationError, "Native metadata violates its versioned contract."
+        ):
+            self.write("native_intent", tampered)
+        moved = copy.deepcopy(correction)
+        moved_failure = moved["data"]["factory"]["setup_correction"]
+        moved_failure["proof"]["manifest"]["source_digest"] = "d" * 64
+        moved_failure["receipt_digest"] = contract.digest(
+            {
+                "manifest": moved_failure["proof"]["manifest"],
+                "result": sealed_failure,
+                "boot": self.worker_identity["worker_boot"],
+            }
+        )
+        with self.assertRaisesMessage(
+            RunConflict, "differs from the original completed intake"
+        ):
+            self.write("native_intent", moved)
+        late = copy.deepcopy(correction)
+        late["data"]["session"]["manifest"]["deadline"] = (
+            contract.timestamp(self.deadline) + timedelta(seconds=1)
+        ).isoformat()
+        with self.assertRaisesMessage(
+            RunConflict, "differs from the original completed intake"
+        ):
+            self.write("native_intent", late)
+
+        corrected_intent = self.write("native_intent", correction)
+        overlapping = self.role_intent()
+        overlapping["data"]["session"]["manifest"]["operation_id"] = failure[
+            "operation_id"
+        ]
+        with self.assertRaisesMessage(
+            RunConflict, "operation identity was already registered"
+        ):
+            require_unused_operations(self.run, overlapping)
+        repeated = self.role_intent()
+        repeated["data"]["factory"]["setup_correction"] = failure
+        with self.assertRaisesMessage(RunConflict, "no available setup correction"):
+            self.write("native_intent", repeated)
+        original_intent = self.run.evidence.get(
+            operation_id=result.payload["intent_id"]
+        )
+        document = self.bootstrap_artifact(
+            "intake", self.intake, original_intent, result
+        )
+        with self.assertRaisesMessage(RunConflict, "must use the corrected execution"):
+            self.save_role_document(document)
+        corrected_operation = session.manifest["operation_id"]
+        observed = self.observed(corrected_operation, self.original, self.original)
+        self.write(
+            "native_agent",
+            contract.agent_result(
+                intent_id=str(corrected_intent.operation_id),
+                session=session,
+                observed=observed,
+                outcome={
+                    "result": observed["result"],
+                    "artifact": observed["result"]["artifact"],
+                    "source": self.original,
+                    "successful": True,
+                    "session_id": "ses_correction",
+                    "agent_version": CODEX_VERSION,
+                },
+            ),
+        )
+        failure_observed = {
+            "state": "exited",
+            "operation_id": manifest["operation_id"],
+            "descendants_terminated": True,
+            "execution_identity": self.worker_identity,
+            "worker_boot": self.worker_identity["worker_boot"],
+            "result": sealed_failure,
+        }
+        termination = contract.termination_record(
+            intent_ids=[
+                str(original_intent.operation_id),
+                str(corrected_intent.operation_id),
+            ],
+            operations=[*self.operations, observed, failure_observed],
+            local_processes=[],
+            publications=[],
+        )
+        self.write("native_termination", termination)
+
     def test_factory_accept_artifact_requires_a_frozen_automatic_proposal(self):
         self.save_context()
         intent, result = self.record_role("intake")

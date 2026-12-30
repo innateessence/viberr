@@ -545,6 +545,99 @@ class DynamicBuildContractTests(unittest.TestCase):
             ):
                 self.runtime.prepare(manifest)
 
+    def test_pinned_preparation_requires_the_original_successful_setup_and_tool_prefix(
+        self,
+    ):
+        client = self.build.client
+        _, setup, _ = self.tool_resolution_job()
+        setup_profile = self.runtime.profiles[SETUP_PROFILE_ID]
+        validation_profile = self.runtime.profiles[VALIDATION_PROFILE_ID]
+        identity = client.capabilities()
+        plan = {
+            **self.plan,
+            "schema_version": 2,
+            "packages": reviewed_tool_pins("node", "22.14.0", "."),
+            "checks": [
+                {
+                    "cwd": ".",
+                    "argv": ["${TOOLS}/node/bin/node", "--test"],
+                    "evidence": [{"kind": "junit", "path": "scratch/tests.xml"}],
+                },
+            ],
+        }
+        native = {
+            "commit_sha": "a" * 40,
+            "tree_sha": "b" * 40,
+            "baseline_digest": "c" * 64,
+        }
+        acquisition = context_document(
+            plan, identity["binding_digest"], native_binding=native, scoped_tool_count=1
+        )
+        setup.update(
+            profile_id=setup_profile.profile_id,
+            profile_digest=setup_profile.digest,
+            network_hosts=list(setup_profile.network_hosts),
+            context_digest=client.upload("context", canonical(acquisition))["sha256"],
+        )
+        client.prepare(setup)
+        setup_record = self.runtime.record(setup["operation_id"])
+        preparation = {
+            **setup,
+            "operation_id": str(uuid4()),
+            "profile_id": validation_profile.profile_id,
+            "profile_digest": validation_profile.digest,
+            "phase": "validation",
+            "network_hosts": [],
+        }
+
+        def prepare(checksum, native_binding=native):
+            context = context_document(
+                plan,
+                identity["binding_digest"],
+                setup["operation_id"],
+                native_binding=native_binding,
+                environment_preparation={
+                    "policy_digest": "d" * 64,
+                    "proposal_digest": "e" * 64,
+                    "package_setup_receipt_digest": checksum,
+                },
+            )
+            return client.prepare(
+                {
+                    **preparation,
+                    "context_digest": client.upload("context", canonical(context))[
+                        "sha256"
+                    ],
+                }
+            )
+
+        with self.assertRaises(ExecutorRejected):
+            prepare("1" * 64)
+        setup_record.update(
+            state="exited",
+            descendants_terminated=True,
+            result={
+                "operation_id": setup["operation_id"],
+                "run_id": setup["run_id"],
+                "execution_identity": setup_record["execution_identity"],
+                "terminated": True,
+                "timed_out": False,
+                "canceled": False,
+                "exit_code": 0,
+                "dynamic_build": {"plan_digest": digest(canonical(plan))},
+            },
+        )
+        self.runtime.seal(setup_record)
+        with self.assertRaises(ExecutorRejected):
+            prepare("1" * 64)
+        with self.assertRaises(ExecutorRejected):
+            prepare(
+                setup_record["receipt_digest"], {**native, "baseline_digest": "f" * 64}
+            )
+        self.assertEqual(
+            prepare(setup_record["receipt_digest"])["state"], "not-started"
+        )
+
     def validation(self, setup_operation_id, *, source=None, plan=None, run_id=None):
         return self.build.prepare_validation(
             run_id or self.run_id,

@@ -195,7 +195,9 @@ class FactoryBaseUpdate:
 
         recovery = FactoryRecovery(self.host, self.native["factory"])
         recovery.stop()
-        if self.native["attempt"] >= recovery.limit:
+        from .factory_contract import repairs_used
+
+        if repairs_used(self.native) >= recovery.limit:
             raise BudgetExceeded("Factory shared repair allowance is exhausted.")
         if recovery.budget.remaining("implementation") <= 0:
             raise BudgetExceeded("Factory aggregate agent budget is exhausted.")

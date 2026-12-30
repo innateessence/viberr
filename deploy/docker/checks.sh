@@ -153,6 +153,9 @@ run_trial_builds() {
   observe_phase trial-build-boundary
   copy_trial_fixture > "$output/trial-builds-input.log" 2>&1
   compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds < "$fixture/acceptance.py" > "$output/trial-builds.json" 2> "$output/trial-builds.log"
+  stage='Automatic environment intake (environment-intake.json and environment-intake.log)'
+  local first_version=3.19.2 second_version=${VIBERR_ENVIRONMENT_INTAKE_SECOND_VERSION:-3.19.3}
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds "$first_version" "$second_version" < "$fixture/environment_intake_runner.py" > "$output/environment-intake.json" 2> "$output/environment-intake.log"
   observe_phase trial-builds
 }
 create_rehearsal_browser() {

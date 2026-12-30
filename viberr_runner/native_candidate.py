@@ -641,9 +641,11 @@ def repair_missing_automatic_inputs(host, source, candidate):
 
 
 def repair_candidate(host, observed):
+    from .factory_contract import repairs_used
+
     if host.followup is not None:
         raise NativeFailure("Independent validation failed on the pull request repair.")
-    if host.native["attempt"] >= min(2, host.policy.repair_limit):
+    if repairs_used(host.native) >= min(2, host.policy.repair_limit):
         raise NativeFailure(
             "Independent validation failed; the bounded repair allowance is exhausted."
         )

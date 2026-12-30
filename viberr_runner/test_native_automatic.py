@@ -33,6 +33,53 @@ if SDK_AVAILABLE:
         AUTOMATIC_PROFILE_ID,
         ValidationProfile,
     )
+    from .automatic import AutomaticChecksError
+    from .native_automatic import corrected_tool_requests
+    from .test_automatic import proposed_checks
+
+
+@unittest.skipUnless(
+    SDK_AVAILABLE, "Install the native-runtime extra for Automatic checks"
+)
+class IntakeSetupCorrectionTests(unittest.TestCase):
+    def setUp(self):
+        self.initial = {
+            "verdict": "accept",
+            "scope": "Exercise the original checks.",
+            "criteria": [
+                {"id": "original", "description": "Keep every original check."}
+            ],
+            "automatic_checks": {
+                **proposed_checks(),
+                "tool_requests": [{"name": "node", "version": "22.14.0"}],
+            },
+        }
+        self.revised = deepcopy(self.initial)
+        self.revised["automatic_checks"]["tool_requests"].append(
+            {"name": "npm:uglify-js", "version": "3.19.3"}
+        )
+
+    def test_correction_adds_an_eligible_tool_with_all_requirements_intact(self):
+        self.assertEqual(
+            corrected_tool_requests(self.initial, self.revised),
+            self.revised["automatic_checks"]["tool_requests"],
+        )
+        with self.assertRaisesRegex(AutomaticChecksError, "must revise"):
+            corrected_tool_requests(self.initial, self.initial)
+
+    def test_revision_cannot_drop_checks_inputs_or_issue_criteria(self):
+        for section, key in (
+            (None, "criteria"),
+            ("automatic_checks", "inputs"),
+            ("automatic_checks", "checks"),
+        ):
+            with self.subTest(key=key):
+                revised = deepcopy(self.revised)
+                (revised[section] if section else revised)[key].pop()
+                with self.assertRaisesRegex(
+                    AutomaticChecksError, "original intake requirements"
+                ):
+                    corrected_tool_requests(self.initial, revised)
 
 
 class AutomaticClient(ClientFixture):

@@ -84,6 +84,10 @@ EXECUTION_FIELDS = {
     "started_at",
     "ended_at",
 }
+SETUP_CORRECTION_REASONS = {
+    "release_unavailable": "The approved publisher did not have a release matching a requested tool version.",
+    "launcher_missing": "The verified packages did not supply a launcher required by the frozen checks.",
+}
 
 
 class FactoryContractError(ValueError):
@@ -98,6 +102,10 @@ def repair_limit(snapshot, policy_limit):
     if type(configured) is not int or not 0 <= configured <= 10:
         raise FactoryContractError("Frozen factory repair limit is invalid.")
     return min(2, policy_limit, configured)
+
+
+def repairs_used(native):
+    return native["attempt"] + int("intake_setup_correction" in native)
 
 
 def identifier(value):
@@ -223,6 +231,8 @@ def validate_role_intent(value):
         expected.update({"specification_id", "specification_digest"})
     if isinstance(value, dict) and "review_stage" in value:
         expected.add("review_stage")
+    if isinstance(value, dict) and "setup_correction" in value:
+        expected.add("setup_correction")
     if not isinstance(value, dict) or set(value) != expected:
         raise FactoryContractError("Record the exact factory role dispatch descriptor.")
     if value["role"] not in AGENT_ROLES:
@@ -248,6 +258,44 @@ def validate_role_intent(value):
                 "A staged review requires a reviewer and frozen specification."
             )
         validate_review_stage(value["review_stage"])
+    if "setup_correction" in value:
+        if value["role"] != "intake" or value.get("specification_id") is not None:
+            raise FactoryContractError(
+                "Only initial intake can correct Automatic setup."
+            )
+        validate_setup_correction(value["setup_correction"])
+    return deepcopy(value)
+
+
+def validate_setup_correction(value):
+    from .native_automatic import verify_setup_failure
+
+    if not isinstance(value, dict) or set(value) != {
+        "original_result_id",
+        "operation_id",
+        "receipt_digest",
+        "reason",
+        "deadline",
+        "proof",
+    }:
+        raise FactoryContractError("Record the original Automatic setup failure.")
+    identifier(value["original_result_id"])
+    identifier(value["operation_id"])
+    sha(value["receipt_digest"])
+    if (
+        not isinstance(value["reason"], str)
+        or value["reason"] not in SETUP_CORRECTION_REASONS
+    ):
+        raise FactoryContractError(
+            "Automatic setup failure does not permit correction."
+        )
+    native.timestamp(value["deadline"])
+    try:
+        verify_setup_failure(value)
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        raise FactoryContractError(
+            "Automatic setup correction requires the original protected failure."
+        ) from None
     return deepcopy(value)
 
 

@@ -1922,6 +1922,61 @@ class FactorySpecSessionTests(unittest.TestCase):
             "criteria": [entry["id"] for entry in CRITERIA],
         }
 
+    def test_fresh_committed_pins_require_offline_proof_before_ordinary_intake(self):
+        self.prepare_automatic_first_build(factory=False)
+        proposal = self.executor.results["intake"]["automatic_checks"]
+        proposal.pop("tool_requests")
+        proposal["packages"] = [
+            {**package_pin(pin), "target": "."}
+            for pin in reviewed_packages()["node", "22.14.0"]
+        ]
+        proposal["checks"][0]["argv"][0] = "${TOOLS}/bin/node"
+        proposal["inputs"].append(
+            {"path": "tools.lock.json", "sha256": "", "dependency": True}
+        )
+        checkout = self.workspace.checkout
+        (checkout / "build.plan").write_text("fixture check interface v1\n")
+        (checkout / "tools.lock.json").write_text(
+            json.dumps({"schema_version": 1, "artifacts": proposal["packages"]})
+        )
+        git(["add", "--", "build.plan", "tools.lock.json"], checkout)
+        git(
+            [
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Declare the verified tool input",
+            ],
+            checkout,
+        )
+        revision = git(["rev-parse", "HEAD"], checkout)
+        for ref in ("refs/heads/main", "refs/remotes/origin/main"):
+            git(["update-ref", ref, revision], checkout)
+        self.workspace = replace(self.workspace, base_revision=revision)
+        (self.workspace.directory / "workspace.json").write_text(
+            json.dumps(
+                {**asdict(self.workspace), "directory": str(self.workspace.directory)}
+            )
+        )
+        self.advance(lambda: VALIDATION_PROFILE_ID in self.started_profiles())
+        self.assertEqual(
+            self.started_profiles(),
+            ["factory-intake", "dynamic-build-setup", VALIDATION_PROFILE_ID],
+        )
+        self.assertEqual(self.queue.factory_artifacts, [])
+        self.assertEqual(self.task_branch(), "")
+        self.advance(lambda: bool(self.queue.factory_artifacts))
+        baseline = self.queue.factory_artifacts[0]["document"]["payload"][
+            "automatic_checks"
+        ]
+        self.assertEqual(baseline["packages"], proposal["packages"])
+        self.assertNotIn("tool_resolution", baseline)
+
     def test_running_intake_tool_resolution_can_refresh_source_after_restart(self):
         self.prepare_automatic_first_build(factory=True)
         self.advance(lambda: TOOL_RESOLUTION_PROFILE_ID in self.started_profiles())
@@ -1951,6 +2006,85 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertEqual(self.step(), "running")
         self.assertEqual(self.executor.started[-1], operation)
         self.assertGreater(self.state["native"]["source_checked_at"], 0)
+        self.assertEqual(self.queue.factory_artifacts, [])
+        self.assertEqual(self.task_branch(), "")
+
+    def test_corrective_intake_checks_the_selected_account_quota_before_launch(self):
+        from viberr_executor.dynamic_build import (
+            BUILD_WAITING_EXPORT_ERROR,
+            PREPARATION_LAUNCHER_MISSING,
+        )
+
+        self.prepare_automatic_first_build(factory=False)
+        quota = native_fixture.SubscriptionGate(self)
+        automatic_receipt = self.executor.automatic_receipt
+        termination_receipt = self.executor.termination_receipt
+        checkpoint = self.host.checkpoint
+
+        def fail_launcher(operation, manifest):
+            automatic_receipt(operation, manifest)
+            context = json.loads(self.executor.artifacts[manifest["context_digest"]])
+            if "environment_preparation" not in context:
+                return
+            observed = self.executor.states[operation]
+            result = observed["result"]
+            result.update(
+                schema_version=1,
+                exit_code=21,
+                log_bytes=len(self.executor.logfiles[operation]),
+                log_truncated=False,
+                wait_reason=PREPARATION_LAUNCHER_MISSING,
+                export_error=BUILD_WAITING_EXPORT_ERROR,
+                build_resources={
+                    "samples": 1,
+                    "cgroup_memory_sampled_peak_bytes": 4096,
+                    "workspace_sampled_peak_bytes": 4096,
+                },
+                environment_preparation=preparation_report(
+                    context,
+                    manifest["source_digest"],
+                    digest(context["plan"]),
+                    reason=PREPARATION_LAUNCHER_MISSING,
+                ),
+            )
+            observed["receipt_digest"] = digest(
+                {"manifest": manifest, "result": result, "boot": self.executor.boot}
+            )
+
+        def read_termination(operation):
+            receipt = termination_receipt(operation)
+            status = self.executor.status(operation)
+            if "receipt_digest" in status:
+                receipt["receipt_digest"] = status["receipt_digest"]
+            return receipt
+
+        def gate(**options):
+            if options.get("checkpoint") == "model" and self.state["native"].get(
+                "intake_setup_correction"
+            ):
+                quota.five_hour = 30
+            return checkpoint(**options)
+
+        self.host.checkpoint = gate
+        with (
+            patch.object(self.executor, "automatic_receipt", side_effect=fail_launcher),
+            patch.object(
+                self.executor, "termination_receipt", side_effect=read_termination
+            ),
+        ):
+            self.advance(
+                lambda: "usage_reserve"
+                in (self.state.get("gates", {}).get("checkpoint") or {}).get(
+                    "reasons", []
+                )
+            )
+        self.assertEqual(self.state["gates"]["checkpoint"]["checkpoint"], "model")
+        self.assertEqual(
+            self.started_profiles(),
+            ["factory-intake", TOOL_RESOLUTION_PROFILE_ID, VALIDATION_PROFILE_ID],
+        )
+        roles = self.state["native"]["factory"]["roles"]
+        self.assertFalse(roles["intake:setup-correction"].get("start_intent"))
         self.assertEqual(self.queue.factory_artifacts, [])
         self.assertEqual(self.task_branch(), "")
 

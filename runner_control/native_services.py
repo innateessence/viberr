@@ -661,6 +661,15 @@ def all_intents(run):
     return list(run.evidence.filter(kind="native_intent"))
 
 
+def setup_corrections(run):
+    return [
+        entry.payload["data"]["factory"]["setup_correction"]
+        for entry in run.evidence.filter(
+            kind="native_intent", payload__data__factory__setup_correction__isnull=False
+        )
+    ]
+
+
 def require_unused_operations(run, value):
     intents = all_intents(run)
     existing = {
@@ -682,6 +691,9 @@ def require_unused_operations(run, value):
 
 def resolved(run):
     operations, publications = set(), set()
+    operations.update(
+        correction["operation_id"] for correction in setup_corrections(run)
+    )
     for entry in run.evidence.filter(kind="native_agent"):
         operations.add(entry.payload["receipt"]["operation_id"])
     for entry in run.evidence.filter(kind="native_validation"):
@@ -751,7 +763,11 @@ def deadline_and_limits(run, manifest, ceiling, *, stage):
     for entry in all_intents(run):
         kind = entry.payload["kind"]
         data = entry.payload["data"]
-        if stage == "implementation" and kind == "agent":
+        if (
+            stage == "implementation"
+            and kind == "agent"
+            and "setup_correction" not in data.get("factory", {})
+        ):
             prior.append(contract.timestamp(data["session"]["manifest"]["deadline"]))
         if stage == "validation" and kind == "validation":
             prior.append(
@@ -1137,9 +1153,9 @@ def validate_intent_binding(run, value, operation_id=None):
         else:
             contract.validate_plan(plan.document)
     policy = authorize(run)
-    if value["policy_digest"] != policy.digest or value["attempt"] > repair_limit(
-        run.configuration_snapshot, policy.repair_limit
-    ):
+    if value["policy_digest"] != policy.digest or value["attempt"] + len(
+        setup_corrections(run)
+    ) > repair_limit(run.configuration_snapshot, policy.repair_limit):
         raise RunConflict("Native dispatch exceeds its frozen policy/repair limit.")
     kind, data = value["kind"], value["data"]
     if is_replay(run) and value["attempt"] != 0:
@@ -1669,6 +1685,10 @@ def validate_termination_binding(run, value):
             "Termination must cover owned dependency qualification resources."
         )
     known_receipts = {}
+    for correction in setup_corrections(run):
+        known_receipts[correction["operation_id"]] = contract.digest(
+            correction["proof"]["result"]
+        )
     for entry in run.evidence.filter(kind="native_agent"):
         known_receipts[entry.payload["receipt"]["operation_id"]] = entry.payload[
             "receipt"
@@ -1782,7 +1802,11 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
             raise RunConflict("Only private workflows can bind a report digest.")
         if (
             factory
-            and run.configuration_snapshot.get("factory_review_coverage_version") == 1
+            and (
+                "setup_correction" in factory
+                or run.configuration_snapshot.get("factory_review_coverage_version")
+                == 1
+            )
             and value["session_id"]
             and run.evidence.filter(
                 kind="native_agent", payload__session_id=value["session_id"]

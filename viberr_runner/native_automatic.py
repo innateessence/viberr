@@ -1,6 +1,7 @@
 """Bind Automatic checks to one accepted baseline and one committed candidate."""
 
 from datetime import datetime
+import math
 from uuid import UUID, uuid5
 
 from viberr_executor.artifacts import unpack
@@ -23,6 +24,215 @@ IDENTITY_KEYS = (
     "binding_digest",
 )
 BINDING_KEYS = ("commit_sha", "tree_sha", "baseline_digest")
+SETUP_RESULT_FIELDS = {
+    "schema_version",
+    "run_id",
+    "operation_id",
+    "execution_identity",
+    "exit_code",
+    "terminated",
+    "timed_out",
+    "canceled",
+    "log_truncated",
+    "started_at",
+    "ended_at",
+    "log_digest",
+    "log_bytes",
+    "build_resources",
+    "wait_reason",
+    "export_error",
+}
+
+
+def matches_intake_tool_receipt(receipt, context, worker_boot):
+    return (
+        receipt.get("source_digest") == context["source_digest"]
+        and receipt.get("policy_digest") == context["policy_digest"]
+        and receipt.get("worker_boot") == worker_boot
+    )
+
+
+def setup_failure_phase(reason):
+    from viberr_executor.dynamic_build import VALIDATION_PROFILE_ID
+    from viberr_executor.tool_resolution import TOOL_RESOLUTION_PROFILE_ID
+
+    return {
+        "release_unavailable": ("setup", TOOL_RESOLUTION_PROFILE_ID),
+        "launcher_missing": ("validation", VALIDATION_PROFILE_ID),
+    }[reason]
+
+
+def setup_failure_policy(correction):
+    proof = correction["proof"]
+    if correction["reason"] == "release_unavailable":
+        return proof["resolution_context"]["proposal"]["policy_digest"]
+    return proof["result"]["environment_preparation"]["binding"]["policy_digest"]
+
+
+def verify_setup_failure(correction):
+    from viberr_executor.dynamic_build import (
+        PREPARATION_LAUNCHER_MISSING,
+        preparation_binding,
+    )
+    from viberr_executor.tool_resolution import check_tool_resolution_context
+    from viberr_executor.tool_resolution_task import (
+        TOOL_RELEASE_MISSING_EXIT,
+        TOOL_WAIT_REASONS,
+    )
+
+    from .native_contract import manifest as native_manifest
+
+    proof = correction["proof"]
+    launcher = correction["reason"] == "launcher_missing"
+    expected = (
+        {"manifest", "result"}
+        if launcher
+        else {"manifest", "result", "resolution_context"}
+    )
+    if not isinstance(proof, dict) or proof.keys() != expected:
+        raise Rejected("Record the exact protected Automatic setup proof.")
+    manifest = native_manifest(proof["manifest"])
+    result = proof["result"]
+    if not isinstance(result, dict) or result.keys() != SETUP_RESULT_FIELDS | (
+        {"environment_preparation"} if launcher else set()
+    ):
+        raise Rejected("Automatic setup failure has an unexpected protected result.")
+    identity = validate_execution_identity(result["execution_identity"])
+    phase, profile = setup_failure_phase(correction["reason"])
+    exit_code, reason = (
+        (21, PREPARATION_LAUNCHER_MISSING)
+        if launcher
+        else (TOOL_RELEASE_MISSING_EXIT, TOOL_WAIT_REASONS[TOOL_RELEASE_MISSING_EXIT])
+    )
+    started, ended = result["started_at"], result["ended_at"]
+    if (
+        type(result["schema_version"]) is not int
+        or result["schema_version"] != 1
+        or manifest["phase"] != phase
+        or manifest["profile_id"] != profile
+        or manifest["operation_id"] != correction["operation_id"]
+        or manifest["deadline"] != correction["deadline"]
+        or (result["run_id"], result["operation_id"])
+        != (manifest["run_id"], manifest["operation_id"])
+        or type(result["exit_code"]) is not int
+        or result["exit_code"] != exit_code
+        or result["wait_reason"] != reason
+        or result["export_error"] != BUILD_WAITING_EXPORT_ERROR
+        or result["terminated"] is not True
+        or any(
+            result[key] is not False
+            for key in ("timed_out", "canceled", "log_truncated")
+        )
+        or any(
+            type(value) not in (int, float) or not math.isfinite(value)
+            for value in (started, ended)
+        )
+        or not 0
+        < started
+        <= ended
+        < datetime.fromisoformat(manifest["deadline"]).timestamp()
+        or correction["receipt_digest"]
+        != digest(
+            canonical(
+                {
+                    "manifest": manifest,
+                    "result": result,
+                    "boot": identity["worker_boot"],
+                }
+            )
+        )
+    ):
+        raise Rejected(
+            "Automatic setup correction requires a matching protected worker failure."
+        )
+    sha256(result["log_digest"])
+    resources = result["build_resources"]
+    if (
+        not isinstance(resources, dict)
+        or resources.keys()
+        != {
+            "samples",
+            "cgroup_memory_sampled_peak_bytes",
+            "workspace_sampled_peak_bytes",
+        }
+        or any(
+            type(value) is not int or not 0 <= value < 2**63
+            for value in (*resources.values(), result["log_bytes"])
+        )
+    ):
+        raise Rejected("Automatic setup failure has invalid resource evidence.")
+    if launcher:
+        report = result["environment_preparation"]
+        if (
+            not isinstance(report, dict)
+            or report.keys()
+            != {
+                "schema_version",
+                "source_digest",
+                "plan_digest",
+                "binding",
+                "state",
+                "reason",
+            }
+            or type(report["schema_version"]) is not int
+            or report["schema_version"] != 1
+            or report["source_digest"] != manifest["source_digest"]
+            or report["state"] != "waiting"
+            or report["reason"] != reason
+            or manifest["network_hosts"]
+        ):
+            raise Rejected(
+                "The launcher failure lacks its offline preparation evidence."
+            )
+        sha256(report["plan_digest"])
+        preparation_binding(report["binding"])
+    else:
+        context = proof["resolution_context"]
+        check_tool_resolution_context(context, identity["binding_digest"])
+        if (
+            "proposal" not in context
+            or digest(canonical(context)) != manifest["context_digest"]
+        ):
+            raise Rejected(
+                "Automatic setup failure differs from its frozen resolution context."
+            )
+
+
+def corrected_tool_requests(original, revised):
+    from .automatic import AutomaticChecksError, proposed_tool_requests
+
+    if revised.get("verdict") != "accept":
+        if revised.get("questions_about") == "automatic_checks":
+            return None
+        raise AutomaticChecksError(
+            "Unresolved Automatic setup correction requires an environment question."
+        )
+    original_checks = original["automatic_checks"]
+    revised_checks = revised.get("automatic_checks")
+    if (
+        not isinstance(revised_checks, dict)
+        or {key: value for key, value in original.items() if key != "automatic_checks"}
+        != {key: value for key, value in revised.items() if key != "automatic_checks"}
+        or {
+            key: value
+            for key, value in original_checks.items()
+            if key != "tool_requests"
+        }
+        != {
+            key: value
+            for key, value in revised_checks.items()
+            if key != "tool_requests"
+        }
+    ):
+        raise AutomaticChecksError(
+            "Automatic setup correction changed the original intake requirements or checks."
+        )
+    requests = proposed_tool_requests(revised_checks)
+    if not requests or requests == proposed_tool_requests(original_checks):
+        raise AutomaticChecksError(
+            "Automatic setup correction must revise the tool requirements.", "waiting"
+        )
+    return requests
 
 
 def automatic_binding(value, tree_sha):

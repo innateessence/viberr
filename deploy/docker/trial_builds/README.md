@@ -6,6 +6,30 @@ They download public, digest-pinned inputs during setup and run the candidate
 checks offline. Reports are written to `trial-builds.json` and
 `trial-builds.log` in the checks output directory.
 
+## Automatic environment intake
+
+The environment intake trial uses two projects with different releases of the public
+UglifyJS npm CLI on the same qualified worker boot. The runner reads each
+project's tool requirements from its committed source. The registry resolver
+verifies the release and the worker runs the published launcher offline before
+the builder starts. The builder and independent verifier minify the exact
+candidate and run two Node tests, including a test of the minified output.
+The worker image has no UglifyJS package or release pins.
+
+The second version is supplied to the runner after worker qualification.
+Set `VIBERR_ENVIRONMENT_INTAKE_SECOND_VERSION` to choose another published
+release. The fixture also covers a missing CLI followed by a successful
+correction, a lost model launch response, a repeated unavailable version,
+a quota hold on the corrective prompt, an exhausted repair allowance and
+cancellation. `environment-intake.json` records the worker image
+and boot, launch counts, the failed setup and successful probe receipts, and
+the exact candidate and independent check evidence.
+
+When intake selects packages from an existing committed artifact lock, the
+runner verifies that exact plan and requires a sealed offline preparation
+before accepting intake. Existing verified baselines still retain their
+original receipts.
+
 ## Supplied build plans
 
 The Android and watch fixture uses Corretto 11, Gradle 7.0.2, Kotlin 1.4.32,
