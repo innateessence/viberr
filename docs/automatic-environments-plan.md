@@ -1,313 +1,275 @@
 # Automatic development environments
 
-**Proposed work.** A project owner selects **Automatic**. Viberr reads the
-repository, prepares the tools it needs, proves they work and uses them to
-test the change. A second project can use different versions on the same
-worker. Neither owner has to write a Viberr build plan or supply checksums.
+**Replacement plan · A1–A6**
 
-**First milestone, MR 05.** Take an unfamiliar tool from an already trusted
-package source, use it in a real offline build, and repeat with a different
-version without changing Viberr or rebuilding the worker image. Choose the
-second version after building the image.
+A project owner selects **Automatic**. The agent figures out how to build and
+test the project from its repository and the task. Viberr gives it a disposable
+workspace, controls what it can access and verifies what actually ran.
 
-**Second milestone, MR 11.** Start with only `PLAN.md` and an issue describing
-a phone and watch app. Prove the complete development and verification path
-on a disposable project. Keep the [live TokenTock trial](#live-trial) separate.
+**An unfamiliar language or build tool must require zero changes to Viberr.**
+That includes the worker image, prompts, application code, settings and trusted
+verification code. The owner supplies no Viberr recipe, custom lockfile, tool
+list or checksums. A new project can start with only a description and an issue.
+The worker still has real limits. A task that needs a different OS, a license,
+more resources or an unapproved download waits with that specific reason.
 
-## What changes in the existing app
+This supersedes the [original eleven MRs](https://github.com/innateessence/viberr/blob/f981e7585af3/docs/automatic-environments-plan.md).
+The new series starts after #266–#271. Leave #272 unmerged. Retain the
+isolation, resource and evidence safeguards from the earlier work.
 
-The [current Automatic flow](architecture.md) already has read-only intake,
-isolated setup, frozen checks, repairs, independent verification and retained
-evidence. Keep those. Today's intake prompt asks for exact releases from a
-short list or a complete set of verified pins. In the live trial, Sol identified
-the missing tools correctly but could only ask the operator to supply them.
+## What happens on a real task
 
-1. **Discover.** Read the pinned source, CI, version files, manifests, locks,
-   repository instructions and issue. Prefer the project's declared versions.
-   Distinguish conflicting requirements from choices a developer can make.
-   For a new repository infer a compatible starting set and the files the
-   first change should add. Use only approved documentation.
-2. **Prepare.** The agent proposes tools, dependencies, installation steps and
-   checks. Trusted worker code resolves packages from approved sources, verifies
-   bytes and records exact versions. Run installation and smoke tests in a
-   clean, unprivileged scratch directory. Allow one bounded correction based
-   on actual diagnostics within the existing repair and token limits.
-3. **Build.** Freeze the working tool choices, mandatory commands and evidence
-   before editing. Give the builder the verified versions, paths, commands and
-   diagnostics. It can request builds through the worker. Keep downloaded
-   executables and repository build scripts out of authenticated model sessions.
-   Reconcile new or changed dependency inputs on each candidate.
-4. **Verify and reuse.** Independently reconstruct the environment and rerun
-   checks on the exact commit. Reuse verified downloads and valid project
-   decisions. Discard writable state. Keep review, publication and human
-   merge controls unchanged.
+1. **Inspect.** The read-only agent reads the pinned source, project instructions,
+   CI, issue and existing tests. It decides which tools, versions, directories,
+   setup commands, checks and outputs matter. For a new project it makes
+   reasonable choices consistent with the issue. Ask the owner only when a
+   product decision cannot be inferred.
+2. **Try it.** The agent requests public inputs and proposes ordinary commands.
+   The worker obtains permitted inputs, then runs the commands without credentials
+   or network access in fresh scratch space. The agent sees bounded, redacted
+   diagnostics and can adjust setup within the existing repair budget.
+3. **Freeze the checks.** The runner records the working setup, verified
+   inputs and mandatory checks before editing. Preserve requirements from the
+   issue, base and existing policy. For a first build, prove the tools work now
+   and record which files and tests the candidate must supply. Never report
+   missing tests as a successful first build.
+4. **Build and verify.** The builder edits source and requests checks through the
+   worker. For each candidate, reconstruct the environment against its exact
+   tree. An independent run starts clean and repeats the required checks on the
+   same commit. Review sees that commit, the changes to tests and build inputs,
+   and the actual results. Publication still requires all existing gates.
+5. **Discard.** Destroy writable state and terminate descendants on every exit.
+   Reuse verified downloads where authorized. A different project can choose
+   completely different tools on the same worker.
 
-This extends **Automatic issue fixes**, including repairs and PR follow-ups.
-Leave fixed profiles, supplied plans, read-only PR review and analysis behavior
-intact. Keep the existing four services, shared queue, single execution slot,
-budgets and schedules. No per-project containers, recipe editor, new scheduler
-or persistent package service.
+For example, a repository might document a custom command in a subdirectory.
+The agent can read its help, obtain the required release, try the command,
+discover a missing dependency and rerun it. If the next commit changes the
+command or its inputs, the agent reassesses the change. Viberr never needs to
+recognize that command, directory name or file format.
 
-For example, a repo can specify a Node version and an unfamiliar CLI in its
-lockfile. Viberr should prepare both and run the repository's commands on
-Linux. Updating the CLI version in that repo should trigger a fresh resolution.
-Adding a new package source, accepting a license or enabling a new trusted
-verification method remains a separate decision. A repository cannot grant
-itself any of those permissions.
+## Where the decisions belong
 
-## Parallel delivery
+| Decision | Owner |
+| --- | --- |
+| Which files matter, how to install dependencies, how to invoke the build and interpret failures | The agent, using the project and its own tools |
+| Which public sources are permitted, which credentials can be used and what resources are available | Existing operator policy and scoped runner grants |
+| What bytes arrived, which processes ran, what they produced and whether they stopped | The trusted worker, independently of model answers |
+| Which obligations remain mandatory, whether a retry is allowed and whether publication is safe | The runner and existing review and delivery gates |
+| Approving new trust, accepting licenses and merging PRs | A human |
 
-Give each row to a separate **GPT-6.2 Sol** implementer on an isolated
-`feature/<branch>` branch. Numbers identify review units. **Needs** lists
-direct dependencies. Start a row when its inputs are ready. Independent
-reviews and fixture work can overlap implementation.
+**No ecosystem logic in production project automation.** No language detection,
+tool IDs, release catalogs, filename tables, package manager adapters, dependency
+parsers, launcher rules, per-stack prompts, preinstalled project SDKs or fallback
+recipes. Moving the same rules into configuration, plugins or fixtures used at
+runtime fails this requirement. Viberr's own implementation dependencies and
+isolated test projects cannot become a source of project defaults.
 
-| MR | Branch | Needs | Sol assignment |
+Keep the four services, one worker slot, shared queue, existing journal, cache,
+schedule, budget and repair controls. Use the current operation and receipt
+formats where possible. No extra container per project, persistent build service,
+workflow language or setup editor.
+
+## How an unfamiliar tool gets installed
+
+- **Use the existing split between acquisition and execution.** The agent can
+  propose downloads and ordinary command arguments, a working directory and
+  expected outputs. The worker computes identities and records results. The
+  agent cannot issue receipts, grant network access or choose a privileged
+  profile. Installation is local to the disposable workspace. Keep the model
+  session separate from all execution of project or downloaded code.
+- **Fetch data only.** Only the trusted downloader has a short-lived grant.
+  Permit bounded public reads under approved origins and paths. Bind each
+  request to authorized public input, such as a release reference backed by
+  approved public metadata. Validate each additional reference independently.
+  Deny arbitrary outbound URLs, private addresses, redirects outside policy,
+  uploads, project contents, credentials and logs. A repository string or
+  failure message alone cannot authorize a request. Keep trust policy separate
+  from tool selection. An additional source needs explicit authorization.
+- **Let project tools handle their own formats.** Stage verified archives,
+  metadata and dependencies read-only. The agent can run the project's tools
+  offline to plan installation, extract inputs, create a local dependency
+  store or generate ordinary lockfiles. If more inputs are needed, return
+  requests to the same downloader and repeat within one deadline and cumulative
+  byte, storage and operation limits. No network for package managers, hooks,
+  scripts or test processes. No model call per dependency. A temporary helper
+  written by the agent may translate project tool output into a batch of
+  input requests. Run it offline as untrusted code, bind its bytes to the
+  attempt and discard it afterward. Never install it as a Viberr plugin.
+- **Verify provenance.** Check independent integrity evidence from an authorized
+  source or an existing trusted pin before use. Record exact bytes, digests and
+  provenance for replay. A digest invented by the agent or calculated only
+  after download cannot establish trust. If safe acquisition cannot be proved,
+  hold the task with the missing prerequisite. Never add a special resolver to
+  make a demonstration pass.
+- **Keep checks independent.** Freeze required checks and their evidence before
+  the builder can modify them. Protect the verifier and its inputs from setup
+  and candidate code. Use worker-observed execution, fresh outputs and
+  independently verifiable evidence such as executed test counts or a
+  runner-controlled behavioral check with known expected results. Treat a
+  generated report as untrusted. An exit code, model assertion, copied artifact
+  or candidate-written success file alone never proves a pass. Hold when no
+  trustworthy evidence is available. Existing platform and visual requirements
+  stay mandatory.
+
+## Delivery by MR
+
+Each row has one implementation owner. A1 defines the shared contract. A2 and
+A3 can then proceed in parallel. **Prove the first unfamiliar project in A4
+before spending time on reuse or UI polish.** Integrate from the actual reviewed
+`main` at resumption. Do not stack on the abandoned feature branches.
+
+| MR | Branch | Needs | Deliverable |
 | --- | --- | --- | --- |
-| 01 | `measure-build-environments` | — | Measure the real workload and test mobile rendering feasibility |
-| 02 | `discover-environment-requirements` | — | Define what intake can request and what must be frozen |
-| 03 | `resolve-publisher-artifacts` | — | Resolve and verify packages outside the built-in tool list |
-| 04 | `prepare-project-workspace` | 01, 02, 03 | Install and probe a disposable offline environment |
-| 05 | `automatic-environment-intake` | 04 | Connect discovery, setup, diagnostics and the builder |
-| 06 | `resolve-locked-js-tools` | 04 | Support real npm dependency trees and CLI tools |
-| 07 | `resolve-jvm-builds` | 04 | Support Gradle, Maven dependencies and Android SDK inputs |
-| 08 | `reuse-project-environments` | 05 | Reuse valid setup decisions and recover interrupted work |
-| 09 | `verify-mobile-screens` | 04 and a viable renderer from 01 | Qualify platform evidence and enforce it at review and delivery |
-| 10 | `explain-project-setup` | 08 | Show preparation, evidence and recovery in Queue and History |
-| 11 | `rehearse-project-bootstrap` | 06, 07, 09, 10 | Prove the integrated flow, update operator docs and record limits |
+| A1 | `feature/project-setup-contract` | — | Establish a tool-independent request, evidence boundary and failing examples |
+| A2 | `feature/isolated-project-setup` | A1 | Acquire verified inputs and run arbitrary project setup offline |
+| A3 | `feature/agent-project-discovery` | A1 | Let the agent discover, try and correct setup |
+| A4 | `feature/verify-project-checks` | A2, A3 | Prove an unfamiliar build and replace the old production path |
+| A5 | `feature/replay-project-setup` | A4 | Safely reuse bytes and recover without duplicate work |
+| A6 | `feature/rehearse-automatic-projects` | A4, A5 | Explain holds and rehearse the full operator workflow |
 
-**Start three Sol agents together on 01, 02 and 03.** Agree on one example
-request and expected result before they diverge. MR 04 owns the shared worker
-integration. Once it lands, 05, 06, 07 and the feasible parts of 09 can run
-in parallel. Start 08 as soon as 05 passes. Start 10 after 08. The general
-feature can ship after 05, 08 and 10 pass together, even if mobile work is
-blocked. A blocked renderer keeps the mobile rehearsal and TokenTock on hold.
+### A1 — Define the smallest useful request
 
-## MR acceptance criteria
+**Owner** — Runner and worker request validation, shared test fixtures.
 
-### MR 01 — Measure a realistic cold build
+- Trace the current intake, setup, verification and follow-up paths. List every
+  place a tool name, filename or version changes behavior, including defaults,
+  permissions, error classification and prompts. Assign worker rules to A2,
+  agent instructions to A3 and final routing and retirement to A4.
+- Reuse source bindings, command arguments, paths, resource limits and output
+  expectations. Separate untrusted proposals from trusted observations. Keep
+  immutable historical evidence readable. Old plans cannot establish fresh
+  authority for a new execution.
+- **Pass** when requests with previously unseen names, multiple roots, paths
+  with spaces and anticipated files round-trip without selecting a tool type.
+  Reject escaping paths, forged success, changed policy and substituted inputs.
+  Capture the old failure on an unfamiliar project as a regression case.
 
-**Owner** — Docker fixtures and measurements under `deploy/docker/trial_builds/`.
+### A2 — Make setup a general sandbox capability
 
-- Keep the existing small rehearsal. Add separate, disposable probes for a
-  modern Compose build, a watch package built with Zeus, and actual screen
-  capture for each platform. Check SDK terms, offline operation, authentication
-  requirements and Linux compatibility before committing to a renderer.
-- Record downloaded and expanded bytes, package count, peak scratch space,
-  cache use, runner and worker memory, wall time and first failing limit.
-  Measure the build separately from the deliberate qualification OOM test.
-  The [Compose file](../docker-compose.yml) caps the runner at 512 MiB.
-  The worker has a separate memory limit and a 2 GiB workspace. Check the
-  [plan limits](../viberr_executor/build_plan.py) of 768 MiB downloaded,
-  1,200 MiB expanded and 512 packages, plus the 2 GiB cache. A larger
-  memory allowance alone leaves those limits unchanged.
-- **Pass** with reproducible measurements or a precise, demonstrated blocker
-  for each probe. Record the smallest viable remedy. No privileged mode,
-  host devices, silent license acceptance or change to production limits.
-  A probe result alone never qualifies a renderer.
+**Owner** — `viberr_executor/`, acquisition grants in
+`viberr_runner/compact_connections.py` and Docker boundary tests.
 
-### MR 02 — Separate requirements from verified inputs
+- Reuse the downloader, task UID, isolated slot and private cache. Replace
+  tool-specific acquisition and launcher probes with the same operations
+  for every request. Keep authorization per source, never per language. Implement
+  bounded acquisition and offline setup as described above. Support batched
+  requests, tool-generated dependency resolution and an ordinary generated
+  lockfile handed to the builder for review. No root install or host access.
+- **Pass** on a cold worker with an unfamiliar tool and a transitive dependency
+  discovered during setup. Prove that bootstrap, hooks and tests cannot reach
+  the network, secrets, control API or another project's files. Exercise
+  tampering, disallowed destinations, oversized extraction, cancellation,
+  timeout, disk exhaustion and cleanup. Run Docker boundary qualification.
 
-**Owner** — Proposal validation in `viberr_runner/automatic.py` and focused tests.
+### A3 — Let the agent drive discovery and correction
 
-- Extend the existing proposal with bounded tool and package requests, version
-  constraints, input paths, intended test entrypoints and expected outputs.
-  Support multiple project roots, conflicting versions in separate roots and
-  anticipated files on an empty base. Preserve accepted plans and old receipts.
-- Keep the draft separate from the exact setup result. Only the trusted
-  resolution path may issue a receipt. A request cannot grant a host,
-  supply a trusted executable, change policy or remove a required check.
-  Reuse the current versioned build plan for resolved data where it fits.
-  Bind the receipt to the source, request, policy, worker boot and operation.
-- **Pass** with a locked repository, a monorepo, an ambiguous version conflict,
-  a plan-only base, forged receipts and unexpected dependency inputs. Existing
-  frozen checks and follow-ups must still round-trip.
+**Owner** — `viberr_runner/factory_roles.py`, `automatic_setup.py`, lifecycle
+and correction handling. Use A1's contract with a controlled worker in tests.
 
-### MR 03 — Acquire packages without a release catalog
+- Remove catalogs and tool instructions from the prompt. Provide project
+  context and the sandbox capabilities. Let the agent choose how to inspect,
+  prepare and probe the environment. Support conflicting versions in separate
+  directories and a plan-only base.
+- Return verified failure diagnostics for one bounded setup correction under
+  the current repair allowance. Preserve the original checks and deadline.
+  Recheck the account, schedule, reserves, drain, pause and cancellation
+  before each model action. Missing permission or integrity is a hold.
+- **Pass** when an omitted input is discovered and repaired, a repeated
+  failure stops, and a revoked grant, exhausted allowance or lost response
+  cannot trigger another paid action. Check that no prompt supplies the answer.
 
-**Owner** — `viberr_executor/tool_resolution*.py`, `build_downloads.py` and
-the setup grant in `viberr_runner/compact_connections.py`.
+### A4 — Prove the change and remove the old path
 
-- Start with a generic archive or registry package from a permitted publisher.
-  Ask for a package identity and version constraint. Use trusted metadata and
-  existing lock integrity to obtain a concrete release, size and digest.
-  Record why the artifact was trusted. Reject unverifiable or conflicting pins.
-- Only the image-owned fetcher may use the scoped network grant. Bind requests
-  to the approved registry, package path, phase and limits. Send no project
-  files, credentials or logs to registries. Documentation approval grants no
-  package access. Repository scripts and downloaded tools run offline.
-- **Pass** when an unlisted package and a second release resolve against
-  controlled publisher metadata with no code edits. Reject unsafe paths,
-  unapproved origins, redirects, tampering, excessive downloads and partial
-  responses. Preserve the existing verified pins as regression fixtures.
+**Owner** — Runner, worker and controller verification, integration tests and
+removal of the superseded code.
 
-### MR 04 — Prepare an isolated, usable workspace
+- Connect A2 and A3 to ordinary Automatic fixes, repairs and follow-ups. Run
+  setup against every exact candidate. Derive change detection from the whole
+  source tree initially. Reconcile changed requirements without relaxing
+  frozen checks. Require fresh independent verification and review.
+- Remove remaining project-specific dispatch, version tables, special probes and
+  dependency readers from the execution path, including the merged work in
+  [#271](https://github.com/innateessence/viberr/pull/271). Remove dead code,
+  bundled project locks and obsolete runtime documentation. Retain safeguards
+  and regression tests. Keep prior records readable and reconcile in-flight
+  work before switching. Never silently convert existing explicit check
+  selections to weaker checks. Audit other project workflows for hidden
+  language defaults and prevent fallback to them. Where a saved selection
+  cannot be honored, retain its history and explain the hold. Test an upgrade
+  with populated data and rollback using the matching images and backup.
+- **Pass** the Docker portion of the [unfamiliar project test](#unfamiliar-project-test)
+  on the integrated worker. Also reject an empty or all-skipped suite, a changed
+  verifier, an omitted mandatory test, forged output, a stale receipt and a
+  different commit presented for publication. Stop the rollout on any failure.
 
-**Owner** — Shared worker integration in `compact_worker.py`, `build_plan.py`,
-`build_packages.py`, `build_task.py` and `automatic_task.py` under `viberr_executor/`.
+### A5 — Reuse downloads and recover safely
 
-- Reuse existing setup and validation operations. Stage verified inputs,
-  install tools under the task directory, set local paths and run version,
-  launcher and minimal compile or test probes. Support normal project commands
-  in disposable offline copies. Keep trusted verification tools read-only.
-- Separate metadata lookup, offline resolution and package download. When a
-  resolver needs additional metadata, return package identities to the
-  trusted fetcher for validation. Bound the number of rounds, total bytes
-  and time. Keep package managers, plugins and scripts off the network.
-- Allow temporary manifests and lock generation in scratch for a first build.
-  Return ordinary project locks and diagnostics to the builder for inclusion
-  in the reviewable diff. Keep caches, SDKs, signing material and generated
-  build artifacts outside the Git export.
-- Use MR 01 measurements to address proven limits. Prefer staging in smaller
-  batches. If a bound must change, update the matching runtime policy,
-  Compose limits, audit and qualification together. Reject oversize work
-  before filling the worker. Keep acquisition incremental on large inputs.
-- **Pass** on a fresh worker with no preinstalled project toolchain. Verify
-  cleanup after timeout, cancellation and disk exhaustion. A second project
-  cannot read the first project's scratch files or modify its verified tools.
+**Owner** — Worker cache, runner journal and controller recovery.
 
-### MR 05 — Let the agent solve setup problems
+- Start with verified, immutable downloads only. Recheck integrity and current
+  authorization on each use. Recreate writable directories and setup proof
+  for every run. Avoid caching agent decisions until correctness is demonstrated.
+- **Pass** cold and warm runs, a changed dependency with an unfamiliar filename,
+  two projects requiring different versions, corrupted bytes, revoked access
+  and restart. Reconcile original operation IDs after lost acknowledgements.
+  Preserve one retry only for a verified capability change. Polling, reboot
+  and quota reset alone cannot repeat a model call, claim, push or PR.
 
-**Owner** — `viberr_runner/factory_roles.py`, `factory_lifecycle.py`,
-`automatic_setup.py` and `native_automatic.py`.
+### A6 — Explain outcomes and rehearse delivery
 
-- Replace the catalog-driven intake prompt with discovery from the frozen
-  repository. Run the MR 04 preparation step before accepting intake.
-  On a missing dependency, feed bounded, redacted diagnostics back to the
-  agent. Permit one revised proposal within the existing allowance. Stop on
-  repeated failure, cancellation, changed authority or exhausted budget.
-- Use the existing schedule, allowance and selected-account checks before
-  each model action. Preserve the original deadline and journal operation
-  identities. Never weaken tests during setup repair. Once accepted, keep
-  the baseline fixed through builder repairs and independent verification.
-- **Pass** the first milestone with an unfamiliar public CLI and two versions.
-  Also prove a missing tool is resolved after one correction,
-  an impossible request stops cleanly, and no operator pin entry is needed.
-  Run the ordinary Automatic path with a controlled model and real tools.
+**Owner** — Queue, History, browser acceptance, Docker rehearsals and operator docs.
+UI work can start beside A5 once A4 passes.
 
-### MR 06 — Resolve JavaScript projects and CLI tools
+- Keep **Automatic** as the only setup choice needed. Show the short reason in
+  Queue and the observed steps, checks, reuse, redacted failure and next action
+  in History. Distinguish an environment hold, a product question and a dependency
+  waiting on a verified human merge. Reuse existing retry controls.
+- **Pass** with a disposable plan-only repository. Fix the first issue, verify
+  and review the exact candidate, simulate publication once and keep the next
+  issue blocked until the simulated merge is verified in Git. Drop responses
+  at claim, model start, push, PR creation and completion. Verify no duplicates.
+  Check desktop, phone, keyboard access and redaction. Update README, architecture,
+  execution policy, setup, recovery and operations docs.
 
-**Owner** — Extract the npm resolution in `viberr_runner/automatic.py` into
-its own module. Own its worker-side resolution and fixtures. Coordinate
-the extraction with 08 before either edits the same file.
+## Unfamiliar project test
 
-- Use the package manager's normal resolution and lock format. Support
-  transitive dependencies, integrity checks and the platform-specific
-  packages actually required by the fixture. For an initial build, generate
-  a normal lock from verified metadata and check it against the candidate.
-  Run any required install hooks only in the offline sandbox.
-- **Pass** a real Zeus watch build with JS tests and verified ZAB contents,
-  plus an unrelated npm CLI using the same path. Exercise a changed lock,
-  a bad integrity value and a missing dependency. Keep Zeus knowledge in
-  the project fixture and platform checks.
-
-### MR 07 — Resolve JVM and Android builds
-
-**Owner** — JVM resolution and SDK staging under `viberr_executor/` and
-separate Gradle fixtures. Use the shared acquisition step from 03.
-
-- Respect wrapper and JDK requirements. Resolve plugins, transitives, SDK
-  components, Kotlin, Compose and lint from permitted sources. Use the
-  ecosystem's own resolver in scratch with staged metadata. Obtain additional
-  missing artifacts only through MR 03. Keep project build logic offline.
-- **Pass** a plain JVM project with executed tests and a modern Compose
-  project with tests, lint and a verified debug APK. Change a dependency and
-  verify the new resolution. Missing license approval, unavailable packages
-  and invalid signatures must produce specific holds. No fixed version bundle
-  or TokenTock branch in production code.
-
-### MR 08 — Reuse verified inputs and recover safely
-
-**Owner** — `viberr_executor/build_cache.py`, baseline reuse in
-`viberr_runner/automatic.py`, worker health and `runner_control/automatic_recovery.py`.
-
-- Reuse immutable verified blobs. Scope reusable decisions to project,
-  repository, branch, input digests, target platform, policy and qualified
-  tools. Recompute candidate inputs even if intake missed a lock. Keep
-  anticipated first-build inputs local to their original attempt.
-- A restart requires fresh setup proof. Reconcile pending operations before
-  retrying. Retain the existing one-retry rule for a verified capability
-  change. Routine polling, a reboot and quota reset cannot trigger paid loops.
-- **Pass** cold and warm builds, two projects with conflicting versions,
-  changed locks, damaged cache, revoked permission, lost acknowledgements
-  and worker restart. No duplicate claim, model call or publication.
-
-### MR 09 — Qualify mobile screen evidence
-
-**Owner** — Worker capture and qualification, `viberr_runner/factory_visual.py`,
-`platform_verification.py` and review evidence.
-
-- Today's `require_platform_renderers` rejects every requested mobile surface.
-  Replace that blanket decision only for platforms proven feasible in MR 01.
-  Capture a real screen from the candidate using a compatible offline renderer.
-  Bind each capture to platform, candidate, worker boot and operation.
-- **Pass per platform** when the reviewer sees the correct DEMO screen and
-  a changed screen produces different evidence. Reject stale or substituted
-  captures, blank images, packaged screenshots and unrelated desktop windows.
-  Require both proofs for a mixed change. If a platform cannot run safely,
-  document the constraint and keep that path blocked. Hardware checks remain
-  separate.
-
-### MR 10 — Explain progress and actionable holds
-
-**Owner** — `work_queue/readiness_presentation.py`, `work_queue/services.py`,
-`runner_control/plan_presentation.py`, existing templates and browser tests.
-
-- Keep **Automatic** as the project setting. Show one short Queue reason.
-  Put selected versions, evidence, attempts, cache use and the next useful
-  action in History. Reuse current states and controls. Classify the cause
-  where the runner observes it. Keep retry eligibility in the existing
-  claim checks so the UI cannot accidentally release a hold.
-- **Pass** when a missing SDK or renderer shows **Waiting for environment**,
-  an ambiguous product decision shows **Needs input**, and a dependency
-  waits for a verified human merge. Prevent stale or duplicate retries.
-  Verify redaction, keyboard access and desktop and phone screenshots.
-
-### MR 11 — Prove a first build without preparing the answer
-
-**Owner** — `deploy/docker/trial_builds/`, Docker checks, README and affected
-architecture, operations, execution policy and recovery docs.
-
-- Start with an empty cache, the pinned plan-only source and issue text.
-  A controlled model may propose requirements and candidate files. It may
-  not inject a build plan, artifact list, prepared cache or success receipt.
-  Use real package resolution, offline tests, lint, APK, ZAB and both
-  platform captures. Exercise an unrelated project on the same image.
-- **Pass** when independent verification and fresh review see the exact
-  candidate, one simulated PR is recorded, and issue 2 waits for a simulated
-  human merge before building on the new base. Repeat with warm cache and
-  changed inputs. Prove failed setup, skipped tests, substituted artifacts,
-  missing screen evidence and lost responses cannot produce a false success
-  or duplicate delivery. Report unsupported cases as blocked.
+1. Build the worker once. Record its image digest, policy and empty cache.
+   An independent reviewer then selects an unfamiliar real project and a
+   second one using a different language and build system within the same
+   authorized limits. Neither toolchain may be preinstalled. Include a
+   nonstandard entrypoint and a transitive dependency.
+2. Give intake the unmodified repository and issue. No Viberr-specific files,
+   prepared environment, injected plan, hidden fixture branches, operator pins
+   or per-project image. Run real installation, build and tests. Repeat with
+   changed inputs and show the new resolution. Break a test and confirm that
+   delivery stops. Run both projects on that same image.
+3. Keep the evidence honest. Controlled model responses can test the machinery
+   in Docker. They cannot prove that an agent discovered an unfamiliar setup.
+   Record that claim as **unverified** until a separately authorized live blind
+   trial succeeds without coaching. Report any blocker in terms of the missing
+   capability or authority. A missing language adapter fails the design.
 
 ## Review and release
 
-- Use `gpt-6.2-sol` at high effort for implementation, tests, mocks and fixes.
-  Use xhigh for isolation, dependency integrity, recovery and evidence reviews.
-  Assign a fresh Sol reviewer to each MR. Astra owns architecture decisions,
-  cross-MR integration and final review of the complete diff and evidence.
-- Follow [AGENTS.md](../AGENTS.md) and the [branch workflow](plan.md#how-to-deliver-each-mr).
-  One owner per shared file. MR 04 defines the resolver interface shared by
-  06 and 07. MR 05 owns shared lifecycle edits until it lands. Land any
-  common registration edits sequentially. Rebase dependent work onto reviewed
-  parents and rerun checks on the resulting tree. Update affected docs with
-  each MR so partial releases have accurate instructions.
-- Run focused Docker tests per MR, the applicable `boundary` or `operations`
-  checks, and all required CI checks. Before release run the full suite with
-  `bash test.sh`, then `bash deploy/docker/checks.sh trial-builds`
-  and `bash deploy/docker/checks.sh trial-rehearsal`. Record exact commits,
-  resource measurements, skips, screenshots and review decisions.
+Use [AGENTS.md](../AGENTS.md) and the [MR workflow](plan.md#how-to-deliver-each-mr).
+Use isolated GPT-6.2 Sol owners and
+fresh independent Sol reviewers. Use high reasoning by default and xhigh for
+isolation, integrity and recovery. Astra reviews the complete diff, removal of
+special cases, evidence and residual limits before accepting each MR.
+
+Run focused Docker tests and applicable `boundary` or `operations` checks per
+MR. Require green CI on the reviewed head. Before release run `bash test.sh`,
+the disposable `trial-builds` and `trial-rehearsal` checks, and verify rollback
+with a separate restore. Keep engineering checks, live acceptance and deployment
+as separate decisions. No automatic merges.
 
 ## Live trial
 
-This plan authorizes no deployment, paid calls or GitHub activity. For a
-separately approved rollout, drain, back up, verify a separate restore, deploy
-once and qualify the new boot. Recheck the selected accounts, schedule, budgets,
-documentation permissions and trial scope. Keep existing settings intact.
-
-Retry [TokenTock #1](https://github.com/innateessence/TokenTock/issues/1)
-only after the relevant checks pass. Verify Sol implementation, independent
-Astra review and at most one open PR. Keep
-[#2](https://github.com/innateessence/TokenTock/issues/2) waiting for a
-verified human merge. Leave #3 onward excluded. Record any unresolved
-hardware requirements in the PR. Viberr never merges or enables auto-merge.
+Publishing the reviewed Viberr changes and deploying the application leave
+live provider calls paused. Preserve settings and the maintenance drain.
+TokenTock stays held.
+A general setup pass cannot substitute for approved SDK access, qualified
+platform evidence or hardware. A future authorized trial stays scoped to
+issues #1 and #2, with #2 waiting for a verified human merge. Leave #3 onward
+excluded. Viberr never merges PRs or enables auto-merge.
