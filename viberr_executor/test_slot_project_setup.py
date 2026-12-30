@@ -20,6 +20,8 @@ from .slots import SlotRuntime
 
 class ProjectSetupChainTests(TestCase):
     def setUp(self):
+        # The Django checks themselves run under the worker's task UID.
+        self.enterContext(patch("viberr_executor.slots.terminate_children"))
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         installed, _ = profiles("sha256:" + "a" * 64, "b" * 64)
