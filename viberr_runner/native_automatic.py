@@ -63,13 +63,25 @@ def setup_failure_phase(reason):
 
 
 def setup_failure_policy(correction):
+    from .factory_contract import PROJECT_SETUP_FAILURE
+
     proof = correction["proof"]
+    if correction["reason"] == PROJECT_SETUP_FAILURE:
+        return proof["result"]["project_setup_binding"]["policy_digest"]
     if correction["reason"] == "release_unavailable":
         return proof["resolution_context"]["proposal"]["policy_digest"]
     return proof["result"]["environment_preparation"]["binding"]["policy_digest"]
 
 
 def verify_setup_failure(correction):
+    from .factory_contract import PROJECT_SETUP_FAILURE
+
+    if correction["reason"] == PROJECT_SETUP_FAILURE:
+        from .project_setup import verify_project_setup_failure
+
+        verify_project_setup_failure(correction)
+        return
+
     from viberr_executor.dynamic_build import (
         PREPARATION_LAUNCHER_MISSING,
         preparation_binding,

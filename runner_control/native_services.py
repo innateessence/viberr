@@ -1686,8 +1686,11 @@ def validate_termination_binding(run, value):
         )
     known_receipts = {}
     for correction in setup_corrections(run):
-        known_receipts[correction["operation_id"]] = contract.digest(
-            correction["proof"]["result"]
+        proof = correction["proof"]
+        known_receipts[correction["operation_id"]] = (
+            proof["result_digest"]
+            if "result_digest" in proof
+            else contract.digest(proof["result"])
         )
     for entry in run.evidence.filter(kind="native_agent"):
         known_receipts[entry.payload["receipt"]["operation_id"]] = entry.payload[
@@ -1781,6 +1784,21 @@ def bind_artifact(run, claim_token, kind, value, operation_id=None):
     elif kind == "native_agent":
         intent = saved(run, value["intent_id"], "native_intent").payload
         factory = intent["data"].get("factory", {})
+        if "project_setup_digest" in value:
+            from viberr_runner.project_setup import project_setup_enabled
+
+            if (
+                factory.get("role") != "intake"
+                or not project_setup_enabled(run.configuration_snapshot)
+                or value["receipt"]["export_digest"]
+                != value["receipt"]["source_digest"]
+                or run.evidence.filter(
+                    kind="native_agent", payload__intent_id=value["intent_id"]
+                ).exists()
+            ):
+                raise RunConflict(
+                    "Project setup requires the original read-only intake result."
+                )
         stage = factory.get("review_stage")
         if stage is not None:
             if run.evidence.filter(

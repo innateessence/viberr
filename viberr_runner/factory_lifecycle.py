@@ -16,8 +16,11 @@ from .automatic import (
     load_baseline,
     proposed_tool_requests,
 )
+from .drain import requested as drain_requested
 from .factory_contract import (
     FactoryContractError,
+    MAX_PROJECT_SETUP_CORRECTION_BYTES,
+    PROJECT_SETUP_FAILURE,
     artifact_document,
     coverage_receipt,
     repairs_used,
@@ -41,7 +44,13 @@ from .factory_visual import (
     expected_visual_inputs,
     require_platform_renderers,
 )
-from .native_contract import agent_intent, agent_result, digest, plan_document
+from .native_contract import (
+    agent_intent,
+    agent_result,
+    canonical,
+    digest,
+    plan_document,
+)
 from .native_sessions import NativeSession, NativeSessionError
 from .native_validation import CandidateSource
 from .native_workspace import artifact_file, save_artifact
@@ -198,15 +207,100 @@ class FactoryLifecycle:
         failure = correction["failure"]
         proof = failure["proof"]
         expected = proof["result"]
-        if (
-            self.setup_failure_status(
-                failure, proof["manifest"], expected["execution_identity"]
+        observed = self.setup_failure_status(
+            failure, proof["manifest"], expected["execution_identity"]
+        )
+        if failure["reason"] == PROJECT_SETUP_FAILURE:
+            from viberr_executor.contracts import Rejected
+
+            from .project_setup import project_setup_failure_projection
+
+            request = self.state["roles"]["intake"]["project_setup"]["binding"][
+                "request"
+            ]
+            original = {
+                **failure,
+                "proof": {
+                    "manifest": proof["manifest"],
+                    "profile": proof["profile"],
+                    "result": observed,
+                },
+            }
+            try:
+                if (
+                    project_setup_failure_projection(original, request=request)
+                    == failure
+                ):
+                    return
+            except Rejected as exc:
+                raise ReconciliationRequired(str(exc)) from None
+        elif observed == expected:
+            return
+        raise ReconciliationRequired("The original Automatic setup failure changed.")
+
+    def require_project_setup_model_admission(self, correction_deadline=None):
+        if drain_requested(self.host.journal.directory) is not None:
+            raise AutomaticChecksError(
+                "Runner maintenance is draining before the next project setup model action.",
+                "waiting",
             )
-            != expected
-        ):
-            raise ReconciliationRequired(
-                "The original Automatic setup failure changed."
+        if correction_deadline is not None:
+            from .project_setup import require_project_setup_operation_capacity
+
+            require_project_setup_operation_capacity(self.host, correction_deadline)
+
+    def prepare_project_intake(
+        self, data, source, intake, request, capabilities, correction
+    ):
+        from .project_setup import (
+            ProjectSetupFailure,
+            correction_diagnostic,
+            prepare_project_setup,
+            project_setup_deadline,
+        )
+
+        entry = data.setdefault("project_setup", {})
+        deadline = entry.get("binding", {}).get("deadline")
+        if deadline is None:
+            deadline = (
+                correction["failure"]["deadline"]
+                if correction is not None
+                else project_setup_deadline(self.host, data["request"]["deadline"])
             )
+        try:
+            return prepare_project_setup(
+                self.host, entry, source, request, capabilities, deadline=deadline
+            )
+        except ProjectSetupFailure as exc:
+            recovery = self.recovery()
+            if (
+                correction is not None
+                or self.host.native.get("plan")
+                or repairs_used(self.host.native) >= recovery.limit
+                or recovery.budget.remaining("implementation") <= 0
+                or self.host.run["run"].get("cancellation_requested_at")
+                or not self.host.local_checkpoint()
+                or datetime.fromisoformat(deadline) <= datetime.now(timezone.utc)
+            ):
+                raise
+            self.require_project_setup_model_admission(deadline)
+            failure = {"original_result_id": data["result_id"], **exc.failure}
+            if len(canonical(failure)) > MAX_PROJECT_SETUP_CORRECTION_BYTES:
+                raise AutomaticChecksError(
+                    "Project setup correction evidence exceeds its reporting limit.",
+                    "waiting",
+                ) from None
+            failure = validate_setup_correction(failure)
+            diagnostic = correction_diagnostic(self.host.executor, failure, exc.result)
+            self.host.native["intake_setup_correction"] = {
+                "context_id": self.host.native["context"]["id"],
+                "failure": failure,
+                "deadline": deadline,
+                "intake": deepcopy(intake),
+                "diagnostic": diagnostic,
+            }
+            self.host.save()
+            return None
 
     def prepare_automatic_intake(
         self, data, source, intake, proposal, requests, capabilities, correction
@@ -556,6 +650,40 @@ class FactoryLifecycle:
         if review_stage is None:
             self.recovery()
         automatic = automatic_project(self.host.snapshot)
+        project_setup = None
+        capabilities = None
+        handoff = None
+        if self.host.snapshot.get("project_setup_version") is not None:
+            from .project_setup import (
+                project_setup_enabled,
+                project_setup_prompt_capabilities,
+            )
+
+            project_setup_enabled(self.host.snapshot)
+            context = self.host.native["context"]["document"]
+            if role == "intake" and source.digest != context["source_digest"]:
+                raise ReconciliationRequired(
+                    "Project setup intake differs from the pinned source."
+                )
+            if role == "intake" and (
+                retained or self.host.followup or context.get("factory_generation")
+            ):
+                raise AutomaticChecksError(
+                    "Project setup requires the original intake before candidate verification.",
+                    "waiting",
+                )
+            capabilities = self.host.executor.capabilities()
+            project_setup = project_setup_prompt_capabilities(self.host, capabilities)
+            if role == "build":
+                prepared = self.state["artifacts"]["intake"]["document"]["payload"][
+                    "project_setup"
+                ]
+                project_setup["request"] = prepared["request"]
+                if (
+                    prepared["source_digest"] == source.digest
+                    and prepared["handoff"]["files"]
+                ):
+                    handoff = prepared["handoff"]
         artifact_key = role if setup_correction is not None else key
         previous = self.state["artifacts"].get(artifact_key)
         if previous is not None:
@@ -583,6 +711,18 @@ class FactoryLifecycle:
                 )
             return previous
         data = self.state["roles"].setdefault(key, {})
+        setup_admission = None
+        if project_setup is not None and role == "intake":
+            setup_admission = partial(
+                self.require_project_setup_model_admission,
+                (
+                    setup_correction["failure"]["deadline"]
+                    if setup_correction is not None
+                    else None
+                ),
+            )
+            if not data.get("session"):
+                setup_admission()
         urls = approved_urls(self.host) if role == "intake" else []
         references = (
             saved_references(self.host, self.state)
@@ -590,9 +730,9 @@ class FactoryLifecycle:
             else []
         )
         automatic_baseline = None
-        if automatic and role == "intake":
+        if automatic and project_setup is None and role == "intake":
             automatic_baseline = self.automatic_intake(source)
-        elif automatic and role == "build":
+        elif automatic and project_setup is None and role == "build":
             automatic_baseline = self.host.automatic_checks
         append_visual = (
             role == "intake"
@@ -632,6 +772,7 @@ class FactoryLifecycle:
                 retained_replay=retained,
                 platform_verification=self.platform_verification,
                 setup_correction=setup_correction,
+                project_setup=project_setup,
             )
 
         frozen_prompt = make_prompt() if bind_review_inputs else None
@@ -659,6 +800,11 @@ class FactoryLifecycle:
                 "browser_capture": deepcopy((payload or {}).get("browser_capture")),
                 "native_capture": deepcopy((payload or {}).get("native_capture")),
                 **(
+                    {"project_setup_handoff": deepcopy(handoff)}
+                    if handoff is not None
+                    else {}
+                ),
+                **(
                     {"publication_decision": True}
                     if role == "decision"
                     and "publication_specification" in (payload or {})
@@ -684,6 +830,10 @@ class FactoryLifecycle:
                 )
             self.host.save()
         request = data["request"]
+        if request.get("project_setup_handoff") != handoff:
+            raise ReconciliationRequired(
+                "The original builder project setup handoff changed."
+            )
         visual = (payload or {}).get("visual")
         visual_digest = expected_visual_inputs(
             role, visual["document"]["payload"] if visual is not None else None
@@ -730,7 +880,7 @@ class FactoryLifecycle:
             raise ReconciliationRequired(
                 "Original factory role input is missing or changed."
             )
-        capabilities = self.host.executor.capabilities()
+        capabilities = capabilities or self.host.executor.capabilities()
         self.require_role_registration(role, capabilities)
         if setup_correction is not None:
             self.attest_setup_correction(setup_correction)
@@ -775,6 +925,8 @@ class FactoryLifecycle:
                 options["native_capture"] = request["native_capture"]
             if visual_digest is not None:
                 options["expected_visual_inputs_digest"] = visual_digest
+            if isinstance(request.get("project_setup_handoff"), dict):
+                options["project_setup_handoff"] = request["project_setup_handoff"]
             session = adapter.prepare(
                 run_id=self.host.run_id,
                 operation_id=request["operation_id"],
@@ -836,6 +988,7 @@ class FactoryLifecycle:
                 if not self.recovery().before_dispatch(
                     request["operation_id"],
                     start_issue_branch=role == "build" and not retained,
+                    verify_admission=setup_admission,
                     verify_input=(
                         partial(self.attest_setup_correction, setup_correction)
                         if setup_correction is not None
@@ -857,7 +1010,9 @@ class FactoryLifecycle:
         if observed["state"] == "running":
             events = (
                 adapter.events(session)
-                if not (urls or references) and "followup" not in self.host.snapshot
+                if project_setup is None
+                and not (urls or references)
+                and "followup" not in self.host.snapshot
                 else []
             )
             self.host.status(
@@ -912,11 +1067,32 @@ class FactoryLifecycle:
             )
         if role != "build" and outcome["source"] != original:
             raise NativeSessionError("Read-only factory role changed candidate source.")
+        project_request = None
+        if project_setup is not None and role == "intake":
+            from .project_setup import corrected_project_setup, freeze_project_setup
+
+            if "automatic_checks" in payload or (
+                payload["verdict"] != "accept" and "project_setup" in payload
+            ):
+                raise NativeSessionError(
+                    "Only accepted intake can propose a project setup request."
+                )
+            if setup_correction is not None:
+                project_request = corrected_project_setup(
+                    setup_correction["intake"], payload, source
+                )
+            elif payload["verdict"] == "accept":
+                project_request = freeze_project_setup(
+                    payload.get("project_setup"), source, allow_anticipated=True
+                )
         result = agent_result(
             intent_id=data["intent_id"],
             session=session,
             outcome=outcome,
             observed=observed,
+            project_setup_digest=(
+                digest(project_request) if project_request is not None else None
+            ),
             **(
                 {"review_report": payload, "report_digest": digest(payload)}
                 if review_stage is not None
@@ -947,7 +1123,29 @@ class FactoryLifecycle:
             previous = self.state.get("previous_specification")
             if previous and payload["verdict"] == "accept":
                 retain_criteria(previous["document"]["payload"], payload)
-            if automatic:
+            if project_setup is not None:
+                if project_request is not None:
+                    prepared = self.prepare_project_intake(
+                        data,
+                        source,
+                        payload,
+                        project_request,
+                        capabilities,
+                        setup_correction,
+                    )
+                    if prepared is None:
+                        return None
+                    data["prepared_project_setup"] = prepared
+                    self.host.save()
+                    raise AutomaticChecksError(
+                        "Project setup is ready. The candidate verification route is unavailable.",
+                        "waiting",
+                    )
+            elif "project_setup" in payload:
+                raise NativeSessionError(
+                    "The frozen run does not select the project setup contract."
+                )
+            elif automatic:
                 requests = None
                 if setup_correction is not None:
                     from .native_automatic import corrected_tool_requests

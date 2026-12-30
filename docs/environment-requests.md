@@ -1,60 +1,39 @@
-# Automatic environment requests
+# Automatic project setup requests
 
-The Automatic intake proposal uses schema version 1. Use `tool_requests` with
-an empty `packages` array when the worker should resolve tools. List the test
-commands and required outputs in `checks`. Use repository-relative `cwd`
-values and list manifests, lockfiles, version files and test entrypoints in
-`inputs`.
+Initial intake reads the pinned checkout. It chooses commands, versions, inputs,
+working directories and meaningful checks from the repository and issue. Its
+`project_setup` proposal binds ordinary argument arrays and relative paths to the
+exact source. Empty input hashes let the runner bind files that already exist.
+Files that are missing on a plan-only base become requirements for the first
+candidate. A successful setup probe on the base never establishes a check pass.
 
-```json
-{
-  "schema_version": 1,
-  "tool_requests": [
-    {"name": "node", "version": "22.14.0"},
-    {"name": "npm:uglify-js", "version": "^3.19.0", "root": "web"}
-  ],
-  "packages": [],
-  "inputs": [
-    {"path": "web/package.json", "sha256": ""},
-    {"path": "web/package-lock.json", "sha256": ""},
-    {"path": "web/test.mjs", "sha256": "", "dependency": false}
-  ],
-  "checks": [
-    {
-      "cwd": "web",
-      "argv": ["${TOOLS}/node/bin/node", "--test", "--test-reporter=junit", "--test-reporter-destination=reports/tests.xml"],
-      "evidence": [{"kind": "junit", "path": "source/web/reports/tests.xml"}]
-    }
-  ]
-}
-```
+The downloader needs approved public references and independent integrity
+evidence. Offline setup can read verified raw files through `${INPUTS}`, install
+into `${TOOLS}`, and use disposable `${SOURCE}` and `${SCRATCH}` directories.
+To discover more inputs, a setup step can write a declared scratch output as a
+canonical JSON batch of download references, or `[]` when complete. The runner authorizes each batch
+under the original policy and restarts setup with the accumulated inputs. It
+uses a single deadline and preserves worker receipts for every operation.
 
-Requests allow up to 24 tool selections. Built-in tool names take exact numeric
-releases. npm requests use `npm:name` or `npm:@scope/name` and a stable exact
-version or a single `^` or `~` range, such as `^3.19.0`. The root defaults to
-`.`. Use distinct roots for projects with conflicting versions and one request
-per tool in each root. Resolution sorts the selections by root and name. The
-expected npm package target is `npm/<name>` for the default root and
-`roots/<root>/npm/<name>` for a nested root, including the scope in the name.
-The bound setup owns `roots/`. Candidate dependency locks must install their
-packages elsewhere in the tool tree.
+Setup may hand declared generated source files to the builder. The worker stages
+only the authenticated files at `/input/project-setup` under their
+repository-relative paths. The builder reviews those files as untrusted source.
+Independent candidate verification binds the required bytes against the final
+committed tree.
 
-An empty input digest asks the runner to hash the inspected file. Leave the
-digest empty for an anticipated path on a plan-only base. The candidate must
-provide the path. Automatic checks also discover conventional manifests and
-locks. Baselines with a version 2 receipt also discover common version selectors
-such as `.node-version`, `.nvmrc` and `.tool-versions` across roots. A changed or
-new dependency input requires exact resolution before checks can run.
+An authenticated offline command failure can use one existing repair allowance
+for a correction. The prompt carries the original intake and bounded redacted
+worker diagnostics. The correction preserves the input declarations, checks,
+evidence and intake criteria while revising acquisition or setup. The runner
+rechecks authority and ordinary processing controls immediately before model
+start. A policy or integrity blocker holds the run. An uncertain operation keeps
+its original ID and cannot authorize another model action.
 
-The proposal may request package identities. Publisher authorization comes
-from the frozen execution policy. The authenticated setup path returns exact
-pins for the version 2 build plan. Its version 2 receipt records the operation,
-source digest, normalized tool-request digest, original proposal digest,
-policy digest, worker boot, catalog digest, receipt digest and package digest.
-Intake output cannot supply that receipt.
-The runner retains the checks and their evidence paths with the resolution.
-Existing accepted plans and receipts remain readable for verification and
-follow-ups.
-
-Scoped requests and npm constraints require the worker resolver integration.
-The original worker continues to prepare the exact built-in releases it supports.
+The correction carries the worker's sealed request and policy digests. The
+controller receives a fixed projection bound to the original worker receipt.
+The runner rechecks the full receipt before dispatch. Command arguments, file
+inventories, helper source, and diagnostic logs stay out of controller evidence.
+Correction evidence exceeding 48 KiB holds the run before another model starts.
+Maintenance drain blocks new intake and correction prompts while allowing
+owned operations to finish. A run also holds if its cumulative worker
+operation allowance is exhausted before correction can start.
