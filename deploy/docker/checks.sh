@@ -156,6 +156,8 @@ run_trial_builds() {
   stage='Automatic environment intake (environment-intake.json and environment-intake.log)'
   local first_version=3.19.2 second_version=${VIBERR_ENVIRONMENT_INTAKE_SECOND_VERSION:-3.19.3}
   compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds "$first_version" "$second_version" < "$fixture/environment_intake_runner.py" > "$output/environment-intake.json" 2> "$output/environment-intake.log"
+  stage='General project setup (project-setup.json and project-setup.log)'
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 -e VIBERR_MEDIATION_URL=http://127.0.0.1:8792 runner python -I - < "$fixture/project_setup_probe.py" > "$output/project-setup.json" 2> "$output/project-setup.log"
   observe_phase trial-builds
 }
 run_trial_jvm() {

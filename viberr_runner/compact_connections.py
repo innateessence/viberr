@@ -30,6 +30,7 @@ from viberr_executor.contracts import (
     sha256,
 )
 from viberr_executor.dynamic_build import SETUP_PROFILE_ID
+from viberr_executor.project_setup import PROJECT_PROFILES
 from viberr_executor.tool_resolution import (
     TOOL_RESOLUTION_HOSTS,
     TOOL_RESOLUTION_PROFILE_ID,
@@ -81,6 +82,7 @@ HOSTS = {
 }
 MAX_BODY = 32768
 LOGIN_HOSTS = {**HOSTS, "claude": {"platform.claude.com"}}
+CONTROLLER_UID = 10001
 
 
 def checked_scope(value):
@@ -109,7 +111,12 @@ def setup_hosts(binding):
         binding["scope"]["phase"] != "setup"
         or not isinstance(setup, dict)
         or set(setup) != {"profile_id", "hosts"}
-        or setup["profile_id"] not in (SETUP_PROFILE_ID, TOOL_RESOLUTION_PROFILE_ID)
+        or setup["profile_id"]
+        not in (
+            SETUP_PROFILE_ID,
+            TOOL_RESOLUTION_PROFILE_ID,
+            PROJECT_PROFILES["acquire"],
+        )
         or not isinstance(setup["hosts"], list)
     ):
         raise Rejected("Build setup egress differs from the registered profile.")
@@ -652,7 +659,11 @@ class CompactConnections:
             if scope["phase"] == "validation":
                 raise Rejected("Validation has no public egress grant.")
             if scope["phase"] == "setup":
-                setup_hosts(bound)
+                self.authorized_setup_hosts(bound)
+                project_acquisition = (
+                    bound.get("build_setup", {}).get("profile_id")
+                    == PROJECT_PROFILES["acquire"]
+                )
                 path = self._path(scope["operation_id"])
                 if not path.exists():
                     deadline = datetime.fromisoformat(bound["deadline"]).timestamp()
@@ -669,10 +680,18 @@ class CompactConnections:
                             "expires_at": min(deadline, self.now() + 1800),
                             "state": "prepared",
                             "worker_manifest": connection_manifest(bound),
+                            **(
+                                {"project_acquisition": True}
+                                if project_acquisition
+                                else {}
+                            ),
                         }
                     )
                 record = self._read(scope["operation_id"])
-                if record["scope"] != scope:
+                if (
+                    record["scope"] != scope
+                    or record.get("project_acquisition", False) != project_acquisition
+                ):
                     raise Conflict("Setup scope changed during replay.")
             else:
                 record = self._bound(scope, token)
@@ -774,8 +793,16 @@ class CompactConnections:
                 raise Rejected("Operation egress requires the active worker task.")
             selected = record["intent"]["connection"]
             provider = selected["provider"]
+            if (
+                record.get("project_acquisition")
+                and bound.get("build_setup", {}).get("profile_id")
+                != PROJECT_PROFILES["acquire"]
+            ):
+                raise Rejected(
+                    "Project acquisition lost its original registered setup profile."
+                )
             allowed = (
-                setup_hosts(bound)
+                self.authorized_setup_hosts(bound)
                 if provider == "setup"
                 else HOSTS.get(provider, set())
             )
@@ -786,6 +813,40 @@ class CompactConnections:
             ):
                 raise Rejected("Inference differs from the selected external model.")
             return selected
+
+    def authorized_setup_hosts(self, bound):
+        hosts = setup_hosts(bound)
+        selected = bound.get("build_setup", {})
+        if selected.get("profile_id") != PROJECT_PROFILES["acquire"]:
+            return hosts
+        scope = bound["scope"]
+        path = (
+            self.directory.parent
+            / "connection-inputs"
+            / (scope["operation_id"] + ".json")
+        )
+        try:
+            manifest = private_json(path, maximum=MAX_BODY, owner=CONTROLLER_UID)
+        except (OSError, ValueError, RecursionError):
+            raise Rejected(
+                "Project acquisition requires a private runner-authorized manifest."
+            ) from None
+        if (
+            not isinstance(manifest, dict)
+            or digest(canonical(manifest)) != bound.get("manifest_digest")
+            or manifest.get("run_id") != bound.get("run_id")
+            or manifest.get("deadline") != bound.get("deadline")
+            or manifest.get("profile_id") != PROJECT_PROFILES["acquire"]
+            or manifest.get("network_hosts") != selected["hosts"]
+            or any(
+                manifest.get(key) != scope[key]
+                for key in ("operation_id", "source_digest", "context_digest", "phase")
+            )
+        ):
+            raise Rejected(
+                "Project acquisition differs from its runner-authorized manifest."
+            )
+        return hosts
 
     def _login_lease_held(self):
         with (self.login_root / "execution.lock").open("a") as stream:

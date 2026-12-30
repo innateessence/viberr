@@ -1,5 +1,43 @@
 # Automatic environment preparation
 
+## General worker setup operations
+
+A qualified compact worker offers `project-acquire` and `project-setup` through
+the authenticated operation API. Each operation binds the exact source,
+request, policy, worker boot and deadline. The runner submits prior receipts in
+order. A supplemental acquisition must match the canonical download batch
+written by the preceding successful offline setup command.
+
+The fixed acquisition process runs under the task UID with a grant narrowed to
+the requested hosts in the frozen policy. It walks from the worker's approved
+public directory roots using published links. An artifact and its checksum
+metadata must both appear in the same published directory. The downloader
+accepts an exact URL with a SHA-256 in a published JSON document, a named SHA
+checksum row with optional size, or a linked SHA-256 or SHA-512 sidecar. It
+holds an input when the publisher lacks an exact link or independent
+checksum. The worker rejects redirects and enforces cumulative transfer and
+operation limits across setup rounds.
+
+Offline setup consumes the authenticated acquisition inventory, rechecks each
+blob, and places it under `${INPUTS}` with read-only permissions. Each command
+runs with the task UID and an isolated environment. The worker denies external
+egress and control access, keeps the operation context private, and observes
+executable identities, exit codes, stdout digests and declared outputs. The
+worker removes writable state after every operation. It seals installed tools
+at completion and can supply declared generated files to the same run's
+registered builder through `/input/project-setup/`. The builder chooses
+whether to add those generated files to the candidate.
+
+Run `bash deploy/docker/checks.sh trial-builds` to exercise project setup on the
+disposable qualified worker. The probe uses Jinja2 and its discovered
+MarkupSafe dependency from the existing Debian publisher grant. It exercises
+offline setup, fresh workspaces, termination, storage ceilings and a generated
+file handoff. A pass produces `project-setup.json` with `"state":"passed"` and
+the worker's sealed operation and termination receipt digests. The separate
+independent verification operation is reserved for the integrated verification path.
+
+## Legacy environment preparation
+
 For an intake with tool requests, the runner journals a package resolution operation and a separate offline preparation operation. Both use the pinned source, frozen policy, qualified worker boot and original validation deadline. An accepted intake retains the verified versions, package digests, checks and source input paths. A legacy baseline with committed exact pins continues through its existing setup and validation path.
 
 ## From requests to a prepared workspace
