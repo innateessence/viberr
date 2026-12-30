@@ -223,6 +223,7 @@ class NativeCLIAdapter:
         factory_role=None,
         browser_capture=None,
         native_capture=None,
+        project_setup_handoff=None,
     ):
         value = {
             "schema_version": 1,
@@ -264,6 +265,12 @@ class NativeCLIAdapter:
             value["native_capture"] = validate_native_capture(
                 factory_role, native_capture
             )
+        if project_setup_handoff is not None:
+            if factory_role != "build":
+                raise NativeSessionError(
+                    "Only the builder can receive project setup handoff files."
+                )
+            value["project_setup_handoff"] = project_setup_handoff
         return value
 
     def prepare(
@@ -281,10 +288,12 @@ class NativeCLIAdapter:
         browser_capture=None,
         native_capture=None,
         expected_visual_inputs_digest=None,
+        project_setup_handoff=None,
     ):
         if self.provider == "geminicli" and not (
             browser_capture is None
             and native_capture is None
+            and project_setup_handoff is None
             and (
                 (factory_role == PRIVATE_REVIEW_ROLE and prompt == REVIEW_PROMPT)
                 or (
@@ -323,6 +332,7 @@ class NativeCLIAdapter:
             factory_role=factory_role,
             browser_capture=browser_capture,
             native_capture=native_capture,
+            project_setup_handoff=project_setup_handoff,
         )
         if expected_visual_inputs_digest is not None:
             from viberr_executor.contracts import visual_inputs_digest

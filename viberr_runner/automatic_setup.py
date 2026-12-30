@@ -678,18 +678,23 @@ def preparation_operation(
     capabilities,
     *,
     announce=True,
+    network_hosts=None,
+    require_presence=False,
 ):
     context = canonical(document)
     binding = {
         "source_digest": source.digest,
         "context_digest": digest(context),
         "profile_digest": profile.digest,
+        "network_hosts": (
+            list(profile.network_hosts) if network_hosts is None else network_hosts
+        ),
     }
     if "manifest" in entry:
         manifest = entry["manifest"]
         if (
             manifest["run_id"] != host.run_id
-            or any(manifest[key] != value for key, value in binding.items())
+            or any(manifest.get(key) != value for key, value in binding.items())
             or entry["execution_identity"] != identity
             or datetime.fromisoformat(manifest["deadline"]) != deadline
         ):
@@ -711,7 +716,6 @@ def preparation_operation(
             "phase": profile.phase,
             "limits": profile.data()["limits"],
             "deadline": deadline.isoformat(),
-            "network_hosts": list(profile.network_hosts),
         }
         Manifest.parse(manifest, profile)
         entry.update(manifest=manifest, execution_identity=identity)
@@ -736,10 +740,30 @@ def preparation_operation(
         entry["prepared"] = True
         host.save()
     observed = host.executor.status(operation_id)
-    check_worker(observed, manifest, entry)
+    try:
+        check_worker(observed, manifest, entry)
+    except Rejected as exc:
+        if require_presence:
+            raise ReconciliationRequired(str(exc)) from None
+        raise
     if observed["state"] == "exited":
         return observed
+    if require_presence and entry.get("receipt_digest"):
+        raise ReconciliationRequired(
+            "A completed project setup operation lost its terminal receipt."
+        )
     if observed["state"] == "not-started":
+        if require_presence:
+            resources = host.resources.load(host.run_id)
+            present = host.resources.verify_presence(
+                resources, operation_id, host.executor
+            )
+            if present["state"] != "not-started":
+                raise ReconciliationRequired(
+                    "Project setup dispatch remains uncertain."
+                )
+            if capabilities.get("accepting_work") is not True:
+                return None
         if deadline <= datetime.now(timezone.utc):
             raise AutomaticChecksError(
                 "The Automatic environment allowance expired before dispatch.",
@@ -769,6 +793,13 @@ def preparation_operation(
 
 
 def current_preparation(entry, operation_id=None, *, dispatched=None):
+    for candidate in reversed(entry.get("operations", [])):
+        if candidate.get("prepared"):
+            identity = candidate["manifest"]["operation_id"]
+            if (operation_id is None or operation_id == identity) and (
+                dispatched is None or identity in dispatched
+            ):
+                return candidate
     rounds = entry.get("jvm_rounds", {})
     states = [rounds[key] for key in sorted(rounds, key=int, reverse=True)] + [entry]
     candidates = [

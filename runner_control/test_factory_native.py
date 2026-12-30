@@ -268,7 +268,13 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
         return self.workspace_entry
 
     def record_role(
-        self, role, *, specification=None, workspace=None, visual_digest=None
+        self,
+        role,
+        *,
+        specification=None,
+        workspace=None,
+        visual_digest=None,
+        project_setup_digest=None,
     ):
         intent = self.write(
             "native_intent",
@@ -290,6 +296,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 intent_id=str(intent.operation_id),
                 session=session,
                 observed=observed,
+                project_setup_digest=project_setup_digest,
                 outcome={
                     "result": observed["result"],
                     "artifact": observed["result"]["artifact"],
@@ -789,6 +796,180 @@ class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
     project_checks = AUTOMATIC_PROFILE_ID
+
+    def test_project_setup_failure_admits_only_one_correction_on_its_frozen_claim(self):
+        from viberr_executor.compact_profiles import PROJECT_SETUP_ARGV
+        from viberr_executor.contracts import Limits, Profile
+        from viberr_executor.project_setup import context_document
+        from viberr_runner.factory_contract import PROJECT_SETUP_FAILURE
+        from viberr_runner.project_setup import (
+            _projection_digest,
+            project_setup_failure_projection,
+        )
+        from viberr_runner.test_factory_spec_sessions import PROJECT_PROPOSAL
+
+        step = copy.deepcopy(PROJECT_PROPOSAL["setup"][0])
+        step["argv"].extend(["x" * 1800] * 22)
+        request = {**PROJECT_PROPOSAL, "downloads": [], "setup": [step]}
+        self.run.configuration_snapshot["project_setup_version"] = 1
+        self.run.save(update_fields=["configuration_snapshot"])
+        self.save_context()
+        _, result = self.record_role(
+            "intake", project_setup_digest=contract.digest(request)
+        )
+        correction = self.role_intent()
+        session = NativeSession.from_data(correction["data"]["session"])
+        profile = Profile(
+            "project-setup",
+            1,
+            session.image_digest,
+            "setup",
+            PROJECT_SETUP_ARGV,
+            Limits.parse(session.manifest["limits"]),
+        )
+        context = context_document(
+            request,
+            mode="setup",
+            source_digest=self.context.document["source_digest"],
+            policy_digest=self.common()["policy_digest"],
+            worker_binding=self.worker_identity["binding_digest"],
+        )
+        manifest = {
+            **session.manifest,
+            "operation_id": str(uuid4()),
+            "profile_id": profile.profile_id,
+            "profile_digest": profile.digest,
+            "phase": "setup",
+            "network_hosts": [],
+            "context_digest": contract.digest(context),
+        }
+        started = result.payload["receipt"]["ended_at"]
+        failed = {
+            "schema_version": 1,
+            "run_id": manifest["run_id"],
+            "operation_id": manifest["operation_id"],
+            "execution_identity": self.worker_identity,
+            "exit_code": 1,
+            "terminated": True,
+            "timed_out": False,
+            "canceled": False,
+            "log_truncated": False,
+            "started_at": started,
+            "ended_at": started,
+            "log_digest": digest(b""),
+            "log_bytes": 0,
+            "project_setup": {
+                "inputs": [],
+                "launches": [
+                    {
+                        "cwd": step["cwd"],
+                        "argv": step["argv"],
+                        "executable_sha256": "a" * 64,
+                        "exit_code": 1,
+                        "stdout_sha256": digest(b""),
+                        "outputs": [],
+                    }
+                ],
+                "next_downloads": None,
+                "handoff": [],
+            },
+            "project_setup_binding": {
+                "request_digest": contract.digest(request),
+                "policy_digest": self.common()["policy_digest"],
+                "context_digest": manifest["context_digest"],
+            },
+        }
+        registration = profile.data()
+        registration.pop("backend_secret_env")
+        failure = {
+            "original_result_id": str(result.operation_id),
+            "operation_id": manifest["operation_id"],
+            "receipt_digest": contract.digest(
+                {
+                    "manifest": manifest,
+                    "result": failed,
+                    "boot": self.worker_identity["worker_boot"],
+                }
+            ),
+            "deadline": manifest["deadline"],
+            "reason": PROJECT_SETUP_FAILURE,
+            "proof": {
+                "manifest": manifest,
+                "profile": registration,
+                "result": failed,
+            },
+        }
+        failure = project_setup_failure_projection(failure, request=request)
+        correction["data"]["factory"]["setup_correction"] = failure
+        malformed = copy.deepcopy(correction)
+        malformed["data"]["factory"]["setup_correction"]["proof"]["result"][
+            "project_setup_binding"
+        ] = []
+        with self.assertRaisesMessage(
+            ValidationError, "Native metadata violates its versioned contract."
+        ):
+            self.write("native_intent", malformed)
+
+        oversized = copy.deepcopy(correction)
+        oversized["data"]["factory"]["setup_correction"]["proof"]["result"][
+            "diagnostic_text"
+        ] = "x" * (49 * 1024)
+        with self.assertRaisesMessage(
+            ValidationError, "Native metadata violates its versioned contract."
+        ):
+            self.write("native_intent", oversized)
+
+        redacted = copy.deepcopy(correction)
+        redacted_failure = redacted["data"]["factory"]["setup_correction"]
+        redacted_failure["proof"]["result"]["secret"] = "synthetic fixture"
+        redacted_failure["proof"]["projection_digest"] = _projection_digest(
+            redacted_failure["proof"], redacted_failure["receipt_digest"]
+        )
+        with self.assertRaisesMessage(
+            ValidationError, "Native metadata violates its versioned contract."
+        ):
+            self.write("native_intent", redacted)
+
+        wrong_request = copy.deepcopy(correction)
+        wrong = wrong_request["data"]["factory"]["setup_correction"]
+        wrong["proof"]["result"]["project_setup_binding"]["request_digest"] = "f" * 64
+        wrong["proof"]["projection_digest"] = _projection_digest(
+            wrong["proof"], wrong["receipt_digest"]
+        )
+        with self.assertRaisesMessage(
+            RunConflict, "differs from the original accepted request"
+        ):
+            self.write("native_intent", wrong_request)
+
+        self.run.configuration_snapshot.pop("project_setup_version")
+        self.run.save(update_fields=["configuration_snapshot"])
+        with self.assertRaisesMessage(
+            RunConflict, "does not select a project setup correction"
+        ):
+            self.write("native_intent", correction)
+
+        self.run.configuration_snapshot["project_setup_version"] = 1
+        self.run.save(update_fields=["configuration_snapshot"])
+        operation_id = uuid4()
+        response = self.post(
+            "runner_artifact",
+            {
+                "operation_id": str(operation_id),
+                "claim_token": str(self.claim),
+                "kind": "native_intent",
+                "data": correction,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertLess(len(response.content), 8 * 1024)
+        corrected = self.run.evidence.get(operation_id=operation_id)
+        self.assertEqual(
+            corrected.payload["data"]["factory"]["setup_correction"], failure
+        )
+        repeated = self.role_intent()
+        repeated["data"]["factory"]["setup_correction"] = failure
+        with self.assertRaisesMessage(RunConflict, "no available setup correction"):
+            self.write("native_intent", repeated)
 
     def test_fresh_tool_receipt_must_match_context_and_worker_without_a_correction(
         self,

@@ -1002,7 +1002,14 @@ def receipt_passed(value):
 
 @checked
 def agent_result(
-    *, intent_id, session, outcome, observed, report_digest=None, review_report=None
+    *,
+    intent_id,
+    session,
+    outcome,
+    observed,
+    report_digest=None,
+    review_report=None,
+    project_setup_digest=None,
 ):
     selected = session.to_data() if hasattr(session, "to_data") else session
     result = outcome["result"]
@@ -1041,6 +1048,8 @@ def agent_result(
         value["report_digest"] = report_digest
     if review_report is not None:
         value["review_report"] = review_report
+    if project_setup_digest is not None:
+        value["project_setup_digest"] = project_setup_digest
     return validate_native_artifact("native_agent", value)
 
 
@@ -1360,7 +1369,10 @@ def validate_native_artifact(kind, value):
                 "agent_version",
                 "usage",
             }
-            | ({"report_digest", "review_report"} & value.keys()),
+            | (
+                {"report_digest", "review_report", "project_setup_digest"}
+                & value.keys()
+            ),
         )
         identifier(value["intent_id"])
         validate_receipt(value["receipt"])
@@ -1378,6 +1390,16 @@ def validate_native_artifact(kind, value):
                     "A report digest requires a successful agent result."
                 )
             sha(value["report_digest"])
+        if "project_setup_digest" in value:
+            if (
+                not value["successful"]
+                or "report_digest" in value
+                or "review_report" in value
+            ):
+                raise NativeContractError(
+                    "Project setup requires a successful intake result."
+                )
+            sha(value["project_setup_digest"])
         if "review_report" in value:
             from .factory_contract import validate_review_report
 

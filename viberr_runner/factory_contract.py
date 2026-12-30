@@ -84,9 +84,12 @@ EXECUTION_FIELDS = {
     "started_at",
     "ended_at",
 }
+PROJECT_SETUP_FAILURE = "project_setup_command_failed"
+MAX_PROJECT_SETUP_CORRECTION_BYTES = 48 * 1024
 SETUP_CORRECTION_REASONS = {
     "release_unavailable": "The approved publisher did not have a release matching a requested tool version.",
     "launcher_missing": "The verified packages did not supply a launcher required by the frozen checks.",
+    PROJECT_SETUP_FAILURE: "An offline project setup command failed.",
 }
 
 
@@ -290,6 +293,13 @@ def validate_setup_correction(value):
             "Automatic setup failure does not permit correction."
         )
     native.timestamp(value["deadline"])
+    if (
+        value["reason"] == PROJECT_SETUP_FAILURE
+        and len(native.canonical(value)) > MAX_PROJECT_SETUP_CORRECTION_BYTES
+    ):
+        raise FactoryContractError(
+            "Project setup correction evidence exceeds its reporting limit."
+        )
     try:
         verify_setup_failure(value)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):

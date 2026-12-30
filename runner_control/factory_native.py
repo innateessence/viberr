@@ -8,6 +8,7 @@ from viberr_runner.automatic import (
     validate_automatic_checks,
 )
 from viberr_runner.factory_contract import (
+    PROJECT_SETUP_FAILURE,
     FactoryContractError,
     criteria,
     repair_limit,
@@ -523,11 +524,41 @@ def bind_setup_correction(run, value, ctx, policy, session, prior_intakes):
     failed = correction["proof"]
     manifest = failed["manifest"]
     limits = Limits.parse(session.manifest["limits"])
-    failed_profile = (
-        tool_resolution_profile(session.image_digest, limits)
-        if correction["reason"] == "release_unavailable"
-        else profiles(session.image_digest, limits)[1]
-    )
+    if correction["reason"] == PROJECT_SETUP_FAILURE:
+        from viberr_runner.project_setup import (
+            project_setup_enabled,
+            project_setup_receipt_profile,
+        )
+
+        if not project_setup_enabled(snapshot):
+            raise RunConflict(
+                "The frozen run does not select a project setup correction."
+            )
+        failed_profile = project_setup_receipt_profile(failed)
+        if (
+            failed_profile.image != session.image_digest
+            or failed_profile.limits != limits
+        ):
+            raise RunConflict(
+                "The project setup failure differs from its qualified worker profile."
+            )
+        if (
+            result.get("project_setup_digest")
+            != failed["result"]["project_setup_binding"]["request_digest"]
+        ):
+            raise RunConflict(
+                "The project setup failure differs from the original accepted request."
+            )
+    else:
+        if snapshot.get("project_setup_version") is not None:
+            raise RunConflict(
+                "The project setup contract cannot use a legacy setup correction."
+            )
+        failed_profile = (
+            tool_resolution_profile(session.image_digest, limits)
+            if correction["reason"] == "release_unavailable"
+            else profiles(session.image_digest, limits)[1]
+        )
     Manifest.parse(manifest, failed_profile)
     deadline_and_limits(
         run, manifest, failed_profile.limits.__dict__, stage="validation"

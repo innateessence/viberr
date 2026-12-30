@@ -926,8 +926,13 @@ class NativeLifecycle:
             frozen_operation_id = agent.get("request", {}).get("operation_id")
             session = agent.get("session") or {}
         elif phase == "factory":
-            setup = self.intake_tool_setup(
-                None if idle else active_operation_id, dispatched_only=idle
+            active_roles = self.active_factory_operations()
+            setup = (
+                None
+                if idle and active_roles
+                else self.intake_tool_setup(
+                    None if idle else active_operation_id, dispatched_only=idle
+                )
             )
             if setup and (
                 idle or active_operation_id == setup["manifest"]["operation_id"]
@@ -935,7 +940,7 @@ class NativeLifecycle:
                 kind = setup["manifest"]["phase"]
                 frozen_operation_id = setup["manifest"]["operation_id"]
                 session = setup
-            elif self.active_factory_operations():
+            elif active_roles:
                 frozen_operation_id, operation = self.active_factory_operation()
                 session = operation.get("session") or {}
             else:
@@ -1031,7 +1036,8 @@ class NativeLifecycle:
 
         roles = factory.get("roles", {})
         for key in ("intake:setup-correction", "intake"):
-            setup = roles.get(key, {}).get("tool_resolution", {})
+            role = roles.get(key, {})
+            setup = role.get("project_setup", role.get("tool_resolution", {}))
             if entry := current_preparation(setup, operation_id, dispatched=dispatched):
                 return entry
         return None

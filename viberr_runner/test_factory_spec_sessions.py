@@ -45,6 +45,7 @@ if SDK_AVAILABLE:
     from viberr_executor.client import ExecutorUnavailable
     from viberr_executor.compact_profiles import profiles as worker_profiles
     from viberr_executor.compact_role_qualification import role_entry
+    from viberr_executor.contracts import Profile, canonical
     from viberr_executor.dynamic_build import VALIDATION_PROFILE_ID, preparation_report
     from viberr_executor.tool_resolution import (
         TOOL_RESOLUTION_PROFILE_ID,
@@ -517,6 +518,203 @@ class AutomaticGradleExecutor(AutomaticRoleExecutor):
         return self.status(identity)
 
 
+PROJECT_INPUT_HOST = "downloads.example.org"
+PROJECT_OTHER_APPROVED_HOST = "unused.example.org"
+PROJECT_INPUT = {
+    "url": f"https://{PROJECT_INPUT_HOST}/public/tool.arc",
+    "target": "tool arc",
+}
+PROJECT_DEPENDENCY = {
+    "url": f"https://{PROJECT_INPUT_HOST}/public/extra.arc",
+    "target": "extra arc",
+}
+PROJECT_PROPOSAL = {
+    "schema_version": 1,
+    "inputs": [{"path": "future check", "sha256": ""}],
+    "downloads": [PROJECT_INPUT],
+    "setup": [
+        {
+            "cwd": ".",
+            "argv": ["sh", "${SOURCE}/bootstrap"],
+            "outputs": ["scratch/request list"],
+            "requests": "scratch/request list",
+        }
+    ],
+    "checks": [
+        {
+            "cwd": ".",
+            "argv": ["${TOOLS}/unfamiliar-check", "${SOURCE}/future check"],
+            "evidence": [{"kind": "stdout", "exact": "expected\n"}],
+        }
+    ],
+    "handoff": [],
+}
+
+
+class ProjectSetupExecutor(AutomaticRoleExecutor):
+    def __init__(self, profile):
+        from viberr_executor.compact_profiles import (
+            PROJECT_ACQUIRE_ARGV,
+            PROJECT_SETUP_ARGV,
+        )
+
+        super().__init__(profile)
+        self.project_profiles = {
+            mode: Profile(
+                f"project-{mode}",
+                1,
+                profile.image,
+                "validation" if mode == "verify" else "setup",
+                launcher,
+                self.agent.limits,
+                (
+                    (PROJECT_INPUT_HOST, PROJECT_OTHER_APPROVED_HOST)
+                    if mode == "acquire"
+                    else ()
+                ),
+            )
+            for mode, launcher in (
+                ("acquire", PROJECT_ACQUIRE_ARGV),
+                ("setup", PROJECT_SETUP_ARGV),
+            )
+        }
+        self.profiles.extend(self.project_profiles.values())
+        self.results["intake"]["project_setup"] = deepcopy(PROJECT_PROPOSAL)
+        self.project_failures = 0
+        self.lose_setup_start = False
+        self.project_wait = ""
+        self.missing_setup = None
+        self.project_log = b"Missing input declared by the project bootstrap.\n"
+        self.inventory_size = 0
+
+    def termination_receipt(self, identity):
+        receipt = super().termination_receipt(identity)
+        if (
+            self.manifests[identity]["profile_id"].startswith("project-")
+            and receipt["state"] == "exited"
+        ):
+            receipt["receipt_digest"] = self.states[identity].get(
+                "receipt_digest", receipt["receipt_digest"]
+            )
+        return receipt
+
+    def automatic_receipt(self, identity, manifest):
+        if not manifest["profile_id"].startswith("project-"):
+            return super().automatic_receipt(identity, manifest)
+        observation = self.states[identity]
+        result = observation["result"]
+        context = json.loads(self.artifacts[manifest["context_digest"]])
+        inputs = context["verified_inputs"]
+        launches, next_downloads = [], None
+        logs = b""
+        for link in context["prior_receipts"]:
+            assert (
+                self.states[link["operation_id"]]["receipt_digest"]
+                == link["receipt_digest"]
+            )
+        if context["mode"] == "acquire":
+            assert manifest["network_hosts"] == [PROJECT_INPUT_HOST]
+            inputs = [
+                {
+                    "url": row["url"],
+                    "target": row["target"],
+                    "sha256": "a" * 64,
+                    "size": 77,
+                    "provenance_digest": "b" * 64,
+                }
+                for row in context["download_batch"]
+            ]
+        else:
+            assert manifest["network_hosts"] == []
+            step = context["request"]["setup"][0]
+            outputs = []
+            if self.project_wait:
+                result.update(exit_code=91, wait_reason=self.project_wait)
+            elif self.missing_setup:
+                result.update(
+                    exit_code=1,
+                    project_setup_failure={"kind": self.missing_setup, "step": 0},
+                )
+                logs = (
+                    b"The expected project setup component is missing.\n"
+                    b"curl --header 'Authorization: Bearer fake-secret-credential'\n"
+                    b"Source https://user:another-fake-secret@example.org/object\n"
+                )
+            elif self.project_failures:
+                self.project_failures -= 1
+                result["exit_code"] = 7
+                logs = self.project_log
+                result["artifact"]["files"].extend(
+                    {
+                        "path": f"source/file-{index}",
+                        "mode": 0o644,
+                        "size": 10,
+                        "sha256": "b" * 64,
+                    }
+                    for index in range(self.inventory_size)
+                )
+            elif PROJECT_DEPENDENCY["target"] not in {row["target"] for row in inputs}:
+                batch = [PROJECT_DEPENDENCY]
+                batch_bytes = canonical(batch)
+                artifact = {
+                    "path": step["requests"],
+                    "sha256": hashlib.sha256(batch_bytes).hexdigest(),
+                    "size": len(batch_bytes),
+                }
+                outputs = [artifact]
+                next_downloads = {
+                    "path": artifact["path"],
+                    "sha256": artifact["sha256"],
+                    "downloads": batch,
+                }
+            else:
+                outputs = [
+                    {
+                        "path": path,
+                        "sha256": hashlib.sha256(b"[]").hexdigest(),
+                        "size": 2,
+                    }
+                    for path in step["outputs"]
+                ]
+            launches = [
+                {
+                    "cwd": step["cwd"],
+                    "argv": step["argv"],
+                    "executable_sha256": "c" * 64,
+                    "exit_code": result["exit_code"],
+                    "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+                    "outputs": outputs,
+                }
+            ]
+            if self.missing_setup == "missing_executable":
+                launches = []
+            elif self.missing_setup == "missing_output":
+                launches[0]["exit_code"] = 0
+        result["project_setup"] = {
+            "inputs": inputs,
+            "launches": launches,
+            "next_downloads": next_downloads,
+            "handoff": [],
+        }
+        result["project_setup_binding"] = {
+            "request_digest": digest(context["request"]),
+            "policy_digest": context["policy_digest"],
+            "context_digest": manifest["context_digest"],
+        }
+        self.logfiles[identity] = logs
+        result.update(
+            schema_version=1,
+            log_bytes=len(logs),
+            log_digest=hashlib.sha256(logs).hexdigest(),
+        )
+        observation["receipt_digest"] = digest(
+            {"manifest": manifest, "result": result, "boot": self.boot}
+        )
+        if context["mode"] == "setup" and self.lose_setup_start:
+            self.lose_setup_start = False
+            raise ExecutorUnavailable("Fixture lost the project setup start response.")
+
+
 @unittest.skipUnless(
     SDK_AVAILABLE, "Install the native-runtime extra for native executor tests"
 )
@@ -616,6 +814,366 @@ class FactorySpecSessionTests(unittest.TestCase):
         snapshot["factory_review_evidence_version"] = 2
         snapshot["factory_platform_verification_version"] = (
             PLATFORM_VERIFICATION_VERSION
+        )
+
+    def project_setup_issue(self):
+        from viberr_executor.build_plan import PACKAGE_ORIGINS
+
+        origins = patch.dict(
+            PACKAGE_ORIGINS,
+            {
+                PROJECT_INPUT_HOST: ("/public/",),
+                PROJECT_OTHER_APPROVED_HOST: ("/allowed/",),
+                "blocked.example.org": ("/unavailable/",),
+            },
+        )
+        origins.start()
+        self.addCleanup(origins.stop)
+        self.executor = ProjectSetupExecutor(self.profile)
+        self.automatic_issue(factory=True)
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["project_setup_version"] = 1
+        snapshot["execution_policy"]["network_hosts"].extend(
+            (PROJECT_INPUT_HOST, PROJECT_OTHER_APPROVED_HOST)
+        )
+
+    def revise_project_setup(self):
+        self.executor.results["intake"]["project_setup"]["downloads"].append(
+            deepcopy(PROJECT_DEPENDENCY)
+        )
+
+    def test_project_setup_replays_a_lost_ack_and_batches_without_another_model_action(
+        self,
+    ):
+        self.project_setup_issue()
+        self.executor.lose_setup_start = True
+        self.advance(
+            lambda: self.started_profiles() == ["factory-intake", "project-acquire"]
+        )
+        with self.assertRaises(ReconciliationRequired):
+            self.step()
+        original = self.executor.started[-1]
+        self.state = self.journal.load()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(
+            self.started_profiles(),
+            [
+                "factory-intake",
+                "project-acquire",
+                "project-setup",
+                "project-acquire",
+                "project-setup",
+            ],
+        )
+        self.assertEqual(self.executor.started.count(original), 1)
+        state = self.state["native"]["factory"]["roles"]["intake"]
+        prepared = state["prepared_project_setup"]
+        self.assertEqual(prepared["request"]["checks"], PROJECT_PROPOSAL["checks"])
+        self.assertEqual(prepared["request"]["inputs"], PROJECT_PROPOSAL["inputs"])
+        self.assertEqual(
+            {row["target"] for row in prepared["inputs"]}, {"tool arc", "extra arc"}
+        )
+        self.assertEqual(
+            len(
+                {
+                    self.executor.manifests[row["operation_id"]]["deadline"]
+                    for row in prepared["receipts"]
+                }
+            ),
+            1,
+        )
+        self.assertEqual(self.task_branch(), "")
+        context = json.loads(
+            self.executor.artifacts[
+                self.executor.manifests[self.executor.started[0]]["context_digest"]
+            ]
+        )
+        self.assertIn("project_setup_capabilities", context["prompt"])
+        self.assertIn('"downloads.example.org": ["/public/"]', context["prompt"])
+        self.assertNotIn("blocked.example.org", context["prompt"])
+        self.assertIn("SHA-512", context["prompt"])
+        self.assertNotIn("supported_tool_resolution", context["prompt"])
+        self.assertNotIn("Gradle", context["prompt"])
+
+    def test_project_setup_cannot_restart_an_operation_that_lost_its_terminal_receipt(
+        self,
+    ):
+        self.project_setup_issue()
+        self.advance(
+            lambda: self.started_profiles()
+            == ["factory-intake", "project-acquire", "project-setup"]
+        )
+        acquire = self.executor.started[1]
+        self.executor.states[acquire] = {
+            "operation_id": acquire,
+            "state": "not-started",
+        }
+        self.state = self.journal.load()
+        with self.assertRaisesRegex(
+            ReconciliationRequired, "lost its terminal receipt"
+        ):
+            self.step()
+        self.assertEqual(self.executor.started.count(acquire), 1)
+        self.assertEqual(self.started_profiles().count("factory-intake"), 1)
+
+    def test_project_setup_corrects_omitted_input_once_using_the_original_deadline(
+        self,
+    ):
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        correction = self.state["native"]["intake_setup_correction"]
+        self.assertIn("Missing input", correction["diagnostic"]["output"])
+        self.revise_project_setup()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(
+            self.started_profiles(),
+            [
+                "factory-intake",
+                "project-acquire",
+                "project-setup",
+                "factory-intake",
+                "project-acquire",
+                "project-setup",
+            ],
+        )
+        state = self.state["native"]["factory"]["roles"]["intake:setup-correction"]
+        self.assertEqual(
+            state["project_setup"]["binding"]["deadline"],
+            correction["failure"]["deadline"],
+        )
+        self.assertEqual(
+            state["prepared_project_setup"]["request"]["checks"],
+            PROJECT_PROPOSAL["checks"],
+        )
+
+    def test_repeated_project_setup_failure_cannot_trigger_another_correction(self):
+        self.project_setup_issue()
+        self.executor.project_failures = 2
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        self.revise_project_setup()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles().count("factory-intake"), 2)
+        self.assertIn("command failed", self.queue.finishes[-1]["error_summary"])
+
+    def test_project_setup_hold_cannot_trigger_a_correction(self):
+        self.project_setup_issue()
+        self.executor.project_wait = "The download authorization changed."
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles().count("factory-intake"), 1)
+        self.assertNotIn("intake_setup_correction", self.state["native"])
+        self.assertIn("authorization changed", self.queue.finishes[-1]["error_summary"])
+
+    def test_project_setup_has_no_correction_when_repair_allowance_is_exhausted(self):
+        self.project_setup_issue()
+        self.state["run"]["run"]["configuration_snapshot"]["effective"]["factory"][
+            "max_repairs"
+        ] = 0
+        self.executor.project_failures = 1
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles().count("factory-intake"), 1)
+        self.assertNotIn("intake_setup_correction", self.state["native"])
+
+    def test_project_setup_keeps_large_worker_result_out_of_the_controller_proof(
+        self,
+    ):
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        self.executor.inventory_size = 1200
+        self.executor.results["intake"]["project_setup"]["setup"][0]["argv"].extend(
+            ["x" * 1800] * 28
+        )
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        failure = self.state["native"]["intake_setup_correction"]["failure"]
+        full = self.executor.status(failure["operation_id"])["result"]
+        self.assertGreater(len(canonical(full)), 64 * 1024)
+        self.assertLess(len(canonical(failure)), 4096)
+        self.assertEqual(failure["proof"]["result_digest"], digest(full))
+        self.assertNotIn("source/file-0", str(failure))
+        self.revise_project_setup()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles().count("factory-intake"), 2)
+
+    def test_project_setup_withholds_multiline_credential_diagnostic(self):
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        self.executor.project_log = (
+            b"Setup failure\r\npassword:\r\n\r\n  detached-sensitive-value\r\n"
+        )
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        diagnostic = self.state["native"]["intake_setup_correction"]["diagnostic"]
+        self.assertEqual(diagnostic["output"], "[redacted]")
+
+    def test_project_setup_rejects_an_unapproved_path_without_correction(self):
+        self.project_setup_issue()
+        self.executor.results["intake"]["project_setup"]["downloads"][0][
+            "url"
+        ] = f"https://{PROJECT_INPUT_HOST}/private/input.arc"
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertNotIn("intake_setup_correction", self.state["native"])
+        self.assertIn(
+            "outside the approved public paths",
+            self.queue.finishes[-1]["error_summary"],
+        )
+
+    def test_project_setup_exhausts_operations_before_arming_correction(self):
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        with patch("viberr_runner.project_setup.MAX_PRIOR_RECEIPTS", 2):
+            self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(
+            self.started_profiles(),
+            ["factory-intake", "project-acquire", "project-setup"],
+        )
+        self.assertNotIn("intake_setup_correction", self.state["native"])
+        self.assertIn(
+            "exhausted its operation allowance",
+            self.queue.finishes[-1]["error_summary"],
+        )
+
+    def test_project_setup_exhausts_operations_across_corrected_requests(self):
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        with patch("viberr_runner.project_setup.MAX_PRIOR_RECEIPTS", 4):
+            self.advance(lambda: "intake_setup_correction" in self.state["native"])
+            self.executor.results["intake"]["project_setup"]["setup"][0]["argv"].append(
+                "revised"
+            )
+            self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(
+            self.started_profiles(),
+            [
+                "factory-intake",
+                "project-acquire",
+                "project-setup",
+                "factory-intake",
+                "project-acquire",
+                "project-setup",
+            ],
+        )
+        self.assertIn(
+            "exhausted its operation allowance",
+            self.queue.finishes[-1]["error_summary"],
+        )
+
+    def test_project_setup_rechecks_operation_capacity_before_correction_dispatch(self):
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        self.revise_project_setup()
+        with patch("viberr_runner.project_setup.MAX_PRIOR_RECEIPTS", 2):
+            self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(
+            self.started_profiles(),
+            ["factory-intake", "project-acquire", "project-setup"],
+        )
+        self.assertIn(
+            "exhausted its operation allowance",
+            self.queue.finishes[-1]["error_summary"],
+        )
+
+    def test_project_setup_finishes_without_intake_if_drain_arrives_during_dispatch_gate(
+        self,
+    ):
+        from viberr_runner.drain import change
+
+        self.project_setup_issue()
+        self.step()
+        original = self.host.checkpoint
+
+        def request_drain(**kwargs):
+            allowed = original(**kwargs)
+            if kwargs.get("checkpoint") == "model":
+                self.assertTrue(allowed)
+                change(self.journal.directory, True)
+            return allowed
+
+        with patch.object(self.host, "checkpoint", side_effect=request_drain):
+            self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.executor.started, [])
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "waiting")
+        self.assertIn(
+            "Runner maintenance is draining", self.queue.finishes[-1]["error_summary"]
+        )
+
+    def test_project_setup_drain_allows_owned_intake_but_stops_correction(self):
+        from viberr_runner.drain import change
+
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        self.advance(lambda: self.started_profiles() == ["factory-intake"])
+        change(self.journal.directory, True)
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(
+            self.started_profiles(),
+            ["factory-intake", "project-acquire", "project-setup"],
+        )
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "waiting")
+        self.assertIn(
+            "Runner maintenance is draining", self.queue.finishes[-1]["error_summary"]
+        )
+
+    def test_project_setup_rechecks_a_revoked_grant_before_correction_start(self):
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        self.revise_project_setup()
+        original = self.queue.request
+
+        def revoke_after_intent(method, path, payload=None):
+            result = original(method, path, payload)
+            roles = self.state["native"]["factory"]["roles"]
+            if (
+                path.endswith("/secrets/")
+                and payload.get("purpose") == "implementation"
+                and roles["intake:setup-correction"].get("intent_id")
+            ):
+                result["credential"]["version"] += 1
+            return result
+
+        with patch.object(self.queue, "request", side_effect=revoke_after_intent):
+            self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles().count("factory-intake"), 1)
+        self.assertIn("credential changed", self.queue.finishes[-1]["error_summary"])
+
+    def test_project_setup_reuses_the_correction_after_a_lost_model_start_response(
+        self,
+    ):
+        self.project_setup_issue()
+        self.executor.project_failures = 1
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        self.revise_project_setup()
+        self.executor.lose_start = True
+        with self.assertRaises(ReconciliationRequired):
+            self.step()
+        correction = self.executor.started[-1]
+        self.state = self.journal.load()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.executor.started.count(correction), 1)
+        self.assertEqual(self.started_profiles().count("factory-intake"), 2)
+
+    def test_project_setup_missing_executable_receipt_can_request_a_correction(self):
+        self.project_setup_issue()
+        self.executor.missing_setup = "missing_executable"
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        diagnostic = self.state["native"]["intake_setup_correction"]["diagnostic"]
+        self.assertEqual(
+            diagnostic["reason"], "The declared executable was unavailable."
+        )
+        self.assertIn(
+            "expected project setup component is missing", diagnostic["output"]
+        )
+        self.assertNotIn("fake-secret", diagnostic["output"])
+
+    def test_project_setup_missing_output_receipt_can_request_a_correction(self):
+        self.project_setup_issue()
+        self.executor.missing_setup = "missing_output"
+        self.advance(lambda: "intake_setup_correction" in self.state["native"])
+        diagnostic = self.state["native"]["intake_setup_correction"]["diagnostic"]
+        self.assertEqual(
+            diagnostic["reason"],
+            "The command did not generate a declared setup output.",
         )
 
     def finish_platform_candidate(self, kotlin):

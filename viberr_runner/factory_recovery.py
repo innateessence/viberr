@@ -149,7 +149,12 @@ class FactoryRecovery:
         return value
 
     def before_dispatch(
-        self, operation_id, *, start_issue_branch=False, verify_input=None
+        self,
+        operation_id,
+        *,
+        start_issue_branch=False,
+        verify_input=None,
+        verify_admission=None,
     ):
         record = self._operation(operation_id)
         if record["state"] == "exited":
@@ -192,11 +197,16 @@ class FactoryRecovery:
             verify_input()
             if self.clock() >= datetime.fromisoformat(record["deadline"]).timestamp():
                 raise BudgetExceeded("Factory role deadline is exhausted.")
-        if not self.native.model_dispatch_checkpoint(
+        if verify_admission is not None:
+            verify_admission()
+        allowed = self.native.model_dispatch_checkpoint(
             record["deadline"],
             start_issue_branch=start_issue_branch,
             **({"role": frozen["role"]} if routed_fix(self.native.snapshot) else {}),
-        ):
+        )
+        if verify_admission is not None:
+            verify_admission()
+        if not allowed:
             return False
         if self.clock() >= datetime.fromisoformat(record["deadline"]).timestamp():
             raise BudgetExceeded("Factory role deadline is exhausted.")
