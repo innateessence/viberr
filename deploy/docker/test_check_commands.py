@@ -173,6 +173,7 @@ export_volume() { :; }
         transfer_status=0,
         driver_status=0,
         intake_status=0,
+        setup_status=0,
     ):
         function = self.section(
             "checks.sh", "qualify_trial_worker() {", "create_rehearsal_browser() {"
@@ -210,6 +211,13 @@ compose() {
       *) return 98 ;;
     esac
   fi
+  if [[ $* == *'VIBERR_MEDIATION_URL=http://127.0.0.1:8792 runner python -I -' ]]; then
+    [[ $* == *'--user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1'* ]]
+    [[ $(cat) == 'trusted project setup input' ]]
+    echo 'project setup diagnostics' >&2
+    if ((SETUP_STATUS == 0)); then echo '{"state":"passed"}'; fi
+    return "$SETUP_STATUS"
+  fi
   printf '%s\n' "$*" >> "$output/trace"
 }
 start_runtime() { :; }
@@ -224,11 +232,14 @@ observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
             (fixture / "environment_intake_runner.py").write_text(
                 "trusted environment intake input"
             )
+            (fixture / "project_setup_probe.py").write_text(
+                "trusted project setup input"
+            )
             result = self.run_shell(
                 f"scratch={shlex.quote(directory)}\noutput=$scratch\n"
                 f"QUALIFICATION_STATUS={qualification_status}\nARCHIVE_STATUS={archive_status}\n"
                 f"TRANSFER_STATUS={transfer_status}\nDRIVER_STATUS={driver_status}\n"
-                f"INTAKE_STATUS={intake_status}\n"
+                f"INTAKE_STATUS={intake_status}\nSETUP_STATUS={setup_status}\n"
                 + stub
                 + function
                 + "\nrun_trial_builds\n"
@@ -259,6 +270,15 @@ observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
         self.assertNotIn("environment-intake.json", evidence)
         self.assertNotIn("\ntrial-builds\n", evidence["trace"])
 
+    def test_trial_builds_preserve_project_setup_failure_and_prior_reports(self):
+        result, evidence = self.trial_builds(setup_status=46)
+        self.assertEqual(result.returncode, 46, result.stderr)
+        self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
+        self.assertEqual(evidence["environment-intake.json"], '{"cases":6}\n')
+        self.assertEqual(evidence["project-setup.json"], "")
+        self.assertEqual(evidence["project-setup.log"], "project setup diagnostics\n")
+        self.assertNotIn("\ntrial-builds\n", evidence["trace"])
+
     def test_trial_builds_preserve_intake_driver_failure_and_the_first_report(self):
         result, evidence = self.trial_builds(intake_status=45)
         self.assertEqual(result.returncode, 45, result.stderr)
@@ -276,10 +296,13 @@ observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
         self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
         self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
         self.assertEqual(evidence["environment-intake.json"], '{"cases":6}\n')
+        self.assertEqual(evidence["project-setup.json"], '{"state":"passed"}\n')
+        self.assertEqual(evidence["project-setup.log"], "project setup diagnostics\n")
         self.assertEqual(
             evidence["environment-intake.log"], "environment intake diagnostics\n"
         )
         self.assertIn("./acceptance.py\n", evidence["trial-builds-input.log"])
+        self.assertIn("./project_setup_probe.py\n", evidence["trial-builds-input.log"])
         self.assertIn(
             "./environment_intake_runner.py\n", evidence["trial-builds-input.log"]
         )

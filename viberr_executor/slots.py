@@ -23,6 +23,7 @@ from .artifacts import (
     unpack,
 )
 from .automatic_evidence import NATIVE_ARTIFACT
+from .compact_profiles import PROJECT_ACQUIRE_ARGV, PROJECT_SETUP_ARGV
 from .contracts import (
     MAX_ARCHIVE,
     MAX_CONTEXT,
@@ -124,6 +125,31 @@ class SlotRuntime:
         self.reset()
         for path in self.operations.iterdir():
             record = self.record(path.name)
+            if mode := record.get("project_setup_mode"):
+                from .project_setup_task import clean_operation_files
+
+                result = record.get("result", {})
+                accepted = (
+                    record.get("state") == "exited"
+                    and record.get("descendants_terminated") is True
+                    and result.get("exit_code") == 0
+                    and "source" not in record.get("resources_removed", [])
+                    and result.get("project_setup")
+                    and not any(
+                        result.get(key)
+                        for key in (
+                            "canceled",
+                            "timed_out",
+                            "export_error",
+                            "wait_reason",
+                        )
+                    )
+                )
+                clean_operation_files(
+                    path,
+                    handoff=bool(accepted and result["project_setup"].get("handoff")),
+                    provenance=bool(accepted and mode == "acquire"),
+                )
             if record.get("state") in {"launching", "running", "stopping", "unknown"}:
                 (path / "automatic-checks.json").unlink(missing_ok=True)
                 (path / "automatic-checks.pending").unlink(missing_ok=True)
@@ -336,9 +362,9 @@ class SlotRuntime:
             if profile is None:
                 raise Rejected("Profile is not registered on this worker.")
             manifest = Manifest.parse(data, profile)
-            if (
-                manifest.limits != profile.limits
-                or manifest.network_hosts != profile.network_hosts
+            if manifest.limits != profile.limits or (
+                profile.argv != PROJECT_ACQUIRE_ARGV
+                and manifest.network_hosts != profile.network_hosts
             ):
                 raise Rejected(
                     "Requested limits and egress must match this fixed slot exactly."
@@ -612,9 +638,18 @@ class SlotRuntime:
         automatic = (
             profile.argv == VALIDATION_ARGV and record.get("build_plan_version") == 2
         )
+        project_setup = profile.argv == PROJECT_SETUP_ARGV
+        supervised = automatic or project_setup
         samples = (
             BuildResourceSamples(self.scratch)
-            if profile.argv in {SETUP_ARGV, VALIDATION_ARGV, TOOL_RESOLUTION_ARGV}
+            if profile.argv
+            in {
+                SETUP_ARGV,
+                VALIDATION_ARGV,
+                TOOL_RESOLUTION_ARGV,
+                PROJECT_ACQUIRE_ARGV,
+                PROJECT_SETUP_ARGV,
+            }
             else None
         )
         try:
@@ -643,6 +678,8 @@ class SlotRuntime:
             directory = (
                 self.scratch / "validation" / "source" if validation_copy else self.work
             )
+            if profile.argv == PROJECT_ACQUIRE_ARGV:
+                directory = Path("/opt/executor")
             command = [
                 "/usr/local/bin/python",
                 "-I",
@@ -661,6 +698,16 @@ class SlotRuntime:
                     str(self.path(operation_id) / "automatic-checks.json"),
                     record["manifest"]["source_digest"],
                     record["build_plan_digest"],
+                ]
+            elif project_setup:
+                from .project_setup_task import SETUP_REPORT
+
+                command = [
+                    *PROJECT_SETUP_ARGV,
+                    str(self.path(operation_id) / SETUP_REPORT),
+                    str(self.scratch / "project-setup"),
+                    str(self.inputs / "context"),
+                    str(file_limit),
                 ]
             with self.lock:
                 self.wait_for_launch(record, deadline)
@@ -683,7 +730,7 @@ class SlotRuntime:
                     samples.observe()
                 if self.cancel.is_set() or time.time() >= deadline:
                     result["timed_out"] = time.time() >= deadline
-                    if automatic:
+                    if supervised:
                         kill_task_group(self.process.pid)
                     else:
                         self.process.kill()
@@ -727,7 +774,13 @@ class SlotRuntime:
                 if (
                     profile.phase == "validation"
                     or dependency_build
-                    or profile.argv in {SETUP_ARGV, TOOL_RESOLUTION_ARGV}
+                    or profile.argv
+                    in {
+                        SETUP_ARGV,
+                        TOOL_RESOLUTION_ARGV,
+                        PROJECT_ACQUIRE_ARGV,
+                        PROJECT_SETUP_ARGV,
+                    }
                 ) and source != original:
                     raise Rejected(
                         "Setup or validation modified its exact source input."
@@ -765,7 +818,7 @@ class SlotRuntime:
                     if self.process is not None:
                         running = self.process.poll() is None
                         exit_code = result["exit_code"]
-                        if automatic and (
+                        if supervised and (
                             running
                             or self.cancel.is_set()
                             or exit_code is None

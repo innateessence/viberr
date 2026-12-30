@@ -42,6 +42,8 @@ from .build_plan import (
 )
 from .client import Client
 from .compact_profiles import (
+    PROJECT_ACQUIRE_ARGV,
+    PROJECT_SETUP_ARGV,
     REQUIRED_BOUNDARY_CHECKS,
     ROLES,
     RUNTIME,
@@ -90,6 +92,7 @@ from .slot_http import SlotServer
 from .slot_network import configure
 from .slot_safety import ImageFacts
 from .slots import PreparationCancellation, SlotRuntime
+from .slot_project_setup import ProjectSetup
 from .tool_resolution import (
     TOOL_RESOLUTION_ARGV,
     TOOL_RESOLUTION_PROFILE_ID,
@@ -121,7 +124,7 @@ from .worker import NATIVE_APP_UID, NATIVE_RENDER_UID
 
 MAX_BROWSER = 16 * 1024 * 1024
 TASK_UIDS = (1000, 10003, NATIVE_RENDER_UID, NATIVE_APP_UID)
-PACKAGE_SETUP_ARGV = {SETUP_ARGV, TOOL_RESOLUTION_ARGV}
+PACKAGE_SETUP_ARGV = {SETUP_ARGV, TOOL_RESOLUTION_ARGV, PROJECT_ACQUIRE_ARGV}
 PACKAGE_SETUP_PROFILES = {SETUP_PROFILE_ID, TOOL_RESOLUTION_PROFILE_ID}
 
 
@@ -162,6 +165,7 @@ class CompactWorkerRuntime(SlotRuntime):
         self.dependency_builds = DependencyBuilds(DependencyGateway(self))
         self.build_cache = BuildCache(self.directory / "build-cache")
         self.build_output_store = BuildOutputStore(self.directory / "build-outputs")
+        self.project_setup = ProjectSetup(self)
         self.build_cache.prune_unsealed(self.successful_build_setup)
         self.build_missing = {}
         self.build_keys = set()
@@ -297,6 +301,12 @@ class CompactWorkerRuntime(SlotRuntime):
                     raise Rejected("Factory role differs from its registered profile.")
                 workflow = private_workflow(document, role)
                 self.check_visual_inputs(data, profile, document)
+                if "project_setup_handoff" in document:
+                    self.project_setup.handoff(
+                        Manifest.parse(data, profile),
+                        profile,
+                        document["project_setup_handoff"],
+                    )
                 if workflow == "triage" and (
                     not isinstance(document.get("adapter"), str)
                     or document["adapter"] not in TRIAGE_PROVIDERS
@@ -333,6 +343,8 @@ class CompactWorkerRuntime(SlotRuntime):
             )
 
     def operation_metadata(self, manifest, profile):
+        if profile.argv in {PROJECT_ACQUIRE_ARGV, PROJECT_SETUP_ARGV}:
+            return self.project_setup.metadata(manifest)
         if profile.argv == TOOL_RESOLUTION_ARGV:
             document = check_tool_resolution_context(
                 self.context({"manifest": manifest.data()}),
@@ -1026,6 +1038,25 @@ class CompactWorkerRuntime(SlotRuntime):
             path.chmod(mode)
         self.source_modes = {}
 
+    def prepare_phase(self, operation_id, profile, record):
+        remaining = None
+        if record.get("project_setup_mode"):
+            self.check_preparation(record)
+            remaining = self.project_setup.reserve(record, profile)
+        environment, secret = super().prepare_phase(operation_id, profile, record)
+        if remaining is not None:
+            if (
+                secret
+                or profile.argv == PROJECT_SETUP_ARGV
+                and "HTTPS_PROXY" in environment
+            ):
+                raise Rejected(
+                    "Offline project setup cannot inherit connection material."
+                )
+            self.project_setup.prepare(record, profile, environment, remaining)
+            self.save_preparation(record)
+        return environment, secret
+
     def task_environment(self, operation_id, profile, environment):
         environment = dict(environment)
         record = self.record(operation_id)
@@ -1047,14 +1078,23 @@ class CompactWorkerRuntime(SlotRuntime):
             if role not in ROLES:
                 raise Rejected("Unknown registered factory role.")
             environment["VIBERR_FACTORY_ROLE"] = role
-        if self.connections is not None and not (
-            self.qualifying and operation_id == self.probe_operation
+        if (
+            self.connections is not None
+            and profile.argv != PROJECT_SETUP_ARGV
+            and not (self.qualifying and operation_id == self.probe_operation)
         ):
             environment = self.connections.environment(
                 operation_id, profile, environment
             )
-        if profile.argv in PACKAGE_SETUP_ARGV | {VALIDATION_ARGV}:
+        if profile.argv in {SETUP_ARGV, TOOL_RESOLUTION_ARGV, VALIDATION_ARGV}:
             self.prepare_build_environment(operation_id, profile, environment)
+        if "project_setup_handoff" in document:
+            self.project_setup.handoff(
+                Manifest.parse(record["manifest"], profile),
+                profile,
+                document["project_setup_handoff"],
+                install=True,
+            )
         if "native_capture" in document:
             self.native_review_inputs(record, document["native_capture"])
         if self.services is not None:
@@ -1159,6 +1199,8 @@ class CompactWorkerRuntime(SlotRuntime):
         environment["VIBERR_BUILD_PACKAGES"] = str(directory)
 
     def observe_phase(self, operation_id, profile, record, result):
+        if record.get("project_setup_mode"):
+            return self.project_setup.observe(record, result)
         if profile.argv != VALIDATION_ARGV or record.get("build_plan_version") != 2:
             return
         source_digest = record["manifest"]["source_digest"]
@@ -1218,6 +1260,8 @@ class CompactWorkerRuntime(SlotRuntime):
         result["automatic_checks"] = report
 
     def complete_phase(self, operation_id, profile, record, result):
+        if record.get("project_setup_mode"):
+            return
         if profile.argv == TOOL_RESOLUTION_ARGV:
             self.complete_tool_resolution(record, result)
             return
@@ -1378,9 +1422,13 @@ class CompactWorkerRuntime(SlotRuntime):
             result = super().purge(operation_id, run_id, resources)
             if "source" in resources:
                 self.build_output_store.discard(run_id, operation_id)
+                if self.record(operation_id).get("project_setup_mode"):
+                    self.project_setup.purge(operation_id)
             return result
 
     def finalize_phase(self, operation_id, record, result):
+        if record.get("project_setup_mode"):
+            return self.project_setup.finalize(operation_id, record, result)
         if record.get("environment_preparation"):
             path = self.path(operation_id)
             for name in (

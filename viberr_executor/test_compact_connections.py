@@ -29,6 +29,7 @@ from .client import ExecutorNotFound
 from .compact_connections import WorkerConnections
 from .contracts import Conflict, Rejected, canonical, digest
 from .dynamic_build import SETUP_PROFILE_ID
+from .project_setup import PROJECT_PROFILES
 from .tool_resolution import TOOL_RESOLUTION_PROFILE_ID
 from .managed_login import account_fingerprint, install_login, write_login_record
 from .secret_material import redact
@@ -550,6 +551,46 @@ class ConnectionTests(unittest.TestCase):
         self.manager.revoke(self.worker.scope, token)
         with self.assertRaises(Rejected):
             self.manager.grant(token, host="registry.npmjs.org")
+
+    def test_project_acquisition_requires_exact_private_runner_authority(self):
+        self.worker.scope["phase"] = "setup"
+        profile = PROJECT_PROFILES["acquire"]
+        self.worker.build_setup = {"profile_id": profile, "hosts": ["nodejs.org"]}
+        manifest = {
+            **{
+                key: self.worker.scope[key]
+                for key in ("operation_id", "source_digest", "context_digest", "phase")
+            },
+            "run_id": self.worker.run_id,
+            "profile_id": profile,
+            "network_hosts": ["nodejs.org"],
+            "deadline": datetime.fromtimestamp(1100, timezone.utc).isoformat(),
+        }
+        self.worker.manifest_digest = digest(canonical(manifest))
+        with self.assertRaisesRegex(Rejected, "private runner-authorized"):
+            self.manager.activate(self.worker.scope)
+        inputs = self.root / "connection-inputs"
+        client = CompactClient(
+            self.worker, "http://127.0.0.1:8792", "x" * 40, directory=inputs
+        )
+        client.prepare(manifest)
+        with patch("viberr_runner.compact_connections.CONTROLLER_UID", os.getuid()):
+            token = self.manager.activate(self.worker.scope)["token"]
+            self.assertEqual(
+                self.manager.grant(token, host="nodejs.org")["provider"], "setup"
+            )
+            with self.assertRaisesRegex(Rejected, "outside the active phase"):
+                self.manager.grant(token, host="repo.maven.apache.org")
+            self.worker.build_setup["hosts"] = ["repo.maven.apache.org"]
+            with self.assertRaisesRegex(Rejected, "runner-authorized manifest"):
+                self.manager.grant(token, host="repo.maven.apache.org")
+            self.worker.build_setup = None
+            with self.assertRaisesRegex(Rejected, "original registered setup profile"):
+                self.manager.grant(token, host="pypi.org")
+            self.worker.build_setup = {"profile_id": profile, "hosts": ["nodejs.org"]}
+            (inputs / (manifest["operation_id"] + ".json")).unlink()
+            with self.assertRaisesRegex(Rejected, "private runner-authorized"):
+                self.manager.grant(token, host="nodejs.org")
 
     def test_validation_cannot_receive_public_egress(self):
         self.worker.scope["phase"] = "validation"

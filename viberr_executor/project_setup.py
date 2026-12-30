@@ -222,6 +222,9 @@ def parse_request(value: Any) -> dict:
     ]
     _file_targets(handoff)
     generated_paths = [path for step in setup for path in step["outputs"]]
+    request_paths = {step["requests"] for step in setup if "requests" in step}
+    if any(generated_paths.count(path) != 1 for path in request_paths):
+        raise Rejected("Each download batch must have only one declared producer.")
     helper_paths = [step["helper"]["path"] for step in setup if "helper" in step]
     _file_targets([*sorted(set(generated_paths)), *helper_paths])
     if any(
