@@ -14,6 +14,7 @@ from .automatic import (
     cache_binding,
     freeze_automatic_checks,
     load_baseline,
+    prepared_npm_lock_for_source,
     proposed_tool_requests,
 )
 from .factory_contract import (
@@ -594,6 +595,13 @@ class FactoryLifecycle:
             automatic_baseline = self.automatic_intake(source)
         elif automatic and role == "build":
             automatic_baseline = self.host.automatic_checks
+        prepared_npm_lock = (
+            prepared_npm_lock_for_source(
+                automatic_baseline, self.host.run_id, source.digest
+            )
+            if role == "build"
+            else None
+        )
         append_visual = (
             role == "intake"
             and automatic_baseline is not None
@@ -632,6 +640,7 @@ class FactoryLifecycle:
                 retained_replay=retained,
                 platform_verification=self.platform_verification,
                 setup_correction=setup_correction,
+                prepared_npm_lock=prepared_npm_lock,
             )
 
         frozen_prompt = make_prompt() if bind_review_inputs else None
@@ -775,6 +784,8 @@ class FactoryLifecycle:
                 options["native_capture"] = request["native_capture"]
             if visual_digest is not None:
                 options["expected_visual_inputs_digest"] = visual_digest
+            if prepared_npm_lock is not None:
+                options["prepared_npm_lock"] = prepared_npm_lock
             session = adapter.prepare(
                 run_id=self.host.run_id,
                 operation_id=request["operation_id"],

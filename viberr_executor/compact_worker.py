@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -76,6 +77,8 @@ from .dynamic_build import (
     preparation_report,
 )
 from .local_database import LocalDatabase
+from .npm_setup import NPM_PINS, npm_packages, read_npm_pins
+from . import npm_worker
 from .private_review_task import (
     ROLE,
     TRIAGE_PROVIDERS,
@@ -297,6 +300,14 @@ class CompactWorkerRuntime(SlotRuntime):
                     raise Rejected("Factory role differs from its registered profile.")
                 workflow = private_workflow(document, role)
                 self.check_visual_inputs(data, profile, document)
+                if "prepared_npm_lock" in document:
+                    npm_worker.require_builder_profile(profile, document)
+                    npm_worker.builder_attachment(
+                        self,
+                        data,
+                        self.execution_identity(),
+                        document["prepared_npm_lock"],
+                    )
                 if workflow == "triage" and (
                     not isinstance(document.get("adapter"), str)
                     or document["adapter"] not in TRIAGE_PROVIDERS
@@ -333,9 +344,14 @@ class CompactWorkerRuntime(SlotRuntime):
             )
 
     def operation_metadata(self, manifest, profile):
+        if profile.phase == "agent":
+            return super().operation_metadata(manifest, profile)
+        document = self.context({"manifest": manifest.data()})
+        if "prepared_npm_lock" in document:
+            npm_worker.require_builder_profile(profile, document)
         if profile.argv == TOOL_RESOLUTION_ARGV:
             document = check_tool_resolution_context(
-                self.context({"manifest": manifest.data()}),
+                document,
                 self.execution_identity()["binding_digest"],
             )
             unpack((self.artifacts / manifest.source_digest).read_bytes())
@@ -351,13 +367,14 @@ class CompactWorkerRuntime(SlotRuntime):
             }
         if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
             return super().operation_metadata(manifest, profile)
-        document = self.context({"manifest": manifest.data()})
         identity = self.execution_identity()
         plan, plan_digest = check_context(document, profile, identity["binding_digest"])
         source = (self.artifacts / manifest.source_digest).read_bytes()
         validate_locks(plan, unpack(source))
         native_binding = document.get("native_binding")
         preparation = document.get("environment_preparation")
+        bootstrap = document.get("npm_bootstrap")
+        smoke = document.get("npm_smoke")
         if preparation is None and any(
             entry.kind == NATIVE_EVIDENCE
             for check in plan.checks
@@ -372,6 +389,10 @@ class CompactWorkerRuntime(SlotRuntime):
                     "Native X11 validation requires the exact committed Git tree."
                 )
         metadata = {"build_plan_digest": plan_digest, "build_hosts": plan_hosts(plan)}
+        if plan.npm_projects and bootstrap is None:
+            metadata["npm_project_count"] = len(plan.npm_projects)
+        if smoke is not None:
+            metadata["npm_project_count"] = 1
         if plan.version == 2:
             metadata.update(
                 build_plan_version=2,
@@ -381,10 +402,20 @@ class CompactWorkerRuntime(SlotRuntime):
         if document.get("build_outputs"):
             metadata["build_outputs_selected"] = True
         if preparation is not None:
-            self.require_preparation_setup(
+            count, _ = self.require_preparation_setup(
                 document, manifest.data(), plan, plan_digest, identity
             )
             metadata["environment_preparation"] = True
+            if bootstrap is not None:
+                npm_worker.prepare_bootstrap(
+                    self,
+                    document,
+                    manifest.data(),
+                    plan,
+                    identity,
+                    offline=True,
+                    tool_count=count,
+                )
         elif profile.argv == VALIDATION_ARGV:
             self.require_build_setup(
                 document["setup_operation_id"],
@@ -395,6 +426,17 @@ class CompactWorkerRuntime(SlotRuntime):
                 scoped_tool_count=document.get("scoped_tool_count"),
                 allow_pending=plan.version == 2,
             )
+        elif bootstrap is not None:
+            npm_worker.prepare_bootstrap(
+                self, document, manifest.data(), plan, identity, offline=False
+            )
+            metadata["build_hosts"] = ["registry.npmjs.org"]
+        if bootstrap is not None:
+            metadata["npm_bootstrap"] = True
+        if smoke is not None:
+            npm_worker.prepare_smoke(self, document, manifest.data(), identity)
+            if profile.argv == SETUP_ARGV:
+                metadata["build_hosts"] = ["registry.npmjs.org"]
         return metadata
 
     def sealed_maven_result(self, entry, manifest, resolution):
@@ -635,13 +677,22 @@ class CompactWorkerRuntime(SlotRuntime):
         setup_id = document["setup_operation_id"]
         if setup_id != resolution_id:
             original_plan = {**document["plan"], "packages": original_packages}
-            original_digest = digest(canonical(original_plan))
+            original_digest = (
+                plan_digest
+                if "npm_smoke" in document
+                or document.get("npm_bootstrap", {}).get("metadata_ids")
+                else digest(canonical(original_plan))
+            )
             self.require_build_setup(setup_id, manifest, original_digest, identity)
             if self.record(setup_id)["manifest"]["deadline"] != manifest["deadline"]:
                 raise Rejected(
                     "Preparation must use the original package setup allowance."
                 )
-        elif len(original_packages) != count:
+        elif (
+            len(original_packages) != count
+            or plan.npm_projects
+            and "npm_bootstrap" not in document
+        ):
             raise Rejected(
                 "Environment preparation requires verified setup for its additional packages."
             )
@@ -1030,6 +1081,8 @@ class CompactWorkerRuntime(SlotRuntime):
         environment = dict(environment)
         record = self.record(operation_id)
         document = self.context(record)
+        if "prepared_npm_lock" in document:
+            npm_worker.require_builder_profile(profile, document)
         self.check_visual_inputs(record["manifest"], profile, document)
         if "browser_capture" in document and self.services is None:
             raise Rejected("The registered browser evidence mount is unavailable.")
@@ -1055,6 +1108,14 @@ class CompactWorkerRuntime(SlotRuntime):
             )
         if profile.argv in PACKAGE_SETUP_ARGV | {VALIDATION_ARGV}:
             self.prepare_build_environment(operation_id, profile, environment)
+        if "prepared_npm_lock" in document:
+            npm_worker.builder_attachment(
+                self,
+                record["manifest"],
+                self.execution_identity(),
+                document["prepared_npm_lock"],
+                stage=True,
+            )
         if "native_capture" in document:
             self.native_review_inputs(record, document["native_capture"])
         if self.services is not None:
@@ -1112,6 +1173,7 @@ class CompactWorkerRuntime(SlotRuntime):
             if plan_digest != record["build_plan_digest"]:
                 raise Rejected("The prepared build plan changed before launch.")
             packages = plan.packages
+        count = None
         if record.get("environment_preparation"):
             count, maven_count = self.require_preparation_setup(
                 document, manifest, plan, plan_digest, identity
@@ -1132,13 +1194,42 @@ class CompactWorkerRuntime(SlotRuntime):
                 environment["VIBERR_SCOPED_BUILD_TOOLS"] = str(
                     document["scoped_tool_count"]
                 )
+        bootstrap = record.get("npm_bootstrap")
+        smoke = None
+        if bootstrap:
+            npm_worker.prepare_bootstrap(
+                self,
+                document,
+                manifest,
+                plan,
+                identity,
+                offline=not download,
+                tool_count=count,
+                environment=environment,
+            )
+        if document.get("npm_smoke"):
+            smoke = npm_worker.prepare_smoke(
+                self, document, manifest, identity, environment=environment
+            )
+        if not download and (plan.npm_projects or smoke) and not bootstrap:
+            content, npm = self.build_npm_pins(
+                document["setup_operation_id"],
+                plan,
+                manifest["source_digest"],
+                sealed=True,
+                smoke=smoke,
+            )
+            packages = (*packages, *npm)
+            path = self.inputs / NPM_PINS
+            durable(path, content, 0o444)
+            environment["VIBERR_NPM_PINS"] = str(path)
         directory = self.scratch / "verified-packages"
         directory.mkdir(mode=0o700)
         cancel = PreparationCancellation(
             self.cancel, datetime.fromisoformat(manifest["deadline"]).timestamp()
         )
         missing, seeded = self.build_cache.seed(
-            directory, packages, cancel, download=download
+            directory, packages, cancel, download=download and not (bootstrap or smoke)
         )
         if download:
             self.build_missing = missing
@@ -1157,6 +1248,30 @@ class CompactWorkerRuntime(SlotRuntime):
             durable(path, canonical(document["plan"]), 0o444)
             environment["VIBERR_BUILD_PLAN"] = str(path)
         environment["VIBERR_BUILD_PACKAGES"] = str(directory)
+
+    def build_npm_pins(self, setup_id, plan, source_digest, *, sealed, smoke=None):
+        directory = (
+            self.path(setup_id) if sealed else self.scratch / "verified-packages"
+        )
+        try:
+            content, pins = read_npm_pins(directory / NPM_PINS)
+            if (
+                sealed
+                and digest(content)
+                != self.record(setup_id)["result"]["dynamic_build"]["npm_pins_digest"]
+            ):
+                raise BuildWaiting("The sealed npm archive inputs have changed.")
+            source = unpack((self.artifacts / source_digest).read_bytes())
+            spent = 0
+            if smoke:
+                project, lock, spent = smoke
+                source[project.lock] = (0o644, lock)
+                plan = replace(plan, npm_projects=(project,))
+            return content, npm_packages(plan, source, pins, spent=spent)
+        except (OSError, KeyError, Rejected):
+            raise BuildWaiting(
+                "The verified npm closure is missing or differs from the exact lock."
+            ) from None
 
     def observe_phase(self, operation_id, profile, record, result):
         if profile.argv != VALIDATION_ARGV or record.get("build_plan_version") != 2:
@@ -1191,6 +1306,10 @@ class CompactWorkerRuntime(SlotRuntime):
                     "Environment preparation proof differs from the protected operation."
                 )
             result["environment_preparation"] = report
+            if record.get("npm_bootstrap") and not reason:
+                result["npm_bootstrap"] = npm_worker.read_probe(
+                    self, record, context["npm_bootstrap"]
+                )
             return
         report = parse_report(
             report, source_digest=source_digest, plan_digest=plan_digest
@@ -1254,6 +1373,45 @@ class CompactWorkerRuntime(SlotRuntime):
                 record["manifest"]["deadline"]
             ).timestamp()
             cancel = PreparationCancellation(self.cancel, deadline)
+            npm_receipt = {}
+            if record.get("npm_bootstrap"):
+                result["npm_metadata_digest"] = npm_worker.finish_metadata(
+                    self, operation_id
+                )
+            if record.get("npm_project_count"):
+                context = self.context(record)
+                plan, _ = check_context(
+                    context,
+                    profile,
+                    record["execution_identity"]["binding_digest"],
+                )
+                smoke = (
+                    npm_worker.prepare_smoke(
+                        self, context, record["manifest"], record["execution_identity"]
+                    )
+                    if "npm_smoke" in context
+                    else None
+                )
+                content, packages = self.build_npm_pins(
+                    operation_id,
+                    plan,
+                    record["manifest"]["source_digest"],
+                    sealed=False,
+                    smoke=smoke,
+                )
+                for package in packages:
+                    key = cache_key(package)
+                    if key not in self.build_keys:
+                        self.build_missing[key] = package
+                        self.build_keys.add(key)
+                npm_bytes = sum(package.size for package in packages)
+                self.build_download_bytes += npm_bytes
+                durable(self.path(operation_id) / NPM_PINS, content)
+                npm_receipt = {
+                    "npm_pins_digest": digest(content),
+                    "npm_archives": len(packages),
+                    "npm_downloaded_bytes": npm_bytes,
+                }
             self.build_cache.stage(
                 self.scratch / "verified-packages",
                 self.build_missing,
@@ -1263,6 +1421,7 @@ class CompactWorkerRuntime(SlotRuntime):
             result["dynamic_build"] = {
                 "plan_digest": record["build_plan_digest"],
                 "downloaded_bytes": self.build_download_bytes,
+                **npm_receipt,
             }
 
     def complete_tool_resolution(self, record, result):
@@ -1378,6 +1537,8 @@ class CompactWorkerRuntime(SlotRuntime):
             result = super().purge(operation_id, run_id, resources)
             if "source" in resources:
                 self.build_output_store.discard(run_id, operation_id)
+                (self.path(operation_id) / NPM_PINS).unlink(missing_ok=True)
+                npm_worker.discard_metadata(self.path(operation_id))
             return result
 
     def finalize_phase(self, operation_id, record, result):
@@ -1402,6 +1563,8 @@ class CompactWorkerRuntime(SlotRuntime):
                 or (proof.get("state") == "prepared" and result.get("export_error"))
             ):
                 result.pop("environment_preparation", None)
+            if record.get("npm_bootstrap"):
+                npm_worker.discard_bootstrap(path, result, setup=False)
             return
         if (
             record.get("build_plan_version") == 2
@@ -1478,6 +1641,12 @@ class CompactWorkerRuntime(SlotRuntime):
                 result.pop("artifact", None)
                 (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
         finally:
+            if record.get("npm_bootstrap"):
+                npm_worker.discard_bootstrap(
+                    self.path(operation_id), result, setup=True
+                )
+            if evidence not in result:
+                (self.path(operation_id) / NPM_PINS).unlink(missing_ok=True)
             self.build_cache.discard()
             self.build_missing = {}
             self.build_keys = set()

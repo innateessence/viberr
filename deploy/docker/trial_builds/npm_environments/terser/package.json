@@ -1,0 +1,11 @@
+{
+  "name": "viberr-npm-cli-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "postinstall": "node install-proof.mjs"
+  },
+  "devDependencies": {
+    "terser": "5.39.0"
+  }
+}

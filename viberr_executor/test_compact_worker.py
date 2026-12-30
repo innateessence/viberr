@@ -214,6 +214,38 @@ class CompactWorkerTests(unittest.TestCase):
         )
         self.assertEqual(status["state"], "not-started")
 
+    def test_fixed_python_profiles_cannot_admit_or_stage_an_npm_lock(self):
+        parent = ValidationProfile.parse(self.runtime.validation_profile)
+        hostile_context = canonical({"prepared_npm_lock": {}})
+        hostile_digest = digest(hostile_context)
+        self.runtime.upload("context", hostile_context, hostile_digest)
+        for profile in (parent.setup_profile(), parent.executor_profiles()[0]):
+            with self.subTest(profile=profile.profile_id):
+                operation = str(uuid4())
+                manifest = {
+                    **self.manifest,
+                    "operation_id": operation,
+                    "profile_id": profile.profile_id,
+                    "profile_digest": profile.digest,
+                    "phase": profile.phase,
+                    "limits": profile.data()["limits"],
+                    "network_hosts": list(profile.network_hosts),
+                }
+                attempted = {**manifest, "context_digest": hostile_digest}
+                with self.assertRaisesRegex(Rejected, "editable builder session"):
+                    self.runtime.prepare(attempted)
+                self.assertNotIn("manifest", self.runtime.record(operation))
+                self.runtime.prepare(manifest)
+                saved = self.runtime.record(operation)
+                saved["manifest"] = attempted
+                self.runtime.save(saved)
+                with (
+                    patch("viberr_executor.npm_worker.builder_attachment") as attach,
+                    self.assertRaisesRegex(Rejected, "editable builder session"),
+                ):
+                    self.runtime.task_environment(operation, profile, {})
+                attach.assert_not_called()
+
     def test_connection_scope_cannot_move_to_a_new_boot(self):
         self.runtime.prepare(self.manifest)
         value = self.runtime.connection_binding(self.manifest["operation_id"])

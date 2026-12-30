@@ -29,6 +29,8 @@ from .automatic_evidence import (
 )
 from .build_downloads import STORAGE_ERRORS, PackageError, read_package
 from .build_plan import (
+    MAX_EXPANDED_BYTES,
+    MAX_PACKAGE_ENTRIES,
     NATIVE_EVIDENCE,
     NATIVE_HEIGHT,
     NATIVE_REPETITIONS,
@@ -145,22 +147,59 @@ def _cwd(validation: Path, cwd: str) -> Path:
     return validation / path
 
 
-def _seal_tools(validation: Path) -> None:
+def _seal_tools(validation: Path) -> tuple[int, int]:
     # The materializer has exited and no candidate code has run in this workspace.
     os.chown(validation, 0, 0)
     validation.chmod(0o711)
-    pending = [validation / "tools"]
+    return _seal_tree(validation / "tools")
+
+
+def _seal_tree(root: Path, *, npm: bool = False) -> tuple[int, int]:
+    pending = [root]
+    expanded = entries = 0
+    hardlinks: dict[tuple[int, int], list[Path]] = {}
     while pending:
         path = pending.pop()
-        mode = path.lstat().st_mode
+        info = path.lstat()
+        entries += 1
+        mode = info.st_mode
+        if npm and stat.S_ISREG(mode) and info.st_nlink > 1:
+            hardlinks.setdefault((info.st_dev, info.st_ino), []).append(path)
+            expanded += info.st_size
+            continue
         os.chown(path, 0, 0, follow_symlinks=False)
         if stat.S_ISLNK(mode):
+            if npm and not _safe_npm_link(path, root):
+                raise EvidenceError(
+                    "The installed npm dependency tree includes an unsafe link."
+                )
             continue
         if stat.S_ISDIR(mode):
             pending.extend(path.iterdir())
         elif not stat.S_ISREG(mode):
             raise EvidenceError("The locked tool tree includes an unsafe entry.")
+        else:
+            expanded += info.st_size
         path.chmod(0o555 if mode & 0o111 else 0o444)
+    for links in hardlinks.values():
+        path = links[0]
+        info = path.lstat()
+        if len(links) != info.st_nlink:
+            raise EvidenceError(
+                "An installed npm hard link escapes the dependency directory."
+            )
+        os.chown(path, 0, 0, follow_symlinks=False)
+        path.chmod(0o555 if info.st_mode & 0o111 else 0o444)
+    return expanded, entries
+
+
+def _safe_npm_link(path: Path, root: Path) -> bool:
+    if Path(os.readlink(path)).is_absolute():
+        return False
+    try:
+        return path.resolve(strict=True).is_relative_to(root)
+    except (OSError, RuntimeError):
+        return False
 
 
 def verify_junit_tool(
@@ -197,7 +236,19 @@ def _verify_source(validation: Path, source: bytes) -> None:
         ) from None
 
 
-def _require_clean_test_source(source: Path, paths: list[str]) -> None:
+def _require_clean_test_source(
+    source: Path, paths: list[str], installed: Mapping[str, tuple[int, int]]
+) -> None:
+    for name, expected in installed.items():
+        info = inspect_path(source, name)
+        if (
+            info is None
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) != 0o555
+            or expected != (info.st_dev, info.st_ino)
+        ):
+            raise EvidenceError("The verified npm dependency directory changed.")
     pending = [source]
     while pending:
         with os.scandir(pending.pop()) as entries:
@@ -205,6 +256,8 @@ def _require_clean_test_source(source: Path, paths: list[str]) -> None:
                 path = Path(entry.path)
                 name = path.relative_to(source).as_posix()
                 if entry.is_dir(follow_symlinks=False):
+                    if name in installed:
+                        continue
                     prefix = name + "/"
                     index = bisect_left(paths, prefix)
                     if index < len(paths) and paths[index].startswith(prefix):
@@ -241,11 +294,22 @@ def _run_check(
     environment: Mapping[str, str],
     file_limit: int,
     source_paths: list[str],
+    installed: Mapping[str, tuple[int, int]],
 ) -> None:
     require_absent(validation, check.evidence)
     cwd = _cwd(validation, check.cwd)
     if any(entry.kind == "junit" for entry in check.evidence):
-        _require_clean_test_source(validation / "source", source_paths)
+        source = validation / "source"
+        _require_clean_test_source(source, source_paths, installed)
+        if any(cwd.is_relative_to(source / path) for path in installed):
+            raise EvidenceError("JUnit requires an original project working directory.")
+        if installed and any(
+            "node_modules" in Path(argument.split("=", 1)[-1]).parts
+            for argument in check.argv[1:]
+        ):
+            raise EvidenceError(
+                "JUnit must select tests from the original source or the verified tools."
+            )
         verify_junit_tool(validation, check.argv[0])
         _verify_junit_entrypoint(validation, cwd, check)
     argv = check_argv(
@@ -300,6 +364,7 @@ def _run_checks(
     receipt: Path,
     *,
     scoped_tools: int = 0,
+    installed: Mapping[str, tuple[int, int]] | None = None,
 ) -> None:
     source_files = {
         name: digest(content) for name, (_, content) in unpack(source).items()
@@ -365,7 +430,9 @@ def _run_checks(
             if scoped_tools
             else image_environment
         )
-        _run_check(check, row, validation, environment, file_limit, paths)
+        _run_check(
+            check, row, validation, environment, file_limit, paths, installed or {}
+        )
         _verify_source(validation, source)
         for entry in check.evidence:
             output = inspect_output(validation, entry)
@@ -382,7 +449,7 @@ def _run_checks(
 
 def _materialize(
     plan: BuildPlan, validation: Path, environment: Mapping[str, str], file_limit: int
-) -> None:
+) -> dict[str, tuple[int, int]]:
     scratch = validation / "scratch"
     for part in (scratch, scratch / "home", scratch / "tmp"):
         part.mkdir(mode=0o700)
@@ -416,7 +483,69 @@ def _materialize(
         plan.packages[:tool_count],
         [check.argv for check in plan.checks],
     )
-    _seal_tools(validation)
+    expanded, entries = _seal_tools(validation)
+    installed = {}
+    if "VIBERR_NPM_PINS" in environment:
+        from .npm_bootstrap import smoke_configuration
+
+        materialize_environment["VIBERR_NPM_PINS"] = environment["VIBERR_NPM_PINS"]
+        projects = plan.npm_projects
+        smoke = smoke_configuration(environment)
+        if smoke:
+            project, lock, _ = smoke
+            root = _cwd(validation, project.root)
+            path = "source/" + project.lock
+            if inspect_path(validation, path) is not None:
+                raise EvidenceError(
+                    "The generated npm lock collides with the original source."
+                )
+            durable(root / "package-lock.json", lock, 0o444)
+            materialize_environment.update(
+                {
+                    key: value
+                    for key, value in environment.items()
+                    if key.startswith("VIBERR_NPM_SMOKE_")
+                }
+            )
+            projects = (project,)
+        for index, project in enumerate(projects):
+            source = validation / "source"
+            relative = (Path(project.root) / "node_modules").as_posix()
+            selected = "source/" + relative
+            if inspect_path(validation, selected) is not None:
+                raise EvidenceError(
+                    "An Automatic npm project requires a clean dependency directory."
+                )
+            settings = {
+                **materialize_environment,
+                "VIBERR_NPM_PROJECT": str(index),
+                "VIBERR_NPM_EXPANDED_LIMIT": str(MAX_EXPANDED_BYTES - expanded),
+                "VIBERR_NPM_ENTRY_LIMIT": str(MAX_PACKAGE_ENTRIES - entries),
+            }
+            status, error = _launch(
+                [*MATERIALIZE_ARGV[:-1], "npm-install"],
+                validation / "source",
+                settings,
+                file_limit,
+            )
+            if status or error is not None:
+                raise BuildWaiting(
+                    "The locked npm dependencies could not be installed offline."
+                )
+            info = inspect_path(validation, selected)
+            if info is None:
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                raise EvidenceError("The installed npm dependency directory is unsafe.")
+            current_bytes, current_entries = _seal_tree(source / relative, npm=True)
+            expanded += current_bytes
+            entries += current_entries
+            if expanded > MAX_EXPANDED_BYTES or entries > MAX_PACKAGE_ENTRIES:
+                raise BuildWaiting(
+                    "The combined npm and tool trees exceed the bounded workspace."
+                )
+            installed[relative] = (info.st_dev, info.st_ino)
+    return installed
 
 
 def _tool_launcher_path(launcher: str) -> str:
@@ -826,6 +955,62 @@ def _prepare(
     return PREPARATION_MAVEN_MISSING if missing else "", missing
 
 
+def _prepare_npm_bootstrap(
+    plan, validation, environment, file_limit, source, document, receipt
+):
+    from .build_plan import NpmProject
+    from .npm_bootstrap import BOOTSTRAP_REPORT, GENERATED_LOCK, resolved_bootstrap
+
+    try:
+        _verify_source(validation, source)
+        _materialize(plan, validation, environment, file_limit)
+        project = NpmProject(**document["npm_bootstrap"]["project"])
+        scratch = validation / "scratch"
+        selected = command_environment(
+            validation / "source", validation / "tools", scratch
+        )
+        selected.update(
+            {
+                key: environment[key]
+                for key in (
+                    "VIBERR_BUILD_PLAN",
+                    "VIBERR_BUILD_PACKAGES",
+                    "VIBERR_PREPARE_ENVIRONMENT",
+                    "VIBERR_NPM_METADATA",
+                    "VIBERR_NPM_MANIFEST",
+                    "VIBERR_NPM_NODE",
+                )
+            }
+        )
+        status, error = _launch(
+            [*MATERIALIZE_ARGV[:-1], "npm-resolve"],
+            validation / "source",
+            selected,
+            file_limit,
+        )
+        if status or error is not None:
+            raise BuildWaiting(
+                "npm did not generate a lock from the staged registry metadata."
+            )
+        report, lock = resolved_bootstrap(
+            project,
+            unpack(source)[project.manifest][1],
+            scratch / "npm-resolve",
+            Path(environment["VIBERR_NPM_METADATA"]),
+        )
+        _verify_source(validation, source)
+        if lock is not None:
+            durable(receipt.with_name(GENERATED_LOCK), lock)
+        durable(receipt.with_name(BOOTSTRAP_REPORT), canonical(report))
+    except (Rejected, PackageError) as exc:
+        return str(exc)[:256]
+    except OSError:
+        return (
+            "Required worker files or resources are unavailable during npm resolution."
+        )
+    return ""
+
+
 def run(
     environment: Mapping[str, str],
     file_limit: int,
@@ -871,14 +1056,23 @@ def run(
             raise BuildWaiting(
                 "The preparation source archive differs from its protected digest."
             )
-        reason, missing = _prepare(plan, validation, environment, file_limit, source)
+        document = json.loads(content)
+        if "npm_bootstrap" in document:
+            missing: list[dict[str, str]] = []
+            reason = _prepare_npm_bootstrap(
+                plan, validation, environment, file_limit, source, document, receipt
+            )
+        else:
+            reason, missing = _prepare(
+                plan, validation, environment, file_limit, source
+            )
         if reason:
             print(f"Environment preparation waiting. {reason}", flush=True)
         durable(
             receipt,
             canonical(
                 preparation_report(
-                    json.loads(content),
+                    document,
                     source_digest,
                     plan_digest,
                     reason=reason,
@@ -895,7 +1089,7 @@ def run(
             raise EvidenceError(
                 "The validation source archive does not match its protected digest."
             )
-        _materialize(plan, validation, environment, file_limit)
+        installed = _materialize(plan, validation, environment, file_limit)
         _run_checks(
             plan,
             report,
@@ -904,6 +1098,7 @@ def run(
             source,
             receipt,
             scoped_tools=int(environment.get("VIBERR_SCOPED_BUILD_TOOLS", "0")),
+            installed=installed,
         )
     except BuildWaiting as exc:
         _record_failure(report, "waiting", str(exc))

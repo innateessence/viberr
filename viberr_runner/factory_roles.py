@@ -137,6 +137,7 @@ def prompt(
     retained_replay=False,
     platform_verification=False,
     setup_correction=None,
+    prepared_npm_lock=None,
 ):
     expected = ROLE_OUTPUTS.get(
         role, REVIEW_OUTPUT if role.startswith("reviewer-") else None
@@ -286,6 +287,14 @@ def prompt(
         data["automatic_checks"] = automatic_prompt_view(
             automatic_baseline, include_tool_layout=role == "build"
         )
+    if prepared_npm_lock is not None:
+        from .automatic import npm_lock_input
+
+        data["prepared_npm_lock"] = npm_lock_input(prepared_npm_lock)
+        text.append(
+            "Copy the prepared npm lock from its read-only input into the indicated repository path. "
+            "Include it in the candidate with its original bytes."
+        )
     if role == "specification" and "intake" in (payload or {}):
         intake = payload["intake"]
         baseline = intake["document"]["payload"].get("automatic_checks")
@@ -358,11 +367,11 @@ def prompt(
                 "with an existing pinned closure. Never guess package URLs, sizes or digests. A source path ending in .lock.json "
                 "can hold a generic exact artifact lock with schema_version 1 and artifacts containing "
                 "the complete set of package pins that the offline build consumes. Keep other dependency "
-                "inputs separately resolved. For an npm v3 lock of exact direct registry dependencies, "
-                "include package.json and its package-lock.json or npm-shrinkwrap.json. The npm adapter "
-                "requires exactly the declared direct packages and blocks ranges, aliases, transitive "
-                "graphs, workspaces, bundled, optional and peer dependencies. "
-                "Give package_manifest a separate source path also listed in inputs. It contains "
+                "inputs separately resolved. For an npm project, request Node for its root and list "
+                "package.json and the ordinary npm v3 package-lock.json or npm-shrinkwrap.json. Use the "
+                "repository's npm scripts or node_modules/.bin launchers. If the manifest exists and "
+                "the lock is missing, list the anticipated package-lock.json for preparation. "
+                "For an existing scoped package_manifest, list its separate source path in inputs. It contains "
                 "schema_version 1, inputs with both paths and their exact SHA-256 digests, and packages "
                 "with precisely their locked npm artifact pins. The runner derives SHA-512 from the npm lock. "
                 "For Gradle, request gradle and corretto in the same project root. Honor the source wrapper and JDK selector. "

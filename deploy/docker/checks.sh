@@ -18,7 +18,7 @@ while (($#)); do
     *) break ;;
   esac
 done
-case "$mode" in full|unit|integration|boundary|candidate|operations|trial-builds|trial-rehearsal|trial-jvm) ;; *) echo 'Choose full, unit, integration, boundary, candidate, operations, trial-builds, trial-rehearsal, or trial-jvm.' >&2; exit 2 ;; esac
+case "$mode" in full|unit|integration|boundary|candidate|operations|trial-builds|trial-rehearsal|trial-jvm|trial-npm) ;; *) echo 'Choose full, unit, integration, boundary, candidate, operations, trial-builds, trial-rehearsal, trial-jvm, or trial-npm.' >&2; exit 2 ;; esac
 # CI runs the unit suite in its own required job on the same SHA.
 run_unit=false
 if [[ $mode == full || $mode == unit ]]; then run_unit=true; fi
@@ -165,6 +165,14 @@ run_trial_jvm() {
   copy_trial_fixture > "$output/trial-jvm-input.log" 2>&1
   compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds < "$fixture/jvm/worker_probe.py" > "$output/trial-jvm.json" 2> "$output/trial-jvm.log"
   observe_phase trial-jvm
+}
+run_trial_npm() {
+  local fixture=$scratch/source/deploy/docker/trial_builds
+  qualify_trial_worker
+  observe_phase trial-npm-boundary
+  copy_trial_fixture > "$output/trial-npm-input.log" 2>&1
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds < "$fixture/npm_environments/worker_probe.py" > "$output/trial-npm.json" 2> "$output/trial-npm.log"
+  observe_phase trial-npm
 }
 create_rehearsal_browser() {
   local phase=$1
@@ -366,6 +374,10 @@ observe_phase startup
 if [[ $mode == trial-jvm ]]; then
   stage='trial JVM (qualification-stages.log, trial-jvm-input.log, trial-jvm.log)'
   run_trial_jvm
+fi
+if [[ $mode == trial-npm ]]; then
+  stage='trial npm (qualification-stages.log, trial-npm-input.log, trial-npm.log)'
+  run_trial_npm
 fi
 if [[ $mode == trial-builds ]]; then
   stage='trial builds (qualification-stages.log, trial-builds-input.log, trial-builds.log)'

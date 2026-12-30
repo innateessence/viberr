@@ -212,6 +212,7 @@ assert importlib.util.find_spec('viberr_runner') is None
 assert 'viberr-cli' not in {item.metadata['Name'] for item in importlib.metadata.distributions()}
 for name in ('Worker.Dockerfile', 'compact_worker.py', 'slot_processes.py', 'slot_child.py', 'slot_probe.py', 'secret_material.py'):
     assert (root / name).is_file(), name
+assert (root / 'npm_resolve.cjs').is_file()
 for name in ('validation-requirements.txt', 'validation_black.toml', 'validation_ruff.toml', 'validation_mypy.ini'):
     assert (root / name).is_file(), name
 for name in ('tool_release.lock', 'tool_maven.lock'):

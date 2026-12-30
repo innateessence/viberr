@@ -34,7 +34,13 @@ from .gradle_environment import (
 
 DOWNLOAD_WAIT = 20
 VALIDATION_WAIT = 21
-PHASES = {"download": "setup", "validate": "validation", "materialize": "validation"}
+PHASES = {
+    "download": "setup",
+    "validate": "validation",
+    "materialize": "validation",
+    "npm-install": "validation",
+    "npm-resolve": "validation",
+}
 RUNTIME_LAYOUTS = {
     "node": (
         "node",
@@ -241,20 +247,49 @@ def run(mode: str, environment: Mapping[str, str]) -> int:
         ):
             raise BuildPlanError("Build validation requires an offline phase.")
         preparation = (
-            mode == "materialize"
+            mode in {"materialize", "npm-install", "npm-resolve"}
             and environment.get("VIBERR_PREPARE_ENVIRONMENT") == "1"
         )
         plan = _plan(Path(environment["VIBERR_BUILD_PLAN"]), preparation=preparation)
         packages = Path(environment["VIBERR_BUILD_PACKAGES"])
+        from .npm_bootstrap import smoke_configuration
+
+        smoke = smoke_configuration(environment)
         if mode == "download":
-            _verify_locks(plan, Path("/work"))
-            download_packages(plan, packages, environment.get("HTTPS_PROXY", ""))
+            source = Path("/work")
+            _verify_locks(plan, source)
+            proxy = environment.get("HTTPS_PROXY", "")
+            if environment.get("VIBERR_NPM_METADATA_FETCH"):
+                from .npm_bootstrap import METADATA, metadata_delta
+
+                metadata_delta(
+                    Path(environment["VIBERR_NPM_METADATA_FETCH"]),
+                    packages / METADATA,
+                    proxy,
+                )
+                return 0
+            if plan.npm_projects or smoke:
+                from .npm_setup import acquire_npm
+
+                # The compact image owns this alias. Project directories still pass
+                # the npm workspace's independent symlink and configuration checks.
+                actual_source = Path("/workspace/source")
+                if source.is_symlink():
+                    if source.readlink() != actual_source or actual_source.is_symlink():
+                        raise BuildPlanError(
+                            "npm setup requires the image-owned source root."
+                        )
+                    source = actual_source
+                acquire_npm(plan, source, packages, proxy, smoke=smoke)
+                if smoke:
+                    return 0
+            download_packages(plan, packages, proxy)
             print("Locked package bytes verified.", flush=True)
             return 0
 
         from .build_packages import materialize_packages
 
-        if (mode == "materialize") != (plan.version == 2):
+        if (mode != "validate") != (plan.version == 2):
             raise BuildPlanError(
                 "Automatic checks require their image-owned supervisor."
             )
@@ -262,6 +297,42 @@ def run(mode: str, environment: Mapping[str, str]) -> int:
         source = validation / "source"
         tools = validation / "tools"
         _verify_locks(plan, source)
+        if mode == "npm-resolve":
+            from .npm_bootstrap import resolve_bootstrap
+
+            resolve_bootstrap(
+                source / environment["VIBERR_NPM_MANIFEST"],
+                tools / environment["VIBERR_NPM_NODE"],
+                validation / "scratch/npm-resolve",
+                Path(environment["VIBERR_NPM_METADATA"]),
+            )
+            return 0
+        if mode == "npm-install":
+            from .npm_setup import read_npm_pins
+            from .npm_workspace import install_project, project_closure
+
+            project = (
+                smoke[0]
+                if smoke
+                else plan.npm_projects[int(environment["VIBERR_NPM_PROJECT"])]
+            )
+            _, pins = read_npm_pins(Path(environment["VIBERR_NPM_PINS"]))
+            closure = project_closure(source, project)
+            blobs = {
+                archive.url: packages / pins[archive.url][0]
+                for archive in closure.archives
+            }
+            install_project(
+                source / project.root,
+                tools / project.node,
+                validation / "scratch",
+                closure,
+                blobs,
+                run_hooks=True,
+                expanded_limit=int(environment["VIBERR_NPM_EXPANDED_LIMIT"]),
+                entry_limit=int(environment["VIBERR_NPM_ENTRY_LIMIT"]),
+            )
+            return 0
         materialize_packages(plan, packages, tools)
         if mode == "materialize":
             return 0
