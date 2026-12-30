@@ -8,8 +8,8 @@ and its selected accounts and models pass acceptance.
 - [Hardening work](#hardening-work) records the merged changes and their acceptance criteria.
 - [TokenTock trial roadmap](issue-triage-plan.md#merge-order) covers the MRs
   for issue triage, automatic builds, reviews, delivery and per-runner token budgets.
-- [Automatic development environments](automatic-environments-plan.md) breaks
-  repository-driven setup, safe reuse and mobile verification into parallel MRs.
+- [Automatic development environments](automatic-environments-plan.md)
+  covers agent-driven setup on one worker and verification on unfamiliar projects.
 - [GeminiCLI pilot](#geminicli-pilot) remains blocked on provider evidence.
 - [Release acceptance](#release-acceptance) separates Docker evidence from the
   live checks that still require authorization.
