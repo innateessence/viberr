@@ -420,7 +420,7 @@ def _probe_tools(
         if any(entry.kind == "junit" for entry in check.evidence):
             junit_path = junit_tool_path(executable)
             if not any(
-                junit_path.startswith(package.target + "/")
+                package.target == "." or junit_path.startswith(package.target + "/")
                 for package in approved_tools
             ):
                 raise BuildWaiting(PREPARATION_LAUNCHER_MISSING)

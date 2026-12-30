@@ -502,8 +502,11 @@ bash deploy/docker/checks.sh trial-builds --candidate /path/to/checkout --commit
 The first command uses the current worktree. The exact candidate form builds
 its images and reads its fixtures from the exported commit. The check output
 directory contains `source.json`, `qualification.json`, `trial-builds.json`
-and `trial-builds.log`. The build record measures time, downloaded package
-bytes, and sampled peaks for worker cgroup memory and workspace tmpfs usage
+and `trial-builds.log`. The separate `environment-intake.json` records
+ordinary Automatic intake, a bounded setup correction and independent checks
+for two releases of a public npm CLI on the same worker. The build record
+measures time, downloaded package bytes, and sampled peaks for worker cgroup
+memory and workspace tmpfs usage
 during each phase. Memory includes the worker process and its cgroup file
 cache. Resource peaks are samples taken about every 250 ms while the task
 is running, with a final sample before cleanup.

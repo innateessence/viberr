@@ -72,7 +72,12 @@ def context_binding(run, document):
 
 def generation_binding(run, document, previous):
     from .publication_services import latest_workspace, provider, provider_checked
-    from .native_services import all_intents, native_policy, workspace_fact
+    from .native_services import (
+        all_intents,
+        native_policy,
+        setup_corrections,
+        workspace_fact,
+    )
 
     generation = document.get("factory_generation")
     if generation is None:
@@ -100,9 +105,9 @@ def generation_binding(run, document, previous):
     candidate_binding(run, plan, workspace.payload)
     plan_binding(run, plan.document, previous)
     expected_attempt = workspace.payload["attempt"] + 1
-    if generation["attempt"] != expected_attempt or expected_attempt > repair_limit(
-        run.configuration_snapshot, native_policy(run).repair_limit
-    ):
+    if generation["attempt"] != expected_attempt or expected_attempt + len(
+        setup_corrections(run)
+    ) > repair_limit(run.configuration_snapshot, native_policy(run).repair_limit):
         raise RunConflict(
             "Factory base refresh consumes the consecutive shared repair allowance."
         )
@@ -488,6 +493,68 @@ def intake_plan_binding(run, document, ctx):
         )
 
 
+def bind_setup_correction(run, value, ctx, policy, session, prior_intakes):
+    from viberr_executor.contracts import Limits, Manifest
+    from viberr_executor.dynamic_build import profiles
+    from viberr_executor.tool_resolution import tool_resolution_profile
+    from viberr_runner.native_automatic import setup_failure_policy
+
+    from .native_services import deadline_and_limits, saved, setup_corrections
+
+    descriptor = value["data"]["factory"]
+    correction = descriptor["setup_correction"]
+    snapshot = run.configuration_snapshot
+    if (
+        not automatic_project(snapshot)
+        or any(key in snapshot for key in ("followup", "retained_fix"))
+        or ctx.document.get("factory_generation")
+        or value["attempt"] != 0
+        or repair_limit(snapshot, policy.repair_limit) < 1
+        or setup_corrections(run)
+        or len(prior_intakes) != 1
+        or run.factory_artifacts.filter(context=ctx, role="intake").exists()
+        or run.plan_reference
+    ):
+        raise RunConflict("Automatic intake has no available setup correction.")
+    original = prior_intakes[0]
+    session_before = original.payload["data"]["session"]
+    result = saved(run, correction["original_result_id"], "native_agent").payload
+    receipt = result["receipt"]
+    failed = correction["proof"]
+    manifest = failed["manifest"]
+    limits = Limits.parse(session.manifest["limits"])
+    failed_profile = (
+        tool_resolution_profile(session.image_digest, limits)
+        if correction["reason"] == "release_unavailable"
+        else profiles(session.image_digest, limits)[1]
+    )
+    Manifest.parse(manifest, failed_profile)
+    deadline_and_limits(
+        run, manifest, failed_profile.limits.__dict__, stage="validation"
+    )
+    if (
+        result["intent_id"] != str(original.operation_id)
+        or result["successful"] is not True
+        or receipt["export_digest"] != ctx.document["source_digest"]
+        or session.execution_identity != session_before["execution_identity"]
+        or failed["result"]["execution_identity"] != session.execution_identity
+        or failed["result"]["started_at"] < receipt["ended_at"]
+        or manifest["run_id"] != str(run.pk)
+        or manifest["source_digest"] != ctx.document["source_digest"]
+        or not set(manifest["network_hosts"]) <= set(policy.network_hosts)
+        or setup_failure_policy(correction) != ctx.document["policy_digest"]
+        or correction["operation_id"] == session.manifest["operation_id"]
+        or contract.timestamp(session.manifest["deadline"])
+        > min(
+            contract.timestamp(session_before["manifest"]["deadline"]),
+            contract.timestamp(correction["deadline"]),
+        )
+    ):
+        raise RunConflict(
+            "Automatic setup correction differs from the original completed intake."
+        )
+
+
 def dispatch_binding(run, value, ctx, policy):
     from .native_services import (
         all_intents,
@@ -550,17 +617,19 @@ def dispatch_binding(run, value, ctx, policy):
         raise RunConflict("Factory role authentication or network differs from policy.")
     review_stage = descriptor.get("review_stage")
     if review_stage is None:
-        for previous in all_intents(run):
-            frozen = previous.payload.get("data", {}).get("factory")
-            if (
-                previous.payload["context_id"] == str(ctx.pk)
-                and frozen
-                and frozen["role"] == role
-                and frozen["round"] == round
-            ):
-                raise RunConflict(
-                    "Reconcile the original factory role operation; do not replace it."
-                )
+        prior = [
+            previous
+            for previous in all_intents(run)
+            if previous.payload["context_id"] == str(ctx.pk)
+            and previous.payload["data"].get("factory", {}).get("role") == role
+            and previous.payload["data"]["factory"]["round"] == round
+        ]
+        if "setup_correction" in descriptor:
+            bind_setup_correction(run, value, ctx, policy, session, prior)
+        elif prior:
+            raise RunConflict(
+                "Reconcile the original factory role operation; do not replace it."
+            )
     expected_source = ctx.document["source_digest"]
     visual_inputs = None
     generation_attempt = ctx.document.get("factory_generation", {}).get("attempt", 0)

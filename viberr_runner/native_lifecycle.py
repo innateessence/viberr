@@ -27,6 +27,7 @@ from .client import (
 from .backends import BackendInterrupted
 from .budgets import BudgetExceeded
 from .delivery import DeliveryError, DeliveryReadUnavailable, SupervisorGit
+from .factory_contract import repairs_used
 from .factory_routing import factory_role_stage
 from .gates import WAIT_FOR_PROCESSING_CONTROLS, WAIT_FOR_SUBSCRIPTION_RESERVES
 from .native_contract import NativeContractError, canonical, identifier
@@ -400,7 +401,7 @@ class NativeLifecycle:
             stage=stage,
             wait_reason=reason,
             detail=detail[:2000],
-            repair_count=self.native["attempt"],
+            repair_count=repairs_used(self.native),
             validation_status=validation_status,
             session_id=session_id or self.native.get("agent", {}).get("session_id", ""),
             factory_role=factory_role,
@@ -925,16 +926,20 @@ class NativeLifecycle:
             frozen_operation_id = agent.get("request", {}).get("operation_id")
             session = agent.get("session") or {}
         elif phase == "factory":
-            setup = self.intake_tool_setup()
+            setup = self.intake_tool_setup(
+                None if idle else active_operation_id, dispatched_only=idle
+            )
             if setup and (
                 idle or active_operation_id == setup["manifest"]["operation_id"]
             ):
                 kind = setup["manifest"]["phase"]
                 frozen_operation_id = setup["manifest"]["operation_id"]
                 session = setup
-            else:
+            elif self.active_factory_operations():
                 frozen_operation_id, operation = self.active_factory_operation()
                 session = operation.get("session") or {}
+            else:
+                return None
         elif phase == "validation" and not (allow_exited or self.native.get("paused")):
             validation = self.native.get("validation", {}).get("session", {})
             if "automatic" not in validation:
@@ -997,18 +1002,30 @@ class NativeLifecycle:
             )
         return operation_id
 
-    def intake_tool_setup(self):
+    def intake_tool_setup(self, operation_id=None, *, dispatched_only=False):
         factory = self.native.get("factory", {})
         if self.native["phase"] != "factory" or factory.get("stage") != "intake":
             return None
-        setup = factory.get("roles", {}).get("intake", {}).get("tool_resolution", {})
-        for entry in (
-            setup.get("environment_preparation", {}),
-            setup.get("package_setup", {}),
-            setup,
-        ):
-            if entry.get("prepared"):
-                return entry
+        dispatched = (
+            self.resources.load(self.run_id).get("dispatched", {})
+            if dispatched_only
+            else None
+        )
+        roles = factory.get("roles", {})
+        for key in ("intake:setup-correction", "intake"):
+            setup = roles.get(key, {}).get("tool_resolution", {})
+            for entry in (
+                setup.get("environment_preparation", {}),
+                setup.get("package_setup", {}),
+                setup,
+            ):
+                if not entry.get("prepared"):
+                    continue
+                identity = entry["manifest"]["operation_id"]
+                if (operation_id is None or identity == operation_id) and (
+                    dispatched is None or identity in dispatched
+                ):
+                    return entry
         return None
 
     def supervising_prompt(self, stage):

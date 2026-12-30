@@ -7,7 +7,7 @@ import time
 from uuid import UUID
 
 from .budgets import ActiveBudget, BudgetExceeded
-from .factory_contract import repair_limit
+from .factory_contract import repair_limit, repairs_used
 from .native_contract import digest, receipt_summary
 from .recovery import ReconciliationRequired
 from .shared_dispatch import routed_fix
@@ -487,7 +487,7 @@ class FactoryRecovery:
         if self.budget.remaining("implementation") <= 0:
             raise BudgetExceeded("Factory aggregate agent budget is exhausted.")
         attempt = self.native.native["attempt"]
-        if attempt >= self.limit:
+        if repairs_used(self.native.native) >= self.limit:
             raise BudgetExceeded("Factory shared repair allowance is exhausted.")
         self.data["repairs"].append(
             {

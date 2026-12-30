@@ -1,6 +1,8 @@
 """Factory role sessions reuse the native claim, workspace and operation journal."""
 
 from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import json
 from uuid import uuid4
@@ -10,7 +12,6 @@ from .automatic import (
     append_native_visual_check,
     automatic_project,
     cache_binding,
-    committed_tool_pins,
     freeze_automatic_checks,
     load_baseline,
     proposed_tool_requests,
@@ -19,8 +20,10 @@ from .factory_contract import (
     FactoryContractError,
     artifact_document,
     coverage_receipt,
+    repairs_used,
     validate_payload,
     validate_review_report,
+    validate_setup_correction,
 )
 from .factory_references import (
     approved_urls,
@@ -133,6 +136,15 @@ class FactoryLifecycle:
                 )
         else:
             proposal = load_baseline(self.host.journal.directory, binding, source)
+            receipt = proposal.get("tool_resolution", {}) if proposal else {}
+            if receipt.get("schema_version") == 2:
+                from .native_automatic import matches_intake_tool_receipt
+
+                boot = context["factory"]["profiles"]["intake"]["qualification"][
+                    "worker_boot"
+                ]
+                if not matches_intake_tool_receipt(receipt, context, boot):
+                    proposal = None
         self.state["automatic_baseline"] = proposal
         self.state["automatic_binding"] = binding
         self.host.save()
@@ -154,6 +166,155 @@ class FactoryLifecycle:
                     raise AutomaticChecksError(str(exc), outcome="waiting") from None
                 raise NativeSessionError(str(exc)) from None
 
+    def setup_failure_status(self, failure, manifest, identity):
+        operation = failure["operation_id"]
+        resources = self.host.resources.load(self.host.run_id)
+        if resources["operations"].get(operation) != {
+            "kind": manifest["phase"],
+            "manifest": manifest,
+        } or operation not in resources.get("dispatched", {}):
+            raise ReconciliationRequired(
+                "Automatic setup correction lacks its original worker operation."
+            )
+        terminal = self.host.resources.verify_presence(
+            resources, operation, self.host.executor
+        )
+        observed = self.host.executor.status(operation)
+        if (
+            terminal["state"] != "exited"
+            or terminal.get("resources_terminated") is not True
+            or terminal.get("receipt_digest") != failure["receipt_digest"]
+            or observed.get("state") != "exited"
+            or observed.get("descendants_terminated") is not True
+            or observed.get("receipt_digest") != failure["receipt_digest"]
+            or observed.get("execution_identity") != identity
+        ):
+            raise ReconciliationRequired(
+                "Automatic setup correction lacks its terminal worker receipt."
+            )
+        return observed["result"]
+
+    def attest_setup_correction(self, correction):
+        failure = correction["failure"]
+        proof = failure["proof"]
+        expected = proof["result"]
+        if (
+            self.setup_failure_status(
+                failure, proof["manifest"], expected["execution_identity"]
+            )
+            != expected
+        ):
+            raise ReconciliationRequired(
+                "The original Automatic setup failure changed."
+            )
+
+    def prepare_automatic_intake(
+        self, data, source, intake, proposal, requests, capabilities, correction
+    ):
+        from viberr_executor.build_plan import junit_tool_path
+        from viberr_executor.tool_resolution import tool_resolution_context
+
+        from .automatic_setup import prepare_intake_tools
+        from .native_automatic import setup_failure_phase, setup_failure_policy
+
+        entry = data.setdefault("tool_resolution", {})
+        if correction is not None:
+            entry.setdefault("deadline", correction["failure"]["deadline"])
+        try:
+            return prepare_intake_tools(
+                self.host, entry, source, proposal, requests, capabilities
+            )
+        except AutomaticChecksError as exc:
+            failure = getattr(exc, "setup_failure", None)
+            if failure is None or correction is not None:
+                raise
+            recovery = self.recovery()
+            if (
+                self.host.followup
+                or "retained_fix" in self.host.snapshot
+                or self.host.native.get("plan")
+                or repairs_used(self.host.native) >= recovery.limit
+                or recovery.budget.remaining("implementation") <= 0
+                or self.host.run["run"].get("cancellation_requested_at")
+                or not self.host.local_checkpoint()
+            ):
+                raise
+            deadline = min(
+                datetime.fromisoformat(failure["deadline"]),
+                datetime.fromisoformat(data["request"]["deadline"]),
+            )
+            if deadline <= datetime.now(timezone.utc):
+                raise
+            operation = failure["operation_id"]
+            phase, profile = setup_failure_phase(failure["reason"])
+            original = (
+                entry if phase == "setup" else entry.get("environment_preparation", {})
+            )
+            manifest = original.get("manifest", {})
+            if (
+                manifest.get("operation_id") != operation
+                or manifest.get("source_digest") != source.digest
+                or manifest.get("profile_id") != profile
+                or manifest.get("phase") != phase
+            ):
+                raise ReconciliationRequired(
+                    "Automatic setup correction lacks its original worker operation."
+                ) from None
+            proof = {
+                "manifest": manifest,
+                "result": self.setup_failure_status(
+                    failure, manifest, original["execution_identity"]
+                ),
+            }
+            if phase == "setup":
+                proof["resolution_context"] = tool_resolution_context(
+                    requests,
+                    original["execution_identity"]["binding_digest"],
+                    junit_tools=sorted(
+                        {
+                            junit_tool_path(check["argv"][0])
+                            for check in proposal["checks"]
+                            if any(
+                                output["kind"] == "junit"
+                                for output in check["evidence"]
+                            )
+                        }
+                    ),
+                    proposal={
+                        "policy_digest": self.host.policy.digest,
+                        "proposal_digest": digest(proposal),
+                    },
+                )
+            else:
+                preparation = proof["result"]["environment_preparation"]["binding"]
+                if (
+                    preparation["proposal_digest"] != digest(proposal)
+                    or preparation["request_digest"] != digest(requests)
+                    or preparation["resolution_operation_id"]
+                    != entry["manifest"]["operation_id"]
+                ):
+                    raise ReconciliationRequired(
+                        "The failed launcher proof differs from original intake."
+                    ) from None
+            try:
+                binding = validate_setup_correction(
+                    {"original_result_id": data["result_id"], **failure, "proof": proof}
+                )
+            except FactoryContractError as invalid:
+                raise ReconciliationRequired(str(invalid)) from None
+            if setup_failure_policy(binding) != self.host.policy.digest:
+                raise ReconciliationRequired(
+                    "Automatic setup failure belongs to another policy."
+                ) from None
+            self.host.native["intake_setup_correction"] = {
+                "context_id": self.host.native["context"]["id"],
+                "failure": binding,
+                "deadline": deadline.isoformat(),
+                "intake": deepcopy(intake),
+            }
+            self.host.save()
+            return None
+
     def step(self):
         if self.state.get("schema_version") != 1:
             raise ReconciliationRequired(
@@ -163,7 +324,18 @@ class FactoryLifecycle:
         if stage == "intake":
             previous = self.state.get("previous_specification")
             payload = {"previous_specification": previous} if previous else None
-            artifact = self.run_role("intake", key="intake", payload=payload)
+            correction = self.host.native.get("intake_setup_correction")
+            if (
+                correction
+                and correction["context_id"] != self.host.native["context"]["id"]
+            ):
+                correction = None
+            artifact = self.run_role(
+                "intake",
+                key="intake:setup-correction" if correction else "intake",
+                payload=payload,
+                setup_correction=correction,
+            )
             if artifact is None:
                 return "running"
             result = artifact["document"]["payload"]
@@ -368,6 +540,7 @@ class FactoryLifecycle:
         next_stage=None,
         review_stage=None,
         before_dispatch=None,
+        setup_correction=None,
     ):
         from .native_conformance import FactoryNativeAdapter
         from .review_batches import REVIEW_COVERAGE_VERSION
@@ -383,7 +556,8 @@ class FactoryLifecycle:
         if review_stage is None:
             self.recovery()
         automatic = automatic_project(self.host.snapshot)
-        previous = self.state["artifacts"].get(key)
+        artifact_key = role if setup_correction is not None else key
+        previous = self.state["artifacts"].get(artifact_key)
         if previous is not None:
             context = self.host.native["context"]
             plan = (
@@ -429,6 +603,15 @@ class FactoryLifecycle:
             and not retained
             and not self.host.native["context"]["document"].get("factory_generation")
         )
+        if setup_correction is not None and (
+            not automatic
+            or automatic_baseline is not None
+            or retained
+            or self.host.followup
+        ):
+            raise ReconciliationRequired(
+                "Automatic setup correction requires the original unfrozen intake."
+            )
         bind_review_inputs = review_stage is not None or before_dispatch is not None
 
         def make_prompt():
@@ -448,6 +631,7 @@ class FactoryLifecycle:
                 references=references,
                 retained_replay=retained,
                 platform_verification=self.platform_verification,
+                setup_correction=setup_correction,
             )
 
         frozen_prompt = make_prompt() if bind_review_inputs else None
@@ -457,6 +641,8 @@ class FactoryLifecycle:
                 "agent_deadline",
                 self.host.stage_deadline("implementation_timeout_seconds"),
             )
+            if setup_correction is not None:
+                deadline = setup_correction["deadline"]
             data["request"] = {
                 "operation_id": str(uuid4()),
                 "deadline": deadline,
@@ -546,6 +732,8 @@ class FactoryLifecycle:
             )
         capabilities = self.host.executor.capabilities()
         self.require_role_registration(role, capabilities)
+        if setup_correction is not None:
+            self.attest_setup_correction(setup_correction)
         account = self.host.factory_role_account(role)
         underlying = self.host.registry.create(account["backend"], self.host.executor)
         adapter = FactoryNativeAdapter(underlying, role, capabilities)
@@ -564,6 +752,11 @@ class FactoryLifecycle:
                 },
                 **({"account": account} if routed_fix(self.host.snapshot) else {}),
                 **({"review_stage": review_stage} if review_stage is not None else {}),
+                **(
+                    {"setup_correction": setup_correction["failure"]}
+                    if setup_correction is not None
+                    else {}
+                ),
             },
         )
         self.host.save()
@@ -618,6 +811,11 @@ class FactoryLifecycle:
             "specification_id": request["specification_id"],
             "specification_digest": request["specification_digest"],
             **({"review_stage": review_stage} if review_stage is not None else {}),
+            **(
+                {"setup_correction": setup_correction["failure"]}
+                if setup_correction is not None
+                else {}
+            ),
         }
         intent = agent_intent(
             **self.host.context_binding(),
@@ -638,7 +836,11 @@ class FactoryLifecycle:
                 if not self.recovery().before_dispatch(
                     request["operation_id"],
                     start_issue_branch=role == "build" and not retained,
-                    verify_input=before_dispatch,
+                    verify_input=(
+                        partial(self.attest_setup_correction, setup_correction)
+                        if setup_correction is not None
+                        else before_dispatch
+                    ),
                 ):
                     return False
                 data["start_intent"] = True
@@ -671,9 +873,11 @@ class FactoryLifecycle:
         outcome = adapter.outcome(session, original)
         if outcome.get("successful") is not True:
             raise NativeSessionError("Factory role did not finish successfully.")
-        if self.host.snapshot.get(
-            "factory_review_coverage_version"
-        ) == REVIEW_COVERAGE_VERSION and any(
+        if (
+            setup_correction is not None
+            or self.host.snapshot.get("factory_review_coverage_version")
+            == REVIEW_COVERAGE_VERSION
+        ) and any(
             saved.get("acknowledged")
             and saved["kind"] == "native_agent"
             and saved["payload"]["session_id"] == outcome["session_id"]
@@ -744,6 +948,13 @@ class FactoryLifecycle:
             if previous and payload["verdict"] == "accept":
                 retain_criteria(previous["document"]["payload"], payload)
             if automatic:
+                requests = None
+                if setup_correction is not None:
+                    from .native_automatic import corrected_tool_requests
+
+                    requests = corrected_tool_requests(
+                        setup_correction["intake"], payload
+                    )
                 payload = dict(payload)
                 proposed = payload.pop("automatic_checks", None)
                 if (
@@ -772,22 +983,32 @@ class FactoryLifecycle:
                         baseline = append_native_visual_check(
                             automatic_baseline, proposed
                         )
-                    requests = proposed_tool_requests(baseline)
+                    if requests is None:
+                        requests = proposed_tool_requests(baseline)
                     if requests:
-                        from .automatic_setup import prepare_intake_tools
-
-                        baseline = prepare_intake_tools(
-                            self.host,
-                            data.setdefault("tool_resolution", {}),
+                        baseline = self.prepare_automatic_intake(
+                            data,
                             source,
+                            outcome["role_result"],
                             baseline,
                             requests,
                             capabilities,
+                            setup_correction,
                         )
                         if baseline is None:
                             return None
                     elif automatic_baseline is None:
-                        committed_tool_pins(baseline, source)
+                        from .automatic_setup import prepare_intake_pins
+
+                        baseline = prepare_intake_pins(
+                            self.host,
+                            data.setdefault("tool_resolution", {}),
+                            source,
+                            baseline,
+                            capabilities,
+                        )
+                        if baseline is None:
+                            return None
                     payload["automatic_checks"] = (
                         baseline
                         if self.host.followup or retained
@@ -839,7 +1060,7 @@ class FactoryLifecycle:
         if role == "build":
             return {"build_complete": True, "operation_id": request["operation_id"]}
         saved = self.save_artifact(
-            role, payload, key=key, execution=data["execution"], source=source
+            role, payload, key=artifact_key, execution=data["execution"], source=source
         )
         if next_stage is not None:
             self.state["stage"] = next_stage

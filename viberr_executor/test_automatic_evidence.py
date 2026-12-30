@@ -608,6 +608,7 @@ class AutomaticSubprocessTests(unittest.TestCase):
         extra_evidence=(),
         preparation=False,
         scoped_nodes=(),
+        tool_target="fixture",
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -654,7 +655,7 @@ class AutomaticSubprocessTests(unittest.TestCase):
                     "url": "https://nodejs.org/dist/fixture.tar",
                     "sha256": tool_digest,
                     "size": len(tool_package),
-                    "target": "fixture",
+                    "target": tool_target,
                     "format": "tar",
                     "strip_components": 0,
                 }
@@ -783,6 +784,17 @@ class AutomaticSubprocessTests(unittest.TestCase):
         self.assertEqual(status, 21)
         self.assertEqual(report["state"], "waiting")
         self.assertEqual(report["reason"], PREPARATION_LAUNCHER_MISSING)
+        self.assertEqual(task_pids(), [])
+
+    def test_preparation_verifies_a_sealed_launcher_from_a_root_target_archive(self):
+        status, report = self.execute(
+            "raise SystemExit(99)\n",
+            preparation=True,
+            tool_target=".",
+            argv=["${TOOLS}/test-runtime", "${TOOLS}/run_tests.py"],
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(report["state"], "prepared")
         self.assertEqual(task_pids(), [])
 
     def test_preparation_blocks_a_check_when_its_requested_cli_is_missing(self):

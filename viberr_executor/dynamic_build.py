@@ -22,23 +22,29 @@ WAITING_EXITS = {
     21: "The pinned build environment could not be materialized within the slot limits.",
 }
 PREPARATION_SCHEMA = 1
+PINNED_PREPARATION_SCHEMA = 1
 PREPARATION_LAUNCHER_MISSING = (
     "A required launcher is unavailable in the resolved Linux toolchain."
 )
 
 
 def preparation_binding(value):
-    if not isinstance(value, dict) or value.keys() != {
+    common = {"policy_digest", "proposal_digest"}
+    resolution = {
         "resolution_operation_id",
         "resolution_receipt_digest",
-        "policy_digest",
-        "proposal_digest",
         "request_digest",
-    }:
+    }
+    pinned = {"package_setup_receipt_digest"}
+    if not isinstance(value, dict) or value.keys() not in (
+        common | resolution,
+        common | pinned,
+    ):
         raise Rejected(
-            "Environment preparation requires the original resolution and proposal."
+            "Environment preparation requires the original setup and proposal."
         )
-    identifier(value["resolution_operation_id"])
+    if "resolution_operation_id" in value:
+        identifier(value["resolution_operation_id"])
     for key in value.keys() - {"resolution_operation_id"}:
         sha256(value[key])
     return value
@@ -85,15 +91,17 @@ def context_document(
     if setup_operation_id is not None:
         result["setup_operation_id"] = identifier(setup_operation_id)
     if environment_preparation is not None:
+        preparation = preparation_binding(environment_preparation)
+        pinned = "package_setup_receipt_digest" in preparation
         if (
             setup_operation_id is None
-            or native_binding is not None
+            or pinned != (native_binding is not None)
             or build_outputs is not None
             or not isinstance(plan, dict)
             or plan.get("schema_version") != 2
         ):
             raise Rejected("Environment preparation requires an offline check plan.")
-        result["environment_preparation"] = preparation_binding(environment_preparation)
+        result["environment_preparation"] = preparation
     if build_outputs is not None:
         try:
             selected = parse_build_outputs(build_outputs)

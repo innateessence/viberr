@@ -172,12 +172,14 @@ export_volume() { :; }
         archive_status=0,
         transfer_status=0,
         driver_status=0,
+        intake_status=0,
     ):
         function = self.section(
             "checks.sh", "qualify_trial_worker() {", "create_rehearsal_browser() {"
         )
         stub = """
 VIBERR_TOOLS_IMAGE=exported-tools
+VIBERR_ENVIRONMENT_INTAKE_SECOND_VERSION=3.19.3
 docker() {
   [[ $* == *'--network none --read-only --cap-drop ALL'* ]]
   [[ $* == *'--entrypoint tar exported-tools -C /app/deploy/docker/trial_builds -cf - .' ]]
@@ -190,12 +192,23 @@ compose() {
     tar -tf -
     return "$TRANSFER_STATUS"
   fi
-  if [[ $* == *'python -I - /tmp/trial-builds' ]]; then
+  if [[ $* == *'python -I - /tmp/trial-builds'* ]]; then
     [[ $* == *'--user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner'* ]]
-    cat >/dev/null
-    echo 'driver diagnostics' >&2
-    if ((DRIVER_STATUS == 0)); then echo '{"passed":true}'; fi
-    return "$DRIVER_STATUS"
+    case "$(cat)" in
+      'trusted acceptance input')
+        [[ $* == *'python -I - /tmp/trial-builds' ]]
+        echo 'driver diagnostics' >&2
+        if ((DRIVER_STATUS == 0)); then echo '{"passed":true}'; fi
+        return "$DRIVER_STATUS"
+        ;;
+      'trusted environment intake input')
+        [[ $* == *'python -I - /tmp/trial-builds 3.19.2 3.19.3' ]]
+        echo 'environment intake diagnostics' >&2
+        if ((INTAKE_STATUS == 0)); then echo '{"cases":6}'; fi
+        return "$INTAKE_STATUS"
+        ;;
+      *) return 98 ;;
+    esac
   fi
   printf '%s\n' "$*" >> "$output/trace"
 }
@@ -208,10 +221,14 @@ observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
             fixture = root / "source/deploy/docker/trial_builds"
             fixture.mkdir(parents=True)
             (fixture / "acceptance.py").write_text("trusted acceptance input")
+            (fixture / "environment_intake_runner.py").write_text(
+                "trusted environment intake input"
+            )
             result = self.run_shell(
                 f"scratch={shlex.quote(directory)}\noutput=$scratch\n"
                 f"QUALIFICATION_STATUS={qualification_status}\nARCHIVE_STATUS={archive_status}\n"
                 f"TRANSFER_STATUS={transfer_status}\nDRIVER_STATUS={driver_status}\n"
+                f"INTAKE_STATUS={intake_status}\n"
                 + stub
                 + function
                 + "\nrun_trial_builds\n"
@@ -239,13 +256,33 @@ observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
         self.assertEqual(result.returncode, 42, result.stderr)
         self.assertEqual(evidence["trial-builds.json"], "")
         self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
+        self.assertNotIn("environment-intake.json", evidence)
+        self.assertNotIn("\ntrial-builds\n", evidence["trace"])
+
+    def test_trial_builds_preserve_intake_driver_failure_and_the_first_report(self):
+        result, evidence = self.trial_builds(intake_status=45)
+        self.assertEqual(result.returncode, 45, result.stderr)
+        self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
+        self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
+        self.assertEqual(evidence["environment-intake.json"], "")
+        self.assertEqual(
+            evidence["environment-intake.log"], "environment intake diagnostics\n"
+        )
         self.assertNotIn("\ntrial-builds\n", evidence["trace"])
 
     def test_trial_builds_report_clean_json_and_the_exported_fixture_stream(self):
         result, evidence = self.trial_builds()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
+        self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
+        self.assertEqual(evidence["environment-intake.json"], '{"cases":6}\n')
+        self.assertEqual(
+            evidence["environment-intake.log"], "environment intake diagnostics\n"
+        )
         self.assertIn("./acceptance.py\n", evidence["trial-builds-input.log"])
+        self.assertIn(
+            "./environment_intake_runner.py\n", evidence["trial-builds-input.log"]
+        )
         self.assertIn("exec -T --user 10001:10001 runner sh -ec", evidence["trace"])
         self.assertIn("\ntrial-builds\n", evidence["trace"])
 

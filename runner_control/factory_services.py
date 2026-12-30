@@ -121,6 +121,48 @@ def bind_source(run, document, context):
     return workspace
 
 
+def bind_corrected_environment(receipt, correction):
+    proof = correction["proof"]
+    prior_operations = {correction["operation_id"]}
+    if correction["reason"] == "release_unavailable":
+        previous = proof["resolution_context"]["proposal"]
+    else:
+        previous = proof["result"]["environment_preparation"]["binding"]
+        prior_operations.add(previous["resolution_operation_id"])
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("schema_version") != 2
+        or receipt.get("operation_id") in prior_operations
+        or receipt.get("proposal_digest") == previous["proposal_digest"]
+    ):
+        raise RunConflict(
+            "Corrected Automatic intake requires a fresh verified environment for its source."
+        )
+
+
+def bind_fresh_intake_environment(run, context, intake, execution, correction=None):
+    from viberr_runner.native_automatic import matches_intake_tool_receipt
+
+    baseline = intake.get("automatic_checks")
+    receipt = baseline.get("tool_resolution") if isinstance(baseline, dict) else None
+    if correction is not None:
+        bind_corrected_environment(receipt, correction)
+    if (
+        isinstance(receipt, dict)
+        and receipt.get("schema_version") == 2
+        and not any(
+            key in run.configuration_snapshot for key in ("followup", "retained_fix")
+        )
+        and not context.document.get("factory_generation")
+        and not matches_intake_tool_receipt(
+            receipt, context.document, execution["execution_identity"]["worker_boot"]
+        )
+    ):
+        raise RunConflict(
+            "Fresh Automatic intake requires the verified tool receipt for its source, policy and worker."
+        )
+
+
 def bind_execution(run, document, context, workspace, stages=()):
     execution = document["execution"]
     intent = evidence(run, execution["intent_id"], "native_intent")
@@ -151,6 +193,26 @@ def bind_execution(run, document, context, workspace, stages=()):
         expected_descriptor["review_stage"] = stages[-1]["intent"]["data"]["factory"][
             "review_stage"
         ]
+    if document["role"] == "intake":
+        correction = run.evidence.filter(
+            kind="native_intent",
+            payload__context_id=str(context.pk),
+            payload__data__factory__setup_correction__isnull=False,
+        ).first()
+        if correction is not None:
+            if str(correction.operation_id) != execution["intent_id"]:
+                raise RunConflict("Automatic intake must use the corrected execution.")
+            expected_descriptor["setup_correction"] = correction.payload["data"][
+                "factory"
+            ]["setup_correction"]
+        if document["payload"]["verdict"] == "accept":
+            bind_fresh_intake_environment(
+                run,
+                context,
+                document["payload"],
+                execution,
+                expected_descriptor.get("setup_correction"),
+            )
     if descriptor != expected_descriptor:
         raise RunConflict("Factory artifact differs from its registered role dispatch.")
     session = intent["data"]["session"]

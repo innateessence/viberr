@@ -830,7 +830,11 @@ def intent_operations(value):
     validate_intent(value)
     data = value["data"]
     if value["kind"] == "agent":
-        return [data["session"]["manifest"]["operation_id"]]
+        operations = [data["session"]["manifest"]["operation_id"]]
+        correction = data.get("factory", {}).get("setup_correction")
+        if correction:
+            operations.append(correction["operation_id"])
+        return operations
     if value["kind"] == "validation":
         return [entry["manifest"]["operation_id"] for entry in data["operations"]]
     if value["kind"] == "dependency":

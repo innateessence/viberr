@@ -18,6 +18,7 @@ from .build_plan import (
 )
 from .contracts import Profile, Rejected, canonical, digest, sha256
 from .dynamic_build import (
+    PINNED_PREPARATION_SCHEMA,
     PREPARATION_SCHEMA,
     SETUP_PROFILE_ID,
     VALIDATION_PROFILE_ID,
@@ -139,6 +140,7 @@ def automatic_environment(profiles):
                 "catalog_digest": catalog_digest(),
                 "profiles": relevant,
                 "environment_preparation": PREPARATION_SCHEMA,
+                "pinned_preparation": PINNED_PREPARATION_SCHEMA,
                 "package_origins": PACKAGE_ORIGINS,
                 "package_bytes": MAX_PACKAGE_BYTES,
                 "download_bytes": MAX_DOWNLOAD_BYTES,

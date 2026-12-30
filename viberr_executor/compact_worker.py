@@ -379,6 +379,10 @@ class CompactWorkerRuntime(SlotRuntime):
         self, document, manifest, plan, plan_digest, identity
     ):
         binding = document["environment_preparation"]
+        if "package_setup_receipt_digest" in binding:
+            return self.require_pinned_preparation_setup(
+                document, manifest, plan_digest, identity
+            )
         resolution_id = binding["resolution_operation_id"]
         setup = self.successful_build_setup(resolution_id)
         if setup is None or (
@@ -441,6 +445,32 @@ class CompactWorkerRuntime(SlotRuntime):
             raise Rejected(
                 "Environment preparation requires verified setup for its additional packages."
             )
+        return count
+
+    def require_pinned_preparation_setup(
+        self, document, manifest, plan_digest, identity
+    ):
+        setup_id = document["setup_operation_id"]
+        setup = self.record(setup_id)
+        count = setup.get("scoped_tool_count")
+        binding = document["environment_preparation"]
+        if (
+            type(count) is not int
+            or count < 1
+            or setup.get("receipt_digest") != binding["package_setup_receipt_digest"]
+            or setup.get("manifest", {}).get("deadline") != manifest["deadline"]
+        ):
+            raise Conflict(
+                "Environment preparation requires the original sealed pinned package setup."
+            )
+        self.require_build_setup(
+            setup_id,
+            manifest,
+            plan_digest,
+            identity,
+            native_binding=document["native_binding"],
+            scoped_tool_count=count,
+        )
         return count
 
     def successful_build_setup(self, operation_id):
