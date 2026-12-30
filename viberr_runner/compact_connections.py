@@ -30,6 +30,10 @@ from viberr_executor.contracts import (
     sha256,
 )
 from viberr_executor.dynamic_build import SETUP_PROFILE_ID
+from viberr_executor.tool_resolution import (
+    TOOL_RESOLUTION_HOSTS,
+    TOOL_RESOLUTION_PROFILE_ID,
+)
 from viberr_executor.login_lease import LoginLease
 from viberr_executor.managed_login import (
     FILES,
@@ -104,12 +108,16 @@ def setup_hosts(binding):
     if (
         not isinstance(setup, dict)
         or set(setup) != {"profile_id", "hosts"}
-        or setup["profile_id"] != SETUP_PROFILE_ID
+        or setup["profile_id"] not in (SETUP_PROFILE_ID, TOOL_RESOLUTION_PROFILE_ID)
         or not isinstance(setup["hosts"], list)
-        or not all(
-            isinstance(host, str) and host in PACKAGE_HOSTS for host in setup["hosts"]
-        )
     ):
+        raise Rejected("Build setup egress differs from the registered profile.")
+    approved = (
+        TOOL_RESOLUTION_HOSTS
+        if setup["profile_id"] == TOOL_RESOLUTION_PROFILE_ID
+        else PACKAGE_HOSTS
+    )
+    if not all(isinstance(host, str) and host in approved for host in setup["hosts"]):
         raise Rejected("Build setup egress differs from the registered profile.")
     return set(setup["hosts"])
 
@@ -1426,7 +1434,8 @@ def main():
                 )
             except OSError:
                 pass
-        proxy.hosts, proxy.denied = set(PACKAGE_HOSTS).union(*HOSTS.values()), denied
+        proxy.hosts = set(PACKAGE_HOSTS).union(TOOL_RESOLUTION_HOSTS, *HOSTS.values())
+        proxy.denied = denied
         proxy.authorize = lambda token, host: manager.grant(token, host=host)
         relay = stack.enter_context(Relay(("0.0.0.0", 3130), RelayHandler))
         relay.select_connection = manager.relay

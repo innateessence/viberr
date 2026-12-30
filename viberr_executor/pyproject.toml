@@ -17,4 +17,4 @@ packages = ["viberr_executor"]
 package-dir = {viberr_executor = "."}
 
 [tool.setuptools.package-data]
-viberr_executor = ["Worker.Dockerfile", "validation-requirements.txt", "validation_*.toml", "validation_mypy.ini"]
+viberr_executor = ["Worker.Dockerfile", "tool_*.lock", "validation-requirements.txt", "validation_*.toml", "validation_mypy.ini"]

@@ -208,11 +208,16 @@ import viberr_executor, viberr_executor.client, viberr_executor.compact_worker
 root = pathlib.Path(viberr_executor.__file__).parent
 assert root.is_relative_to(sys.prefix)
 assert importlib.util.find_spec('viberr') is None
+assert importlib.util.find_spec('viberr_runner') is None
 assert 'viberr-cli' not in {item.metadata['Name'] for item in importlib.metadata.distributions()}
 for name in ('Worker.Dockerfile', 'compact_worker.py', 'slot_processes.py', 'slot_child.py', 'slot_probe.py', 'secret_material.py'):
     assert (root / name).is_file(), name
 for name in ('validation-requirements.txt', 'validation_black.toml', 'validation_ruff.toml', 'validation_mypy.ini'):
     assert (root / name).is_file(), name
+for name in ('tool_release.lock', 'tool_maven.lock'):
+    assert (root / name).is_file(), name
+from viberr_executor.tool_resolution import catalog_digest, reviewed_packages
+assert len(catalog_digest()) == 64 and reviewed_packages()
 from viberr_executor.validation_profile import CHECK_IDS, ValidationProfile
 profile = ValidationProfile('sha256:' + 'a' * 64, 'sha256:' + 'b' * 64, 'c' * 64)
 assert profile.data()['required_checks'] == list(CHECK_IDS)

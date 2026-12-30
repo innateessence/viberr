@@ -10,8 +10,10 @@ from .automatic import (
     append_native_visual_check,
     automatic_project,
     cache_binding,
+    committed_tool_pins,
     freeze_automatic_checks,
     load_baseline,
+    proposed_tool_requests,
 )
 from .factory_contract import (
     FactoryContractError,
@@ -733,9 +735,25 @@ class FactoryLifecycle:
                 raise NativeSessionError(
                     "Automatic checks questions require the Automatic profile."
                 )
+            validate_issue_intake(
+                self.host.native["context"],
+                payload,
+                intake_only=not self.host.factory_enabled,
+            )
+            previous = self.state.get("previous_specification")
+            if previous and payload["verdict"] == "accept":
+                retain_criteria(previous["document"]["payload"], payload)
             if automatic:
                 payload = dict(payload)
                 proposed = payload.pop("automatic_checks", None)
+                if (
+                    isinstance(proposed, dict)
+                    and "tool_resolution" in proposed
+                    and (automatic_baseline is None or proposed != automatic_baseline)
+                ):
+                    raise NativeSessionError(
+                        "Only the worker records tool resolution receipts."
+                    )
                 if payload["verdict"] == "accept":
                     if (
                         retained
@@ -754,19 +772,27 @@ class FactoryLifecycle:
                         baseline = append_native_visual_check(
                             automatic_baseline, proposed
                         )
+                    requests = proposed_tool_requests(baseline)
+                    if requests:
+                        from .automatic_setup import prepare_intake_tools
+
+                        baseline = prepare_intake_tools(
+                            self.host,
+                            data.setdefault("tool_resolution", {}),
+                            source,
+                            baseline,
+                            requests,
+                            capabilities,
+                        )
+                        if baseline is None:
+                            return None
+                    elif automatic_baseline is None:
+                        committed_tool_pins(baseline, source)
                     payload["automatic_checks"] = (
                         baseline
                         if self.host.followup or retained
                         else freeze_automatic_checks(baseline, source)
                     )
-            validate_issue_intake(
-                self.host.native["context"],
-                payload,
-                intake_only=not self.host.factory_enabled,
-            )
-            previous = self.state.get("previous_specification")
-            if previous and payload["verdict"] == "accept":
-                retain_criteria(previous["document"]["payload"], payload)
             payload = freeze_intake_references(self.host, data, payload, urls)
             if payload is None:
                 return None

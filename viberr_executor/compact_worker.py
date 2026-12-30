@@ -22,7 +22,7 @@ from .automatic_evidence import (
     require_plan_report,
     verify_native_png,
 )
-from .automatic_task import AUTOMATIC_EXITS
+from .automatic_task import AUTOMATIC_EXITS, verify_junit_tool
 from .build_cache import BuildCache, cache_key
 from .build_downloads import SETUP_WAIT_REASONS
 from .build_outputs import (
@@ -56,6 +56,7 @@ from .contracts import (
 from .control_token import read_control_token
 from .dependency_gateway import DependencyGateway
 from .dynamic_build import (
+    BUILD_WAITING_EXPORT_ERROR,
     SETUP_ARGV,
     SETUP_PROFILE_ID,
     VALIDATION_ARGV,
@@ -80,6 +81,18 @@ from .slot_http import SlotServer
 from .slot_network import configure
 from .slot_safety import ImageFacts
 from .slots import PreparationCancellation, SlotRuntime
+from .tool_resolution import (
+    TOOL_RESOLUTION_ARGV,
+    TOOL_RESOLUTION_PROFILE_ID,
+    TOOL_RESOLUTION_SCHEMA,
+    automatic_environment,
+    catalog_digest,
+    check_tool_resolution_context,
+    reviewed_packages,
+    tool_resolution_hosts,
+    validate_resolved_pins,
+)
+from .tool_resolution_task import RESOLVED_TOOLS, TOOL_WAIT_REASONS, read_resolved_pins
 from .validation_profile import (
     STDLIB_ARGV,
     STDLIB_PROFILE_ID,
@@ -91,6 +104,8 @@ from .worker import NATIVE_APP_UID, NATIVE_RENDER_UID
 
 MAX_BROWSER = 16 * 1024 * 1024
 TASK_UIDS = (1000, 10003, NATIVE_RENDER_UID, NATIVE_APP_UID)
+PACKAGE_SETUP_ARGV = {SETUP_ARGV, TOOL_RESOLUTION_ARGV}
+PACKAGE_SETUP_PROFILES = {SETUP_PROFILE_ID, TOOL_RESOLUTION_PROFILE_ID}
 
 
 class CompactWorkerRuntime(SlotRuntime):
@@ -205,6 +220,7 @@ class CompactWorkerRuntime(SlotRuntime):
             "factory_roles": roles,
             "factory_browser": browser,
             "validation_profile": self.validation_profile,
+            "automatic_environment": automatic_environment(self.profiles),
             "image_digest": profile.image,
             "qualification_digest": digest(canonical(report)) if qualified else "",
             "tool_provenance": boundary.get("local_database", {}),
@@ -294,6 +310,16 @@ class CompactWorkerRuntime(SlotRuntime):
             )
 
     def operation_metadata(self, manifest, profile):
+        if profile.argv == TOOL_RESOLUTION_ARGV:
+            document = check_tool_resolution_context(
+                self.context({"manifest": manifest.data()}),
+                self.execution_identity()["binding_digest"],
+            )
+            unpack((self.artifacts / manifest.source_digest).read_bytes())
+            return {
+                "build_hosts": tool_resolution_hosts(document["requests"]),
+                "tool_catalog_digest": catalog_digest(),
+            }
         if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
             return super().operation_metadata(manifest, profile)
         document = self.context({"manifest": manifest.data()})
@@ -338,10 +364,20 @@ class CompactWorkerRuntime(SlotRuntime):
         identity = setup.get("execution_identity", {})
         receipt = setup.get("receipt_digest", "")
         plan_digest = setup.get("build_plan_digest", "")
+        resolution = original.get("profile_id") == TOOL_RESOLUTION_PROFILE_ID
+        if resolution:
+            catalog = setup.get("tool_catalog_digest", "")
+            verified = bool(re.fullmatch(r"[a-f0-9]{64}", catalog)) and (
+                result.get("tool_resolution", {}).get("catalog_digest") == catalog
+            )
+        else:
+            verified = bool(re.fullmatch(r"[a-f0-9]{64}", plan_digest)) and (
+                result.get("dynamic_build", {}).get("plan_digest") == plan_digest
+            )
         if (
             setup["state"] != "exited"
             or setup.get("descendants_terminated") is not True
-            or original.get("profile_id") != SETUP_PROFILE_ID
+            or original.get("profile_id") not in PACKAGE_SETUP_PROFILES
             or original.get("phase") != "setup"
             or original.get("operation_id") != operation_id
             or result.get("operation_id") != operation_id
@@ -354,8 +390,7 @@ class CompactWorkerRuntime(SlotRuntime):
             or result.get("timed_out") is not False
             or result.get("canceled") is not False
             or result.get("export_error")
-            or not re.fullmatch(r"[a-f0-9]{64}", plan_digest)
-            or result.get("dynamic_build", {}).get("plan_digest") != plan_digest
+            or not verified
             or not re.fullmatch(r"[a-f0-9]{64}", receipt)
         ):
             return None
@@ -451,7 +486,7 @@ class CompactWorkerRuntime(SlotRuntime):
         identity = self.execution_identity()
         if profile is None or record.get("execution_identity") != identity:
             raise Conflict("Connection profile or boundary changed.")
-        build_setup = profile.argv == SETUP_ARGV
+        build_setup = profile.argv in PACKAGE_SETUP_ARGV
         context = {} if build_setup else self.context(record)
         binding = {
             "scope": {
@@ -531,13 +566,13 @@ class CompactWorkerRuntime(SlotRuntime):
             configure([], blocked_ports="8791,8792,9001", task_uids=TASK_UIDS)
             return []
         if self.connections is None:
-            if profile.argv == SETUP_ARGV:
+            if profile.argv in PACKAGE_SETUP_ARGV:
                 raise BuildWaiting("Runner package mediation is unavailable.")
             raise Rejected("Runner connection mediation is not configured.")
         try:
             destinations = self.activate_network(self.pending_operation, profile)
         except Rejected:
-            if profile.argv == SETUP_ARGV:
+            if profile.argv in PACKAGE_SETUP_ARGV:
                 raise BuildWaiting(
                     "The runner could not activate the build package grant."
                 ) from None
@@ -687,7 +722,7 @@ class CompactWorkerRuntime(SlotRuntime):
             environment = self.connections.environment(
                 operation_id, profile, environment
             )
-        if profile.argv in {SETUP_ARGV, VALIDATION_ARGV}:
+        if profile.argv in PACKAGE_SETUP_ARGV | {VALIDATION_ARGV}:
             self.prepare_build_environment(operation_id, profile, environment)
         if "native_capture" in document:
             self.native_review_inputs(record, document["native_capture"])
@@ -723,10 +758,28 @@ class CompactWorkerRuntime(SlotRuntime):
         manifest = record["manifest"]
         document = self.context(record)
         identity = self.execution_identity()
-        plan, plan_digest = check_context(document, profile, identity["binding_digest"])
-        if plan_digest != record["build_plan_digest"]:
-            raise Rejected("The prepared build plan changed before launch.")
-        download = profile.argv == SETUP_ARGV
+        resolve_tools = profile.argv == TOOL_RESOLUTION_ARGV
+        download = profile.argv in PACKAGE_SETUP_ARGV
+        if resolve_tools:
+            document = check_tool_resolution_context(
+                document, identity["binding_digest"]
+            )
+            if record.get("tool_catalog_digest") != catalog_digest():
+                raise Rejected("The tool catalog changed before setup.")
+            packages = tuple(
+                package
+                for row in document["requests"]
+                for package in reviewed_packages().get(
+                    (row["name"], row["version"]), ()
+                )
+            )
+        else:
+            plan, plan_digest = check_context(
+                document, profile, identity["binding_digest"]
+            )
+            if plan_digest != record["build_plan_digest"]:
+                raise Rejected("The prepared build plan changed before launch.")
+            packages = plan.packages
         if not download:
             self.require_build_setup(
                 document["setup_operation_id"],
@@ -741,11 +794,11 @@ class CompactWorkerRuntime(SlotRuntime):
             self.cancel, datetime.fromisoformat(manifest["deadline"]).timestamp()
         )
         missing, seeded = self.build_cache.seed(
-            directory, plan.packages, cancel, download=download
+            directory, packages, cancel, download=download
         )
         if download:
             self.build_missing = missing
-            self.build_keys = {cache_key(package) for package in plan.packages}
+            self.build_keys = {cache_key(package) for package in packages}
             unique_misses = {
                 package.sha256: package.size for package in missing.values()
             }
@@ -755,11 +808,11 @@ class CompactWorkerRuntime(SlotRuntime):
             os.chown(directory, 1000, 1000)
         else:
             directory.chmod(0o555)
-        path = self.inputs / "build-plan.json"
-        durable(path, canonical(document["plan"]), 0o444)
-        environment.update(
-            VIBERR_BUILD_PLAN=str(path), VIBERR_BUILD_PACKAGES=str(directory)
-        )
+        if not resolve_tools:
+            path = self.inputs / "build-plan.json"
+            durable(path, canonical(document["plan"]), 0o444)
+            environment["VIBERR_BUILD_PLAN"] = str(path)
+        environment["VIBERR_BUILD_PACKAGES"] = str(directory)
 
     def observe_phase(self, operation_id, profile, record, result):
         if profile.argv != VALIDATION_ARGV or record.get("build_plan_version") != 2:
@@ -797,6 +850,9 @@ class CompactWorkerRuntime(SlotRuntime):
         result["automatic_checks"] = report
 
     def complete_phase(self, operation_id, profile, record, result):
+        if profile.argv == TOOL_RESOLUTION_ARGV:
+            self.complete_tool_resolution(record, result)
+            return
         if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
             return
         if (
@@ -835,6 +891,50 @@ class CompactWorkerRuntime(SlotRuntime):
                 "plan_digest": record["build_plan_digest"],
                 "downloaded_bytes": self.build_download_bytes,
             }
+
+    def complete_tool_resolution(self, record, result):
+        exit_code = result["exit_code"]
+        if exit_code != 0:
+            raise BuildWaiting(
+                TOOL_WAIT_REASONS.get(exit_code)
+                or SETUP_WAIT_REASONS.get(exit_code)
+                or "Tool resolution did not complete."
+            )
+        document = check_tool_resolution_context(
+            self.context(record), record["execution_identity"]["binding_digest"]
+        )
+        directory = self.scratch / "verified-packages"
+        pins = read_resolved_pins(directory)
+        packages = validate_resolved_pins(pins, document["requests"])
+        for path in document["junit_tools"]:
+            verify_junit_tool(
+                directory / RESOLVED_TOOLS, "${TOOLS}/" + path, sealed=False
+            )
+        known_digests = {
+            package.sha256
+            for package in packages
+            if cache_key(package) in self.build_keys
+        }
+        additional_downloads = {}
+        for package in packages:
+            key = cache_key(package)
+            if key not in self.build_keys:
+                self.build_missing[key] = package
+                if package.sha256 not in known_digests:
+                    additional_downloads[package.sha256] = package.size
+                self.build_keys.add(key)
+        deadline = datetime.fromisoformat(record["manifest"]["deadline"]).timestamp()
+        cancel = PreparationCancellation(self.cancel, deadline)
+        self.build_cache.stage(directory, self.build_missing, self.build_keys, cancel)
+        result["tool_resolution"] = {
+            "schema_version": TOOL_RESOLUTION_SCHEMA,
+            "requests": document["requests"],
+            "packages": pins,
+            "junit_tools": document["junit_tools"],
+            "catalog_digest": catalog_digest(),
+            "downloaded_bytes": self.build_download_bytes
+            + sum(additional_downloads.values()),
+        }
 
     def stage_build_outputs(self, operation_id, profile, record, report):
         context = self.context(record)
@@ -928,10 +1028,16 @@ class CompactWorkerRuntime(SlotRuntime):
             result.pop("artifact", None)
             (path / "source.tar").unlink(missing_ok=True)
             return
-        if record["manifest"]["profile_id"] != SETUP_PROFILE_ID:
+        profile_id = record["manifest"]["profile_id"]
+        if profile_id not in PACKAGE_SETUP_PROFILES:
             return
+        evidence = (
+            "tool_resolution"
+            if profile_id == TOOL_RESOLUTION_PROFILE_ID
+            else "dynamic_build"
+        )
         try:
-            if "dynamic_build" in result:
+            if evidence in result:
                 deadline = datetime.fromisoformat(
                     record["manifest"]["deadline"]
                 ).timestamp()
@@ -950,10 +1056,8 @@ class CompactWorkerRuntime(SlotRuntime):
                         result["wait_reason"] = (
                             "The worker could not publish its verified build cache."
                         )
-                        result["export_error"] = (
-                            "The verified build environment is unavailable."
-                        )
-                result.pop("dynamic_build")
+                        result["export_error"] = BUILD_WAITING_EXPORT_ERROR
+                result.pop(evidence)
                 result.pop("artifact", None)
                 (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
         finally:

@@ -45,6 +45,13 @@ if SDK_AVAILABLE:
     from viberr_executor.client import ExecutorUnavailable
     from viberr_executor.compact_profiles import profiles as worker_profiles
     from viberr_executor.compact_role_qualification import role_entry
+    from viberr_executor.tool_resolution import (
+        TOOL_RESOLUTION_PROFILE_ID,
+        catalog_digest,
+        package_pin,
+        reviewed_packages,
+        tool_resolution_profile,
+    )
     from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
 
 
@@ -304,6 +311,9 @@ class AutomaticRoleExecutor(RoleExecutor):
     add_workflow = False
     skipped_tests = 0
 
+    def capabilities(self):
+        return {**super().capabilities(), "image_digest": self.agent.image}
+
     def start(self, identity):
         if self.states[identity]["state"] != "not-started":
             return self.status(identity)
@@ -332,7 +342,24 @@ class AutomaticRoleExecutor(RoleExecutor):
             self.states[identity]["result"]["artifact"] = result_manifest(
                 source, output
             )
-        if manifest["phase"] in {"setup", "validation"}:
+        if profile == TOOL_RESOLUTION_PROFILE_ID:
+            context = json.loads(self.artifacts[manifest["context_digest"]])
+            observed = self.states[identity]
+            result = observed["result"]
+            result["tool_resolution"] = {
+                "schema_version": 1,
+                "requests": context["requests"],
+                "packages": [
+                    package_pin(pin) for pin in reviewed_packages()["node", "22.14.0"]
+                ],
+                "downloaded_bytes": 0,
+                "catalog_digest": catalog_digest(),
+                "junit_tools": context["junit_tools"],
+            }
+            observed["receipt_digest"] = digest(
+                {"manifest": manifest, "result": result, "boot": self.boot}
+            )
+        elif manifest["phase"] in {"setup", "validation"}:
             self.automatic_receipt(identity, manifest)
         return self.status(identity)
 
@@ -379,7 +406,10 @@ class AutomaticRoleExecutor(RoleExecutor):
                     "plan_digest": plan,
                     "source_digest": manifest["source_digest"],
                     "state": state,
-                    "tools": [],
+                    "tools": [
+                        {key: pin[key] for key in ("name", "version", "sha256")}
+                        for pin in context["plan"]["packages"]
+                    ],
                     "checks": [
                         {**check, "state": state, "exit_code": code} for check in checks
                     ],
@@ -464,14 +494,16 @@ class FactorySpecSessionTests(unittest.TestCase):
         snapshot = self.state["run"]["run"]["configuration_snapshot"]
         recipe = self.profile.for_recipe(AUTOMATIC_PROFILE_ID)
         profiles = recipe.executor_profiles()
+        resolver = tool_resolution_profile(recipe.image, profiles[0].limits)
         snapshot["execution_policy"].update(
             validation_profile=recipe.profile_id,
             network_hosts=sorted(
                 set(snapshot["execution_policy"]["network_hosts"])
                 | set(profiles[0].network_hosts)
+                | set(resolver.network_hosts)
             ),
         )
-        self.executor.profiles.extend(profiles)
+        self.executor.profiles.extend((*profiles, resolver))
 
     def platform_issue(self, *, automatic=False):
         if automatic:
@@ -1819,30 +1851,46 @@ class FactorySpecSessionTests(unittest.TestCase):
         )
 
     def test_automatic_checks_are_frozen_before_either_builder_dispatches(self):
+        self.executor = AutomaticRoleExecutor(self.profile)
         self.automatic_issue(factory=True)
         self.executor.results["intake"]["automatic_checks"] = proposed_checks()
+        self.executor.results["intake"]["automatic_checks"]["tool_requests"] = [
+            {"name": "node", "version": "22.14.0"}
+        ]
         self.executor.results["build"] = {"summary": "Improved answer", "criteria": {}}
         self.advance(
             lambda: self.state["native"].get("factory", {}).get("stage") == "build"
         )
         self.assertEqual(
-            self.started_profiles(), ["factory-intake", "factory-specification"]
+            self.started_profiles(),
+            ["factory-intake", TOOL_RESOLUTION_PROFILE_ID, "factory-specification"],
         )
         self.assertEqual(self.task_branch(), "")
         frozen = self.queue.factory_artifacts[0]["document"]["payload"][
             "automatic_checks"
         ]
         self.assertEqual(frozen["inputs"][0]["sha256"], hashlib.sha256(b"").hexdigest())
-        self.advance(lambda: len(self.executor.started) == 3)
+        self.advance(lambda: len(self.executor.started) == 4)
         build = self.state["native"]["factory"]["roles"]["build:1"]["request"]["prompt"]
         self.assertIn(frozen["inputs"][0]["sha256"], build)
         self.assertEqual(self.task_branch(), self.workspace.branch_name)
+
+    def test_automatic_missing_tools_wait_before_any_builder(self):
+        self.automatic_issue(factory=True)
+        self.executor.results["intake"]["automatic_checks"] = proposed_checks()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles(), ["factory-intake"])
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "needs_input")
+        self.assertIn("required JUnit tests", self.queue.finishes[-1]["error_summary"])
+        self.assertEqual(self.queue.factory_artifacts, [])
+        self.assertEqual(self.task_branch(), "")
 
     def prepare_automatic_first_build(self, *, factory):
         self.executor = AutomaticRoleExecutor(self.profile)
         self.automatic_issue(factory=factory)
         proposal = proposed_checks()
         proposal["inputs"] = [{"path": "build.plan", "sha256": "", "dependency": False}]
+        proposal["tool_requests"] = [{"name": "node", "version": "22.14.0"}]
         proposal["checks"] = proposal["checks"][:1]
         proposal["checks"][0]["argv"] = ["${TOOLS}/bin/test-runner"]
         self.executor.results["intake"]["automatic_checks"] = proposal
@@ -1850,6 +1898,23 @@ class FactorySpecSessionTests(unittest.TestCase):
             "summary": "Add the first working build.",
             "criteria": [entry["id"] for entry in CRITERIA],
         }
+
+    def test_running_intake_tool_resolution_can_refresh_source_after_restart(self):
+        self.prepare_automatic_first_build(factory=True)
+        self.advance(lambda: TOOL_RESOLUTION_PROFILE_ID in self.started_profiles())
+        operation = self.executor.started[-1]
+        native_fixture.NativeLifecycleTests.occupied_worker(self, operation)
+        self.state["native"]["source_checked_at"] = 0
+        self.journal.save(self.state)
+        self.state = self.journal.load()
+
+        self.assertEqual(self.step(), "running")
+        self.assertEqual(
+            self.started_profiles(), ["factory-intake", TOOL_RESOLUTION_PROFILE_ID]
+        )
+        self.assertGreater(self.state["native"]["source_checked_at"], 0)
+        self.assertEqual(self.task_branch(), "")
+        self.assertEqual(self.queue.factory_artifacts, [])
 
     def test_running_automatic_setup_can_refresh_source_after_restart(self):
         self.prepare_automatic_first_build(factory=True)

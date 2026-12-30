@@ -408,9 +408,23 @@ Run offline locked installation during verification to check the package manager
 resolution.
 
 For plan-only bases, intake can anticipate the first candidate's input paths and
-checks. Artifact sizes and digests still need verified source or publisher metadata.
-The disposable Android and watch fixture supplies known metadata for the Maven and
-npm artifacts. Unavailable pins block setup or appear as missing tools in History.
+checks and issue `tool_requests` with tool IDs and exact releases. The qualified
+worker prepares them in a credential-free setup slot. The resolver uses reviewed
+release metadata or verifies Go and Node distributions against their approved
+publishers. It downloads through a scoped package grant and materializes verified
+archives to check the required native JUnit executables. The runner requires a
+sealed receipt on the pinned worker boot before accepting intake and opening the
+implementation branch. Intake can also use exact tool pins in a committed artifact
+lock.
+
+The reviewed Android bundle covers Gradle 7.0.2, Android API 23, signing tools
+and a fixed Maven closure. Request its compatible Corretto release separately.
+Use a Node release for a JavaScript companion. Other Android SDK and plugin
+versions require approved package metadata and a supported offline layout.
+Unsupported releases, absent launchers and publisher failures put the attempt
+in **Waiting** before editing. Candidate dependency changes still need supported
+exact locks. The credential-free worker reuses verified tool bytes in the
+builder checkpoint and fresh independent checks.
 
 Use `viberr_runner.dynamic_build.DynamicBuild` with the existing executor
 client. Supply the exact worker source archive and a unique operation ID for
@@ -472,9 +486,13 @@ build could not start at 128 descriptors and AAPT2 could not start at 256.
 At 384 the fixture completed the standalone signed build. The 512 ceiling leaves
 headroom for the remaining offline tools. Other fixed recipes still use 128.
 
-Run the Android and JavaScript fixture and the independent Go fixture in a
-fresh check project. The acceptance driver uses the qualified worker and only
-these supplied plans.
+Run the Automatic Android and Node bootstrap and the supplied Android and Go
+plans in a fresh check project. The Automatic case starts from a commit with
+only `PLAN.md`. Controlled Sol replies exercise the ordinary intake and builder
+lifecycle. The qualified worker resolves tool releases before editing and runs
+the frozen checks offline against the same committed candidate in the builder
+and independent phases. This check covers compilation, tests, lint and debug
+APK packaging. See the [trial fixtures](../deploy/docker/trial_builds/README.md).
 
 ```sh
 bash deploy/docker/checks.sh trial-builds

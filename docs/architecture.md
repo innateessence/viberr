@@ -95,13 +95,17 @@ receipt for the same run, source and plan on the current worker boot. It stages
 verified cache bytes afresh and builds offline in the disposable candidate
 copy. See [Supplied build plans](docker-operations.md#supplied-build-plans).
 
-Projects can select **Automatic** validation. The existing read-only intake
-inspects the pinned source and proposes project checks, tool versions, pinned
-packages, input paths, and expected command evidence. The runner computes input
-hashes and saves the baseline with the intake result before the implementation
-branch can be edited. Task scope and acceptance criteria stay in the separate
-intake fields. A documented first build can identify required files that the
-candidate will add. An accepted baseline remains fixed through candidate repairs.
+Projects can select **Automatic** validation. Read-only intake inspects the
+pinned source and proposes project checks, exact tool releases, input paths,
+and expected command evidence. A documented first build can identify required
+files that the candidate will add. The runner prepares requested tools in a
+credential-free worker slot before accepting intake. The image-owned resolver
+selects approved publisher paths, verifies package bytes and checks that the
+required JUnit launchers exist. The runner binds the receipt to the pinned
+source and worker boot, hashes input files and freezes the exact package pins
+and checks before opening the implementation branch. Task scope and acceptance
+criteria stay in separate intake fields. The baseline remains fixed through
+candidate repairs.
 The runner can reuse a verified baseline for another task in the same project,
 repository, and branch when the path inventory, declared input hashes, and worker policy
 match. Baselines with anticipated inputs stay scoped to their original run.

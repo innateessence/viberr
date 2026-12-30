@@ -2,9 +2,7 @@
 
 import os
 from pathlib import Path
-from shutil import copyfile
 import socket
-import subprocess
 import sys
 from time import sleep
 
@@ -49,26 +47,7 @@ def main():
         if Path("hold-validation").exists():
             print("Waiting for operator cancellation", flush=True)
             sleep(120)
-        evidence = Path(sys.argv[1])
-        npm_dir = evidence.parent / "watch-deps"
-        npm_dir.mkdir()
-        for name in ("package.json", "package-lock.json"):
-            copyfile(Path("watch") / name, npm_dir / name)
-        npm = [
-            str(tools / "node/bin/node"),
-            str(tools / "node/lib/node_modules/npm/bin/npm-cli.js"),
-            "--offline",
-            "--ignore-scripts",
-            "--cache",
-            str(evidence.parent / "watch-cache"),
-        ]
-        subprocess.run(
-            [*npm, "cache", "add", str(tools / "npm/is-number-7.0.0.tgz")],
-            cwd=npm_dir,
-            check=True,
-        )
-        subprocess.run([*npm, "ci", "--no-audit", "--no-fund"], cwd=npm_dir, check=True)
-        evidence.write_text("offline\n")
+        Path(sys.argv[1]).write_text("offline\n")
 
 
 if __name__ == "__main__":

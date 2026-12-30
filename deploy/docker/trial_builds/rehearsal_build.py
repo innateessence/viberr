@@ -3,10 +3,16 @@
 from importlib import import_module
 from pathlib import Path
 
-from viberr_executor.artifacts import pack
+from viberr_executor.artifacts import pack, unpack
 from viberr_executor.automatic_evidence import require_plan_report
 from viberr_executor.contracts import canonical, digest
-from viberr_runner.automatic import resolve_automatic_checks
+from viberr_executor.tool_resolution import maven_package_pins, tool_resolution_catalog
+from viberr_runner.automatic import (
+    baseline_digest,
+    freeze_automatic_checks,
+    resolve_automatic_checks,
+    with_resolved_tools,
+)
 from viberr_runner.native_automatic import plan_digests
 from viberr_runner.native_contract import (
     receipt_passed,
@@ -27,7 +33,6 @@ HANDSET_JAR = "scratch/handset.jar"
 WATCH_RESULT = "scratch/watch-result.txt"
 WATCH_JUNIT = "scratch/watch-results.xml"
 KOTLIN_VERSION = "1.4.32"
-KOTLIN_STDLIB = "${TOOLS}/compiler/kotlin-stdlib-1.4.32.jar"
 COMPILER_ARTIFACTS = {
     (f"org.jetbrains.kotlin:kotlin-{name}", KOTLIN_VERSION)
     for name in (
@@ -47,12 +52,19 @@ def base_files():
     return {"PLAN.md": (0o644, (REHEARSAL / "PLAN.md").read_bytes())}
 
 
-def candidate_files(issue_number):
+def implementation_files(issue_number):
     require(issue_number in (1, 2), "Only two rehearsal candidates are defined.")
-    files = {**base_files(), **acceptance.source_files(REHEARSAL / "bootstrap")}
+    files = acceptance.source_files(REHEARSAL / "bootstrap")
+    if issue_number == 2:
+        files.update(acceptance.source_files(REHEARSAL / "protocol"))
+    return files
+
+
+def candidate_files(issue_number):
+    files = {**base_files(), **implementation_files(issue_number)}
     artifacts = [
         {**pin, "target": "compiler/" + Path(pin["target"]).name}
-        for pin in acceptance.maven_packages(FIXTURES)
+        for pin in maven_package_pins()
         if (pin["name"], pin["version"]) in COMPILER_ARTIFACTS
         and pin["target"].endswith(".jar")
     ]
@@ -63,13 +75,25 @@ def candidate_files(issue_number):
     files[COMPILER_LOCK] = 0o644, canonical(
         {"schema_version": 1, "artifacts": artifacts}
     )
-    if issue_number == 2:
-        files.update(acceptance.source_files(REHEARSAL / "protocol"))
     return files
 
 
-def automatic_proposal(issue_number):
-    inputs = candidate_files(issue_number)
+def automatic_proposal(issue_number, source, catalog):
+    files = unpack(source)
+    instructions = files.get("PLAN.md", (0, b""))[1]
+    require(
+        b"JVM Kotlin" in instructions and b"JavaScript watch" in instructions,
+        "PLAN.md must describe the JVM Kotlin and JavaScript watch checks.",
+    )
+    advertised = {tool["name"]: tool["version"] for tool in catalog}
+    names = ("corretto", "kotlin", "node")
+    require(
+        set(names) <= advertised.keys(),
+        "The worker catalog does not advertise the PLAN.md toolchain.",
+    )
+    requests = [{"name": name, "version": advertised[name]} for name in names]
+    stdlib = "${TOOLS}/compiler/kotlin-stdlib-" + advertised["kotlin"] + ".jar"
+    inputs = {"PLAN.md", COMPILER_LOCK, *implementation_files(issue_number)}
     protocol = issue_number == 2
     main = "ProtocolTestKt" if protocol else "FrameTestKt"
     kotlin_sources = (
@@ -98,11 +122,8 @@ def automatic_proposal(issue_number):
             {"path": path, "sha256": "", "dependency": path == COMPILER_LOCK}
             for path in sorted(inputs)
         ],
-        "packages": [
-            pin
-            for pin in acceptance.tool_packages(FIXTURES, "android")
-            if pin["name"] in {"corretto", "node"}
-        ],
+        "packages": [],
+        "tool_requests": requests,
         "checks": [
             {
                 "cwd": "handset",
@@ -114,7 +135,7 @@ def automatic_proposal(issue_number):
                     "-no-stdlib",
                     "-no-reflect",
                     "-classpath",
-                    KOTLIN_STDLIB,
+                    stdlib,
                     "-d",
                     jar,
                     *kotlin_sources,
@@ -133,7 +154,7 @@ def automatic_proposal(issue_number):
                 "argv": [
                     *java,
                     "-cp",
-                    f"{jar}:{KOTLIN_STDLIB}",
+                    f"{jar}:{stdlib}",
                     main,
                     "${SCRATCH}/handset-result.txt",
                     *(["${SOURCE}/" + VECTORS] if protocol else []),
@@ -147,16 +168,23 @@ def automatic_proposal(issue_number):
     }
 
 
-def verify_build(issue_number, source, builder_artifact, independent_artifact):
+def verify_build(
+    issue_number, base, source, frozen, builder_artifact, independent_artifact
+):
     """Require fresh builder and independent receipts from the committed candidate."""
     files = candidate_files(issue_number)
     require(
         source.archive == pack(files),
         "The candidate differs from the checked-in rehearsal fixture.",
     )
-    plan, bindings = plan_digests(
-        resolve_automatic_checks(automatic_proposal(issue_number), source)
+    draft = automatic_proposal(issue_number, base.archive, tool_resolution_catalog())
+    expected = with_resolved_tools(draft, frozen["packages"], frozen["tool_resolution"])
+    require(
+        frozen == freeze_automatic_checks(expected, base),
+        "The accepted Automatic checks differ from the frozen rehearsal plan.",
     )
+    plan, bindings = plan_digests(resolve_automatic_checks(frozen, source))
+    frozen_digest = baseline_digest(frozen)
     vector_digest = None
     if issue_number == 2:
         vectors = files[VECTORS][1]
@@ -182,6 +210,7 @@ def verify_build(issue_number, source, builder_artifact, independent_artifact):
             and artifact["source_digest"] == source.digest
             and artifact["tree_sha"] == source.tree_sha
             and binding["commit_sha"] == source.commit_sha
+            and binding["baseline_digest"] == frozen_digest
             and all(binding[name] == value for name, value in bindings.items()),
             f"{purpose} validation does not bind the expected commit and plan.",
         )

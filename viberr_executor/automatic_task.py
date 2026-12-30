@@ -123,16 +123,19 @@ def _seal_tools(validation: Path) -> None:
         path.chmod(0o555 if mode & 0o111 else 0o444)
 
 
-def _verify_junit_tool(validation: Path, executable: str) -> None:
+def verify_junit_tool(
+    validation: Path, executable: str, *, sealed: bool = True
+) -> None:
     path = f"tools/{junit_tool_path(executable)}"
     info = inspect_path(validation, path)
     if info is None:
         raise BuildWaiting("The pinned test tool executable is unavailable.")
     if (
         not stat.S_ISREG(info.st_mode)
-        or info.st_uid != 0
         or info.st_nlink != 1
-        or stat.S_IMODE(info.st_mode) != 0o555
+        or not info.st_mode & 0o111
+        or sealed
+        and (info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o555)
     ):
         raise EvidenceError(
             "JUnit requires a sealed native tool executable without links."
@@ -203,7 +206,7 @@ def _run_check(
     cwd = _cwd(validation, check.cwd)
     if any(entry.kind == "junit" for entry in check.evidence):
         _require_clean_test_source(validation / "source", source_paths)
-        _verify_junit_tool(validation, check.argv[0])
+        verify_junit_tool(validation, check.argv[0])
         _verify_junit_entrypoint(validation, cwd, check)
     argv = check_argv(
         check.argv, validation / "source", validation / "tools", validation / "scratch"

@@ -25,41 +25,52 @@ driver also runs a failing Go assertion and an Android layout that triggers a
 real Lint error.
 
 `tools.lock` pins version, URL, SHA-256, and byte size for the upstream tool
-archives and individual files. `maven.lock` pins the Maven closure needed to
-compile Kotlin, run JUnit, and run Android Lint. Gradle's official distribution
+archives and individual files used by the supplied plans. The worker's
+`tool_maven.lock` records the Maven closure for Kotlin, JUnit, and Android Lint.
+Gradle's official distribution
 URL redirects. The fixture uses the direct mirror URL with the SHA-256
 [Gradle published for 7.0.2](https://gradle.org/release-checksums/#7.0.2).
 
-Both fixtures run cold and warm with fresh writable directories. The report
-includes downloaded bytes, wall time, sampled worker memory and workspace
-peaks, and exact source digests. The driver cancels a two-package setup after
-the first verified download and confirms that neither package is reusable in
-the subsequent cold setup. Validation probes reject access to private
+The supplied Android fixture reuses the toolchain resolved by the Automatic
+case and fetches its separate npm package. The Go fixture runs cold and warm.
+Both use fresh writable directories. The report includes downloaded bytes,
+wall time, sampled worker memory and workspace peaks, and exact source
+digests. The driver cancels a two-package setup after the first verified
+download and checks that the later Automatic and supplied setups download
+both packages again. Validation probes reject access to private
 worker state and the runner proxy, and the driver checks that passing and
 failing checks preserve their exact source artifacts. The disposable Docker
 run owns the cache and synthetic control credentials.
 
 ## Automatic checks
 
-The same command then runs the Automatic scenarios with the verified package
-downloads from the supplied-plan cases. The pinned base contains only
-[PLAN.md](automatic/PLAN.md). The native issue lifecycle freezes the controlled
-intake response before the controlled builder exports the first candidate.
-Gradle resolves its exact direct coordinates from the Maven artifact lock.
-The paired npm inputs bind the npm package manifest. The runner imports the
-builder output into a disposable Git repository and runs the frozen checks
-twice against the same commit. The independent pass uses fresh operation IDs
-and authorizes delivery. The report records both receipts and the base and
-candidate commit and tree IDs.
+The first Android build starts from a committed [PLAN.md](automatic/PLAN.md).
+The controlled Sol intake reads the plan from its source archive and proposes
+checks with Android, Corretto and Node releases selected from its prompt's tool
+catalog. It asks for more information when the watch test requirement or the
+advertised Node release is missing. The qualified worker starts with an empty
+package cache and downloads and verifies the releases before the task branch
+exists. The runner freezes the
+resolver receipt, packages and checks before the controlled Sol builder
+exports the first candidate. That candidate uses the worker's local Maven
+repository and Node's built-in test runner. Its source tree contains no
+artifact pin manifest. The runner imports the builder output into a disposable
+Git repository and runs the frozen checks twice against the same commit. The
+independent pass uses fresh operation IDs and satisfies the build gate for the
+ordinary issue lifecycle with factory review disabled. The rehearsal ends before
+any publication request.
+Live GitHub publication requires separate project authorization.
+The report records the resolver, builder and independent receipts, along with
+the exact base and candidate commit and tree IDs.
 
-A v2 boundary probe checks credential, tool-write and network isolation and
-prepares the watch dependencies offline in scratch. Two direct pinned-tool
-invocations run the Kotlin and Node suites and write separate JUnit reports.
-The regular executable check script then performs the full build contract,
-including separate Kotlin and watch tests, Android Lint, debug APK assembly
-and signing verification. The receipt records the lint XML and the signed
-debug APK with its binary Android manifest, compiled DEX, resources and
-signature.
+A v2 boundary probe checks credential, tool-write and network isolation. Two
+direct tool invocations run the Kotlin and Node suites and write separate JUnit
+reports.
+The executable build script runs Android Lint, debug APK assembly and signing
+verification. The receipt records the lint XML and the signed debug APK with
+its binary Android manifest, compiled DEX, resources and signature. This
+fixture measures compilation, unit behavior and packaging. Android UI and
+watch-device behavior require a qualified capture environment.
 
 Separate snapshots break Kotlin, watch, lint and assembly. A successful no-op
 script lacks the required outputs. A second replacement script can write
