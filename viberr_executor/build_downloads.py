@@ -64,14 +64,38 @@ def read_package(path: Path) -> BinaryIO:
 def transfer(
     source: ReadBytes, package: Package, output: WriteBytes | None = None
 ) -> None:
+    verify_package_bytes(
+        source,
+        limit=package.size,
+        size=package.size,
+        sha256=package.sha256,
+        sha512=package.sha512,
+        output=output,
+    )
+
+
+def verify_package_bytes(
+    source: ReadBytes,
+    *,
+    limit: int,
+    size: int | None,
+    sha512: str,
+    sha256: str = "",
+    output: WriteBytes | None = None,
+) -> tuple[str, int]:
     hasher = hashlib.sha256()
-    integrity = hashlib.sha512() if package.sha512 else None
-    remaining = package.size
-    while remaining:
-        data = source.read(min(CHUNK, remaining))
-        if not data:
+    integrity = hashlib.sha512() if sha512 else None
+    budget = limit if size is None else min(size, limit)
+    received = 0
+    while data := source.read(min(CHUNK, budget - received + 1)):
+        received += len(data)
+        if received > budget:
             raise PackageError(
-                "Package body is shorter than its declared byte count.",
+                (
+                    "Package body exceeds its byte limit."
+                    if size is None or budget != size
+                    else "Package body exceeds its declared byte count."
+                ),
                 setup_exit=DownloadExit.INTEGRITY,
             )
         hasher.update(data)
@@ -79,22 +103,27 @@ def transfer(
             integrity.update(data)
         if output is not None:
             output.write(data)
-        remaining -= len(data)
-    if source.read(1):
+    if not received or (size is not None and received != size):
         raise PackageError(
-            "Package body exceeds its declared byte count.",
+            (
+                "Package body is empty."
+                if size is None
+                else "Package body is shorter than its declared byte count."
+            ),
             setup_exit=DownloadExit.INTEGRITY,
         )
-    if hasher.hexdigest() != package.sha256:
+    checksum = hasher.hexdigest()
+    if sha256 and checksum != sha256:
         raise PackageError(
             "Package failed its SHA-256 integrity check.",
             setup_exit=DownloadExit.INTEGRITY,
         )
-    if integrity is not None and integrity.hexdigest() != package.sha512:
+    if integrity is not None and integrity.hexdigest() != sha512:
         raise PackageError(
             "Package failed its SHA-512 integrity check.",
             setup_exit=DownloadExit.INTEGRITY,
         )
+    return checksum, received
 
 
 def _proxy(value: str) -> tuple[str, str]:
@@ -117,7 +146,12 @@ def _proxy(value: str) -> tuple[str, str]:
 
 @contextmanager
 def publisher_response(
-    endpoint: tuple[str, str], host: str, url_path: str, method: str = "GET"
+    endpoint: tuple[str, str],
+    host: str,
+    url_path: str,
+    method: str = "GET",
+    *,
+    accept: str | None = None,
 ):
     proxy, token = endpoint
     authorization = b64encode(f"grant:{token}".encode("ascii")).decode("ascii")
@@ -126,9 +160,10 @@ def publisher_response(
         host, 443, headers={"Proxy-Authorization": f"Basic {authorization}"}
     )
     try:
-        connection.request(
-            method, url_path, headers={"Host": host, "Accept-Encoding": "identity"}
-        )
+        headers = {"Host": host, "Accept-Encoding": "identity"}
+        if accept is not None:
+            headers["Accept"] = accept
+        connection.request(method, url_path, headers=headers)
         with connection.getresponse() as response:
             if response.status != 200:
                 raise PackageError(
@@ -139,6 +174,18 @@ def publisher_response(
             if encoding != "identity":
                 raise PackageError(
                     "Package source returned an unsupported content encoding.",
+                    setup_exit=DownloadExit.INTEGRITY,
+                )
+            framing = response.getheader("Transfer-Encoding")
+            if response.getheader("Content-Range") is not None or (
+                framing is not None
+                and (
+                    framing.lower() != "chunked"
+                    or response.getheader("Content-Length") is not None
+                )
+            ):
+                raise PackageError(
+                    "Package source returned unsupported response framing.",
                     setup_exit=DownloadExit.INTEGRITY,
                 )
             yield response

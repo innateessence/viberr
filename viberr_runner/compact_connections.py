@@ -106,7 +106,8 @@ def setup_hosts(binding):
         return HOSTS["setup"]
     setup = binding["build_setup"]
     if (
-        not isinstance(setup, dict)
+        binding["scope"]["phase"] != "setup"
+        or not isinstance(setup, dict)
         or set(setup) != {"profile_id", "hosts"}
         or setup["profile_id"] not in (SETUP_PROFILE_ID, TOOL_RESOLUTION_PROFILE_ID)
         or not isinstance(setup["hosts"], list)
