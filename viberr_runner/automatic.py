@@ -60,6 +60,10 @@ DEPENDENCY_FILENAMES = {
     "setup.cfg",
     "setup.py",
     "verification-metadata.xml",
+    "gradle-wrapper.properties",
+    "gradle-daemon-jvm.properties",
+    ".java-version",
+    "libs.versions.toml",
 }
 BUILD_FILENAMES = {
     "build.gradle",
@@ -77,6 +81,15 @@ VERSION_FILENAMES = {
     ".ruby-version",
     ".sdkmanrc",
     ".tool-versions",
+}
+JVM_DEPENDENCY_FILENAMES = BUILD_FILENAMES | {
+    "pom.xml",
+    "gradle-wrapper.properties",
+    "gradle-daemon-jvm.properties",
+    ".java-version",
+    "libs.versions.toml",
+    "gradle.lockfile",
+    "verification-metadata.xml",
 }
 LOCK_NAME = re.compile(
     r"(?:^|[._-])(?:lock|locks|lockfile|lockb)(?:\.(?:json|ya?ml|toml|xml|txt|hcl))?$"
@@ -131,6 +144,14 @@ class AutomaticEnvironmentError(AutomaticChecksError):
 
     def __init__(self, message):
         super().__init__(message, outcome="waiting")
+
+
+class GradleResolutionRequired(AutomaticChecksError):
+    def __init__(self):
+        super().__init__(
+            "Changed Gradle inputs require fresh offline dependency resolution.",
+            "waiting",
+        )
 
 
 class MissingAutomaticVerificationInputs(AutomaticChecksError):
@@ -212,6 +233,11 @@ def parse_tool_request_rows(requests):
                     "Request a stable npm release or a bounded ^ or ~ version range."
                 )
             target = f"npm/{package}"
+        elif name == "android-sdk" and re.fullmatch(
+            r"(?:[0-9]+|platforms;android-[0-9]+|build-tools;[0-9.]+|platform-tools|emulator)",
+            version,
+        ):
+            target = "android-sdk"
         elif (
             not re.fullmatch(r"[a-z0-9-]{1,32}", name)
             or len(version) > 32
@@ -243,7 +269,7 @@ def proposed_tool_requests(proposal):
     if not isinstance(proposal, dict) or "tool_requests" not in proposal:
         return []
     draft = {key: value for key, value in proposal.items() if key != "tool_requests"}
-    if "tool_resolution" in draft:
+    if "tool_resolution" in draft or "jvm_resolution" in draft:
         raise AutomaticChecksError("Only the worker records tool resolution receipts.")
     if draft.get("packages") or "tools" in draft:
         raise AutomaticChecksError(
@@ -323,6 +349,118 @@ def validate_resolution_receipt(receipt, packages, tools):
     return bound
 
 
+def validated_jvm_packages(proposal):
+    from viberr_executor.build_plan import BuildPlanError, parse_packages
+    from viberr_executor.contracts import Rejected
+    from viberr_executor.dynamic_build import preparation_binding
+    from viberr_executor.gradle_environment import JvmWaiting
+    from viberr_executor.tool_resolution_jvm import MavenArtifact
+
+    receipt = proposal.get("jvm_resolution")
+    if receipt is None:
+        return []
+    tool_receipt = proposal.get("tool_resolution", {})
+    if (
+        not isinstance(receipt, dict)
+        or receipt.keys()
+        != {
+            "packages",
+            "packages_digest",
+            "receipt_digest",
+            "source_digest",
+            "operation_id",
+            "plan_digest",
+            "policy_digest",
+            "proposal_digest",
+            "worker_boot",
+            "maven_operations",
+        }
+        or tool_receipt.get("schema_version") != 2
+        or receipt["source_digest"] != tool_receipt.get("source_digest")
+        or any(
+            receipt[key] != tool_receipt.get(key)
+            for key in ("policy_digest", "proposal_digest", "worker_boot")
+        )
+        or not isinstance(receipt["plan_digest"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", receipt["plan_digest"])
+        or not isinstance(receipt["receipt_digest"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", receipt["receipt_digest"])
+        or not isinstance(receipt["packages"], list)
+        or not receipt["packages"]
+        or receipt["packages_digest"] != digest(receipt["packages"])
+    ):
+        raise AutomaticChecksError(
+            "JVM packages require the sealed preparation for the original source.",
+            "waiting",
+        )
+    try:
+        identifier(receipt["operation_id"])
+        preparation_binding(
+            {
+                "resolution_operation_id": tool_receipt["operation_id"],
+                "resolution_receipt_digest": tool_receipt["receipt_digest"],
+                "request_digest": tool_receipt["request_digest"],
+                "proposal_digest": receipt["proposal_digest"],
+                "policy_digest": receipt["policy_digest"],
+                "maven_operations": receipt["maven_operations"],
+            }
+        )
+    except (NativeContractError, Rejected) as exc:
+        raise AutomaticChecksError(str(exc), "waiting") from None
+    roots = {
+        row.get("root", ".")
+        for row in proposal.get("tools", ())
+        if row["name"] == "gradle"
+    }
+    try:
+        for package in parse_packages(receipt["packages"]):
+            separators = sorted(roots, key=len, reverse=True)
+            for root in separators:
+                prefix = "maven/" if root == "." else f"roots/{root}/maven/"
+                if package.target.startswith(prefix):
+                    break
+            else:
+                raise AutomaticChecksError(
+                    "JVM packages require a prepared Gradle root.", "waiting"
+                )
+            origin, separator, path = package.target.removeprefix(prefix).partition("/")
+            if not separator:
+                raise AutomaticChecksError(
+                    "JVM package paths require the approved Maven layout.", "waiting"
+                )
+            artifact = MavenArtifact(origin, path)
+            if (package.name, package.version, package.url) != (
+                artifact.name,
+                artifact.version,
+                artifact.url,
+            ) or (package.format, package.strip_components) != ("file", 0):
+                raise AutomaticChecksError(
+                    "JVM packages differ from their approved Maven identities.",
+                    "waiting",
+                )
+    except (BuildPlanError, JvmWaiting) as exc:
+        raise AutomaticChecksError(str(exc), "waiting") from None
+    return receipt["packages"]
+
+
+def jvm_dependency_changes(proposal, paths):
+    if not uses_bound_resolution(proposal):
+        return False
+    roots = [
+        row.get("root", ".") for row in proposal["tools"] if row["name"] == "gradle"
+    ]
+    return bool(roots) and all(
+        (
+            filename(path) in JVM_DEPENDENCY_FILENAMES
+            or path.endswith(".gradle.lockfile")
+            or "gradle/dependency-locks/" in path
+            and path.endswith(".lockfile")
+        )
+        and any(root == "." or path.startswith(root + "/") for root in roots)
+        for path in paths
+    )
+
+
 def validate_automatic_checks(proposal):
     from viberr_executor.build_plan import BuildPlanError, relative_path
 
@@ -331,7 +469,7 @@ def validate_automatic_checks(proposal):
         not isinstance(proposal, dict)
         or not required
         <= proposal.keys()
-        <= required | {"package_manifest", "tools", "tool_resolution"}
+        <= required | {"package_manifest", "tools", "tool_resolution", "jvm_resolution"}
         or type(proposal["schema_version"]) is not int
         or proposal["schema_version"] != 1
     ):
@@ -419,14 +557,20 @@ def validate_automatic_checks(proposal):
         raise AutomaticChecksError(
             "Use bounded names and exact versions for detected tools."
         )
-    check_plan(build_plan(proposal, locks, packages))
+    check_plan(
+        build_plan(proposal, locks, [*packages, *validated_jvm_packages(proposal)])
+    )
     return proposal
 
 
 def automatic_prompt_view(proposal, *, include_tool_layout=False):
     if "tool_resolution" not in proposal:
         return proposal
-    view = {key: value for key, value in proposal.items() if key != "packages"}
+    view = {
+        key: value
+        for key, value in proposal.items()
+        if key not in {"packages", "jvm_resolution"}
+    }
     if include_tool_layout:
         view["tool_layout"] = [
             {key: package[key] for key in ("name", "version", "target")}
@@ -763,7 +907,7 @@ def scoped_packages(path, files, hashes, dependencies):
 def resolve_packages(proposal, files, hashes, dependencies, changed):
     from viberr_executor.build_plan import BuildPlanError, parse_packages
 
-    packages = list(proposal["packages"])
+    packages = [*proposal["packages"], *validated_jvm_packages(proposal)]
     verified = set()
     manifest = proposal.get("package_manifest")
     if manifest in hashes:
@@ -782,6 +926,8 @@ def resolve_packages(proposal, files, hashes, dependencies, changed):
             packages.extend(pin for pin in pins if pin not in proposal["packages"])
             verified.add(path)
     unresolved = sorted(changed - verified)
+    if unresolved and jvm_dependency_changes(proposal, unresolved):
+        raise GradleResolutionRequired()
     if unresolved:
         raise AutomaticChecksError(
             f"Resolve changed or new dependencies from exact lock inputs: {', '.join(unresolved[:3])}",
@@ -791,6 +937,9 @@ def resolve_packages(proposal, files, hashes, dependencies, changed):
 
 
 def resolved_plan(proposal, locks, packages):
+    from viberr_executor.gradle_environment import checked_gradle_roots
+    from viberr_executor.tool_resolution_jvm import maven_repository_overlap
+
     plan = build_plan(proposal, locks, packages)
     parsed = check_plan(plan, resolved=True)
     junit_arguments = [
@@ -800,7 +949,17 @@ def resolved_plan(proposal, locks, packages):
         for argument in check.argv
         if "${TOOLS}/" in argument
     ]
-    for package in parsed.packages[len(proposal["packages"]) :]:
+    approved_count = len(proposal["packages"]) + len(validated_jvm_packages(proposal))
+    gradle_roots = checked_gradle_roots(
+        parsed.packages[: len(proposal["packages"])],
+        [check.argv for check in parsed.checks],
+    )
+    for package in parsed.packages[approved_count:]:
+        if maven_repository_overlap(package.target, gradle_roots):
+            raise AutomaticChecksError(
+                "Maven repository paths require sealed JVM acquisition receipts.",
+                "waiting",
+            )
         root = package.target.split("/", 1)[0]
         if root == "roots" and uses_bound_resolution(proposal):
             raise AutomaticChecksError(

@@ -26,6 +26,11 @@ from .build_plan import (
     parse_build_plan,
 )
 from .contracts import MAX_ARCHIVE
+from .gradle_environment import (
+    GRADLE_INIT_NAME,
+    gradle_environment,
+    package_distribution,
+)
 
 DOWNLOAD_WAIT = 20
 VALIDATION_WAIT = 21
@@ -134,6 +139,9 @@ def project_environment(
         if layout is None:
             continue
         _, _, archive_type, archive_url = layout
+        if package.name == "gradle" and package_distribution(package) is not None:
+            approved.add((package.name, tools / package.target))
+            continue
         if (
             package.format == archive_type
             and package.strip_components == 1
@@ -161,6 +169,11 @@ def project_environment(
         npm_config_offline="true",
         npm_config_cache=str(scratch / "home" / "npm"),
     )
+    for root in roots:
+        target = root / "gradle"
+        if ("gradle", target) in approved and (target / GRADLE_INIT_NAME).is_file():
+            environment = gradle_environment(environment, source, root, scratch)
+            break
     return environment
 
 

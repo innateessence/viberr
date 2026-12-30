@@ -16,7 +16,7 @@ from .build_plan import (
     parse_packages,
     relative_path,
 )
-from .contracts import Profile, Rejected, canonical, digest, sha256
+from .contracts import Profile, Rejected, canonical, digest, identifier, sha256
 from .dynamic_build import (
     PINNED_PREPARATION_SCHEMA,
     PREPARATION_SCHEMA,
@@ -24,6 +24,15 @@ from .dynamic_build import (
     VALIDATION_PROFILE_ID,
     BuildWaiting,
 )
+from .gradle_environment import (
+    CORRETTO_VERSION,
+    GradleDistribution,
+    JvmWaiting,
+    corretto_url,
+    package_distribution,
+    require_android_sdk,
+)
+from .tool_resolution_jvm import maven_requests
 from .tool_resolution_npm import (
     NPM_HOST,
     matches_npm_release,
@@ -58,7 +67,12 @@ MAVEN_ORIGINS = {
     "central": "https://repo.maven.apache.org/maven2/",
     "google": "https://dl.google.com/dl/android/maven2/",
 }
-PUBLISHERS = {"go": ("go.dev", "dl.google.com"), "node": ("nodejs.org",)}
+PUBLISHERS = {
+    "go": ("go.dev", "dl.google.com"),
+    "node": ("nodejs.org",),
+    "gradle": ("mirrors.huaweicloud.com",),
+    "corretto": ("corretto.aws",),
+}
 VERSION = re.compile(r"(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}")
 OPTIONS = (
     (
@@ -71,6 +85,7 @@ OPTIONS = (
     ),
     ("corretto", "11.0.28.6.1", "Corretto JDK, jdk/bin/java"),
     ("go", "1.24.11", "Linux amd64 Go distribution, go/bin/go"),
+    ("gradle", "8.14.3", "Gradle distribution selected by the source wrapper"),
     ("kotlin", "1.4.32", "Kotlin JVM compiler and its jars under compiler/"),
     ("node", "22.14.0", "Linux x64 Node.js distribution, node/bin/node"),
 )
@@ -169,6 +184,11 @@ def parse_tool_requests(requests):
         root = relative_path(row.get("root", "."), root=True)
         if (root, name) in normalized:
             raise Rejected("Tool resolution accepts one version of each tool per root.")
+        if name == "android-sdk":
+            try:
+                require_android_sdk([version])
+            except JvmWaiting as exc:
+                raise ToolUnavailable(str(exc)) from None
         if name.startswith("npm:"):
             package = name[4:]
             if not valid_npm_name(package) or not valid_npm_constraint(version):
@@ -185,14 +205,24 @@ def parse_tool_requests(requests):
                 raise Rejected(
                     "Built-in tool requests require a name and exact version."
                 )
+            if name == "gradle":
+                try:
+                    GradleDistribution(version)
+                except JvmWaiting as exc:
+                    raise ToolUnavailable(str(exc)) from None
+            known_jvm = (
+                name == "gradle"
+                or name == "corretto"
+                and CORRETTO_VERSION.fullmatch(version)
+            )
             if version != supported.get(name) and not (
-                name in PUBLISHERS and VERSION.fullmatch(version)
+                known_jvm or name in {"go", "node"} and VERSION.fullmatch(version)
             ):
                 raise ToolUnavailable(f"The worker cannot resolve {name} {version}.")
             targets = tuple(
                 package.target
                 for package in reviewed_packages().get((name, version), ())
-            ) or (name,)
+            ) or (("jdk" if name == "corretto" else name),)
         for target in targets:
             scoped = tool_target(root, target)
             if target_roots.setdefault(scoped, root) != root:
@@ -215,7 +245,9 @@ def tool_target(root, target):
     return relative_path(f"roots/{root}/{target}")
 
 
-def tool_resolution_context(requests, worker_binding, *, junit_tools=(), proposal=None):
+def tool_resolution_context(
+    requests, worker_binding, *, junit_tools=(), proposal=None, maven_round=None
+):
     if not isinstance(junit_tools, (list, tuple)) or len(junit_tools) > 32:
         raise Rejected(
             "Tool resolution accepts a bounded list of JUnit launcher paths."
@@ -239,6 +271,24 @@ def tool_resolution_context(requests, worker_binding, *, junit_tools=(), proposa
         }:
             raise Rejected("Tool resolution requires the original proposal and policy.")
         document["proposal"] = {key: sha256(value) for key, value in proposal.items()}
+    if maven_round is not None:
+        if (
+            proposal is None
+            or not isinstance(maven_round, dict)
+            or maven_round.keys()
+            != {"operation_id", "receipt_digest", "remaining", "requests"}
+            or type(maven_round["remaining"]) is not int
+            or not 0 <= maven_round["remaining"] <= MAX_DOWNLOAD_BYTES
+        ):
+            raise Rejected(
+                "Maven acquisition requires a bounded offline preparation receipt."
+            )
+        document["maven_round"] = {
+            "operation_id": identifier(maven_round["operation_id"]),
+            "receipt_digest": sha256(maven_round["receipt_digest"]),
+            "remaining": maven_round["remaining"],
+            "requests": maven_requests(maven_round["requests"]),
+        }
     return document
 
 
@@ -248,6 +298,7 @@ def check_tool_resolution_context(document, worker_binding):
         worker_binding,
         junit_tools=document.get("junit_tools"),
         proposal=document.get("proposal"),
+        maven_round=document.get("maven_round"),
     )
     if canonical(document) != canonical(expected):
         raise Rejected(
@@ -413,6 +464,25 @@ def validate_resolved_pins(pins, requests):
         if len(expected) >= len(packages):
             raise Rejected("The tool resolver did not report a requested release.")
         package = packages[len(expected)]
+        if name in {"gradle", "corretto"}:
+            try:
+                matched = (
+                    package_distribution(package) is not None
+                    and package.target == tool_target(root, "gradle")
+                    if name == "gradle"
+                    else package.url == corretto_url(version)
+                    and package.target == tool_target(root, "jdk")
+                    and package.format == "tar"
+                    and package.strip_components == 1
+                )
+            except JvmWaiting as exc:
+                raise Rejected(str(exc)) from None
+            if not matched or (package.name, package.version) != (name, version):
+                raise Rejected(
+                    "The JVM archive differs from the requested Linux tool release."
+                )
+            expected.append(package_pin(package))
+            continue
         if name.startswith("npm:"):
             if not package.sha512 or not matches_npm_release(package.version, version):
                 raise Rejected(

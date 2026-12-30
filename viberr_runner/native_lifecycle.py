@@ -940,6 +940,15 @@ class NativeLifecycle:
                 session = operation.get("session") or {}
             else:
                 return None
+        elif (
+            phase == "validation"
+            and not (allow_exited or self.native.get("paused"))
+            and (preparation := self.candidate_jvm_setup(active_operation_id))
+            is not None
+        ):
+            kind = preparation["manifest"]["phase"]
+            frozen_operation_id = preparation["manifest"]["operation_id"]
+            session = preparation
         elif phase == "validation" and not (allow_exited or self.native.get("paused")):
             validation = self.native.get("validation", {}).get("session", {})
             if "automatic" not in validation:
@@ -1002,6 +1011,13 @@ class NativeLifecycle:
             )
         return operation_id
 
+    def candidate_jvm_setup(self, operation_id):
+        from .automatic_setup import current_preparation
+
+        return current_preparation(
+            self.native.get("validation", {}).get("jvm_preparation", {}), operation_id
+        )
+
     def intake_tool_setup(self, operation_id=None, *, dispatched_only=False):
         factory = self.native.get("factory", {})
         if self.native["phase"] != "factory" or factory.get("stage") != "intake":
@@ -1011,21 +1027,13 @@ class NativeLifecycle:
             if dispatched_only
             else None
         )
+        from .automatic_setup import current_preparation
+
         roles = factory.get("roles", {})
         for key in ("intake:setup-correction", "intake"):
             setup = roles.get(key, {}).get("tool_resolution", {})
-            for entry in (
-                setup.get("environment_preparation", {}),
-                setup.get("package_setup", {}),
-                setup,
-            ):
-                if not entry.get("prepared"):
-                    continue
-                identity = entry["manifest"]["operation_id"]
-                if (operation_id is None or identity == operation_id) and (
-                    dispatched is None or identity in dispatched
-                ):
-                    return entry
+            if entry := current_preparation(setup, operation_id, dispatched=dispatched):
+                return entry
         return None
 
     def supervising_prompt(self, stage):

@@ -23,6 +23,7 @@ WAITING_EXITS = {
 }
 PREPARATION_SCHEMA = 1
 PINNED_PREPARATION_SCHEMA = 1
+PREPARATION_MAVEN_MISSING = "Gradle requires additional verified Maven artifacts."
 PREPARATION_LAUNCHER_MISSING = (
     "A required launcher is unavailable in the resolved Linux toolchain."
 )
@@ -38,6 +39,7 @@ def preparation_binding(value):
     pinned = {"package_setup_receipt_digest"}
     if not isinstance(value, dict) or value.keys() not in (
         common | resolution,
+        common | resolution | {"maven_operations"},
         common | pinned,
     ):
         raise Rejected(
@@ -45,13 +47,33 @@ def preparation_binding(value):
         )
     if "resolution_operation_id" in value:
         identifier(value["resolution_operation_id"])
-    for key in value.keys() - {"resolution_operation_id"}:
+    for key in value.keys() - {"resolution_operation_id", "maven_operations"}:
         sha256(value[key])
+    if "maven_operations" in value:
+        from .tool_resolution_jvm import MAX_MAVEN_ROUNDS
+
+        entries = value["maven_operations"]
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_MAVEN_ROUNDS:
+            raise Rejected(
+                "Gradle preparation exceeds its Maven acquisition round limit."
+            )
+        seen = set()
+        for row in entries:
+            if not isinstance(row, dict) or row.keys() != {
+                "operation_id",
+                "receipt_digest",
+            }:
+                raise Rejected("Gradle preparation requires each exact Maven receipt.")
+            operation_id = identifier(row["operation_id"])
+            sha256(row["receipt_digest"])
+            if operation_id in seen:
+                raise Rejected("Gradle preparation contains duplicate Maven receipts.")
+            seen.add(operation_id)
     return value
 
 
-def preparation_report(document, source_digest, plan_digest, *, reason=""):
-    return {
+def preparation_report(document, source_digest, plan_digest, *, reason="", maven=()):
+    report = {
         "schema_version": PREPARATION_SCHEMA,
         "source_digest": sha256(source_digest),
         "plan_digest": sha256(plan_digest),
@@ -59,6 +81,15 @@ def preparation_report(document, source_digest, plan_digest, *, reason=""):
         "state": "waiting" if reason else "prepared",
         "reason": reason,
     }
+    if maven:
+        from .tool_resolution_jvm import maven_requests
+
+        if reason != PREPARATION_MAVEN_MISSING:
+            raise Rejected(
+                "Missing Maven identities require an offline preparation hold."
+            )
+        report["maven_requests"] = maven_requests(maven)
+    return report
 
 
 class BuildWaiting(Rejected):
