@@ -1,7 +1,12 @@
 import os
+import re
 import time
 
 WORKER_QUALIFICATION = ("qualified", "unqualified", "unavailable")
+
+
+def valid_automatic_environment(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 class WorkerHealth:
@@ -16,11 +21,13 @@ class WorkerHealth:
         now = int(time.time())
         if 0 <= now - self.report.get("worker_qualification_checked_at", 0) < 30:
             return self.report
-        status = self.qualification()
+        status, environment = self.qualification()
         self.report = {
             "worker_qualification": status,
             "worker_qualification_checked_at": int(time.time()),
         }
+        if environment:
+            self.report["automatic_environment"] = environment
         return self.report
 
     def qualification(self):
@@ -34,7 +41,7 @@ class WorkerHealth:
         except ModuleNotFoundError as exc:
             if exc.name != "viberr_executor":
                 raise
-            return "unavailable"
+            return "unavailable", ""
 
         try:
             capabilities = Client(
@@ -43,12 +50,17 @@ class WorkerHealth:
                 timeout=2,
             ).capabilities()
         except (ExecutorUnavailable, KeyError, OSError, ValueError):
-            return "unavailable"
+            return "unavailable", ""
         if (
             capabilities.get("schema_version") != 1
             or capabilities.get("protocol_version") != SLOT_PROTOCOL_VERSION
             or capabilities.get("qualification_version") != SLOT_QUALIFICATION_VERSION
             or type(capabilities.get("qualified")) is not bool
         ):
-            return "unavailable"
-        return "qualified" if capabilities["qualified"] else "unqualified"
+            return "unavailable", ""
+        if not capabilities["qualified"]:
+            return "unqualified", ""
+        environment = capabilities.get("automatic_environment")
+        return "qualified", (
+            environment if valid_automatic_environment(environment) else ""
+        )

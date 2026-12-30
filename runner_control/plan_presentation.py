@@ -32,7 +32,7 @@ from projects.validators import normalize_repository_url
 from viberr_executor.automatic_evidence import parse_report
 from viberr_executor.contracts import Rejected
 from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
-from viberr_runner.automatic import MAX_INPUTS, MAX_PROPOSAL
+from viberr_runner.automatic import ENVIRONMENT_BLOCKED, MAX_INPUTS, MAX_PROPOSAL
 from viberr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
     MAX_ANALYSIS_FILES,
@@ -87,7 +87,11 @@ DOCUMENTATION_CATALOG_UNAVAILABLE = (
 )
 IMPLEMENTATION_INSTRUCTIONS_UNAVAILABLE = "Remove credential material from the implementation instructions before dispatching work."
 INSTRUCTION_HTTPS_URL = re.compile(r"https://[^\s<>\"'`]+", re.I)
-AUTOMATIC_OUTCOME_LABELS = {"waiting": "Waiting", "needs_input": "Needs input"}
+AUTOMATIC_OUTCOME_LABELS = {
+    "waiting": "Waiting",
+    ENVIRONMENT_BLOCKED: "Waiting for environment",
+    "needs_input": "Needs input",
+}
 AUTOMATIC_METRICS = (
     ("tests", "Tests"),
     ("skipped", "Skipped"),

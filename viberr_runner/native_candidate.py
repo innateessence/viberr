@@ -523,6 +523,7 @@ def validate_candidate(host):
             AutomaticChecksError(
                 reason or "The verified Automatic build environment is unavailable.",
                 outcome="waiting",
+                environment_blocker=observed.get("environment_blocker") is True,
             )
         )
     if selected.is_automatic and observed.get("operation", {}).get("result", {}).get(

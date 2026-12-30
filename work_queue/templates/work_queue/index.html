@@ -55,7 +55,7 @@
     <label class="sr-only" for="readiness-filter">Filter by readiness</label><select id="readiness-filter" name="readiness"><option value="">All readiness</option>{% for value, label in readiness_choices %}<option value="{{ value }}"{% if readiness == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>
     <button type="submit" class="button-filter">{% include "_icon.html" with name="filter" %}Filter</button>
   </form>
-  {% if filtered %}<div class="filter-summary">{{ page.paginator.count }} item{{ page.paginator.count|pluralize }} found <a href="{% url 'index' %}?{{ clear_filters_query }}">Clear filters{% if status %} · keep {{ status }}{% endif %}</a></div>{% endif %}
+  {% if filtered %}<div class="filter-summary">{{ page.paginator.count }} item{{ page.paginator.count|pluralize }} found <a href="{% url 'index' %}?{{ clear_filters_query }}">Clear filters{% if status %} · keep {{ status_label|lower }}{% endif %}</a></div>{% endif %}
   {% if stale_reset %}
   <details class="item-details queue-stale-reset" id="queue-stale-reset">
     <summary>Reset stale issues ({{ stale_reset.count }})</summary>
@@ -89,6 +89,11 @@
             <details class="item-details"><summary>{{ item.title }}</summary><div class="task-context">
               {% if item.instructions %}<p class="item-instructions">{{ item.instructions }}</p>{% else %}<p class="field-hint">No instructions provided.</p>{% endif %}
               {% if item.error_summary %}<p class="field-error">{{ item.error_summary }}</p>{% endif %}
+              {% if item.automatic_retry %}
+              <form method="post" class="readiness-actions" action="{% url 'runner_operator_retry' item.latest_run_id %}{% if back_query %}?{{ back_query }}{% endif %}">
+                {% csrf_token %}<button class="button-filter" type="submit">Retry after changes</button>
+              </form>
+              {% endif %}
               {% if item.branch_name %}<p class="field-hint">Branch: <code>{{ item.branch_name }}</code></p>{% endif %}
               {% if item.latest_run_id and item.latest_fix_intent != 'private' %}<p><a href="{% url 'runner_plan_detail' item.latest_run_id %}{% if back_query %}?{{ back_query }}{% endif %}">View latest attempt and controls →</a></p>{% endif %}
               {% if item.result_url %}<p><a href="{{ item.result_url }}" target="_blank" rel="noopener noreferrer">View result {% include "_icon.html" with name="external" %}</a></p>{% endif %}
@@ -102,7 +107,7 @@
             {% if item.runner_wait_reason %}<span class="cell-note warning-text{% if item.is_analysis %} analysis-wait{% endif %}">Runner wait · {{ item.runner_wait_reason }} {% if active_slot %}<a href="{% url 'runner_activity' %}">Activity</a>{% else %}<a href="{% url 'runner_system' %}">Health</a>{% endif %}</span>{% endif %}
           </td>
           {% include "work_queue/_readiness.html" with decision=item.readiness %}
-          <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Status</span>{% if item.automatic_outcome %}<a class="status-pill status-blocked" href="{% url 'runner_plan_detail' item.latest_run_id %}{% if back_query %}?{{ back_query }}{% endif %}#automatic-checks">{{ item.automatic_outcome }}</a>{% else %}<span class="status-pill status-{{ item.status }}">{{ item.get_status_display }}</span>{% endif %}</td>
+          <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Status</span>{% if item.automatic_blocked %}<a class="status-pill status-blocked" href="{% url 'runner_plan_detail' item.latest_run_id %}{% if back_query %}?{{ back_query }}{% endif %}#automatic-checks">{{ item.work_status }}</a>{% if item.error_summary and not item.readiness.reason %}<span class="cell-note">{{ item.error_summary|truncatechars:100 }}</span>{% endif %}{% else %}<span class="status-pill status-{{ item.work_status_style }}">{{ item.work_status }}</span>{% endif %}</td>
           <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Project</span>{% if item.project.repository_url %}<a href="{{ item.project.repository_url }}" target="_blank" rel="noopener noreferrer">{{ item.project.name }}</a>{% else %}{{ item.project.name }}{% endif %}</td>
           <td role="cell"><span class="workspace-cell-label" aria-hidden="true">Priority</span><span class="priority priority-{{ item.priority }}" aria-label="{{ item.get_priority_display }} priority">{{ item.get_priority_display }}<span class="sr-only"> priority</span></span></td>
           <td class="date-cell" role="cell"><span class="workspace-cell-label" aria-hidden="true">Added</span><time datetime="{{ item.created_at|date:'c' }}">{{ item.created_at|date:"M j, Y" }}<span class="cell-note">{{ item.created_at|date:"H:i T" }}</span></time></td>

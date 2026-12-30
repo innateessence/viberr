@@ -1,9 +1,11 @@
 from urllib.parse import parse_qs
+from uuid import uuid4
 
 from django.test import TestCase
 from django.urls import reverse
 
 from projects.models import Project
+from runner_control.models import Run, RunEvidence, RunnerIdentity
 from .models import QueueItem
 
 
@@ -100,3 +102,40 @@ class QueueStatusUITests(TestCase):
                 "closed": 1,
             },
         )
+
+    def test_current_run_projects_setup_work_and_review_stages(self):
+        item = self.project.items.get(title="running")
+        run = Run.objects.create(
+            runner=RunnerIdentity.objects.create(name="stage-fixture"),
+            item=item,
+            state=Run.State.ACTIVE,
+            active_slot=1,
+            native_status={"detail": "setup", "validation_status": "running"},
+        )
+        for stage, label in (
+            (Run.Stage.INTAKE, "Preparing environment"),
+            (Run.Stage.VALIDATION, "Preparing environment"),
+            (Run.Stage.IMPLEMENTATION, "Working"),
+            (Run.Stage.REVIEW, "In review"),
+        ):
+            Run.objects.filter(pk=run.pk).update(stage=stage)
+            response = self.client.get(reverse("index"), {"status": "running"})
+            self.assertContains(response, f'status-running">{label}</span>')
+
+    def test_pr_created_requires_saved_publication_evidence(self):
+        item = self.project.items.get(title="succeeded")
+        run = Run.objects.create(
+            runner=RunnerIdentity.objects.create(name="delivery-fixture"),
+            item=item,
+            state=Run.State.COMPLETED,
+            result_url="https://github.com/example/ui/pull/42",
+            configuration_snapshot={"execution_kind": "native"},
+        )
+        self.assertNotContains(self.client.get(reverse("index")), "PR created")
+        RunEvidence.objects.create(
+            run=run,
+            operation_id=uuid4(),
+            kind="native_delivery",
+            payload={"pull_request": {"number": 42}},
+        )
+        self.assertContains(self.client.get(reverse("index")), "PR created")

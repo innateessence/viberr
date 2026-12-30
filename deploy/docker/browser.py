@@ -6,6 +6,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 from uuid import uuid4
 from zipfile import ZipFile, ZipInfo
@@ -460,10 +461,10 @@ async def capture_queue_readiness(page, name, folder):
     await expect(
         table.get_by_role("columnheader", name="Readiness", exact=True)
     ).to_have_count(1)
-    await expect(readiness.locator("option")).to_have_count(8)
+    await expect(readiness.locator("option")).to_have_count(9)
     for title, state in (
         ("Publish registry metadata", "Ready"),
-        ("Load registry snapshots", "Waiting"),
+        ("Load registry snapshots", "Waiting for dependency"),
         ("Resolve cache precedence", "Needs input"),
         ("Track legacy fallback", "Skipped"),
         ("Refresh retry timeout", "Stale"),
@@ -481,6 +482,26 @@ async def capture_queue_readiness(page, name, folder):
     await expect(
         row("Publish registry metadata").get_by_text("Queued", exact=True)
     ).to_be_visible()
+    for title, state, reason in (
+        (
+            "Run the registry snapshot checks",
+            "Waiting for environment",
+            "The qualified worker has no approved SDK package.",
+        ),
+        (
+            "Verify cache behavior offline",
+            "Needs input",
+            "Which offline test command should verify cache precedence?",
+        ),
+    ):
+        blocked = row(title)
+        status = blocked.get_by_role("link", name=state, exact=True)
+        await expect(status).to_have_attribute(
+            "href", re.compile(r"/runner/runs/.+#automatic-checks$")
+        )
+        await expect(
+            blocked.locator(".queue-readiness").get_by_text(reason, exact=True)
+        ).to_be_visible()
 
     setup = page.get_by_role("region", name="Project setup", exact=True)
     await expect(setup.get_by_role("link")).to_have_count(1)
@@ -559,7 +580,24 @@ async def capture_queue_readiness(page, name, folder):
         await page.screenshot(path=str(path), full_page=True)
         return {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
 
+    legacy = row("Verify cache behavior offline")
+    await legacy.get_by_text("Verify cache behavior offline", exact=True).press("Enter")
+    await expect(
+        legacy.get_by_role("button", name="Retry after changes")
+    ).to_be_visible()
     captures = [await screenshot("queue-readiness")]
+    queue_url = page.url
+    await legacy.get_by_role("button", name="Retry after changes").click()
+    await expect(
+        page.get_by_text("Work queued for a new attempt.", exact=True)
+    ).to_be_visible()
+    await page.goto(queue_url, wait_until="networkidle")
+    await expect(legacy.get_by_text("Queued", exact=True)).to_be_visible()
+    await summary("Resolve cache precedence").press("Enter")
+    await clarification.get_by_role("button", name="Reassess", exact=True).press(
+        "Enter"
+    )
+    await expect(badge("Resolve cache precedence")).to_have_text("Awaiting triage")
     await summary("Fix casing in the index").press("Enter")
     await row("Fix casing in the index").get_by_role(
         "button", name="Reset", exact=True

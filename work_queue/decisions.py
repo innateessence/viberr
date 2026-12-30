@@ -78,6 +78,7 @@ ASSESSMENT_FIELDS = {
 READINESS_CHOICES = (
     ("awaiting_triage", "Awaiting triage"),
     ("waiting", "Waiting"),
+    ("waiting_environment", "Waiting for environment"),
     ("needs_input", "Needs input"),
     ("skipped", "Skipped"),
     ("stale", "Stale"),
@@ -93,6 +94,7 @@ HISTORY_LABELS = {
     "stopped": "Assessment stopped",
     "stale": "Assessment became stale",
     "reset": "Reset for assessment",
+    "reassess": "Reassessment requested",
     "ignored": "Ignored by operator",
     "restored": "Restored by operator",
 }
@@ -265,21 +267,27 @@ def readiness_issue(item):
     return item.source == QueueItem.Source.GITHUB and not item.followup
 
 
-def readiness_actions(item):
+def readiness_actions(item, *, blocked=False):
     if not readiness_issue(item):
         return ()
     state, _ = assessment_state(item)
     if state == "ignored" and (
-        item.status == QueueItem.Status.QUEUED or item.status == QueueItem.Status.CLOSED
+        item.status in (QueueItem.Status.QUEUED, QueueItem.Status.CLOSED) or blocked
     ):
         return ("restore",)
     if (
-        item.status != QueueItem.Status.QUEUED
-        or item.issue_state != QueueItem.IssueState.OPEN
-    ):
+        item.status != QueueItem.Status.QUEUED and not blocked
+    ) or item.issue_state != QueueItem.IssueState.OPEN:
         return ()
-    if state == "stale" and not item.claim_token:
+    if state == "stale" and (not item.claim_token or blocked):
         return ("reset", "ignore")
+    if (
+        item.status == QueueItem.Status.QUEUED
+        and not item.claim_token
+        and state == "needs_input"
+        and current_assessment(item)
+    ):
+        return ("reassess", "ignore")
     return ("ignore",)
 
 
@@ -790,6 +798,7 @@ def claimable_items(
     include_triage=False,
     triage_project_ids=None,
     include_retained=False,
+    environment_retry_ids=(),
 ):
     # Preview uses the same checks without the claim-only follow-up lock.
     from .services import source_wait_reason
@@ -820,9 +829,10 @@ def claimable_items(
         if ids is not None:
             triage &= Q(project_id__in=ids)
         selection |= triage
-    queued = QueueItem.objects.filter(
-        selection, status=QueueItem.Status.QUEUED
-    ).select_related("project")
+    available = Q(status=QueueItem.Status.QUEUED)
+    if environment_retry_ids:
+        available |= Q(status=QueueItem.Status.FAILED, pk__in=environment_retry_ids)
+    queued = QueueItem.objects.filter(selection, available).select_related("project")
     queued = restrict_trial_items(queued, current_trial_scope())
     if not include_retained:
         queued = queued.exclude(

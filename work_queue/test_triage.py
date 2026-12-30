@@ -19,11 +19,13 @@ from .decisions import (
 )
 from .models import QueueItem
 from .services import (
+    change_issue_readiness,
     claim_item,
     claimable_items,
     finish_triage,
     import_issue,
     record_verified_merge,
+    reset_stale_issues,
     reserve_triage,
 )
 from .test_fixtures import assess_issue
@@ -119,6 +121,45 @@ class IssueTriageTests(TestCase):
             provenance="github-pr-read",
             operation_id=f"merge-{repository_id}-{number}",
         )
+
+    def test_current_needs_input_can_be_reassessed_only_by_a_versioned_action(self):
+        item, _ = self.issue()
+        reserved, run = self.reserve(item)
+        self.complete(
+            reserved,
+            run,
+            {
+                **RECOMMENDATION,
+                "recommendation": "needs_input",
+                "reason": "This dependency needs clarification.",
+                "question": "Which project supplies the dependency?",
+            },
+            context=triage_context(
+                number=item.issue_number,
+                title=item.title,
+                body=item.instructions,
+                comments=[],
+                related=[],
+            ),
+        )
+        self.assertEqual(issue_readiness(reserved)[0], "needs_input")
+        version = reserved.assessment_version
+        self.assertEqual(
+            reset_stale_issues([[reserved.pk, self.project.pk, version]]), 0
+        )
+        action = {
+            "item_id": reserved.pk,
+            "project_id": self.project.pk,
+            "version": version,
+            "action": "reassess",
+        }
+        self.assertTrue(change_issue_readiness(**action))
+        self.assertFalse(change_issue_readiness(**action))
+        reserved.refresh_from_db()
+        self.assertEqual(issue_readiness(reserved)[0], "awaiting_triage")
+        self.assertIsNone(reserved.claim_token)
+        self.assertEqual(reserved.assessment_history[0]["event"], "reassess")
+        self.assertEqual(Run.objects.filter(item=reserved).count(), 1)
 
     def test_sixteen_issue_graph_releases_only_verified_prerequisites(self):
         for number, prerequisites in PREREQUISITES.items():

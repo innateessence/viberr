@@ -7,6 +7,7 @@ from django.utils import timezone
 from credentials.models import Credential
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ValidationChecks
+from viberr_runner.automatic import ENVIRONMENT_BLOCKED
 from viberr_runner.factory_contract import artifact_document
 from viberr_runner.native_contract import digest
 from work_queue.models import QueueItem
@@ -409,7 +410,11 @@ class AutomaticChecksHistoryTests(TestCase):
         self.assertContains(response, "Planned verification commands")
 
     def test_automatic_waiting_and_needs_input_are_visible_across_operator_views(self):
-        for outcome, label in (("waiting", "Waiting"), ("needs_input", "Needs input")):
+        for outcome, label in (
+            ("waiting", "Waiting"),
+            (ENVIRONMENT_BLOCKED, "Waiting for environment"),
+            ("needs_input", "Needs input"),
+        ):
             with self.subTest(outcome=outcome):
                 Run.objects.filter(pk=self.run.pk).update(
                     native_outcome=outcome,

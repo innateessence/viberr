@@ -12,14 +12,21 @@ from projects.models import ProjectMode, ValidationChecks
 from projects.validators import normalize_repository_url
 from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.followup_services import followup_wait_reason
+from runner_control.models import Run
 from runner_control.plan_presentation import (
+    AUTOMATIC_OUTCOME_LABELS,
     MIXED_RUNNER_WAITS,
     queued_profile_account_wait,
     queued_profile_gate_reports,
 )
-from runner_control.publication_services import outstanding_project_counts
+from runner_control.publication_services import (
+    outstanding_project_counts,
+    publication_facts,
+)
+from runner_control.services import is_triage_run
 from runner_control.shared_selection import DocumentationCatalogChecks
 from runner_control.task_routes import route, workflow_stages
+from viberr_runner.automatic import ENVIRONMENT_BLOCKED
 from viberr_runner.finding_metadata import CREDENTIAL, SOURCE_CREDENTIAL, UNSAFE_DISPLAY
 
 from .decisions import (
@@ -44,10 +51,69 @@ from .decisions import (
     valid_assessment,
 )
 from .models import QueueItem
-from .services import REVIEW_WAIT_REASON, item_capacity_wait_reason, source_wait_reason
+from .services import (
+    REVIEW_WAIT_REASON,
+    automatic_wait_attempt,
+    automatic_wait_can_retry,
+    item_capacity_wait_reason,
+    source_wait_reason,
+)
 
 ROW_SALT = "queue-issue-readiness"
 BULK_SALT = "queue-stale-issue-snapshot"
+
+
+def apply_work_statuses(items):
+    runs = Run.objects.in_bulk(
+        {item.latest_run_id for item in items if item.latest_run_id}
+    )
+    published = set(
+        publication_facts().filter(run_id__in=runs).values_list("run_id", flat=True)
+    )
+    for item in items:
+        run = runs.get(item.latest_run_id)
+        item.automatic_wait = automatic_wait_attempt(item, run)
+        item.automatic_retry = bool(
+            item.automatic_wait and automatic_wait_can_retry(item, item.automatic_wait)
+        )
+        item.work_status, item.work_status_style = work_status(
+            item, run, item.latest_run_id in published
+        )
+
+
+def work_status(item, run, published):
+    if (
+        run
+        and published
+        and (
+            run.state == Run.State.ACTIVE
+            or item.status in (QueueItem.Status.SUCCEEDED, QueueItem.Status.FAILED)
+        )
+    ):
+        label = (
+            "PR updated" if run.configuration_snapshot.get("followup") else "PR created"
+        )
+        return label, "succeeded"
+    if run and run.state == Run.State.ACTIVE:
+        if (
+            run.stage in (Run.Stage.INTAKE, Run.Stage.VALIDATION)
+            and run.native_status.get("detail") == "setup"
+            and run.native_status.get("validation_status") == "running"
+        ):
+            return "Preparing environment", "running"
+        if run.stage in (Run.Stage.REVIEW, Run.Stage.DECISION) and not is_triage_run(
+            run
+        ):
+            return "In review", "running"
+        if run.stage == Run.Stage.WAITING:
+            return "Waiting", "blocked"
+        return "Working", "running"
+    if item.status == QueueItem.Status.FAILED and run:
+        outcome = AUTOMATIC_OUTCOME_LABELS.get(run.native_outcome)
+        if outcome:
+            item.automatic_blocked = True
+            return outcome, "blocked"
+    return item.get_status_display(), item.status
 
 
 def readiness_version(item):
@@ -55,14 +121,19 @@ def readiness_version(item):
 
 
 def stale_reset_snapshot(project):
-    items = QueueItem.objects.filter(
-        source=QueueItem.Source.GITHUB,
-        issue_state=QueueItem.IssueState.OPEN,
-        status=QueueItem.Status.QUEUED,
-        claim_token__isnull=True,
-        project__deleted_at__isnull=True,
-        followup={},
-    ).exclude(assessment={})
+    items = (
+        QueueItem.objects.filter(
+            source=QueueItem.Source.GITHUB,
+            issue_state=QueueItem.IssueState.OPEN,
+            project__deleted_at__isnull=True,
+            followup={},
+        )
+        .filter(
+            Q(status=QueueItem.Status.QUEUED, claim_token__isnull=True)
+            | Q(status=QueueItem.Status.FAILED)
+        )
+        .exclude(assessment={})
+    )
     if project:
         items = items.filter(project_id=project)
     rows = [
@@ -79,6 +150,7 @@ def stale_reset_snapshot(project):
             "claim_token",
         ).iterator()
         if assessment_state(item)[0] == "stale"
+        and (item.status == QueueItem.Status.QUEUED or automatic_wait_attempt(item))
     ]
     if not rows:
         return None
@@ -168,10 +240,24 @@ def queue_readiness_rows(
     for item in items:
         issue = readiness_issue(item)
         if item.status != QueueItem.Status.QUEUED:
-            if issue and item.status == QueueItem.Status.CLOSED:
+            attempt = getattr(item, "automatic_wait", None)
+            if issue and (item.status == QueueItem.Status.CLOSED or attempt):
                 state, reason = assessment_state(item)
-                if state == "ignored":
+                if state == "ignored" or (state == "stale" and attempt):
                     rows[item.pk] = (state, reason, "", "")
+                    continue
+            if attempt:
+                state = {
+                    ENVIRONMENT_BLOCKED: "waiting_environment",
+                    "waiting": "waiting",
+                    "needs_input": "needs_input",
+                }[attempt.native_outcome]
+                rows[item.pk] = (
+                    state,
+                    item.error_summary or attempt.error_summary,
+                    "",
+                    "",
+                )
             continue
         workflow = {
             QueueItem.Source.PULL: "review",
@@ -315,9 +401,17 @@ def queue_runner_waits(items, rows, documents, *, active_slot):
 
 def matching_readiness_ids(items, readiness, access, followup_configurations):
     candidates = Q(status=QueueItem.Status.QUEUED)
+    if readiness in (
+        "ignored",
+        "stale",
+        "needs_input",
+        "waiting",
+        "waiting_environment",
+    ):
+        candidates |= Q(status=QueueItem.Status.FAILED)
     if readiness == "ignored":
         candidates |= Q(status=QueueItem.Status.CLOSED, assessment__ignored=True)
-    if readiness not in ("ready", "waiting"):
+    if readiness not in ("ready", "waiting", "waiting_environment", "needs_input"):
         candidates &= Q(source=QueueItem.Source.GITHUB, followup={})
     # Selection only uses an issue's assignment flag and the frozen source of PR repairs.
     rows = list(
@@ -352,6 +446,8 @@ def matching_readiness_ids(items, readiness, access, followup_configurations):
     for item in rows:
         item.source_metadata = item.readiness_source
         item.source_snapshot = item.readiness_snapshot
+        if item.status == QueueItem.Status.FAILED:
+            item.automatic_wait = automatic_wait_attempt(item)
     # Project setup notices do not change the readiness state of assessed issues.
     decisions, _ = queue_readiness_rows(
         rows, access, followup_configurations, include_documentation_setup=False
@@ -452,11 +548,17 @@ def apply_readiness_text(details, texts):
 
 
 def finish_readiness_content(item, details, state):
-    actions = readiness_actions(item)
+    actions = readiness_actions(
+        item, blocked=bool(getattr(item, "automatic_wait", False))
+    )
     details.update(
         state=state,
-        label=READINESS_LABELS[state],
-        reason=details.get("reason") or "See current queue state.",
+        label=(
+            "Waiting for dependency"
+            if state == "waiting" and details.get("blockers")
+            else READINESS_LABELS[state]
+        ),
+        reason=details.get("reason"),
         history=(
             [
                 {
@@ -469,7 +571,7 @@ def finish_readiness_content(item, details, state):
             else []
         ),
         action=actions[0] if actions else "",
-        can_ignore=actions == ("reset", "ignore"),
+        can_ignore=len(actions) > 1 and "ignore" in actions,
         version=(
             signing.dumps(readiness_version(item), salt=ROW_SALT) if actions else ""
         ),

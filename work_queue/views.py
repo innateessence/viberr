@@ -19,7 +19,6 @@ from projects.models import Project
 from projects.validators import normalize_repository_url
 from runner_control.models import Run
 from runner_control.plan_presentation import (
-    AUTOMATIC_OUTCOME_LABELS,
     WorkspaceRedaction,
     eligible_queue_items,
     queue_profile_documents,
@@ -34,6 +33,7 @@ from .readiness_presentation import (
     BULK_SALT,
     ROW_SALT,
     apply_readiness_text,
+    apply_work_statuses,
     finish_readiness_content,
     matching_readiness_ids,
     queue_readiness_rows,
@@ -238,7 +238,6 @@ class Index(ListView):
         )
         items = items.annotate(
             latest_run_id=Subquery(latest_run.values("pk")[:1]),
-            latest_native_outcome=Subquery(latest_run.values("native_outcome")[:1]),
             latest_fix_intent=Subquery(
                 latest_run.values("configuration_snapshot__fix_intent")[:1]
             ),
@@ -251,6 +250,7 @@ class Index(ListView):
         )
         page = Paginator(items, 25).get_page(request.GET.get("page"))
         items = list(page)
+        apply_work_statuses(items)
         rows, facts = queue_readiness_rows(
             items, project_access, followup_configurations
         )
@@ -264,10 +264,6 @@ class Index(ListView):
             )
             item.waiting_reason = wait
             item.runner_wait_reason = runner_waits.get(item.pk, "")
-            if item.status == QueueItem.Status.FAILED:
-                item.automatic_outcome = AUTOMATIC_OUTCOME_LABELS.get(
-                    item.latest_native_outcome, ""
-                )
             if item.source == QueueItem.Source.ANALYSIS:
                 item.is_analysis = True
                 continue
@@ -325,6 +321,10 @@ class Index(ListView):
         }
         filters = {key: value for key, value in filters.items() if value}
         total = sum(counts.values())
+        statuses = [
+            (value, "Failed or blocked" if value == QueueItem.Status.FAILED else label)
+            for value, label in QueueItem.Status.choices
+        ]
         status_links = [
             {
                 "value": value,
@@ -332,7 +332,7 @@ class Index(ListView):
                 "query": urlencode({**filters, "status": value} if value else filters),
                 "count": counts.get(value, 0) if value else total,
             }
-            for value, label in [("", "All work"), *QueueItem.Status.choices]
+            for value, label in [("", "All work"), *statuses]
         ]
         if status:
             filters["status"] = status
@@ -364,7 +364,8 @@ class Index(ListView):
             "query": query,
             "priority": priority,
             "status": status,
-            "statuses": QueueItem.Status.choices,
+            "status_label": dict(statuses).get(status, ""),
+            "statuses": statuses,
             "status_links": status_links,
             "clear_filters_query": urlencode({"status": status}) if status else "",
             "priorities": QueueItem.Priority.choices,
@@ -406,7 +407,7 @@ def issue_readiness(request, pk):
     versions = request.POST.getlist("version")
     if (
         len(actions) != 1
-        or actions[0] not in ("ignore", "restore", "reset")
+        or actions[0] not in ("ignore", "restore", "reset", "reassess")
         or len(versions) != 1
     ):
         return HttpResponseBadRequest("Invalid issue readiness action.")
@@ -425,6 +426,7 @@ def issue_readiness(request, pk):
             "ignore": "Issue ignored.",
             "restore": "Issue restored.",
             "reset": "Issue reset for assessment.",
+            "reassess": "Issue queued for reassessment.",
         }
         messages.success(request, label[action])
     else:

@@ -70,12 +70,20 @@ def capture(page, name, viewport, *, full_page=True):
 def queue_captures(page, name, viewport, proof):
     open_page(page, f"/queue/?project={proof['project_id']}&readiness=waiting", "Queue")
     row = page.get_by_role("row").filter(has_text="Implement the shared frame protocol")
-    expect(row.locator(".queue-readiness .status-pill")).to_have_text("Waiting")
+    expect(row.locator(".queue-readiness .status-pill")).to_have_text(
+        "Waiting for dependency"
+    )
     expect(row.locator(".readiness-reason")).to_have_text(
         "Waiting for verified merge of #1."
     )
     row.locator(".readiness-details > summary").click()
-    expect(row.locator(".readiness-detail-body")).to_contain_text("Prerequisites #1.")
+    details = row.locator(".readiness-detail-body")
+    expect(details).to_contain_text("Prerequisites #1.")
+    expect(
+        details.get_by_role("link", name="Issue #1 · blocking prerequisite", exact=True)
+    ).to_have_attribute("href", "https://github.com/example/project/issues/1")
+    expect(details.get_by_role("button", name="Ignore", exact=True)).to_be_visible()
+    expect(details.get_by_role("button")).to_have_count(1)
     style = page.request.get(f"{BASE}/static/work_queue/queue.css", timeout=5000)
     if style.status != 200 or "text/css" not in style.headers.get("content-type", ""):
         raise RuntimeError("The app image did not serve Queue styles.")

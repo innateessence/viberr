@@ -4,9 +4,14 @@ from datetime import datetime
 from uuid import UUID, uuid5
 
 from viberr_executor.artifacts import unpack
+from viberr_executor.build_downloads import SETUP_WAIT_REASONS, DownloadExit
 from viberr_executor.build_plan import parse_build_plan, validate_locks
 from viberr_executor.contracts import Manifest, Rejected, canonical, digest, sha256
-from viberr_executor.dynamic_build import SETUP_PROFILE_ID, context_document
+from viberr_executor.dynamic_build import (
+    BUILD_WAITING_EXPORT_ERROR,
+    SETUP_PROFILE_ID,
+    context_document,
+)
 
 from .native_contract import sha, validate_execution_identity
 
@@ -165,6 +170,30 @@ def checked_plan(session, *, metadata_only):
     return plan
 
 
+def setup_wait_is_environment(result, deadline):
+    exit_code = result.get("exit_code")
+    started_at, ended_at = result.get("started_at"), result.get("ended_at")
+    return (
+        type(exit_code) is int
+        and exit_code in (DownloadExit.UNAVAILABLE, DownloadExit.WORKSPACE)
+        and result.get("export_error") == BUILD_WAITING_EXPORT_ERROR
+        and result.get("wait_reason") == SETUP_WAIT_REASONS[exit_code]
+        and result.get("canceled") is False
+        and result.get("timed_out") is False
+        and result.get("log_truncated") is False
+        and {
+            "error",
+            "artifact",
+            "dynamic_build",
+            "automatic_checks",
+            "tool_resolution",
+        }.isdisjoint(result)
+        and type(started_at) in (int, float)
+        and type(ended_at) in (int, float)
+        and 0 < started_at <= ended_at < deadline
+    )
+
+
 def automatic_outcome(entry, observed, binding, plan):
     """Read the protected setup or verification result before accepting the exit status."""
     from viberr_executor.automatic_evidence import (
@@ -193,8 +222,13 @@ def automatic_outcome(entry, observed, binding, plan):
     ):
         raise Rejected("Automatic operation differs from its sealed worker receipt.")
 
+    deadline = datetime.fromisoformat(entry["manifest"]["deadline"]).timestamp()
     if entry["id"] == "setup":
-        if result.get("dynamic_build", {}).get("plan_digest") == binding["plan_digest"]:
+        build = result.get("dynamic_build")
+        if (
+            isinstance(build, dict)
+            and build.get("plan_digest") == binding["plan_digest"]
+        ):
             return {}
         reason = result.get("wait_reason")
         if (
@@ -209,6 +243,7 @@ def automatic_outcome(entry, observed, binding, plan):
             }
         return {
             "state": "waiting",
+            "environment_blocker": setup_wait_is_environment(result, deadline),
             "automatic_blocker": (
                 reason
                 if isinstance(reason, str) and 0 < len(reason) <= 500
@@ -225,7 +260,6 @@ def automatic_outcome(entry, observed, binding, plan):
         }
 
     ended_at = result.get("ended_at")
-    deadline = datetime.fromisoformat(entry["manifest"]["deadline"]).timestamp()
     if result.get("canceled") is False and (
         result.get("timed_out") is True
         or (type(ended_at) in {int, float} and deadline <= ended_at < float("inf"))

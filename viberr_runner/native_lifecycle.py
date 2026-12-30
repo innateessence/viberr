@@ -9,7 +9,12 @@ from subprocess import TimeoutExpired
 import time
 from uuid import uuid4
 
-from .automatic import AutomaticChecksError, TERMINAL_OUTCOMES, automatic_project
+from .automatic import (
+    ENVIRONMENT_BLOCKED,
+    AutomaticChecksError,
+    TERMINAL_OUTCOMES,
+    automatic_project,
+)
 from .client import (
     APIError,
     AmbiguousRequest,
@@ -1838,6 +1843,15 @@ class NativeLifecycle:
             raise NativeFailure(
                 "Automatic merge is disabled; a human must merge the pull request."
             )
+        environment = self.snapshot.get("automatic_environment")
+        if (
+            environment
+            and self.executor.capabilities().get("automatic_environment") != environment
+        ):
+            raise AutomaticChecksError(
+                "The qualified Automatic environment changed after the claim. Retry with the current worker environment.",
+                "waiting",
+            )
 
     def start_issue_branch(self):
         if (
@@ -2350,7 +2364,12 @@ class NativeLifecycle:
         return "pending"
 
     def automatic_block(self, error):
-        self.native.update(outcome=error.outcome, failure=str(error)[:2000])
+        outcome = (
+            ENVIRONMENT_BLOCKED
+            if getattr(error, "environment_blocker", False)
+            else error.outcome
+        )
+        self.native.update(outcome=outcome, failure=str(error)[:2000])
         self.save()
         return self.finish_failure()
 

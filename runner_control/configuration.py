@@ -1144,6 +1144,7 @@ def locked_configuration_snapshot(
     analysis=False,
     triage=False,
     document=None,
+    environment_retry=False,
 ):
     # The caller owns the claim transaction; configuration writers share this lock.
     RunnerSettings.objects.get_or_create(pk=1)
@@ -1151,7 +1152,7 @@ def locked_configuration_snapshot(
     list(Credential.objects.select_for_update().values_list("pk", flat=True))
     if document is None:
         document = configuration_document(runner)
-    elif triage:
+    elif triage or environment_retry:
         profile_id = document["runner_configuration_id"]
         document = next(
             (
@@ -1190,6 +1191,12 @@ def locked_configuration_snapshot(
     if triage and (not document["global"]["enabled"] or document["global"]["paused"]):
         raise ValidationError(
             {"configuration": "Issue assessment is disabled or paused."}
+        )
+    if environment_retry and (
+        not document["global"]["enabled"] or document["global"]["paused"]
+    ):
+        raise ValidationError(
+            {"configuration": "The selected runner profile is disabled or paused."}
         )
     stages = workflow_stages(effective["effective"], mode)
     for stage in stages:

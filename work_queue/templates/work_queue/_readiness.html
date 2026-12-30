@@ -1,7 +1,7 @@
 <td class="queue-readiness workspace-row-wide" role="cell">
   <span class="workspace-cell-label" aria-hidden="true">Readiness</span>
   {% if decision.state %}
-  <span class="status-pill readiness-{{ decision.state }}">{{ decision.label }}</span>
+  {% if not item.automatic_blocked or decision.state == 'stale' or decision.state == 'ignored' %}<span class="status-pill readiness-{{ decision.state }}">{{ decision.label }}</span>{% endif %}
   {% if decision.reason %}<p class="readiness-reason">{{ decision.reason|truncatechars:125 }}</p>{% endif %}
   {% if decision.assessment or decision.blockers or decision.history or decision.action or decision.can_ignore or decision.reason|length > 125 %}
   <details class="item-details readiness-details">
@@ -46,6 +46,7 @@
         {% csrf_token %}
         <input type="hidden" name="version" value="{{ decision.version }}">
         {% if decision.action == 'reset' %}<button class="button-filter" type="submit" name="action" value="reset">Reset</button>{% endif %}
+        {% if decision.action == 'reassess' %}<button class="button-filter" type="submit" name="action" value="reassess">Reassess</button>{% endif %}
         {% if decision.action == 'ignore' or decision.can_ignore %}<button class="button-filter" type="submit" name="action" value="ignore">Ignore</button>{% endif %}
         {% if decision.action == 'restore' %}<button class="button-filter" type="submit" name="action" value="restore">Restore</button>{% endif %}
       </form>

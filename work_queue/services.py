@@ -18,6 +18,11 @@ from viberr_runner.analysis_contract import (
     AnalysisContractError,
     validate_analysis_identity,
 )
+from viberr_runner.automatic import (
+    ENVIRONMENT_BLOCKED,
+    TERMINAL_OUTCOMES,
+    automatic_project,
+)
 from viberr_runner.triage import TriageError
 
 from .decisions import (
@@ -43,6 +48,7 @@ from .decisions import (
     current_assessment,
     dependency_wait_reason as dependency_wait_reason,
     issue_priority as issue_priority,
+    issue_readiness,
     issue_selection_wait_reason as issue_selection_wait_reason,
     issue_source_wait_reason as issue_source_wait_reason,
     issue_work_wait_reason as issue_work_wait_reason,
@@ -64,6 +70,7 @@ from .models import IssueDecision, MergeEvidence, QueueItem
 from .trial_scope import (
     TRIAL_SCOPE_CONFLICT,
     current_trial_scope,
+    restrict_trial_items,
     trial_claim_allowed,
     trial_item_allowed,
 )
@@ -520,9 +527,12 @@ def _owns_triage_reservation(item):
 
 
 def _apply_readiness_action(item, action, version):
-    if item.assessment_version != version or action not in readiness_actions(item):
+    if item.assessment_version != version:
         return False
-    if item.claim_token and not _owns_triage_reservation(item):
+    blocked = bool(automatic_wait_attempt(item))
+    if action not in readiness_actions(item, blocked=blocked):
+        return False
+    if item.claim_token and not blocked and not _owns_triage_reservation(item):
         return False
     assessment = {}
     if action == "ignore":
@@ -530,7 +540,12 @@ def _apply_readiness_action(item, action, version):
             **(item.assessment if isinstance(item.assessment, dict) else {}),
             "ignored": True,
         }
-    event = {"ignore": "ignored", "restore": "restored", "reset": "reset"}[action]
+    event = {"ignore": "ignored", "restore": "restored"}.get(action, action)
+    if blocked and action in ("restore", "reset"):
+        if not reset_retry_item(item):
+            return False
+        if item.issue_state == QueueItem.IssueState.CLOSED:
+            QueueItem.objects.filter(pk=item.pk).update(status=QueueItem.Status.CLOSED)
     QueueItem.objects.filter(pk=item.pk).update(
         assessment=assessment,
         assessment_version=version + 1,
@@ -1477,6 +1492,136 @@ def reset_retry_item(item):
     )
 
 
+def automatic_wait_attempt(item, run=None):
+    """A terminal Automatic blocker is retryable only before any delivery side effect."""
+    from runner_control.auth import token_digest
+    from runner_control.models import RetainedFix, Run, RunEvidence
+
+    if (
+        item.status != QueueItem.Status.FAILED
+        or item.source in READ_ONLY_SOURCES
+        or item.followup
+        or item.result_url
+        or not item.claim_token
+    ):
+        return None
+    attempts = Run.objects.filter(item=item).order_by("-created_at", "-pk")
+    run = run or attempts.first()
+    if (
+        run is None
+        or run.state != Run.State.COMPLETED
+        or run.result_status != QueueItem.Status.FAILED
+        or run.native_outcome not in TERMINAL_OUTCOMES
+        or run.configuration_snapshot.get("execution_kind") != "native"
+        or not automatic_project(run.configuration_snapshot)
+        or run.configuration_snapshot.get("followup")
+        or run.configuration_snapshot.get("retained_fix")
+        or run.cancellation_requested_at
+        or run.result_url
+        or token_digest(str(item.claim_token)) != run.claim_digest
+        or attempts.values_list("pk", flat=True).first() != run.pk
+        or attempts.filter(state=Run.State.ACTIVE).exists()
+        or RetainedFix.objects.filter(original__item=item).exists()
+        or not run.evidence.filter(kind="native_termination").exists()
+    ):
+        return None
+    if (
+        RunEvidence.objects.filter(run__item=item)
+        .filter(
+            Q(kind__in=("native_delivery", "verified_delivery"))
+            | Q(kind="native_intent", payload__kind="delivery")
+        )
+        .exists()
+    ):
+        return None
+    return run
+
+
+def automatic_wait_can_retry(item, run):
+    if not trial_item_allowed(item, current_trial_scope()):
+        return False
+    if item.source == QueueItem.Source.GITHUB and (
+        issue_readiness(item)[0] != "ready"
+        or run.source_snapshot.get("assessment") != current_assessment(item)
+        or run.source_snapshot.get("revision") != item.issue_revision
+        or issue_work_wait_reason(item)
+    ):
+        return False
+    return not source_wait_reason(item)
+
+
+def automatic_environment_candidates(runner, configurations):
+    """Offer a settled environment blocker only to the profile that can retry it."""
+    from runner_control.automatic_recovery import (
+        automatic_environment_changed,
+        qualified_automatic_environment,
+    )
+    from runner_control.models import Run
+
+    if not configurations:
+        return {}
+    latest_attempt = Run.objects.filter(item_id=OuterRef("pk")).order_by(
+        "-created_at", "-pk"
+    )
+    waiting = restrict_trial_items(
+        QueueItem.objects.filter(
+            project_id__in=configurations, status=QueueItem.Status.FAILED
+        )
+        .annotate(
+            latest_outcome=Subquery(latest_attempt.values("native_outcome")[:1]),
+            latest_runner=Subquery(latest_attempt.values("runner_id")[:1]),
+        )
+        .filter(latest_outcome=ENVIRONMENT_BLOCKED, latest_runner=runner.pk),
+        current_trial_scope(),
+    )
+    waiting = list(waiting.select_related("project"))
+    if not waiting:
+        return {}
+    environment = qualified_automatic_environment(runner)
+    eligible = {}
+    for item in waiting:
+        run = automatic_wait_attempt(item)
+        if run is None:
+            continue
+        snapshot = run.configuration_snapshot
+        if snapshot.get("automatic_environment_retry"):
+            continue
+        profile_id = snapshot.get("runner_configuration_id")
+        configured = configurations[item.project_id].get(profile_id)
+        if (
+            configured
+            and automatic_environment_changed(
+                snapshot, configured[0].get("execution_policy"), environment
+            )
+            and automatic_wait_can_retry(item, run)
+        ):
+            eligible[item.pk] = profile_id
+    return eligible
+
+
+def requeue_environment_claim(item, runner, snapshot, environment):
+    """Reset the previous attempt inside the locked claim transaction."""
+    from runner_control.automatic_recovery import automatic_environment_changed
+
+    run = automatic_wait_attempt(item)
+    if (
+        run is None
+        or run.runner_id != runner.pk
+        or run.native_outcome != ENVIRONMENT_BLOCKED
+        or run.configuration_snapshot.get("automatic_environment_retry")
+        or run.configuration_snapshot.get("runner_configuration_id")
+        != snapshot.get("runner_configuration_id")
+        or not automatic_environment_changed(
+            run.configuration_snapshot, snapshot.get("execution_policy"), environment
+        )
+        or not automatic_wait_can_retry(item, run)
+        or not reset_retry_item(item)
+    ):
+        return False
+    item.refresh_from_db()
+    return True
+
+
 def review_retry_available(item, run):
     from runner_control.models import Run
 
@@ -1583,6 +1728,22 @@ def requeue_items(
     list(retryable.select_for_update().order_by("pk"))
     immediate = []
     for item in retryable:
+        latest = Run.objects.filter(item=item).order_by("-created_at", "-pk").first()
+        if (
+            item.status == QueueItem.Status.FAILED
+            and latest
+            and latest.native_outcome in TERMINAL_OUTCOMES
+        ):
+            run = automatic_wait_attempt(item, latest)
+            if (
+                run is None
+                or not automatic_wait_can_retry(item, run)
+                or not reset_retry_item(item)
+            ):
+                summary["held"] += 1
+            else:
+                summary["requeued"] += 1
+            continue
         if not retained_retry_allowed(item, permitted=retry_retained):
             summary["held"] += 1
             continue
