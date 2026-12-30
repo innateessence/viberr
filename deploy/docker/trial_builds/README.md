@@ -86,3 +86,10 @@ directory, consumes an exact artifact lock through the local module proxy,
 and runs two black-box tests through the pinned Node test harness. It repeats
 with the UUID dependency changed from v1.5.0 to v1.6.0 and a deliberately
 broken assertion. Both ecosystems reuse the supplied-plan downloads.
+
+## Modern mobile environment probes
+
+The [mobile environment probes](automatic_env/README.md) run separately from
+the supplied-plan rehearsal. They record real package acquisition, offline
+Zeus build attempts, and the prerequisites for Android and Zepp OS screen
+capture under the Docker boundary.
