@@ -44,6 +44,7 @@ from .decisions import (
     assessment_state,
     branch_wait_reason as branch_wait_reason,
     claimable_items as claimable_items,
+    coding_attempts,
     coding_source_wait_reason,
     current_assessment,
     dependency_wait_reason as dependency_wait_reason,
@@ -479,8 +480,18 @@ def source_wait_reason(
             if reason:
                 return reason
             followup = item.followup
-        elif native_delivery_exists(item, facts=facts):
-            return "Prior native delivery requires reconciliation before another execution."
+        else:
+            if native_delivery_exists(item, facts=facts):
+                return "Prior native delivery requires reconciliation before another execution."
+            previous = (
+                facts.coding_snapshots.get(item.pk)
+                if facts is not None
+                else coding_attempts([item.pk])
+                .values_list("configuration_snapshot", flat=True)
+                .first()
+            )
+            if reason := automatic_retry_reason(item, previous):
+                return reason
     elif run is not None:
         followup = run.configuration_snapshot.get("followup")
     return coding_source_wait_reason(
@@ -529,7 +540,8 @@ def _owns_triage_reservation(item):
 def _apply_readiness_action(item, action, version):
     if item.assessment_version != version:
         return False
-    blocked = bool(automatic_wait_attempt(item))
+    previous = automatic_wait_attempt(item)
+    blocked = previous is not None
     if action not in readiness_actions(item, blocked=blocked):
         return False
     if item.claim_token and not blocked and not _owns_triage_reservation(item):
@@ -541,8 +553,10 @@ def _apply_readiness_action(item, action, version):
             "ignored": True,
         }
     event = {"ignore": "ignored", "restore": "restored"}.get(action, action)
-    if blocked and action in ("restore", "reset"):
-        if not reset_retry_item(item):
+    if previous is not None and action in ("restore", "reset"):
+        if automatic_retry_reason(
+            item, previous.configuration_snapshot
+        ) or not reset_retry_item(item):
             return False
         if item.issue_state == QueueItem.IssueState.CLOSED:
             QueueItem.objects.filter(pk=item.pk).update(status=QueueItem.Status.CLOSED)
@@ -1513,7 +1527,7 @@ def automatic_wait_attempt(item, run=None):
         or run.result_status != QueueItem.Status.FAILED
         or run.native_outcome not in TERMINAL_OUTCOMES
         or run.configuration_snapshot.get("execution_kind") != "native"
-        or not automatic_project(run.configuration_snapshot)
+        or not automatic_attempt(run.configuration_snapshot)
         or run.configuration_snapshot.get("followup")
         or run.configuration_snapshot.get("retained_fix")
         or run.cancellation_requested_at
@@ -1538,7 +1552,9 @@ def automatic_wait_attempt(item, run=None):
 
 
 def automatic_wait_can_retry(item, run):
-    if not trial_item_allowed(item, current_trial_scope()):
+    if automatic_retry_reason(
+        item, run.configuration_snapshot
+    ) or not trial_item_allowed(item, current_trial_scope()):
         return False
     if item.source == QueueItem.Source.GITHUB and (
         issue_readiness(item)[0] != "ready"
@@ -1548,6 +1564,47 @@ def automatic_wait_can_retry(item, run):
     ):
         return False
     return not source_wait_reason(item)
+
+
+def automatic_retry_selection_reason(item):
+    if item.project.validation_profile != ValidationChecks.AUTOMATIC:
+        return "Retry requires this project's original Automatic check selection."
+    return ""
+
+
+def automatic_attempt(snapshot):
+    if not isinstance(snapshot, dict) or snapshot.get("workflow") in (
+        "analysis",
+        "review",
+        "triage",
+    ):
+        return False
+    policy = snapshot.get("execution_policy")
+    return (
+        "project_setup_version" in snapshot
+        or "project_setup_recipe_digest" in snapshot
+        or "automatic_environment" in snapshot
+        or snapshot.get("validation_profile") == ValidationChecks.AUTOMATIC
+        or isinstance(policy, dict)
+        and policy.get("validation_profile") == ValidationChecks.AUTOMATIC
+    )
+
+
+def automatic_retry_reason(item, snapshot):
+    from runner_control.automatic_recovery import (
+        LEGACY_AUTOMATIC_HOLD,
+        project_setup_claim,
+    )
+
+    if not automatic_attempt(snapshot):
+        return ""
+    if (
+        not isinstance(snapshot.get("execution_policy"), dict)
+        or not automatic_project(snapshot)
+        or not project_setup_claim(snapshot)
+    ):
+        return LEGACY_AUTOMATIC_HOLD
+    return automatic_retry_selection_reason(item)
 
 
 def automatic_environment_candidates(runner, configurations):
@@ -1590,6 +1647,7 @@ def automatic_environment_candidates(runner, configurations):
         configured = configurations[item.project_id].get(profile_id)
         if (
             configured
+            and automatic_project(configured[0])
             and automatic_environment_changed(
                 snapshot, configured[0].get("execution_policy"), environment
             )
@@ -1608,6 +1666,7 @@ def requeue_environment_claim(item, runner, snapshot, environment):
         run is None
         or run.runner_id != runner.pk
         or run.native_outcome != ENVIRONMENT_BLOCKED
+        or not automatic_project(snapshot)
         or run.configuration_snapshot.get("automatic_environment_retry")
         or run.configuration_snapshot.get("runner_configuration_id")
         != snapshot.get("runner_configuration_id")
@@ -1728,7 +1787,11 @@ def requeue_items(
     list(retryable.select_for_update().order_by("pk"))
     immediate = []
     for item in retryable:
-        latest = Run.objects.filter(item=item).order_by("-created_at", "-pk").first()
+        latest = coding_attempts([item.pk]).first()
+        snapshot = latest.configuration_snapshot if latest else None
+        if automatic_retry_reason(item, snapshot):
+            summary["held"] += 1
+            continue
         if (
             item.status == QueueItem.Status.FAILED
             and latest
@@ -1752,7 +1815,8 @@ def requeue_items(
             summary["held"] += 1
             continue
         if active and (
-            active.configuration_snapshot.get("fix_intent") == "private"
+            automatic_attempt(active.configuration_snapshot)
+            or active.configuration_snapshot.get("fix_intent") == "private"
             or active.evidence.filter(kind="native_intent").exists()
         ):
             from runner_control.recovery_services import record_cancellation_request
@@ -1777,7 +1841,7 @@ def requeue_items(
             )
             summary["pending"] += 1
             continue
-        if native_delivery_exists(item):
+        if automatic_attempt(snapshot) or native_delivery_exists(item):
             summary["held"] += 1
             continue
         immediate.append(item)

@@ -16,7 +16,6 @@ from .models import Run, RunEvidence, RunnerIdentity
 from .native_services import (
     passing_workspace_validation,
     validate_automatic_binding,
-    validate_automatic_dispatch,
     validation_profile_binding,
 )
 from .retained_selection import retained_checks_digest
@@ -171,16 +170,13 @@ class AutomaticDispatchTests(TestCase):
                 },
             },
         }
-        self.independent = deepcopy(self.builder)
-        self.independent["data"]["purpose"] = "independent"
 
     def record(self, kind, payload):
         return RunEvidence.objects.create(
             run=self.run, operation_id=uuid4(), kind=kind, payload=payload
         )
 
-    def test_builder_receipt_cannot_authorize_completion_or_a_second_checkpoint(self):
-        validate_automatic_dispatch(self.run, self.builder)
+    def test_archived_builder_receipt_cannot_authorize_completion(self):
         builder = self.record("native_intent", self.builder)
         self.record(
             "native_validation",
@@ -194,8 +190,6 @@ class AutomaticDispatchTests(TestCase):
             passing_workspace_validation(
                 self.run, None, str(self.workspace.operation_id), {}
             )
-        with self.assertRaisesMessage(RunConflict, "Reconcile the registered"):
-            validate_automatic_dispatch(self.run, self.builder)
 
     def test_missing_input_failure_only_references_the_current_inspected_workspace(
         self,
@@ -215,35 +209,3 @@ class AutomaticDispatchTests(TestCase):
         self.record("native_workspace", {"attempt": 1})
         with self.assertRaisesMessage(RunConflict, "current inspected missing inputs"):
             bind_checks(self.run, failure)
-
-    def test_independent_dispatch_requires_current_exact_passing_builder_checkpoint(
-        self,
-    ):
-        with self.assertRaisesMessage(RunConflict, "requires passing builder checks"):
-            validate_automatic_dispatch(self.run, self.independent)
-        builder = self.record("native_intent", self.builder)
-        receipt = self.record(
-            "native_validation",
-            {
-                "intent_id": str(builder.operation_id),
-                "state": "failed",
-                "purpose": "builder",
-            },
-        )
-        with self.assertRaisesMessage(RunConflict, "same passing builder checkpoint"):
-            validate_automatic_dispatch(self.run, self.independent)
-        receipt.payload["state"] = "passed"
-        receipt.save(update_fields=["payload"])
-        validate_automatic_dispatch(self.run, self.independent)
-        different_worker = deepcopy(self.independent)
-        different_worker["data"]["automatic"]["execution_identity"]["worker_boot"] = (
-            str(uuid4())
-        )
-        with self.assertRaisesMessage(RunConflict, "same passing builder checkpoint"):
-            validate_automatic_dispatch(self.run, different_worker)
-        self.record("native_intent", self.independent)
-        with self.assertRaisesMessage(RunConflict, "same passing builder checkpoint"):
-            validate_automatic_dispatch(self.run, self.independent)
-        self.record("native_workspace", {})
-        with self.assertRaisesMessage(RunConflict, "current candidate"):
-            validate_automatic_dispatch(self.run, self.independent)

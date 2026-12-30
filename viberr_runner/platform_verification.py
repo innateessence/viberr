@@ -1,4 +1,4 @@
-"""Identify platform verification from repository files and accepted intake."""
+"""Add mandatory platform obligations from inspected source and accepted intake."""
 
 import json
 from pathlib import PurePosixPath
@@ -29,10 +29,7 @@ ZEPP_UI_USAGE = re.compile(r"\b(?:Page|WatchFace|AppWidget|createWidget)\s*\(")
 ZEPP_UI_MODULES = {"page", "watchface", "app-widget", "setting"}
 ZEPP_SOURCE_SUFFIXES = {".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx", ".cts", ".mts"}
 ZEPP_TEST_DIRECTORIES = {"test", "tests", "__tests__"}
-ANDROID_PACKAGE_PREFIXES = {
-    "AndroidManifest.xml": "03000800",
-    "classes.dex": "6465780a",
-}
+UNSAFE_ROOT = re.compile(r"[\x00-\x1f\x7f\\\ud800-\udfff]")
 
 
 class PlatformVerificationError(ValueError):
@@ -104,16 +101,26 @@ def platform_test_path(path, platform):
     )
 
 
-def zepp_visual_path(path, relative, entries):
-    if path.name == ZEPP_MANIFEST or path in entries or path.with_suffix("") in entries:
+def zepp_visual_path(path, relative, entries, *, project_setup=False):
+    if path.name == ZEPP_MANIFEST or path in entries:
+        return True
+    if project_setup:
+        leading_dots = len(path.name) - len(path.name.lstrip("."))
+        if any(
+            char == "." and path.with_name(path.name[:index]) in entries
+            for index, char in enumerate(path.name)
+            if index > leading_dots
+        ):
+            return True
+    elif path.with_suffix("") in entries:
         return True
     parts = relative.parts
     source = parts[1:] if parts[:1] == ("src",) else parts
-    if len(source) < 2 or source[0] in ZEPP_TEST_DIRECTORIES:
+    if len(source) < 2 or (not project_setup and source[0] in ZEPP_TEST_DIRECTORIES):
         return False
     directories = {part.lower() for part in source[:-1]}
     return "assets" in directories or (
-        path.suffix.lower() in ZEPP_SOURCE_SUFFIXES
+        (project_setup or path.suffix.lower() in ZEPP_SOURCE_SUFFIXES)
         and bool(directories & {"page", "pages", "watchface"})
     )
 
@@ -156,7 +163,7 @@ def intake_platforms(intake):
     }
 
 
-def changed_platforms(paths, before, after):
+def changed_platforms(paths, before, after, *, project_setup=False):
     old_projects, new_projects = platform_projects(before), platform_projects(after)
     projects = {
         platform: new_projects[platform] | old_projects[platform]
@@ -164,6 +171,14 @@ def changed_platforms(paths, before, after):
     }
     affected = {platform: set() for platform in PLATFORMS}
     for path in map(PurePosixPath, paths):
+        if project_setup:
+            for platform, roots in projects.items():
+                affected[platform].update(
+                    root
+                    for root in roots
+                    if path.is_relative_to(root) or root.is_relative_to(path.parent)
+                )
+            continue
         if (
             path.suffix in {".kt", ".java"}
             or path.name.lower() == ANDROID_MANIFEST
@@ -205,130 +220,63 @@ def changed_platforms(paths, before, after):
     }
 
 
+def _valid_platform_root(root):
+    if (
+        not isinstance(root, str)
+        or not root
+        or len(root) > 512
+        or UNSAFE_ROOT.search(root)
+    ):
+        return False
+    if root == ".":
+        return True
+    parts = root.split("/")
+    return (
+        len(root.encode()) <= 512
+        and len(parts) <= 32
+        and all(
+            part not in {"", ".", "..", ".git"} and len(part.encode()) <= 255
+            for part in parts
+        )
+    )
+
+
 def verified_platforms(value):
     if not isinstance(value, dict) or value.keys() - PLATFORMS:
         raise PlatformVerificationError("Invalid platform verification inventory.")
-    from viberr_executor.build_plan import relative_path
-
     for roots in value.values():
-        if (
-            not isinstance(roots, list)
-            or not 1 <= len(roots) <= 128
-            or roots != sorted({relative_path(root, root=True) for root in roots})
-        ):
+        if not isinstance(roots, list) or not 1 <= len(roots) <= 128:
+            raise PlatformVerificationError("Platform project roots must be bounded.")
+        if not all(_valid_platform_root(root) for root in roots):
+            raise PlatformVerificationError("Invalid bounded relative platform root.")
+        if roots != sorted(set(roots)):
             raise PlatformVerificationError(
                 "Platform project roots must be sorted and unique."
             )
 
 
-def _android_package(output):
-    from viberr_executor.build_plan import android_apk_evidence
-
-    if not android_apk_evidence(
-        output["kind"], output["path"], output.get("required_entries", ())
-    ):
-        return False
-    prefixes = output.get("entry_prefixes", {})
-    return all(
-        prefixes.get(name, "").lower().startswith(prefix)
-        for name, prefix in ANDROID_PACKAGE_PREFIXES.items()
-    )
-
-
-def _zepp_package(output):
-    from viberr_executor.build_plan import zepp_zab_evidence
-
-    return zepp_zab_evidence(
-        output["kind"], output["path"], output.get("required_entries", ())
-    )
-
-
-def _junit(check, platform):
-    executable, *args = check["argv"]
-    if not executable.startswith("${TOOLS}/") or not any(
-        output["kind"] == "junit" for output in check["evidence"]
-    ):
-        return False
-    name = PurePosixPath(executable).name
-    if platform == ZEPP_OS:
-        return name == "node" and (
-            "--test" in args
-            or any(
-                arg.startswith("${TOOLS}/")
-                and PurePosixPath(arg).stem in {"jest", "mocha", "vitest"}
-                for arg in args
-            )
+def require_qualified_platform_evidence(platforms):
+    verified_platforms(platforms)
+    required = []
+    if ANDROID in platforms:
+        required.append(
+            "Android requires executed unit tests with JUnit results, Android lint, "
+            "and a compiled APK with a binary manifest and DEX"
         )
-    return name == "java" and (
-        any(
-            arg
-            in {
-                "org.junit.runner.JUnitCore",
-                "org.junit.platform.console.ConsoleLauncher",
-            }
-            for arg in args
+    if ZEPP_OS in platforms:
+        required.append(
+            "Zepp OS requires executed unit tests with JUnit results and "
+            "a compiled ZAB with a manifest and target package"
         )
-        or any(
-            arg.startswith("${TOOLS}/")
-            and PurePosixPath(arg).name.startswith("junit-platform-console")
-            for arg in args
+    if required:
+        raise PlatformVerificationError(
+            "Qualified platform evidence is unavailable for this candidate. "
+            + ". ".join(required)
+            + "."
         )
-        or any(
-            arg
-            in (
-                "org.gradle.launcher.GradleMain",
-                "org.gradle.wrapper.GradleWrapperMain",
-            )
-            for arg in args
-        )
-        and any(re.fullmatch(r"(?:[\w:-]+:)?test(?:[A-Z]\w*)?", arg) for arg in args)
-    )
-
-
-def _scoped_evidence(check, platform, root):
-    cwd = PurePosixPath(check["cwd"])
-    module = PurePosixPath(root)
-    if cwd == module:
-        return check["evidence"]
-    if platform != ANDROID or not module.is_relative_to(cwd):
-        return []
-    prefix = ":" + ":".join(module.relative_to(cwd).parts) + ":"
-    tasks = [
-        arg.removeprefix(prefix) for arg in check["argv"] if arg.startswith(prefix)
-    ]
-    requirements = {"junit": "test", "lint": "lint", "zip": "assemble"}
-    return [
-        output
-        for output in check["evidence"]
-        if output["kind"] in requirements
-        and any(
-            re.fullmatch(rf"{requirements[output['kind']]}(?:[A-Z]\w*)?", task)
-            for task in tasks
-        )
-    ]
 
 
 def require_platform_checks(platforms, checks):
-    for platform, roots in sorted(platforms.items()):
-        for root in roots:
-            scoped = [
-                {**check, "evidence": _scoped_evidence(check, platform, root)}
-                for check in checks
-            ]
-            outputs = [output for check in scoped for output in check["evidence"]]
-            tested = any(_junit(check, platform) for check in scoped)
-            if platform == ANDROID and not (
-                tested
-                and any(output["kind"] == "lint" for output in outputs)
-                and any(_android_package(output) for output in outputs)
-            ):
-                raise PlatformVerificationError(
-                    f"Android project {root} requires JVM unit tests with JUnit results, Android lint, "
-                    "and a compiled APK with a binary manifest and DEX."
-                )
-            if platform == ZEPP_OS and not (
-                tested and any(_zepp_package(output) for output in outputs)
-            ):
-                raise PlatformVerificationError(
-                    f"Zepp OS project {root} requires Node unit tests with JUnit results and a compiled ZAB with a manifest and target package."
-                )
+    # Historical candidate records can be read as-is. New execution needs
+    # candidate-bound, qualified worker evidence rather than a check proposal.
+    require_qualified_platform_evidence(platforms)

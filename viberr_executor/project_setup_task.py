@@ -16,7 +16,6 @@ import sys
 
 from .artifacts import pack
 from .automatic_evidence import inspect_path
-from .automatic_task import CHILD_ARGV, _limit_events
 from .build_downloads import (
     DownloadExit,
     PackageError,
@@ -31,6 +30,7 @@ from .project_acquisition import AcquisitionHold, PublisherInputs, acquisition_h
 from .project_setup import parse_downloads, verify_handoff
 from .runtime import durable
 from .worker import terminate_children
+from .worker_resources import limit_events
 
 COMMAND_PATH = "/usr/local/bin:/usr/bin:/bin"
 ACQUISITION_REPORT = "acquisition.json"
@@ -38,7 +38,14 @@ HANDOFF = "project-handoff.tar"
 SETUP_REPORT = "project-setup.json"
 PROVENANCE = "project-provenance.json"
 CHUNK = 1024 * 1024
-PATH_VARIABLES = re.compile(r"\$\{(INPUTS|TOOLS|SOURCE|SCRATCH)\}")
+PATH_VARIABLES = re.compile(r"\$\{(INPUTS|TOOLS|SOURCE|SCRATCH|VERIFIERS)\}")
+CHILD_ARGV = (
+    "/usr/local/bin/python",
+    "-I",
+    "-m",
+    "viberr_executor.slot_child",
+    "--automatic",
+)
 
 
 class MissingExecutable(Rejected):
@@ -49,11 +56,18 @@ class WorkspaceLimit(Rejected):
     pass
 
 
-def clean_operation_files(directory, *, handoff=False, provenance=False):
+def clean_operation_files(
+    directory, *, handoff=False, provenance=False, verification=False
+):
+    from .project_verification import DETAILS, REPLAY, REPORT
+
     for name, keep in (
         (SETUP_REPORT, False),
         (HANDOFF, handoff),
         (PROVENANCE, provenance),
+        (REPORT, False),
+        (DETAILS, verification),
+        (REPLAY, verification),
     ):
         path = directory / name
         path.with_suffix(".pending").unlink(missing_ok=True)
@@ -138,14 +152,14 @@ def _file(root, relative, limit):
     return {"path": relative, "sha256": checksum.hexdigest(), "size": size}
 
 
-def _executable(argv, cwd, root):
+def _executable(argv, cwd, *roots):
     name = argv[0]
     if "/" in name:
         try:
             resolved = (cwd / name).resolve(strict=True)
         except FileNotFoundError:
             raise MissingExecutable from None
-        if not resolved.is_relative_to(root):
+        if not any(resolved.is_relative_to(root) for root in roots):
             raise Rejected("A project executable escaped its task directory.")
     else:
         installed = shutil.which(name, path=COMMAND_PATH)
@@ -161,16 +175,33 @@ def _executable(argv, cwd, root):
     return str(resolved), checksum.hexdigest()
 
 
-def _launch(argv, cwd, environment, limit, *, stdin=subprocess.DEVNULL):
+def _launch(
+    argv,
+    cwd,
+    environment,
+    limit,
+    *,
+    stdin=subprocess.DEVNULL,
+    check_paths=None,
+    quiet=False,
+):
     read_end, write_end = os.pipe()
     checksum = sha256()
     size = 0
+    launcher = CHILD_ARGV
+    if check_paths is not None:
+        launcher = (*CHILD_ARGV[:-1], "--project-check")
+        environment = {
+            **environment,
+            "VIBERR_PROJECT_CHECK_PATHS": json.dumps(check_paths),
+        }
     with os.fdopen(read_end, "rb") as errors:
         try:
             with subprocess.Popen(
-                [*CHILD_ARGV, str(write_end), str(limit), str(cwd), *argv],
+                [*launcher, str(write_end), str(limit), str(cwd), *argv],
                 stdin=stdin,
                 stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL if quiet else None,
                 env=environment,
                 pass_fds=(write_end,),
             ) as process:
@@ -192,8 +223,9 @@ def _launch(argv, cwd, environment, limit, *, stdin=subprocess.DEVNULL):
                         terminate_children()
                         raise Rejected("Project setup stdout exceeds the log limit.")
                     checksum.update(block)
-                    sys.stdout.buffer.write(block)
-                    sys.stdout.buffer.flush()
+                    if not quiet:
+                        sys.stdout.buffer.write(block)
+                        sys.stdout.buffer.flush()
                 status = process.wait()
         finally:
             if write_end != -1:
@@ -252,7 +284,7 @@ def _seal_tools(tools, limit):
         )
 
 
-def _step(root, step, environment, limit):
+def _step(root, step, environment, limit, *, quiet=False):
     rel = "source" if step["cwd"] == "." else f"source/{step['cwd']}"
     info = inspect_path(root, rel)
     if info is None or not stat.S_ISDIR(info.st_mode):
@@ -267,7 +299,7 @@ def _step(root, step, environment, limit):
         for value in step["argv"]
     ]
     argv[0], executable = _executable(argv, root / rel, root)
-    status, stdout = _launch(argv, root / rel, environment, limit)
+    status, stdout = _launch(argv, root / rel, environment, limit, quiet=quiet)
     outputs = []
     missing = False
     for path, old in before.items():
@@ -343,11 +375,13 @@ def _setup(report, root, context_path, limit):
     }
     launches, handoff = [], []
     pending, failure, reason, status = None, None, "", 0
-    events = _limit_events()
+    events = limit_events()
     try:
         for index, step in enumerate(request["setup"]):
             try:
-                launch, missing = _step(root, step, environment, limit)
+                launch, missing = _step(
+                    root, step, environment, limit, quiet=document["mode"] == "verify"
+                )
             except MissingExecutable:
                 failure = {"kind": "missing_executable", "step": index}
                 print(
@@ -360,7 +394,7 @@ def _setup(report, root, context_path, limit):
                 if (
                     launch["exit_code"] == -signal.SIGXFSZ
                     or not os.statvfs(root).f_bavail
-                    or _limit_events() != events
+                    or limit_events() != events
                 ):
                     reason = "Offline project setup exhausted a worker resource limit."
                 status = 1
@@ -378,9 +412,10 @@ def _setup(report, root, context_path, limit):
                 break
         if not pending and not status:
             _seal_tools(root / "tools", limit)
-            handoff = _handoff(
-                root, request["handoff"], launches, report.parent / HANDOFF
-            )
+            if document["mode"] == "setup":
+                handoff = _handoff(
+                    root, request["handoff"], launches, report.parent / HANDOFF
+                )
     except WorkspaceLimit:
         reason = "The installed project tools exceed the bounded workspace size or file count."
         status = 1
@@ -420,6 +455,10 @@ def main():
         return _acquire()
     if len(sys.argv) == 6 and sys.argv[1] == "setup":
         return _setup(*(Path(value) for value in sys.argv[2:5]), int(sys.argv[5]))
+    if len(sys.argv) == 6 and sys.argv[1] == "verify":
+        from .project_verification import verify
+
+        return verify(*(Path(value) for value in sys.argv[2:5]), int(sys.argv[5]))
     raise Rejected("Unknown registered project setup launcher.")
 
 

@@ -1,9 +1,0 @@
-{
-  "name": "viberr-zepp-build-probe",
-  "version": "1.0.0",
-  "private": true,
-  "devDependencies": {
-    "@zeppos/zeus-cli": "1.10.3",
-    "@types/node": "22.14.0"
-  }
-}

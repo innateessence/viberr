@@ -10,6 +10,22 @@ from .contracts import Limits
 MEMORY_SETTING = "VIBERR_WORKER_MEMORY_LIMIT"
 MIB = 1024**2
 CGROUP_MEMORY_CURRENT = Path("/sys/fs/cgroup/memory.current")
+LIMIT_EVENTS = (
+    (Path("/sys/fs/cgroup/memory.events"), "oom"),
+    (Path("/sys/fs/cgroup/pids.events"), "max"),
+)
+
+
+def limit_events() -> tuple[int, ...]:
+    counts = []
+    for path, name in LIMIT_EVENTS:
+        try:
+            counts.append(
+                int(dict(line.split() for line in path.read_text().splitlines())[name])
+            )
+        except (OSError, ValueError, KeyError):
+            counts.append(0)
+    return tuple(counts)
 
 
 def memory_bytes(value: str) -> int:

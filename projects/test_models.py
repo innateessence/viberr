@@ -4,7 +4,10 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase
+from django.urls import reverse
 from django.utils import timezone
+
+from viberr_runner.policy import ExecutionPolicy
 
 from .models import MAX_OPEN_PRS, Project
 
@@ -724,3 +727,144 @@ class AutomaticValidationProfileMigrationTests(TransactionTestCase):
             ),
             [(profile, True) for profile in choices],
         )
+
+    def test_populated_upgrade_and_schema_rollback_preserve_checks_and_archived_results(
+        self,
+    ):
+        executor = MigrationExecutor(connection)
+        current = executor.loader.graph.leaf_nodes()
+        before = [leaf for leaf in current if leaf[0] != "projects"] + [
+            ("projects", "0013_automatic_validation_profile")
+        ]
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(current))
+        executor.migrate(before)
+        old = executor.loader.project_state(before).apps
+        old_projects = old.get_model("projects", "Project")
+        runner = old.get_model("runner_control", "RunnerIdentity").objects.create(
+            name="archived-runner", enabled=False, token_digest="d" * 64
+        )
+        schedule, _ = old.get_model(
+            "runner_control", "RunnerSchedule"
+        ).objects.get_or_create(pk=1, defaults={"name": "Always on"})
+        runner_policy = ExecutionPolicy(network_hosts=("releases.example.org",))
+        settings = old.get_model("runner_control", "RunnerSettings").objects.create(
+            name="Archived settings",
+            identity=runner,
+            schedule=schedule,
+            execution_policy=runner_policy.to_data(),
+        )
+        approvals = {
+            str(settings.pk): {"identity_id": runner.pk, "source_credential_id": 11}
+        }
+        saved = {}
+        for index, selection in enumerate(
+            (
+                "",
+                "automatic-v1",
+                "viberr-python312-v1",
+                "python312-unittest-v1",
+                "unsupported",
+                "retired-checks",
+            )
+        ):
+            project = old_projects.objects.create(
+                name=f"Project {index}",
+                repository_url=f"https://github.com/example/project-{index}.git",
+                validation_profile=selection,
+                runner_approvals=approvals,
+                backfill_issues=True,
+            )
+            saved[selection] = project.pk
+        auto_id = saved["automatic-v1"]
+        override = {
+            "execution_policy": {"mode": "replace", "value": runner_policy.to_data()}
+        }
+        old.get_model("runner_control", "ProjectRunnerSettings").objects.create(
+            project_id=auto_id, overrides=override
+        )
+        item = old.get_model("work_queue", "QueueItem").objects.create(
+            project_id=auto_id,
+            title="Prior Automatic fix",
+            status="failed",
+            finished_at=timezone.now(),
+        )
+        old_policy = runner_policy.for_project_checks("automatic-v1")
+        snapshot = {
+            "execution_kind": "native",
+            "validation_profile": "automatic-v1",
+            "fix_intent": "private",
+            "execution_policy": old_policy.to_data(),
+            "policy_digest": old_policy.digest,
+        }
+        run = old.get_model("runner_control", "Run").objects.create(
+            runner=runner,
+            item=item,
+            state="completed",
+            stage="finished",
+            result_status="failed",
+            finished_at=item.finished_at,
+            configuration_snapshot=snapshot,
+        )
+        receipt = {
+            "automatic": {"plan_digest": "b" * 64},
+            "source_digest": "a" * 64,
+            "automatic_checks": {
+                "schema_version": 1,
+                "source_digest": "a" * 64,
+                "plan_digest": "b" * 64,
+                "state": "failed",
+                "reason": "Archived check failed.",
+                "tools": [],
+                "checks": [
+                    {
+                        "cwd": "component",
+                        "argv": ["./historical-check"],
+                        "state": "failed",
+                        "exit_code": 1,
+                        "evidence": [],
+                        "reason": "Recorded historical check failure.",
+                    },
+                ],
+            },
+        }
+        evidence = old.get_model("runner_control", "RunEvidence").objects.create(
+            run=run, operation_id=uuid4(), kind="native_validation", payload=receipt
+        )
+
+        for targets in (current, before, current):
+            executor = MigrationExecutor(connection)
+            executor.migrate(targets)
+            models = executor.loader.project_state(targets).apps
+            projects = models.get_model("projects", "Project")
+            for selection, project_id in saved.items():
+                project = projects.objects.get(pk=project_id)
+                self.assertEqual(project.validation_profile, selection)
+                self.assertEqual(project.runner_approvals, approvals)
+                self.assertTrue(project.backfill_issues)
+            self.assertEqual(
+                models.get_model("runner_control", "RunnerSettings")
+                .objects.get(pk=settings.pk)
+                .execution_policy,
+                runner_policy.to_data(),
+            )
+            self.assertEqual(
+                models.get_model("runner_control", "ProjectRunnerSettings")
+                .objects.get(project_id=auto_id)
+                .overrides,
+                override,
+            )
+            self.assertEqual(
+                models.get_model("runner_control", "Run")
+                .objects.get(pk=run.pk)
+                .configuration_snapshot,
+                snapshot,
+            )
+            self.assertEqual(
+                models.get_model("runner_control", "RunEvidence")
+                .objects.get(pk=evidence.pk)
+                .payload,
+                receipt,
+            )
+            if targets == current:
+                response = self.client.get(reverse("runner_plan_detail", args=[run.pk]))
+                self.assertContains(response, "Recorded historical check failure.")

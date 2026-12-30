@@ -157,7 +157,10 @@ def add_build_outputs():
 
     from django.utils import timezone
     from projects.models import Project, ValidationChecks
-    from runner_control.build_outputs import build_output_metadata
+    from runner_control.build_outputs import (
+        build_output_metadata,
+        verify_output_binding,
+    )
     from runner_control.configuration import (
         configuration_document,
         locked_configuration_snapshot,
@@ -210,12 +213,14 @@ def add_build_outputs():
     package = archive_bytes.getvalue()
     proof = automatic_build_receipt(run, package, path=path)
     validation = save_build_output_validation(run, proof)
+    operation_id = UUID(proof["checks"][-1]["receipt"]["operation_id"])
+    binding = verify_output_binding(run, validation, operation_id, path)
     RunBuildOutput.objects.create(
         run=run,
         validation=validation,
-        operation_id=UUID(proof["checks"][-1]["receipt"]["operation_id"]),
+        operation_id=operation_id,
         path=path,
-        tested_commit=proof["automatic"]["commit_sha"],
+        tested_commit=binding.tested_commit,
         size=len(package),
         sha256=sha256(package).hexdigest(),
         expires_at=now + timedelta(days=1),
@@ -501,8 +506,13 @@ def add_queue_readiness():
     from django.utils import timezone
     from projects.models import Project, ProjectMode, ValidationChecks
     from runner_control.auth import token_digest
+    from runner_control.automatic_recovery import (
+        PROJECT_SETUP_RECIPE,
+        PROJECT_SETUP_VERSION,
+    )
     from runner_control.models import Run, RunEvidence, RunnerIdentity
     from viberr_runner.automatic import ENVIRONMENT_BLOCKED
+    from viberr_runner.policy import ExecutionPolicy
     from work_queue.decisions import assessment_input_digest, triage_identity
     from work_queue.github import issue_revision
     from work_queue.models import QueueItem
@@ -589,7 +599,7 @@ def add_queue_readiness():
                 "validation_profile": (
                     ValidationChecks.STDLIB
                     if slug == "tide-cli"
-                    else ValidationChecks.UNSUPPORTED
+                    else ValidationChecks.AUTOMATIC
                 ),
             },
         )
@@ -682,16 +692,18 @@ def add_queue_readiness():
         identity, _ = RunnerIdentity.objects.get_or_create(
             name="queue-blocker-fixture", defaults={"enabled": False}
         )
-        for title, outcome, reason in (
+        for title, outcome, reason, current in (
             (
                 "Run the registry snapshot checks",
                 ENVIRONMENT_BLOCKED,
                 "The qualified worker has no approved SDK package.",
+                False,
             ),
             (
                 "Verify cache behavior offline",
                 "needs_input",
                 "Which offline test command should verify cache precedence?",
+                True,
             ),
         ):
             item = QueueItem.objects.create(
@@ -714,9 +726,17 @@ def add_queue_readiness():
                 claim_digest=token_digest(str(item.claim_token)),
                 configuration_snapshot={
                     "execution_kind": "native",
-                    "execution_policy": {
-                        "validation_profile": ValidationChecks.AUTOMATIC
-                    },
+                    "execution_policy": ExecutionPolicy(
+                        validation_profile=ValidationChecks.AUTOMATIC
+                    ).to_data(),
+                    **(
+                        {
+                            "project_setup_version": PROJECT_SETUP_VERSION,
+                            PROJECT_SETUP_RECIPE: "a" * 64,
+                        }
+                        if current
+                        else {}
+                    ),
                 },
             )
             RunEvidence.objects.create(
@@ -933,6 +953,21 @@ def add_shared_github_connection():
         approve_test_project(project, profile)
 
 
+def add_saved_check_selections():
+    from projects.models import Project
+
+    for viewport in ("desktop", "mobile"):
+        project, created = Project.objects.get_or_create(
+            name=f"Saved unavailable checks {viewport}",
+            repository_url=f"https://github.com/example/saved-checks-{viewport}.git",
+        )
+        if created:
+            # Seed the state left by a retired recipe without submitting it as a new choice.
+            Project.objects.filter(pk=project.pk).update(
+                validation_profile="archived-browser-fixture-recipe"
+            )
+
+
 def main():
     if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1":
         raise RuntimeError("Automatic checks fixtures require disposable acceptance.")
@@ -993,6 +1028,7 @@ def main():
         add_queue_readiness()
         add_subscription_windows()
         add_shared_github_connection()
+        add_saved_check_selections()
         project, created = Project.objects.get_or_create(
             name="Automatic checks example",
             repository_url="https://github.com/example/automatic-checks.git",

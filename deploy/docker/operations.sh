@@ -81,7 +81,7 @@ case "$action" in
         exit 2
       fi
       disposable=1
-      docker compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 app python -m deploy.docker.entrypoint python -m deploy.docker.automatic_checks_browser_fixture
+      docker compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 app python -m deploy.docker.entrypoint python - < deploy/docker/automatic_checks_browser_fixture.py
     fi
     docker build --file deploy/docker/Browser.Dockerfile --tag "$browser_image" . >&2
     docker volume create "$artifact_volume" >/dev/null

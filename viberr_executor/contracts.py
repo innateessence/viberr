@@ -13,11 +13,25 @@ MAX_CONTEXT = 1024 * 1024
 MAX_FILES = 10000
 MAX_LOG = 1024 * 1024
 MAX_RESULT = 20 * 1024 * 1024
-VISUAL_REVIEW_PROFILES = frozenset({"factory-reviewer-ux", "factory-reviewer-ui"})
+VISUAL_REVIEW_PROFILES = frozenset(
+    {
+        "factory-reviewer-ux",
+        "factory-reviewer-ui",
+        "automatic-reviewer-ux",
+        "automatic-reviewer-ui",
+    }
+)
 
 
 class Rejected(ValueError):
     pass
+
+
+BUILD_WAITING_EXPORT_ERROR = "The verified build environment is unavailable."
+
+
+class BuildWaiting(Rejected):
+    """A verified prerequisite or resource hold observed by the worker."""
 
 
 class PhaseEvidenceRejected(Rejected):

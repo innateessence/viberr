@@ -66,6 +66,8 @@ def available_worker(capabilities):
         *identity,
         capabilities.get("profiles"),
         capabilities.get("factory_roles"),
+        capabilities.get("project_roles"),
+        capabilities.get("project_setup_recipe_digest"),
         capabilities.get("factory_browser"),
     )
 
@@ -98,14 +100,18 @@ def selected_roles(project, capabilities):
         raise NativeSessionError(
             "Enabled factory requires a resolved model for each role."
         )
+    if automatic_project(project):
+        from .native_conformance import require_factory_capabilities
+
+        require_factory_capabilities(capabilities, AGENT_ROLES, project_setup=True)
+        return {role: roles[role].get("model") for role in AGENT_ROLES}
     selected = list(BASE_ROLES)
-    visual_kind = "native" if automatic_project(project) else "web"
     for surface, reviewers in SURFACE_REVIEWERS.items():
         try:
             require_route_capabilities(
                 {
                     "required_reviewers": ["reviewer-code", *reviewers],
-                    "visual_requirements": [visual_kind] if surface == "ui" else [],
+                    "visual_requirements": ["web"] if surface == "ui" else [],
                 },
                 capabilities,
             )
@@ -304,7 +310,11 @@ class NativePreflight:
 
         self.intake_readiness_error = ""
         try:
-            require_roles(capabilities, ["intake"])
+            require_roles(
+                capabilities,
+                ["intake"],
+                project_setup=bool(capabilities.get("project_roles")),
+            )
         except NativeSessionError as exc:
             self.intake_readiness_error = str(exc)
         self.manual_only = bool(self.intake_readiness_error)
@@ -507,19 +517,47 @@ class NativePreflight:
     def check_coding_project(self, project, policy, capabilities, report):
         from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
 
+        from .factory_delivery import require_project_review_configuration
         from .factory_routing import require_factory_capabilities as require_factory
-        from .native_conformance import require_factory_capabilities as require_roles
+        from .native_conformance import (
+            require_factory_capabilities as require_roles,
+            require_project_model_provider,
+        )
         from .native_validation import validation_diagnostics
 
         require_human_delivery(policy)
-        if not self.manual_only or policy.validation_profile == AUTOMATIC_PROFILE_ID:
+        project_setup = policy.validation_profile == AUTOMATIC_PROFILE_ID
+        if project_setup:
+            require_project_review_configuration(project)
+            factory = project["effective"].get("factory", {})
+            enabled = factory.get("enabled") is True
+            roles = AGENT_ROLES if enabled else ("intake", "build")
+            qualified = require_roles(capabilities, roles, project_setup=True)
+            implementation = workflow_route(project, "coding")
+            review = (
+                task_route(project["effective"], "review")
+                if self.selection is not None
+                and self.selection.review_account is not None
+                else implementation
+            )
+            for role, profile in qualified.items():
+                route = (
+                    review if factory_role_stage(role) == "review" else implementation
+                )
+                if route is None:
+                    raise NativeSessionError(
+                        "Select an account for the required isolated project role."
+                    )
+                require_project_model_provider(profile, route["backend"])
+        elif not self.manual_only:
             require_roles(capabilities, ["intake"])
         validation = validation_diagnostics(
             policy, self.executor, self.profile, capabilities=capabilities
         )
         if validation.get("ready") is not True:
             raise NativeSessionError(validation["reason"])
-        require_factory(project["effective"].get("factory"), capabilities)
+        if not project_setup:
+            require_factory(project["effective"].get("factory"), capabilities)
         private = project.get("fix_intent") == "private"
         repository = self.selected_grant(project, "issue" if private else "repository")
         if private and not verified_source_grant(

@@ -100,6 +100,22 @@ class NativeCLIAdapter:
             raise NativeSessionError(
                 "Runtime qualification changed before native start; reconcile existing execution."
             )
+        profile_id = session.manifest["profile_id"]
+        if profile_id.startswith("automatic-"):
+            from .native_conformance import (
+                require_factory_capabilities,
+                require_project_model_provider,
+            )
+
+            role = profile_id.removeprefix("automatic-")
+            qualified = require_factory_capabilities(
+                capabilities, [role], project_setup=True
+            )[role]
+            if qualified["profile_digest"] != session.manifest["profile_digest"]:
+                raise NativeSessionError(
+                    "The isolated project model role changed before launch."
+                )
+            require_project_model_provider(qualified, self.provider)
         operation = self.bound(session)
         if (
             capabilities.get("accepting_work") is not True
@@ -319,6 +335,31 @@ class NativeCLIAdapter:
             connection["login_digest"] = status["login_digest"]
         reference = credential["credential"]
         profile = self.selected_profile(selected, reference["kind"])
+        if profile.profile_id.startswith("automatic-"):
+            from .native_conformance import (
+                require_factory_capabilities,
+                require_project_model_provider,
+            )
+
+            if (
+                factory_role is None
+                or profile.profile_id != f"automatic-{factory_role}"
+            ):
+                raise NativeSessionError(
+                    "The project model profile requires its frozen role."
+                )
+            role = require_factory_capabilities(
+                self.client.capabilities(), [factory_role], project_setup=True
+            )[factory_role]
+            require_project_model_provider(role, self.provider)
+            if role["profile_digest"] != profile.digest:
+                raise NativeSessionError(
+                    "The isolated project model role changed before preparation."
+                )
+        elif project_setup_handoff is not None:
+            raise NativeSessionError(
+                "Project setup handoff requires the isolated builder profile."
+            )
         account = {
             "backend": self.provider,
             "credential_id": reference["id"],
@@ -334,6 +375,13 @@ class NativeCLIAdapter:
             native_capture=native_capture,
             project_setup_handoff=project_setup_handoff,
         )
+        if profile.profile_id.startswith("automatic-") and any(
+            key in document
+            for key in ("private_review", "private_analysis", "private_triage")
+        ):
+            raise NativeSessionError(
+                "An isolated project role cannot invoke a separate private workflow."
+            )
         if expected_visual_inputs_digest is not None:
             from viberr_executor.contracts import visual_inputs_digest
 

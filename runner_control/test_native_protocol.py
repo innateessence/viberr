@@ -66,6 +66,9 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             instructions="Implement useful work",
         )
 
+    def configure_before_claim(self, profile):
+        pass
+
     def setUp(self):
         super().setUp()
         for selected, value in (
@@ -112,6 +115,7 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
             saved.repository_credential = None
             saved.save(update_fields=["repository_credential"])
         approve_test_project(self.project, saved, publish_prs=self.publish_prs)
+        self.configure_before_claim(saved)
         self.item = self.enqueue_native_task()
         self.run = claim_run(
             runner=self.runner,
@@ -457,6 +461,9 @@ class NativeProtocolMixin(ConfiguredProjectMixin):
 
     def complete_delivery(self):
         self.complete_validation()
+        self.record_delivery()
+
+    def record_delivery(self):
         publication_id = str(uuid4())
         push = self.write(
             "native_intent",

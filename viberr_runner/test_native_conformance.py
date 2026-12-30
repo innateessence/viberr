@@ -1,5 +1,6 @@
 import importlib.util
 import copy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -245,6 +246,38 @@ class RoleCapabilityTests(unittest.TestCase):
         del self.capabilities["factory_roles"]["reviewer-code"]["qualification"]
         with self.assertRaises(NativeSessionError):
             require_factory_capabilities(self.capabilities, ["reviewer-code"])
+
+    def test_project_roles_require_isolated_profile_and_selected_provider_proof(self):
+        from .native_conformance import require_project_model_provider
+
+        role = "build"
+        recorded = RecordedExecutor().profiles[role]
+        project = replace(
+            recorded,
+            profile_id="automatic-build",
+            argv=(*ARGV, "--project-model"),
+            database_image="",
+        )
+        registration = {**project.data(), "profile_digest": project.digest}
+        self.capabilities["profiles"].append(registration)
+        advertised = copy.deepcopy(self.capabilities["factory_roles"][role])
+        advertised.update(profile_id=project.profile_id, profile_digest=project.digest)
+        proof = advertised["qualification"]
+        proof["profile_digest"] = project.digest
+        self.capabilities["project_roles"] = {role: advertised}
+        with self.assertRaisesRegex(NativeSessionError, "probes failed"):
+            require_factory_capabilities(self.capabilities, [role], project_setup=True)
+        proof["checks"]["project_model_filesystem_v1"] = True
+        qualified = require_factory_capabilities(
+            self.capabilities, [role], project_setup=True
+        )[role]
+        with self.assertRaisesRegex(NativeSessionError, "selected provider"):
+            require_project_model_provider(qualified, "codex")
+        proof["checks"]["project_model_codex_v1"] = True
+        qualified = require_factory_capabilities(
+            self.capabilities, [role], project_setup=True
+        )[role]
+        require_project_model_provider(qualified, "codex")
 
     def test_missing_runtime_cannot_qualify_a_role(self):
         del self.capabilities["runtime"]

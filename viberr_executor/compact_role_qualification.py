@@ -57,6 +57,16 @@ def private_review_probe(profile):
 
 def probe_profile(profile):
     script = PROBE
+    if profile.profile_id.startswith("automatic-"):
+        script = script.replace(
+            "source=pathlib.Path",
+            "from viberr_executor.project_model_qualification import qualify_project_model\n"
+            "project_checks=qualify_project_model(role,pathlib.Path(os.environ['HOME']))\n"
+            "source=pathlib.Path",
+        ).replace(
+            "assert all(checks.values())",
+            "checks.update(project_checks)\nassert checks.get('project_model_filesystem_v1') and all(checks.values())",
+        )
     if private_review_probe(profile):
         script = script.replace("/work/probe.txt", "/work/review.json").replace(
             "assert all(checks.values())",
@@ -122,15 +132,16 @@ def role_entry(runtime, role, profile, record, checks):
     }
 
 
-def qualified_roles(runtime, identity):
+def qualified_roles(runtime, identity, *, project=False):
     path = runtime.directory / "compact-role-qualification.json"
     report = json.loads(path.read_bytes()) if path.exists() else {}
     if report.get("execution_identity") != identity:
         return {}
     installed = {}
+    prefix = "automatic-" if project else "factory-"
     for role in ROLES:
-        saved = report.get("roles", {}).get(role)
-        profile = runtime.profiles.get("factory-" + role)
+        saved = report.get("project_roles" if project else "roles", {}).get(role)
+        profile = runtime.profiles.get(prefix + role)
         if not isinstance(saved, dict) or profile is None:
             continue
         try:
@@ -147,7 +158,11 @@ def qualified_roles(runtime, identity):
         if saved.get("entry") == entry:
             installed[role] = entry
     browser = report.get("browser")
-    if isinstance(browser, dict) and hasattr(runtime.services, "qualified_browser"):
+    if (
+        not project
+        and isinstance(browser, dict)
+        and hasattr(runtime.services, "qualified_browser")
+    ):
         observed = runtime.services.qualified_browser(browser, identity)
         if observed is not None:
             installed["browser"] = observed
@@ -167,9 +182,14 @@ def qualify_roles(runtime):
         runtime.qualifying = True
         sentinel = runtime.directory / "role-private-sentinel"
         durable(sentinel, b"Protected qualification-only sentinel.")
-        roles = {}
-        for role in ROLES:
-            profile = runtime.profiles["factory-" + role]
+        roles, project_roles = {}, {}
+        installed = [
+            (role, runtime.profiles[prefix + role], reports)
+            for prefix, reports in (("factory-", roles), ("automatic-", project_roles))
+            for role in ROLES
+            if prefix + role in runtime.profiles
+        ]
+        for role, profile, reports in installed:
             probe = probe_profile(profile)
             operation = str(uuid4())
             runtime.probe_operation, runtime.probe_profile = operation, probe
@@ -211,12 +231,13 @@ def qualify_roles(runtime):
             record = runtime.record(operation)
             checks = measured_checks(runtime, record)
             entry = role_entry(runtime, role, profile, record, checks)
-            roles[role] = {"operation_id": operation, "entry": entry}
+            reports[role] = {"operation_id": operation, "entry": entry}
         report = {
             "schema_version": 1,
             "runtime": RUNTIME,
             "execution_identity": runtime.execution_identity(),
             "roles": roles,
+            "project_roles": project_roles,
         }
         if runtime.services is not None and hasattr(
             runtime.services, "qualify_browser"

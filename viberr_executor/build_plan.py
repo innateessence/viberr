@@ -1,11 +1,11 @@
-"""Parse a supplied, source-bound build plan without examining project code."""
+"""Bound project paths and commands, and decode archived build plans."""
 
 from dataclasses import dataclass
 import re
 from typing import Any, Iterable, Mapping
 
 from .artifacts import safe_path
-from .contracts import Rejected, canonical, digest, sha256
+from .contracts import Rejected, canonical, sha256
 
 MIB = 1024 * 1024
 MAX_PLAN_BYTES = 256 * 1024
@@ -21,7 +21,7 @@ NATIVE_HEIGHT = 480
 NATIVE_REPETITIONS = 2
 MAX_NATIVE_BYTES = MIB
 
-# The image and runner own network policy. A plan only selects package paths.
+# The worker and runner enforce the approved public source policy.
 PACKAGE_ORIGINS = {
     "corretto.aws": ("/downloads/resources/",),
     "deb.debian.org": ("/debian/pool/main/",),
@@ -408,23 +408,8 @@ def parse_packages(values: Any, version: int = 2) -> tuple[Package, ...]:
     return packages
 
 
-def require_separate_tool_targets(packages: tuple[Package, ...], count: int) -> None:
-    tool_targets = tuple(package.target for package in packages[:count])
-    for package in packages[count:]:
-        if any(
-            target == "."
-            or package.target == "."
-            or package.target == target
-            or package.target.startswith(target + "/")
-            or target.startswith(package.target + "/")
-            for target in tool_targets
-        ):
-            raise BuildPlanError(
-                "Dependency packages cannot overlap verified tool targets."
-            )
-
-
 def parse_build_plan(data: Any, *, preparation: bool = False) -> BuildPlan:
+    """Decode the original v1 or v2 plan attached to an archived record."""
     data = _fields(data, {"schema_version", "locks", "packages", "checks"})
     version = data["schema_version"]
     if type(version) is not int or version not in (1, 2):
@@ -459,9 +444,3 @@ def parse_build_plan(data: Any, *, preparation: bool = False) -> BuildPlan:
     if len(canonical(data)) > MAX_PLAN_BYTES:
         raise BuildPlanError("Build plan exceeds its byte limit.")
     return BuildPlan(tuple(locks), packages, checks, version)
-
-
-def validate_locks(plan: BuildPlan, files: Mapping[str, tuple[int, bytes]]) -> None:
-    for lock in plan.locks:
-        if lock.path not in files or digest(files[lock.path][1]) != lock.sha256:
-            raise BuildPlanError(f"Build lock is missing or changed: {lock.path}")

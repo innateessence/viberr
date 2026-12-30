@@ -3,13 +3,17 @@
 from datetime import datetime, timedelta, timezone
 import re
 
-from viberr_executor.artifacts import unpack
+from viberr_executor.artifacts import safe_path, unpack
 from viberr_executor.build_plan import (
     MAX_DOWNLOAD_BYTES,
     MAX_PACKAGE_BYTES,
     PACKAGE_ORIGINS,
 )
-from viberr_executor.compact_profiles import PROJECT_ACQUIRE_ARGV, PROJECT_SETUP_ARGV
+from viberr_executor.compact_profiles import (
+    PROJECT_ACQUIRE_ARGV,
+    PROJECT_SETUP_ARGV,
+    PROJECT_VERIFY_ARGV,
+)
 from viberr_executor.contracts import (
     MAX_LOG,
     Manifest,
@@ -22,12 +26,15 @@ from viberr_executor.contracts import (
 from viberr_executor.project_setup import (
     MAX_COMMANDS,
     MAX_DOWNLOADS,
+    MAX_INPUTS,
     MAX_PRIOR_RECEIPTS,
     PROJECT_PROFILES,
     SCHEMA_VERSION,
     bind_inputs,
     context_document,
+    invokes_inline_verifier,
     parse_downloads,
+    parse_request,
     validate_observation,
 )
 from viberr_executor.project_acquisition import AcquisitionHold, acquisition_hosts
@@ -42,14 +49,26 @@ from .automatic_setup import (
     preparation_operation,
     sealed_result,
 )
+from .bootstrap_files import private_json
 from .factory_contract import PROJECT_SETUP_FAILURE
 from .finding_metadata import CREDENTIAL, SOURCE_CREDENTIAL, UNSAFE_DISPLAY
 from .native_automatic import IDENTITY_KEYS
-from .native_contract import validate_execution_identity
+from .native_contract import (
+    identifier,
+    manifest as validate_manifest,
+    sha,
+    validate_execution_identity,
+)
+from .native_workspace import atomic_bytes
 from .recovery import ReconciliationRequired
+from .workspaces import private_directory
 
 DIAGNOSTIC_BYTES = 4096
-PROJECT_SETUP_LAUNCHERS = {"acquire": PROJECT_ACQUIRE_ARGV, "setup": PROJECT_SETUP_ARGV}
+PROJECT_SETUP_LAUNCHERS = {
+    "acquire": PROJECT_ACQUIRE_ARGV,
+    "setup": PROJECT_SETUP_ARGV,
+    "verify": PROJECT_VERIFY_ARGV,
+}
 PRIVATE_DIAGNOSTIC = re.compile(
     r"(?i)\b(?:token|secret|password|passphrase|api[_-]?key|authorization|cookie)\b[\"']?\s*(?:[:=]|--?|\s)\s*\S"
     r"|\b[a-z][a-z0-9+.-]*://[^\s<>]+[?@][^\s<>]+"
@@ -75,11 +94,20 @@ def project_setup_enabled(snapshot):
     return True
 
 
-def project_setup_authority(host, capabilities, *, require_verify=False):
+def project_setup_authority(host, capabilities):
     identity = validate_execution_identity(
         {key: capabilities.get(key) for key in IDENTITY_KEYS}
     )
     context = host.native["context"]["document"]
+    recipe = host.snapshot.get("project_setup_recipe_digest")
+    if (
+        not recipe
+        or recipe != capabilities.get("project_setup_recipe_digest")
+        or recipe != context["validation_profile"]["profile_digest"]
+    ):
+        raise AutomaticEnvironmentError(
+            "The qualified project verification recipe differs from the frozen claim."
+        )
     intake = context["factory"]["profiles"]["intake"]["qualification"]
     if (
         identity["binding_digest"] != context["runtime_binding_digest"]
@@ -89,43 +117,60 @@ def project_setup_authority(host, capabilities, *, require_verify=False):
         raise ReconciliationRequired(
             "Project setup requires the original worker and execution policy."
         )
+    profiles = project_operation_profiles(host.policy, capabilities)
+    allowed_hosts = sorted(
+        set(profiles["acquire"].network_hosts)
+        & set(host.policy.network_hosts)
+        & PACKAGE_ORIGINS.keys()
+    )
+    return identity, profiles, allowed_hosts
+
+
+def project_operation_profiles(policy, capabilities):
+    installed = capabilities.get("profiles")
+    if (
+        not isinstance(installed, list)
+        or capabilities.get("qualified") is not True
+        or capabilities.get("runtime") != "compact-worker-v1"
+    ):
+        raise AutomaticEnvironmentError(
+            "The qualified worker is missing the selected project setup profiles."
+        )
     expected_limits = {
-        "cpu": host.policy.cpu_limit,
-        "memory_mb": host.policy.memory_mb,
-        "pids": host.policy.pids_limit,
-        "workspace_mb": host.policy.workspace_mb,
+        "cpu": policy.cpu_limit,
+        "memory_mb": policy.memory_mb,
+        "pids": policy.pids_limit,
+        "workspace_mb": policy.workspace_mb,
     }
     profiles = {}
     for mode, profile_id in PROJECT_PROFILES.items():
-        if mode == "verify" and not require_verify:
-            continue
         records = [
             row
-            for row in capabilities.get("profiles", [])
-            if row.get("profile_id") == profile_id
+            for row in installed
+            if isinstance(row, dict) and row.get("profile_id") == profile_id
         ]
-        if (
-            len(records) != 1
-            or capabilities.get("qualified") is not True
-            or identity["runtime"] != "compact-worker-v1"
-        ):
+        if len(records) != 1:
             raise AutomaticEnvironmentError(
                 "The qualified worker is missing the selected project setup profiles."
             )
         row = records[0]
-        profile = Profile.parse(
-            {key: value for key, value in row.items() if key != "profile_digest"}
-        )
+        try:
+            profile = Profile.parse(
+                {key: value for key, value in row.items() if key != "profile_digest"}
+            )
+        except Rejected:
+            raise AutomaticEnvironmentError(
+                "The worker project setup profile registration is invalid."
+            ) from None
         if (
             profile.version != SCHEMA_VERSION
             or profile.phase != ("validation" if mode == "verify" else "setup")
-            or profile.image != capabilities["image_digest"]
+            or profile.image != capabilities.get("image_digest")
             or profile.digest != row.get("profile_digest")
             or profile.limits.__dict__ != expected_limits
             or profile.backend_secret_env
             or profile.database_image
-            or mode in PROJECT_SETUP_LAUNCHERS
-            and profile.argv != PROJECT_SETUP_LAUNCHERS[mode]
+            or profile.argv != PROJECT_SETUP_LAUNCHERS[mode]
             or mode != "acquire"
             and profile.network_hosts
         ):
@@ -133,12 +178,7 @@ def project_setup_authority(host, capabilities, *, require_verify=False):
                 "The worker project setup profile differs from the frozen policy."
             )
         profiles[mode] = profile
-    allowed_hosts = sorted(
-        set(profiles["acquire"].network_hosts)
-        & set(host.policy.network_hosts)
-        & PACKAGE_ORIGINS.keys()
-    )
-    return identity, profiles, allowed_hosts
+    return profiles
 
 
 def project_setup_prompt_capabilities(host, capabilities):
@@ -185,13 +225,375 @@ def project_setup_deadline(host, limit):
     ).isoformat()
 
 
-def freeze_project_setup(proposal, source, *, allow_anticipated=False):
+def _bind_project_setup(proposal, source, *, allow_anticipated=False):
     try:
-        return bind_inputs(
+        request = bind_inputs(
             proposal, unpack(source.archive), allow_anticipated=allow_anticipated
         )
+        if not any("behavior" in check for check in request["checks"]):
+            raise Rejected("Project setup requires an independent behavioral check.")
+        inputs = {entry["path"]: entry["sha256"] for entry in request["inputs"]}
+        for check in request["checks"]:
+            if "subject" not in check and any(
+                entry["kind"] in {"junit", "lint"} for entry in check["evidence"]
+            ):
+                raise Rejected(
+                    "Declare the exact suite subject for JUnit or lint evidence."
+                )
+            if any(not inputs[path] for path in check.get("verifier_inputs", [])):
+                raise Rejected(
+                    "Declare only existing source files as protected verifier inputs."
+                )
+            if behavior := check.get("behavior"):
+                subject = behavior["subject"]
+                if (
+                    subject.startswith("source/")
+                    and subject.removeprefix("source/") not in inputs
+                ):
+                    raise Rejected(
+                        "Declare the behavioral subject in the required project inputs."
+                    )
+        return request
     except Rejected as exc:
         raise AutomaticChecksError(str(exc), "waiting") from None
+
+
+def freeze_project_setup(proposal, source, *, allow_anticipated=False):
+    request = _bind_project_setup(proposal, source, allow_anticipated=allow_anticipated)
+    existing = {entry["path"] for entry in request["inputs"] if entry["sha256"]}
+    for check in request["checks"]:
+        subject = check.get("subject")
+        if subject is None:
+            continue
+        if (
+            subject.startswith("source/")
+            and subject.removeprefix("source/") in existing
+        ):
+            if subject.removeprefix("source/") not in check.get("verifier_inputs", []):
+                raise AutomaticChecksError(
+                    "An existing report suite must be a frozen verifier input.",
+                    "waiting",
+                )
+        elif not invokes_inline_verifier(check):
+            raise AutomaticChecksError(
+                "An anticipated or scratch report suite requires an invoked frozen helper.",
+                "waiting",
+            )
+    return request
+
+
+def _digest(value):
+    return digest(canonical(value))
+
+
+def protected_project_inputs(request, source):
+    files = unpack(source.archive)
+    verifier_paths = sorted(
+        {
+            path
+            for check in request["checks"]
+            for path in check.get("verifier_inputs", [])
+        }
+    )
+    return [
+        {"path": path, "sha256": digest(files[path][1]), "mode": files[path][0]}
+        for path in verifier_paths
+        if path in files
+    ]
+
+
+def rebind_project_setup(saved, source):
+    files = unpack(source.archive)
+    for entry in saved["protected_inputs"]:
+        item = files.get(entry["path"])
+        if (
+            item is None
+            or item[0] != entry["mode"]
+            or digest(item[1]) != entry["sha256"]
+        ):
+            raise AutomaticChecksError(
+                "The candidate changed a frozen project verifier input.", "waiting"
+            )
+    request = saved["request"]
+    return _bind_project_setup(
+        {**request, "inputs": [{**row, "sha256": ""} for row in request["inputs"]]},
+        source,
+    )
+
+
+def project_setup_obligations(saved):
+    request = saved["request"]
+    return {
+        "required_paths": [row["path"] for row in request["inputs"]],
+        "anticipated_paths": [
+            row["path"] for row in request["inputs"] if not row["sha256"]
+        ],
+        "preserve_verifier_paths": [row["path"] for row in saved["protected_inputs"]],
+        "check_count": len(request["checks"]),
+    }
+
+
+def project_setup_handoff_for_source(saved, source, run_id):
+    baseline = saved["baseline"]
+    if (
+        baseline["source_digest"] == source.digest
+        and baseline["setup"]["manifest"]["run_id"] == run_id
+        and baseline["handoff"]["files"]
+    ):
+        return baseline["handoff"]
+    return None
+
+
+def junit_checks(request):
+    return [
+        index
+        for index, check in enumerate(request["checks"])
+        if any(entry["kind"] == "junit" for entry in check["evidence"])
+    ]
+
+
+def validate_project_setup_certificate(value):
+    if not isinstance(value, dict) or set(value) != {
+        "manifest",
+        "execution_identity",
+        "receipt_digest",
+        "result_digest",
+        "started_at",
+        "ended_at",
+        "binding",
+        "handoff_digest",
+        "certificate_digest",
+    }:
+        raise Rejected("Record the exact completed project setup certificate.")
+    manifest = validate_manifest(value["manifest"])
+    identity = validate_execution_identity(value["execution_identity"])
+    binding = value["binding"]
+    started, ended = value["started_at"], value["ended_at"]
+    if (
+        manifest["profile_id"] != PROJECT_PROFILES["setup"]
+        or manifest["phase"] != "setup"
+        or manifest["network_hosts"] != []
+        or identity["runtime"] != "compact-worker-v1"
+        or type(started) not in (int, float)
+        or type(ended) not in (int, float)
+        or not 0
+        < started
+        <= ended
+        < datetime.fromisoformat(manifest["deadline"]).timestamp()
+        or not isinstance(binding, dict)
+        or set(binding) != {"request_digest", "policy_digest", "context_digest"}
+        or binding["context_digest"] != manifest["context_digest"]
+        or value["certificate_digest"]
+        != _digest(
+            {key: item for key, item in value.items() if key != "certificate_digest"}
+        )
+    ):
+        raise Rejected(
+            "Project setup certificate differs from its completed operation."
+        )
+    for checksum in (
+        value["receipt_digest"],
+        value["result_digest"],
+        value["handoff_digest"],
+        *binding.values(),
+    ):
+        sha256(checksum)
+    return value
+
+
+def validate_project_setup_baseline(value):
+    if not isinstance(value, dict) or set(value) != {
+        "schema_version",
+        "baseline_digest",
+        "source_digest",
+        "tree_sha",
+        "request_digest",
+        "checks_digest",
+        "check_count",
+        "check_digests",
+        "junit_checks",
+        "verifier_digest",
+        "verifier_count",
+        "required_paths_digest",
+        "required_path_count",
+        "setup",
+        "handoff",
+    }:
+        raise Rejected("Record the exact protected project setup baseline.")
+    for field in (
+        "source_digest",
+        "request_digest",
+        "checks_digest",
+        "verifier_digest",
+        "required_paths_digest",
+    ):
+        sha256(value[field])
+    sha(value["tree_sha"], git=True)
+    certificate = validate_project_setup_certificate(value["setup"])
+    manifest = certificate["manifest"]
+    handoff = value["handoff"]
+    if (
+        type(value["schema_version"]) is not int
+        or value["schema_version"] != SCHEMA_VERSION
+        or value["baseline_digest"]
+        != _digest(
+            {key: item for key, item in value.items() if key != "baseline_digest"}
+        )
+        or value["source_digest"] != manifest["source_digest"]
+        or value["request_digest"] != certificate["binding"]["request_digest"]
+        or not isinstance(handoff, dict)
+        or set(handoff) != {"operation_id", "receipt_digest", "files"}
+        or handoff["operation_id"] != manifest["operation_id"]
+        or handoff["receipt_digest"] != certificate["receipt_digest"]
+        or _digest(handoff["files"]) != certificate["handoff_digest"]
+    ):
+        raise Rejected("Project setup baseline differs from its protected setup.")
+    for count, minimum, maximum in (
+        (value["check_count"], 1, MAX_COMMANDS),
+        (value["verifier_count"], 0, MAX_INPUTS),
+        (value["required_path_count"], value["verifier_count"], MAX_INPUTS),
+    ):
+        if type(count) is not int or not minimum <= count <= maximum:
+            raise Rejected("Project setup baseline counts exceed their limits.")
+    if (
+        not isinstance(value["check_digests"], list)
+        or len(value["check_digests"]) != value["check_count"]
+    ):
+        raise Rejected("Project setup baseline must identify every frozen check.")
+    for checksum in value["check_digests"]:
+        sha256(checksum)
+    suites = value["junit_checks"]
+    if (
+        not isinstance(suites, list)
+        or len(suites) > value["check_count"]
+        or any(
+            type(index) is not int or not 0 <= index < value["check_count"]
+            for index in suites
+        )
+        or suites != sorted(set(suites))
+    ):
+        raise Rejected("Record the exact positions of required JUnit checks.")
+    paths = set()
+    files = handoff["files"]
+    if not isinstance(files, list) or len(files) > MAX_COMMANDS:
+        raise Rejected("Project handoff inventory exceeds its path limit.")
+    for row in files:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"path", "sha256", "size"}
+            or not safe_path(row["path"]).startswith("source/")
+            or row["path"] in paths
+            or type(row["size"]) is not int
+            or not 0 <= row["size"] <= manifest["limits"]["workspace_mb"] * 1024**2
+        ):
+            raise Rejected("Project handoff inventory is invalid.")
+        sha256(row["sha256"])
+        paths.add(row["path"])
+    return value
+
+
+def _baseline_file(host, baseline):
+    owner = identifier(baseline["setup"]["manifest"]["run_id"])
+    root = private_directory(host.journal.directory / "project-baselines")
+    return private_directory(root / owner) / (
+        sha256(baseline["baseline_digest"]) + ".json"
+    )
+
+
+def save_project_baseline(host, source, prepared):
+    request = prepared["request"]
+    protected_inputs = protected_project_inputs(request, source)
+    baseline = {
+        "schema_version": SCHEMA_VERSION,
+        "source_digest": source.digest,
+        "tree_sha": source.tree_sha,
+        "request_digest": _digest(request),
+        "checks_digest": _digest(request["checks"]),
+        "check_count": len(request["checks"]),
+        "check_digests": [_digest(check) for check in request["checks"]],
+        "junit_checks": junit_checks(request),
+        "verifier_digest": _digest(protected_inputs),
+        "verifier_count": len(protected_inputs),
+        "required_paths_digest": _digest([row["path"] for row in request["inputs"]]),
+        "required_path_count": len(request["inputs"]),
+        "setup": prepared["setup"],
+        "handoff": prepared["handoff"],
+    }
+    baseline["baseline_digest"] = _digest(baseline)
+    validate_project_setup_baseline(baseline)
+    if baseline["setup"]["manifest"]["run_id"] != host.run_id:
+        raise ReconciliationRequired(
+            "The completed project setup belongs to another run."
+        )
+    record = {
+        "request": request,
+        "protected_inputs": protected_inputs,
+        "baseline": baseline,
+    }
+    path = _baseline_file(host, baseline)
+    try:
+        original = private_json(path)
+    except FileNotFoundError:
+        atomic_bytes(path, canonical(record))
+    else:
+        if original != record:
+            raise ReconciliationRequired(
+                "The private frozen project setup baseline changed."
+            )
+    return baseline
+
+
+def load_project_baseline(host):
+    replay = host.snapshot.get("project_setup_baseline")
+    intake = host.native.get("factory", {}).get("artifacts", {}).get("intake", {})
+    current = intake.get("document", {}).get("payload", {}).get("project_setup")
+    context = host.native["context"]["document"]
+    if (
+        current is None
+        and context.get("factory_generation")
+        and host.native.get("factory_generations")
+    ):
+        previous = host.native["factory_generations"][-1]["factory"]["artifacts"].get(
+            "intake", {}
+        )
+        current = previous.get("document", {}).get("payload", {}).get("project_setup")
+    try:
+        baseline = validate_project_setup_baseline(
+            replay if replay is not None else current
+        )
+        origin = host.snapshot.get("project_setup_baseline_run_id", host.run_id)
+        if (
+            baseline["setup"]["manifest"]["run_id"] != origin
+            or current is not None
+            and current != baseline
+        ):
+            raise Rejected("Project setup baseline belongs to another run.")
+        saved = private_json(_baseline_file(host, baseline))
+        request = parse_request(saved["request"])
+        protected = saved["protected_inputs"]
+        required = [row["path"] for row in request["inputs"]]
+        if (
+            saved["baseline"] != baseline
+            or request != saved["request"]
+            or _digest(request) != baseline["request_digest"]
+            or _digest(request["checks"]) != baseline["checks_digest"]
+            or [_digest(check) for check in request["checks"]]
+            != baseline["check_digests"]
+            or junit_checks(request) != baseline["junit_checks"]
+            or _digest(protected) != baseline["verifier_digest"]
+            or len(protected) != baseline["verifier_count"]
+            or len(required) != baseline["required_path_count"]
+            or _digest(required) != baseline["required_paths_digest"]
+        ):
+            raise Rejected(
+                "Private project setup baseline bytes differ from their protected receipt."
+            )
+        return saved
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise AutomaticChecksError(
+            "The original protected project setup baseline is unavailable or changed.",
+            "waiting",
+        ) from exc
 
 
 def _terminal_result(host, operation, observed):
@@ -680,11 +1082,23 @@ def prepare_project_setup(
                 raise ReconciliationRequired(
                     "Project setup has operations after its final receipt."
                 )
+            certificate = {
+                "manifest": operation["manifest"],
+                "execution_identity": identity,
+                "receipt_digest": reference["receipt_digest"],
+                "result_digest": _digest(result),
+                "started_at": result["started_at"],
+                "ended_at": result["ended_at"],
+                "binding": result["project_setup_binding"],
+                "handoff_digest": _digest(evidence["handoff"]),
+            }
+            certificate["certificate_digest"] = _digest(certificate)
             return {
                 "request": request,
                 "source_digest": source.digest,
                 "inputs": inputs,
                 "receipts": receipts,
+                "setup": certificate,
                 "handoff": {**reference, "files": evidence["handoff"]},
             }
         else:

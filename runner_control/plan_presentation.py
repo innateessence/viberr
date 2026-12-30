@@ -1444,7 +1444,7 @@ def automatic_evidence(run):
 
 
 def superseded_automatic_evidence(run, validation, workspace):
-    automatic = validation.get("automatic")
+    automatic = validation.get("project_setup") or validation.get("automatic")
     return (
         workspace.get("source_digest") != validation.get("source_digest")
         or (
@@ -1504,6 +1504,25 @@ def automatic_check_summary(run, safe_run, *, redaction):
     if not safe_run.automatic_checks:
         return {}
     payload, latest_workspace = automatic_evidence(run)
+    if isinstance(payload, dict) and "project_setup" in payload:
+        if latest_workspace and superseded_automatic_evidence(
+            run, payload, latest_workspace
+        ):
+            return {"superseded": True}
+        try:
+            validate_native_artifact("native_validation", payload)
+        except (KeyError, TypeError, ValueError):
+            return {"unavailable": True}
+        reason, error = redaction.present(payload.get("automatic_blocker", ""), run=run)
+        builder = payload["purpose"] == "builder"
+        return {
+            "state": payload["state"],
+            "purpose_label": (
+                "Builder checks" if builder else "Independent verification"
+            ),
+            "independent_required": builder and payload["state"] == "passed",
+            "reason": reason or error,
+        }
     missing = current_missing_automatic_inputs(run, latest_workspace)
     if missing and not independently_verified_candidate(run, payload, latest_workspace):
         paths, error = redaction.present(missing, run=run)

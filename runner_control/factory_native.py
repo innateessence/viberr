@@ -1,5 +1,6 @@
 """Owned factory dispatch authority extends, rather than replaces, native receipts."""
 
+from .automatic_recovery import project_setup_claim
 from .services import RunConflict
 from viberr_runner import native_contract as contract
 from viberr_runner.automatic import (
@@ -28,6 +29,7 @@ from viberr_runner.factory_visual import (
     VisualEvidenceError,
     expected_visual_inputs,
     require_platform_renderers,
+    require_project_web_proof,
     require_supported_visuals,
 )
 from viberr_runner.factory_roles import (
@@ -60,7 +62,13 @@ def settings(run, *, intake=False):
 
 
 def context_binding(run, document):
+    from viberr_runner.factory_routing import AGENT_ROLES
+
+    from .task_routes import route
+
     configuration = settings(run, intake=True)
+    snapshot = run.configuration_snapshot
+    project_setup = project_setup_claim(snapshot)
     if "factory" not in document:
         raise RunConflict("Factory execution requires frozen role registrations.")
     validate_context(
@@ -68,7 +76,31 @@ def context_binding(run, document):
         document["runtime_binding_digest"],
         configuration,
         intake_only=intake_only(run),
+        project_setup=project_setup,
     )
+    if not project_setup:
+        return
+    roles = document["factory"]["profiles"]
+    required = {"intake", "build"} if intake_only(run) else AGENT_ROLES
+    if not set(required) <= roles.keys():
+        raise RunConflict(
+            "Automatic setup requires every selected independent role to be qualified."
+        )
+    for role in required:
+        stage = (
+            factory_role_stage(role)
+            if snapshot.get("fix_review_routing") is True
+            else "implementation"
+        )
+        backend, _, _ = route(snapshot["effective"], stage)
+        proof = roles[role]["qualification"]
+        if proof["image_digest"] != document["validation_profile"]["image"] or any(
+            proof["checks"].get(key) is not True
+            for key in ("project_model_filesystem_v1", f"project_model_{backend}_v1")
+        ):
+            raise RunConflict(
+                "The selected Automatic roles and providers are unqualified."
+            )
 
 
 def generation_binding(run, document, previous):
@@ -163,9 +195,14 @@ def latest_artifact(run, ctx, role, *, round=None):
 
 
 def bind_automatic_intake(run, ctx, payload):
+    from .project_setup_authority import bind_intake_baseline
     from .retained_selection import is_replay, retained_checks_digest
 
     proposal = payload.get("automatic_checks")
+    if project_setup_claim(run.configuration_snapshot):
+        return bind_intake_baseline(run, ctx, payload)
+    if "project_setup" in payload:
+        raise RunConflict("Project setup requires a versioned Automatic claim.")
     if not automatic_project(run.configuration_snapshot):
         if proposal is not None or "questions_about" in payload:
             raise RunConflict(
@@ -276,6 +313,7 @@ def required_visual_artifact(run, ctx, routing, expected, round):
     payload = routing.document["payload"]
     try:
         required = require_supported_visuals(payload)
+        require_project_web_proof(run.configuration_snapshot, payload)
     except VisualEvidenceError as exc:
         raise RunConflict(str(exc)) from None
     if required and "visual_requirements" in payload:
@@ -385,6 +423,16 @@ def verified_reviewer(run, ctx, document, workspace):
     ):
         raise RunConflict(
             "Factory review requires current passing checks and its routed role."
+        )
+    if (
+        project_setup_claim(run.configuration_snapshot)
+        and routing.document["payload"].get("confirm_no_visual_impact") is True
+        and document["role"] == "reviewer-ui"
+        and document["payload"]["verdict"] == "pass"
+        and document["payload"].get("visual_impact") != "none"
+    ):
+        raise RunConflict(
+            "The UI reviewer must confirm no visual impact on the exact candidate."
         )
     planned = review_coverage_required(run)
     try:
@@ -496,15 +544,20 @@ def intake_plan_binding(run, document, ctx):
 
 def bind_setup_correction(run, value, ctx, policy, session, prior_intakes):
     from viberr_executor.contracts import Limits, Manifest
-    from viberr_executor.dynamic_build import profiles
-    from viberr_executor.tool_resolution import tool_resolution_profile
-    from viberr_runner.native_automatic import setup_failure_policy
+    from viberr_runner.project_setup import project_setup_receipt_profile
 
     from .native_services import deadline_and_limits, saved, setup_corrections
 
     descriptor = value["data"]["factory"]
     correction = descriptor["setup_correction"]
     snapshot = run.configuration_snapshot
+    if (
+        not project_setup_claim(snapshot)
+        or correction["reason"] != PROJECT_SETUP_FAILURE
+    ):
+        raise RunConflict(
+            "The project setup contract cannot use a legacy setup correction."
+        )
     if (
         not automatic_project(snapshot)
         or any(key in snapshot for key in ("followup", "retained_fix"))
@@ -524,40 +577,15 @@ def bind_setup_correction(run, value, ctx, policy, session, prior_intakes):
     failed = correction["proof"]
     manifest = failed["manifest"]
     limits = Limits.parse(session.manifest["limits"])
-    if correction["reason"] == PROJECT_SETUP_FAILURE:
-        from viberr_runner.project_setup import (
-            project_setup_enabled,
-            project_setup_receipt_profile,
+    failed_profile = project_setup_receipt_profile(failed)
+    if failed_profile.image != session.image_digest or failed_profile.limits != limits:
+        raise RunConflict(
+            "The project setup failure differs from its qualified worker profile."
         )
-
-        if not project_setup_enabled(snapshot):
-            raise RunConflict(
-                "The frozen run does not select a project setup correction."
-            )
-        failed_profile = project_setup_receipt_profile(failed)
-        if (
-            failed_profile.image != session.image_digest
-            or failed_profile.limits != limits
-        ):
-            raise RunConflict(
-                "The project setup failure differs from its qualified worker profile."
-            )
-        if (
-            result.get("project_setup_digest")
-            != failed["result"]["project_setup_binding"]["request_digest"]
-        ):
-            raise RunConflict(
-                "The project setup failure differs from the original accepted request."
-            )
-    else:
-        if snapshot.get("project_setup_version") is not None:
-            raise RunConflict(
-                "The project setup contract cannot use a legacy setup correction."
-            )
-        failed_profile = (
-            tool_resolution_profile(session.image_digest, limits)
-            if correction["reason"] == "release_unavailable"
-            else profiles(session.image_digest, limits)[1]
+    binding = failed["result"]["project_setup_binding"]
+    if result.get("project_setup_digest") != binding["request_digest"]:
+        raise RunConflict(
+            "The project setup failure differs from the original accepted request."
         )
     Manifest.parse(manifest, failed_profile)
     deadline_and_limits(
@@ -573,7 +601,7 @@ def bind_setup_correction(run, value, ctx, policy, session, prior_intakes):
         or manifest["run_id"] != str(run.pk)
         or manifest["source_digest"] != ctx.document["source_digest"]
         or not set(manifest["network_hosts"]) <= set(policy.network_hosts)
-        or setup_failure_policy(correction) != ctx.document["policy_digest"]
+        or binding["policy_digest"] != ctx.document["policy_digest"]
         or correction["operation_id"] == session.manifest["operation_id"]
         or contract.timestamp(session.manifest["deadline"])
         > min(
@@ -624,6 +652,14 @@ def dispatch_binding(run, value, ctx, policy):
         runtime_binding_digest=ctx.document["runtime_binding_digest"],
         execution_identity=session.execution_identity,
     )
+    if project_setup_claim(run.configuration_snapshot) and any(
+        entry["qualification"]["checks"].get(key) is not True
+        for key in (
+            "project_model_filesystem_v1",
+            f"project_model_{account['backend']}_v1",
+        )
+    ):
+        raise RunConflict("The selected Automatic role and provider are unqualified.")
     if (
         session.account != account
         or session.adapter != account["backend"]

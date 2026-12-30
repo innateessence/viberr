@@ -67,20 +67,11 @@ def runtime_diagnostics(policy: dict, client=None, *, validation_profile=None) -
             raise ValueError(
                 "Selected agent profile requires hosts outside the configured network policy."
             )
-        from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
-
-        from viberr_executor.dynamic_build import SETUP_PROFILE_ID
-
         for profile in validations:
-            automatic_setup = (
-                selected.validation_profile == AUTOMATIC_PROFILE_ID
-                and profile["profile_id"] == SETUP_PROFILE_ID
-            )
             if (
-                profile.get("phase") != ("setup" if automatic_setup else "validation")
+                profile.get("phase") != "validation"
                 or profile.get("backend_secret_env")
-                or not set(profile.get("network_hosts", []))
-                <= (set(selected.network_hosts) if automatic_setup else set())
+                or profile.get("network_hosts")
             ):
                 raise ValueError(
                     "Installed validation profiles violate the required phase, egress or credential boundary."

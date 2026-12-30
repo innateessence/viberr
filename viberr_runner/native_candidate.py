@@ -19,7 +19,9 @@ from .platform_verification import (
 from .recovery import ReconciliationRequired
 
 
-def platform_facts(checkout, base_sha, source, paths, configuration):
+def platform_facts(
+    checkout, base_sha, source, paths, configuration, *, project_setup=False
+):
     from viberr_executor.artifacts import unpack
 
     from .factory_routing import add_platform_path_rules, content_visual_kinds
@@ -27,17 +29,22 @@ def platform_facts(checkout, base_sha, source, paths, configuration):
 
     before = unpack(CandidateSource.from_git(checkout, base_sha).archive)
     after = unpack(source.archive)
-    visual_paths = content_visual_kinds(paths, before, after)
+    visual_paths = content_visual_kinds(
+        paths, before, after, project_setup=project_setup
+    )
     add_platform_path_rules(visual_paths, paths, configuration)
     return {
         "factory_visual_paths": visual_paths,
-        "factory_platforms": changed_platforms(paths, before, after),
+        "factory_platforms": changed_platforms(
+            paths, before, after, project_setup=project_setup
+        ),
     }
 
 
 def import_candidate(host):
     from .native_contract import canonical, workspace_record
     from .native_validation import CandidateSource, candidate_dependency_digest
+    from .project_setup import project_setup_enabled
 
     workspace = host.workspace()
     data = host.native["agent"]
@@ -115,7 +122,8 @@ def import_candidate(host):
         **({"fork": frozen_repository["fork"]} if "fork" in frozen_repository else {}),
     }
     additional_facts = {}
-    if host.factory_enabled:
+    project_setup = project_setup_enabled(host.snapshot)
+    if host.factory_enabled or project_setup:
         from .factory_reviews import collect_factory_paths, collect_visual_paths
         from .review_batches import (
             MAX_REVIEW_MANIFEST_BYTES,
@@ -126,7 +134,8 @@ def import_candidate(host):
         )
 
         if (
-            host.snapshot.get("factory_review_coverage_version")
+            host.factory_enabled
+            and host.snapshot.get("factory_review_coverage_version")
             == REVIEW_COVERAGE_VERSION
         ):
             try:
@@ -155,9 +164,10 @@ def import_candidate(host):
             additional_facts["factory_paths"] = collect_factory_paths(
                 workspace.checkout, identity["base_revision"], source.commit_sha
             )
-        if host.snapshot.get("factory_review_evidence_version") == 2:
+        if project_setup or host.snapshot.get("factory_review_evidence_version") == 2:
             platform_aware = (
-                host.snapshot.get("factory_platform_verification_version")
+                project_setup
+                or host.snapshot.get("factory_platform_verification_version")
                 == PLATFORM_VERIFICATION_VERSION
             )
             inventory = (
@@ -168,31 +178,17 @@ def import_candidate(host):
             )
             if platform_aware:
                 additional_facts.update(
-                    platform_facts(*inventory, host.snapshot["effective"]["factory"])
+                    platform_facts(
+                        *inventory,
+                        host.snapshot["effective"]["factory"],
+                        project_setup=project_setup,
+                    )
                 )
             else:
                 additional_facts["factory_visual_paths"] = collect_visual_paths(
                     *inventory,
                     platform_aware=False,
                 )
-    if host.selected_profile.is_automatic and not followup:
-        from .automatic import (
-            AutomaticChecksError,
-            MissingAutomaticVerificationInputs,
-            candidate_plan,
-        )
-
-        try:
-            plan, baseline = candidate_plan(host, source, candidate_feedback=True)
-        except MissingAutomaticVerificationInputs as exc:
-            additional_facts["missing_automatic_inputs"] = exc.paths
-        except AutomaticChecksError:
-            # Other resolution blockers are reported by the validation stage.
-            pass
-        else:
-            host.native.setdefault("validation", {}).update(
-                automatic_plan=plan, automatic_baseline=baseline
-            )
     payload = workspace_record(
         context_id=host.native["context"]["id"],
         context_digest=host.native["context"]["digest"],
@@ -219,12 +215,15 @@ def import_candidate(host):
 
 
 def validate_candidate(host):
+    from .automatic import AutomaticChecksError
     from .native_contract import (
         dependency_intent,
         validation_intent,
         validation_result,
     )
     from .native_validation import CandidateSource
+    from .project_setup import project_setup_enabled
+    from .project_validation import candidate_setup, expired, same_candidate
     from viberr_executor.validation_profile import (
         ValidationProfile,
         validate_dependency_provenance,
@@ -251,8 +250,12 @@ def validate_candidate(host):
         require_restored_candidate(workspace, retained, source=source)
     data = host.native.setdefault("validation", {})
     parent = host.selected_profile
+    project_setup = project_setup_enabled(host.snapshot)
+    if parent.is_automatic != project_setup:
+        raise AutomaticChecksError(
+            "Automatic validation requires a fresh versioned claim.", "waiting"
+        )
     if "factory_platforms" in candidate:
-        from .automatic import AutomaticChecksError
         from .factory_reviews import collect_factory_paths
         from .factory_visual import (
             PlatformRendererUnavailable,
@@ -268,6 +271,7 @@ def validate_candidate(host):
                 source,
                 paths,
                 host.snapshot["effective"]["factory"],
+                project_setup=project_setup,
             )
             if paths != candidate["factory_paths"] or any(
                 candidate[key] != value for key, value in inspected.items()
@@ -277,7 +281,7 @@ def validate_candidate(host):
                 )
         try:
             require_workspace_platform_verification(
-                candidate, host.automatic_checks if parent.is_automatic else None
+                candidate, None, project_setup=project_setup
             )
         except (PlatformRendererUnavailable, PlatformVerificationError) as exc:
             if not parent.is_automatic:
@@ -295,9 +299,7 @@ def validate_candidate(host):
 
         if git(["rev-parse", "HEAD"], workspace.checkout) != source.commit_sha:
             raise NativeFailure("The Automatic candidate changed after import.")
-        if candidate.get("missing_automatic_inputs"):
-            return repair_missing_automatic_inputs(host, source, candidate)
-        purpose = "independent" if checkpoint or host.followup else "builder"
+        purpose = "independent" if checkpoint else "builder"
     selected = parent
     provenance = None
     cached = (
@@ -373,82 +375,36 @@ def validate_candidate(host):
         host.save()
     if not data.get("session"):
         deadline = host.stage_deadline("validation_timeout_seconds")
-        options = {}
-        if selected.is_automatic:
-            from .automatic import (
-                AutomaticChecksError,
-                GradleResolutionRequired,
-                candidate_plan,
-                uses_bound_resolution,
-            )
-
-            if datetime.fromisoformat(deadline) <= datetime.now(timezone.utc):
-                return host.automatic_block(
-                    AutomaticChecksError(
-                        "The Automatic validation stage allowance has expired.",
-                        outcome="waiting",
-                    )
+        if project_setup:
+            if not data.get("project_preparation") and expired(deadline):
+                raise AutomaticChecksError(
+                    "The project verification allowance expired.", "waiting"
                 )
-            if "automatic_plan" not in data:
-                try:
-                    plan, baseline = candidate_plan(host, source)
-                except GradleResolutionRequired:
-                    from .automatic_setup import prepare_candidate_jvm
+            session = candidate_setup(host, data, source, purpose, deadline)
+            if session is None:
+                return "running"
+            data["session"] = session
+        else:
+            from uuid import UUID, uuid5
 
-                    try:
-                        refreshed = prepare_candidate_jvm(
-                            host,
-                            data.setdefault("jvm_preparation", {}),
-                            source,
-                            deadline,
-                        )
-                    except AutomaticChecksError as exc:
-                        return host.automatic_block(exc)
-                    if refreshed is None:
-                        return None
-                    plan, baseline = refreshed
-                except AutomaticChecksError as exc:
-                    return host.automatic_block(exc)
-                data.update(automatic_plan=plan, automatic_baseline=baseline)
+            if not data.get("attempt_id"):
+                data["attempt_id"] = str(uuid4())
                 host.save()
-            options = {
-                key: data[key] for key in ("automatic_plan", "automatic_baseline")
-            }
-            proposal = host.automatic_checks
-            if proposal is not None and uses_bound_resolution(proposal):
-                tools = proposal["packages"]
-                if data["automatic_plan"]["packages"][: len(tools)] != tools:
-                    return host.automatic_block(
-                        AutomaticChecksError(
-                            "The candidate plan differs from the verified tool pins.",
-                            "waiting",
-                        )
-                    )
-                options["scoped_tool_count"] = len(tools)
-            options["purpose"] = purpose
-            if purpose == "independent" and host.snapshot.get("build_outputs"):
-                options["build_outputs"] = host.snapshot["build_outputs"]
-        if not data.get("attempt_id"):
-            data["attempt_id"] = str(uuid4())
-            host.save()
-        from uuid import UUID, uuid5
-
-        for check_id in selected.check_ids:
-            operation = str(uuid5(UUID(data["attempt_id"]), check_id))
-            host.resources.reserve(host.run_id, operation)
-        data["session"] = host.validator.prepare(
-            run_id=host.run_id,
-            attempt_id=data["attempt_id"],
-            source=source,
-            profile=selected,
-            policy=host.policy,
-            deadline=deadline,
-            **options,
-        )
-        for entry in data["session"]["operations"]:
-            host.resources.operation(host.run_id, entry["manifest"], kind="validation")
-        for key in options:
-            data.pop(key, None)
+            for check_id in selected.check_ids:
+                operation = str(uuid5(UUID(data["attempt_id"]), check_id))
+                host.resources.reserve(host.run_id, operation)
+            data["session"] = host.validator.prepare(
+                run_id=host.run_id,
+                attempt_id=data["attempt_id"],
+                source=source,
+                profile=selected,
+                policy=host.policy,
+                deadline=deadline,
+            )
+            for entry in data["session"]["operations"]:
+                host.resources.operation(
+                    host.run_id, entry["manifest"], kind="validation"
+                )
         host.save()
     session = data["session"]
     if session["profile_digest"] != selected.digest:
@@ -456,8 +412,8 @@ def validate_candidate(host):
     if (
         session["tree_sha"] != source.tree_sha
         or session["source_digest"] != source.digest
-        or selected.is_automatic
-        and session["automatic"]["commit_sha"] != source.commit_sha
+        or project_setup
+        and session["project_setup"]["commit_sha"] != source.commit_sha
     ):
         raise NativeFailure(
             "Saved validation session belongs to another committed candidate."
@@ -467,8 +423,8 @@ def validate_candidate(host):
     if checkpoint and (
         checkpoint["workspace_id"] != host.native["workspace_id"]
         or checkpoint["source_digest"] != source.digest
-        or checkpoint["automatic"] != session.get("automatic")
         or checkpoint["attempt_id"] == session["attempt_id"]
+        or not same_candidate(checkpoint["project_setup"], session["project_setup"])
     ):
         raise NativeFailure(
             "Independent checks differ from the verified builder checkpoint."
@@ -512,6 +468,20 @@ def validate_candidate(host):
     if observed["state"] in {"failed", "waiting"}:
         host.validator.stop(session)
     operations = host.validator.reconcile(session)["operations"]
+    if project_setup:
+        [operation] = operations
+        resources = host.resources.load(host.run_id)
+        terminal = host.resources.verify_presence(
+            resources, operation["operation_id"], host.executor
+        )
+        if (
+            terminal["state"] != "exited"
+            or terminal.get("resources_terminated") is not True
+            or terminal.get("receipt_digest") != operation.get("receipt_digest")
+        ):
+            raise ReconciliationRequired(
+                "Project verification lacks its original terminal worker receipt."
+            )
     payload = validation_result(
         intent_id=data["intent_id"],
         session=session,
@@ -527,7 +497,7 @@ def validate_candidate(host):
             host.native["builder_validation"] = {
                 "workspace_id": host.native["workspace_id"],
                 "source_digest": source.digest,
-                "automatic": session["automatic"],
+                "project_setup": session["project_setup"],
                 "attempt_id": session["attempt_id"],
             }
             host.native.pop("validation")
@@ -543,10 +513,7 @@ def validate_candidate(host):
                 )
             if host.factory_enabled:
                 data["automatic_result"] = payload
-            host.remember_automatic_baseline()
     if observed["state"] == "waiting":
-        from .automatic import AutomaticChecksError
-
         reason = observed.get("automatic_blocker") or observed.get(
             "automatic_checks", {}
         ).get("reason")
@@ -568,12 +535,31 @@ def validate_candidate(host):
         return FactoryReviewLoop(FactoryLifecycle(host)).validated(observed)
     if observed["state"] != "passed":
         return repair_candidate(host, observed)
+    if project_setup and host.private_fix:
+        from .delivery import DeliveryError
+        from .factory_delivery import require_private_project_preview
+
+        try:
+            require_private_project_preview(
+                host.snapshot, host.ordinary_intake_payload(), candidate
+            )
+        except DeliveryError as exc:
+            raise AutomaticChecksError(str(exc), "waiting") from None
     host.native["phase"] = "finish_private_fix" if host.private_fix else "delivery"
     host.save()
     return "continue"
 
 
 def validation_diagnostic(host, observed, *, log_limit=65536):
+    if observed.get("check_id") == "project-verify":
+        if diagnostic := observed.get("project_diagnostic"):
+            return diagnostic
+        report = observed.get("project_verification") or {}
+        return "The worker could not verify the candidate's frozen checks." + (
+            f" It recorded {len(report['checks'])} check observations."
+            if "checks" in report
+            else ""
+        )
     report = observed.get("automatic_checks")
     if report:
         from viberr_executor.contracts import MAX_LOG, digest
@@ -614,46 +600,6 @@ def validation_diagnostic(host, observed, *, log_limit=65536):
         f"Check {observed.get('check_id', 'unknown')} failed.\n"
         + logs.decode(errors="replace")
     )[-16000:]
-
-
-def repair_missing_automatic_inputs(host, source, candidate):
-    from .automatic import (
-        AutomaticChecksError,
-        MissingAutomaticVerificationInputs,
-        candidate_plan,
-    )
-
-    if host.followup or host.native.get("validation", {}).get("intent_id"):
-        raise NativeFailure(
-            "The Automatic input repair differs from the current attempt."
-        )
-    deadline = host.stage_deadline("validation_timeout_seconds")
-    if datetime.fromisoformat(deadline) <= datetime.now(timezone.utc):
-        return host.automatic_block(
-            AutomaticChecksError(
-                "The Automatic validation stage allowance has expired.", "waiting"
-            )
-        )
-    try:
-        candidate_plan(host, source, candidate_feedback=True)
-    except MissingAutomaticVerificationInputs as exc:
-        if exc.paths != candidate["missing_automatic_inputs"]:
-            raise NativeFailure(
-                "The Automatic verification input inventory changed."
-            ) from None
-        diagnostic = str(exc)
-    else:
-        raise NativeFailure(
-            "The recorded missing Automatic verification inputs are present."
-        )
-    if host.factory_enabled:
-        from .factory_lifecycle import FactoryLifecycle
-        from .factory_reviews import FactoryReviewLoop
-
-        return FactoryReviewLoop(FactoryLifecycle(host)).missing_verification_inputs(
-            diagnostic
-        )
-    return repair_candidate(host, {"automatic_blocker": diagnostic})
 
 
 def repair_candidate(host, observed):

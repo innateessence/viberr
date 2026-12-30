@@ -1,11 +1,9 @@
 # Paired frame readers
 
-1. Add a JVM Kotlin handset frame model and a JavaScript watch frame model.
-   Both readers must enforce the same sequence and measurement bounds.
-2. Build on the paired readers and implement a shared versioned wire format.
-   Both protocol suites must run against the same checked-in TSV vectors.
+1. Add a local frame reader that emits a normalized measurement. The package
+   must contain the executable reader.
+2. Keep the original reader and add a versioned protocol reader. Exercise the
+   protocol against the checked-in tab-separated vectors.
 
-A frame holds a sequence from 0 through 65535 and a signed measurement from
--999 through 999. Version 1 uses `1:<sequence>:<measurement>` with decimal
-integers. Only zero may start with zero. Negative zero, a leading plus sign,
-extra fields, whitespace and unknown versions are invalid.
+The frame reader accepts an integer and adds 21. The versioned format passes
+the measurement as `1:<integer>`. An unsupported version produces an error.

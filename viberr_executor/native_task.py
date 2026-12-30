@@ -40,9 +40,22 @@ CODEX_REVIEW_DISABLED = (
     "workspace_dependencies",
     "daemon_auto_start",
 )
+CODEX_PROJECT_DISABLED = (
+    "goals",
+    "incremental_tools",
+    "deferred_tool_world_state",
+    "default_mode_request_user_input",
+    "tool_suggest",
+    "tool_call_mcp_elicitation",
+    "auth_elicitation",
+    "sleep_tool",
+)
 
 
-def codex_configuration(home, private_review):
+PROJECT_MODEL_ARG = "--project-model"
+
+
+def codex_configuration(home, private_review, project_role=None):
     directory = home / ".codex"
     os.environ["CODEX_HOME"] = str(directory)
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -60,24 +73,56 @@ def codex_configuration(home, private_review):
     }
     project = json.dumps(str(Path("/work").resolve()))
     arguments = ["-c", f'projects={{{project}={{trust_level="untrusted"}}}}']
+    if project_role is not None:
+        from .project_model import SERVER, tool_command, tool_names
+
+        executable, *argv = tool_command(project_role)
+        overrides.update(
+            {
+                f"mcp_servers.{SERVER}.command": executable,
+                f"mcp_servers.{SERVER}.args": argv,
+                f"mcp_servers.{SERVER}.required": True,
+                f"mcp_servers.{SERVER}.default_tools_approval_mode": "approve",
+                f"mcp_servers.{SERVER}.enabled_tools": tool_names(project_role),
+            }
+        )
     for key, value in overrides.items():
         arguments.extend(["-c", key + "=" + json.dumps(value, separators=(",", ":"))])
     disabled = (
-        CODEX_DISABLED + CODEX_REVIEW_DISABLED if private_review else CODEX_DISABLED
+        CODEX_DISABLED + CODEX_REVIEW_DISABLED
+        if private_review or project_role
+        else CODEX_DISABLED
     )
+    if project_role:
+        disabled += CODEX_PROJECT_DISABLED
     for feature in disabled:
         arguments.extend(["--disable", feature])
     return arguments
 
 
-def command(provider, model, home, *, factory_role=None, private_review=False):
+def command(
+    provider,
+    model,
+    home,
+    *,
+    factory_role=None,
+    private_review=False,
+    project_model=False,
+):
+    if project_model:
+        from .project_model import tool_names
+
+        tool_names(factory_role)
+        if private_review:
+            raise ValueError("Private review cannot use project model tools.")
     if provider == "geminicli":
         raise ValueError(GEMINICLI_UNAVAILABLE)
     if provider == "codex":
-        approval = ["--ask-for-approval", "never"] if private_review else []
+        restricted = private_review or project_model
+        approval = ["--ask-for-approval", "never"] if restricted else []
         sandbox = (
             ["--sandbox", "read-only", "--ephemeral"]
-            if private_review
+            if restricted
             else [
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--enable",
@@ -96,21 +141,31 @@ def command(provider, model, home, *, factory_role=None, private_review=False):
             "--ignore-rules",
             "--strict-config",
             *sandbox,
-            *codex_configuration(home, private_review),
+            *codex_configuration(
+                home, private_review, factory_role if project_model else None
+            ),
             "-",
         ]
     if provider == "claude":
         from .claude_task import command as claude_command
 
         return claude_command(
-            model, home, factory_role=factory_role, private_review=private_review
+            model,
+            home,
+            factory_role=factory_role,
+            private_review=private_review,
+            project_model=project_model,
         )
     if provider != "opencode":
         raise ValueError("Unsupported coding agent.")
     from .opencode_task import command as opencode_command
 
     return opencode_command(
-        model, home, factory_role=factory_role, private_review=private_review
+        model,
+        home,
+        factory_role=factory_role,
+        private_review=private_review,
+        project_model=project_model,
     )
 
 
@@ -128,7 +183,25 @@ def private_invocation(provider, model, home, context, source):
     return arguments, prompt, directory
 
 
-def main():
+def project_invocation(provider, model, home, context):
+    role = os.environ.get("VIBERR_FACTORY_ROLE")
+    if (
+        context.get("factory_role") != role
+        or private_workflow(context, role) is not None
+    ):
+        raise ValueError("Project model context differs from the registered role.")
+    if os.environ.get("DATABASE_URL"):
+        raise ValueError("Project model cannot receive a database grant.")
+    directory = home / "project-model"
+    directory.mkdir(mode=0o700)
+    arguments = command(provider, model, home, factory_role=role, project_model=True)
+    prompt = context["prompt"]
+    if not isinstance(prompt, str):
+        raise ValueError("Project model context requires a prompt.")
+    return arguments, prompt.encode(), directory
+
+
+def main(*, project_model=False):
     context_path = Path(os.environ["VIBERR_CONTEXT"])
     context = json.loads(context_path.read_bytes())
     provider = context["adapter"]
@@ -190,6 +263,17 @@ def main():
             VIBERR_POSTGRES_USER="task",
             VIBERR_POSTGRES_PASSWORD=database.password or "",
         )
+    if project_model:
+        from .project_model_output import run_project_model
+
+        arguments, prompt, directory = project_invocation(
+            provider, model, home, context
+        )
+        for name in ("VIBERR_CONTEXT", "VIBERR_BACKEND_SECRET_FILE"):
+            os.environ.pop(name, None)
+        return run_project_model(
+            provider, context["factory_role"], arguments, prompt, directory
+        )
     if workflow is not None:
         arguments, prompt, directory = private_invocation(
             provider, model, home, context, context_path.with_name("source.tar")
@@ -209,7 +293,10 @@ def main():
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        arguments = sys.argv[1:]
+        if arguments not in ([], [PROJECT_MODEL_ARG]):
+            raise ValueError("Unknown native task recipe.")
+        raise SystemExit(main(project_model=bool(arguments)))
     except (OSError, ValueError, KeyError):
         print(
             '{"type":"error","error":"Selected native login, model or connection is unavailable."}',

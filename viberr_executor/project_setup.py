@@ -33,6 +33,9 @@ MAX_COMMANDS = 32
 MAX_PRIOR_RECEIPTS = 32
 MAX_HELPER_BYTES = 16 * 1024
 MAX_STDOUT_BYTES = 4096
+MAX_BEHAVIOR_CASES = 8
+MAX_VERIFICATION_PROOF_BYTES = 48 * 1024
+CONTROL_REPLACEMENTS = ("missing", "inert")
 EMPTY_DOWNLOAD_BATCH = canonical([])
 PROJECT_PROFILES = {
     "acquire": "project-acquire",
@@ -128,7 +131,7 @@ def parse_downloads(value: Any) -> list[dict]:
     return rows
 
 
-def _command(row: dict) -> dict:
+def _command(row: dict, *, verifiers=False) -> dict:
     args = _items(row["argv"], 64, required=True)
     # The historical parser is part of the installed recipe hash. INPUTS has
     # the same operand syntax and length as SOURCE for validation purposes.
@@ -136,6 +139,11 @@ def _command(row: dict) -> dict:
         arg.replace("${INPUTS}", "${SOURCE}") if isinstance(arg, str) else arg
         for arg in args
     ]
+    if verifiers:
+        checked = [
+            arg.replace("${VERIFIERS}", "${SOURCE}") if isinstance(arg, str) else arg
+            for arg in checked
+        ]
     command = check_command({"cwd": row["cwd"], "argv": checked})
     return {"cwd": command.cwd, "argv": list(args)}
 
@@ -162,12 +170,110 @@ def _setup_step(row: Any) -> dict:
     return step
 
 
+def _literal_path(path: str) -> str:
+    if "${" in path:
+        raise Rejected("A verification path cannot contain nested substitutions.")
+    return path
+
+
+def subject_operand(subject: str) -> str:
+    root, path = subject.split("/", 1)
+    return f"${{{root.upper()}}}/{path}"
+
+
+def _expected_controls(check: dict) -> list[tuple[int | None, str]]:
+    cases: list[int | None]
+    if "subject" in check:
+        cases = [None]
+    elif (behavior := check.get("behavior")) and check["argv"][0] != subject_operand(
+        behavior["subject"]
+    ):
+        cases = list(range(len(behavior["cases"])))
+    else:
+        return []
+    return [
+        (index, replacement) for index in cases for replacement in CONTROL_REPLACEMENTS
+    ]
+
+
+def _verifier_operand(check: dict, subject: str) -> str | None:
+    argv = check["argv"]
+    operand = subject_operand(subject)
+    interpreter = "/" not in argv[0] or argv[0].startswith("${INPUTS}/")
+    protected = {"${SOURCE}/" + path for path in check.get("verifier_inputs", [])}
+    if helper := check.get("helper"):
+        protected.add("${VERIFIERS}/" + helper["path"])
+    for arg in argv[:2]:
+        if arg.startswith("${INPUTS}/"):
+            _literal_path(relative_path(arg.removeprefix("${INPUTS}/")))
+            protected.add(arg)
+    if (
+        len(argv) >= 2
+        and argv[0] != operand
+        and argv[0] in protected
+        and argv[1] == operand
+    ):
+        return argv[0]
+    if (
+        len(argv) >= 3
+        and interpreter
+        and argv[1] != operand
+        and argv[1] in protected
+        and argv[2] == operand
+    ):
+        return argv[1]
+    return None
+
+
+def invokes_inline_verifier(check: dict) -> bool:
+    helper, subject = check.get("helper"), check.get("subject")
+    return bool(
+        helper
+        and subject
+        and _verifier_operand(check, subject) == "${VERIFIERS}/" + helper["path"]
+    )
+
+
+def _behavior(value: Any, check: dict) -> dict:
+    row = _fields(value, {"subject", "cases"})
+    subject = _literal_path(evidence_path(row["subject"]))
+    if check["argv"][0] != subject_operand(subject) and not _verifier_operand(
+        check, subject
+    ):
+        raise Rejected(
+            "A behavioral check must directly invoke its declared subject or a frozen verifier."
+        )
+    cases = []
+    for item in _items(row["cases"], MAX_BEHAVIOR_CASES):
+        case = _fields(item, {"stdin", "stdout"})
+        cases.append(
+            {key: _text(case[key], MAX_STDOUT_BYTES) for key in ("stdin", "stdout")}
+        )
+    if len(cases) < 2 or any(
+        len({case[key].strip() for case in cases if case[key].strip()}) != len(cases)
+        for key in ("stdin", "stdout")
+    ):
+        raise Rejected(
+            "Behavioral checks require distinct nonempty input and output cases."
+        )
+    if any(case["stdin"].split() == case["stdout"].split() for case in cases):
+        raise Rejected("Behavioral evidence cannot directly echo its case input.")
+    return {"subject": subject, "cases": cases}
+
+
 def _check(row: Any) -> dict:
-    row = _fields(row, {"cwd", "argv", "evidence"})
+    row = _fields(
+        row,
+        {"cwd", "argv", "evidence"},
+        {"behavior", "verifier_inputs", "subject", "helper"},
+    )
+    check = _command(row, verifiers="helper" in row)
     evidence = []
     paths = []
     has_stdout = False
-    for item in _items(row["evidence"], MAX_AUTOMATIC_EVIDENCE, required=True):
+    for item in _items(
+        row["evidence"], MAX_AUTOMATIC_EVIDENCE, required="behavior" not in row
+    ):
         if isinstance(item, dict) and item.get("kind") == "stdout":
             _fields(item, {"kind", "exact"})
             if has_stdout:
@@ -193,7 +299,35 @@ def _check(row: Any) -> dict:
                 expected["prefix"] = parsed.prefix.hex()
             evidence.append(expected)
     _file_targets(paths)
-    return {**_command(row), "evidence": evidence}
+    check["evidence"] = evidence
+    if "verifier_inputs" in row:
+        check["verifier_inputs"] = [
+            _literal_path(relative_path(path))
+            for path in _items(row["verifier_inputs"], MAX_INPUTS)
+        ]
+        _file_targets(check["verifier_inputs"])
+    if "helper" in row:
+        helper = _fields(row["helper"], {"path", "text"})
+        check["helper"] = {
+            "path": _literal_path(relative_path(helper["path"])),
+            "text": _text(helper["text"], MAX_HELPER_BYTES),
+        }
+    if "subject" in row:
+        subject = _literal_path(evidence_path(row["subject"]))
+        if not any(
+            item["kind"] in {"junit", "lint"} for item in evidence
+        ) or not _verifier_operand(check, subject):
+            raise Rejected(
+                "Report evidence requires a distinct suite subject and directly invoked frozen verifier."
+            )
+        check["subject"] = subject
+    if "behavior" in row:
+        if evidence:
+            raise Rejected(
+                "Use separate commands for behavioral cases and ordinary evidence."
+            )
+        check["behavior"] = _behavior(row["behavior"], check)
+    return check
 
 
 def parse_request(value: Any) -> dict:
@@ -222,6 +356,45 @@ def parse_request(value: Any) -> dict:
     ]
     _file_targets(handoff)
     generated_paths = [path for step in setup for path in step["outputs"]]
+    verifier_paths = {
+        path for check in checks for path in check.get("verifier_inputs", [])
+    }
+    input_paths = {row["path"] for row in inputs}
+    if not verifier_paths <= input_paths:
+        raise Rejected(
+            "Declare every protected verifier in the candidate input inventory."
+        )
+    for check in checks:
+        subject = check.get("subject") or check.get("behavior", {}).get("subject", "")
+        if (
+            subject.startswith("source/")
+            and subject.removeprefix("source/") not in input_paths
+        ):
+            raise Rejected(
+                "Declare each source verification subject in the candidate input inventory."
+            )
+        if subject and any(item.get("path") == subject for item in check["evidence"]):
+            raise Rejected("A verification subject cannot also be report output.")
+        if behavior := check.get("behavior"):
+            subject = behavior["subject"]
+            if subject.startswith("scratch/") and generated_paths.count(subject) != 1:
+                raise Rejected(
+                    "A scratch subject requires one declared setup output producer."
+                )
+            if (
+                subject.startswith("source/")
+                and subject.removeprefix("source/") in verifier_paths
+            ):
+                raise Rejected(
+                    "The tested subject cannot also be a protected verifier input."
+                )
+        if (
+            check.get("subject", "").startswith("scratch/")
+            and generated_paths.count(check["subject"]) != 1
+        ):
+            raise Rejected(
+                "A scratch suite subject requires one declared setup output producer."
+            )
     request_paths = {step["requests"] for step in setup if "requests" in step}
     if any(generated_paths.count(path) != 1 for path in request_paths):
         raise Rejected("Each download batch must have only one declared producer.")
@@ -303,6 +476,10 @@ def _verified_inputs(value: Any) -> list[dict]:
     return rows
 
 
+def verified_inputs_digest(inputs: Any) -> str:
+    return digest(canonical(_verified_inputs(inputs)))
+
+
 def _require_references(references: list[dict], inputs: list[dict]) -> None:
     acquired = {row["target"]: row["url"] for row in inputs}
     if any(acquired.get(row["target"]) != row["url"] for row in references):
@@ -328,6 +505,162 @@ def _prior_receipts(value: Any) -> list[dict]:
     return receipts
 
 
+def eligible_build_output_paths(request: Any) -> set[str]:
+    from .build_outputs import ZIP_PREFIX
+
+    return {
+        item["path"]
+        for check in parse_request(request)["checks"]
+        for item in check["evidence"]
+        if item["kind"] == "zip"
+        or item["kind"] == "file"
+        and item.get("prefix", "").startswith(ZIP_PREFIX.hex())
+    }
+
+
+def _verification_context(
+    value, request, inputs, receipts, protected_inputs, build_outputs
+):
+    from .build_outputs import BuildOutputError, parse_build_outputs
+
+    binding = _fields(
+        value,
+        {
+            "commit_sha",
+            "tree_sha",
+            "purpose",
+            "baseline_digest",
+            "checks_digest",
+            "verifier_digest",
+            "request_digest",
+            "setup_operation_id",
+            "setup_receipt_digest",
+            "prior_receipts_digest",
+            "inputs_digest",
+        },
+    )
+    objects = (binding["commit_sha"], binding["tree_sha"])
+    if (
+        any(
+            not isinstance(obj, str)
+            or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", obj)
+            for obj in objects
+        )
+        or len(objects[0]) != len(objects[1])
+        or binding["purpose"] not in ("builder", "independent")
+    ):
+        raise Rejected(
+            "Bind project verification to an exact commit, tree and purpose."
+        )
+    sha256(binding["baseline_digest"])
+    if not receipts or receipts[-1] != {
+        "operation_id": binding["setup_operation_id"],
+        "receipt_digest": binding["setup_receipt_digest"],
+    }:
+        raise Rejected(
+            "Project verification requires its exact terminal setup receipt."
+        )
+    checks = request["checks"]
+    if not any("behavior" in check for check in checks):
+        raise Rejected("Project verification requires independent behavioral cases.")
+    if (
+        2048
+        + sum(
+            630
+            + 110 * len(check.get("behavior", {}).get("cases", []))
+            + 220 * len(_expected_controls(check))
+            for check in checks
+        )
+        > MAX_VERIFICATION_PROOF_BYTES
+    ):
+        raise Rejected(
+            "Project checks and controls exceed the bounded verification proof."
+        )
+    if any(
+        "subject" not in check
+        and any(item["kind"] in {"junit", "lint"} for item in check["evidence"])
+        for check in checks
+    ):
+        raise Rejected(
+            "Report verification requires its exact suite subject and frozen launcher."
+        )
+    staged_targets = {row["target"] for row in inputs}
+    for check in checks:
+        subject = check.get("subject") or check.get("behavior", {}).get("subject")
+        if subject is None or check["argv"][0] == subject_operand(subject):
+            continue
+        if "subject" in check and not (
+            subject.startswith("source/")
+            and subject.removeprefix("source/") in check.get("verifier_inputs", [])
+            or invokes_inline_verifier(check)
+        ):
+            raise Rejected(
+                "Report verification requires a protected suite or its invoked frozen inline verifier."
+            )
+        verifier = _verifier_operand(check, subject)
+        for operand in (verifier, check["argv"][0]):
+            if (
+                operand
+                and operand.startswith("${INPUTS}/")
+                and operand.removeprefix("${INPUTS}/") not in staged_targets
+            ):
+                raise Rejected("The frozen verifier must be an exact acquired input.")
+    protected = []
+    for row in _items(protected_inputs, MAX_INPUTS):
+        row = _fields(row, {"path", "sha256", "mode"})
+        if row["mode"] not in (0o644, 0o755) or type(row["mode"]) is not int:
+            raise Rejected(
+                "Protected verifier inputs require exact regular-file modes."
+            )
+        protected.append(
+            {
+                "path": relative_path(row["path"]),
+                "sha256": sha256(row["sha256"]),
+                "mode": row["mode"],
+            }
+        )
+    protected.sort(key=lambda row: row["path"])
+    paths = [row["path"] for row in protected]
+    _file_targets(paths)
+    expected_paths = {
+        path for check in checks for path in check.get("verifier_inputs", [])
+    }
+    candidate_inputs = {row["path"]: row["sha256"] for row in request["inputs"]}
+    if set(paths) != expected_paths or any(
+        candidate_inputs[row["path"]] != row["sha256"] for row in protected
+    ):
+        raise Rejected(
+            "Project verification differs from the complete bound verifier inventory."
+        )
+    expected_digests = {
+        "verifier_digest": digest(canonical(protected)),
+        "request_digest": digest(canonical(request)),
+        "checks_digest": digest(canonical(checks)),
+        "prior_receipts_digest": digest(canonical(receipts)),
+        "inputs_digest": verified_inputs_digest(inputs),
+    }
+    if any(binding[key] != checksum for key, checksum in expected_digests.items()):
+        raise Rejected(
+            "The verification binding differs from its request, checks or receipt lineage."
+        )
+    try:
+        selection = list(parse_build_outputs(build_outputs))
+    except BuildOutputError as error:
+        raise Rejected(str(error)) from None
+    if selection and (
+        binding["purpose"] != "independent"
+        or not set(selection) <= eligible_build_output_paths(request)
+    ):
+        raise Rejected(
+            "Select declared build packages only for independent project verification."
+        )
+    return {
+        "verification": dict(binding),
+        "protected_inputs": protected,
+        "build_outputs": selection,
+    }
+
+
 def context_document(
     request: Any,
     *,
@@ -338,6 +671,9 @@ def context_document(
     download_batch: Any = None,
     verified_inputs: Any = None,
     prior_receipts: Any = None,
+    verification: Any = None,
+    protected_inputs: Any = None,
+    build_outputs: Any = None,
 ) -> dict:
     """Bind an operation after the runner has independently established authority."""
     request = parse_request(request)
@@ -361,7 +697,7 @@ def context_document(
             raise Rejected("Verification requires every candidate input to be bound.")
     else:
         raise Rejected("Unsupported project setup operation.")
-    return {
+    context = {
         "schema_version": SCHEMA_VERSION,
         "mode": mode,
         "request": request,
@@ -372,6 +708,26 @@ def context_document(
         "verified_inputs": inputs,
         "prior_receipts": receipts,
     }
+    if verification is not None:
+        if mode != "verify":
+            raise Rejected(
+                "Verification bindings belong to the offline verification operation."
+            )
+        context.update(
+            _verification_context(
+                verification,
+                request,
+                inputs,
+                receipts,
+                [] if protected_inputs is None else protected_inputs,
+                [] if build_outputs is None else build_outputs,
+            )
+        )
+    elif protected_inputs is not None or build_outputs is not None:
+        raise Rejected(
+            "Protected verifier inputs and output selections require a verification binding."
+        )
+    return context
 
 
 def check_context(
@@ -391,6 +747,7 @@ def check_context(
             "verified_inputs",
             "prior_receipts",
         },
+        {"verification", "protected_inputs", "build_outputs"},
     )
     _version(row["schema_version"])
     checked = context_document(
@@ -402,6 +759,9 @@ def check_context(
         download_batch=row["download_batch"],
         verified_inputs=row["verified_inputs"],
         prior_receipts=row["prior_receipts"],
+        verification=row.get("verification"),
+        protected_inputs=row.get("protected_inputs"),
+        build_outputs=row.get("build_outputs"),
     )
     if (
         canonical(checked) != canonical(row)
@@ -651,6 +1011,231 @@ def _clean_exit(result: dict, deadline: str) -> bool:
     return True
 
 
+def validate_verification_report(report: Any, *, binding_digest: str) -> dict:
+    """Validate the bounded public projection of the private verification evidence."""
+    from .build_outputs import (
+        MAX_BUILD_OUTPUT_BYTES,
+        MAX_BUILD_OUTPUTS,
+        BuildOutputError,
+        parse_build_outputs,
+    )
+
+    row = _fields(
+        report,
+        {
+            "schema_version",
+            "state",
+            "binding_digest",
+            "replay_digest",
+            "checks",
+            "build_outputs",
+        },
+    )
+    _version(row["schema_version"])
+    if (
+        row["state"] not in ("passed", "failed")
+        or sha256(row["binding_digest"]) != sha256(binding_digest)
+        or len(canonical(row)) > MAX_VERIFICATION_PROOF_BYTES
+    ):
+        raise Rejected("Project verification report differs from its bound operation.")
+    sha256(row["replay_digest"])
+    completed = row["state"] == "passed"
+    for entry in _items(row["checks"], MAX_COMMANDS, required=completed):
+        check = _fields(
+            entry,
+            {
+                "check_digest",
+                "executable_sha256",
+                "exit_code",
+                "stdout_sha256",
+                "evidence_digest",
+                "evidence_count",
+                "counts",
+                "behavior",
+                "suite_subject_sha256",
+                "controls",
+            },
+        )
+        for key in (
+            "check_digest",
+            "executable_sha256",
+            "stdout_sha256",
+            "evidence_digest",
+        ):
+            sha256(check[key])
+        _size(check["evidence_count"], MAX_AUTOMATIC_EVIDENCE)
+        counts = _fields(
+            check["counts"], {"tests", "skipped", "failures", "errors", "issues"}
+        )
+        for count in counts.values():
+            _size(count, 10_000_000)
+        if completed and (
+            _exit_code(check["exit_code"])
+            or counts["failures"]
+            or counts["errors"]
+            or counts["issues"]
+            or counts["skipped"]
+            and not counts["tests"]
+        ):
+            raise Rejected(
+                "A passing project verification includes a failed command or check."
+            )
+        _exit_code(check["exit_code"])
+        suite = check["suite_subject_sha256"]
+        if suite is not None:
+            sha256(suite)
+        controls = []
+        for item in _items(check["controls"], 2 * MAX_BEHAVIOR_CASES):
+            control = _fields(
+                item,
+                {
+                    "case",
+                    "replacement",
+                    "exit_code",
+                    "stdout_sha256",
+                    "evidence_digest",
+                },
+            )
+            case = control["case"]
+            if case is not None:
+                _size(case, MAX_BEHAVIOR_CASES - 1)
+            if (
+                control["replacement"] not in CONTROL_REPLACEMENTS
+                or not 0 <= _exit_code(control["exit_code"]) < 125
+            ):
+                raise Rejected("A project verification control did not complete.")
+            sha256(control["stdout_sha256"])
+            sha256(control["evidence_digest"])
+            controls.append((case, control["replacement"]))
+        if check["behavior"] is not None:
+            behavior = _fields(check["behavior"], {"subject_sha256", "cases"})
+            sha256(behavior["subject_sha256"])
+            cases = _items(behavior["cases"], MAX_BEHAVIOR_CASES)
+            if completed and len(cases) < 2:
+                raise Rejected(
+                    "A passing behavioral check requires its independent cases."
+                )
+            for item in cases:
+                case = _fields(item, {"exit_code", "stdout_sha256"})
+                sha256(case["stdout_sha256"])
+                if _exit_code(case["exit_code"]) and completed:
+                    raise Rejected("A passing behavioral check includes a failed case.")
+        else:
+            cases = []
+        expected_controls: list[tuple[int | None, str]]
+        if suite is not None:
+            expected_controls = [
+                (None, replacement) for replacement in CONTROL_REPLACEMENTS
+            ]
+        elif controls and check["behavior"] is not None:
+            expected_controls = [
+                (index, replacement)
+                for index in range(len(cases))
+                for replacement in CONTROL_REPLACEMENTS
+            ]
+        else:
+            expected_controls = []
+        if (
+            controls != expected_controls
+            or suite is not None
+            and check["behavior"] is not None
+        ):
+            raise Rejected(
+                "A project verification report contains incomplete or unordered controls."
+            )
+    outputs = _items(row["build_outputs"], MAX_BUILD_OUTPUTS)
+    if not completed and outputs:
+        raise Rejected("Failed project verification cannot retain build packages.")
+    for output in outputs:
+        _fields(output, {"path", "bytes", "sha256"})
+        sha256(output["sha256"])
+        if not _size(output["bytes"], MAX_BUILD_OUTPUT_BYTES):
+            raise Rejected("A retained build package must contain bytes.")
+    try:
+        parse_build_outputs([item["path"] for item in outputs])
+    except BuildOutputError as error:
+        raise Rejected(str(error)) from None
+    if sum(item["bytes"] for item in outputs) > MAX_BUILD_OUTPUT_BYTES:
+        raise Rejected("Retained project build packages exceed their aggregate bound.")
+    return row
+
+
+def _verification_observation(report, context, *, clean_exit):
+    proof = validate_verification_report(
+        report, binding_digest=digest(canonical(context["verification"]))
+    )
+    checks = context["request"]["checks"]
+    observed = proof["checks"]
+    inputs = {entry["path"]: entry["sha256"] for entry in context["request"]["inputs"]}
+    if (
+        clean_exit != (proof["state"] == "passed")
+        or len(observed) > len(checks)
+        or clean_exit
+        and len(observed) != len(checks)
+        or not {row["path"] for row in proof["build_outputs"]}
+        <= set(context["build_outputs"])
+    ):
+        raise Rejected("The worker skipped a frozen verification obligation.")
+    for check, row in zip(checks, observed):
+        behavior = check.get("behavior")
+        if (
+            row["check_digest"] != digest(canonical(check))
+            or bool(row["behavior"]) != bool(behavior)
+            or bool(row["suite_subject_sha256"]) != bool(check.get("subject"))
+        ):
+            raise Rejected("A verification launch differs from its frozen check.")
+        if [
+            (item["case"], item["replacement"]) for item in row["controls"]
+        ] != _expected_controls(check):
+            raise Rejected(
+                "A verification launch omitted its frozen negative controls."
+            )
+        subject = check.get("subject") or (behavior or {}).get("subject", "")
+        if subject.startswith("source/") and inputs[
+            subject.removeprefix("source/")
+        ] != (row["suite_subject_sha256"] or row["behavior"]["subject_sha256"]):
+            raise Rejected(
+                "A verification subject differs from the exact candidate input."
+            )
+        if not clean_exit:
+            continue
+        if behavior:
+            cases = row["behavior"]["cases"]
+            if len(cases) != len(behavior["cases"]) or any(
+                observed["stdout_sha256"] != digest(expected["stdout"].encode())
+                for observed, expected in zip(cases, behavior["cases"], strict=True)
+            ):
+                raise Rejected(
+                    "A behavioral case differs from its frozen expected output."
+                )
+            if (
+                check["argv"][0] == subject_operand(behavior["subject"])
+                and row["executable_sha256"] != row["behavior"]["subject_sha256"]
+            ):
+                raise Rejected(
+                    "A direct behavioral check did not launch its exact subject."
+                )
+            if any(
+                item["stdout_sha256"] == cases[item["case"]]["stdout_sha256"]
+                for item in row["controls"]
+            ):
+                raise Rejected(
+                    "A behavioral negative control matched the expected output."
+                )
+        else:
+            if row["evidence_count"] != len(check["evidence"]) or (
+                any(item["kind"] == "junit" for item in check["evidence"])
+                and not row["counts"]["tests"]
+            ):
+                raise Rejected("Required project check evidence was not observed.")
+            for item in check["evidence"]:
+                if item["kind"] == "stdout" and row["stdout_sha256"] != digest(
+                    item["exact"].encode()
+                ):
+                    raise Rejected("A check differs from its frozen stdout evidence.")
+    return proof
+
+
 def validate_observation(
     observed: Any,
     manifest: Manifest,
@@ -701,10 +1286,15 @@ def validate_observation(
         raise Rejected("Project setup requires its sealed worker observation.")
     if result["exit_code"] is not None:
         _exit_code(result["exit_code"])
+    clean_exit = _clean_exit(result, manifest.deadline)
+    if context.get("verification"):
+        return _verification_observation(
+            result.get("project_verification"), context, clean_exit=clean_exit
+        )
     return _operation_evidence(
         result.get("project_setup"),
         context,
-        clean_exit=_clean_exit(result, manifest.deadline),
+        clean_exit=clean_exit,
         limit=manifest.limits.workspace_mb * 1024**2,
     )
 

@@ -343,7 +343,11 @@ def validate_context(value):
     if "factory" in value:
         from .factory_roles import validate_context as validate_factory_context
 
-        validate_factory_context(value["factory"], value["runtime_binding_digest"])
+        validate_factory_context(
+            value["factory"],
+            value["runtime_binding_digest"],
+            project_setup=value["factory"].get("project_setup_version") == 1,
+        )
     if "factory_generation" in value:
         validate_factory_generation(value["factory_generation"])
     return copied(value, 4 * 1024 * 1024)
@@ -611,7 +615,13 @@ def validation_intent(
         {
             key: value
             for key, value in session.items()
-            if key not in {"automatic_plan", "build_outputs", "scoped_tool_count"}
+            if key
+            not in {
+                "automatic_plan",
+                "build_outputs",
+                "scoped_tool_count",
+                "project_context",
+            }
         }
     )
     data["profile"] = profile_reference(profile_from_data(data["profile"]))
@@ -722,9 +732,10 @@ def validate_intent(value):
         manifest(session.manifest)
         if session.manifest["phase"] != "agent":
             raise NativeContractError("Native agent intent requires the agent phase.")
+        role = data.get("factory", {}).get("role", "")
         if "visual_inputs_digest" in session.manifest and session.manifest[
             "profile_id"
-        ] != ("factory-" + data.get("factory", {}).get("role", "")):
+        ] not in {f"factory-{role}", f"automatic-{role}"}:
             raise NativeContractError(
                 "Visual inputs require an owned factory visual reviewer."
             )
@@ -748,7 +759,13 @@ def validate_intent(value):
 
 def validate_validation_session(data):
     profile = profile_from_reference(data["profile"])
-    automatic_fields = {"automatic", "purpose"} if profile.is_automatic else set()
+    automatic_fields = set()
+    if profile.is_automatic:
+        automatic_fields = (
+            {"project_setup", "project_setup_certificate", "purpose"}
+            if profile.version == 2
+            else {"automatic", "purpose"}
+        )
     fields(
         data,
         {
@@ -908,6 +925,8 @@ def receipt_summary(observed):
     }
     if isinstance(result.get("automatic_checks"), dict):
         value["automatic_checks_digest"] = digest(result["automatic_checks"])
+    if isinstance(result.get("project_verification"), dict):
+        value["project_verification_digest"] = digest(result["project_verification"])
     build = result.get("dynamic_build")
     if isinstance(build, dict) and "plan_digest" in build:
         value["build_plan_digest"] = build["plan_digest"]
@@ -917,7 +936,11 @@ def receipt_summary(observed):
 
 @checked
 def validate_receipt(value):
-    build_fields = {"automatic_checks_digest", "build_plan_digest"} & value.keys()
+    build_fields = {
+        "automatic_checks_digest",
+        "build_plan_digest",
+        "project_verification_digest",
+    } & value.keys()
     fields(
         value,
         {
@@ -1088,7 +1111,18 @@ def validation_result(*, intent_id, session, operations, provenance=None, result
             raise NativeContractError(
                 "Automatic validation requires a terminal verified SDK outcome."
             )
-        value["automatic"] = session["automatic"]
+        if profile.version == 2:
+            value["project_setup"] = session["project_setup"]
+            if "project_verification" in result:
+                operation = session["operations"][0]["manifest"]["operation_id"]
+                report = by_id[operation]["result"].get("project_verification")
+                if report != result["project_verification"]:
+                    raise NativeContractError(
+                        "Project verification differs from its protected worker result."
+                    )
+                value["project_verification"] = report
+        else:
+            value["automatic"] = session["automatic"]
         value["purpose"] = session["purpose"]
         value["state"] = result["state"]
         passed = value["state"] == "passed"
@@ -1290,6 +1324,53 @@ def validate_automatic_result(value):
 
 
 @checked
+def validate_project_result(value):
+    from viberr_executor.project_setup import validate_verification_report
+
+    from .project_validation import VERIFICATION_FIELDS, verification_binding
+
+    binding = verification_binding(
+        value["project_setup"], tree_sha=value["tree_sha"], purpose=value["purpose"]
+    )
+    [check] = value["checks"]
+    receipt = check["receipt"]
+    if (
+        receipt["execution_identity"] != binding["execution_identity"]
+        or receipt["operation_id"] == binding["setup_operation_id"]
+    ):
+        raise NativeContractError(
+            "Project verification differs from its worker or setup operation."
+        )
+    report = value.get("project_verification")
+    if report is not None:
+        digest_binding = digest({key: binding[key] for key in VERIFICATION_FIELDS})
+        validate_verification_report(report, binding_digest=digest_binding)
+        if receipt.get("project_verification_digest") != digest(report) or (
+            report["build_outputs"] and value["purpose"] != "independent"
+        ):
+            raise NativeContractError(
+                "Project verification is missing its protected report receipt."
+            )
+    elif "project_verification_digest" in receipt:
+        raise NativeContractError("Project verification omitted an observed report.")
+    if value["state"] == "passed" and (
+        not report
+        or report["state"] != "passed"
+        or not any(check.get("behavior") for check in report["checks"])
+        or not receipt_passed(receipt)
+    ):
+        raise NativeContractError(
+            "Project verification requires complete passing worker evidence."
+        )
+    if "automatic_blocker" in value:
+        if value["state"] == "passed":
+            raise NativeContractError(
+                "Passing project verification cannot have a blocker."
+            )
+        text(value["automatic_blocker"], 500)
+
+
+@checked
 def validation_evidence(value):
     if not independent_validation(value):
         raise NativeContractError("Builder checks cannot authorize completion.")
@@ -1299,7 +1380,7 @@ def validation_evidence(value):
 def independent_validation(value):
     from .automatic import is_automatic_profile
 
-    if "purpose" in value or "automatic" in value:
+    if "purpose" in value or "automatic" in value or "project_setup" in value:
         return value.get("purpose") == "independent"
     return not is_automatic_profile(value.get("profile", {}).get("profile_id"))
 
@@ -1308,7 +1389,10 @@ def _passing_validation_evidence(value):
     from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
 
     if value["profile"]["profile_id"] == AUTOMATIC_PROFILE_ID:
-        validate_automatic_result(value)
+        if value["profile"]["version"] == 2:
+            validate_project_result(value)
+        else:
+            validate_automatic_result(value)
         if value["state"] != "passed":
             raise NativeContractError(
                 "Native delivery requires passing Automatic checks."
@@ -1505,9 +1589,14 @@ def validate_native_artifact(kind, value):
         if selected.is_automatic:
             from .native_validation import automatic_validation_purpose
 
-            automatic_fields = {"automatic", "purpose"} | (
-                {"automatic_checks", "automatic_blocker"} & value.keys()
-            )
+            if selected.version == 2:
+                automatic_fields = {"project_setup", "purpose"} | (
+                    {"project_verification", "automatic_blocker"} & value.keys()
+                )
+            else:
+                automatic_fields = {"automatic", "purpose"} | (
+                    {"automatic_checks", "automatic_blocker"} & value.keys()
+                )
             automatic_validation_purpose(value.get("purpose"))
         fields(
             value,
@@ -1554,7 +1643,10 @@ def validate_native_artifact(kind, value):
         if value["state"] == "passed":
             _passing_validation_evidence(value)
         elif selected.is_automatic:
-            validate_automatic_result(value)
+            if selected.version == 2:
+                validate_project_result(value)
+            else:
+                validate_automatic_result(value)
         if value["provenance"] is not None:
             validate_dependency_provenance(
                 value["provenance"], selected, run_id=value["run_id"]

@@ -28,9 +28,7 @@ from . import SLOT_PROTOCOL_VERSION, SLOT_QUALIFICATION_VERSION
 from .client import ExecutorNotFound
 from .compact_connections import WorkerConnections
 from .contracts import Conflict, Rejected, canonical, digest
-from .dynamic_build import SETUP_PROFILE_ID
 from .project_setup import PROJECT_PROFILES
-from .tool_resolution import TOOL_RESOLUTION_PROFILE_ID
 from .managed_login import account_fingerprint, install_login, write_login_record
 from .secret_material import redact
 from .test_browser_login import CODEX_TEST_ID
@@ -509,48 +507,14 @@ class ConnectionTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 self.manager.grant(token, host=host)
 
-    def test_dynamic_build_grants_are_limited_to_the_bound_plan_and_active_task(self):
+    def test_project_acquisition_rejects_invalid_worker_host_binding(self):
         self.worker.scope["phase"] = "setup"
         self.worker.build_setup = {
-            "profile_id": SETUP_PROFILE_ID,
-            "hosts": ["repo.maven.apache.org"],
-        }
-        token = self.manager.activate(self.worker.scope)["token"]
-        self.assertEqual(
-            self.manager.grant(token, host="repo.maven.apache.org")["provider"], "setup"
-        )
-        for host in ("pypi.org", "nodejs.org", "example.org"):
-            with self.assertRaises(Rejected):
-                self.manager.grant(token, host=host)
-        self.manager.revoke(self.worker.scope, token)
-        with self.assertRaises(Rejected):
-            self.manager.grant(token, host="repo.maven.apache.org")
-
-    def test_dynamic_build_grant_rejects_invalid_worker_host_binding(self):
-        self.worker.scope["phase"] = "setup"
-        self.worker.build_setup = {
-            "profile_id": SETUP_PROFILE_ID,
+            "profile_id": PROJECT_PROFILES["acquire"],
             "hosts": ["example.org"],
         }
         with self.assertRaisesRegex(Rejected, "registered profile"):
             self.manager.activate(self.worker.scope)
-
-    def test_registry_grant_is_bound_to_the_running_tool_resolver(self):
-        self.worker.scope["phase"] = "setup"
-        self.worker.build_setup = {
-            "profile_id": TOOL_RESOLUTION_PROFILE_ID,
-            "hosts": ["registry.npmjs.org"],
-        }
-        token = self.manager.activate(self.worker.scope)["token"]
-        self.assertEqual(
-            self.manager.grant(token, host="registry.npmjs.org")["provider"], "setup"
-        )
-        for host in ("nodejs.org", "pypi.org", "www.npmjs.com"):
-            with self.assertRaises(Rejected):
-                self.manager.grant(token, host=host)
-        self.manager.revoke(self.worker.scope, token)
-        with self.assertRaises(Rejected):
-            self.manager.grant(token, host="registry.npmjs.org")
 
     def test_project_acquisition_requires_exact_private_runner_authority(self):
         self.worker.scope["phase"] = "setup"

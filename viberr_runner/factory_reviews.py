@@ -30,8 +30,10 @@ from .factory_routing import (
     visual_requirements,
 )
 from .factory_visual import (
+    ProjectWebProofUnavailable,
     VisualEvidenceError,
     native_reference,
+    require_project_web_proof,
     require_supported_visuals,
     require_visual_record,
 )
@@ -361,6 +363,25 @@ class FactoryReviewLoop:
             payload_fields = REVIEW_RESULT_FIELDS | (
                 {"review_coverage"} & payload.keys()
             )
+            if (
+                self.host.snapshot.get("project_setup_version") == 1
+                and role == "reviewer-ui"
+                and payload["verdict"] == "pass"
+            ):
+                routing = self.artifact("routing")
+                if routing is None:
+                    raise FactoryReviewError(
+                        "UI review requires the current candidate routing."
+                    )
+                if (
+                    routing["document"]["payload"].get("confirm_no_visual_impact")
+                    is True
+                ):
+                    if payload.get("visual_impact") != "none":
+                        raise FactoryReviewError(
+                            "The required UI review must confirm the tested candidate has no visual impact."
+                        )
+                    payload_fields.add("visual_impact")
             if any(
                 set(finding) != {"id", "summary", "evidence", "criterion_ids"}
                 for finding in payload["findings"]
@@ -562,11 +583,17 @@ class FactoryReviewLoop:
         return "continue"
 
     def routing(self):
+        project_setup = self.host.snapshot.get("project_setup_version") == 1
+        unavailable = {"unknown", "web"} if project_setup else {"unknown"}
         saved = self.artifact("routing")
         if saved is not None:
             routing = saved["document"]["payload"]
-            if "unknown" not in visual_requirements(routing):
-                require_route_capabilities(routing, self.host.executor.capabilities())
+            if not unavailable.intersection(visual_requirements(routing)):
+                require_route_capabilities(
+                    routing,
+                    self.host.executor.capabilities(),
+                    **({"project_setup": True} if project_setup else {}),
+                )
             return routing
         source = self.source()
         candidate = self.host.native["candidate"]
@@ -606,6 +633,7 @@ class FactoryReviewLoop:
                 previous=previous,
                 visual_paths=candidate.get("factory_visual_paths"),
                 legacy=legacy,
+                project_setup=project_setup,
             )
         except FactoryRoutingError as exc:
             raise FactoryReviewError(str(exc)) from None
@@ -616,8 +644,12 @@ class FactoryReviewLoop:
         self.factory.save_artifact(
             "routing", routing, key=self.key("routing"), source=source
         )
-        if "unknown" not in visual_requirements(routing):
-            require_route_capabilities(routing, self.host.executor.capabilities())
+        if not unavailable.intersection(visual_requirements(routing)):
+            require_route_capabilities(
+                routing,
+                self.host.executor.capabilities(),
+                **({"project_setup": True} if project_setup else {}),
+            )
         return routing
 
     def require_gate(self):
@@ -685,6 +717,7 @@ class FactoryReviewLoop:
 
     def capture_visual(self, routing, source):
         required = require_supported_visuals(routing)
+        require_project_web_proof(self.host.snapshot, routing)
         candidate = self.artifact("routing")["document"]
         capture = {}
         if "native" in required:
@@ -699,8 +732,7 @@ class FactoryReviewLoop:
 
                 if "viberr_app/settings.py" not in unpack(source.archive):
                     raise VisualEvidenceError(
-                        "Required web visual proof is unavailable because the worker has no "
-                        "supported browser harness for this project."
+                        "Required web visual proof is unavailable because the worker has no supported browser harness for this project."
                     )
             browser = FactoryBrowserCapture(self.host, self.state).step(source)
             if browser is None:
@@ -956,6 +988,10 @@ class FactoryReviewLoop:
             if capture is None:
                 return "running"
             visual = self.saved_visual(routing, capture=capture, source=source)
+        except ProjectWebProofUnavailable as exc:
+            from .automatic import AutomaticChecksError
+
+            raise AutomaticChecksError(str(exc), "waiting") from None
         except VisualEvidenceError as exc:
             raise FactoryReviewError(str(exc)) from None
         reviewed = []

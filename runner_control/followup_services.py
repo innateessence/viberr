@@ -13,8 +13,9 @@ from viberr_runner.followup import validate_followup
 from viberr_runner.native_contract import pull as validate_pull, validate_workspace
 from viberr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
-from work_queue.services import normalized_issue_revision
+from work_queue.services import automatic_attempt, normalized_issue_revision
 
+from .automatic_recovery import LEGACY_AUTOMATIC_HOLD, project_setup_claim
 from .configuration import (
     configuration_for_run,
     configuration_for_settings,
@@ -243,6 +244,29 @@ def original_automatic_checks(item, previous, followup):
             "validation"
         ] != contract.validation_evidence(validation):
             raise RunConflict(unavailable)
+        if project_setup_claim(original.configuration_snapshot):
+            from .project_setup_authority import project_baseline
+
+            baseline = project_baseline(original, ctx)
+            setup_run_id = baseline["setup"]["manifest"]["run_id"]
+            setup_run = item.runs.filter(
+                pk=setup_run_id, runner_id=original.runner_id, state=Run.State.COMPLETED
+            ).first()
+            if (
+                setup_run is None
+                or not project_setup_claim(setup_run.configuration_snapshot)
+                or getattr(
+                    getattr(setup_run, "retention", None), "documents_removed_at", None
+                )
+                is not None
+            ):
+                raise RunConflict(unavailable)
+            return {
+                "run_id": setup_run_id,
+                "publication_run_id": str(original.pk),
+                "digest": baseline["baseline_digest"],
+                "project_setup": baseline,
+            }
         proposal = automatic_baseline(original, ctx)
         return {
             "run_id": str(original.pk),
@@ -302,6 +326,8 @@ def repair_allowance(item, previous, workspace, owner_id, configuration):
     ):
         raise RunConflict("Follow-up requires the verified retained fix publication.")
     old = original.configuration_snapshot
+    if automatic_attempt(old) and not project_setup_claim(old):
+        raise RunConflict(LEGACY_AUTOMATIC_HOLD)
     source = original.source_snapshot
     policy = ExecutionPolicy.from_data(configuration["execution_policy"])
     original_policy = ExecutionPolicy.from_data(old["execution_policy"])
@@ -398,9 +424,18 @@ def authorize_followup(
     if automatic_project(current):
         baseline = original_automatic_checks(item, previous, followup)
         if (
-            run is not None
-            and run.configuration_snapshot.get("automatic_followup_baseline")
-            != baseline
+            not isinstance(baseline, dict)
+            or "project_setup" not in baseline
+            or run is not None
+            and (
+                run.runner_id != original_delivery(item, previous).runner_id
+                or run.configuration_snapshot.get("project_setup_baseline")
+                != baseline["project_setup"]
+                or run.configuration_snapshot.get("project_setup_baseline_run_id")
+                != baseline["run_id"]
+                or run.configuration_snapshot.get("project_setup_publication_run_id")
+                != baseline["publication_run_id"]
+            )
         ):
             raise RunConflict(
                 "Follow-up must retain the original verified Automatic checks. Queue it again."

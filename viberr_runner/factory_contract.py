@@ -344,10 +344,15 @@ def validate_review_report(report, kind):
     fields = REVIEW_RESULT_FIELDS | (
         {"summary", "references"} if kind == "batch" else set()
     )
+    confirms_visual = (
+        isinstance(report, dict) and "visual_impact" in report and kind != "batch"
+    )
+    if confirms_visual:
+        fields = fields | {"visual_impact"}
     if not isinstance(report, dict) or set(report) != fields:
         raise FactoryContractError("Review stage must use the exact result schema.")
     bounded(report)
-    validate_payload("reviewer-code", report)
+    validate_payload("reviewer-ui" if confirms_visual else "reviewer-code", report)
     if (
         report["verdict"] == "pass"
         and report["findings"]
@@ -410,6 +415,11 @@ def combine_review_reports(batch_reports, synthesis_report):
         "verdict": verdict,
         "findings": findings,
         "coverage": synthesis_report["coverage"],
+        **(
+            {"visual_impact": "none"}
+            if verdict == "pass" and synthesis_report.get("visual_impact") == "none"
+            else {}
+        ),
     }
 
 
@@ -557,6 +567,14 @@ def validate_pending_verification(value):
 def validate_payload(role, payload):
     if not isinstance(payload, dict):
         raise FactoryContractError("Factory role payload must be an object.")
+    if "visual_impact" in payload and (
+        role != "reviewer-ui"
+        or payload.get("verdict") != "pass"
+        or payload["visual_impact"] != "none"
+    ):
+        raise FactoryContractError(
+            "Only a passing UI review can confirm no visual impact."
+        )
     if role != "intake" and {"required_references", "documentation"} & payload.keys():
         raise FactoryContractError(
             "Only intake can select and record documentation references."
@@ -753,7 +771,12 @@ def validate_artifact(value):
             execution(value["execution"])
         validate_payload(role, value["payload"])
         if role in REVIEWERS and "review_coverage" in value["payload"]:
-            if set(value["payload"]) != REVIEW_RESULT_FIELDS | {"review_coverage"}:
+            expected_review = (
+                REVIEW_RESULT_FIELDS
+                | {"review_coverage"}
+                | ({"visual_impact"} & value["payload"].keys())
+            )
+            if set(value["payload"]) != expected_review:
                 raise FactoryContractError(
                     "Final review must use the exact result schema."
                 )
@@ -769,6 +792,18 @@ def validate_artifact(value):
                 validate_automatic_checks(value["payload"]["automatic_checks"])
             except AutomaticChecksError as exc:
                 raise FactoryContractError(str(exc)) from None
+        if "project_setup" in value["payload"]:
+            from .project_setup import validate_project_setup_baseline
+
+            if (
+                role != "intake"
+                or value["payload"].get("verdict") != "accept"
+                or "automatic_checks" in value["payload"]
+            ):
+                raise FactoryContractError(
+                    "Only accepted intake can freeze a project setup baseline."
+                )
+            validate_project_setup_baseline(value["payload"]["project_setup"])
     except (UnicodeError, RecursionError, ValueError, TypeError, KeyError) as exc:
         if isinstance(exc, FactoryContractError):
             raise

@@ -21,7 +21,6 @@ from projects.access import (
 from projects.models import Project, ProjectMode, ValidationChecks
 from projects.validators import normalize_fork_url
 from viberr_executor.build_plan import PACKAGE_HOSTS
-from viberr_executor.tool_resolution import TOOL_RESOLUTION_HOSTS
 from viberr_runner.native_contract import NativeContractError, validate_fork
 from viberr_runner.factory_delivery import factory_enabled as frozen_factory_enabled
 from viberr_runner.gates import SUBSCRIPTION_BACKENDS
@@ -301,16 +300,12 @@ def project_configuration(
         review_errors.append(repository_error)
         analysis_errors.append(repository_error)
         triage_errors.append(repository_error)
-    policy = ExecutionPolicy.from_data(effective["execution_policy"])
-    if project.validation_profile:
-        policy = replace(policy, validation_profile=project.validation_profile)
+    policy = ExecutionPolicy.from_data(
+        effective["execution_policy"]
+    ).for_project_checks(project.validation_profile)
     automatic_selected = project.validation_profile == ValidationChecks.AUTOMATIC
     if automatic_selected:
-        setup_hosts = tuple(
-            dict.fromkeys(
-                (*policy.network_hosts, *PACKAGE_HOSTS, *TOOL_RESOLUTION_HOSTS)
-            )
-        )
+        setup_hosts = tuple(dict.fromkeys((*policy.network_hosts, *PACKAGE_HOSTS)))
         expanded = replace(policy, network_hosts=setup_hosts)
         try:
             policy = ExecutionPolicy.from_data(expanded.to_data())
@@ -322,11 +317,13 @@ def project_configuration(
                     "message": "Automatic setup exceeds the Code Runner's network host limit.",
                 }
             )
-    effective["execution_policy"] = policy.to_data()
     checks = ValidationChecks.from_policy(policy.validation_profile)
     if checks == ValidationChecks.AUTOMATIC and not automatic_selected:
         checks = ValidationChecks.UNSUPPORTED
     checks_supported = checks != ValidationChecks.UNSUPPORTED
+    if not checks_supported:
+        policy = replace(policy, validation_profile=ValidationChecks.UNSUPPORTED)
+    effective["execution_policy"] = policy.to_data()
     if project.validation_profile != ValidationChecks.STDLIB:
         analysis_errors.append(
             {
@@ -1037,14 +1034,22 @@ def without_documentation_catalog(snapshot):
 
 def without_automatic_followup_proposal(snapshot):
     baseline = snapshot.get("automatic_followup_baseline")
-    if not isinstance(baseline, dict) or "proposal" not in baseline:
-        return snapshot
-    return {
-        **snapshot,
-        "automatic_followup_baseline": {
-            key: value for key, value in baseline.items() if key != "proposal"
-        },
-    }
+    if isinstance(baseline, dict) and "proposal" in baseline:
+        return {
+            **snapshot,
+            "automatic_followup_baseline": {
+                key: value for key, value in baseline.items() if key != "proposal"
+            },
+        }
+    project_setup = snapshot.get("project_setup_baseline")
+    if isinstance(project_setup, dict) and "setup" in project_setup:
+        return {
+            **snapshot,
+            "project_setup_baseline": {
+                "baseline_digest": project_setup["baseline_digest"]
+            },
+        }
+    return snapshot
 
 
 def authorize_project_access(run, document, workflow):

@@ -23,12 +23,18 @@ from .artifacts import (
     unpack,
 )
 from .automatic_evidence import NATIVE_ARTIFACT
-from .compact_profiles import PROJECT_ACQUIRE_ARGV, PROJECT_SETUP_ARGV
+from .compact_profiles import (
+    PROJECT_ACQUIRE_ARGV,
+    PROJECT_OFFLINE_ARGV,
+    PROJECT_VERIFY_ARGV,
+)
 from .contracts import (
+    BUILD_WAITING_EXPORT_ERROR,
     MAX_ARCHIVE,
     MAX_CONTEXT,
     MAX_LOG,
     Conflict,
+    BuildWaiting,
     Manifest,
     NotFound,
     PhaseEvidenceRejected,
@@ -38,13 +44,6 @@ from .contracts import (
     identifier,
     sha256,
 )
-from .dynamic_build import (
-    BUILD_WAITING_EXPORT_ERROR,
-    SETUP_ARGV,
-    VALIDATION_ARGV,
-    BuildWaiting,
-)
-from .tool_resolution import TOOL_RESOLUTION_ARGV
 from .runtime import durable
 from .secret_material import contains_secret, protection_material, redact
 from .slot_ipc_cleanup import cleanup as cleanup_task_ipc
@@ -134,7 +133,10 @@ class SlotRuntime:
                     and record.get("descendants_terminated") is True
                     and result.get("exit_code") == 0
                     and "source" not in record.get("resources_removed", [])
-                    and result.get("project_setup")
+                    and (
+                        result.get("project_setup")
+                        or result.get("project_verification")
+                    )
                     and not any(
                         result.get(key)
                         for key in (
@@ -147,8 +149,11 @@ class SlotRuntime:
                 )
                 clean_operation_files(
                     path,
-                    handoff=bool(accepted and result["project_setup"].get("handoff")),
+                    handoff=bool(
+                        accepted and result.get("project_setup", {}).get("handoff")
+                    ),
                     provenance=bool(accepted and mode == "acquire"),
+                    verification=bool(accepted and mode == "verify"),
                 )
             if record.get("state") in {"launching", "running", "stopping", "unknown"}:
                 (path / "automatic-checks.json").unlink(missing_ok=True)
@@ -524,7 +529,7 @@ class SlotRuntime:
         dependency = None
         if profile.phase == "validation" and profile.argv not in {
             STDLIB_ARGV,
-            VALIDATION_ARGV,
+            PROJECT_VERIFY_ARGV,
         }:
             requirements = self.work / "requirements.txt"
             if (
@@ -635,20 +640,13 @@ class SlotRuntime:
             "started_at": time.time(),
         }
         deadline = float("inf")
-        automatic = (
-            profile.argv == VALIDATION_ARGV and record.get("build_plan_version") == 2
-        )
-        project_setup = profile.argv == PROJECT_SETUP_ARGV
-        supervised = automatic or project_setup
+        project_setup = profile.argv in PROJECT_OFFLINE_ARGV
         samples = (
             BuildResourceSamples(self.scratch)
             if profile.argv
             in {
-                SETUP_ARGV,
-                VALIDATION_ARGV,
-                TOOL_RESOLUTION_ARGV,
                 PROJECT_ACQUIRE_ARGV,
-                PROJECT_SETUP_ARGV,
+                *PROJECT_OFFLINE_ARGV,
             }
             else None
         )
@@ -671,7 +669,7 @@ class SlotRuntime:
             if (
                 editable_agent
                 or profile.phase == "setup"
-                or profile.argv in {STDLIB_ARGV, VALIDATION_ARGV}
+                or profile.argv in {STDLIB_ARGV, PROJECT_VERIFY_ARGV}
             ):
                 file_limit = profile.limits.workspace_mb * MIB
             validation_copy = uses_validation_copy(profile.argv)
@@ -689,22 +687,20 @@ class SlotRuntime:
                 str(directory),
                 *profile.argv,
             ]
-            if automatic:
-                from .automatic_task import AUTOMATIC_ARGV
-
-                command = [
-                    *AUTOMATIC_ARGV,
-                    str(file_limit),
-                    str(self.path(operation_id) / "automatic-checks.json"),
-                    record["manifest"]["source_digest"],
-                    record["build_plan_digest"],
-                ]
-            elif project_setup:
+            if project_setup:
                 from .project_setup_task import SETUP_REPORT
+                from .project_verification import REPORT
 
                 command = [
-                    *PROJECT_SETUP_ARGV,
-                    str(self.path(operation_id) / SETUP_REPORT),
+                    *profile.argv,
+                    str(
+                        self.path(operation_id)
+                        / (
+                            REPORT
+                            if profile.argv == PROJECT_VERIFY_ARGV
+                            else SETUP_REPORT
+                        )
+                    ),
                     str(self.scratch / "project-setup"),
                     str(self.inputs / "context"),
                     str(file_limit),
@@ -730,7 +726,7 @@ class SlotRuntime:
                     samples.observe()
                 if self.cancel.is_set() or time.time() >= deadline:
                     result["timed_out"] = time.time() >= deadline
-                    if supervised:
+                    if project_setup:
                         kill_task_group(self.process.pid)
                     else:
                         self.process.kill()
@@ -776,10 +772,8 @@ class SlotRuntime:
                     or dependency_build
                     or profile.argv
                     in {
-                        SETUP_ARGV,
-                        TOOL_RESOLUTION_ARGV,
                         PROJECT_ACQUIRE_ARGV,
-                        PROJECT_SETUP_ARGV,
+                        *PROJECT_OFFLINE_ARGV,
                     }
                 ) and source != original:
                     raise Rejected(
@@ -818,7 +812,7 @@ class SlotRuntime:
                     if self.process is not None:
                         running = self.process.poll() is None
                         exit_code = result["exit_code"]
-                        if supervised and (
+                        if project_setup and (
                             running
                             or self.cancel.is_set()
                             or exit_code is None

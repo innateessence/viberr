@@ -15,10 +15,7 @@ from django.utils import timezone
 from credentials.test_models import TEST_KEY
 from projects.models import Project, ProjectMode, ValidationChecks
 from viberr_executor.slot_build_outputs import STAGING_SECONDS
-from viberr_executor.validation_profile import (
-    AUTOMATIC_DEPENDENCY_DIGEST,
-    ValidationProfile,
-)
+from viberr_executor.validation_profile import ValidationProfile
 from viberr_runner import native_contract as contract
 from work_queue.management.commands import run_scheduler
 from work_queue.services import enqueue_item
@@ -33,6 +30,7 @@ from .build_outputs import (
 from .models import Run, RunBuildOutput, RunRetention, RunnerIdentity
 from .retention import document_retention_days, purge_run
 from .services import RunConflict, claim_run
+from .test_factory_native import project_health
 from .test_support import (
     approve_test_project,
     claim_hints,
@@ -61,95 +59,104 @@ def automatic_build_receipt(run, content, *, path=OUTPUT_PATH, purpose="independ
         "binding_digest": "a" * 64,
     }
     profile = ValidationProfile(
+        "sha256:" + "a" * 64,
         "sha256:" + "b" * 64,
-        "",
-        AUTOMATIC_DEPENDENCY_DIGEST,
-        ValidationChecks.AUTOMATIC,
-    )
-    source_digest = "c" * 64
-    plan_digest = "d" * 64
-    report = {
-        "schema_version": 1,
-        "source_digest": source_digest,
-        "plan_digest": plan_digest,
-        "state": "passed",
-        "tools": [],
-        "checks": [
-            {
-                "cwd": ".",
-                "argv": ["${TOOLS}/bin/python3", "check.py"],
-                "state": "passed",
-                "exit_code": 0,
-                "evidence": [
-                    {
-                        "kind": "junit",
-                        "path": "scratch/results.xml",
-                        "bytes": 100,
-                        "sha256": "e" * 64,
-                        "tests": 1,
-                        "skipped": 0,
-                        "failures": 0,
-                        "errors": 0,
-                    },
-                    {
-                        "kind": "zip",
-                        "path": path,
-                        "bytes": len(content),
-                        "sha256": sha256(content).hexdigest(),
-                        "required_entries": ["app.txt"],
-                    },
-                ],
-            }
+        sha256(b"example==1.0\n").hexdigest(),
+    ).for_recipe(ValidationChecks.AUTOMATIC)
+    binding = {
+        "execution_identity": identity,
+        "commit_sha": "4" * 40,
+        "tree_sha": "3" * 40,
+        "purpose": purpose,
+        "baseline_digest": "5" * 64,
+        "checks_digest": "6" * 64,
+        "verifier_digest": "7" * 64,
+        "request_digest": "8" * 64,
+        "setup_operation_id": str(uuid4()),
+        "setup_receipt_digest": "9" * 64,
+        "prior_receipts_digest": "a" * 64,
+        "inputs_digest": contract.digest([]),
+    }
+    behavior = {
+        "subject_sha256": "f" * 64,
+        "cases": [
+            {"exit_code": 0, "stdout_sha256": value * 64} for value in ("4", "5")
         ],
     }
-    checks = []
-    for name, extra in (
-        ("setup", {"build_plan_digest": plan_digest}),
-        ("automatic", {"automatic_checks_digest": contract.digest(report)}),
-    ):
-        receipt = {
-            "schema_version": 2,
-            "execution_identity": identity,
-            "operation_id": str(uuid4()),
-            "run_id": str(run.pk),
-            "state": "exited",
-            "descendants_terminated": True,
-            "receipt_digest": "f" * 64,
-            "exit_code": 0,
-            "timed_out": False,
-            "canceled": False,
-            "log_truncated": False,
-            "started_at": run.created_at.timestamp(),
-            "ended_at": timezone.now().timestamp(),
-            "log_digest": "0" * 64,
-            "source_digest": source_digest,
-            "export_digest": "1" * 64,
-            "inventory_digest": "2" * 64,
-            "error": False,
-            **extra,
-        }
-        checks.append({"id": name, "receipt": receipt})
+    report = {
+        "schema_version": 1,
+        "state": "passed",
+        "binding_digest": contract.digest(
+            {k: v for k, v in binding.items() if k != "execution_identity"}
+        ),
+        "replay_digest": "c" * 64,
+        "checks": [
+            {
+                "check_digest": value * 64,
+                "executable_sha256": "c" * 64,
+                "exit_code": 0,
+                "stdout_sha256": "d" * 64,
+                "evidence_digest": "e" * 64,
+                "evidence_count": int(observed is None),
+                "suite_subject_sha256": None,
+                "controls": [],
+                "counts": {
+                    "tests": 0,
+                    "skipped": 0,
+                    "failures": 0,
+                    "errors": 0,
+                    "issues": 0,
+                },
+                "behavior": observed,
+            }
+            for value, observed in (("1", behavior), ("2", None))
+        ],
+        "build_outputs": (
+            [
+                {
+                    "path": path,
+                    "bytes": len(content),
+                    "sha256": sha256(content).hexdigest(),
+                }
+            ]
+            if purpose == "independent"
+            else []
+        ),
+    }
+    receipt = {
+        "schema_version": 2,
+        "execution_identity": identity,
+        "operation_id": str(uuid4()),
+        "run_id": str(run.pk),
+        "state": "exited",
+        "descendants_terminated": True,
+        "receipt_digest": "f" * 64,
+        "exit_code": 0,
+        "timed_out": False,
+        "canceled": False,
+        "log_truncated": False,
+        "started_at": run.created_at.timestamp(),
+        "ended_at": timezone.now().timestamp(),
+        "log_digest": "0" * 64,
+        "source_digest": "c" * 64,
+        "export_digest": "1" * 64,
+        "inventory_digest": "2" * 64,
+        "error": False,
+        "project_verification_digest": contract.digest(report),
+    }
     proof = {
         "schema_version": 1,
         "intent_id": str(uuid4()),
         "run_id": str(run.pk),
-        "tree_sha": "3" * 40,
-        "source_digest": source_digest,
+        "tree_sha": binding["tree_sha"],
+        "source_digest": receipt["source_digest"],
         "profile": contract.profile_reference(profile),
-        "checks": checks,
+        "checks": [{"id": "project-verify", "receipt": receipt}],
         "state": "passed",
         "provenance": None,
-        "automatic": {
-            "commit_sha": "4" * 40,
-            "tree_sha": "3" * 40,
-            "baseline_digest": "5" * 64,
-            "checks_digest": "6" * 64,
-            "input_paths_digest": "7" * 64,
-            "plan_digest": plan_digest,
-            "execution_identity": identity,
-        },
+        "project_setup": binding,
         "purpose": purpose,
-        "automatic_checks": report,
+        "project_verification": report,
     }
     contract.validate_native_artifact("native_validation", proof)
     return proof
@@ -162,7 +169,7 @@ def save_build_output_validation(run, proof):
         payload={
             "source_digest": proof["source_digest"],
             "workspace": {
-                "commit_sha": proof["automatic"]["commit_sha"],
+                "commit_sha": proof["project_setup"]["commit_sha"],
                 "tree_sha": proof["tree_sha"],
             },
         },
@@ -186,6 +193,7 @@ class BuildOutputTests(TestCase):
         self.runner = RunnerIdentity.objects.create(
             name="build-output", token_digest=token_digest(RUNNER_TOKEN)
         )
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer " + RUNNER_TOKEN
         provision_controller(self)
         self.profile = provision_test_profile(self.runner, writer=False)
         self.profile.task_timeout_seconds = 3 * 24 * 60 * 60
@@ -198,6 +206,8 @@ class BuildOutputTests(TestCase):
             build_outputs=[OUTPUT_PATH],
         )
         approve_test_project(self.project, self.profile)
+        report = project_health(self)
+        self.assertEqual(report.status_code, 200, report.content)
         item = enqueue_item(
             project=self.project,
             title="Verify the package",

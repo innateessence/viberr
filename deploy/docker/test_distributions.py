@@ -215,9 +215,9 @@ for name in ('Worker.Dockerfile', 'compact_worker.py', 'slot_processes.py', 'slo
 for name in ('validation-requirements.txt', 'validation_black.toml', 'validation_ruff.toml', 'validation_mypy.ini'):
     assert (root / name).is_file(), name
 for name in ('tool_release.lock', 'tool_maven.lock'):
-    assert (root / name).is_file(), name
-from viberr_executor.tool_resolution import catalog_digest, reviewed_packages
-assert len(catalog_digest()) == 64 and reviewed_packages()
+    assert not (root / name).exists(), name
+from viberr_executor.project_setup import PROJECT_PROFILES
+assert set(PROJECT_PROFILES.values()) == {'project-acquire', 'project-setup', 'project-verify'}
 from viberr_executor.validation_profile import CHECK_IDS, ValidationProfile
 profile = ValidationProfile('sha256:' + 'a' * 64, 'sha256:' + 'b' * 64, 'c' * 64)
 assert profile.data()['required_checks'] == list(CHECK_IDS)

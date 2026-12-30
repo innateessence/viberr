@@ -1,10 +1,11 @@
 """Image-owned validation commands; candidate files never select coverage."""
 
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 from .contracts import Profile, Rejected, canonical, digest
-from .dynamic_build import VALIDATION_ARGV
+from .build_plan import PACKAGE_HOSTS as ARCHIVED_SETUP_HOSTS
 from .worker_resources import worker_limits
 
 PROFILE_ID = "viberr-python312-v1"
@@ -12,6 +13,7 @@ STDLIB_PROFILE_ID = "python312-unittest-v1"
 AUTOMATIC_PROFILE_ID = "automatic-v1"
 STDLIB_DEPENDENCY_DIGEST = digest(b"python312-unittest-v1\0stdlib-only")
 AUTOMATIC_DEPENDENCY_DIGEST = digest(b"automatic-v1\0dependencies-bound-by-plan")
+PROJECT_SETUP_DEPENDENCY_DIGEST = digest(b"automatic-v1\0verified-project-setup-v1")
 CHECK_IDS = (
     "black",
     "ruff",
@@ -43,40 +45,36 @@ BUILD_ARGV = (
     "viberr_executor.dependency_task",
 )
 PACKAGE_HOSTS = ("pypi.org", "files.pythonhosted.org")
+V1_RECIPE_DIGESTS = {
+    PROFILE_ID: "5f2bc4f5282b9b44430bdcdc5b79f5bd0a29e0d15bd05ea2251e49d1b8a66bdd",
+    STDLIB_PROFILE_ID: "85b3364f86b91c5528a2f4cea13de637f487f7717f13c68445a4ca2b0e079203",
+    AUTOMATIC_PROFILE_ID: "fe2601dff4da9107aab2b96af782c514603c6c3ff5661252e76ed6d89eaeea2b",
+}
 
 
 def uses_validation_copy(argv: tuple[str, ...]) -> bool:
-    return argv in {STDLIB_ARGV, VALIDATION_ARGV} or (
-        argv[:-1] == TASK_ARGV and argv[-1] in CHECK_IDS
-    )
+    return argv == STDLIB_ARGV or (argv[:-1] == TASK_ARGV and argv[-1] in CHECK_IDS)
 
 
-def recipe_digest(profile_id: str = PROFILE_ID) -> str:
+@cache
+def recipe_digest(profile_id: str = PROFILE_ID, version: int = 1) -> str:
+    if version == 1:
+        return V1_RECIPE_DIGESTS[profile_id]
     root = Path(__file__).parent
-    files: tuple[str, ...] = (
-        ("validation_profile.py", "validation_unittest.py")
-        if profile_id == STDLIB_PROFILE_ID
-        else (
-            "validation_profile.py",
-            "validation_task.py",
-            "validation_app.py",
-            "validation_black.toml",
-            "validation_ruff.toml",
-            "validation_mypy.ini",
-        )
+    files = (
+        "validation_profile.py",
+        "compact_profiles.py",
+        "project_setup.py",
+        "project_setup_task.py",
+        "project_verification.py",
+        "project_acquisition.py",
+        "slot_project_setup.py",
+        "build_downloads.py",
+        "automatic_evidence.py",
+        "slot_child.py",
+        "native_isolation.py",
+        "worker_resources.py",
     )
-    if profile_id == AUTOMATIC_PROFILE_ID:
-        files = (
-            "validation_profile.py",
-            "dynamic_build.py",
-            "build_plan.py",
-            "build_outputs.py",
-            "build_task.py",
-            "automatic_task.py",
-            "automatic_evidence.py",
-            "native_render_task.py",
-            "native_isolation.py",
-        )
     return digest(
         b"".join(name.encode() + b"\0" + (root / name).read_bytes() for name in files)
     )
@@ -96,7 +94,7 @@ class ValidationProfile:
         if (
             self.profile_id not in (PROFILE_ID, STDLIB_PROFILE_ID, AUTOMATIC_PROFILE_ID)
             or type(self.version) is not int
-            or self.version != 1
+            or self.version not in ((1, 2) if self.is_automatic else (1,))
         ):
             raise Rejected("Unsupported trusted validation profile.")
         sha256(self.dependency_digest)
@@ -109,10 +107,12 @@ class ValidationProfile:
                 )
             sha256(self.database_image[7:])
         elif self.is_automatic:
-            if (
-                self.database_image != ""
-                or self.dependency_digest != AUTOMATIC_DEPENDENCY_DIGEST
-            ):
+            expected = (
+                PROJECT_SETUP_DEPENDENCY_DIGEST
+                if self.version == 2
+                else AUTOMATIC_DEPENDENCY_DIGEST
+            )
+            if self.database_image != "" or self.dependency_digest != expected:
                 raise Rejected(
                     "Automatic validation dependencies must be bound by the build plan."
                 )
@@ -134,14 +134,18 @@ class ValidationProfile:
             )
         if self.profile_id == PROFILE_ID and profile_id == AUTOMATIC_PROFILE_ID:
             return ValidationProfile(
-                self.image, "", AUTOMATIC_DEPENDENCY_DIGEST, AUTOMATIC_PROFILE_ID
+                self.image,
+                "",
+                PROJECT_SETUP_DEPENDENCY_DIGEST,
+                AUTOMATIC_PROFILE_ID,
+                version=2,
             )
         raise Rejected("The selected validation recipe is not installed.")
 
     @property
     def check_ids(self) -> tuple[str, ...]:
         if self.is_automatic:
-            return ("setup", "automatic")
+            return ("project-verify",) if self.version == 2 else ("setup", "automatic")
         return CHECK_IDS if self.requires_dependencies else ("unittest",)
 
     @property
@@ -157,7 +161,7 @@ class ValidationProfile:
             "schema_version": 1,
             "profile_id": self.profile_id,
             "version": self.version,
-            "recipe_digest": recipe_digest(self.profile_id),
+            "recipe_digest": recipe_digest(self.profile_id, self.version),
             "image": self.image,
             "database_image": self.database_image,
             "dependency_digest": self.dependency_digest,
@@ -194,11 +198,35 @@ class ValidationProfile:
     def executor_profiles(self) -> list[Profile]:
         limits = worker_limits()
         if self.is_automatic:
-            from .dynamic_build import profiles as dynamic_profiles
+            if self.version == 2:
+                from .compact_profiles import project_verify_profile
 
+                return [project_verify_profile(self.image, limits)]
+            # The old profile references remain decodable without installing their commands.
+            archived = (
+                "/usr/local/bin/python",
+                "-I",
+                "-m",
+                "viberr_executor.build_task",
+            )
             return [
-                Profile.parse(profile.data())
-                for profile in dynamic_profiles(self.image, limits)
+                Profile(
+                    "dynamic-build-setup",
+                    1,
+                    self.image,
+                    "setup",
+                    (*archived, "download"),
+                    limits,
+                    ARCHIVED_SETUP_HOSTS,
+                ),
+                Profile(
+                    "dynamic-build-validation",
+                    1,
+                    self.image,
+                    "validation",
+                    (*archived, "validate"),
+                    limits,
+                ),
             ]
         profiles = []
         for check_id in self.check_ids:

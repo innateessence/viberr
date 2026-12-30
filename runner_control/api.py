@@ -413,7 +413,20 @@ def bounded_data(request, fields, *, termination_artifact=False):
             safe = False
         if not safe:
             data["triage_report"] = {}
-    data = redact_payload(data, secrets)
+    safe = redact_payload(data, secrets)
+    intent = payload.get("data")
+    if (
+        any(
+            key in payload
+            for key in ("project_setup", "project_verification", "project_setup_digest")
+        )
+        or isinstance(intent, dict)
+        and "project_setup" in intent
+    ) and safe.get("data") != payload:
+        raise ValidationError(
+            {"data": "Automatic evidence must be free of runner credentials."}
+        )
+    data = safe
     if extended and data.get("kind") != "native_termination":
         raise ValidationError(
             {"body": "Large evidence requires a native termination artifact."}

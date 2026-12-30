@@ -1,119 +1,86 @@
-# Disposable build-plan trials
+# Disposable project setup trials
 
-Run `bash deploy/docker/checks.sh trial-builds` from the repository root. The
-checks use one qualified disposable worker and its runner package mediation.
-They download public, digest-pinned inputs during setup and run the candidate
-checks offline. Reports are written to `trial-builds.json` and
-`trial-builds.log` in the checks output directory.
+Run `bash deploy/docker/checks.sh trial-builds` against a disposable stack.
+The job qualifies one worker boot, exercises scoped public acquisition and
+transitive input discovery, then installs and verifies exact Git candidates
+offline. `project-setup.json` records acquisition, authorization, timeout,
+cancellation, storage bounds and cleanup. `trial-builds.json` records two
+fresh verification passes per candidate and rejection of stale receipts,
+changed or missing verifier inputs, copied output, empty or skipped suites,
+and canned behavior. The boundary job runs these regressions with the public
+download portion disabled.
 
-## Automatic environment intake
+`bash deploy/docker/checks.sh trial-rehearsal` exercises the real machine API
+and runner lifecycle using a plan-only fixture and controlled responses. It
+checks private fixes, retained build outputs, independent review and simulated
+publication. Trial sources and driver scripts are streamed into disposable
+check containers from the tools image or the exported candidate. The installed
+worker does not use trial files for project setup or verification.
 
-The environment intake trial uses two projects with different releases of the public
-UglifyJS npm CLI on the same qualified worker boot. The runner reads each
-project's tool requirements from its committed source. The registry resolver
-verifies the release and the worker runs the published launcher offline before
-the builder starts. The builder and independent verifier minify the exact
-candidate and run two Node tests, including a test of the minified output.
-The worker image has no UglifyJS package or release pins.
+## Independently selected repositories
 
-The second version is supplied to the runner after worker qualification.
-Set `VIBERR_ENVIRONMENT_INTAKE_SECOND_VERSION` to choose another published
-release. The fixture also covers a missing CLI followed by a successful
-correction, a lost model launch response, a repeated unavailable version,
-a quota hold on the corrective prompt, an exhausted repair allowance and
-cancellation. `environment-intake.json` records the worker image
-and boot, launch counts, the failed setup and successful probe receipts, and
-the exact candidate and independent check evidence.
+After the worker image is frozen, independently select two public projects
+that fit its approved origins, resource limits and platform qualifications.
+Start from a fresh disposable stack with an empty worker project input cache.
+Record the actual worker image ID, its setup recipe digest, the empty-cache
+observation and the qualified worker boot. Qualify the project roles on this
+same boot. Use the same immutable image for both projects.
 
-When intake selects packages from an existing committed artifact lock, the
-runner verifies that exact plan and requires a sealed offline preparation
-before accepting intake. Existing verified baselines still retain their
-original receipts.
+The operator driver accepts an uncompressed stdin tar with seven regular
+files at its root. Put both Git bundles, exact issue texts and controlled
+intake responses beside `trial.json`. Each bundle must contain all four
+required commits and their objects. Use local Git in Docker to create the
+bundles. The driver imports the bundles without checking out or executing the
+sources in the runner. The per-bundle limit is 12 MiB and the per-document
+limit is 256 KiB.
 
-## Supplied build plans
+`trial.json` has the observed `worker_image` (including `sha256:`),
+`worker_recipe` (the qualified worker's `project_setup_recipe_digest`), and
+a `projects` array with two entries. Each entry has these fields.
 
-The Android and watch fixture uses Corretto 11, Gradle 7.0.2, Kotlin 1.4.32,
-Android Lint 27.1.3, the Debian Android API 23 platform, AAPT2, D8, and
-apksigner. Its executable `check.sh` runs the Kotlin unit tests, Android Lint,
-debug APK assembly and signature verification, and the npm-locked watch tests
-on Node 22. The Gradle tasks invoke the Android CLI tools directly. This
-exercises an actual build and tests without requiring the Google SDK Manager
-agreement or qualifying any particular Android Gradle Plugin, modern SDK,
-device, or repository. The fixture creates its debug signing key in disposable
-build storage.
+| Field | Value |
+| --- | --- |
+| `bundle` | Name ending in `.bundle` |
+| `issue` | Filename containing the full UTF-8 issue text |
+| `intake` | JSON filename containing a controlled accepted intake response and its `project_setup` request |
+| `base` | Exact unmodified base commit |
+| `candidate` | Exact passing candidate commit |
+| `changed` | Exact passing candidate commit with changed build inputs |
+| `broken` | Exact candidate commit with failing test behavior |
+| `allowed_hosts` | Sorted approved public input hosts for this project |
+| `broken_failure` | Optional expected worker failure containing `kind` and zero-based `check`. Defaults to `behavior_mismatch` on the first behavioral check. Use `command_failed` for an ordinary suite that exits nonzero. Also supports `no_executed_tests` and `evidence_rejected` for a frozen evidence check. |
 
-The unrelated Go fixture uses Go 1.24.11 to test and build a CLI. It resolves
-`github.com/google/uuid` from a local Go module proxy using its committed
-`go.mod` and `go.sum`. The changed lock replaces v1.5.0 with v1.6.0. The
-driver also runs a failing Go assertion and an Android layout that triggers a
-real Lint error.
+The three candidates descend from the pinned base. Their exact Git trees
+differ. In both verification passes, each changed candidate must discover and
+acquire the same supplemental input from a public URL absent from the original
+candidate's acquisition inventory. Its content digest must also be new. The
+report links the worker's observed request file and setup receipt to the
+acquisition receipt and verified input bytes. Packaging the input must not add Viberr
+recipes, locks, prepared environments or runtime configuration to the projects.
+Keep the issue and repository bytes unchanged for intake.
+Use the ordinary accepted intake fields in the response, including `verdict`,
+`scope`, `criteria`, `rationale`, `risk`, `surfaces`, `questions` and the
+proposed `project_setup`. The runner supplies the approved download origins
+and resource limits to that intake.
+JUnit and lint plans name their exact suite subject and a separate frozen
+verifier or an intake-owned helper. A passing ordinary check must stop
+passing when the worker withholds or replaces the declared suite.
 
-`tools.lock` pins version, URL, SHA-256, and byte size for the upstream tool
-archives and individual files used by the supplied plans. The worker's
-`tool_maven.lock` records the Maven closure for Kotlin, JUnit, and Android Lint.
-Gradle's official distribution
-URL redirects. The fixture uses the direct mirror URL with the SHA-256
-[Gradle published for 7.0.2](https://gradle.org/release-checksums/#7.0.2).
+Use the same fixture transfer as `copy_trial_fixture` in the checks
+script to place the drivers under `/tmp/trial-builds` in the disposable
+runner. Invoke the driver on that running qualified stack.
 
-The supplied Android fixture reuses the toolchain resolved by the Automatic
-case and fetches its separate npm package. The Go fixture runs cold and warm.
-Both use fresh writable directories. The report includes downloaded bytes,
-wall time, sampled worker memory and workspace peaks, and exact source
-digests. The driver cancels a two-package setup after the first verified
-download and checks that the later Automatic and supplied setups download
-both packages again. Validation probes reject access to private
-worker state and the runner proxy, and the driver checks that passing and
-failing checks preserve their exact source artifacts. The disposable Docker
-run owns the cache and synthetic control credentials.
+```sh
+docker compose exec -T --user 10001:10001 \
+  -e VIBERR_DISPOSABLE_ACCEPTANCE=1 \
+  -e VIBERR_MEDIATION_URL=http://127.0.0.1:8792 \
+  runner python -I /tmp/trial-builds/external_project_trial.py \
+  < trial.tar > repository-trial.json
+```
 
-## Automatic checks
-
-The first Android build starts from a committed [PLAN.md](automatic/PLAN.md).
-The controlled Sol intake reads the plan from its source archive and proposes
-checks with Android, Corretto and Node releases selected from its prompt's tool
-catalog. It asks for more information when the watch test requirement or the
-advertised Node release is missing. The qualified worker starts with an empty
-package cache and downloads and verifies the releases before the task branch
-exists. The runner freezes the
-resolver receipt, packages and checks before the controlled Sol builder
-exports the first candidate. That candidate uses the worker's local Maven
-repository and Node's built-in test runner. Its source tree contains no
-artifact pin manifest. The runner imports the builder output into a disposable
-Git repository and runs the frozen checks twice against the same commit. The
-independent pass uses fresh operation IDs and satisfies the build gate for the
-ordinary issue lifecycle with factory review disabled. The rehearsal ends before
-any publication request.
-Live GitHub publication requires separate project authorization.
-The report records the resolver, builder and independent receipts, along with
-the exact base and candidate commit and tree IDs.
-
-A v2 boundary probe checks credential, tool-write and network isolation. Two
-direct tool invocations run the Kotlin and Node suites and write separate JUnit
-reports.
-The executable build script runs Android Lint, debug APK assembly and signing
-verification. The receipt records the lint XML and the signed debug APK with
-its binary Android manifest, compiled DEX, resources and signature. This
-fixture measures compilation, unit behavior and packaging. Android UI and
-watch-device behavior require a qualified capture environment.
-
-Separate snapshots break Kotlin, watch, lint and assembly. A successful no-op
-script lacks the required outputs. A second replacement script can write
-plausible passing JUnit, but the genuine watch assertion fails before the
-script runs. A watch suite with two skipped tests exits zero and fails
-trusted validation. Each failed snapshot produces zero publication evidence.
-The driver also verifies that the passing report cannot be reused for a
-different snapshot. It cancels a running v2 boundary probe and records the
-worker's termination receipt.
-
-An unrelated Automatic case builds the Go CLI in a different working
-directory, consumes an exact artifact lock through the local module proxy,
-and runs two black-box tests through the pinned Node test harness. It repeats
-with the UUID dependency changed from v1.5.0 to v1.6.0 and a deliberately
-broken assertion. Both ecosystems reuse the supplied-plan downloads.
-
-## Modern mobile environment probes
-
-The [mobile environment probes](automatic_env/README.md) run separately from
-the supplied-plan rehearsal. They record real package acquisition, offline
-Zeus build attempts, and the prerequisites for Android and Zepp OS screen
-capture under the Docker boundary.
+The driver validates the issue and pinned source through the runner's intake
+prompt and provider-response parser. It verifies public acquisition and real
+offline setup and checks against each exact tree. It requires the broken
+candidate's protected failed-check evidence. It reports controlled responses
+and leaves agent discovery unverified. Publication and a live blind intake
+require separate authorization.

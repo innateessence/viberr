@@ -48,7 +48,7 @@ USER 10001:10001
 CMD ["python", "manage.py", "check"]
 
 FROM runtime-base AS application
-COPY . /app
+COPY --exclude=deploy/docker/trial_builds --exclude=deploy/docker/automatic_checks_browser_fixture.py . /app
 RUN --network=none python manage.py collectstatic --noinput --clear
 USER 10001:10001
 EXPOSE 8000

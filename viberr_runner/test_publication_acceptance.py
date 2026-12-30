@@ -348,139 +348,46 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
         self.assertTrue(result["runtime_ready"], result["reason"])
         self.assertFalse(result["native_agent_ready"])
 
-    def test_profiles_install_fixed_checks_without_agent_package_egress(self):
+    def test_project_profiles_separate_acquisition_execution_and_model_permissions(
+        self,
+    ):
         from viberr_executor.build_plan import PACKAGE_HOSTS
-        from viberr_executor.compact_profiles import profiles
-        from viberr_executor.contracts import Profile
-        from viberr_executor.tool_resolution import TOOL_RESOLUTION_HOSTS
-        from viberr_executor.validation_profile import STDLIB_PROFILE_ID
-        from viberr_executor.worker_resources import worker_limits
-        from viberr_runner.compact_connections import HOSTS
+        from viberr_executor.compact_profiles import PROJECT_MODEL_ARGV, profiles
+        from viberr_executor.integrated_profiles import MODEL_HOSTS
+        from viberr_executor.validation_profile import (
+            AUTOMATIC_PROFILE_ID,
+            STDLIB_PROFILE_ID,
+        )
 
         image = "sha256:" + "d" * 64
         installed, validation = profiles(image, "c" * 64)
-        agent = next(
-            value for value in installed if value.profile_id == "native-default"
-        )
-        self.assertNotIn("pypi.org", agent.network_hosts)
-        self.assertNotIn("files.pythonhosted.org", agent.network_hosts)
-        self.assertEqual(agent.backend_secret_env, "VIBERR_NATIVE_CONNECTION")
-        self.assertEqual(agent.database_image, image)
-
-        build_task = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.build_task")
-        limits = worker_limits()
-        offline_build = Profile(
-            "dynamic-build-validation",
-            1,
-            image,
-            "validation",
-            (*build_task, "validate"),
-            limits,
-            network_hosts=(),
-            backend_secret_env="",
-            database_image="",
-        )
-        checks = [value for value in installed if value.phase == "validation"]
-        self.assertCountEqual(
-            checks,
-            [
-                *validation.executor_profiles(),
-                *validation.for_recipe(STDLIB_PROFILE_ID).executor_profiles(),
-                offline_build,
-            ],
-        )
-        self.assertTrue(
-            all(
-                not value.backend_secret_env and not value.network_hosts
-                for value in checks
+        registered = {profile.profile_id: profile for profile in installed}
+        [verify] = validation.for_recipe(AUTOMATIC_PROFILE_ID).executor_profiles()
+        self.assertEqual(registered["project-verify"], verify)
+        for profile in validation.for_recipe(STDLIB_PROFILE_ID).executor_profiles():
+            self.assertEqual(registered[profile.profile_id], profile)
+        for operation_id in ("project-acquire", "project-setup", "project-verify"):
+            profile = registered[operation_id]
+            self.assertFalse(profile.backend_secret_env)
+            self.assertFalse(profile.database_image)
+            self.assertEqual(
+                profile.network_hosts,
+                PACKAGE_HOSTS if operation_id == "project-acquire" else (),
             )
+        for role in ("intake", "build", "reviewer-ui"):
+            profile = registered["automatic-" + role]
+            self.assertFalse(profile.database_image)
+            self.assertEqual(profile.argv, PROJECT_MODEL_ARGV)
+            self.assertEqual(profile.network_hosts, MODEL_HOSTS)
+            self.assertFalse(set(profile.network_hosts) & set(PACKAGE_HOSTS))
+        self.assertFalse(
+            {
+                "dynamic-build-setup",
+                "dynamic-build-validation",
+                "dynamic-tool-resolution",
+            }
+            & registered.keys()
         )
-
-        python_setup = validation.setup_profile()
-        build_setup = Profile(
-            "dynamic-build-setup",
-            1,
-            image,
-            "setup",
-            (*build_task, "download"),
-            limits,
-            network_hosts=PACKAGE_HOSTS,
-        )
-        tool_setup = Profile(
-            "dynamic-tool-resolution",
-            1,
-            image,
-            "setup",
-            (
-                "/usr/local/bin/python",
-                "-I",
-                "-m",
-                "viberr_executor.tool_resolution_task",
-            ),
-            limits,
-            network_hosts=TOOL_RESOLUTION_HOSTS,
-        )
-        project_task = (
-            "/usr/local/bin/python",
-            "-I",
-            "-m",
-            "viberr_executor.project_setup_task",
-        )
-        project_acquire = Profile(
-            "project-acquire",
-            1,
-            image,
-            "setup",
-            (*project_task, "acquire"),
-            limits,
-            network_hosts=PACKAGE_HOSTS,
-            backend_secret_env="",
-            database_image="",
-        )
-        project_setup = Profile(
-            "project-setup",
-            1,
-            image,
-            "setup",
-            (*project_task, "setup"),
-            limits,
-            network_hosts=(),
-            backend_secret_env="",
-            database_image="",
-        )
-        setups = [value for value in installed if value.phase == "setup"]
-        self.assertCountEqual(
-            setups,
-            [python_setup, build_setup, tool_setup, project_acquire, project_setup],
-        )
-        self.assertTrue(
-            all(
-                not value.backend_secret_env and not value.database_image
-                for value in setups
-            )
-        )
-        python_hosts = {"pypi.org", "files.pythonhosted.org"}
-        build_hosts = set(PACKAGE_HOSTS)
-        tool_hosts = set(TOOL_RESOLUTION_HOSTS)
-        package_hosts = python_hosts | build_hosts | tool_hosts
-        setup_hosts = {
-            python_setup.profile_id: python_hosts,
-            build_setup.profile_id: build_hosts,
-            tool_setup.profile_id: tool_hosts,
-            project_acquire.profile_id: build_hosts,
-            project_setup.profile_id: set(),
-        }
-        for profile in installed:
-            with self.subTest(profile=profile.profile_id):
-                self.assertEqual(
-                    package_hosts.intersection(profile.network_hosts),
-                    setup_hosts.get(profile.profile_id, set()),
-                )
-        self.assertEqual(HOSTS["setup"], python_hosts)
-        for provider, hosts in HOSTS.items():
-            if provider != "setup":
-                with self.subTest(provider=provider):
-                    self.assertFalse(package_hosts.intersection(hosts))
 
     def test_non_native_run_cannot_claim_acceptance(self):
         queue = Mock()

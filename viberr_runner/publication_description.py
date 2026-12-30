@@ -3,7 +3,6 @@
 from collections import Counter
 from pathlib import PurePosixPath
 
-from .automatic import BUILD_FILENAMES, dependency_path
 from .delivery import DeliveryError
 from .factory_contract import (
     PUBLICATION_AREAS,
@@ -59,8 +58,6 @@ FILE_LANGUAGES = {
 
 
 def verified_validation(host, source):
-    from viberr_executor.automatic_evidence import require_plan_report
-    from viberr_executor.build_plan import parse_build_plan
     from viberr_executor.validation_profile import validate_dependency_provenance
 
     native = host.native
@@ -99,7 +96,7 @@ def verified_validation(host, source):
                     "profile",
                     "source_digest",
                     "tree_sha",
-                    "automatic",
+                    "project_setup",
                     "purpose",
                 )
             )
@@ -140,11 +137,15 @@ def verified_validation(host, source):
         elif proof is not None:
             raise ValueError
         if selected.is_automatic:
-            if result["automatic"]["commit_sha"] != source.commit_sha:
+            if (
+                selected.version != 2
+                or host.snapshot.get("project_setup_version") != 1
+                or host.snapshot.get("project_setup_recipe_digest") != selected.digest
+                or result["project_setup"]["commit_sha"] != source.commit_sha
+                or session["project_context"]["policy_digest"]
+                != context["policy_digest"]
+            ):
                 raise ValueError
-            require_plan_report(
-                result["automatic_checks"], parse_build_plan(session["automatic_plan"])
-            )
         return result
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DeliveryError(
@@ -265,15 +266,15 @@ def workflow_path(path):
     }
 
 
-def file_kind(path):
+def file_kind(path, *, project_setup=False):
     name = PurePosixPath(path.lower())
     language = FILE_LANGUAGES.get(name.suffix)
     if workflow_path(path):
         return "GitHub Actions workflow"
     if name.suffix in {".md", ".rst", ".adoc"} or "docs" in name.parts[:-1]:
         return "documentation file"
-    if dependency_path(name.as_posix()) or name.name in BUILD_FILENAMES:
-        return "build configuration file"
+    if project_setup:
+        return "project file"
     if (
         {"test", "tests", "androidtest", "__tests__"}.intersection(name.parts[:-1])
         or name.name.startswith("test_")
@@ -301,7 +302,7 @@ def file_kind(path):
     return "project file"
 
 
-def describe_delta(checkout, base, head):
+def describe_delta(checkout, base, head, *, project_setup=False):
     try:
         changes = collect_factory_changes(checkout, base, head)
         base_workflows = git(
@@ -322,7 +323,8 @@ def describe_delta(checkout, base, head):
     if not changes:
         raise DeliveryError("Publication requires a nonempty tested Git delta.")
     named_changes = [
-        (CHANGE_VERBS[status], file_kind(path)) for status, path in changes
+        (CHANGE_VERBS[status], file_kind(path, project_setup=project_setup))
+        for status, path in changes
     ]
     kinds = Counter(kind for _, kind in named_changes)
     groups = Counter(named_changes)
@@ -353,6 +355,27 @@ def describe_delta(checkout, base, head):
 
 
 def describe_checks(result):
+    if result.get("project_verification"):
+        report = result["project_verification"]
+        rows = []
+        total_skipped = 0
+        for index, check in enumerate(report["checks"], 1):
+            behavior = check.get("behavior")
+            if behavior:
+                rows.append(
+                    f"Check {index} matched {len(behavior['cases'])} independently supplied behavioral cases."
+                )
+            else:
+                counts = check["counts"]
+                total_skipped += counts["skipped"]
+                rows.append(
+                    f"Check {index} passed with {check['evidence_count']} observed outputs."
+                )
+                if counts["tests"]:
+                    rows.append(
+                        f"Its test report recorded {counts['tests']} executions and {counts['skipped']} skipped."
+                    )
+        return rows, total_skipped
     report = result.get("automatic_checks")
     if report is None:
         checks = ", ".join(FIXED_CHECKS[check["id"]] for check in result["checks"])
@@ -402,7 +425,10 @@ def prior_failure_count(native, result):
 def describe_pull(host, workspace, result, number, marker, decision_pending):
     head = workspace["commit_sha"]
     kind, delta, ci = describe_delta(
-        host.workspace().checkout, workspace["base_revision"], head
+        host.workspace().checkout,
+        workspace["base_revision"],
+        head,
+        project_setup="project_setup" in result,
     )
     scope = accepted_publication_scope(host.native, host.run_id)
     action = scope["action"].capitalize() if scope else "Update"

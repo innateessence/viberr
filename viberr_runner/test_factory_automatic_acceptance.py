@@ -1,6 +1,5 @@
 from dataclasses import replace
 from datetime import datetime, timezone
-from hashlib import sha256
 from importlib.util import find_spec
 import unittest
 from unittest.mock import Mock
@@ -16,52 +15,22 @@ from .native_contract import (
 from .native_validation import CandidateSource, ValidationRunner
 from .policy import ExecutionPolicy
 from .test_factory_acceptance import identity
-from .test_native_automatic import AutomaticClient
+from .test_native_automatic import ProjectVerificationClient, project_profile
 
 SDK_AVAILABLE = find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.artifacts import pack
-    from viberr_executor.build_plan import PACKAGE_HOSTS
     from viberr_executor.validation_profile import (
-        AUTOMATIC_DEPENDENCY_DIGEST,
         AUTOMATIC_PROFILE_ID,
-        ValidationProfile,
+        PROJECT_SETUP_DEPENDENCY_DIGEST,
     )
-
-
-class ReceiptWorker(AutomaticClient):
-    def __init__(self, profile):
-        super().__init__(profile)
-        self.time = int(datetime.now(timezone.utc).timestamp())
-        self.fail_check = False
-
-    def start(self, operation):
-        super().start(operation)
-        result = self.states[operation]["result"]
-        result.update(started_at=self.time, ended_at=self.time + 1)
-        self.time += 2
-        if self.fail_check and "automatic_checks" in result:
-            result["exit_code"] = 1
-            report = result["automatic_checks"]
-            report["state"] = "failed"
-            report["checks"][0].update(state="failed", exit_code=1, evidence=[])
-        self.seal(operation)
-
-    def termination_receipt(self, operation):
-        return {
-            **super().termination_receipt(operation),
-            "resources_terminated": self.states[operation]["descendants_terminated"],
-            "receipt_digest": self.states[operation]["receipt_digest"],
-        }
 
 
 @unittest.skipUnless(SDK_AVAILABLE, "Executor SDK is required for Automatic receipts.")
 class AutomaticReceiptTests(unittest.TestCase):
     def setUp(self):
-        self.profile = ValidationProfile(
-            "sha256:" + "a" * 64, "", AUTOMATIC_DEPENDENCY_DIGEST, AUTOMATIC_PROFILE_ID
-        )
-        self.worker = ReceiptWorker(self.profile)
+        self.profile = project_profile()
+        self.worker = ProjectVerificationClient(self.profile)
         self.deadline = datetime.fromtimestamp(
             self.worker.time + 420, timezone.utc
         ).isoformat()
@@ -69,12 +38,15 @@ class AutomaticReceiptTests(unittest.TestCase):
         self.policy = replace(
             ExecutionPolicy(),
             validation_profile=AUTOMATIC_PROFILE_ID,
-            network_hosts=PACKAGE_HOSTS,
         )
         self.run = {
             "id": identity(1),
             "created_at": self.worker.time - 10,
-            "configuration_snapshot": {"global": {"task_timeout_seconds": 600}},
+            "configuration_snapshot": {
+                "global": {"task_timeout_seconds": 600},
+                "project_setup_version": 1,
+                "project_setup_recipe_digest": self.profile.digest,
+            },
         }
         self.context_id = identity(2)
         context = {
@@ -90,21 +62,8 @@ class AutomaticReceiptTests(unittest.TestCase):
         self.documents = {"contexts": {self.context_id: self.context}}
         self.entries = []
         self.artifacts = []
-        lock = b"Frozen verification inputs\n"
-        self.plan = {
-            "schema_version": 2,
-            "locks": [{"path": "PLAN.md", "sha256": sha256(lock).hexdigest()}],
-            "packages": [],
-            "checks": [
-                {
-                    "cwd": ".",
-                    "argv": ["${TOOLS}/bin/test-runner"],
-                    "evidence": [{"kind": "junit", "path": "scratch/results.xml"}],
-                }
-            ],
-        }
         self.source = CandidateSource(
-            "b" * 40, "c" * 40, pack({"PLAN.md": (0o644, lock)})
+            "b" * 40, "c" * 40, pack({"subject": (0o755, b"candidate behavior")})
         )
         self.workspace = self.add_workspace(self.source, attempt=0)
 
@@ -138,21 +97,19 @@ class AutomaticReceiptTests(unittest.TestCase):
                 agent_intent_id=identity(3),
                 source_digest=source.digest,
                 export_digest=source.digest,
-                requirements_digest=AUTOMATIC_DEPENDENCY_DIGEST,
+                requirements_digest=PROJECT_SETUP_DEPENDENCY_DIGEST,
                 **inventory,
             ),
         )
 
     def validate(self, purpose, *, fail=False, baseline="d" * 64):
-        session = self.runner.prepare(
+        session = self.worker.prepare_session(
             run_id=self.run["id"],
             attempt_id=identity(200 + len(self.entries)),
             source=self.source,
-            profile=self.profile,
             policy=self.policy,
             deadline=self.deadline,
-            automatic_plan=self.plan,
-            automatic_baseline=baseline,
+            baseline=baseline,
             purpose=purpose,
         )
         intent = self.add_entry(
@@ -167,7 +124,6 @@ class AutomaticReceiptTests(unittest.TestCase):
             ),
         )
         self.worker.fail_check = fail
-        self.runner.start(session)
         observed = self.runner.start(session)
         self.assertEqual(observed["state"], "failed" if fail else "passed")
         return self.add_entry(
@@ -232,57 +188,21 @@ class AutomaticReceiptTests(unittest.TestCase):
             set(operation_ids),
         )
 
-    def repair_missing_verification_inputs(self):
-        repaired_source = replace(self.source, commit_sha="d" * 40, tree_sha="e" * 40)
-        self.source = replace(
-            self.source, archive=pack({"README.md": (0o644, b"old candidate\n")})
+    def test_failed_check_can_be_repaired_on_a_new_exact_candidate(self):
+        failure = self.validate("builder", fail=True)
+        self.checks(validation_id=failure["operation_id"], state="failed")
+        self.source = CandidateSource(
+            "d" * 40,
+            "e" * 40,
+            pack({"subject": (0o755, b"updated candidate behavior")}),
         )
-        self.entries.clear()
-        missing_workspace = self.workspace = self.add_workspace(
-            self.source, attempt=0, missing_automatic_inputs=["PLAN.md"]
-        )
-        missing_checks = self.checks(
-            workspace_id=self.workspace["operation_id"], state="failed"
-        )
-        self.source = repaired_source
         self.workspace = self.add_workspace(self.source, attempt=1)
         self.validate("builder")
         independent = self.validate("independent")
-        self.checks(validation_id=independent["operation_id"], state="passed")
-        return missing_workspace, missing_checks["document"]
-
-    def test_missing_verification_inputs_can_precede_a_successful_repair(self):
-        _, document = self.repair_missing_verification_inputs()
+        checks = self.checks(validation_id=independent["operation_id"], state="passed")
         self.assertEqual(self.verify(), sorted(self.worker.started))
-        document["payload"]["state"] = "passed"
-        with self.assertRaisesRegex(ValueError, "missing verification inputs"):
-            self.verify()
-
-    def test_missing_verification_inputs_require_the_inspected_workspace(self):
-        workspace, document = self.repair_missing_verification_inputs()
-        payload = document["payload"]
-        for reference in (identity(9999), self.workspace["operation_id"]):
-            with self.subTest(workspace=reference):
-                payload["workspace_id"] = reference
-                with self.assertRaisesRegex(ValueError, "inspected workspace"):
-                    self.verify()
-        payload["workspace_id"] = workspace["operation_id"]
-        for key, value in (
-            ("head_sha", "f" * 40),
-            ("tree_sha", "a" * 40),
-            ("source_digest", "e" * 64),
-            ("context_id", identity(999)),
-            ("context_digest", "e" * 64),
-            ("round", 2),
-        ):
-            with self.subTest(field=key):
-                original = document[key]
-                document[key] = value
-                with self.assertRaisesRegex(ValueError, "inspected workspace"):
-                    self.verify()
-                document[key] = original
-        workspace["data"].pop("missing_automatic_inputs")
-        with self.assertRaisesRegex(ValueError, "missing verification inputs"):
+        checks["document"]["head_sha"] = "b" * 40
+        with self.assertRaisesRegex(ValueError, "repair attempt or candidate"):
             self.verify()
 
     def test_builder_checkpoint_cannot_authorize_passing_factory_checks(self):
@@ -366,8 +286,15 @@ class AutomaticReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "original worker manifest"):
             self.verify()
 
-    def test_followup_preserves_its_independent_only_validation(self):
+    def test_followup_requires_fresh_builder_and_independent_validation(self):
         self.run["configuration_snapshot"]["followup"] = {"pull_number": 20}
+        self.validate("builder")
         independent = self.validate("independent")
         self.checks(validation_id=independent["operation_id"], state="passed")
         self.assertEqual(self.verify(), sorted(self.worker.started))
+
+    def test_project_proof_cannot_replace_an_archived_route(self):
+        self.validate("builder")
+        self.run["configuration_snapshot"].pop("project_setup_version")
+        with self.assertRaisesRegex(ValueError, "frozen project setup route"):
+            self.verify()

@@ -324,6 +324,48 @@ class ProjectViewTests(TestCase):
     def test_unknown_checks_cannot_be_saved(self):
         self.assert_invalid_field("validation_profile", "custom-python")
 
+    def test_saved_unavailable_checks_round_trip_until_explicitly_replaced(self):
+        project = self.create_project()
+        Project.objects.filter(pk=project.pk).update(
+            validation_profile="retired-checks"
+        )
+        editor = reverse("edit_project", args=[project.pk])
+        response = self.client.get(editor)
+        placeholder = '<option value="__keep_saved_checks__" selected>Keep saved checks (unavailable)</option>'
+        self.assertContains(response, placeholder, html=True)
+        self.assertNotIn(
+            "retired-checks", str(response.context["form"]["validation_profile"])
+        )
+
+        self.data.update(
+            name="Renamed project", validation_profile="__keep_saved_checks__"
+        )
+        self.assertEqual(self.submit_edit(project).status_code, 302)
+        project.refresh_from_db()
+        self.assertEqual(project.name, "Renamed project")
+        self.assertEqual(project.validation_profile, "retired-checks")
+
+        self.data["validation_profile"] = "different-retired-checks"
+        invalid = self.submit_edit(project)
+        self.assertIn("validation_profile", invalid.context["form"].errors)
+        project.refresh_from_db()
+        self.assertEqual(project.validation_profile, "retired-checks")
+
+        self.data["validation_profile"] = ValidationChecks.VIBERR
+        self.assertEqual(self.submit_edit(project).status_code, 302)
+        project.refresh_from_db()
+        self.assertEqual(project.validation_profile, ValidationChecks.VIBERR)
+        response = self.client.get(editor)
+        self.assertNotContains(response, "Keep saved checks (unavailable)")
+        self.assertContains(
+            response,
+            '<option value="viberr-python312-v1" selected>Viberr</option>',
+            html=True,
+        )
+
+    def test_keep_unavailable_option_cannot_introduce_a_selection_on_create(self):
+        self.assert_invalid_field("validation_profile", "__keep_saved_checks__")
+
     def test_legacy_project_editor_previews_default_runner_checks(self):
         project = self.create_project()
         response = self.client.get(reverse("edit_project", args=[project.pk]))
@@ -333,6 +375,11 @@ class ProjectViewTests(TestCase):
             html=True,
         )
         self.assertContains(response, "The default runner selection is Viberr.")
+        self.data.update(name="Renamed legacy project", validation_profile="")
+        self.assertEqual(self.submit_edit(project).status_code, 302)
+        project.refresh_from_db()
+        self.assertEqual(project.name, "Renamed legacy project")
+        self.assertEqual(project.validation_profile, "")
 
     def test_unsupported_project_can_monitor_and_omits_automatic_publication(self):
         self.data.update(monitored="on", fix_issues="on")

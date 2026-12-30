@@ -12,9 +12,11 @@ from projects.models import Project
 from work_queue.services import enqueue_item
 
 from .auth import token_digest
+from .followup_services import original_delivery
 from .models import (
     ContextSnapshot,
     PlanVersion,
+    RetainedFix,
     Run,
     RunEvidence,
     RunRetention,
@@ -58,9 +60,10 @@ class RetentionTests(TestCase):
     def ack(self):
         return acknowledge(self.runner, self.run.pk, self.token, self.run.finish_digest)
 
-    def documents(self):
+    def documents(self, run=None):
+        run = run or self.run
         context = ContextSnapshot.objects.create(
-            run=self.run,
+            run=run,
             operation_id=uuid.uuid4(),
             document={"title": "saved"},
             digest="a" * 64,
@@ -71,7 +74,7 @@ class RetentionTests(TestCase):
             discussion_digest="b" * 64,
         )
         first = PlanVersion.objects.create(
-            run=self.run,
+            run=run,
             context=context,
             version=1,
             operation_id=uuid.uuid4(),
@@ -80,7 +83,7 @@ class RetentionTests(TestCase):
             reason="Original",
         )
         PlanVersion.objects.create(
-            run=self.run,
+            run=run,
             context=context,
             version=2,
             supersedes=first,
@@ -308,6 +311,142 @@ class RetentionTests(TestCase):
         self.assertFalse(self.run.plans.exists())
         self.retention.refresh_from_db()
         self.assertIsNotNone(self.retention.logs_removed_at)
+
+    def test_project_baseline_receipts_require_the_owners_purged_documents_and_no_active_consumer(
+        self,
+    ):
+        self.run.configuration_snapshot = {"project_setup_version": 1}
+        self.run.save(update_fields=["configuration_snapshot"])
+        self.documents()
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer test-token"
+        url = reverse("runner_retention")
+        foreign = RunnerIdentity.objects.create(
+            name="other", token_digest=token_digest("other-token")
+        )
+        foreign_run = Run.objects.create(
+            runner=foreign,
+            state=Run.State.COMPLETED,
+            finished_at=timezone.now(),
+            finish_digest="a" * 64,
+            configuration_snapshot={"project_setup_version": 1},
+        )
+        RunRetention.objects.create(
+            run=foreign_run,
+            reporting_acknowledged_at=timezone.now(),
+            documents_removed_at=timezone.now(),
+        )
+        request = {"project_baseline_run_ids": [str(self.run.pk), str(foreign_run.pk)]}
+        response = self.client.post(url, request, content_type="application/json")
+        self.assertEqual(response.json()["project_baseline_receipts"], {})
+
+        self.ack()
+        consumer = Run.objects.create(
+            runner=self.runner,
+            item=self.item,
+            state=Run.State.ACTIVE,
+            active_slot=1,
+            configuration_snapshot={
+                "followup": {"run_id": str(uuid.uuid4())},
+                "project_setup_baseline_run_id": str(self.run.pk),
+            },
+        )
+        response = self.client.post(url, request, content_type="application/json")
+        self.assertEqual(response.json()["project_baseline_receipts"], {})
+        self.assertTrue(self.run.plans.exists())
+        self.retention.refresh_from_db()
+        self.assertIsNone(self.retention.documents_removed_at)
+
+        Run.objects.filter(pk=consumer.pk).update(
+            state=Run.State.COMPLETED, active_slot=None
+        )
+        response = self.client.post(url, request, content_type="application/json")
+        self.assertEqual(
+            response.json()["project_baseline_receipts"], {str(self.run.pk): "f" * 64}
+        )
+        self.assertFalse(self.run.plans.exists())
+        self.retention.refresh_from_db()
+        self.assertIsNotNone(self.retention.documents_removed_at)
+
+    def test_project_baseline_retention_request_is_bounded_and_canonical(self):
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer test-token"
+        for run_ids in (["../outside"], [str(self.run.pk)] * 101):
+            with self.subTest(run_ids=len(run_ids)):
+                response = self.client.post(
+                    reverse("runner_retention"),
+                    {"project_baseline_run_ids": run_ids},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 400)
+
+    def test_nested_followup_keeps_the_retained_root_publication_and_parent_until_finish(
+        self,
+    ):
+        self.run.configuration_snapshot = {
+            "project_setup_version": 1,
+            "fix_intent": "private",
+        }
+        self.run.save(update_fields=["configuration_snapshot"])
+
+        def completed_publication(snapshot):
+            run = Run.objects.create(
+                runner=self.runner,
+                item=self.item,
+                state=Run.State.COMPLETED,
+                finished_at=self.run.finished_at,
+                finish_digest="a" * 64,
+                configuration_snapshot={"project_setup_version": 1, **snapshot},
+                result_status="succeeded",
+                native_outcome="delivered",
+            )
+            RunRetention.objects.create(
+                run=run, reporting_acknowledged_at=timezone.now()
+            )
+            return run
+
+        publication = completed_publication(
+            {"retained_fix": {"run_id": str(self.run.pk)}}
+        )
+        RetainedFix.objects.create(
+            original=self.run, replay=publication, binding={}, bundle_digest="b" * 64
+        )
+        previous = completed_publication({"followup": {"run_id": str(publication.pk)}})
+        self.assertEqual(original_delivery(self.item, previous), publication)
+        protected = (self.run, publication, previous)
+        for run in protected:
+            self.documents(run)
+        self.ack()
+
+        followup = Run.objects.create(
+            runner=self.runner,
+            item=self.item,
+            state=Run.State.ACTIVE,
+            active_slot=1,
+            configuration_snapshot={
+                "followup": {"run_id": str(previous.pk)},
+                "project_setup_baseline_run_id": str(self.run.pk),
+                "project_setup_publication_run_id": str(publication.pk),
+            },
+        )
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer test-token"
+        url = reverse("runner_retention")
+        request = {"project_baseline_run_ids": [str(self.run.pk)]}
+        response = self.client.post(url, request, content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["project_baseline_receipts"], {})
+        for run in protected:
+            self.assertTrue(run.contexts.exists())
+            self.assertIsNone(purge_run(run.pk).documents_removed_at)
+
+        Run.objects.filter(pk=followup.pk).update(
+            state=Run.State.COMPLETED, active_slot=None
+        )
+        response = self.client.post(url, request, content_type="application/json")
+        self.assertEqual(
+            response.json()["project_baseline_receipts"],
+            {str(self.run.pk): self.run.finish_digest},
+        )
+        for run in protected:
+            self.assertFalse(run.contexts.exists())
 
     def test_machine_token_cannot_replace_browser_csrf_for_controls(self):
         from django.test import Client

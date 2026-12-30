@@ -486,7 +486,8 @@ async def capture_queue_readiness(page, name, folder):
         (
             "Run the registry snapshot checks",
             "Waiting for environment",
-            "The qualified worker has no approved SDK package.",
+            "The original Automatic run uses a retired setup recipe. "
+            "Reconcile its existing operations with the matching worker image.",
         ),
         (
             "Verify cache behavior offline",
@@ -509,7 +510,9 @@ async def capture_queue_readiness(page, name, folder):
         setup.get_by_role("link", name=project_name, exact=True)
     ).to_have_attribute("href", "/projects/")
     await expect(
-        page.get_by_text("No supported checks selected for this project.", exact=False)
+        setup.get_by_text(
+            "Confirm the runner, account and source access in Projects.", exact=False
+        )
     ).to_have_count(1)
 
     waiting = row("Load registry snapshots")
@@ -580,19 +583,31 @@ async def capture_queue_readiness(page, name, folder):
         await page.screenshot(path=str(path), full_page=True)
         return {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
 
-    legacy = row("Verify cache behavior offline")
-    await legacy.get_by_text("Verify cache behavior offline", exact=True).press("Enter")
+    archived = row("Run the registry snapshot checks")
+    await archived.get_by_text("Run the registry snapshot checks", exact=True).press(
+        "Enter"
+    )
     await expect(
-        legacy.get_by_role("button", name="Retry after changes")
+        archived.get_by_role("button", name="Retry after changes")
+    ).to_have_count(0)
+    current = row("Verify cache behavior offline")
+    await current.get_by_text("Verify cache behavior offline", exact=True).press(
+        "Enter"
+    )
+    await expect(
+        current.get_by_role("button", name="Retry after changes")
     ).to_be_visible()
     captures = [await screenshot("queue-readiness")]
     queue_url = page.url
-    await legacy.get_by_role("button", name="Retry after changes").click()
+    await current.get_by_role("button", name="Retry after changes").click()
     await expect(
         page.get_by_text("Work queued for a new attempt.", exact=True)
     ).to_be_visible()
     await page.goto(queue_url, wait_until="networkidle")
-    await expect(legacy.get_by_text("Queued", exact=True)).to_be_visible()
+    await expect(current.get_by_text("Queued", exact=True)).to_be_visible()
+    await expect(
+        archived.get_by_role("link", name="Waiting for environment", exact=True)
+    ).to_be_visible()
     await summary("Resolve cache precedence").press("Enter")
     await clarification.get_by_role("button", name="Reassess", exact=True).press(
         "Enter"
@@ -985,6 +1000,31 @@ async def capture_automatic_checks(page, name, folder):
     )
     await screenshot("project-automatic-checks", advanced.locator(".."))
 
+    await page.goto(BASE + "/projects/", wait_until="networkidle")
+    saved = page.get_by_role(
+        "link", name=f"Saved unavailable checks {name}", exact=True
+    )
+    await saved.click()
+    await advanced.click()
+    await expect(checks).to_have_value("__keep_saved_checks__")
+    await expect(checks.locator("option:checked")).to_have_text(
+        "Keep saved checks (unavailable)"
+    )
+    assert "archived-browser-fixture-recipe" not in await checks.inner_html()
+    await screenshot("project-unavailable-saved-checks", advanced.locator(".."))
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    await saved.click()
+    await advanced.click()
+    await expect(checks).to_have_value("__keep_saved_checks__")
+    await checks.select_option(label="Python 3.12 unittest")
+    await page.get_by_role("button", name="Save changes", exact=True).click()
+    await saved.click()
+    await advanced.click()
+    await expect(checks.locator("option:checked")).to_have_text("Python 3.12 unittest")
+    await expect(checks.locator('option[value="__keep_saved_checks__"]')).to_have_count(
+        0
+    )
+
     await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
     attempt = page.get_by_role("row").filter(has_text="Verify API and watch tests")
     await attempt.get_by_role("link", name="Automatic checks", exact=True).click()
@@ -1034,9 +1074,15 @@ async def capture_automatic_checks(page, name, folder):
 async def capture_build_outputs(page, name, folder):
     await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
     await page.get_by_role("link", name="Build the example package", exact=True).click()
+    verification = page.get_by_role("region", name="Automatic checks", exact=True)
+    await expect(
+        verification.get_by_role("heading", name="Independent verification", exact=True)
+    ).to_be_visible()
+    await expect(verification.get_by_text("Passed", exact=True)).to_be_visible()
     section = page.get_by_role("region", name="Build outputs", exact=True)
     await expect(section.get_by_role("heading", name="site.zip")).to_be_visible()
     await expect(section.get_by_text("Passed", exact=True)).to_be_visible()
+    await expect(section.get_by_text("4" * 40, exact=True)).to_be_visible()
     await expect(section.get_by_role("status")).to_contain_text(
         "Build downloads require JavaScript and HTTPS or a loopback address."
     )

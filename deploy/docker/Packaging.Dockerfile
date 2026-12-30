@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 ARG SOURCE_IMAGE
 ARG WORKER_IMAGE
 ARG TOOLS_IMAGE
@@ -7,7 +8,7 @@ FROM ${WORKER_IMAGE}
 COPY --from=tools /usr/local/bin/actionlint /usr/local/bin/actionlint
 COPY --from=tools /opt/packaging-python /opt/packaging-python
 COPY viberr_runner /opt/executor/viberr_runner
-COPY deploy /opt/executor/deploy
+COPY --exclude=docker/trial_builds --exclude=docker/automatic_checks_browser_fixture.py deploy /opt/executor/deploy
 COPY deploy/docker/test_distributions.py /opt/validation/distribution_checks.py
 COPY .github/actionlint.yaml /opt/validation/actionlint.yaml
 COPY --from=source / /input-source

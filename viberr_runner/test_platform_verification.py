@@ -1,5 +1,4 @@
 from copy import deepcopy
-import importlib.util
 import unittest
 
 from viberr_runner.factory_routing import (
@@ -15,15 +14,13 @@ from viberr_runner.factory_visual import (
     require_workspace_platform_verification,
 )
 from viberr_runner.platform_verification import (
-    ANDROID_PACKAGE_PREFIXES,
     PlatformVerificationError,
     changed_platforms,
     require_platform_checks,
+    require_qualified_platform_evidence,
     verified_platforms,
 )
 from viberr_runner.publication_description import requires_physical_verification
-
-SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 
 
 def file(content):
@@ -32,6 +29,10 @@ def file(content):
 
 ANDROID_MANIFEST = "handset/src/main/AndroidManifest.xml"
 WATCH_MANIFEST = "watch/app.json"
+ANDROID_PACKAGE_PREFIXES = {
+    "AndroidManifest.xml": "03000800",
+    "classes.dex": "6465780a",
+}
 PLATFORM_FILES = {
     ANDROID_MANIFEST: file(
         b'<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:label="App"/></manifest>'
@@ -103,14 +104,19 @@ class PlatformVerificationTests(unittest.TestCase):
         affected = changed_platforms(changed, PLATFORM_FILES, candidate)
         self.assertEqual(affected, {"android": ["handset"], "zepp-os": ["watch"]})
 
-    @unittest.skipUnless(
-        SDK_AVAILABLE, "Install the native-runtime extra for package checks"
-    )
-    def test_scoped_android_and_zepp_package_checks_are_accepted(self):
-        require_platform_checks(
-            {"android": ["handset"], "zepp-os": ["watch"]},
-            [*ANDROID_CHECKS, *ZEPP_CHECKS],
-        )
+    def test_scoped_android_and_zepp_proposals_do_not_supply_qualified_evidence(self):
+        projects = {"android": ["handset"], "zepp-os": ["watch"]}
+        with self.assertRaisesRegex(
+            PlatformVerificationError, "Qualified platform evidence is unavailable"
+        ) as blocked:
+            require_platform_checks(projects, [*ANDROID_CHECKS, *ZEPP_CHECKS])
+        for obligation in (
+            "executed unit tests with JUnit results",
+            "Android lint",
+            "compiled APK with a binary manifest and DEX",
+            "compiled ZAB with a manifest and target package",
+        ):
+            self.assertIn(obligation, str(blocked.exception))
 
     def test_android_main_ui_is_inspected_inside_test_named_projects_and_packages(self):
         manifest = "test/handset/src/main/AndroidManifest.xml"
@@ -279,9 +285,9 @@ class PlatformVerificationTests(unittest.TestCase):
 
     def test_platforms_cannot_share_an_unrelated_suite_or_package(self):
         cases = [
-            ("android", [*ZEPP_CHECKS, ANDROID_CHECKS[1]], "JVM unit tests"),
+            ("android", [*ZEPP_CHECKS, ANDROID_CHECKS[1]], "executed unit tests"),
             ("android", ANDROID_CHECKS[:1], "Android lint"),
-            ("zepp-os", ANDROID_CHECKS, "Node unit tests"),
+            ("zepp-os", ANDROID_CHECKS, "executed unit tests"),
         ]
         for platform, checks, reason in cases:
             root = "handset" if platform == "android" else "watch"
@@ -293,9 +299,6 @@ class PlatformVerificationTests(unittest.TestCase):
         with self.assertRaises(PlatformVerificationError):
             verified_platforms([{}])
 
-    @unittest.skipUnless(
-        SDK_AVAILABLE, "Install the native-runtime extra for package checks"
-    )
     def test_generic_zip_with_missing_binary_manifest_or_dex_cannot_satisfy_android(
         self,
     ):
@@ -312,15 +315,12 @@ class PlatformVerificationTests(unittest.TestCase):
             {"argv": ["${TOOLS}/jdk/bin/java", "--version"]},
         ):
             checks = [{**ANDROID_CHECKS[0], **change}, ANDROID_CHECKS[1]]
-            with self.assertRaisesRegex(PlatformVerificationError, "JVM unit tests"):
+            with self.assertRaisesRegex(
+                PlatformVerificationError, "executed unit tests"
+            ):
                 require_platform_checks({"android": ["handset"]}, checks)
 
-    @unittest.skipUnless(
-        SDK_AVAILABLE, "Install the native-runtime extra for package checks"
-    )
-    def test_zepp_requires_the_manifest_and_extension_that_activate_worker_validation(
-        self,
-    ):
+    def test_zepp_proposal_needs_qualified_target_package_evidence(self):
         with self.assertRaisesRegex(PlatformVerificationError, "compiled ZAB"):
             require_platform_checks({"zepp-os": ["watch"]}, ZEPP_CHECKS[:1])
         for change in [
@@ -349,10 +349,7 @@ class PlatformVerificationTests(unittest.TestCase):
                 {"factory_visual_paths": inspected}, None
             )
 
-    @unittest.skipUnless(
-        SDK_AVAILABLE, "Install the native-runtime extra for package checks"
-    )
-    def test_root_gradle_can_target_a_module_explicitly(self):
+    def test_root_launcher_arguments_cannot_qualify_a_platform_module(self):
         gradle = ["${TOOLS}/jdk/bin/java", "org.gradle.launcher.GradleMain"]
         checks = [
             {**ANDROID_CHECKS[0], "argv": [*gradle, ":app:testDebugUnitTest"]},
@@ -361,14 +358,100 @@ class PlatformVerificationTests(unittest.TestCase):
                 "argv": [*gradle, ":app:lintDebug", ":app:assembleDebug"],
             },
         ]
-        require_platform_checks({"android": ["handset/app"]}, checks)
-        with self.assertRaisesRegex(PlatformVerificationError, "handset/other"):
-            require_platform_checks({"android": ["handset/other"]}, checks)
+        for root in ("handset/app", "handset/other"):
+            with (
+                self.subTest(root=root),
+                self.assertRaisesRegex(
+                    PlatformVerificationError,
+                    "Qualified platform evidence is unavailable",
+                ),
+            ):
+                require_platform_checks({"android": [root]}, checks)
 
     def test_removed_project_keeps_its_platform_verification_requirement(self):
+        for project_setup in (False, True):
+            self.assertEqual(
+                changed_platforms(
+                    [ANDROID_MANIFEST], PLATFORM_FILES, {}, project_setup=project_setup
+                ),
+                {"android": ["handset"]},
+            )
+
+    def test_project_setup_scopes_platform_obligations_without_filename_filters(self):
+        affected = {"android": ["handset"], "zepp-os": ["watch"]}
+        scenarios = (
+            (["handset/components/New Tool.weft", "watch/src/no extension"], affected),
+            (["shared resource"], affected),
+            (["unrelated/source.py"], {}),
+        )
+        for paths, platforms in scenarios:
+            with self.subTest(paths=paths):
+                self.assertEqual(
+                    changed_platforms(
+                        paths, PLATFORM_FILES, PLATFORM_FILES, project_setup=True
+                    ),
+                    platforms,
+                )
+
+    def test_qualified_evidence_gate_requires_a_bounded_inventory(self):
+        require_qualified_platform_evidence({})
+        verified_platforms({"android": [".", "device/a b"]})
+        for malformed in (
+            {"android": []},
+            {"android": ["../handset"]},
+            {"android": ["handset/.git/hooks"]},
+            {"android": ["handset//nested"]},
+            {"android": ["handset\\nested"]},
+            {"android": ["control\x03character"]},
+            {"android": ["\ud800"]},
+            {"android": ["é" * 128]},
+            {"android": ["/".join(["a"] * 33)]},
+            {"android": ["/".join(["é" * 100] * 3)]},
+            {"android": [{"root": "handset"}]},
+            {"zepp-os": ["watch", "watch"]},
+            {"unknown": ["."]},
+            {"android": ["handset"] * 129},
+        ):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(PlatformVerificationError):
+                    require_qualified_platform_evidence(malformed)
+
+    def test_project_setup_test_naming_cannot_remove_platform_visuals(self):
+        activity = "handset/src/test/java/Activity.fixture"
+        watch = "watch/test/page/Fixture.fixture"
+        changed = {
+            activity: file(b"import android.app.Activity"),
+            watch: file(b"import * as ui from '@zos/ui';"),
+        }
+        inspected = content_visual_kinds(
+            changed,
+            {**PLATFORM_FILES, **changed},
+            PLATFORM_FILES,
+            project_setup=True,
+        )
+        self.assertNotIn(PLATFORM_TEST_PATHS, inspected)
+        self.assertEqual(inspected["android"], [activity])
+        self.assertEqual(inspected["zepp-os"], [watch])
+
+    def test_project_setup_zepp_paths_require_visual_proof_across_suffixes(self):
+        before = {
+            WATCH_MANIFEST: file(
+                b'{"app":{"appId":1},"runtime":{},"targets":{"round":{"module":{"page":'
+                b'{"pages":["custom/registered","custom/..registered"]}}}}}'
+            )
+        }
+        paths = [
+            "watch/page/conventional.js",
+            "watch/page/conventional",
+            "watch/test/pages/conventional.weft",
+            "watch/watchface/conventional.weft.generated",
+            "watch/custom/registered.weft.generated",
+            "watch/custom/..registered.weft",
+        ]
+        after = {**before, **{path: file(b"ordinary text") for path in paths}}
         self.assertEqual(
-            changed_platforms([ANDROID_MANIFEST], PLATFORM_FILES, {}),
-            {"android": ["handset"]},
+            content_visual_kinds(paths, before, after, project_setup=True),
+            {"zepp-os": sorted(paths)},
         )
 
     def test_physical_verification_comes_from_current_platform_candidate(self):

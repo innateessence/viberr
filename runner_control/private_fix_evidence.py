@@ -8,9 +8,13 @@ from credentials.redaction import selected_credential_values
 from credentials.references import snapshot_redaction_credential_ids
 from system_logs.redaction import redact
 from viberr_runner import native_contract as contract
+from viberr_runner.delivery import DeliveryError
+from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.private_fix import KIND, OUTCOME, operation_id, safe_diff
 
+from .automatic_recovery import project_setup_claim
 from .factory_delivery import validate_factory_workspace
+from .factory_native import latest_artifact
 from .native_services import (
     authorize,
     context,
@@ -52,9 +56,11 @@ def sanitize_preview(value, *, control_secrets=(), run=None):
 
 
 def bound_result(run, value):
+    snapshot = run.configuration_snapshot
     if (
-        run.configuration_snapshot.get("fix_intent") != "private"
-        or run.configuration_snapshot.get("followup")
+        snapshot.get("fix_intent") != "private"
+        or snapshot.get("followup")
+        or "retained_fix" in snapshot
         or is_private_run(run)
         or run.evidence.filter(
             kind__in={"native_delivery", "verified_delivery", "publication_observation"}
@@ -95,7 +101,16 @@ def bound_result(run, value):
             "Private fix evidence requires the latest changed candidate and trusted checks."
         )
     checks = passing_workspace_validation(run, ctx, value["workspace_id"], source)
-    validate_factory_workspace(run, source["workspace"], ctx)
+    if project_setup_claim(snapshot) and not factory_enabled(snapshot):
+        from viberr_runner.factory_delivery import require_private_project_preview
+
+        intake = latest_artifact(run, ctx, "intake").document["payload"]
+        try:
+            require_private_project_preview(snapshot, intake, source)
+        except DeliveryError as exc:
+            raise RunConflict(str(exc)) from None
+    else:
+        validate_factory_workspace(run, source["workspace"], ctx)
     return source["workspace"], checks
 
 

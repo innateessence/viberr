@@ -1,59 +1,59 @@
 # Automatic environment preparation
 
-## General worker setup operations
+Select **Automatic** in the project's Checks settings. A new Automatic claim
+freezes the registered project setup version and the qualified worker recipe.
+The agent reads the exact repository snapshot and task, proposes the inputs
+and ordinary commands it needs, and establishes the required checks before
+the builder edits source. A plan-only repository can start with setup probes
+and anticipated files. The candidate must supply those files before checks run.
 
-A qualified compact worker offers `project-acquire` and `project-setup` through
-the authenticated operation API. Each operation binds the exact source,
-request, policy, worker boot and deadline. The runner submits prior receipts in
-order. A supplemental acquisition must match the canonical download batch
-written by the preceding successful offline setup command.
+## Acquisition, setup and verification
 
-The fixed acquisition process runs under the task UID with a grant narrowed to
-the requested hosts in the frozen policy. It walks from the worker's approved
-public directory roots using published links. An artifact and its checksum
-metadata must both appear in the same published directory. The downloader
-accepts an exact URL with a SHA-256 in a published JSON document, a named SHA
-checksum row with optional size, or a linked SHA-256 or SHA-512 sidecar. It
-holds an input when the publisher lacks an exact link or independent
-checksum. The worker rejects redirects and enforces cumulative transfer and
-operation limits across setup rounds.
+1. The authenticated `project-acquire` operation obtains permitted public
+   inputs and verifies their bytes and [published integrity evidence](publisher-artifact-resolution.md).
+   It receives a temporary, narrowed grant. Each additional offline-generated
+   batch needs the same authorization and shares the original allowance.
+2. The `project-setup` operation stages verified bytes read-only under
+   `${INPUTS}` and runs the proposed commands under the task UID. Project
+   processes have no network, credentials or control API access. The worker
+   observes actual executables, exit codes, stdout digests and declared
+   outputs. The builder can review and use declared generated source files
+   supplied from the same run. These files enter Git through the usual
+   candidate review.
+3. Setup is reconstructed against each exact candidate archive.
+   `project-verify` binds the frozen checks, current candidate and prior
+   acquisition and setup receipts. Candidate checks and independent
+   verification run with separate operation IDs and fresh writable state.
+   Behavioral checks invoke the bound subject in separate processes for
+   distinct inputs and compare the observed output with supervisor-held
+   expectations. Required suites and platform, visual and review gates
+   still apply.
 
-Offline setup consumes the authenticated acquisition inventory, rechecks each
-blob, and places it under `${INPUTS}` with read-only permissions. Each command
-runs with the task UID and an isolated environment. The worker denies external
-egress and control access, keeps the operation context private, and observes
-executable identities, exit codes, stdout digests and declared outputs. The
-worker removes writable state after every operation. It seals installed tools
-at completion and can supply declared generated files to the same run's
-registered builder through `/input/project-setup/`. The builder chooses
-whether to add those generated files to the candidate.
+Transfer, workspace, log, deadline and operation limits apply across the
+attempt. The worker confirms process termination and discards writable
+state. Missing permission, unavailable integrity evidence, failed commands
+or incomplete verification can hold the task. An Automatic retry requires the
+current project selection and an eligible prior attempt. An existing
+Automatic attempt cannot resume as a fixed check after a project edit.
 
-Run `bash deploy/docker/checks.sh trial-builds` to exercise project setup on the
-disposable qualified worker. The probe uses Jinja2 and its discovered
-MarkupSafe dependency from the existing Debian publisher grant. It exercises
-offline setup, fresh workspaces, termination, storage ceilings and a generated
-file handoff. A pass produces `project-setup.json` with `"state":"passed"` and
-the worker's sealed operation and termination receipt digests. The separate
-independent verification operation is reserved for the integrated verification path.
+See the [project setup contract](project-setup-contract.md) for the request,
+receipt and historical compatibility details.
 
-## Legacy environment preparation
+## Disposable acceptance
 
-For an intake with tool requests, the runner journals a package resolution operation and a separate offline preparation operation. Both use the pinned source, frozen policy, qualified worker boot and original validation deadline. An accepted intake retains the verified versions, package digests, checks and source input paths. A legacy baseline with committed exact pins continues through its existing setup and validation path.
+Run `bash deploy/docker/checks.sh trial-builds` on the disposable qualified
+stack to exercise setup and independent verification. The result files
+`project-setup.json` and `trial-builds.json` cover controlled project setup,
+dependency discovery, generated handoff, verification and rejection cases.
+These fixtures exercise the worker and protocol. Live discovery on
+independently selected projects is a separate qualification described in the
+[Automatic environments plan](automatic-environments-plan.md#unfamiliar-project-test).
 
-## From requests to a prepared workspace
+## Archived environment preparation
 
-1. The registered setup task resolves packages against approved publisher metadata and stages verified bytes. Only image-owned fetch code receives the scoped proxy. Archive extraction, package execution and repository commands occur in the offline phase.
-2. If an existing exact source lock adds package pins, a second setup operation verifies those bytes against the frozen build plan. The cache can seed verified blobs from the preceding operation.
-3. The existing validation slot prepares a new source copy, a read-only package directory and private scratch space. The image-owned supervisor starts the materializer under the task UID, then seals the extracted tool tree before starting probes under that same unprivileged UID. Each project root can select its own verified tool layout.
-4. Preparation verifies required launchers and npm archive identities. The worker probes Node, Go, Corretto and AAPT2 with bounded offline commands. A frozen check that invokes a requested npm package's published CLI proves its version command in scratch. Project checks run later on the committed candidate with their frozen commands and evidence requirements. For a baseline with a bound tool resolution receipt, checks find the approved runtimes for their own project root on `PATH`. The worker keeps dependency package targets separate from those verified tool directories.
-5. The worker seals preparation separately from package resolution. The runner checks both receipts before accepting intake. It can resume an in-flight operation from its original journal and verifies the same source, proposal, policy, boot, allowance and operation identifiers.
-
-The setup plan binds existing inputs by digest. An anticipated input on a first build stays in the frozen proposal and becomes mandatory for candidate validation. Preparation saves no generated bytes in Git. Source exports still use the original tree and the usual candidate change review.
-
-## Limits and failure handling
-
-Preparation uses the existing single slot and package, archive entry, log, deadline and workspace limits. The worker streams verified blobs and checks expansion against available workspace space before writing. The resolver and any supplemental setup share the original deadline. Cancellation or timeout terminates descendants and discards the workspace through the same slot cleanup used by validation. Each operation creates a new scratch directory and verified tool tree.
-
-The worker returns bounded reason strings and redacted logs. A confirmed missing registry release or tool launcher has a specific sealed diagnostic. A failed probe, damaged package, exhausted resource or changed authority pauses intake through the existing failure path.
-
-Project package managers can extend this offline phase with their own installation and lock generation in scratch. The npm and JVM work own their publisher-specific request formats, additional acquisition rounds and the handoff of ordinary project locks to the builder. Full dependency closures may need staged batches to fit the configured plan and production limits.
+Earlier Automatic runs used named tool requests or committed exact package
+pins, a separate materialization operation and a tool-specific launcher
+probe. The
+[archived preparation documentation](https://github.com/innateessence/viberr/blob/f981e7585af3/docs/environment-preparation.md)
+describes that receipt lineage. Reconcile existing active operations with
+matching images. The archived setup path cannot authorize new execution.
