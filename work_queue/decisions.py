@@ -385,6 +385,19 @@ def issue_readiness(item, *, facts=None):
     return "ready", ""
 
 
+def coding_attempts(item_ids):
+    from runner_control.models import Run
+
+    return (
+        Run.objects.filter(item_id__in=item_ids)
+        .filter(
+            Q(configuration_snapshot__workflow__isnull=True)
+            | ~Q(configuration_snapshot__workflow="triage")
+        )
+        .order_by("item_id", "-created_at", "-pk")
+    )
+
+
 class ClaimFacts:
     def __init__(self, items):
         from runner_control.models import RunEvidence
@@ -430,6 +443,11 @@ class ClaimFacts:
         }
         self.verified = set()
         self.native = set()
+        self.coding_snapshots = dict(
+            coding_attempts([item.pk for item in items])
+            .distinct("item_id")
+            .values_list("item_id", "configuration_snapshot")
+        )
         for item_id, kind, execution_kind in RunEvidence.objects.filter(
             run__item_id__in=[item.pk for item in items],
             kind__in=["verified_delivery", "native_delivery"],

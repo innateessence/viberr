@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from .client import InvalidResponse
@@ -46,6 +46,87 @@ class MaintenanceTests(unittest.TestCase):
         directory.mkdir(mode=0o700)
         (directory / "changes.txt").write_text("recoverable")
         return directory
+
+    def project_baseline(self, run_id):
+        path = self.directory / "project-baselines" / run_id
+        path.mkdir(mode=0o700, parents=True)
+        path.parent.chmod(0o700)
+        (path / "private.json").write_text("protected")
+        return path
+
+    def test_baseline_waits_for_document_receipt_even_after_workspace_removal(self):
+        baseline = self.project_baseline(self.run_id)
+        workspace = self.workspace()
+        self.client.request.return_value["project_baseline_receipts"] = {}
+        self.maintenance(self.state, {})
+        self.assertFalse(workspace.exists())
+        self.assertTrue(baseline.exists())
+        self.client.request.return_value["project_baseline_receipts"] = {
+            self.run_id: "f" * 64
+        }
+        self.maintenance(self.state, {})
+        self.assertFalse(baseline.exists())
+        self.client.request.assert_any_call(
+            "POST",
+            "/api/v1/runner/retention/",
+            {"project_baseline_run_ids": [self.run_id]},
+        )
+
+    def test_baseline_preserves_the_original_owner_of_an_active_nested_followup(self):
+        baseline = self.project_baseline(self.run_id)
+        self.state["run"] = {
+            "run": {
+                "id": str(uuid4()),
+                "configuration_snapshot": {
+                    "followup": {"run_id": str(uuid4())},
+                    "project_setup_baseline_run_id": self.run_id,
+                },
+            }
+        }
+        self.maintenance(self.state, {})
+        self.assertTrue(baseline.exists())
+        self.client.request.assert_any_call("POST", "/api/v1/runner/retention/", {})
+
+    def test_bad_baseline_receipts_preserve_every_record(self):
+        baseline = self.project_baseline(self.run_id)
+        for receipts in [
+            None,
+            {self.run_id: "bad"},
+            {self.run_id: "f" * 64, str(uuid4()): "f" * 64},
+        ]:
+            with self.subTest(receipts=receipts):
+                self.client.request.return_value["project_baseline_receipts"] = receipts
+                with self.assertRaises(InvalidResponse):
+                    self.maintenance(self.state, {})
+                self.assertTrue(baseline.exists())
+
+    def test_baseline_cleanup_rejects_a_run_directory_replaced_by_a_symlink(self):
+        baseline = self.project_baseline(self.run_id)
+        outside = self.root / "outside"
+
+        def redirected(_method, _path, _body):
+            baseline.rename(outside)
+            baseline.symlink_to(outside)
+            return {
+                "schema_version": 1,
+                "workspaces": [],
+                "project_baseline_receipts": {self.run_id: "f" * 64},
+            }
+
+        self.client.request.side_effect = redirected
+        with self.assertRaisesRegex(InvalidResponse, "private run directory"):
+            self.maintenance(self.state, {})
+        self.assertEqual((outside / "private.json").read_text(), "protected")
+
+    def test_baseline_candidates_advance_past_preserved_records(self):
+        other = str(uuid4())
+        self.project_baseline(self.run_id)
+        self.project_baseline(other)
+        with patch("viberr_runner.maintenance.PROJECT_BASELINE_BATCH", 1):
+            first = self.maintenance.project_baseline_candidates(set())
+            second = self.maintenance.project_baseline_candidates(set())
+            self.assertEqual(set(first + second), {self.run_id, other})
+            self.assertEqual(self.maintenance.project_baseline_candidates(set()), [])
 
     def test_worker_health_is_included_in_idle_and_blocked_reports(self):
         worker = {

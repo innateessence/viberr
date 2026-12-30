@@ -130,13 +130,14 @@ def current_paths(run, document):
 def verify_current_output_workspace(run, proof):
     latest = run.evidence.filter(kind="native_workspace").last()
     intent = saved(run, proof["intent_id"], "native_intent").payload
+    source = proof.get("project_setup") or proof.get("automatic")
     if (
         latest is None
         or intent["kind"] != "validation"
         or intent["data"]["workspace_id"] != str(latest.operation_id)
         or latest.payload["source_digest"] != proof["source_digest"]
         or latest.payload["workspace"]["tree_sha"] != proof["tree_sha"]
-        or latest.payload["workspace"]["commit_sha"] != proof["automatic"]["commit_sha"]
+        or latest.payload["workspace"]["commit_sha"] != source["commit_sha"]
     ):
         raise RunConflict(UNAVAILABLE)
 
@@ -155,14 +156,26 @@ def verify_output_binding(run, validation, operation_id, path):
             raise RunConflict(UNAVAILABLE)
         contract.validate_native_artifact("native_validation", proof)
         verification = proof["checks"][-1]["receipt"]
-        output = build_output_evidence(proof["automatic_checks"], path)
+        if "project_setup" in proof:
+            output = next(
+                (
+                    entry
+                    for entry in proof["project_verification"]["build_outputs"]
+                    if entry["path"] == path
+                ),
+                None,
+            )
+            commit = proof["project_setup"]["commit_sha"]
+        else:
+            output = build_output_evidence(proof["automatic_checks"], path)
+            commit = proof["automatic"]["commit_sha"]
         if verification["operation_id"] != str(operation_id) or output is None:
             raise RunConflict(UNAVAILABLE)
         verify_current_output_workspace(run, proof)
         return BuildOutputBinding(
             validation.pk,
             operation_id,
-            proof["automatic"]["commit_sha"],
+            commit,
             output["bytes"],
             output["sha256"],
         )

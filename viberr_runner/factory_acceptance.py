@@ -1150,6 +1150,7 @@ def verify_automatic_receipt_binding(
     intent = intent_entry["data"]
     session = intent["data"]
     validation = entry["data"]
+    binding_key = "project_setup" if "project_setup" in validation else "automatic"
     workspace_id = session["workspace_id"]
     require(
         current_workspace is not None
@@ -1157,7 +1158,7 @@ def verify_automatic_receipt_binding(
         and current_workspace["id"] < intent_entry["id"] < entry["id"]
         and all(
             session[key] == validation[key]
-            for key in ("automatic", "purpose", "provenance")
+            for key in (binding_key, "purpose", "provenance")
         ),
         "Automatic validation differs from its original dispatch or current workspace.",
     )
@@ -1174,9 +1175,9 @@ def verify_automatic_receipt_binding(
         and validation["run_id"] == run["id"]
         and validation["source_digest"] == workspace["source_digest"]
         and validation["tree_sha"] == workspace["workspace"]["tree_sha"]
-        and validation["automatic"]["commit_sha"]
+        and validation[binding_key]["commit_sha"]
         == workspace["workspace"]["commit_sha"]
-        and validation["automatic"]["execution_identity"]["binding_digest"]
+        and validation[binding_key]["execution_identity"]["binding_digest"]
         == context["document"]["runtime_binding_digest"],
         "Automatic validation belongs to another context, policy, repair attempt or committed candidate.",
     )
@@ -1184,12 +1185,15 @@ def verify_automatic_receipt_binding(
 
 
 def verify_automatic_receipt_chain(results, *, followup):
+    from .project_validation import same_candidate
+
     first_intent, first_result = results[0]
     first = first_result["data"]
-    if followup or first["state"] != "passed":
+    archived_followup = followup and "project_setup" not in first
+    if archived_followup or first["state"] != "passed":
         require(
             len(results) == 1
-            and first["purpose"] == ("independent" if followup else "builder"),
+            and first["purpose"] == ("independent" if archived_followup else "builder"),
             "Automatic validation has an unexpected dispatch for this workspace.",
         )
         return
@@ -1202,14 +1206,20 @@ def verify_automatic_receipt_chain(results, *, followup):
     builder = first_intent["data"]["data"]
     independent = second_intent["data"]["data"]
     builder_finished = max(check["receipt"]["ended_at"] for check in first["checks"])
+    if "project_setup" in builder:
+        matches = (
+            same_candidate(builder["project_setup"], independent["project_setup"])
+            and independent["project_setup_certificate"]["started_at"]
+            >= builder_finished
+        )
+    else:
+        matches = builder["automatic"] == independent["automatic"]
     require(
         second["purpose"] == "independent"
         and first_result["id"] < second_intent["id"]
         and builder["attempt_id"] != independent["attempt_id"]
-        and all(
-            builder[key] == independent[key]
-            for key in ("automatic", "profile", "provenance")
-        )
+        and matches
+        and all(builder[key] == independent[key] for key in ("profile", "provenance"))
         and all(
             check["receipt"]["started_at"] is None
             or builder_finished <= check["receipt"]["started_at"]
@@ -1313,10 +1323,17 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
                 )
             agent_operations.add(agent_operation)
         elif intent["kind"] == "validation":
+            project_setup = (
+                run["configuration_snapshot"].get("project_setup_version") == 1
+            )
+            require(
+                ("project_setup" in intent["data"]) == project_setup,
+                "Native verification differs from the frozen project setup route.",
+            )
             manifests = [
                 operation["manifest"] for operation in intent["data"]["operations"]
             ]
-            if "automatic" in intent["data"]:
+            if {"automatic", "project_setup"} & intent["data"].keys():
                 automatic_intents.add(operation_id)
         else:
             continue
@@ -1417,7 +1434,8 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
                 manifest, receipts[manifest["operation_id"]], task_deadline
             )
         checks = checks_by_validation.pop(entry["operation_id"], [])
-        if "automatic" in validation:
+        candidate_binding = validation.get("project_setup", validation.get("automatic"))
+        if candidate_binding is not None:
             require(
                 validation["intent_id"] in automatic_intents,
                 "Automatic validation must record one result per dispatch.",
@@ -1455,9 +1473,9 @@ def verify_native_receipts(entries, worker, *, run, documents, artifacts):
             and validation["tree_sha"] == document["tree_sha"]
             and validation["state"] == document["payload"]["state"]
             and (
-                "automatic" not in validation
+                candidate_binding is None
                 or (
-                    document["head_sha"] == validation["automatic"]["commit_sha"]
+                    document["head_sha"] == candidate_binding["commit_sha"]
                     and document["base_sha"]
                     == current_workspace["data"]["workspace"]["base_revision"]
                 )

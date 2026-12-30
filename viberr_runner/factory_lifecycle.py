@@ -7,15 +7,7 @@ import hashlib
 import json
 from uuid import uuid4
 
-from .automatic import (
-    AutomaticChecksError,
-    append_native_visual_check,
-    automatic_project,
-    cache_binding,
-    freeze_automatic_checks,
-    load_baseline,
-    proposed_tool_requests,
-)
+from .automatic import AutomaticChecksError, automatic_project
 from .drain import requested as drain_requested
 from .factory_contract import (
     FactoryContractError,
@@ -37,7 +29,12 @@ from .factory_references import (
     reject_reference_echo,
     saved_references,
 )
-from .factory_roles import prompt, retain_criteria, validate_issue_intake
+from .factory_roles import (
+    prompt,
+    requires_visual_impact_confirmation,
+    retain_criteria,
+    validate_issue_intake,
+)
 from .factory_routing import factory_progress_stage
 from .factory_visual import (
     PlatformRendererUnavailable,
@@ -113,52 +110,6 @@ class FactoryLifecycle:
 
         return FactoryRecovery(self.host, self.state)
 
-    def automatic_intake(self, source):
-        context = self.host.native["context"]["document"]
-        if source.digest != context["source_digest"]:
-            raise ReconciliationRequired(
-                "Automatic intake differs from the pinned source."
-            )
-        if self.host.followup:
-            return self.host.automatic_followup_checks()
-        if "retained_fix" in self.host.snapshot:
-            return self.host.native["retained_requirements"]["automatic_checks"]
-        if "automatic_baseline" in self.state:
-            return self.state["automatic_baseline"]
-        binding = cache_binding(
-            context, source, project_id=self.host.snapshot.get("project_id")
-        )
-        if context.get("factory_generation"):
-            previous = self.host.native["factory_generations"][-1]["factory"]
-            proposal = previous["artifacts"]["intake"]["document"]["payload"][
-                "automatic_checks"
-            ]
-            try:
-                current = freeze_automatic_checks(proposal, source)
-            except AutomaticChecksError as exc:
-                raise AutomaticChecksError(
-                    f"The refreshed base changed the Automatic inputs. {exc}", "waiting"
-                ) from None
-            if current != proposal:
-                raise AutomaticChecksError(
-                    "The refreshed base changed the frozen Automatic inputs.", "waiting"
-                )
-        else:
-            proposal = load_baseline(self.host.journal.directory, binding, source)
-            receipt = proposal.get("tool_resolution", {}) if proposal else {}
-            if receipt.get("schema_version") == 2:
-                from .native_automatic import matches_intake_tool_receipt
-
-                boot = context["factory"]["profiles"]["intake"]["qualification"][
-                    "worker_boot"
-                ]
-                if not matches_intake_tool_receipt(receipt, context, boot):
-                    proposal = None
-        self.state["automatic_baseline"] = proposal
-        self.state["automatic_binding"] = binding
-        self.host.save()
-        return proposal
-
     @property
     def platform_verification(self):
         return (
@@ -167,6 +118,22 @@ class FactoryLifecycle:
         )
 
     def require_intake_renderer(self, intake):
+        if (
+            self.host.snapshot.get("project_setup_version") == 1
+            and intake["verdict"] == "accept"
+        ):
+            from .platform_verification import (
+                PlatformVerificationError,
+                require_qualified_platform_evidence,
+            )
+
+            try:
+                require_qualified_platform_evidence(
+                    {platform: ["."] for platform in intake_platforms(intake)}
+                )
+            except PlatformVerificationError as exc:
+                raise AutomaticChecksError(str(exc), "waiting") from None
+            return
         if self.platform_verification and intake["verdict"] == "accept":
             try:
                 require_platform_renderers(intake_platforms(intake))
@@ -234,8 +201,6 @@ class FactoryLifecycle:
                     return
             except Rejected as exc:
                 raise ReconciliationRequired(str(exc)) from None
-        elif observed == expected:
-            return
         raise ReconciliationRequired("The original Automatic setup failure changed.")
 
     def require_project_setup_model_admission(self, correction_deadline=None):
@@ -302,113 +267,6 @@ class FactoryLifecycle:
             self.host.save()
             return None
 
-    def prepare_automatic_intake(
-        self, data, source, intake, proposal, requests, capabilities, correction
-    ):
-        from viberr_executor.build_plan import junit_tool_path
-        from viberr_executor.tool_resolution import tool_resolution_context
-
-        from .automatic_setup import prepare_intake_tools
-        from .native_automatic import setup_failure_phase, setup_failure_policy
-
-        entry = data.setdefault("tool_resolution", {})
-        if correction is not None:
-            entry.setdefault("deadline", correction["failure"]["deadline"])
-        try:
-            return prepare_intake_tools(
-                self.host, entry, source, proposal, requests, capabilities
-            )
-        except AutomaticChecksError as exc:
-            failure = getattr(exc, "setup_failure", None)
-            if failure is None or correction is not None:
-                raise
-            recovery = self.recovery()
-            if (
-                self.host.followup
-                or "retained_fix" in self.host.snapshot
-                or self.host.native.get("plan")
-                or repairs_used(self.host.native) >= recovery.limit
-                or recovery.budget.remaining("implementation") <= 0
-                or self.host.run["run"].get("cancellation_requested_at")
-                or not self.host.local_checkpoint()
-            ):
-                raise
-            deadline = min(
-                datetime.fromisoformat(failure["deadline"]),
-                datetime.fromisoformat(data["request"]["deadline"]),
-            )
-            if deadline <= datetime.now(timezone.utc):
-                raise
-            operation = failure["operation_id"]
-            phase, profile = setup_failure_phase(failure["reason"])
-            original = (
-                entry if phase == "setup" else entry.get("environment_preparation", {})
-            )
-            manifest = original.get("manifest", {})
-            if (
-                manifest.get("operation_id") != operation
-                or manifest.get("source_digest") != source.digest
-                or manifest.get("profile_id") != profile
-                or manifest.get("phase") != phase
-            ):
-                raise ReconciliationRequired(
-                    "Automatic setup correction lacks its original worker operation."
-                ) from None
-            proof = {
-                "manifest": manifest,
-                "result": self.setup_failure_status(
-                    failure, manifest, original["execution_identity"]
-                ),
-            }
-            if phase == "setup":
-                proof["resolution_context"] = tool_resolution_context(
-                    requests,
-                    original["execution_identity"]["binding_digest"],
-                    junit_tools=sorted(
-                        {
-                            junit_tool_path(check["argv"][0])
-                            for check in proposal["checks"]
-                            if any(
-                                output["kind"] == "junit"
-                                for output in check["evidence"]
-                            )
-                        }
-                    ),
-                    proposal={
-                        "policy_digest": self.host.policy.digest,
-                        "proposal_digest": digest(proposal),
-                    },
-                )
-            else:
-                preparation = proof["result"]["environment_preparation"]["binding"]
-                if (
-                    preparation["proposal_digest"] != digest(proposal)
-                    or preparation["request_digest"] != digest(requests)
-                    or preparation["resolution_operation_id"]
-                    != entry["manifest"]["operation_id"]
-                ):
-                    raise ReconciliationRequired(
-                        "The failed launcher proof differs from original intake."
-                    ) from None
-            try:
-                binding = validate_setup_correction(
-                    {"original_result_id": data["result_id"], **failure, "proof": proof}
-                )
-            except FactoryContractError as invalid:
-                raise ReconciliationRequired(str(invalid)) from None
-            if setup_failure_policy(binding) != self.host.policy.digest:
-                raise ReconciliationRequired(
-                    "Automatic setup failure belongs to another policy."
-                ) from None
-            self.host.native["intake_setup_correction"] = {
-                "context_id": self.host.native["context"]["id"],
-                "failure": binding,
-                "deadline": deadline.isoformat(),
-                "intake": deepcopy(intake),
-            }
-            self.host.save()
-            return None
-
     def step(self):
         if self.state.get("schema_version") != 1:
             raise ReconciliationRequired(
@@ -464,16 +322,6 @@ class FactoryLifecycle:
                 self.state["stage"] = "finished"
                 self.host.save()
                 return self.host.finish_failure()
-            if (
-                self.host.followup
-                and automatic_project(self.host.snapshot)
-                and result.get("automatic_checks")
-                != self.host.automatic_followup_checks()
-            ):
-                raise AutomaticChecksError(
-                    "Follow-up intake changed the original verified Automatic checks. Queue it again.",
-                    "waiting",
-                )
             if self.host.factory_enabled:
                 self.require_intake_renderer(result)
                 self.state["stage"] = "specification"
@@ -612,10 +460,13 @@ class FactoryLifecycle:
     def require_role_registration(self, role, capabilities):
         from .native_conformance import require_factory_capabilities
 
-        selected = require_factory_capabilities(capabilities, [role])[role]
-        frozen = self.host.native["context"]["document"]["factory"]["profiles"].get(
-            role
-        )
+        context = self.host.native["context"]["document"]["factory"]
+        selected = require_factory_capabilities(
+            capabilities,
+            [role],
+            project_setup=context.get("project_setup_version") == 1,
+        )[role]
+        frozen = context["profiles"].get(role)
         if (
             frozen is None
             or {k: v for k, v in frozen.items() if k != "registration"} != selected
@@ -651,16 +502,29 @@ class FactoryLifecycle:
             self.recovery()
         automatic = automatic_project(self.host.snapshot)
         project_setup = None
+        reused = None
         capabilities = None
         handoff = None
-        if self.host.snapshot.get("project_setup_version") is not None:
+        if automatic or self.host.snapshot.get("project_setup_version") is not None:
             from .project_setup import (
+                load_project_baseline,
+                project_setup_authority,
                 project_setup_enabled,
+                project_setup_handoff_for_source,
+                project_setup_obligations,
                 project_setup_prompt_capabilities,
             )
 
-            project_setup_enabled(self.host.snapshot)
+            if not project_setup_enabled(self.host.snapshot):
+                raise AutomaticChecksError(
+                    "The historical Automatic environment cannot authorize new work.",
+                    "waiting",
+                )
             context = self.host.native["context"]["document"]
+            if context["factory"].get("project_setup_version") != 1:
+                raise ReconciliationRequired(
+                    "Project setup requires the frozen isolated model roles."
+                )
             if role == "intake" and source.digest != context["source_digest"]:
                 raise ReconciliationRequired(
                     "Project setup intake differs from the pinned source."
@@ -668,22 +532,24 @@ class FactoryLifecycle:
             if role == "intake" and (
                 retained or self.host.followup or context.get("factory_generation")
             ):
-                raise AutomaticChecksError(
-                    "Project setup requires the original intake before candidate verification.",
-                    "waiting",
-                )
+                reused = load_project_baseline(self.host)
             capabilities = self.host.executor.capabilities()
-            project_setup = project_setup_prompt_capabilities(self.host, capabilities)
-            if role == "build":
-                prepared = self.state["artifacts"]["intake"]["document"]["payload"][
-                    "project_setup"
-                ]
-                project_setup["request"] = prepared["request"]
-                if (
-                    prepared["source_digest"] == source.digest
-                    and prepared["handoff"]["files"]
-                ):
-                    handoff = prepared["handoff"]
+            project_setup = (
+                project_setup_prompt_capabilities(self.host, capabilities)
+                if role == "intake" and reused is None
+                else {}
+            )
+            if role != "intake" or reused is not None:
+                project_setup_authority(self.host, capabilities)
+            if reused is not None:
+                project_setup["obligations"] = project_setup_obligations(reused)
+            if role in {"specification", "build"}:
+                saved = load_project_baseline(self.host)
+                project_setup["obligations"] = project_setup_obligations(saved)
+                if role == "build":
+                    handoff = project_setup_handoff_for_source(
+                        saved, source, self.host.run_id
+                    )
         artifact_key = role if setup_correction is not None else key
         previous = self.state["artifacts"].get(artifact_key)
         if previous is not None:
@@ -712,7 +578,7 @@ class FactoryLifecycle:
             return previous
         data = self.state["roles"].setdefault(key, {})
         setup_admission = None
-        if project_setup is not None and role == "intake":
+        if project_setup is not None:
             setup_admission = partial(
                 self.require_project_setup_model_admission,
                 (
@@ -729,25 +595,10 @@ class FactoryLifecycle:
             if role in {"specification", "build"}
             else []
         )
-        automatic_baseline = None
-        if automatic and project_setup is None and role == "intake":
-            automatic_baseline = self.automatic_intake(source)
-        elif automatic and project_setup is None and role == "build":
-            automatic_baseline = self.host.automatic_checks
-        append_visual = (
-            role == "intake"
-            and automatic_baseline is not None
-            and self.host.factory_enabled
-            and self.host.snapshot.get("factory_review_evidence_version") == 2
-            and not self.host.followup
-            and not retained
-            and not self.host.native["context"]["document"].get("factory_generation")
-        )
         if setup_correction is not None and (
             not automatic
-            or automatic_baseline is not None
-            or retained
-            or self.host.followup
+            or reused is not None
+            or setup_correction["failure"]["reason"] != PROJECT_SETUP_FAILURE
         ):
             raise ReconciliationRequired(
                 "Automatic setup correction requires the original unfrozen intake."
@@ -763,14 +614,13 @@ class FactoryLifecycle:
                 issue_fix=self.host.issue_intake_required
                 and self.host.run["item"].get("source") == "github",
                 pull_request_feedback=self.host.native.get("followup_feedback"),
-                automatic_baseline=automatic_baseline,
-                append_visual=append_visual,
                 review_stage=review_stage,
                 stable_inputs=bind_review_inputs,
                 documentation_urls=urls,
                 references=references,
                 retained_replay=retained,
-                platform_verification=self.platform_verification,
+                platform_verification=self.platform_verification
+                or project_setup is not None,
                 setup_correction=setup_correction,
                 project_setup=project_setup,
             )
@@ -886,7 +736,9 @@ class FactoryLifecycle:
             self.attest_setup_correction(setup_correction)
         account = self.host.factory_role_account(role)
         underlying = self.host.registry.create(account["backend"], self.host.executor)
-        adapter = FactoryNativeAdapter(underlying, role, capabilities)
+        adapter = FactoryNativeAdapter(
+            underlying, role, capabilities, project_setup=project_setup is not None
+        )
         request["deadline"] = self.recovery().begin_role(
             role,
             request["operation_id"],
@@ -1042,7 +894,21 @@ class FactoryLifecycle:
             raise NativeSessionError(
                 "Factory role reused another native session identity."
             )
+        with_confirmation = (
+            project_setup is not None
+            and requires_visual_impact_confirmation(role, payload, review_stage)
+        )
         payload = outcome["role_result"]
+        if (
+            with_confirmation
+            and payload.get("verdict") == "pass"
+            and payload.get("visual_impact") != "none"
+            or "visual_impact" in payload
+            and not with_confirmation
+        ):
+            raise NativeSessionError(
+                "UI review lacks the required exact candidate impact confirmation."
+            )
         if role == "intake" and "documentation" in payload:
             raise NativeSessionError("Only the runner records documentation receipts.")
         if (
@@ -1077,7 +943,12 @@ class FactoryLifecycle:
                 raise NativeSessionError(
                     "Only accepted intake can propose a project setup request."
                 )
-            if setup_correction is not None:
+            if reused is not None:
+                if "project_setup" in payload:
+                    raise NativeSessionError(
+                        "Reused intake must preserve the original project setup baseline."
+                    )
+            elif setup_correction is not None:
                 project_request = corrected_project_setup(
                     setup_correction["intake"], payload, source
                 )
@@ -1125,6 +996,8 @@ class FactoryLifecycle:
                 retain_criteria(previous["document"]["payload"], payload)
             if project_setup is not None:
                 if project_request is not None:
+                    from .project_setup import save_project_baseline
+
                     prepared = self.prepare_project_intake(
                         data,
                         source,
@@ -1135,83 +1008,18 @@ class FactoryLifecycle:
                     )
                     if prepared is None:
                         return None
-                    data["prepared_project_setup"] = prepared
-                    self.host.save()
-                    raise AutomaticChecksError(
-                        "Project setup is ready. The candidate verification route is unavailable.",
-                        "waiting",
-                    )
+                    payload = {
+                        **payload,
+                        "project_setup": save_project_baseline(
+                            self.host, source, prepared
+                        ),
+                    }
+                elif reused is not None and payload["verdict"] == "accept":
+                    payload = {**payload, "project_setup": reused["baseline"]}
             elif "project_setup" in payload:
                 raise NativeSessionError(
                     "The frozen run does not select the project setup contract."
                 )
-            elif automatic:
-                requests = None
-                if setup_correction is not None:
-                    from .native_automatic import corrected_tool_requests
-
-                    requests = corrected_tool_requests(
-                        setup_correction["intake"], payload
-                    )
-                payload = dict(payload)
-                proposed = payload.pop("automatic_checks", None)
-                if (
-                    isinstance(proposed, dict)
-                    and "tool_resolution" in proposed
-                    and (automatic_baseline is None or proposed != automatic_baseline)
-                ):
-                    raise NativeSessionError(
-                        "Only the worker records tool resolution receipts."
-                    )
-                if payload["verdict"] == "accept":
-                    if (
-                        retained
-                        and proposed is not None
-                        and proposed != automatic_baseline
-                    ):
-                        raise NativeSessionError(
-                            "Retained publication cannot change the original Automatic checks."
-                        )
-                    baseline = (
-                        automatic_baseline
-                        if automatic_baseline is not None
-                        else proposed
-                    )
-                    if append_visual:
-                        baseline = append_native_visual_check(
-                            automatic_baseline, proposed
-                        )
-                    if requests is None:
-                        requests = proposed_tool_requests(baseline)
-                    if requests:
-                        baseline = self.prepare_automatic_intake(
-                            data,
-                            source,
-                            outcome["role_result"],
-                            baseline,
-                            requests,
-                            capabilities,
-                            setup_correction,
-                        )
-                        if baseline is None:
-                            return None
-                    elif automatic_baseline is None:
-                        from .automatic_setup import prepare_intake_pins
-
-                        baseline = prepare_intake_pins(
-                            self.host,
-                            data.setdefault("tool_resolution", {}),
-                            source,
-                            baseline,
-                            capabilities,
-                        )
-                        if baseline is None:
-                            return None
-                    payload["automatic_checks"] = (
-                        baseline
-                        if self.host.followup or retained
-                        else freeze_automatic_checks(baseline, source)
-                    )
             payload = freeze_intake_references(self.host, data, payload, urls)
             if payload is None:
                 return None

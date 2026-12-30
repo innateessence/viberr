@@ -355,7 +355,15 @@ class Project(models.Model):
             self.documentation_access_version = (
                 previous.documentation_access_version if previous else 0
             )
-            self.full_clean()
+            preserved_checks = (
+                previous is not None
+                and bool(self.validation_profile)
+                and self.validation_profile == previous.validation_profile
+                and self.validation_profile not in ValidationChecks.values
+            )
+            self.full_clean(
+                exclude={"validation_profile"} if preserved_checks else None
+            )
             if previous:
                 changed_access = {
                     field

@@ -520,6 +520,8 @@ def secret_document(data, runner):
             run, document = lock_scope(run, uuid_field(data, "claim_token"))
             authorize_review(run, document)
         elif data["scope"] == "run":
+            from work_queue.services import automatic_attempt
+
             from .native_services import (
                 authorize,
                 authorize_pending_repository_grant,
@@ -535,6 +537,7 @@ def secret_document(data, runner):
                 "review",
             } and (
                 "trial_scope" in run.configuration_snapshot
+                or automatic_attempt(run.configuration_snapshot)
                 or "review"
                 in workflow_stages(run.configuration_snapshot["effective"], "native")
             ):

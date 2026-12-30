@@ -235,11 +235,28 @@ def validate_validation_binding(intent, validation, receipts, *, worker=None):
     session = intent["data"]
     require(
         all(
-            session[key] == validation[key]
-            for key in ("run_id", "source_digest", "tree_sha", "profile")
+            session.get(key) == validation.get(key)
+            for key in (
+                "run_id",
+                "source_digest",
+                "tree_sha",
+                "profile",
+                "project_setup",
+                "purpose",
+            )
         ),
         "Scenario validation changed its original run, profile or source.",
     )
+    if "project_setup" in session and worker is not None:
+        setup = session["project_setup_certificate"]
+        manifest = setup["manifest"]
+        observed = worker.status(identifier(manifest["operation_id"]))
+        require(
+            observed.get("receipt_digest") == setup["receipt_digest"]
+            and digest(observed["result"]) == setup["result_digest"],
+            "Scenario verification lacks its authenticated final project setup receipt.",
+        )
+        verify_operation_manifest(worker, manifest, status=observed)
     for check, original in zip(validation["checks"], session["operations"]):
         receipt = check["receipt"]
         manifest = original["manifest"]

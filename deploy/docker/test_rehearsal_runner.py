@@ -1,8 +1,79 @@
+from functools import partial
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from viberr_runner.maintenance import MINIMUM_FREE_BYTES
+
 from .trial_builds import rehearsal_runner
+
+
+class RehearsalClaimTests(TestCase):
+    def test_rehearsal_reports_current_worker_recipe_before_shared_selection(self):
+        recipe = "a" * 64
+        disk_usage = Mock(return_value=SimpleNamespace(free=MINIMUM_FREE_BYTES))
+        queue = Mock()
+        queue.identity.return_value = {"schema_version": 1, "runner": {"id": 1}}
+        queue.configuration.return_value = {
+            "schema_version": 5,
+            "revision": "b" * 64,
+            "global": {},
+            "profiles": [],
+        }
+        queue.active.return_value = {"run": None}
+        queue.request.side_effect = [
+            {},
+            {"schema_version": 1, "workspaces": [], "logs": []},
+            {"received": True},
+        ]
+
+        def select(*_args):
+            method, path, report = queue.request.call_args.args
+            self.assertEqual((method, path), ("POST", "/api/v1/runner/health/"))
+            self.assertEqual(report["worker_qualification"], "qualified")
+            self.assertEqual(report["project_setup_recipe_digest"], recipe)
+            self.assertGreater(report["worker_qualification_checked_at"], 0)
+            self.assertEqual(report["free_bytes"], MINIMUM_FREE_BYTES)
+            self.assertEqual(report["blocking_reason"], "")
+            return "empty"
+
+        with TemporaryDirectory() as temporary:
+            rehearsal = SimpleNamespace(
+                journal_directory=Path(temporary) / "controller",
+                generation=0,
+                claims={},
+                faults=rehearsal_runner.Interruptions(),
+                usage=None,
+                stage=(None, None, ""),
+                create_lifecycle=Mock(),
+                worker_health=rehearsal_runner.WorkerHealth(),
+            )
+            with (
+                patch.dict(
+                    os.environ, {"VIBERR_EXECUTOR_URL": rehearsal_runner.WORKER}
+                ),
+                patch.object(rehearsal_runner, "QueueClient", return_value=queue),
+                patch.object(
+                    rehearsal_runner,
+                    "Maintenance",
+                    partial(rehearsal_runner.Maintenance, disk_usage=disk_usage),
+                ),
+                patch.object(
+                    rehearsal.worker_health,
+                    "qualification",
+                    return_value=("qualified", "", recipe),
+                ),
+                patch.object(
+                    rehearsal_runner.Controller,
+                    "select_shared_task",
+                    side_effect=select,
+                ),
+            ):
+                self.assertEqual(rehearsal_runner.Rehearsal.cycle(rehearsal), "empty")
+            disk_usage.assert_called_once_with(rehearsal.journal_directory)
 
 
 class RehearsalWatchdogTests(TestCase):

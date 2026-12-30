@@ -18,7 +18,6 @@ from .client import Client, ExecutorUnavailable
 from .compact_profiles import REQUIRED_BOUNDARY_CHECKS, RUNTIME, profiles
 from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .contracts import Conflict, PhaseEvidenceRejected, Rejected, canonical, digest
-from .native_render_task import _png
 from .private_review_qualification import (
     analysis_fixture_source,
     probe_source,
@@ -35,7 +34,7 @@ from .private_review_task import (
 from .runtime import durable
 from .slot_http import SlotServer
 from .slots import SlotRuntime
-from .test_automatic_evidence import NATIVE_CHECK, raw_plan
+from .test_automatic_evidence import NATIVE_CHECK, native_png, raw_plan
 from .validation_profile import STDLIB_PROFILE_ID, ValidationProfile
 from .worker import NATIVE_APP_UID, NATIVE_RENDER_UID
 from .worker_resources import MIB
@@ -317,8 +316,10 @@ class CompactWorkerTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.runtime.browser_result(self.manifest["operation_id"])
 
-    def visual_review_manifest(self, references, *, bound=None, role="reviewer-ux"):
-        profile = self.runtime.profiles["factory-" + role]
+    def visual_review_manifest(
+        self, references, *, bound=None, role="reviewer-ux", prefix="factory-"
+    ):
+        profile = self.runtime.profiles[prefix + role]
         context = canonical({"factory_role": role, **references})
         self.runtime.upload("context", context, digest(context))
         manifest = {
@@ -331,6 +332,25 @@ class CompactWorkerTests(unittest.TestCase):
         if bound is not None:
             manifest["visual_inputs_digest"] = digest(canonical(bound))
         return manifest, profile
+
+    def test_automatic_browser_evidence_requires_manifest_binding(self):
+        browser = {
+            "browser_capture": {
+                "operation_id": str(uuid4()),
+                "archive_digest": "a" * 64,
+            }
+        }
+        for role in ("reviewer-ux", "reviewer-ui"):
+            with self.subTest(role=role):
+                manifest, _ = self.visual_review_manifest(
+                    browser, role=role, prefix="automatic-"
+                )
+                with self.assertRaisesRegex(Rejected, "differ from the authorized"):
+                    self.runtime.prepare(manifest)
+                manifest, _ = self.visual_review_manifest(
+                    browser, bound=browser, role=role, prefix="automatic-"
+                )
+                self.runtime.prepare(manifest)
 
     def test_visual_provenance_rejects_missing_different_and_unauthorized_references(
         self,
@@ -465,7 +485,7 @@ class CompactWorkerTests(unittest.TestCase):
         operation = self.manifest["operation_id"]
         self.runtime.prepare(self.manifest)
         record = self.runtime.record(operation)
-        content = _png(bytes.fromhex("22446600") * (640 * 480))
+        content = native_png()
         evidence = {
             **NATIVE_CHECK["evidence"][0],
             "bytes": len(content),
@@ -615,6 +635,39 @@ class CompactWorkerTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(Rejected, "role"):
             self.runtime.prepare(altered)
+
+    def test_automatic_model_requires_the_selected_provider_isolation_proof(self):
+        profile = self.runtime.profiles["automatic-intake"]
+        context = canonical({"adapter": "claude", "factory_role": "intake"})
+        self.runtime.upload("context", context, digest(context))
+        manifest = {
+            **self.manifest,
+            "profile_id": profile.profile_id,
+            "profile_digest": profile.digest,
+            "context_digest": digest(context),
+        }
+        self.runtime.prepare(manifest)
+        roles = {
+            "intake": {
+                "qualification": {
+                    "checks": {
+                        "project_model_filesystem_v1": True,
+                        "project_model_codex_v1": True,
+                    }
+                }
+            }
+        }
+        with patch(
+            "viberr_executor.compact_role_qualification.qualified_roles",
+            return_value=roles,
+        ):
+            with self.assertRaisesRegex(
+                Rejected, "data-only Automatic model isolation"
+            ):
+                self.runtime.start(manifest["operation_id"])
+        self.assertEqual(
+            self.runtime.status(manifest["operation_id"])["state"], "not-started"
+        )
 
     def factory_manifest(self, context):
         profile = self.runtime.profiles["factory-intake"]

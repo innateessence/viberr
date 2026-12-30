@@ -8,6 +8,7 @@ from uuid import uuid4
 from viberr_runner.delivery import DeliveryError
 from viberr_runner.factory_delivery import (
     factory_delivery_barrier,
+    require_private_project_preview,
     require_review_chain,
 )
 from viberr_runner.native_delivery import NativeDelivery
@@ -145,6 +146,54 @@ class FactoryDeliveryTests(unittest.TestCase):
     def test_nonfactory_pr_delivery_does_not_require_factory_artifacts(self):
         host = SimpleNamespace(policy=ExecutionPolicy(), snapshot={})
         self.assertIsNone(factory_delivery_barrier(host))
+
+    def test_private_project_preview_requires_an_explicit_opt_out_and_clean_routing(
+        self,
+    ):
+        from viberr_runner.factory_routing import default_configuration
+
+        snapshot = {
+            "project_setup_version": 1,
+            "fix_intent": "private",
+            "require_independent_review": False,
+            "effective": {"factory": default_configuration()},
+        }
+        intake = {"verdict": "accept", "risk": "low", "surfaces": []}
+        workspace = {
+            "factory_paths": ["docs/behavior.md"],
+            "factory_visual_paths": {},
+            "factory_platforms": {},
+        }
+        require_private_project_preview(snapshot, intake, workspace)
+        for changes in (
+            {"require_independent_review": True},
+            {"require_independent_review": None},
+            {"fix_intent": "publish"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(DeliveryError):
+                require_private_project_preview(
+                    {**snapshot, **changes}, intake, workspace
+                )
+        for changes in (
+            {"factory_visual_paths": {"web": ["docs/behavior.md"]}},
+            {"factory_visual_paths": {"unknown": ["docs/behavior.md"]}},
+            {"factory_platforms": {"android": ["docs/behavior.md"]}},
+            {"factory_paths": [".github/workflows/ci.yml"]},
+            {"factory_paths": ["docs/auth.txt"]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(DeliveryError):
+                require_private_project_preview(
+                    snapshot, intake, {**workspace, **changes}
+                )
+        with self.assertRaisesRegex(DeliveryError, "security review"):
+            require_private_project_preview(
+                snapshot, {**intake, "surfaces": ["security"]}, workspace
+            )
+        snapshot["effective"]["factory"]["path_rules"] = [
+            {"pattern": "docs/*", "surfaces": ["security"]}
+        ]
+        with self.assertRaisesRegex(DeliveryError, "security review"):
+            require_private_project_preview(snapshot, intake, workspace)
 
     def test_lost_finish_response_reads_completed_receipt_without_reauthorizing_publication(
         self,

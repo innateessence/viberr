@@ -28,7 +28,7 @@ from .services import (
     owned_run,
 )
 from .settings_models import RunnerSettings
-from viberr_runner.native_contract import ARTIFACT_KINDS, digest
+from viberr_runner.native_contract import ARTIFACT_KINDS, digest, identifier
 from viberr_runner.private_fix import KIND as PRIVATE_FIX
 from viberr_runner.private_fix import OUTCOME as PRIVATE_FIX_OUTCOME
 from work_queue.services import normalized_issue_revision
@@ -213,11 +213,59 @@ def connection_receipts(runner, run_ids):
     }
 
 
+def active_project_document_dependencies():
+    # Follow-up authorization re-reads both publication sources and the first setup run.
+    active = Run.objects.filter(state=Run.State.ACTIVE, active_slot=1).values_list(
+        "configuration_snapshot__project_setup_baseline_run_id",
+        "configuration_snapshot__project_setup_baseline__setup__manifest__run_id",
+        "configuration_snapshot__project_setup_publication_run_id",
+        "configuration_snapshot__followup__run_id",
+    )
+    dependencies = set()
+    for owner, manifest_owner, publication, previous in active:
+        for value in (
+            owner,
+            manifest_owner,
+            publication,
+            previous if publication else None,
+        ):
+            if value is not None:
+                try:
+                    dependencies.add(identifier(value))
+                except ValueError:
+                    continue
+    return dependencies
+
+
+@transaction.atomic
+def project_baseline_receipts(runner, run_ids):
+    lock_controller(runner)
+    runs = (
+        eligible_runs(runner)
+        .filter(
+            pk__in=run_ids,
+            configuration_snapshot__project_setup_version=1,
+            retention__documents_removed_at__isnull=False,
+        )
+        .exclude(
+            models.Q(pk__in=active_project_document_dependencies())
+            | models.Q(finish_digest="")
+        )
+    )
+    return {
+        str(run_id): finish_digest
+        for run_id, finish_digest in runs.values_list("pk", "finish_digest")
+    }
+
+
 def purge_candidates(runner, now=None):
     now = now or timezone.now()
     runs = candidates(runner, legacy_profile(runner), now, "document_days", "log_days")
     return runs.filter(
-        due("document_days", "documents_removed_at")
+        (
+            due("document_days", "documents_removed_at")
+            & ~models.Q(pk__in=active_project_document_dependencies())
+        )
         | due("log_days", "logs_removed_at")
         | models.Q(
             retention__documents_removed_at__isnull=False,
@@ -321,7 +369,11 @@ def purge_run(run_id, now=None):
     ):
         raise RunConflict("This run has no resolved retention policy.")
     age = (now - run.finished_at).days
-    if document_days and 0 < document_days <= age:
+    if (
+        document_days
+        and 0 < document_days <= age
+        and str(run_id) not in active_project_document_dependencies()
+    ):
         if retention.documents_removed_at is None:
             plans = PlanVersion.objects.filter(run=run)
             contexts = ContextSnapshot.objects.filter(run=run)

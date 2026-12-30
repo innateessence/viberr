@@ -1,4 +1,0 @@
-<resources>
-    <string name="app_name">Frame Budget</string>
-    <string name="frame_budget">Frames remaining: %1$d</string>
-</resources>

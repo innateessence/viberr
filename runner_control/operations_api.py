@@ -6,6 +6,7 @@ from viberr_runner.connection_retention import (
     CONNECTION_COUNTS,
     CONNECTION_REASONS,
 )
+from viberr_runner.maintenance import PROJECT_BASELINE_BATCH
 
 from viberr_app.api import read_body, string_field
 
@@ -15,6 +16,7 @@ from .retention import (
     acknowledge,
     connection_receipts,
     plan,
+    project_baseline_receipts,
     purge_candidates,
     purge_run,
     workspace_removed,
@@ -25,11 +27,36 @@ from .plan_presentation import present_configuration_payload
 
 @runner_api_view("GET", "POST")
 def retention(request):
+    run_ids = None
     if request.method == "POST":
-        read_body(request, [])
+        data = read_body(request, ["project_baseline_run_ids"])
+        if "project_baseline_run_ids" in data:
+            run_ids = data["project_baseline_run_ids"]
+            if not isinstance(run_ids, list) or len(run_ids) > PROJECT_BASELINE_BATCH:
+                raise ValidationError(
+                    {"project_baseline_run_ids": "Send up to 100 run identities."}
+                )
+            try:
+                run_ids = [identifier(run_id) for run_id in run_ids]
+            except ValueError:
+                raise ValidationError(
+                    {"project_baseline_run_ids": "Send canonical run identities."}
+                ) from None
         for run in purge_candidates(request.runner_identity):
             run_response(lambda run=run: purge_run(run.pk))
-    return JsonResponse(plan(request.runner_identity))
+    response = plan(request.runner_identity)
+    if run_ids is not None:
+        return run_response(
+            lambda: JsonResponse(
+                {
+                    **response,
+                    "project_baseline_receipts": project_baseline_receipts(
+                        request.runner_identity, run_ids
+                    ),
+                }
+            )
+        )
+    return JsonResponse(response)
 
 
 @runner_api_view("POST")
@@ -80,6 +107,7 @@ def _removed(runner, run_id, status, resource):
 
 @runner_api_view("POST")
 def health(request):
+    from .automatic_recovery import PROJECT_SETUP_RECIPE
     from .models import RunnerHealth
     from viberr_runner.worker_health import (
         WORKER_QUALIFICATION,
@@ -97,6 +125,7 @@ def health(request):
             "worker_qualification",
             "worker_qualification_checked_at",
             "automatic_environment",
+            PROJECT_SETUP_RECIPE,
         ],
     )
     for key in (*counters, *(key for key in CONNECTION_COUNTS if key in data)):
@@ -116,15 +145,14 @@ def health(request):
             raise ValidationError(
                 {"worker_qualification_checked_at": "Send a Unix timestamp."}
             )
-    if "automatic_environment" in data and (
-        data.get("worker_qualification") != "qualified"
-        or not valid_automatic_environment(data["automatic_environment"])
-    ):
-        raise ValidationError(
-            {
-                "automatic_environment": "Send a digest for a qualified Automatic environment."
-            }
-        )
+    for field in ("automatic_environment", PROJECT_SETUP_RECIPE):
+        if field in data and (
+            data.get("worker_qualification") != "qualified"
+            or not valid_automatic_environment(data[field])
+        ):
+            raise ValidationError(
+                {field: "Send a digest for a qualified Automatic environment."}
+            )
     from .configuration import shared_configuration
 
     secrets = [

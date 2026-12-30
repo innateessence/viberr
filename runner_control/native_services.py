@@ -19,6 +19,7 @@ from viberr_runner.platform_verification import PLATFORM_VERIFICATION_VERSION
 from viberr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import (
+    automatic_attempt,
     check_competing_work,
     issue_work_wait_reason,
     native_delivery_exists,
@@ -27,6 +28,13 @@ from work_queue.services import (
     source_wait_reason,
 )
 
+from .automatic_recovery import (
+    LEGACY_AUTOMATIC_HOLD,
+    PROJECT_SETUP_RECIPE,
+    PROJECT_SETUP_UNQUALIFIED,
+    current_worker_health,
+    project_setup_claim,
+)
 from .configuration import (
     authorize_project_access,
     configuration_for_run,
@@ -36,6 +44,11 @@ from .configuration import (
 )
 from .factory_native import intake_only
 from .models import Run
+from .project_setup_authority import (
+    bind_project_verification,
+    project_builder_result,
+    validate_project_dispatch,
+)
 from .services import (
     RunConflict,
     is_analysis_run,
@@ -84,6 +97,16 @@ def known_delivery_url(run):
 
 
 def complete_retry(run):
+    if automatic_attempt(run.configuration_snapshot):
+        run.wait_reason = (
+            "Automatic retry requires the original verified setup and a qualified capability change."
+            if project_setup_claim(run.configuration_snapshot)
+            else LEGACY_AUTOMATIC_HOLD
+        )
+        run.item.error_summary = run.wait_reason
+        run.item.save(update_fields=["error_summary"])
+        run.save(update_fields=["wait_reason", "updated_at"])
+        return
     if prior_delivery(run.item):
         run.wait_reason = "Prior native delivery requires reconciliation before retry."
         run.item.error_summary = run.wait_reason
@@ -299,6 +322,17 @@ def authorize(run, document=None):
     if is_triage_run(run):
         raise RunConflict("Private triage cannot start coding or publication.")
     policy = native_policy(run)
+    snapshot = run.configuration_snapshot
+    if automatic_attempt(snapshot):
+        if not project_setup_claim(snapshot):
+            raise RunConflict(LEGACY_AUTOMATIC_HOLD)
+        # Workers are sampled between claims. An active run binds each dispatch to its qualified worker.
+        health = current_worker_health(run.runner)
+        if health is not None and (
+            health.get("worker_qualification") != "qualified"
+            or health.get(PROJECT_SETUP_RECIPE) != snapshot[PROJECT_SETUP_RECIPE]
+        ):
+            raise RunConflict(PROJECT_SETUP_UNQUALIFIED)
     document = document or configuration_for_run(run)
     if run.configuration_snapshot.get("runner_configuration_id", 1) != document.get(
         "runner_configuration_id", 1
@@ -310,6 +344,15 @@ def authorize(run, document=None):
     project = authorize_project_access(run, document, "native")
     authorize_replay(run, document, project)
     private = run.configuration_snapshot.get("fix_intent") == "private"
+    if (
+        private
+        and project_setup_claim(snapshot)
+        and not factory_enabled(snapshot)
+        and project.get("require_independent_review") is not False
+    ):
+        raise RunConflict(
+            "The project now requires independent review for private fixes."
+        )
     errors = private_fix_errors(project) if private else project["errors"]
     if errors:
         raise RunConflict("Native project configuration is unavailable.")
@@ -489,6 +532,13 @@ def context(run, context_id, context_digest):
     entry = run.contexts.filter(pk=context_id, digest=context_digest).first()
     if entry is None:
         raise RunConflict("Native context is not an owned immutable version.")
+    if (
+        project_setup_claim(run.configuration_snapshot)
+        and contract.digest(entry.document) != entry.digest
+    ):
+        raise RunConflict(
+            "Automatic context differs from its immutable qualified binding."
+        )
     contract.validate_context(entry.document)
     validate_claimed_fork(run, entry.document["repository"].get("fork"))
     return entry
@@ -597,6 +647,12 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
     policy = native_policy(run)
     if document["validation_profile"]["profile_id"] != policy.validation_profile:
         raise RunConflict("Native context selected a different validation recipe.")
+    if project_setup_claim(run.configuration_snapshot) and (
+        document["validation_profile"]["version"] != 2
+        or document["validation_profile"]["profile_digest"]
+        != run.configuration_snapshot[PROJECT_SETUP_RECIPE]
+    ):
+        raise RunConflict("Automatic context differs from its claimed worker recipe.")
     full_factory = factory_enabled(run.configuration_snapshot)
     required_intake = intake_only(run)
     if full_factory or required_intake:
@@ -615,7 +671,10 @@ def validate_context_binding(run, value, base_commit, resolved_base_branch):
             raise RunConflict("A dispatched issue intake context is immutable.")
         require_termination(run)
         previous = latest_context(run)
-        for key in ("source", "policy_digest", "account", "validation_profile"):
+        immutable = ["source", "policy_digest", "account", "validation_profile"]
+        if project_setup_claim(run.configuration_snapshot):
+            immutable.extend(("runtime_binding_digest", "factory"))
+        for key in immutable:
             if previous.document[key] != document[key]:
                 raise RunConflict(
                     "An active native attempt cannot rewrite frozen instructions/policy."
@@ -871,6 +930,10 @@ def passing_workspace_validation(run, ctx, workspace_id, workspace):
         contract.validate_intent(intent)
         contract.validate_native_artifact("native_validation", passed.payload)
         validate_validation_binding(run, passed.payload)
+        if project_setup_claim(run.configuration_snapshot):
+            project_builder_result(
+                run, intent, operation_id=passed.payload["intent_id"]
+            )
     return passed.payload
 
 
@@ -921,6 +984,13 @@ def authorize_pending_repository_grant(run, claim_token):
     require_publication_intent(run)
     followup = run.configuration_snapshot.get("followup")
     factory = factory_enabled(run.configuration_snapshot)
+    if automatic_attempt(run.configuration_snapshot):
+        if not project_setup_claim(run.configuration_snapshot):
+            raise RunConflict(LEGACY_AUTOMATIC_HOLD)
+        if not factory:
+            raise RunConflict(
+                "Automatic publication requires configured independent factory review."
+            )
     intents = list(run.evidence.filter(kind="native_intent", payload__kind="delivery"))
     if not intents and not (followup or factory):
         return
@@ -982,13 +1052,27 @@ def validation_profile_binding(run, value, workspace, ctx):
             "Validation image does not bind the committed candidate requirements."
         )
     proof = value.get("provenance")
+    project_setup = project_setup_claim(run.configuration_snapshot)
+    if not project_setup and any(
+        key in value for key in ("project_setup", "project_verification")
+    ):
+        raise RunConflict("Project verification requires a versioned Automatic claim.")
     if parent.is_automatic:
         if selected.digest != parent.digest or proof is not None:
             raise RunConflict(
                 "Automatic validation must use the frozen worker profiles."
             )
-        validate_automatic_binding(run, value, workspace, ctx)
+        if project_setup:
+            if parent.digest != run.configuration_snapshot[PROJECT_SETUP_RECIPE]:
+                raise RunConflict(
+                    "Project verification differs from the claimed worker recipe."
+                )
+            bind_project_verification(run, value, workspace, ctx)
+        else:
+            validate_automatic_binding(run, value, workspace, ctx)
         return None
+    if project_setup:
+        raise RunConflict("Automatic project setup cannot use fixed recipe validation.")
     try:
         require_workspace_platform_verification(workspace, None)
     except ValueError as exc:
@@ -1087,49 +1171,6 @@ def validate_automatic_binding(run, value, workspace, ctx):
                 )
 
 
-def validate_automatic_dispatch(run, value):
-    data = value["data"]
-    purpose = data.get("purpose")
-    latest = run.evidence.filter(kind="native_workspace").last()
-    if latest is None or str(latest.operation_id) != data["workspace_id"]:
-        raise RunConflict("Automatic validation must inspect the current candidate.")
-    prior = run.evidence.filter(
-        kind="native_intent",
-        payload__kind="validation",
-        payload__data__workspace_id=data["workspace_id"],
-    ).last()
-    if run.configuration_snapshot.get("followup"):
-        if purpose != "independent" or prior is not None:
-            raise RunConflict("Follow-up permits one independent validation.")
-        return
-    if purpose == "builder":
-        if prior is not None:
-            raise RunConflict("Reconcile the registered Automatic builder checks.")
-        return
-    if purpose != "independent" or prior is None:
-        raise RunConflict(
-            "Independent Automatic validation requires passing builder checks."
-        )
-    previous = prior.payload
-    result = run.evidence.filter(
-        kind="native_validation", payload__intent_id=str(prior.operation_id)
-    ).last()
-    if (
-        result is None
-        or result.payload["state"] != "passed"
-        or result.payload.get("purpose") != "builder"
-        or previous["data"].get("purpose") != "builder"
-        or previous["attempt"] != value["attempt"]
-        or any(previous[key] != value[key] for key in ("context_id", "context_digest"))
-        or any(
-            previous["data"][key] != data[key] for key in ("automatic", "source_digest")
-        )
-    ):
-        raise RunConflict(
-            "Independent Automatic validation requires the same passing builder checkpoint."
-        )
-
-
 def validate_intent_binding(run, value, operation_id=None):
     from .factory_delivery import validate_delivery_policy
     from .retained_selection import is_replay
@@ -1158,6 +1199,11 @@ def validate_intent_binding(run, value, operation_id=None):
     ) > repair_limit(run.configuration_snapshot, policy.repair_limit):
         raise RunConflict("Native dispatch exceeds its frozen policy/repair limit.")
     kind, data = value["kind"], value["data"]
+    project_setup = project_setup_claim(run.configuration_snapshot)
+    if project_setup and kind == "dependency":
+        raise RunConflict(
+            "Automatic project setup cannot dispatch a fixed dependency recipe."
+        )
     if is_replay(run) and value["attempt"] != 0:
         raise RunConflict(
             "Retained fix publication permits only the original candidate."
@@ -1196,9 +1242,39 @@ def validate_intent_binding(run, value, operation_id=None):
             "run_id"
         ] != str(run.pk):
             raise RunConflict("Native session belongs to another run/account.")
+        expected_profile = policy.runtime_profile
+        if project_setup:
+            from viberr_runner.native_conformance import validate_role_binding
+
+            from .factory_native import context_binding
+
+            context_binding(run, ctx.document)
+            entry = ctx.document["factory"]["profiles"]["build"]
+            validate_role_binding(
+                entry,
+                "build",
+                runtime_binding_digest=ctx.document["runtime_binding_digest"],
+                execution_identity=session.execution_identity,
+            )
+            expected_profile = entry["profile_id"]
+            if (
+                expected_profile != "automatic-build"
+                or session.manifest["profile_digest"] != entry["profile_digest"]
+                or session.image_digest != entry["qualification"]["image_digest"]
+                or any(
+                    entry["qualification"]["checks"].get(key) is not True
+                    for key in (
+                        "project_model_filesystem_v1",
+                        f"project_model_{session.adapter}_v1",
+                    )
+                )
+            ):
+                raise RunConflict(
+                    "Automatic build requires the frozen isolated builder role."
+                )
         if (
             session.runtime_binding_digest != ctx.document["runtime_binding_digest"]
-            or session.manifest["profile_id"] != policy.runtime_profile
+            or session.manifest["profile_id"] != expected_profile
         ):
             raise RunConflict(
                 "Native session differs from its qualified runtime/profile."
@@ -1292,11 +1368,8 @@ def validate_intent_binding(run, value, operation_id=None):
                 )
             ready_build = validation_profile_binding(run, data, workspace, ctx)
             profile = contract.profile_from_reference(data["profile"])
-            if profile.is_automatic:
-                from viberr_runner.native_automatic import authorize_automatic_profiles
-
-                authorize_automatic_profiles(policy, profile.executor_profiles())
-                validate_automatic_dispatch(run, value)
+            if project_setup:
+                validate_project_dispatch(run, value, ctx)
             for operation, fixed in zip(
                 data["operations"], profile.executor_profiles()
             ):
@@ -1429,20 +1502,22 @@ def validate_workspace_binding(run, value):
         run.configuration_snapshot["effective"].get("factory", {}).get("enabled")
         is True
     )
-    if factory_enabled and "factory_paths" not in value:
+    project_setup = project_setup_claim(run.configuration_snapshot)
+    if (factory_enabled or project_setup) and "factory_paths" not in value:
         raise RunConflict(
             "Factory candidate import requires its trusted changed-path inventory."
         )
     if (
-        factory_enabled
+        project_setup
+        or factory_enabled
         and run.configuration_snapshot.get("factory_review_evidence_version") == 2
-        and "factory_visual_paths" not in value
-    ):
+    ) and "factory_visual_paths" not in value:
         raise RunConflict(
             "Factory candidate import requires its inspected visual path inventory."
         )
     platform_verification = (
-        factory_enabled
+        project_setup
+        or factory_enabled
         and run.configuration_snapshot.get("factory_platform_verification_version")
         == PLATFORM_VERIFICATION_VERSION
     )
@@ -1496,18 +1571,9 @@ def validate_workspace_binding(run, value):
     profile = contract.profile_from_reference(ctx.document["validation_profile"])
     missing_inputs = value.get("missing_automatic_inputs")
     if missing_inputs:
-        from viberr_runner.automatic import verification_inputs
-        from .factory_native import automatic_baseline
-
-        if (
-            not profile.is_automatic
-            or run.configuration_snapshot.get("followup")
-            or not set(missing_inputs)
-            <= verification_inputs(automatic_baseline(run, ctx))
-        ):
-            raise RunConflict(
-                "Missing inputs are outside the accepted Automatic verification files."
-            )
+        raise RunConflict(
+            "Missing-input observations require the matching original Automatic worker image."
+        )
     if (
         profile.is_automatic or factory_enabled and "review_plan" in value
     ) and run.evidence.filter(
@@ -1547,6 +1613,7 @@ def validate_validation_binding(run, value):
         "profile",
         "provenance",
         "automatic",
+        "project_setup",
         "purpose",
     ):
         if value.get(key) != data.get(key):
@@ -1573,6 +1640,20 @@ def validate_validation_binding(run, value):
             and receipt["source_digest"] != data["source_digest"]
         ):
             raise RunConflict("Validation result does not bind the inspected source.")
+        if project_setup_claim(run.configuration_snapshot) and (
+            receipt["execution_identity"] != data["project_setup"]["execution_identity"]
+            or (
+                value["state"] == "passed"
+                and (
+                    not contract.receipt_passed(receipt)
+                    or receipt["started_at"]
+                    < data["project_setup_certificate"]["ended_at"]
+                )
+            )
+        ):
+            raise RunConflict(
+                "Project verification receipt differs from its qualified worker or did not pass."
+            )
 
 
 def validate_delivery_binding(run, value):

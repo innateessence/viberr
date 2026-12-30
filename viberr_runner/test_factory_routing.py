@@ -5,9 +5,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from viberr_runner.factory_routing import (
     FactoryRoutingError,
+    PLATFORM_TEST_PATHS,
     REVIEWERS,
     default_configuration,
     content_visual_kinds,
@@ -36,6 +38,27 @@ class FactoryRoutingTests(unittest.TestCase):
         self.configuration["enabled"] = True
         with self.assertRaises((NativeSessionError, ValueError)):
             require_factory_capabilities(self.configuration, {})
+
+    def test_project_setup_capability_checks_require_qualified_project_roles(self):
+        self.configuration["enabled"] = True
+        capabilities = {"project_roles": {}}
+        reviewers = ["reviewer-code", "reviewer-ui"]
+        routing = {"required_reviewers": reviewers, "visual_requirements": ["web"]}
+        with patch("viberr_runner.factory_routing.capability_checker") as checker:
+            require = checker.return_value
+            require_factory_capabilities(
+                self.configuration, capabilities, project_setup=True
+            )
+            require.assert_called_once_with(
+                capabilities,
+                ("intake", "specification", "build", "reviewer-code", "decision"),
+                project_setup=True,
+            )
+            require.reset_mock()
+            require_route_capabilities(routing, capabilities, project_setup=True)
+            require.assert_called_once_with(
+                capabilities, reviewers, browser=True, project_setup=True
+            )
 
     def test_code_review_is_always_required(self):
         result = route(self.configuration, self.intake, ["work_queue/models.py"])
@@ -114,6 +137,28 @@ class FactoryRoutingTests(unittest.TestCase):
             result["required_reviewers"], ["reviewer-code", "reviewer-security"]
         )
         self.assertEqual(result["visual_requirements"], [])
+
+    def test_fixed_workflow_preserves_existing_configuration_security_review(self):
+        self.configuration["known_paths"] = ["*"]
+        for path in (
+            "inputs/deno.jsonc",
+            "inputs/resolved.lock.yaml",
+            "constraints/release list.txt",
+            "tools/gradlew",
+        ):
+            with self.subTest(path=path):
+                result = route(self.configuration, self.intake, [path])
+                self.assertEqual(
+                    result["required_reviewers"], ["reviewer-code", "reviewer-security"]
+                )
+
+    def test_fixed_workflow_preserves_holds_for_unmatched_paths(self):
+        for path in ("undocumented-command", "lib/unknown.jar"):
+            with self.subTest(path=path):
+                result = route(self.configuration, self.intake, [path])
+                self.assertEqual(result["risk"], "high")
+                self.assertEqual(result["required_reviewers"], sorted(REVIEWERS))
+                self.assertEqual(result["visual_requirements"], ["unknown"])
 
     def test_native_code_intake_and_renamed_web_path_are_additive(self):
         paths = [
@@ -268,6 +313,123 @@ class FactoryRoutingTests(unittest.TestCase):
                 result = route(self.configuration, intake, [path])
                 self.assertEqual(result["visual_requirements"], ["unknown"])
                 self.assertEqual(set(result["required_reviewers"]), set(REVIEWERS))
+
+    def test_project_setup_requires_full_review_for_inspected_nonvisual_text(self):
+        for path in ("src/operation.py", "src/operation.weft", "command"):
+            with self.subTest(path=path):
+                inspected = content_visual_kinds(
+                    [path], {}, {path: (0o644, b"ordinary text\n")}, project_setup=True
+                )
+                routing = route(
+                    self.configuration,
+                    self.intake,
+                    [path],
+                    visual_paths=inspected,
+                    project_setup=True,
+                )
+                self.assertEqual(routing["risk"], "high")
+                self.assertEqual(routing["required_reviewers"], sorted(REVIEWERS))
+                self.assertEqual(routing["visual_requirements"], [])
+                self.assertTrue(routing["confirm_no_visual_impact"])
+
+    def test_project_setup_visual_path_requirements_survive_suffix_changes(self):
+        paths = (
+            ("client/components/Panel.js", "web"),
+            ("client/components/Panel", "web"),
+            ("client/pages/test/panel.weft", "web"),
+            ("client/views/panel.weft.generated", "web"),
+            ("device/LoginActivity.kt", "native"),
+            ("device/LoginActivity", "native"),
+            ("device/custom.LoginActivity.weft.generated", "native"),
+            ("device/MainScreen.weft", "native"),
+        )
+        for path, required in paths:
+            with self.subTest(path=path):
+                inspected = content_visual_kinds(
+                    [path], {}, {path: (0o644, b"ordinary text")}, project_setup=True
+                )
+                routing = route(
+                    self.configuration,
+                    self.intake,
+                    [path],
+                    visual_paths=inspected,
+                    project_setup=True,
+                )
+                self.assertEqual(routing["visual_requirements"], [required])
+                self.assertNotIn("confirm_no_visual_impact", routing)
+
+    def test_project_setup_requires_authenticated_visual_inventory(self):
+        for inventory in (None, {PLATFORM_TEST_PATHS: ["command"]}):
+            with self.subTest(inventory=inventory):
+                with self.assertRaisesRegex(
+                    FactoryRoutingError, "visual path inventory"
+                ):
+                    route(
+                        self.configuration,
+                        self.intake,
+                        ["command"],
+                        visual_paths=inventory,
+                        project_setup=True,
+                    )
+
+    def test_project_setup_holds_when_any_changed_version_is_uninspectable(self):
+        self.configuration["known_paths"] = ["*"]
+        paths = ["a.txt", "b.py", "c"]
+        before = {"a.txt": (0o644, b"this includes\x1bcontrol data")}
+        after = {"a.txt": (0o644, b"text"), "b.py": (0o644, b"\xff")}
+        inspected = content_visual_kinds(paths, before, after, project_setup=True)
+        self.assertEqual(inspected, {"unknown": paths})
+        routing = route(
+            self.configuration,
+            self.intake,
+            paths,
+            visual_paths=inspected,
+            project_setup=True,
+        )
+        self.assertEqual(routing["visual_requirements"], ["unknown"])
+        self.assertNotIn("confirm_no_visual_impact", routing)
+
+    def test_project_setup_routes_removed_visual_content_even_under_an_unfamiliar_path(
+        self,
+    ):
+        path = "screens/test/retired surface"
+        before = {path: (0o644, b"window.document.createElement('canvas');")}
+        inspected = content_visual_kinds([path], before, {}, project_setup=True)
+        routing = route(
+            self.configuration,
+            self.intake,
+            [path],
+            visual_paths=inspected,
+            project_setup=True,
+        )
+        self.assertEqual(routing["visual_requirements"], ["web"])
+        self.assertNotIn("confirm_no_visual_impact", routing)
+
+    def test_project_setup_path_signal_cannot_resolve_generic_ui_intake(self):
+        path = "templates/base.html"
+        inspected = content_visual_kinds(
+            [path], {}, {path: (0o644, b"<main></main>")}, project_setup=True
+        )
+        routing = route(
+            self.configuration,
+            {"surfaces": ["ui"]},
+            [path],
+            visual_paths=inspected,
+            project_setup=True,
+        )
+        self.assertEqual(routing["visual_requirements"], ["unknown", "web"])
+
+    def test_project_setup_protected_paths_still_require_human_approval(self):
+        path = ".github/workflows/verify"
+        routing = route(
+            self.configuration,
+            self.intake,
+            [path],
+            visual_paths={},
+            project_setup=True,
+        )
+        self.assertIn("security", routing["surfaces"])
+        self.assertEqual(routing["protected_paths"], [path])
 
     def test_security_paths_override_low_risk_intake(self):
         result = route(self.configuration, self.intake, ["credentials/models.py"])

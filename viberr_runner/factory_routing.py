@@ -25,7 +25,6 @@ from .platform_verification import (
     zepp_entrypoints,
     zepp_visual_path,
 )
-from .automatic import BUILD_FILENAMES, dependency_path
 
 AGENT_ROLES = (
     "intake",
@@ -143,6 +142,46 @@ ANDROID_VISUAL = re.compile(
 SECURITY_COMPONENT = re.compile(
     r"(?:auth|credential|security|middleware|permission|oauth|secret)"
 )
+# Keep the version 2 path matches for fixed-workflow routing and readback.
+FIXED_BUILD_FILES = {
+    ".java-version",
+    "build.gradle",
+    "build.gradle.kts",
+    "cargo.toml",
+    "composer.json",
+    "deno.json",
+    "deno.jsonc",
+    "directory.packages.props",
+    "gemfile",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
+    "gradle-daemon-jvm.properties",
+    "gradle-wrapper.jar",
+    "gradle-wrapper.properties",
+    "gradle.properties",
+    "gradlew",
+    "gradlew.bat",
+    "libs.versions.toml",
+    "mix.exs",
+    "npm-shrinkwrap.json",
+    "package.json",
+    "package.resolved",
+    "pipfile",
+    "podfile",
+    "pom.xml",
+    "pyproject.toml",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "setup.cfg",
+    "setup.py",
+    "verification-metadata.xml",
+}
+FIXED_LOCK_NAME = re.compile(
+    r"(?:^|[._-])(?:lock|locks|lockfile|lockb)(?:\.(?:json|ya?ml|toml|xml|txt|hcl))?$"
+)
+NON_TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]")
 NATIVE_RESOURCE_DIRS = {
     "anim",
     "animator",
@@ -156,6 +195,14 @@ NATIVE_RESOURCE_DIRS = {
     "transition",
     "values",
 }
+NATIVE_VISUAL_NAMES = (
+    "screen",
+    "activity",
+    "fragment",
+    "view",
+    "viewcontroller",
+    "composable",
+)
 
 
 class FactoryRoutingError(ValueError):
@@ -334,7 +381,13 @@ def _platform_test_in_each_tree(path, platform, versions):
     return observed
 
 
-def content_visual_kinds(paths, before, after, *, platform_aware=True):
+def content_visual_kinds(
+    paths, before, after, *, platform_aware=True, project_setup=False
+):
+    if project_setup and not platform_aware:
+        raise FactoryRoutingError(
+            "Automatic requires platform-aware visual inspection."
+        )
     result = {}
     if platform_aware:
         old_projects, new_projects = platform_projects(before), platform_projects(after)
@@ -347,7 +400,10 @@ def content_visual_kinds(paths, before, after, *, platform_aware=True):
             before, old_projects[ZEPP_OS]
         ) | zepp_entrypoints(after, new_projects[ZEPP_OS])
     for path in paths:
-        if not inspectable_visual_path(path):
+        if not project_setup and not inspectable_visual_path(path):
+            continue
+        if project_setup and path not in before and path not in after:
+            result.setdefault("unknown", set()).add(path)
             continue
         name = PurePosixPath(path)
         lowered = PurePosixPath(path.lower())
@@ -357,17 +413,20 @@ def content_visual_kinds(paths, before, after, *, platform_aware=True):
         zepp_path = (
             platform_relative_path(name, projects[ZEPP_OS]) if platform_aware else None
         )
-        android_test = android_path is not None and _platform_test_in_each_tree(
-            name, ANDROID, versions
+        android_test = (
+            not project_setup
+            and android_path is not None
+            and _platform_test_in_each_tree(name, ANDROID, versions)
         )
         watch_surface = zepp_path is not None and any(
-            zepp_visual_path(name, relative, watch_entries)
+            zepp_visual_path(name, relative, watch_entries, project_setup=project_setup)
             for _, projects_in_tree in versions
             if (relative := platform_relative_path(name, projects_in_tree[ZEPP_OS]))
             is not None
         )
         zepp_test = (
-            zepp_path is not None
+            not project_setup
+            and zepp_path is not None
             and not watch_surface
             and _platform_test_in_each_tree(name, ZEPP_OS, versions)
         )
@@ -376,7 +435,7 @@ def content_visual_kinds(paths, before, after, *, platform_aware=True):
         if (android_test or zepp_test) and not (android or zepp):
             result.setdefault(PLATFORM_TEST_PATHS, set()).add(path)
         if android and (
-            path_requirements(path)[1]
+            path_requirements(path, project_setup=project_setup)[1]
             or "assets" in lowered.parts[:-1]
             or "res" in lowered.parts[:-1]
             and any(part.split("-", 1)[0] == "xml" for part in lowered.parts[:-1])
@@ -384,13 +443,19 @@ def content_visual_kinds(paths, before, after, *, platform_aware=True):
             result.setdefault(ANDROID, set()).add(path)
         if watch_surface:
             result.setdefault(ZEPP_OS, set()).add(path)
-        if lowered.name != ANDROID_MANIFEST and lowered.suffix not in CODE_SUFFIXES:
+        if (
+            not project_setup
+            and lowered.name != ANDROID_MANIFEST
+            and lowered.suffix not in CODE_SUFFIXES
+        ):
             continue
         sources = []
         for files in (before, after):
             try:
                 source = files[path][1].decode() if path in files else ""
-                if "\x00" in source:
+                if "\x00" in source or (
+                    project_setup and NON_TEXT_CONTROL.search(source)
+                ):
                     raise ValueError
             except ValueError:
                 result.setdefault("unknown", set()).add(path)
@@ -403,33 +468,39 @@ def content_visual_kinds(paths, before, after, *, platform_aware=True):
                 result.setdefault(ANDROID if platform_aware else "native", set()).add(
                     path
                 )
-            continue
+            if not project_setup:
+                continue
         android_marker = ANDROID_UI_USAGE if android_test else ANDROID_SOURCE
         zepp_marker = ZEPP_UI_USAGE if zepp_test else ZEPP_UI_SOURCE
+        android_code = platform_aware and (
+            project_setup or lowered.suffix in {".java", ".kt", ".kts"}
+        )
+        native_code = project_setup or not (android_code and android_path is not None)
+        script_code = project_setup or lowered.suffix in SCRIPT_SUFFIXES
         for source in sources:
-            android_code = platform_aware and lowered.suffix in {".java", ".kt", ".kts"}
-            if android_code and (
-                android_marker.search(source)
-                or android
-                and COMPOSE_SOURCE.search(source)
-            ):
+            compose = android and COMPOSE_SOURCE.search(source)
+            android_ui = project_setup and ANDROID_UI_USAGE.search(source)
+            android_surface = android_code and (
+                android_marker.search(source) or compose or android_ui
+            )
+            if android_surface:
                 result.setdefault(ANDROID, set()).add(path)
-            elif (
-                not (android_code and android_path is not None)
-                and NATIVE_SOURCE.search(source)
-            ) or (
-                lowered.suffix == ".py"
+            native_ui = native_code and NATIVE_SOURCE.search(source)
+            x11 = (
+                (project_setup or lowered.suffix == ".py")
                 and "libX11" in source
                 and X11_WINDOW.search(source)
-            ):
+            )
+            if (project_setup or not android_surface) and (native_ui or x11):
                 result.setdefault("native", set()).add(path)
+            zepp_ui = project_setup and zepp and ZEPP_UI_USAGE.search(source)
             if (
                 platform_aware
-                and lowered.suffix in SCRIPT_SUFFIXES
-                and zepp_marker.search(source)
+                and script_code
+                and (zepp_marker.search(source) or zepp_ui)
             ):
                 result.setdefault(ZEPP_OS, set()).add(path)
-            if lowered.suffix in SCRIPT_SUFFIXES and WEB_SCRIPT.search(source):
+            if script_code and WEB_SCRIPT.search(source):
                 result.setdefault("web", set()).add(path)
     return {kind: sorted(entries) for kind, entries in result.items()}
 
@@ -460,34 +531,38 @@ def add_platform_path_rules(inspected, paths, configuration):
                 inspected[platform] = sorted(matched.union(inspected.get(platform, ())))
 
 
-def path_requirements(path):
+def path_requirements(path, *, project_setup=False):
     parts = PurePosixPath(path.lower()).parts
     name = parts[-1]
     suffix = PurePosixPath(name).suffix
     stem = PurePosixPath(name).stem
-    build = (
-        dependency_path(path)
-        or name
-        in BUILD_FILENAMES
-        | {
-            "gradlew",
-            "gradlew.bat",
-            "gradle-wrapper.jar",
-            "gradle-wrapper.properties",
-            "libs.versions.toml",
-        }
+    build = not project_setup and (
+        name in FIXED_BUILD_FILES
         or suffix in {".gradle", ".sh"}
         or (suffix in SCRIPT_SUFFIXES and ".config." in name)
+        or FIXED_LOCK_NAME.search(name)
+        or (
+            name.endswith((".txt", ".in"))
+            and (
+                name.startswith(("requirements", "constraints"))
+                or any(part in {"requirements", "constraints"} for part in parts[:-1])
+            )
+        )
     )
-    script_test = suffix in SCRIPT_SUFFIXES and (
-        stem.endswith((".test", ".spec", "_test", "_spec"))
-        or any(part in {"test", "tests", "__tests__"} for part in parts[:-1])
+    script_test = (
+        not project_setup
+        and suffix in SCRIPT_SUFFIXES
+        and (
+            stem.endswith((".test", ".spec", "_test", "_spec"))
+            or any(part in {"test", "tests", "__tests__"} for part in parts[:-1])
+        )
     )
     web = (
-        suffix in SCRIPT_SUFFIXES
+        (project_setup or suffix in SCRIPT_SUFFIXES)
         and not script_test
         and any(part in {"components", "pages", "views"} for part in parts[:-1])
     )
+    native_names = name.split(".") if project_setup else [stem]
     native = (
         (
             "res" in parts[:-1]
@@ -497,21 +572,13 @@ def path_requirements(path):
         )
         or suffix in {".storyboard", ".xib"}
         or (
-            suffix in NATIVE_CODE_SUFFIXES
-            and stem.endswith(
-                (
-                    "screen",
-                    "activity",
-                    "fragment",
-                    "view",
-                    "viewcontroller",
-                    "composable",
-                )
-            )
+            (project_setup or suffix in NATIVE_CODE_SUFFIXES)
+            and any(part.endswith(NATIVE_VISUAL_NAMES) for part in native_names)
         )
     )
     security = (
-        build
+        project_setup
+        or build
         or name == ANDROID_MANIFEST
         or (
             suffix in CODE_SUFFIXES
@@ -530,27 +597,62 @@ def visual_requirements(routing):
     return value
 
 
+def private_preview_has_security_signals(configuration, intake, paths):
+    if "security" in intake.get("surfaces", []):
+        return True
+    settings = normalize_configuration(configuration)
+    security_patterns = [
+        rule["pattern"]
+        for rule in settings["path_rules"]
+        if "security" in rule["surfaces"]
+    ]
+    return any(
+        any(
+            SECURITY_COMPONENT.search(part)
+            for part in PurePosixPath(path.lower()).parts
+        )
+        or any(fnmatchcase(path, pattern) for pattern in security_patterns)
+        for path in paths
+    )
+
+
 def route(
-    configuration, intake, paths, *, previous=None, visual_paths=None, legacy=False
+    configuration,
+    intake,
+    paths,
+    *,
+    previous=None,
+    visual_paths=None,
+    legacy=False,
+    project_setup=False,
 ):
+    if project_setup and (legacy or visual_paths is None):
+        raise FactoryRoutingError(
+            "Automatic requires an inspected visual path inventory."
+        )
     settings = normalize_configuration(configuration, legacy=legacy)
     paths = changed_paths(paths)
     inspected = (
         {} if visual_paths is None else validate_visual_paths(visual_paths, paths)
     )
+    if project_setup and PLATFORM_TEST_PATHS in inspected:
+        raise FactoryRoutingError("Automatic requires a current visual path inventory.")
     if not isinstance(intake, dict):
         raise FactoryRoutingError("Record the accepted intake assessment.")
     surfaces = set(text_list(intake.get("surfaces", []), "intake surface", maximum=16))
     risk = intake.get("risk", "high")
-    if risk not in ("low", "medium", "high"):
+    if project_setup or risk not in ("low", "medium", "high"):
         risk = "high"
     unknown = bool(surfaces - (set(SURFACE_REVIEWERS) if legacy else SURFACES))
     visual = set(inspected) & VISUAL_KINDS
-    platform_tests = set(inspected.get(PLATFORM_TEST_PATHS, ()))
+    platform_tests = (
+        set() if project_setup else set(inspected.get(PLATFORM_TEST_PATHS, ()))
+    )
     for kind in visual:
         platform_tests.difference_update(inspected[kind])
     generic_ui = "ui" in surfaces
-    reviewers = {"reviewer-code"}
+    declared_visual = bool(surfaces & VISUAL_SURFACES.keys())
+    reviewers = set(REVIEWERS) if project_setup else {"reviewer-code"}
     if previous is not None:
         candidate_settings = {digest(settings)}
         if (
@@ -582,7 +684,9 @@ def route(
     protected = []
     for path in paths:
         web, native, security = (
-            (False, False, False) if legacy else path_requirements(path)
+            (False, False, False)
+            if legacy
+            else path_requirements(path, project_setup=project_setup)
         )
         if path in platform_tests:
             web = native = False
@@ -592,13 +696,13 @@ def route(
         security = security or (
             ZEPP_OS in platform_visual and PurePosixPath(path).name == ZEPP_MANIFEST
         )
-        native = (native and ANDROID not in platform_visual) or path in inspected.get(
-            "native", []
+        native = (native and (project_setup or ANDROID not in platform_visual)) or (
+            path in inspected.get("native", [])
         )
         matched = (
             web or native or security or bool(platform_visual) or path in platform_tests
         )
-        if web and not platform_visual:
+        if web and (project_setup or not platform_visual):
             visual.add("web")
         if native:
             visual.add("native")
@@ -607,12 +711,13 @@ def route(
         for rule in settings["path_rules"]:
             if fnmatchcase(path, rule["pattern"]):
                 matches = set(rule["surfaces"])
-                if "ui" in matches and not platform_visual:
+                if "ui" in matches and (project_setup or not platform_visual):
                     visual.add("web")
                 surfaces.update(matches)
                 matched = matched or bool(matches)
         if (
-            not matched
+            not project_setup
+            and not matched
             and not (not legacy and PurePosixPath(path.lower()).suffix in CODE_SUFFIXES)
             and not any(
                 fnmatchcase(path, pattern) for pattern in settings["known_paths"]
@@ -626,7 +731,9 @@ def route(
     for surface, kind in VISUAL_SURFACES.items():
         if surface in surfaces:
             visual.add(kind)
-    if generic_ui and not visual:
+    if generic_ui and project_setup and not declared_visual:
+        visual.add("unknown")
+    elif generic_ui and not visual:
         visual.add("web" if legacy else "unknown")
     if unknown or "unknown" in visual:
         reviewers.update(settings["unknown_path_reviewers"])
@@ -653,13 +760,18 @@ def route(
                         "unknown_path_reviewers",
                     )
                 },
-                **({} if legacy else {"classification_version": 2}),
+                **(
+                    {}
+                    if legacy
+                    else {"classification_version": 3 if project_setup else 2}
+                ),
             }
         ),
         "paths_digest": digest(paths),
         "settings_digest": digest(settings),
         "protected_paths": protected,
         **({} if legacy else {"visual_requirements": sorted(visual)}),
+        **({"confirm_no_visual_impact": True} if project_setup and not visual else {}),
     }
 
 
@@ -675,16 +787,18 @@ def capability_checker():
     return require_roles
 
 
-def require_factory_capabilities(configuration, capabilities):
+def require_factory_capabilities(configuration, capabilities, *, project_setup=False):
     if not configuration or not configuration.get("enabled"):
         return {}
     roles = ("intake", "specification", "build", "reviewer-code", "decision")
-    return capability_checker()(capabilities, roles)
+    return capability_checker()(capabilities, roles, project_setup=project_setup)
 
 
-def require_route_capabilities(routing, capabilities):
+def require_route_capabilities(routing, capabilities, *, project_setup=False):
     reviewers = text_list(routing.get("required_reviewers"), "reviewer", REVIEWERS)
     if "reviewer-code" not in reviewers:
         raise FactoryRoutingError("Code review is always required.")
     browser = "web" in visual_requirements(routing)
-    return capability_checker()(capabilities, reviewers, browser=browser)
+    return capability_checker()(
+        capabilities, reviewers, browser=browser, project_setup=project_setup
+    )

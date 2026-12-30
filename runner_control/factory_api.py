@@ -14,7 +14,7 @@ from .plan_presentation import (
     documentation_catalog_is_safe,
     present_payload,
 )
-from .services import owned_run, redact_payload
+from .services import MAX_EVIDENCE_BYTES, owned_run, redact_payload
 
 
 def artifact_data(entry, *, include_document=True, bearer=""):
@@ -65,6 +65,18 @@ def artifacts(request, run_id):
             ["claim_token", "operation_id", "document", "reason"],
             MAX_ARTIFACT_BYTES + 4096,
         )
+        document = data.get("document")
+        payload = document.get("payload") if isinstance(document, dict) else None
+        if (
+            isinstance(payload, dict)
+            and "project_setup" in payload
+            and len(request.body) > MAX_EVIDENCE_BYTES
+        ):
+            raise ValidationError(
+                {
+                    "body": f"Use at most {MAX_EVIDENCE_BYTES} bytes for Automatic evidence."
+                }
+            )
         control_secrets = [
             request.headers.get("X-Viberr-Controller-Secret", ""),
             request.headers.get("X-Viberr-Controller-Secret", ""),

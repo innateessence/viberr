@@ -33,12 +33,12 @@ WRITE_TOKEN = "trial-rehearsal-writer"
 ISSUES = {
     1: (
         "Bootstrap paired frame readers",
-        "Establish tested JVM Kotlin handset and Node watch scaffolds starting from PLAN.md. Verify both suites.",
+        "Implement and package the tested frame reader from PLAN.md.",
     ),
     2: (
         "Implement the shared frame protocol",
-        "Prerequisites #1. Build on the paired frame readers and implement one versioned frame codec. "
-        "Both protocol suites must read the same checked-in TSV vectors.",
+        "Prerequisites #1. Build on the first reader and implement the versioned frame reader. "
+        "Exercise the protocol against the checked-in TSV vectors.",
     ),
     17: (
         "Unrelated issue arriving during the trial",

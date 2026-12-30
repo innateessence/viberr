@@ -5,6 +5,7 @@ from viberr_runner.factory_delivery import (
     validate_routing as checked_routing,
 )
 
+from .automatic_recovery import project_setup_claim
 from .services import RunConflict
 
 
@@ -32,6 +33,10 @@ def checked_factory_workspace(*args, **kwargs):
 
 def validate_factory_workspace(run, workspace, context):
     if not factory_enabled(run.configuration_snapshot):
+        if project_setup_claim(run.configuration_snapshot):
+            raise RunConflict(
+                "Automatic candidate is awaiting required independent factory review."
+            )
         return None
     from .plan_models import PlanVersion
 

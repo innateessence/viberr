@@ -13,6 +13,8 @@ from viberr_runner.reference_docs import (
 from .models import MAX_OPEN_PRS, Project, ProjectMode, ValidationChecks
 from .validators import display_fork_url
 
+KEEP_SAVED_CHECKS = "__keep_saved_checks__"
+
 
 class ForkURLField(forms.CharField):
     withheld = False
@@ -200,8 +202,22 @@ class ProjectForm(forms.ModelForm):
         self._invalid_workflow_switches = []
         if self.is_bound:
             self._normalize_workflow_switches()
-        if self.instance.pk and not self.instance.validation_profile:
-            field = self.fields["validation_profile"]
+        field = self.fields["validation_profile"]
+        saved_checks = self.instance.validation_profile
+        self._unavailable_checks = (
+            saved_checks
+            if self.instance.pk
+            and saved_checks
+            and saved_checks not in ValidationChecks.values
+            else ""
+        )
+        if self._unavailable_checks:
+            field.choices = [
+                (KEEP_SAVED_CHECKS, "Keep saved checks (unavailable)"),
+                *ValidationChecks.choices,
+            ]
+            self.initial["validation_profile"] = KEEP_SAVED_CHECKS
+        elif self.instance.pk and not saved_checks:
             field.choices = [("", "Use runner settings"), *ValidationChecks.choices]
             if current_checks is not None:
                 label = ValidationChecks.from_policy(current_checks).label
@@ -209,7 +225,7 @@ class ProjectForm(forms.ModelForm):
             self.initial["validation_profile"] = ""
         else:
             self.initial["validation_profile"] = (
-                self.instance.validation_profile or ValidationChecks.UNSUPPORTED
+                saved_checks or ValidationChecks.UNSUPPORTED
             )
 
     def _normalize_workflow_switches(self):
@@ -274,7 +290,18 @@ class ProjectForm(forms.ModelForm):
         selected = self.cleaned_data["validation_profile"]
         if not self.instance.pk:
             return selected or ValidationChecks.UNSUPPORTED
+        if selected == KEEP_SAVED_CHECKS:
+            return self._unavailable_checks
         return selected or self.instance.validation_profile
+
+    def _get_validation_exclusions(self):
+        exclusions = super()._get_validation_exclusions()
+        if (
+            self._unavailable_checks
+            and self.cleaned_data.get("validation_profile") == self._unavailable_checks
+        ):
+            exclusions.add("validation_profile")
+        return exclusions
 
     def clean_max_open_prs(self):
         value = self.cleaned_data["max_open_prs"]

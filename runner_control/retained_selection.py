@@ -17,6 +17,7 @@ from work_queue import github
 from work_queue.decisions import current_assessment, issue_work_wait_reason, work_branch
 from work_queue.models import QueueItem
 from work_queue.services import (
+    automatic_attempt,
     normalized_issue_revision,
     queue_retained_publication,
     settle_retained_publication,
@@ -24,6 +25,7 @@ from work_queue.services import (
 )
 from work_queue.trial_scope import current_trial_scope, trial_item_allowed
 
+from .automatic_recovery import LEGACY_AUTOMATIC_HOLD, project_setup_claim
 from .configuration import shared_configuration
 from .models import RetainedFix, Run, RunnerIdentity
 from .publication_services import capacity_wait_reason, outstanding_project_counts
@@ -74,12 +76,14 @@ def context_repository(original):
 
 def retained_requirements(original):
     from .factory_native import automatic_baseline, latest_artifact
+    from .project_setup_authority import project_baseline
 
     context, _ = context_repository(original)
     plan = original.plans.filter(pk=original.plan_reference, context=context).first()
     if plan is None or contract.digest(plan.document) != plan.digest:
         raise RunConflict(UNAVAILABLE)
     proposal = None
+    baseline = {}
     if (
         original.configuration_snapshot.get("validation_profile")
         == ValidationChecks.AUTOMATIC
@@ -87,12 +91,16 @@ def retained_requirements(original):
         intake = latest_artifact(original, context, "intake")
         if contract.digest(intake.document) != intake.digest:
             raise RunConflict(UNAVAILABLE)
-        proposal = automatic_baseline(original, context)
+        if project_setup_claim(original.configuration_snapshot):
+            baseline["project_setup"] = project_baseline(original, context)
+        else:
+            proposal = automatic_baseline(original, context)
     return {
         "acceptance_criteria": contract.validate_plan(plan.document)[
             "acceptance_criteria"
         ],
         "automatic_checks": proposal,
+        **baseline,
     }
 
 
@@ -287,7 +295,12 @@ def authorized_profiles(original, *, read_only):
     project_id = original.item.project_id
     original_profile = original.configuration_snapshot["validation_profile"]
     profiles = {}
-    for runner in RunnerIdentity.objects.filter(enabled=True).order_by("pk"):
+    runners = RunnerIdentity.objects.filter(enabled=True).order_by("pk")
+    if automatic_attempt(original.configuration_snapshot):
+        if not project_setup_claim(original.configuration_snapshot):
+            raise RunConflict(LEGACY_AUTOMATIC_HOLD)
+        runners = runners.filter(pk=original.runner_id)
+    for runner in runners:
         documents = shared_configuration(runner, read_only=read_only)["profiles"]
         choices = eligible_pairs(documents)["native"].get(project_id, {})
         for document in documents:
@@ -701,6 +714,10 @@ def retained_retry_allowed(item, *, permitted):
 
 
 def require_request_authority(fix, item, project, document, *, publishing=False):
+    if automatic_attempt(
+        fix.original.configuration_snapshot
+    ) and not project_setup_claim(fix.original.configuration_snapshot):
+        raise RunConflict(LEGACY_AUTOMATIC_HOLD)
     require_project_authority(fix, item)
     profile_id = str(document["runner_configuration_id"])
     selected = profile_authority(project, document)
@@ -755,6 +772,19 @@ def authorize_replay(run, document=None, project=None):
     document = document or configuration_for_run(run)
     project = project or authorize_project_access(run, document, "native")
     fix = replay_fix(run)
+    if project_setup_claim(run.configuration_snapshot):
+        requirements = retained_requirements(fix.original)
+        if (
+            fix.original.runner_id != run.runner_id
+            or run.configuration_snapshot.get("project_setup_baseline_run_id")
+            != str(fix.original_id)
+            or run.configuration_snapshot.get("project_setup_baseline")
+            != requirements.get("project_setup")
+            or not requirements.get("project_setup")
+        ):
+            raise RunConflict(
+                "Retained publication requires its original frozen Automatic checks."
+            )
     if fix.original.source_snapshot != run.source_snapshot:
         raise RunConflict(SOURCE_CHANGED)
     has_delivery = run.evidence.filter(

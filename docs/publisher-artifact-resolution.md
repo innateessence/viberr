@@ -1,37 +1,36 @@
-# Publisher artifact resolution
+# Verified public project inputs
 
-The credential-free tool resolver can acquire public packages directly from
-`registry.npmjs.org` without a built-in release list. A request such as
-`{"name":"npm:uglify-js","version":"^3.19.0","root":"web"}` selects the highest
-matching stable release. The resolver accepts exact, caret and tilde versions
-with three numeric components, and public scoped identities such as
-`npm:@scope/name`. An omitted root or `.` selects the repository root. Each
-root can have one version of a tool. The resolver records an exact version for
-each request. Tool installation paths must be disjoint across roots.
+Automatic project setup requests exact public HTTPS artifact URLs and stages
+the verified bytes at the requested relative paths. Existing public origin and
+path policy and the frozen runner grant authorize downloads. The worker checks
+every reference independently, including those discovered by an offline
+project tool. The grant belongs to the acquisition process and ends with that
+operation.
 
-The frozen execution policy must authorize `registry.npmjs.org`. The runner
-issues a grant for the active setup operation and its requested publisher
-hosts. The image-owned fetcher derives metadata and archive paths from the
-requested identity and version. It sends only those paths and standard HTTP
-headers to the registry. The authorization token stays with the tunnel.
-Package metadata must identify the exact registry tarball and provide a
-canonical SHA-512 integrity value. Trusted callers can pass a normalized
-`NpmLock` with the package name, exact version, canonical URL and hexadecimal
-SHA-512. If the lock also supplies a compressed byte count or SHA-256, the
-fetcher verifies those values. Any disagreement blocks acquisition. Scanning
-the source for npm locks and passing the matching entries to the fetcher
-belongs to the JavaScript dependency resolution work in MR 06.
+The downloader follows published directory links from the approved root.
+The exact artifact and its integrity metadata must be listed in the same
+published directory. Supported evidence includes an exact URL and SHA-256 in
+published JSON, a named SHA checksum row with optional size, or a linked
+SHA-256 or SHA-512 sidecar. A project can suggest the metadata URL. The worker
+verifies the public link and the integrity evidence before streaming the
+artifact. Disallowed paths, redirects, missing published links, unsupported
+integrity evidence and mismatched bytes hold setup. The receipt identifies
+the bytes, size and provenance for offline staging.
 
-The fetcher rejects redirects and verifies the archive in a bounded stream.
-It measures the compressed size and records a SHA-256 digest alongside the
-registry SHA-512. The exact registry URL, size and both digests remain in the
-package pin. The setup log records matching registry and archive evidence.
-Python's HTTP client rejects truncated chunk payloads and a missing final
-zero-length chunk. It can accept EOF in the ignored trailer section after the
-zero-length chunk. Verification uses the full payload and ignores trailers.
+Package names, version constraints, registry metadata formats and archive
+installation are decisions the agent and project tools make. The worker
+stages the verified bytes read-only. Project setup, resolution helpers and
+checks run in the offline sandbox. Supplemental batches share the original
+deadline and cumulative transfer, storage and operation limits.
 
-The archive is staged under `npm/<package>` or `roots/<root>/npm/<package>`
-and must contain a matching regular `package.json`. The resolver does not
-invoke npm or run package code. Dependency trees, lifecycle hooks, executable
-shims and offline smoke checks belong to the subsequent workspace preparation
-and JavaScript resolution steps.
+See [environment preparation](environment-preparation.md) and the
+[project setup contract](project-setup-contract.md).
+
+## Archived tool resolver
+
+Older Automatic receipts can contain npm package identities, selected
+releases, registry integrity digests and scoped installation targets. The
+[archived resolver documentation](https://github.com/innateessence/viberr/blob/f981e7585af3/docs/publisher-artifact-resolution.md)
+describes that format. Use the matching worker image to reconcile
+in-flight legacy operations. An archived package pin or tool resolution
+receipt grants no authority for a new setup.

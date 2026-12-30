@@ -8,7 +8,12 @@ from django.utils import timezone
 from credentials.test_models import TEST_KEY
 from projects.models import ProjectMode, ValidationChecks
 from runner_control.auth import token_digest
-from runner_control.automatic_recovery import qualified_automatic_environment
+from runner_control.automatic_recovery import (
+    LEGACY_AUTOMATIC_HOLD,
+    PROJECT_SETUP_RECIPE,
+    PROJECT_SETUP_VERSION,
+    qualified_automatic_environment,
+)
 from runner_control.configuration import shared_configuration
 from runner_control.models import Run, RunEvidence, RunnerHealth, RunnerIdentity
 from runner_control.services import RunConflict, claim_run, lock_controller
@@ -26,10 +31,12 @@ from .services import (
     automatic_environment_candidates,
     change_issue_readiness,
     claim_item,
+    claimable_items,
     import_issue,
     requeue_environment_claim,
     requeue_items,
     reset_stale_issues,
+    source_wait_reason,
 )
 from .test_fixtures import assess_issue
 from .test_selection import selected_project, source_issue
@@ -70,7 +77,8 @@ class AutomaticRecoveryTests(TestCase):
                 "execution_kind": "native",
                 "runner_configuration_id": 1,
                 "execution_policy": self.policy,
-                "automatic_environment": environment,
+                "project_setup_version": PROJECT_SETUP_VERSION,
+                PROJECT_SETUP_RECIPE: environment,
             },
             claim_digest=token_digest(str(item.claim_token)),
             source_snapshot=item.source_snapshot,
@@ -88,7 +96,7 @@ class AutomaticRecoveryTests(TestCase):
             - seconds_ago,
         }
         if digest:
-            report["automatic_environment"] = digest
+            report[PROJECT_SETUP_RECIPE] = digest
         RunnerHealth.objects.update_or_create(
             runner=self.runner, defaults={"report": report}
         )
@@ -165,9 +173,7 @@ class AutomaticRecoveryTests(TestCase):
         self.assertEqual(
             fresh.configuration_snapshot["runner_configuration_id"], profile.pk
         )
-        self.assertEqual(
-            fresh.configuration_snapshot["automatic_environment"], "b" * 64
-        )
+        self.assertEqual(fresh.configuration_snapshot[PROJECT_SETUP_RECIPE], "b" * 64)
         self.assertIs(fresh.configuration_snapshot["automatic_environment_retry"], True)
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, QueueItem.Status.RUNNING)
@@ -196,6 +202,7 @@ class AutomaticRecoveryTests(TestCase):
         self.assertEqual(Run.objects.filter(item=self.item).count(), 2)
 
     def test_only_original_profiles_relevant_policy_releases_wait(self):
+        self.environment("a" * 64)
         self.select(policy={**self.policy, "repair_limit": 5})
         self.select(
             policy={
@@ -207,6 +214,51 @@ class AutomaticRecoveryTests(TestCase):
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)
         self.select(policy={**self.policy, "workspace_mb": 4096})
         self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
+
+    def test_automatic_retry_holds_if_the_selection_or_offered_policy_is_fixed(self):
+        self.environment("b" * 64)
+        fixed = {
+            "runner_configuration_id": 1,
+            "execution_policy": {
+                **self.policy,
+                "validation_profile": ValidationChecks.STDLIB,
+            },
+        }
+        self.assertEqual(
+            automatic_environment_candidates(
+                self.runner, {self.project.pk: {1: (fixed, [])}}
+            ),
+            {},
+        )
+        with transaction.atomic():
+            runner = lock_controller(self.runner)
+            self.assertFalse(
+                requeue_environment_claim(self.item, runner, fixed, "b" * 64)
+            )
+
+        self.project.validation_profile = ValidationChecks.STDLIB
+        self.project.save(update_fields=["validation_profile"])
+        self.select()
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+        stale = {"runner_configuration_id": 1, "execution_policy": self.policy}
+        with transaction.atomic():
+            runner = lock_controller(self.runner)
+            self.assertFalse(
+                requeue_environment_claim(self.item, runner, stale, "b" * 64)
+            )
+        self.assertEqual(
+            requeue_items(
+                QueueItem.objects.filter(pk=self.item.pk),
+                expected_run_id=self.run.pk,
+                return_summary=True,
+            )["held"],
+            1,
+        )
+        response = self.client.get(
+            reverse("index"), {"readiness": "waiting_environment"}
+        )
+        self.assertContains(response, "original Automatic check selection")
+        self.assertNotContains(response, "Retry after changes")
 
     def test_an_automatic_retry_requires_operator_action_if_it_blocks_again(self):
         Run.objects.filter(pk=self.run.pk).update(
@@ -225,7 +277,7 @@ class AutomaticRecoveryTests(TestCase):
             1,
         )
 
-    def test_legacy_intake_wait_can_only_retry_explicitly(self):
+    def test_current_intake_wait_can_only_retry_explicitly(self):
         Run.objects.filter(pk=self.run.pk).update(native_outcome="needs_input")
         self.environment("b" * 64)
         self.select(policy={**self.policy, "memory_mb": 16384})
@@ -239,6 +291,91 @@ class AutomaticRecoveryTests(TestCase):
         self.assertEqual(requeue_items(items, expected_run_id=self.run.pk), 0)
         self.run.refresh_from_db()
         self.assertEqual(self.run.state, Run.State.COMPLETED)
+
+    def test_archived_automatic_cannot_be_requeued_from_old_evidence(self):
+        old_snapshot = {
+            key: value
+            for key, value in self.run.configuration_snapshot.items()
+            if key not in ("project_setup_version", PROJECT_SETUP_RECIPE)
+        }
+        Run.objects.filter(pk=self.run.pk).update(configuration_snapshot=old_snapshot)
+        self.environment("b" * 64)
+        self.select()
+        items = QueueItem.objects.filter(pk=self.item.pk)
+        for selection in (ValidationChecks.AUTOMATIC, ValidationChecks.STDLIB, ""):
+            with self.subTest(selection=selection):
+                self.project.validation_profile = selection
+                self.project.save(update_fields=["validation_profile"])
+                self.assertEqual(requeue_items(items, return_summary=True)["held"], 1)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+        self.assertContains(self.client.get(reverse("index")), LEGACY_AUTOMATIC_HOLD)
+
+        Run.objects.filter(pk=self.run.pk).update(
+            configuration_snapshot={
+                "execution_kind": "native",
+                "automatic_environment": "a" * 64,
+            }
+        )
+        self.assertEqual(requeue_items(items, return_summary=True)["held"], 1)
+        self.assertContains(self.client.get(reverse("index")), LEGACY_AUTOMATIC_HOLD)
+
+    def test_other_automatic_failure_cannot_fall_through_to_immediate_retry(self):
+        Run.objects.filter(pk=self.run.pk).update(native_outcome="failed")
+        summary = requeue_items(
+            QueueItem.objects.filter(pk=self.item.pk), return_summary=True
+        )
+        self.assertEqual(summary, {"requeued": 0, "pending": 0, "held": 1})
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.state, Run.State.COMPLETED)
+
+    def test_active_automatic_retry_waits_for_cancellation_before_any_reset(self):
+        Run.objects.filter(pk=self.run.pk).update(
+            state=Run.State.ACTIVE,
+            active_slot=1,
+            finished_at=None,
+            configuration_snapshot={
+                **self.run.configuration_snapshot,
+                "workflow": None,
+            },
+        )
+        self.run.evidence.all().delete()
+        QueueItem.objects.filter(pk=self.item.pk).update(
+            status=QueueItem.Status.RUNNING, finished_at=None
+        )
+        items = QueueItem.objects.filter(pk=self.item.pk)
+        self.assertEqual(requeue_items(items, return_summary=True)["pending"], 1)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.active_slot, 1)
+        self.assertIsNotNone(self.run.cancellation_requested_at)
+        self.assertIsNotNone(self.run.retry_requested_at)
+        self.project.validation_profile = ValidationChecks.STDLIB
+        self.project.save(update_fields=["validation_profile"])
+        self.assertEqual(requeue_items(items, return_summary=True)["held"], 1)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.status, QueueItem.Status.RUNNING)
+
+    def test_queued_retry_still_requires_automatic_after_a_project_edit(self):
+        self.assertEqual(requeue_items(QueueItem.objects.filter(pk=self.item.pk)), 1)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
+        self.assertEqual(source_wait_reason(self.item), "")
+        Run.objects.create(
+            item=self.item,
+            runner=self.runner,
+            state=Run.State.COMPLETED,
+            configuration_snapshot={"workflow": "triage"},
+        )
+        self.project.validation_profile = ValidationChecks.STDLIB
+        self.project.save(update_fields=["validation_profile"])
+        self.item.refresh_from_db()
+        self.assertIn(
+            "original Automatic check selection", source_wait_reason(self.item)
+        )
+        self.assertFalse(
+            claimable_items(native=True, project_ids=[self.project.pk]).exists()
+        )
+        self.assertIsNone(claim_item(self.item, native=True))
 
     def test_edited_issue_stays_blocked_until_current_explicit_reset(self):
         old_version = self.item.assessment_version
@@ -260,6 +397,29 @@ class AutomaticRecoveryTests(TestCase):
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
         self.assertEqual(self.item.assessment, {})
+
+    def test_stale_archived_automatic_shows_hold_and_only_offers_ignore(self):
+        archived = dict(self.run.configuration_snapshot)
+        archived.pop("project_setup_version")
+        Run.objects.filter(pk=self.run.pk).update(configuration_snapshot=archived)
+        import_issue(
+            project=self.project,
+            **{**self.source, "body": "Updated criteria", "revision": "e" * 64},
+        )
+        response = self.client.get(reverse("index"), {"readiness": "stale"})
+        self.assertContains(response, LEGACY_AUTOMATIC_HOLD)
+        self.assertNotContains(response, 'name="action" value="reset"')
+        self.assertNotContains(response, "Reset stale issues")
+        self.assertContains(response, 'name="action" value="ignore"')
+        self.item.refresh_from_db()
+        self.assertTrue(
+            change_issue_readiness(
+                item_id=self.item.pk,
+                project_id=self.project.pk,
+                version=self.item.assessment_version,
+                action="ignore",
+            )
+        )
 
     def test_ignore_survives_environment_change_and_restore_reassesses(self):
         self.assertTrue(
@@ -285,6 +445,23 @@ class AutomaticRecoveryTests(TestCase):
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
         self.assertEqual(self.item.assessment, {})
+
+    def test_ignored_automatic_with_a_new_profile_shows_hold_without_restore(self):
+        self.assertTrue(
+            change_issue_readiness(
+                item_id=self.item.pk,
+                project_id=self.project.pk,
+                version=self.item.assessment_version,
+                action="ignore",
+            )
+        )
+        self.project.validation_profile = ValidationChecks.STDLIB
+        self.project.save(update_fields=["validation_profile"])
+        response = self.client.get(reverse("index"), {"readiness": "ignored"})
+        self.assertContains(response, "original Automatic check selection")
+        self.assertNotContains(response, 'name="action" value="restore"')
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.assessment["ignored"])
 
     def test_requires_termination_and_no_publication_intent_or_results(self):
         self.environment("b" * 64)

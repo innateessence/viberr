@@ -36,7 +36,13 @@ from work_queue.trial_scope import (
 )
 
 from .auth import token_digest
-from .automatic_recovery import qualified_automatic_environment
+from .automatic_recovery import (
+    PROJECT_SETUP_RECIPE,
+    PROJECT_SETUP_UNQUALIFIED,
+    PROJECT_SETUP_VERSION,
+    project_setup_claim,
+    qualified_automatic_environment,
+)
 from .configuration import locked_configuration_snapshot
 from .models import Run, RunEvidence, RunnerController, RunnerIdentity
 
@@ -318,6 +324,18 @@ def claim_run(
         if automatic or environment_retry
         else ""
     )
+    if automatic:
+        if not environment:
+            raise RunConflict(PROJECT_SETUP_UNQUALIFIED)
+        from viberr_runner.delivery import DeliveryError
+        from viberr_runner.factory_delivery import require_project_review_configuration
+
+        try:
+            require_project_review_configuration(snapshot)
+        except DeliveryError as exc:
+            raise RunConflict(str(exc)) from None
+        snapshot["project_setup_version"] = PROJECT_SETUP_VERSION
+        snapshot[PROJECT_SETUP_RECIPE] = environment
     if environment_retry and not requeue_environment_claim(
         current, runner, snapshot, environment
     ):
@@ -347,11 +365,15 @@ def claim_run(
     if retained:
         binding = replay_snapshot(retained)
         snapshot["retained_fix"] = binding
-        proposal = retained_requirements(retained.original)["automatic_checks"]
+        requirements = retained_requirements(retained.original)
+        proposal = requirements["automatic_checks"]
         if proposal is not None:
             snapshot["retained_checks_digest"] = retained_checks_digest(
                 run_id, binding, proposal
             )
+        if "project_setup" in requirements:
+            snapshot["project_setup_baseline"] = requirements["project_setup"]
+            snapshot["project_setup_baseline_run_id"] = str(retained.original_id)
     if schedule(profile["global"], timezone.now())[0] is None:
         raise RunConflict(
             "The selected profile's processing window closed before claim."
@@ -365,12 +387,23 @@ def claim_run(
     elif item.followup:
         snapshot["followup"] = deepcopy(item.followup)
         if automatic_project(snapshot):
-            from .followup_services import original_automatic_checks, prior_run
+            from .followup_services import (
+                original_automatic_checks,
+                original_delivery,
+                prior_run,
+            )
 
             previous = prior_run(item, item.followup)
-            snapshot["automatic_followup_baseline"] = original_automatic_checks(
-                item, previous, item.followup
-            )
+            if original_delivery(item, previous).runner_id != runner.pk:
+                raise RunConflict(
+                    "Automatic follow-up requires the runner that owns the original frozen setup."
+                )
+            baseline = original_automatic_checks(item, previous, item.followup)
+            snapshot["project_setup_baseline"] = baseline["project_setup"]
+            snapshot["project_setup_baseline_run_id"] = baseline["run_id"]
+            snapshot["project_setup_publication_run_id"] = baseline[
+                "publication_run_id"
+            ]
     if (
         not (triage or review or analysis)
         and automatic_project(snapshot)
@@ -383,8 +416,6 @@ def claim_run(
         )
         if outputs:
             snapshot["build_outputs"] = outputs
-    if automatic and environment:
-        snapshot["automatic_environment"] = environment
     if (
         not triage
         and snapshot.get("execution_kind") == "native"
@@ -628,7 +659,14 @@ def record_evidence(
         payload = sanitize_preview(payload, run=run)
     progress_fields = [field for field in (progress or {}) if field != "stage"]
     values = [progress[field] for field in progress_fields]
-    safe_kind, payload, values = redact_run_payload(run, [kind, payload, values])
+    safe_kind, safe_payload, values = redact_run_payload(run, [kind, payload, values])
+    if (
+        project_setup_claim(run.configuration_snapshot)
+        and kind in ARTIFACT_KINDS | {"verified_delivery"}
+        and (safe_kind != kind or safe_payload != payload)
+    ):
+        raise RunConflict("Automatic evidence contains protected credential material.")
+    payload = safe_payload
     if safe_kind != kind:
         if kind == "native_termination":
             raise RunConflict(

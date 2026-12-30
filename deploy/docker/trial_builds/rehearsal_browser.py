@@ -122,19 +122,10 @@ def history_captures(page, name, viewport, proof):
     merge.scroll_into_view_if_needed()
     captures.append(capture(page, f"history-merge-{name}", viewport, full_page=False))
     open_page(page, f"/runner/runs/{runs[2]}/", "Implement the shared frame protocol")
-    automatic = page.get_by_role("region", name="Automatic checks", exact=True)
-    verification = automatic.get_by_role(
-        "heading", name="Verification commands", exact=True, level=3
-    )
-    expect(verification).to_be_visible()
-    expect(automatic.get_by_text("Passed · exit 0", exact=True)).to_have_count(3)
-    expect(
-        automatic.get_by_text("scratch/handset-result.txt", exact=True)
-    ).to_be_visible()
-    expect(
-        automatic.get_by_text("scratch/watch-results.xml", exact=True)
-    ).to_be_visible()
-    automatic.scroll_into_view_if_needed()
+    execution = page.locator("section:has(> #execution)")
+    expect(execution.get_by_text("Validation passed", exact=False)).to_be_visible()
+    expect(execution.get_by_role("link", name="Delivered pull request")).to_be_visible()
+    execution.scroll_into_view_if_needed()
     captures.append(
         capture(page, f"history-protocol-{name}", viewport, full_page=False)
     )

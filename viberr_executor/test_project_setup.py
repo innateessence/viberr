@@ -18,7 +18,6 @@ from .project_setup import (
     validate_observation,
     verify_handoff,
 )
-from .tool_resolution import ToolUnavailable, parse_tool_requests
 
 ROOT = "first project"
 CONFIG = f"{ROOT}/build.scroll"
@@ -187,11 +186,7 @@ def worker_observation(manifest, project_setup, *, exit_code=0, **result_fields)
 
 
 class ProjectSetupRequestTests(TestCase):
-    def test_unfamiliar_commands_round_trip_and_old_resolution_cannot_select_them(self):
-        with self.assertRaisesRegex(ToolUnavailable, "cannot resolve rillforge 3.0.0"):
-            parse_tool_requests(
-                [{"name": "rillforge", "version": "3.0.0", "root": ROOT}]
-            )
+    def test_unfamiliar_commands_round_trip_without_catalog_entries(self):
         request = project_request()
         self.assertEqual(parse_request(json.loads(canonical(request))), request)
         self.assertEqual(parse_downloads([SECONDARY]), [SECONDARY])

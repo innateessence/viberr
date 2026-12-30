@@ -4,10 +4,8 @@ from dataclasses import replace
 
 from .build_plan import PACKAGE_HOSTS
 from .contracts import Profile
-from .dynamic_build import SETUP_PROFILE_ID, profiles as dynamic_profiles
-from .integrated_profiles import profiles as installed_profiles
+from .integrated_profiles import ARGV as MODEL_ARGV, profiles as installed_profiles
 from .project_setup import PROJECT_PROFILES
-from .tool_resolution import TOOL_RESOLUTION_PROFILE_ID, tool_resolution_profile
 
 RUNTIME = "compact-worker-v1"
 PROJECT_ARGV = (
@@ -18,6 +16,9 @@ PROJECT_ARGV = (
 )
 PROJECT_ACQUIRE_ARGV = (*PROJECT_ARGV, "acquire")
 PROJECT_SETUP_ARGV = (*PROJECT_ARGV, "setup")
+PROJECT_VERIFY_ARGV = (*PROJECT_ARGV, "verify")
+PROJECT_OFFLINE_ARGV = {PROJECT_SETUP_ARGV, PROJECT_VERIFY_ARGV}
+PROJECT_MODEL_ARGV = (*MODEL_ARGV, "--project-model")
 REQUIRED_BOUNDARY_CHECKS = {
     "container-ceilings",
     "task-uid-capabilities",
@@ -51,14 +52,20 @@ ROLES = (
 )
 
 
+def role_name(profile_id):
+    for prefix in ("factory-", "automatic-"):
+        if profile_id.startswith(prefix):
+            role = profile_id.removeprefix(prefix)
+            return role if role in ROLES else None
+    return None
+
+
 def source_access(profile_id):
-    role = profile_id.removeprefix("factory-")
+    role = role_name(profile_id)
     if (
         profile_id
         in {
             "browser-ui",
-            SETUP_PROFILE_ID,
-            TOOL_RESOLUTION_PROFILE_ID,
             *PROJECT_PROFILES.values(),
         }
         or role in ROLES
@@ -68,12 +75,25 @@ def source_access(profile_id):
     return "read_write"
 
 
+def project_verify_profile(image, limits):
+    return Profile(
+        PROJECT_PROFILES["verify"], 1, image, "validation", PROJECT_VERIFY_ARGV, limits
+    )
+
+
 def profiles(image, requirements_digest):
     installed, validation = installed_profiles(image, requirements_digest)
     agent = next(profile for profile in installed if profile.phase == "agent")
     installed.extend(replace(agent, profile_id="factory-" + role) for role in ROLES)
-    installed.extend(dynamic_profiles(image, agent.limits))
-    installed.append(tool_resolution_profile(image, agent.limits))
+    installed.extend(
+        replace(
+            agent,
+            profile_id="automatic-" + role,
+            argv=PROJECT_MODEL_ARGV,
+            database_image="",
+        )
+        for role in ROLES
+    )
     installed.extend(
         (
             Profile(
@@ -93,6 +113,7 @@ def profiles(image, requirements_digest):
                 PROJECT_SETUP_ARGV,
                 agent.limits,
             ),
+            project_verify_profile(image, agent.limits),
         )
     )
     return installed, validation

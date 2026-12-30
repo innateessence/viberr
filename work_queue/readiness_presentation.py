@@ -53,6 +53,7 @@ from .decisions import (
 from .models import QueueItem
 from .services import (
     REVIEW_WAIT_REASON,
+    automatic_retry_reason,
     automatic_wait_attempt,
     automatic_wait_can_retry,
     item_capacity_wait_reason,
@@ -120,6 +121,15 @@ def readiness_version(item):
     return [item.pk, item.project_id, item.assessment_version]
 
 
+def _presented_readiness_actions(item, attempt):
+    actions = readiness_actions(item, blocked=attempt is not None)
+    if attempt is not None and automatic_retry_reason(
+        item, attempt.configuration_snapshot
+    ):
+        return tuple(action for action in actions if action not in ("reset", "restore"))
+    return actions
+
+
 def stale_reset_snapshot(project):
     items = (
         QueueItem.objects.filter(
@@ -136,10 +146,12 @@ def stale_reset_snapshot(project):
     )
     if project:
         items = items.filter(project_id=project)
-    rows = [
-        readiness_version(item)
-        for item in items.only(
+    rows = []
+    for item in (
+        items.select_related("project")
+        .only(
             "project_id",
+            "project__validation_profile",
             "assessment_version",
             "assessment",
             "issue_revision",
@@ -148,10 +160,22 @@ def stale_reset_snapshot(project):
             "issue_number",
             "status",
             "claim_token",
-        ).iterator()
-        if assessment_state(item)[0] == "stale"
-        and (item.status == QueueItem.Status.QUEUED or automatic_wait_attempt(item))
-    ]
+            "source",
+            "followup",
+            "result_url",
+            "issue_state",
+        )
+        .iterator()
+    ):
+        if assessment_state(item)[0] != "stale":
+            continue
+        attempt = (
+            automatic_wait_attempt(item)
+            if item.status == QueueItem.Status.FAILED
+            else None
+        )
+        if "reset" in _presented_readiness_actions(item, attempt):
+            rows.append(readiness_version(item))
     if not rows:
         return None
     scope = project or "all"
@@ -241,10 +265,15 @@ def queue_readiness_rows(
         issue = readiness_issue(item)
         if item.status != QueueItem.Status.QUEUED:
             attempt = getattr(item, "automatic_wait", None)
+            retry_hold = (
+                automatic_retry_reason(item, attempt.configuration_snapshot)
+                if attempt
+                else ""
+            )
             if issue and (item.status == QueueItem.Status.CLOSED or attempt):
                 state, reason = assessment_state(item)
                 if state == "ignored" or (state == "stale" and attempt):
-                    rows[item.pk] = (state, reason, "", "")
+                    rows[item.pk] = (state, retry_hold or reason, "", "")
                     continue
             if attempt:
                 state = {
@@ -254,7 +283,7 @@ def queue_readiness_rows(
                 }[attempt.native_outcome]
                 rows[item.pk] = (
                     state,
-                    item.error_summary or attempt.error_summary,
+                    retry_hold or item.error_summary or attempt.error_summary,
                     "",
                     "",
                 )
@@ -548,9 +577,7 @@ def apply_readiness_text(details, texts):
 
 
 def finish_readiness_content(item, details, state):
-    actions = readiness_actions(
-        item, blocked=bool(getattr(item, "automatic_wait", False))
-    )
+    actions = _presented_readiness_actions(item, getattr(item, "automatic_wait", None))
     details.update(
         state=state,
         label=(

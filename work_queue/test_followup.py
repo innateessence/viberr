@@ -6,7 +6,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from credentials.test_models import TEST_KEY
-from projects.models import Project
+from projects.models import Project, ValidationChecks
 from runner_control.auth import token_digest
 from runner_control.configuration import (
     configuration_document,
@@ -15,6 +15,7 @@ from runner_control.configuration import (
 from runner_control.models import Run, RunnerIdentity
 from runner_control.services import lock_controller
 from runner_control.test_support import approve_test_project, provision_test_profile
+from viberr_runner.policy import ExecutionPolicy
 
 from .api import item_data
 from .models import QueueItem
@@ -27,6 +28,7 @@ from .services import (
     normalized_issue_revision,
     refresh_issue_for_launch,
     requeue_items,
+    source_wait_reason,
     sync_followup,
 )
 from .test_fixtures import assess_issue
@@ -139,6 +141,37 @@ class FollowupQueueTests(TestCase):
         self.assertEqual(claimed.branch_name, item.branch_name)
         self.assertEqual(claimed.source_snapshot, run.source_snapshot)
         self.assertEqual(claimed.result_url, self.url)
+
+    def test_unknown_publication_history_holds_automatic_repair(self):
+        self.project.validation_profile = ValidationChecks.AUTOMATIC
+        self.project.save(update_fields=["validation_profile"])
+        item, run, candidate = self.delivered()
+        previous = ExecutionPolicy(validation_profile=ValidationChecks.AUTOMATIC)
+        snapshot = {
+            "execution_kind": "native",
+            "validation_profile": ValidationChecks.AUTOMATIC,
+            "execution_policy": previous.to_data(),
+            "policy_digest": previous.digest,
+        }
+        run.configuration_snapshot = snapshot
+        run.save(update_fields=["configuration_snapshot"])
+        candidate["workspace"].update(
+            repository="example/repo",
+            base_branch="main",
+            base_revision="b" * 40,
+            tree_sha="c" * 40,
+            commit_sha="d" * 40,
+        )
+        self.observe(run, candidate)
+        item.refresh_from_db()
+        reason = source_wait_reason(item)
+        self.assertIn("verified publication", reason)
+        self.assertIsNone(claim_item(item, native=True))
+        item.refresh_from_db()
+        run.refresh_from_db()
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
+        self.assertEqual(item.followup, candidate)
+        self.assertEqual(run.configuration_snapshot, snapshot)
 
     def test_stale_observation_cannot_clear_pending_or_running_repair(self):
         item, run, candidate = self.delivered()

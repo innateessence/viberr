@@ -2,7 +2,6 @@ from runner_control.configuration import configuration_document
 from runner_control.settings_models import RunnerSettings
 from runner_control.test_settings import ConfiguredProjectTestCase
 from viberr_executor.build_plan import PACKAGE_HOSTS
-from viberr_executor.tool_resolution import TOOL_RESOLUTION_HOSTS
 from viberr_runner.policy import ExecutionPolicy
 
 from .models import ValidationChecks
@@ -24,9 +23,7 @@ class AutomaticChecksConfigurationTests(ConfiguredProjectTestCase):
         self.assertTrue(selected["native_dispatch_available"])
         self.assertEqual(
             policy.network_hosts,
-            tuple(
-                dict.fromkeys((*original_hosts, *PACKAGE_HOSTS, *TOOL_RESOLUTION_HOSTS))
-            ),
+            tuple(dict.fromkeys((*original_hosts, *PACKAGE_HOSTS))),
         )
         self.assertEqual(selected["policy_digest"], policy.digest)
         self.assertNotEqual(inherited["policy_digest"], policy.digest)
@@ -46,7 +43,17 @@ class AutomaticChecksConfigurationTests(ConfiguredProjectTestCase):
         self.assertEqual(configured["validation_profile"], ValidationChecks.UNSUPPORTED)
         self.assertFalse(configured["native_dispatch_available"])
         self.assertEqual(configured["errors"][0]["code"], "unsupported_checks")
-        self.assertEqual(configured["execution_policy"], settings.execution_policy)
+        self.assertEqual(
+            configured["execution_policy"],
+            {
+                **settings.execution_policy,
+                "validation_profile": ValidationChecks.UNSUPPORTED,
+            },
+        )
+        settings.refresh_from_db()
+        self.assertEqual(
+            settings.execution_policy["validation_profile"], ValidationChecks.AUTOMATIC
+        )
 
     def test_expanded_setup_hosts_respect_the_existing_policy_limit(self):
         settings = RunnerSettings.objects.get(pk=1)

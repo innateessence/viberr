@@ -1,9 +1,10 @@
 # Project setup request and worker evidence
 
-This contract is additive. The current Automatic route and its historical
-plans, profiles and receipts still use their original formats. The new request
-uses the existing authenticated worker operations once the later changes
-register the profiles and switch the route.
+New Automatic claims freeze version 1 of this contract and the qualified worker
+recipe digest. They use the authenticated project acquisition, setup and
+verification operations. Archived Automatic history retains its original
+plans, profiles and receipts. See [environment preparation](environment-preparation.md)
+for the project workflow.
 
 ## Propose a setup
 
@@ -15,6 +16,8 @@ uses project-chosen names and two working roots.
   "schema_version": 1,
   "inputs": [
     {"path": "desktop project/build.scroll", "sha256": ""},
+    {"path": "desktop project/frame reader", "sha256": ""},
+    {"path": "device project/launch checks", "sha256": ""},
     {"path": "device project/check case", "sha256": ""}
   ],
   "downloads": [
@@ -40,13 +43,26 @@ uses project-chosen names and two working roots.
   "checks": [
     {
       "cwd": "desktop project",
-      "argv": ["${TOOLS}/desktop release/tool", "exercise"],
-      "evidence": [{"kind": "stdout", "exact": "result 42\n"}]
+      "argv": ["${SOURCE}/desktop project/frame reader"],
+      "evidence": [],
+      "behavior": {
+        "subject": "source/desktop project/frame reader",
+        "cases": [
+          {"stdin": "3\n", "stdout": "frame=24\n"},
+          {"stdin": "41\n", "stdout": "frame=62\n"}
+        ]
+      }
     },
     {
       "cwd": "device project",
-      "argv": ["./check case"],
-      "evidence": [{"kind": "junit", "path": "scratch/device results"}]
+      "argv": [
+        "${SOURCE}/device project/launch checks",
+        "${SOURCE}/device project/check case",
+        "${SCRATCH}/device results"
+      ],
+      "evidence": [{"kind": "junit", "path": "scratch/device results"}],
+      "subject": "source/device project/check case",
+      "verifier_inputs": ["device project/launch checks", "device project/check case"]
     }
   ],
   "handoff": ["source/desktop project/Resolved inputs"]
@@ -78,11 +94,33 @@ uses project-chosen names and two working roots.
   batch at its last step. All preceding declared request outputs in a clean
   setup must be the canonical empty array. Every new reference needs its own
   authorization and integrity evidence within the original allowance.
-- Checks each require evidence and retain the existing JUnit, lint, file, ZIP
-  and native capture formats. An exact, nonblank stdout expectation can describe
-  an independent behavioral invocation. File paths are exact and can include
-  spaces. Arguments remain opaque to Viberr outside task path substitutions.
-  The worker confines resolved paths and command behavior at runtime.
+- A frozen request needs at least one behavioral check. The worker verifies
+  the subject bytes, runs each independent stdin case in a fresh copy, and
+  compares stdout with the frozen expectation. Declare a source subject in
+  `inputs` or a scratch subject as an output of one setup step. Invoke an
+  executable subject directly or invoke a frozen launcher with the exact
+  subject as its first operand.
+- JUnit and lint checks use a separate command with an explicit `subject`
+  and frozen launcher. Use an executable protected by `verifier_inputs`, an
+  independently verified file under `${INPUTS}`, or a frozen inline
+  `helper: {"path": "checks", "text": "..."}` under the read-only
+  `${VERIFIERS}` root. A worker-image command or independently verified
+  executable can take the frozen launcher as its first operand and the
+  subject as its second. Protect existing source suites and harnesses with
+  `verifier_inputs`. For an anticipated source or scratch suite, invoke the
+  frozen inline verifier so it makes independent assertions. File paths are
+  exact and can include spaces.
+- Each indirect behavioral case and required report check runs two additional
+  controls in isolated fresh copies. The worker removes the exact subject in
+  one and supplies a zero-byte file at the same path in the other. A repeated
+  passing observation or a control that could not complete holds verification.
+  These controls establish that the frozen launcher’s observed result depends
+  on the exact subject. Intake still relies on the frozen pre-edit verifier
+  to exercise the intended behavior.
+- Ordinary evidence checks can also record exact stdout, file or ZIP evidence.
+  The Automatic verifier holds required native capture and recognized
+  platform-specific package evidence with `platform_unavailable`. Keep the
+  applicable requirement in the plan.
 - The handoff names generated source files, each with one declared producer.
   The worker observes fresh bytes and the runner verifies the returned bytes
   with `verify_handoff` before making them available to the builder for review.
@@ -104,9 +142,9 @@ profile, resource limits and deadline. Its mode selects one generic profile.
 A prior receipt reference has `operation_id` and `receipt_digest`. The runner
 and worker resolve references against their trusted operation records. They
 check lineage, boot, run, source, policy, original deadline, grant validity
-and cumulative resource use. A1 validates the references' shape and their
-binding to the current operation. The trusted operation record establishes
-the reference's authority.
+and cumulative resource use. The trusted operation record authorizes each
+reference. Verification binds the exact candidate, frozen requirements and
+setup receipt, and starts a fresh operation for independent verification.
 
 The authenticated status envelope and its existing receipt digest carry the
 following `result.project_setup` observations.
@@ -122,28 +160,27 @@ following `result.project_setup` observations.
 context and worker identity. It requires confirmed termination and checks the
 recorded launches, files and bytes as applicable. An executable launched
 directly from the read-only inputs tree must match its staged input digest.
-A clean completion requires
-the version 1 result, complete logs and worker start and end timestamps within
-the manifest deadline. Failed and cancelled observations can still be read
+A clean completion requires the version 1 result, complete logs and worker
+start and end timestamps within the manifest deadline. Failed and cancelled observations can still be read
 when execution never reached a start timestamp. The caller supplies status
 only from authenticated worker control or its trusted journal. The receipt
-digest provides record integrity within that boundary. A well-formed report
-from a candidate remains project data. A4 qualifies independent verification
-and requires evidence that the frozen checks actually exercised the intended
-behavior. Existing platform and visual requirements still apply.
+digest provides record integrity within that boundary. The separate
+`result.project_verification` receipt binds the frozen checks and offline
+replay and records the observed executable, subject, evidence and control
+digests. Candidate reports remain project data. Existing platform and visual
+requirements still apply.
 
-## Legacy behavior and replacement owners
+## Archived behavior and replacement owners
 
-The current pipeline freezes intake in `factory_lifecycle.py`, prepares a
-resolution and probes tools using `automatic_setup.py`, persists the baseline
-through `automatic.py`, and validates candidate plans using
+The previous pipeline froze intake in `factory_lifecycle.py`, prepared a
+resolution and probed tools using `automatic_setup.py`, persisted the baseline
+through `automatic.py`, and validated candidate plans using
 `native_candidate.py`, `native_automatic.py` and `native_validation.py`.
-Controller follow-up and retained candidate selection reuse the original
-baseline. The current language, tool, filename and version behavior is listed
-below. The owning change removes the behavior from fresh project automation.
-A4 removes the superseded entrypoints after the integrated Docker proof.
+The inventory below records legacy language, tool, filename and version
+behavior and its replacement ownership. Use this inventory when reading or
+reconciling an archived run.
 
-| Owner | Locations | Current behavior |
+| Owner | Locations | Legacy behavior |
 | --- | --- | --- |
 | A2 | `viberr_executor/tool_resolution.py`, `tool_resolution_task.py`, `tool_release.lock`, `tool_maven.lock`, `pyproject.toml` | Registry of Go, Node, Gradle, Corretto, Android and Kotlin names, default releases, exact version grammars, reviewed pins, package targets, publisher routing, Go download JSON and Node checksum parsing, packaged catalogs, and catalog-based environment identity. |
 | A2 | `viberr_executor/tool_resolution_npm.py`, `build_packages.py` | npm selector grammar and range resolution, metadata MIME types and paths, tarball URLs, integrity fields, target layout and exact package.json identity. Package extraction includes format-specific tar, ZIP and Debian support and executable target modes. Retain bounded generic extraction if used by the new sandbox. |
@@ -167,3 +204,38 @@ the existing validation profile digest hashes legacy source file bytes. A1
 leaves those files and old receipt checks intact. A4 must preserve archived
 readback and reconcile in-flight operations with matching images before new
 execution. An old plan or receipt never confers a fresh worker grant.
+
+## Saved selections and upgrades
+
+Project and runner settings keep their saved check values and grants. A new
+Automatic run requires an explicit project selection. A blank project setting
+continues to use the runner's fixed checks for ordinary fixes. A runner-level
+Automatic value with a blank project setting yields an unsupported configuration
+until the project owner selects checks. A saved fixed selection remains exact.
+If the worker lacks its matching profile, coding waits for that profile or a
+new explicit selection. Read-only pull request review and issue triage use their
+own permissions and never launch the selected check recipe.
+
+Scheduled project analysis uses its existing, explicitly selected Python 3.12
+unittest check profile. An Automatic, blank or unsupported project selection
+holds analysis at discovery and claim, even when the runner's ordinary fix
+profile uses unittest. Analysis issue filing depends on the original qualified
+analysis evidence and its separate publication approval.
+
+Repair and retained work require the original frozen checks and verified
+source or publication under current grants. When the lineage or verification is missing,
+keep the work queued or unavailable with the existing delivery or verification
+hold. An Automatic environment retry also requires the project's current
+explicit Automatic selection. Changing to a fixed profile cannot resume the
+old attempt. When a prior Automatic setup version cannot authorize a new execution,
+reconcile any in-flight work with the matching images and preserve its completed
+history. Fresh work must freeze the current recipe and proof under current grants.
+
+The populated schema test covers inherited, explicit Automatic, both fixed,
+unsupported and unrecognized saved selections, plus saved approvals, runner
+policy, project overrides and a legacy receipt. The current History page reads
+that receipt after upgrade and after a schema rollback followed by re-upgrade.
+To verify recovery, restore a populated backup into a separate project using
+the images that match the backup. Verify archived History readback, retained
+records and reconciliation of any in-flight operations before enabling new
+execution. See [restore into a separate project](docker-operations.md#restore-into-a-separate-project).

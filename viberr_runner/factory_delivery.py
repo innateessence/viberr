@@ -6,9 +6,16 @@ from .factory_coverage import verify_review_coverage
 from .factory_generation import PublicationBaseChanged as PublicationBaseChanged
 from .native_contract import digest, independent_validation
 from .review_batches import REVIEW_COVERAGE_VERSION
-from .factory_routing import FactoryRoutingError, changed_paths, route
+from .factory_routing import (
+    FactoryRoutingError,
+    changed_paths,
+    private_preview_has_security_signals,
+    route,
+)
 from .factory_visual import (
+    ProjectWebProofUnavailable,
     native_reference,
+    require_project_web_proof,
     require_supported_visuals,
     require_visual_record,
 )
@@ -204,10 +211,19 @@ def checked_review_chain(
     for role in required:
         reviewer = current[role]
         payload = reviewer["document"]["payload"]
+        confirm_visual = (
+            role == "reviewer-ui"
+            and current_routing.get("confirm_no_visual_impact") is True
+        )
+        expected = {"verdict", "findings", "coverage"}
+        if confirm_visual:
+            expected.add("visual_impact")
         if (
-            set(payload) - {"review_coverage"} != {"verdict", "findings", "coverage"}
+            set(payload) - {"review_coverage"} != expected
             or payload["verdict"] != "pass"
             or payload["findings"]
+            or confirm_visual
+            and payload.get("visual_impact") != "none"
         ):
             raise ValueError
         coverage = payload["coverage"]
@@ -382,8 +398,54 @@ def expected_routing(snapshot, intake, workspace, previous):
             previous=previous,
             visual_paths=workspace.get("factory_visual_paths"),
             legacy="factory_visual_paths" not in workspace,
+            project_setup=snapshot.get("project_setup_version") == 1,
         )
     except FactoryRoutingError as exc:
+        raise DeliveryError(str(exc)) from None
+
+
+def require_project_review_configuration(snapshot):
+    factory = snapshot.get("effective", {}).get("factory", {})
+    if factory.get("enabled") is True:
+        return
+    if (
+        factory.get("enabled") is not False
+        or snapshot.get("fix_intent") != "private"
+        or snapshot.get("require_independent_review") is not False
+    ):
+        raise DeliveryError(
+            "This Automatic fix requires configured independent project review."
+        )
+
+
+def require_private_project_preview(snapshot, intake, workspace):
+    from .factory_visual import require_workspace_platform_verification
+
+    if (
+        snapshot.get("fix_intent") != "private"
+        or snapshot.get("effective", {}).get("factory", {}).get("enabled") is not False
+        or snapshot.get("require_independent_review") is not False
+        or type(snapshot.get("project_setup_version")) is not int
+        or snapshot["project_setup_version"] != 1
+    ):
+        raise DeliveryError(
+            "A private project preview requires an explicitly unreviewed private claim."
+        )
+    if "factory_platforms" not in workspace or "factory_visual_paths" not in workspace:
+        raise DeliveryError(
+            "The private candidate lacks the required platform and visual inspection."
+        )
+    try:
+        require_workspace_platform_verification(workspace, None, project_setup=True)
+        routing = expected_routing(snapshot, intake, workspace, None)
+        security = private_preview_has_security_signals(
+            snapshot["effective"]["factory"], intake, workspace["factory_paths"]
+        )
+        if require_supported_visuals(routing) or security or routing["protected_paths"]:
+            raise DeliveryError(
+                "The private candidate requires configured visual or security review."
+            )
+    except ValueError as exc:
         raise DeliveryError(str(exc)) from None
 
 
@@ -435,6 +497,11 @@ def validate_routing(snapshot, records, round_number, context_id, evidence):
             raise DeliveryError(
                 "Factory routing differs from its trusted configuration and inspected paths."
             )
+        if snapshot.get("project_setup_version") == 1:
+            try:
+                require_project_web_proof(snapshot, expected)
+            except ProjectWebProofUnavailable as exc:
+                raise DeliveryError(str(exc)) from None
         previous = expected
         previous_context = document["context_id"]
         found_current |= (

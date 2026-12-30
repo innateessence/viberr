@@ -18,7 +18,7 @@ while (($#)); do
     *) break ;;
   esac
 done
-case "$mode" in full|unit|integration|boundary|candidate|operations|trial-builds|trial-rehearsal|trial-jvm) ;; *) echo 'Choose full, unit, integration, boundary, candidate, operations, trial-builds, trial-rehearsal, or trial-jvm.' >&2; exit 2 ;; esac
+case "$mode" in full|unit|integration|boundary|candidate|operations|trial-builds|trial-rehearsal) ;; *) echo 'Choose full, unit, integration, boundary, candidate, operations, trial-builds, or trial-rehearsal.' >&2; exit 2 ;; esac
 # CI runs the unit suite in its own required job on the same SHA.
 run_unit=false
 if [[ $mode == full || $mode == unit ]]; then run_unit=true; fi
@@ -147,26 +147,39 @@ copy_trial_fixture() {
   docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint tar "$VIBERR_TOOLS_IMAGE" -C /app/deploy/docker/trial_builds -cf - . |
     compose exec -T --user 10001:10001 runner sh -ec 'mkdir /tmp/trial-builds && tar --no-same-owner -xf - -C /tmp/trial-builds'
 }
-run_trial_builds() {
-  local fixture=$scratch/source/deploy/docker/trial_builds
-  qualify_trial_worker
-  observe_phase trial-build-boundary
+run_project_trial() {
+  local driver=$1
+  shift
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 -e VIBERR_MEDIATION_URL=http://127.0.0.1:8792 runner python -I "/tmp/trial-builds/$driver" "$@"
+}
+run_trial_regressions() {
+  local acquisition=$1
   copy_trial_fixture > "$output/trial-builds-input.log" 2>&1
-  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds < "$fixture/acceptance.py" > "$output/trial-builds.json" 2> "$output/trial-builds.log"
-  stage='Automatic environment intake (environment-intake.json and environment-intake.log)'
-  local first_version=3.19.2 second_version=${VIBERR_ENVIRONMENT_INTAKE_SECOND_VERSION:-3.19.3}
-  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds "$first_version" "$second_version" < "$fixture/environment_intake_runner.py" > "$output/environment-intake.json" 2> "$output/environment-intake.log"
   stage='General project setup (project-setup.json and project-setup.log)'
-  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 -e VIBERR_MEDIATION_URL=http://127.0.0.1:8792 runner python -I - < "$fixture/project_setup_probe.py" > "$output/project-setup.json" 2> "$output/project-setup.log"
+  run_project_trial project_setup_probe.py "$acquisition" > "$output/project-setup.json" 2> "$output/project-setup.log"
+  stage='Project verification (trial-builds.json and trial-builds.log)'
+  run_project_trial project_verify_probe.py > "$output/trial-builds.json" 2> "$output/trial-builds.log"
   observe_phase trial-builds
 }
-run_trial_jvm() {
-  local fixture=$scratch/source/deploy/docker/trial_builds
+run_trial_builds() {
   qualify_trial_worker
-  observe_phase trial-jvm-boundary
-  copy_trial_fixture > "$output/trial-jvm-input.log" 2>&1
-  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner python -I - /tmp/trial-builds < "$fixture/jvm/worker_probe.py" > "$output/trial-jvm.json" 2> "$output/trial-jvm.log"
-  observe_phase trial-jvm
+  observe_phase trial-build-boundary
+  stage='Cold project input cache (trial-cache.json and trial-cache.log)'
+  compose exec -T worker python -I -c '
+from pathlib import Path
+import json, os
+from viberr_executor.client import Client
+from viberr_executor.control_token import read_control_token
+
+root = Path("/control/project-input-cache")
+if not root.is_dir() or any(path.is_file() or path.is_symlink() for path in root.rglob("*")):
+    raise SystemExit("The project input cache is not empty.")
+token = read_control_token(Path(os.environ["VIBERR_EXECUTOR_TOKEN_FILE"]))
+worker = Client("http://127.0.0.1:8791", token).capabilities()
+assert worker["qualified"] and worker["accepting_work"]
+print(json.dumps({"project_input_cache": "empty", **{key: worker[key] for key in ("image_digest", "worker_boot", "binding_digest", "project_setup_recipe_digest")}}, sort_keys=True))
+' > "$output/trial-cache.json" 2> "$output/trial-cache.log"
+  run_trial_regressions public
 }
 create_rehearsal_browser() {
   local phase=$1
@@ -190,7 +203,7 @@ run_trial_rehearsal() {
   docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges:true --user 0:0 --memory 128m --pids-limit 16 --cpus 1 --volume "${project}_browser-artifacts:/artifacts" --entrypoint python "$VIBERR_TOOLS_IMAGE" -I -c 'import os; os.chmod("/artifacts",0o700); os.chown("/artifacts",10001,10001)'
   app=$(compose ps -q app)
   address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"${project}_runner-api\").IPAddress}}" "$app")
-  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 -e "VIBERR_TRIAL_SCOPE=$scope" app python -m deploy.docker.entrypoint python -m deploy.docker.trial_builds.rehearsal_app "$address" > "$output/trial-rehearsal-app.log" 2>&1 &
+  compose exec -T --user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 -e "VIBERR_TRIAL_SCOPE=$scope" app python -m deploy.docker.entrypoint python - "$address" < "$fixture/rehearsal_app.py" > "$output/trial-rehearsal-app.log" 2>&1 &
   app_pid=$!
   compose exec -T --user 10001:10001 runner python -I -c '
 from time import monotonic, sleep
@@ -342,8 +355,8 @@ export VIBERR_RUNNER_IMAGE_ID VIBERR_WORKER_IMAGE_ID
 recipe=$scratch/source
 cd "$recipe"
 if [[ $mode == full || $mode == unit || $mode == boundary || $mode == candidate ]]; then
-  stage='worker subprocess tests (automatic-subprocess-tests.log)'
-  docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --security-opt no-new-privileges:true --user 0:0 --memory 512m --memory-swap 512m --pids-limit 64 --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,exec,size=64m -e VIBERR_TEST_AUTOMATIC_SUBPROCESS=1 --entrypoint python "$VIBERR_WORKER_IMAGE" -I -m unittest -v viberr_executor.test_automatic_evidence.AutomaticSubprocessTests > "$output/automatic-subprocess-tests.log" 2>&1
+  stage='Automatic model CLI wire tests (project-model-cli.log)'
+  docker run --rm --pull=never --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges:true --memory 1g --memory-swap 1g --pids-limit 96 --cpus 2 --tmpfs /tmp:rw,nosuid,nodev,exec,size=128m --tmpfs /workspace:rw,nosuid,nodev,noexec,size=32m,uid=10001,gid=10001,mode=700 --tmpfs /input:rw,nosuid,nodev,noexec,size=32m,uid=10001,gid=10001,mode=700 -e VIBERR_TEST_PROJECT_MODEL_CLI=1 --entrypoint python "$VIBERR_WORKER_IMAGE_ID" -I -B -m unittest -v viberr_executor.test_project_model_cli > "$output/project-model-cli.log" 2>&1
 fi
 stage='Compose audit and startup (compose-audit.log, start.log)'
 check_worker_memory default "$((8 * 1024**3))"
@@ -365,10 +378,6 @@ mapfile -t ids <<< "$id_listing"
 docker inspect "${ids[@]}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 128m --pids-limit 16 --cpus 1 --entrypoint python "$VIBERR_TOOLS_IMAGE" -m deploy.docker.audit --inspect > "$output/runtime-inspection.json"
 docker stats --no-stream --no-trunc --format '{{json .}}' "${ids[@]}" > "$output/idle-resources.jsonl"
 observe_phase startup
-if [[ $mode == trial-jvm ]]; then
-  stage='trial JVM (qualification-stages.log, trial-jvm-input.log, trial-jvm.log)'
-  run_trial_jvm
-fi
 if [[ $mode == trial-builds ]]; then
   stage='trial builds (qualification-stages.log, trial-builds-input.log, trial-builds.log)'
   run_trial_builds
@@ -403,6 +412,10 @@ if [[ $mode == full || $mode == boundary || $mode == candidate || $mode == opera
   qualify_worker > "$output/requalified.json" 2>> "$output/qualification-stages.log"
   compose exec -T worker python -I -m viberr_executor.compact_worker qualify-roles > "$output/role-qualification.json" 2>&1
   observe_phase boundary
+  if [[ $mode == boundary ]]; then
+    stage='Project setup and verification (trial-builds-input.log)'
+    run_trial_regressions offline
+  fi
   stage='dependency validation and runner restart (dependency-smoke.json, runner-restart.log)'
   compose exec -T worker python -I < deploy/docker/stdlib_validation_smoke.py > "$output/stdlib-validation-smoke.json" 2>&1
   compose exec -T worker python -I < deploy/docker/dependency_smoke.py > "$output/dependency-smoke.json" 2>&1

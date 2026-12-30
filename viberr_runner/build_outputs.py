@@ -77,30 +77,34 @@ def _read_output(worker, receipt, output, remaining):
 
 
 def retain_build_outputs(host, session, payload, validation_id, commit_sha):
-    paths = selected_build_outputs(
+    binding_key = "project_setup" if "project_setup" in session else "automatic"
+    binding = session[binding_key]
+    authorized = selected_build_outputs(
         host.snapshot.get("build_outputs"), session.get("purpose")
     )
+    paths = selected_build_outputs(session.get("build_outputs"), session.get("purpose"))
     if (
         not paths
-        or list(paths) != session.get("build_outputs")
+        or not set(paths) <= set(authorized)
         or payload["state"] != "passed"
         or payload.get("purpose") != "independent"
         or session["run_id"] != host.run_id
         or payload["run_id"] != host.run_id
         or payload["source_digest"] != session["source_digest"]
-        or payload["automatic"] != session["automatic"]
-        or payload["automatic"]["commit_sha"] != commit_sha
+        or payload[binding_key] != binding
+        or binding["commit_sha"] != commit_sha
     ):
         return
     check = payload["checks"][-1]
     receipt = check["receipt"]
     manifest = session["operations"][-1]["manifest"]
     if (
-        check["id"] != "automatic"
+        check["id"]
+        != ("project-verify" if binding_key == "project_setup" else "automatic")
         or receipt["operation_id"] != manifest["operation_id"]
         or receipt["run_id"] != host.run_id
         or receipt["source_digest"] != manifest["source_digest"]
-        or receipt["execution_identity"] != payload["automatic"]["execution_identity"]
+        or receipt["execution_identity"] != binding["execution_identity"]
     ):
         return
 
@@ -120,7 +124,17 @@ def retain_build_outputs(host, session, payload, validation_id, commit_sha):
     for path in paths:
         if remaining() <= 0:
             return
-        output = build_output_evidence(payload["automatic_checks"], path)
+        if binding_key == "project_setup":
+            output = next(
+                (
+                    row
+                    for row in payload["project_verification"]["build_outputs"]
+                    if row["path"] == path
+                ),
+                None,
+            )
+        else:
+            output = build_output_evidence(payload["automatic_checks"], path)
         if output is None or output["bytes"] > allowance:
             continue
         content, transferred = _read_output(host.executor, receipt, output, remaining)

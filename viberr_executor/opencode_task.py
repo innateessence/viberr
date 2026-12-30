@@ -51,7 +51,9 @@ def relay_options():
     return options
 
 
-def command(model, home, *, factory_role=None, private_review=False):
+def command(
+    model, home, *, factory_role=None, private_review=False, project_model=False
+):
     component = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
     pattern = component + r"(?:/" + component + r")*(?::" + component + r")?"
     if (
@@ -66,8 +68,26 @@ def command(model, home, *, factory_role=None, private_review=False):
     if role is not None and (not isinstance(role, str) or role not in ROLES):
         raise ValueError("Unsupported OpenCode factory role.")
     permissions = "allow"
-    if private_review:
+    servers = {}
+    tools = {}
+    model_settings = {"name": model}
+    if project_model:
+        from .project_model import SERVER, VISUAL_ROLES, tool_command, tool_names
+
+        names = [f"{SERVER}_{name}" for name in tool_names(role)]
+        permissions = {"*": "deny", **{name: "allow" for name in names}}
+        tools = {"*": False, **{name: True for name in names}}
+        servers = {
+            SERVER: {"type": "local", "command": tool_command(role), "enabled": True}
+        }
+        if role in VISUAL_ROLES:
+            model_settings.update(
+                attachment=True,
+                modalities={"input": ["text", "image"], "output": ["text"]},
+            )
+    elif private_review:
         permissions = {"*": "deny"}
+        tools = {"*": False}
     elif role is not None and role != "build":
         permissions = {
             "*": "deny",
@@ -83,18 +103,18 @@ def command(model, home, *, factory_role=None, private_review=False):
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "External Ollama",
                 "options": relay_options(),
-                "models": {model: {"name": model}},
+                "models": {model: model_settings},
             }
         },
         "model": "ollama/" + model,
         "enabled_providers": ["ollama"],
         "plugin": [],
-        "mcp": {},
+        "mcp": servers,
         "permission": permissions,
         "autoupdate": False,
     }
-    if private_review:
-        config["tools"] = {"*": False}
+    if tools:
+        config["tools"] = tools
     encoded = json.dumps(config)
     config_path = home / "opencode.json"
     descriptor = os.open(

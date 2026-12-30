@@ -10,6 +10,7 @@ from viberr_runner.factory_roles import validate_issue_intake
 from viberr_runner.factory_visual import (
     VisualEvidenceError,
     native_reference,
+    require_project_web_proof,
     require_visual_record,
 )
 from viberr_runner.native_sessions import NativeSessionError
@@ -26,6 +27,8 @@ from .factory_native import (
 )
 from .plan_models import ContextSnapshot, PlanVersion
 from .plan_services import locked_run, previous_operation, require_safe_document
+from .automatic_recovery import project_setup_claim
+from .project_setup_authority import bind_intake_receipt
 from .services import RunConflict, redact_payload
 
 
@@ -121,48 +124,6 @@ def bind_source(run, document, context):
     return workspace
 
 
-def bind_corrected_environment(receipt, correction):
-    proof = correction["proof"]
-    prior_operations = {correction["operation_id"]}
-    if correction["reason"] == "release_unavailable":
-        previous = proof["resolution_context"]["proposal"]
-    else:
-        previous = proof["result"]["environment_preparation"]["binding"]
-        prior_operations.add(previous["resolution_operation_id"])
-    if (
-        not isinstance(receipt, dict)
-        or receipt.get("schema_version") != 2
-        or receipt.get("operation_id") in prior_operations
-        or receipt.get("proposal_digest") == previous["proposal_digest"]
-    ):
-        raise RunConflict(
-            "Corrected Automatic intake requires a fresh verified environment for its source."
-        )
-
-
-def bind_fresh_intake_environment(run, context, intake, execution, correction=None):
-    from viberr_runner.native_automatic import matches_intake_tool_receipt
-
-    baseline = intake.get("automatic_checks")
-    receipt = baseline.get("tool_resolution") if isinstance(baseline, dict) else None
-    if correction is not None:
-        bind_corrected_environment(receipt, correction)
-    if (
-        isinstance(receipt, dict)
-        and receipt.get("schema_version") == 2
-        and not any(
-            key in run.configuration_snapshot for key in ("followup", "retained_fix")
-        )
-        and not context.document.get("factory_generation")
-        and not matches_intake_tool_receipt(
-            receipt, context.document, execution["execution_identity"]["worker_boot"]
-        )
-    ):
-        raise RunConflict(
-            "Fresh Automatic intake requires the verified tool receipt for its source, policy and worker."
-        )
-
-
 def bind_execution(run, document, context, workspace, stages=()):
     execution = document["execution"]
     intent = evidence(run, execution["intent_id"], "native_intent")
@@ -205,14 +166,23 @@ def bind_execution(run, document, context, workspace, stages=()):
             expected_descriptor["setup_correction"] = correction.payload["data"][
                 "factory"
             ]["setup_correction"]
-        if document["payload"]["verdict"] == "accept":
-            bind_fresh_intake_environment(
-                run,
-                context,
-                document["payload"],
-                execution,
-                expected_descriptor.get("setup_correction"),
-            )
+        if document["payload"]["verdict"] == "accept" and project_setup_claim(
+            run.configuration_snapshot
+        ):
+            setup_correction = expected_descriptor.get("setup_correction")
+            try:
+                bind_intake_receipt(
+                    run,
+                    context,
+                    document["payload"],
+                    result,
+                    intent["data"]["session"],
+                    setup_correction,
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RunConflict(
+                    str(exc) or "Automatic intake setup receipt is invalid."
+                ) from None
     if descriptor != expected_descriptor:
         raise RunConflict("Factory artifact differs from its registered role dispatch.")
     session = intent["data"]["session"]
@@ -297,6 +267,17 @@ def bind_checks(run, document):
         or intent["attempt"] != document["round"] - 1
     ):
         raise RunConflict("Factory checks differ from their saved outcome/context.")
+    if project_setup_claim(run.configuration_snapshot) and payload["state"] == "passed":
+        from .native_services import context, passing_workspace_validation
+
+        scoped = context(run, document["context_id"], document["context_digest"])
+        if (
+            passing_workspace_validation(run, scoped, workspace_id, workspace.payload)
+            != validation
+        ):
+            raise RunConflict(
+                "Factory checks require the latest independent project verification."
+            )
 
 
 def bind_routing(run, document, context, workspace):
@@ -354,6 +335,9 @@ def bind_visual(run, document, context):
         raise RunConflict("Visual evidence requires current routed independent checks.")
     payload = document["payload"]
     try:
+        require_project_web_proof(
+            run.configuration_snapshot, routing.document["payload"]
+        )
         require_visual_record(routing.document["payload"], payload, document)
         if "native" in payload:
             validation = evidence(

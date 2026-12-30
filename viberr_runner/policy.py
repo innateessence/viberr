@@ -5,8 +5,10 @@ import ipaddress
 import json
 import os
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
+
+VIBERR_VALIDATION_PROFILE = "viberr-python312-v1"
 
 
 class PolicyError(ValueError):
@@ -27,7 +29,7 @@ class ExecutionPolicy:
     execution_kind: str = "native"
     workspace_access: str = "write"
     runtime_profile: str = "native-default"
-    validation_profile: str = "viberr-python312-v1"
+    validation_profile: str = VIBERR_VALIDATION_PROFILE
     network_hosts: tuple[str, ...] = (
         "api.openai.com",
         "chatgpt.com",
@@ -90,6 +92,14 @@ class ExecutionPolicy:
         if len(set(hosts)) != len(hosts):
             raise PolicyError("Network hosts must be unique.")
         return cls(**{**value, "network_hosts": tuple(hosts)})
+
+    def for_project_checks(self, selection: str) -> "ExecutionPolicy":
+        """Resolve a saved project selection for a new configuration snapshot."""
+        if selection:
+            return replace(self, validation_profile=selection)
+        if self.validation_profile == "automatic-v1":
+            return replace(self, validation_profile="unsupported")
+        return self
 
     def to_data(self) -> dict[str, Any]:
         value = asdict(self)

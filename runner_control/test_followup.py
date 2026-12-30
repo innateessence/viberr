@@ -4,7 +4,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.test import TestCase, override_settings
-from django.urls import reverse
 from django.utils import timezone
 
 from credentials.models import Credential
@@ -20,7 +19,6 @@ from work_queue.services import claim_next, enqueue_item, import_issue
 from work_queue.test_selection import source_issue
 
 from .factory_models import FactoryArtifact
-from .factory_native import bind_automatic_intake
 from .followup_services import original_automatic_checks
 from .models import RetainedFix, Run
 from .publication_observations import claim_observation, finish_observation, observe_run
@@ -28,9 +26,8 @@ from .publication_services import outstanding_pull_numbers
 from .retained_fixes import replay_snapshot
 from .retained_selection import retained_checks_digest
 from .recovery_services import request_cancellation
-from .retention import acknowledge, purge_candidates, purge_run
 from .secrets import secret_document
-from .services import RunConflict, claim_run, finish_run, recover_claim
+from .services import RunConflict, claim_run, finish_run
 from .settings_models import RunnerSchedule, RunnerSettings
 from .test_support import approve_test_project, claim_hints
 from .test_factory_delivery import Provider, PublicationObservationMixin
@@ -161,7 +158,7 @@ class FollowupTests(PublicationObservationMixin, TestCase):
         self.assertEqual(repair.item.result_url, self.pull["url"])
         self.assertNotEqual(repair.item.claim_token, self.claim)
 
-    def test_automatic_followup_uses_verified_original_intake_and_blocks_a_dropped_check(
+    def test_archived_automatic_checks_remain_readable_without_authorizing_followup(
         self,
     ):
         request = self.mark_retained_request()
@@ -217,72 +214,24 @@ class FollowupTests(PublicationObservationMixin, TestCase):
                 return_value=validation,
             ),
         ):
-            self.observe_events(self.event)
-            followup = self.item.followup
-            pin = original_automatic_checks(self.item, self.run, followup)
+            followup = {
+                "run_id": str(self.run.pk),
+                "workspace": self.workspace,
+                "pull_number": self.pull["number"],
+                "owner_id": 456,
+                "event": self.event,
+            }
             self.assertEqual(
-                pin,
+                original_automatic_checks(self.item, self.run, followup),
                 {
                     "run_id": str(self.run.pk),
                     "digest": baseline_digest(proposal),
                     "proposal": proposal,
                 },
             )
-            current = self.claim_followup()
-            self.assertEqual(current.item_id, self.item.pk)
-            self.assertEqual(
-                current.configuration_snapshot["automatic_followup_baseline"], pin
-            )
-            self.assertEqual(
-                bind_automatic_intake(current, self.context, intake), proposal
-            )
-            downgraded = {
-                **intake,
-                "automatic_checks": {**proposal, "checks": proposal["checks"][:1]},
-            }
-            with self.assertRaisesMessage(
-                RunConflict, "keep the original verified Automatic checks"
-            ):
-                bind_automatic_intake(current, self.context, downgraded)
-            with (
-                patch(
-                    "runner_control.factory_native.latest_artifact",
-                    side_effect=RunConflict("Original intake is unavailable."),
-                ),
-                self.assertRaisesMessage(
-                    RunConflict, "Restore the original delivery evidence"
-                ),
-            ):
-                original_automatic_checks(self.item, self.run, followup)
-
-        history = reverse("runner_plan_detail", args=[current.pk])
-        response = self.client.get(history)
-        self.assertContains(response, pin["digest"])
-        self.assertNotContains(response, "build.plan")
-        recovered = recover_claim(runner=self.runner, run_id=current.pk)
-        self.assertEqual(
-            recovered.configuration_snapshot["automatic_followup_baseline"], pin
-        )
-        future = timezone.now() + timedelta(days=366)
-        with self.assertRaisesMessage(RunConflict, "Active or unacknowledged"):
-            purge_run(current.pk, future)
-        completed = self.finish_failed_followup(current)
-        with self.assertRaisesMessage(RunConflict, "Active or unacknowledged"):
-            purge_run(completed.pk, future)
-        acknowledge(
-            self.runner, completed.pk, current.item.claim_token, completed.finish_digest
-        )
-        self.assertIn(
-            completed.pk,
-            purge_candidates(self.runner, future).values_list("pk", flat=True),
-        )
-        purge_run(completed.pk, future)
-        completed.refresh_from_db()
-        self.assertEqual(
-            completed.configuration_snapshot["automatic_followup_baseline"],
-            {"run_id": str(self.run.pk), "digest": pin["digest"]},
-        )
-        self.assertNotContains(self.client.get(history), "build.plan")
+        self.observe_events(self.event)
+        self.assertEqual(self.item.followup, {})
+        self.assertEqual(self.item.status, QueueItem.Status.SUCCEEDED)
 
     def test_withdrawn_feedback_restores_terminal_status_and_cancels_active_work(self):
         self.observe_events(self.event)

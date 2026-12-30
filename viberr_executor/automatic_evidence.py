@@ -530,16 +530,20 @@ def _zepp_package_names(names: Iterable[str]) -> set[str]:
     return {name for name in names if "/" not in name and name.endswith(".zpk")}
 
 
-def _artifact_zip(stream: BinaryIO, size: int, entry: Evidence, root: Path) -> None:
+def _artifact_zip(
+    stream: BinaryIO, size: int, entry: Evidence, root: Path, *, platform_checks: bool
+) -> None:
     required = set(entry.required_entries)
     prefixes = dict(entry.entry_prefixes)
     budget = _ZipBudget(MAX_ZIP_ENTRIES, MAX_ZIP_EXPANDED_BYTES)
     try:
         with _bounded_zip(stream, size, budget) as (archive, members):
             _read_zip_members(archive, members, required, prefixes)
-            if android_apk_evidence(entry.kind, entry.path, required):
+            if platform_checks and android_apk_evidence(
+                entry.kind, entry.path, required
+            ):
                 _apk_evidence(archive, members)
-            if zepp_zab_evidence(entry.kind, entry.path, required):
+            if platform_checks and zepp_zab_evidence(entry.kind, entry.path, required):
                 _zepp_targets(archive, members, root, budget)
     except (
         BadZipFile,
@@ -555,7 +559,9 @@ def _artifact_zip(stream: BinaryIO, size: int, entry: Evidence, root: Path) -> N
         raise EvidenceError("Evidence is not a valid ZIP artifact.") from None
 
 
-def inspect_output(root: Path, entry: Evidence) -> dict[str, Any]:
+def inspect_output(
+    root: Path, entry: Evidence, *, platform_checks: bool = True
+) -> dict[str, Any]:
     if entry.kind == NATIVE_EVIDENCE:
         raise EvidenceError("Native X11 proof must come from the worker capture.")
     info = inspect_path(root, entry.path)
@@ -580,7 +586,9 @@ def inspect_output(root: Path, entry: Evidence) -> dict[str, Any]:
         elif entry.kind == "lint":
             metrics.update(_lint(_xml(stream)))
         elif entry.kind == "zip":
-            _artifact_zip(stream, info.st_size, entry, root)
+            _artifact_zip(
+                stream, info.st_size, entry, root, platform_checks=platform_checks
+            )
             metrics["required_entries"] = list(entry.required_entries)
         elif not stream.read(len(entry.prefix)).startswith(entry.prefix):
             raise EvidenceError(

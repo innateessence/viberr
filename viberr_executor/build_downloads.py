@@ -5,16 +5,13 @@ from contextlib import contextmanager
 from enum import IntEnum
 import errno
 import hashlib
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPSConnection
 from ipaddress import IPv4Address
 import os
 from pathlib import Path
 import re
 import stat
-from tempfile import NamedTemporaryFile
 from typing import BinaryIO, Protocol
-
-from .build_plan import BuildPlan, Package, package_host
 
 CHUNK = 1024 * 1024
 STORAGE_ERRORS = {errno.ENOSPC, errno.EDQUOT, errno.EFBIG}
@@ -42,13 +39,6 @@ class DownloadExit(IntEnum):
     WORKSPACE = 24
 
 
-SETUP_WAIT_REASONS = {
-    DownloadExit.INTEGRITY: "A pinned package failed size or digest verification.",
-    DownloadExit.UNAVAILABLE: "A pinned package could not be downloaded through the runner.",
-    DownloadExit.WORKSPACE: "Package downloads exhausted the bounded worker workspace.",
-}
-
-
 class ReadBytes(Protocol):
     def read(self, size: int, /) -> bytes: ...
 
@@ -67,19 +57,6 @@ def read_package(path: Path) -> BinaryIO:
                 setup_exit=DownloadExit.INTEGRITY,
             )
         return os.fdopen(os.dup(stream.fileno()), "rb")
-
-
-def transfer(
-    source: ReadBytes, package: Package, output: WriteBytes | None = None
-) -> None:
-    verify_package_bytes(
-        source,
-        limit=package.size,
-        size=package.size,
-        sha256=package.sha256,
-        sha512=package.sha512,
-        output=output,
-    )
 
 
 def verify_package_bytes(
@@ -217,67 +194,3 @@ def response_length(response) -> int | None:
             setup_exit=DownloadExit.INTEGRITY,
         )
     return int(length)
-
-
-def _download(package: Package, path: Path, endpoint: tuple[str, str]) -> None:
-    host = package_host(package)
-    url_path = package.url.removeprefix(f"https://{host}")
-    temporary = None
-    try:
-        with publisher_response(endpoint, host, url_path) as response:
-            length = response_length(response)
-            if length is not None and length != package.size:
-                raise PackageError(
-                    "Package source returned an unexpected content length.",
-                    setup_exit=DownloadExit.INTEGRITY,
-                )
-            with NamedTemporaryFile(
-                dir=path.parent, prefix=".download-", delete=False
-            ) as output:
-                temporary = Path(output.name)
-                transfer(response, package, output)
-            temporary.replace(path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-def download_packages(plan: BuildPlan, directory: Path, proxy: str) -> None:
-    endpoint = _proxy(proxy)
-    total = len(plan.packages)
-    for number, package in enumerate(plan.packages, start=1):
-        path = directory / package.sha256
-        try:
-            try:
-                content = read_package(path)
-            except FileNotFoundError:
-                _download(package, path, endpoint)
-            else:
-                with content:
-                    transfer(content, package)
-        except PackageError as exc:
-            raise PackageError(
-                f"{package.name} {package.version}: {exc}", setup_exit=exc.setup_exit
-            ) from None
-        except OSError as exc:
-            if exc.errno in STORAGE_ERRORS:
-                raise PackageError(
-                    "Package downloads exhausted the bounded workspace.",
-                    setup_exit=DownloadExit.WORKSPACE,
-                ) from None
-            if str(exc).startswith("Tunnel connection failed:"):
-                raise PackageError(
-                    f"{package.name} {package.version}: HTTPS mediation refused the download.",
-                    setup_exit=DownloadExit.UNAVAILABLE,
-                ) from None
-            raise PackageError(
-                f"{package.name} {package.version}: package download or staging was interrupted.",
-                setup_exit=DownloadExit.UNAVAILABLE,
-            ) from None
-        except HTTPException:
-            raise PackageError(
-                f"{package.name} {package.version}: package download was interrupted.",
-                setup_exit=DownloadExit.UNAVAILABLE,
-            ) from None
-        if number == 1 or number % 25 == 0:
-            print(f"Verified package {number} of {total}.", flush=True)

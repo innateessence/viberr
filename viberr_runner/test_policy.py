@@ -13,6 +13,34 @@ class ExecutionPolicyTests(unittest.TestCase):
         self.assertEqual(recovered, original)
         self.assertEqual(recovered.digest, original.digest)
 
+    def test_blank_project_keeps_fixed_runner_checks_but_needs_opt_in_for_automatic(
+        self,
+    ):
+        for inherited, expected in (
+            ("viberr-python312-v1", "viberr-python312-v1"),
+            ("python312-unittest-v1", "python312-unittest-v1"),
+            ("automatic-v1", "unsupported"),
+        ):
+            with self.subTest(inherited=inherited):
+                saved = ExecutionPolicy(validation_profile=inherited)
+                original_digest = saved.digest
+                selected = saved.for_project_checks("")
+                self.assertEqual(selected.validation_profile, expected)
+                self.assertEqual(saved.digest, original_digest)
+                self.assertEqual(saved.validation_profile, inherited)
+
+    def test_explicit_project_checks_replace_only_the_selected_recipe(self):
+        runner = ExecutionPolicy(
+            network_hosts=("downloads.example.org",), repair_limit=1
+        )
+        for selection in ("automatic-v1", "python312-unittest-v1", "unsupported"):
+            with self.subTest(selection=selection):
+                selected = runner.for_project_checks(selection)
+                self.assertEqual(
+                    selected.to_data(),
+                    {**runner.to_data(), "validation_profile": selection},
+                )
+
     def test_unknown_policy_version_is_rejected(self):
         value = default_execution_policy()
         value["schema_version"] = 2

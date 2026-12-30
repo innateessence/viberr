@@ -11,20 +11,21 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from viberr_runner.test_factory_spec_sessions import BASE_ROLES, RoleExecutor
+from viberr_runner.test_factory_spec_sessions import (
+    BASE_ROLES,
+    ProjectSetupExecutor,
+    RoleExecutor,
+)
 from credentials.models import APISettings, Credential
 from credentials.test_models import TEST_KEY
 from viberr_executor.artifacts import digest, pack
-from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
+from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID, ValidationProfile
 from viberr_runner import native_contract as contract
 from viberr_runner.factory_roles import freeze_context, validate_issue_intake
 from viberr_runner.factory_routing import route
 from viberr_runner.native_codex import CODEX_VERSION
 from viberr_runner.native_sessions import NativeSession
 from viberr_runner.reference_docs import withheld_catalog_snapshot
-from viberr_runner.native_validation import CandidateSource
-from viberr_runner.automatic import freeze_automatic_checks
-from viberr_runner.test_automatic import proposed_checks
 from work_queue.github import issue_revision
 from work_queue.models import QueueItem
 from work_queue.services import enqueue_item, import_issue, refresh_issue_for_launch
@@ -52,9 +53,14 @@ from .settings_models import ProjectRunnerSettings
 
 
 class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
+    project_setup = False
+    factory_for_test = True
+
     def setUp(self):
         super().setUp()
-        self.executor = RoleExecutor(self.parent_profile)
+        self.executor = (ProjectSetupExecutor if self.project_setup else RoleExecutor)(
+            self.parent_profile
+        )
         self.worker_identity = self.executor.identity()
         factory = {
             "schema_version": 1,
@@ -63,15 +69,18 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 role: {"model": "role-model", "instructions": ""} for role in BASE_ROLES
             },
         }
-        ProjectRunnerSettings.objects.create(
-            project=self.project,
-            overrides={"factory": {"mode": "replace", "value": factory}},
-        )
-        self.configuration = effective_project_configuration(self.project)["effective"][
-            "factory"
-        ]
-        self.run.configuration_snapshot["effective"]["factory"] = self.configuration
-        self.run.save(update_fields=["configuration_snapshot"])
+        if self.factory_for_test:
+            ProjectRunnerSettings.objects.get_or_create(
+                project=self.project,
+                defaults={
+                    "overrides": {"factory": {"mode": "replace", "value": factory}}
+                },
+            )
+            self.run.configuration_snapshot["effective"]["factory"] = (
+                effective_project_configuration(self.project)["effective"]["factory"]
+            )
+            self.run.save(update_fields=["configuration_snapshot"])
+        self.configuration = self.run.configuration_snapshot["effective"]["factory"]
         self.criterion = "Pass the independent required validation checks."
         self.intake = {
             "verdict": "accept",
@@ -129,6 +138,7 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 self.configuration,
                 self.executor.capabilities(),
                 intake_only=intake_only,
+                project_setup=self.project_setup,
             ),
         )
 
@@ -163,7 +173,12 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
     def role_intent(
         self, role="intake", *, specification=None, workspace=None, visual_digest=None
     ):
-        profile = self.executor.role_profiles[role]
+        profiles = (
+            self.executor.project_role_profiles
+            if self.project_setup
+            else self.executor.role_profiles
+        )
+        profile = profiles[role]
         manifest = {
             "schema_version": 1,
             "run_id": str(self.run.pk),
@@ -212,10 +227,13 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
             workspace_id=str(workspace.operation_id) if workspace else None,
         )
 
-    def complete_candidate(self, plan, *, review_plan=None):
-        intent = self.write(
-            "native_intent", self.role_intent("build", specification=plan)
-        )
+    def complete_candidate(
+        self, plan, *, review_plan=None, tree_sha=None, commit_sha=None, paths=None
+    ):
+        proposal = self.role_intent("build", specification=plan)
+        if self.project_setup and not self.factory_for_test:
+            proposal["data"].pop("factory")
+        intent = self.write("native_intent", proposal)
         self.intent_ids.append(str(intent.operation_id))
         session = NativeSession.from_data(intent.payload["data"]["session"])
         self.agent_intent = intent
@@ -246,8 +264,8 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
             "branch": self.item.branch_name,
             "base_branch": "main",
             "base_revision": self.context.document["repository"]["base_revision"],
-            "tree_sha": ("8" if self.common()["attempt"] else "4") * 40,
-            "commit_sha": ("9" if self.common()["attempt"] else "5") * 40,
+            "tree_sha": tree_sha or ("8" if self.common()["attempt"] else "4") * 40,
+            "commit_sha": commit_sha or ("9" if self.common()["attempt"] else "5") * 40,
         }
         self.workspace_entry = self.write(
             "native_workspace",
@@ -260,8 +278,9 @@ class FactoryNativeFixture(native_fixture.NativeProtocolMixin):
                 source_digest=digest(self.changed),
                 export_digest=digest(self.changed),
                 requirements_digest=self.profile.dependency_digest,
-                factory_paths=["file.py"],
+                factory_paths=paths or ["file.py"],
                 factory_visual_paths={},
+                factory_platforms={} if self.project_setup else None,
                 **({"review_plan": review_plan} if review_plan is not None else {}),
             ),
         )
@@ -746,9 +765,154 @@ class FactoryNativeTests(FactoryNativeFixture, TestCase):
             self.write("native_workspace", document)
 
 
+def project_health(test, *, checked_at=None, **changes):
+    profile = ValidationProfile(
+        "sha256:" + "a" * 64, "sha256:" + "b" * 64, digest(b"example==1.0\n")
+    ).for_recipe(AUTOMATIC_PROFILE_ID)
+    return test.client.post(
+        reverse("runner_health"),
+        {
+            "free_bytes": 1000,
+            "minimum_free_bytes": 1,
+            "removed": 0,
+            "missing": 0,
+            "busy": 0,
+            "blocking_reason": "",
+            "worker_qualification": "qualified",
+            "worker_qualification_checked_at": checked_at
+            or int(timezone.now().timestamp()),
+            "project_setup_recipe_digest": profile.digest,
+            **changes,
+        },
+        content_type="application/json",
+    )
+
+
+class AutomaticFactoryFixture(FactoryNativeFixture):
+    project_checks = AUTOMATIC_PROFILE_ID
+    project_setup = True
+
+    def configure_before_claim(self, profile):
+        profile.review_model = "role-model"
+        profile.review_credential = self.backend
+        profile.save(update_fields=["review_model", "review_credential"])
+        ProjectRunnerSettings.objects.create(
+            project=self.project,
+            overrides={
+                "factory": {
+                    "mode": "replace",
+                    "value": {
+                        "schema_version": 1,
+                        "enabled": True,
+                        "roles": {
+                            role: {"model": "role-model", "instructions": ""}
+                            for role in BASE_ROLES
+                        },
+                    },
+                },
+            },
+        )
+        report = project_health(self)
+        self.assertEqual(report.status_code, 200, report.content)
+
+    def setup_certificate(self, request_digest, source_digest, started_at):
+        manifest = {
+            "schema_version": 1,
+            "run_id": str(self.run.pk),
+            "operation_id": str(uuid4()),
+            "profile_id": "project-setup",
+            "profile_digest": self.executor.project_profiles["setup"].digest,
+            "source_digest": source_digest,
+            "context_digest": contract.digest([request_digest, source_digest]),
+            "phase": "setup",
+            "network_hosts": [],
+            "limits": self.executor.project_profiles["setup"].limits.__dict__,
+            "deadline": self.deadline,
+        }
+        certificate = {
+            "manifest": manifest,
+            "execution_identity": self.worker_identity,
+            "receipt_digest": contract.digest({"observation": manifest}),
+            "result_digest": contract.digest(manifest["operation_id"]),
+            "started_at": started_at,
+            "ended_at": started_at,
+            "binding": {
+                "request_digest": request_digest,
+                "policy_digest": self.run.configuration_snapshot["policy_digest"],
+                "context_digest": manifest["context_digest"],
+            },
+            "handoff_digest": contract.digest([]),
+        }
+        return {**certificate, "certificate_digest": contract.digest(certificate)}
+
+    def project_intake(self, *, include_junit=False):
+        from viberr_executor.project_setup import parse_request
+        from viberr_runner.test_factory_spec_sessions import PROJECT_PROPOSAL
+
+        checks = copy.deepcopy(PROJECT_PROPOSAL["checks"])
+        inputs = copy.deepcopy(PROJECT_PROPOSAL["inputs"])
+        if include_junit:
+            inputs.append({"path": "required suite", "sha256": ""})
+            checks.append(
+                {
+                    "cwd": ".",
+                    "argv": ["${VERIFIERS}/verify-suite", "${SOURCE}/required suite"],
+                    "evidence": [{"kind": "junit", "path": "scratch/suite"}],
+                    "subject": "source/required suite",
+                    "helper": {"path": "verify-suite", "text": "fixture verifier"},
+                }
+            )
+        request = parse_request(
+            {
+                **PROJECT_PROPOSAL,
+                "downloads": [],
+                "setup": [],
+                "inputs": inputs,
+                "checks": checks,
+            }
+        )
+        request_digest = contract.digest(request)
+        intent, result = self.record_role("intake", project_setup_digest=request_digest)
+        setup = self.setup_certificate(
+            request_digest, digest(self.original), result.payload["receipt"]["ended_at"]
+        )
+        baseline = {
+            "schema_version": 1,
+            "source_digest": digest(self.original),
+            "tree_sha": self.context.document["repository"]["base_tree_sha"],
+            "request_digest": request_digest,
+            "checks_digest": contract.digest(request["checks"]),
+            "check_count": len(request["checks"]),
+            "check_digests": [contract.digest(check) for check in request["checks"]],
+            "junit_checks": [1] if include_junit else [],
+            "verifier_digest": contract.digest([]),
+            "verifier_count": 0,
+            "required_paths_digest": contract.digest(
+                [entry["path"] for entry in request["inputs"]]
+            ),
+            "required_path_count": len(request["inputs"]),
+            "setup": setup,
+            "handoff": {
+                "operation_id": setup["manifest"]["operation_id"],
+                "receipt_digest": setup["receipt_digest"],
+                "files": [],
+            },
+        }
+        baseline["baseline_digest"] = contract.digest(baseline)
+        self.baseline = baseline
+        return self.bootstrap_artifact(
+            "intake", {**self.intake, "project_setup": baseline}, intent, result
+        )
+
+
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
     project_checks = AUTOMATIC_PROFILE_ID
+    publish_prs = False
+
+    def configure_before_claim(self, profile):
+        report = project_health(self)
+        self.assertEqual(report.status_code, 200, report.content)
 
     def enqueue_native_task(self):
         self.project.documentation_urls = [
@@ -761,7 +925,10 @@ class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
         self.assertEqual(self.item.source, QueueItem.Source.MANUAL)
         self.assertTrue(self.run.configuration_snapshot["issue_intake_required"])
         self.assertNotIn("documentation_urls", self.run.configuration_snapshot)
-        self.assertEqual(self.run.configuration_snapshot["fix_intent"], "publish")
+        self.assertEqual(self.run.configuration_snapshot["fix_intent"], "private")
+        self.assertIs(
+            self.run.configuration_snapshot["require_independent_review"], False
+        )
         factory = self.run.configuration_snapshot["effective"]["factory"]
         self.assertFalse(factory["enabled"])
         self.assertEqual(
@@ -769,13 +936,14 @@ class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
             self.run.configuration_snapshot["effective"]["implementation_model"],
         )
         claimed = self.run
+        self.terminate()
         finish_run(
             runner=self.runner,
             run_id=claimed.pk,
             claim_token=self.claim,
             status=QueueItem.Status.FAILED,
             outcome="waiting",
-            error_summary="The project lock must be refreshed.",
+            error_summary="The required project input is unavailable.",
         )
         claimed.refresh_from_db()
         self.assertIsNone(claimed.active_slot)
@@ -792,10 +960,64 @@ class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
             item.pk, [row["item_id"] for row in candidates(self.runner)["items"]]
         )
 
+    def test_legacy_or_stale_worker_health_cannot_authorize_a_new_automatic_claim(self):
+        self.terminate()
+        finish_run(
+            runner=self.runner,
+            run_id=self.run.pk,
+            claim_token=self.claim,
+            status=QueueItem.Status.FAILED,
+            outcome="waiting",
+            error_summary="Waiting for verified inputs.",
+        )
+        item = self.enqueue_native_task()
+        stale = int((timezone.now() - timedelta(minutes=2)).timestamp())
+        self.assertEqual(project_health(self, checked_at=stale).status_code, 200)
+        payload = {"run_id": str(uuid4()), **claim_hints(self.runner, item_id=item.pk)}
+        response = self.client.post(
+            reverse("runner_claim"), payload, content_type="application/json"
+        )
+        self.assertContains(
+            response, "qualified Automatic project setup worker", status_code=409
+        )
+        item.refresh_from_db()
+        self.assertEqual(item.status, QueueItem.Status.QUEUED)
+        self.assertEqual(project_health(self).status_code, 200)
+        type(self.project).objects.filter(pk=self.project.pk).update(
+            require_independent_review=True
+        )
+        required_review = {
+            "run_id": str(uuid4()),
+            **claim_hints(self.runner, item_id=item.pk),
+        }
+        held = self.client.post(
+            reverse("runner_claim"), required_review, content_type="application/json"
+        )
+        self.assertContains(
+            held, "requires configured independent project review", status_code=409
+        )
+        type(self.project).objects.filter(pk=self.project.pk).update(
+            require_independent_review=False
+        )
+        response = self.client.post(
+            reverse("runner_claim"), payload, content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        frozen = response.json()["run"]["configuration_snapshot"]
+        self.assertEqual(frozen["project_setup_version"], 1)
+        from viberr_executor.build_plan import PACKAGE_HOSTS
+
+        configured = native_fixture.RunnerSettings.objects.get(
+            pk=self.profile_id
+        ).execution_policy
+        self.assertEqual(
+            set(frozen["execution_policy"]["network_hosts"]),
+            set(configured["network_hosts"]) | set(PACKAGE_HOSTS),
+        )
+
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
-class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
-    project_checks = AUTOMATIC_PROFILE_ID
+class AutomaticIntakeTests(AutomaticFactoryFixture, TestCase):
 
     def test_project_setup_failure_admits_only_one_correction_on_its_frozen_claim(self):
         from viberr_executor.compact_profiles import PROJECT_SETUP_ARGV
@@ -926,7 +1148,7 @@ class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
             redacted_failure["proof"], redacted_failure["receipt_digest"]
         )
         with self.assertRaisesMessage(
-            ValidationError, "Native metadata violates its versioned contract."
+            RunConflict, "contains protected credential material"
         ):
             self.write("native_intent", redacted)
 
@@ -943,9 +1165,7 @@ class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
 
         self.run.configuration_snapshot.pop("project_setup_version")
         self.run.save(update_fields=["configuration_snapshot"])
-        with self.assertRaisesMessage(
-            RunConflict, "does not select a project setup correction"
-        ):
+        with self.assertRaisesMessage(RunConflict, "retired setup recipe"):
             self.write("native_intent", correction)
 
         self.run.configuration_snapshot["project_setup_version"] = 1
@@ -971,254 +1191,87 @@ class AutomaticIntakeTests(FactoryNativeFixture, TestCase):
         with self.assertRaisesMessage(RunConflict, "no available setup correction"):
             self.write("native_intent", repeated)
 
-    def test_fresh_tool_receipt_must_match_context_and_worker_without_a_correction(
-        self,
-    ):
-        from viberr_executor.tool_resolution import catalog_digest, reviewed_tool_pins
-        from viberr_runner.automatic import with_resolved_tools
-
+    def test_versioned_intake_cannot_authorize_legacy_automatic_checks(self):
         self.save_context()
-        intent, result = self.record_role("intake")
-        source = CandidateSource("c" * 40, "d" * 40, self.original)
-        requests = [{"name": "node", "version": "22.14.0"}]
-        draft = {**proposed_checks(), "tool_requests": requests}
-        draft["checks"][0]["argv"] = ["${TOOLS}/node/bin/node", "--test"]
-        packages = reviewed_tool_pins("node", "22.14.0", ".")
-        binding = {
-            "operation_id": str(uuid4()),
-            "source_digest": source.digest,
-            "policy_digest": self.common()["policy_digest"],
-            "worker_boot": self.worker_identity["worker_boot"],
-            "proposal_digest": contract.digest(draft),
-        }
-        checks = freeze_automatic_checks(
-            with_resolved_tools(
-                draft,
-                packages,
-                {
-                    **binding,
-                    "schema_version": 2,
-                    "request_digest": contract.digest(requests),
-                    "catalog_digest": catalog_digest(),
-                    "receipt_digest": "a" * 64,
-                    "packages_digest": contract.digest(packages),
-                },
-                binding=binding,
-            ),
-            source,
-        )
-        document = self.bootstrap_artifact(
-            "intake", {**self.intake, "automatic_checks": checks}, intent, result
-        )
-        for key, value in (
-            ("source_digest", "b" * 64),
-            ("policy_digest", "c" * 64),
-            ("worker_boot", str(uuid4())),
-        ):
-            with self.subTest(field=key):
-                moved = copy.deepcopy(document)
-                moved["payload"]["automatic_checks"]["tool_resolution"][key] = value
-                with self.assertRaisesMessage(
-                    RunConflict, "receipt for its source, policy and worker"
-                ):
-                    self.save_role_document(moved)
-        self.assertEqual(self.save_role_document(document).document, document)
-
-    def test_setup_correction_requires_an_owned_completed_initial_intake(self):
-        from viberr_executor.contracts import Limits
-        from viberr_executor.dynamic_build import BUILD_WAITING_EXPORT_ERROR
-        from viberr_executor.tool_resolution import (
-            tool_resolution_context,
-            tool_resolution_profile,
-        )
-        from viberr_executor.tool_resolution_task import (
-            TOOL_RELEASE_MISSING_EXIT,
-            TOOL_WAIT_REASONS,
-        )
-        from .native_services import require_unused_operations
-
-        self.save_context()
-        duplicate = self.role_intent()
-        _, result = self.record_role("intake")
-        with self.assertRaisesMessage(
-            RunConflict, "Reconcile the original factory role"
-        ):
-            self.write("native_intent", duplicate)
-
-        correction = self.role_intent()
-        session = NativeSession.from_data(correction["data"]["session"])
-        profile = tool_resolution_profile(
-            session.image_digest, Limits.parse(session.manifest["limits"])
-        )
-        context = tool_resolution_context(
-            [{"name": "npm:uglify-js", "version": "9999.9999.9999"}],
-            self.worker_identity["binding_digest"],
-            proposal={
-                "proposal_digest": "a" * 64,
-                "policy_digest": self.common()["policy_digest"],
-            },
-        )
-        manifest = {
-            **session.manifest,
-            "operation_id": str(uuid4()),
-            "profile_id": profile.profile_id,
-            "profile_digest": profile.digest,
-            "phase": profile.phase,
-            "network_hosts": list(profile.network_hosts),
-            "context_digest": contract.digest(context),
-        }
-        started = result.payload["receipt"]["ended_at"]
-        sealed_failure = {
+        document = self.project_intake()
+        proposal = {
             "schema_version": 1,
-            "run_id": manifest["run_id"],
-            "operation_id": manifest["operation_id"],
-            "execution_identity": self.worker_identity,
-            "exit_code": TOOL_RELEASE_MISSING_EXIT,
-            "terminated": True,
-            "timed_out": False,
-            "canceled": False,
-            "log_truncated": False,
-            "started_at": started,
-            "ended_at": started,
-            "log_digest": "b" * 64,
-            "log_bytes": 22,
-            "build_resources": {
-                "samples": 3,
-                "cgroup_memory_sampled_peak_bytes": 4096,
-                "workspace_sampled_peak_bytes": 4096,
-            },
-            "wait_reason": TOOL_WAIT_REASONS[TOOL_RELEASE_MISSING_EXIT],
-            "export_error": BUILD_WAITING_EXPORT_ERROR,
-        }
-        failure = {
-            "operation_id": manifest["operation_id"],
-            "receipt_digest": contract.digest(
+            "inputs": [],
+            "packages": [],
+            "checks": [
                 {
-                    "manifest": manifest,
-                    "result": sealed_failure,
-                    "boot": self.worker_identity["worker_boot"],
+                    "cwd": ".",
+                    "argv": ["./check"],
+                    "evidence": [{"kind": "junit", "path": "scratch/report"}],
                 }
-            ),
-            "deadline": self.deadline,
-            "reason": "release_unavailable",
-            "original_result_id": str(result.operation_id),
-            "proof": {
-                "manifest": manifest,
-                "result": sealed_failure,
-                "resolution_context": context,
-            },
+            ],
         }
-        correction["data"]["factory"]["setup_correction"] = failure
-        wrong = copy.deepcopy(correction)
-        wrong["data"]["factory"]["setup_correction"]["operation_id"] = wrong["data"][
-            "session"
-        ]["manifest"]["operation_id"]
-        with self.assertRaisesMessage(
-            ValidationError, "Native metadata violates its versioned contract."
-        ):
-            self.write("native_intent", wrong)
-        tampered = copy.deepcopy(correction)
-        tampered["data"]["factory"]["setup_correction"]["proof"]["result"][
-            "canceled"
-        ] = True
-        with self.assertRaisesMessage(
-            ValidationError, "Native metadata violates its versioned contract."
-        ):
-            self.write("native_intent", tampered)
-        moved = copy.deepcopy(correction)
-        moved_failure = moved["data"]["factory"]["setup_correction"]
-        moved_failure["proof"]["manifest"]["source_digest"] = "d" * 64
-        moved_failure["receipt_digest"] = contract.digest(
+        document["payload"]["automatic_checks"] = proposal
+        with self.assertRaises((RunConflict, ValidationError)):
+            self.save_role_document(document)
+
+    def test_archived_run_replays_its_claim_without_authorizing_dispatch(self):
+        self.save_context()
+        intent = self.role_intent()
+        snapshot = self.run.configuration_snapshot
+        snapshot.pop("project_setup_version")
+        snapshot.pop("project_setup_recipe_digest")
+        self.run.save(update_fields=["configuration_snapshot"])
+        replay = self.client.post(
+            reverse("runner_claim"),
             {
-                "manifest": moved_failure["proof"]["manifest"],
-                "result": sealed_failure,
-                "boot": self.worker_identity["worker_boot"],
+                "run_id": str(self.run.pk),
+                "item_id": self.item.pk,
+                "profile_id": self.profile_id,
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(replay.status_code, 200, replay.content)
+        response = self.post(
+            "runner_artifact",
+            {
+                "operation_id": str(uuid4()),
+                "claim_token": str(self.claim),
+                "kind": "native_intent",
+                "data": intent,
+            },
+        )
+        self.assertContains(response, "retired setup recipe", status_code=409)
+        self.assertFalse(self.run.evidence.filter(kind="native_intent").exists())
+
+    def test_factory_accept_artifact_requires_a_protected_frozen_setup(self):
+        self.save_context()
+        document = self.project_intake()
+        missing = copy.deepcopy(document)
+        missing["payload"].pop("project_setup")
+        with self.assertRaises((ValidationError, RunConflict)):
+            self.save_role_document(missing)
+        stale = copy.deepcopy(document)
+        baseline = stale["payload"]["project_setup"]
+        baseline["setup"]["binding"]["policy_digest"] = "1" * 64
+        baseline["setup"]["certificate_digest"] = contract.digest(
+            {
+                key: entry
+                for key, entry in baseline["setup"].items()
+                if key != "certificate_digest"
             }
         )
-        with self.assertRaisesMessage(
-            RunConflict, "differs from the original completed intake"
-        ):
-            self.write("native_intent", moved)
-        late = copy.deepcopy(correction)
-        late["data"]["session"]["manifest"]["deadline"] = (
-            contract.timestamp(self.deadline) + timedelta(seconds=1)
-        ).isoformat()
-        with self.assertRaisesMessage(
-            RunConflict, "differs from the original completed intake"
-        ):
-            self.write("native_intent", late)
-
-        corrected_intent = self.write("native_intent", correction)
-        overlapping = self.role_intent()
-        overlapping["data"]["session"]["manifest"]["operation_id"] = failure[
-            "operation_id"
-        ]
-        with self.assertRaisesMessage(
-            RunConflict, "operation identity was already registered"
-        ):
-            require_unused_operations(self.run, overlapping)
-        repeated = self.role_intent()
-        repeated["data"]["factory"]["setup_correction"] = failure
-        with self.assertRaisesMessage(RunConflict, "no available setup correction"):
-            self.write("native_intent", repeated)
-        original_intent = self.run.evidence.get(
-            operation_id=result.payload["intent_id"]
+        baseline["baseline_digest"] = contract.digest(
+            {key: entry for key, entry in baseline.items() if key != "baseline_digest"}
         )
-        document = self.bootstrap_artifact(
-            "intake", self.intake, original_intent, result
+        with self.assertRaisesMessage(RunConflict, "source, policy or worker"):
+            self.save_role_document(stale)
+        accepted = self.post(
+            "runner_factory_artifacts",
+            {
+                "operation_id": document["operation_id"],
+                "claim_token": str(self.claim),
+                "document": document,
+            },
         )
-        with self.assertRaisesMessage(RunConflict, "must use the corrected execution"):
-            self.save_role_document(document)
-        corrected_operation = session.manifest["operation_id"]
-        observed = self.observed(corrected_operation, self.original, self.original)
-        self.write(
-            "native_agent",
-            contract.agent_result(
-                intent_id=str(corrected_intent.operation_id),
-                session=session,
-                observed=observed,
-                outcome={
-                    "result": observed["result"],
-                    "artifact": observed["result"]["artifact"],
-                    "source": self.original,
-                    "successful": True,
-                    "session_id": "ses_correction",
-                    "agent_version": CODEX_VERSION,
-                },
-            ),
-        )
-        failure_observed = {
-            "state": "exited",
-            "operation_id": manifest["operation_id"],
-            "descendants_terminated": True,
-            "execution_identity": self.worker_identity,
-            "worker_boot": self.worker_identity["worker_boot"],
-            "result": sealed_failure,
-        }
-        termination = contract.termination_record(
-            intent_ids=[
-                str(original_intent.operation_id),
-                str(corrected_intent.operation_id),
-            ],
-            operations=[*self.operations, observed, failure_observed],
-            local_processes=[],
-            publications=[],
-        )
-        self.write("native_termination", termination)
-
-    def test_factory_accept_artifact_requires_a_frozen_automatic_proposal(self):
-        self.save_context()
-        intent, result = self.record_role("intake")
-        document = self.bootstrap_artifact("intake", self.intake, intent, result)
-        with self.assertRaisesMessage(
-            RunConflict, "versioned Automatic checks proposal"
-        ):
-            self.save_role_document(document)
-        candidate = CandidateSource("c" * 40, "d" * 40, self.original)
-        checks = freeze_automatic_checks(proposed_checks(), candidate)
-        document["payload"] = {**self.intake, "automatic_checks": checks}
-        saved = self.save_role_document(document)
-        self.assertEqual(saved.document["payload"]["automatic_checks"], checks)
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.assertEqual(self.save_role_document(document).document, document)
+        self.assertNotIn("private response", str(accepted.content))
 
     def test_automatic_check_question_requires_termination_and_reaches_operator_views(
         self,
@@ -2378,7 +2431,11 @@ class FactoryGenerationTests(FactoryNativeFixture, TestCase):
     def test_web_visual_proof_binds_reviewers_to_the_registered_browser(self):
         from viberr_executor.contracts import Limits
         from viberr_executor.local_services import browser_profile
+        from viberr_executor.validation_profile import STDLIB_PROFILE_ID
         from viberr_runner.factory_visual import expected_visual_inputs
+
+        from .factory_native import required_visual_artifact
+        from .factory_services import bind_visual
 
         native_fixture.NativeProtocolMixin.complete_validation(self)
         checks = self.save_candidate_artifact(
@@ -2486,6 +2543,23 @@ class FactoryGenerationTests(FactoryNativeFixture, TestCase):
             workspace=self.workspace_entry,
         )
         self.assertIn(str(visual.pk), decision.document["payload"]["artifact_ids"])
+
+        unsupported = copy.deepcopy(self.run.configuration_snapshot)
+        unsupported["execution_policy"]["validation_profile"] = STDLIB_PROFILE_ID
+        binding = {
+            key: routing.document[key]
+            for key in ("specification_id", "source_digest", "tree_sha", "head_sha")
+        }
+        reason = (
+            "Required web visual proof is unavailable for this fixed validation recipe."
+        )
+        with patch.object(self.run, "configuration_snapshot", unsupported):
+            with self.assertRaisesMessage(RunConflict, reason):
+                bind_visual(self.run, visual.document, self.context)
+            with self.assertRaisesMessage(RunConflict, reason):
+                required_visual_artifact(
+                    self.run, self.context, routing, binding, routing.round
+                )
 
     def complete_validation(self):
         super().complete_validation()

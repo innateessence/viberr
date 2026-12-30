@@ -7,8 +7,7 @@ import re
 import shutil
 import stat
 
-from .contracts import canonical, digest, identifier
-from .dynamic_build import BuildWaiting
+from .contracts import BuildWaiting, identifier
 from .worker_resources import MIB
 
 MAX_CACHE_BYTES = 2048 * MIB
@@ -26,10 +25,6 @@ class InvalidBlob(ValueError):
 def require_active(cancel):
     if cancel.is_set():
         raise BuildWaiting("Build package preparation stopped or expired.")
-
-
-def cache_key(package):
-    return digest(canonical([package.name, package.version, package.sha256]))
 
 
 def immutable_blob(info):
@@ -129,51 +124,6 @@ class BuildCache:
                 removed = True
         if removed:
             sync_directory(self.directory)
-
-    def seed(self, directory, packages, cancel, *, download):
-        missing = {}
-        seeded = set()
-        generations = self.generations()
-        try:
-            for package in packages:
-                require_active(cancel)
-                key = cache_key(package)
-                entries = [path / key for path in generations]
-                if package.sha256 in seeded:
-                    if not any(entry.exists() for entry in entries):
-                        missing[key] = package
-                    continue
-                for entry in entries:
-                    if not (entry.exists() or entry.is_symlink()):
-                        continue
-                    try:
-                        verified_copy(
-                            entry,
-                            directory / package.sha256,
-                            package,
-                            cancel,
-                            cached=True,
-                        )
-                    except InvalidBlob:
-                        entry.unlink(missing_ok=True)
-                    else:
-                        seeded.add(package.sha256)
-                        break
-                else:
-                    missing[key] = package
-            for path in generations:
-                if not any(path.iterdir()):
-                    path.rmdir()
-        except OSError:
-            raise BuildWaiting(
-                "Verified build packages could not fit in the worker workspace."
-            ) from None
-        requested = {package.sha256 for package in packages}
-        if not download and requested != seeded:
-            raise BuildWaiting(
-                "A verified build package is missing or corrupt. Prepare setup again."
-            )
-        return missing, seeded
 
     def make_room(self, missing, protected):
         additions = sum(package.size for package in missing.values())

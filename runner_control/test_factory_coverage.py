@@ -116,6 +116,7 @@ class BatchedFactoryFixture(FactoryNativeFixture):
             session.manifest["operation_id"], self.changed, self.changed
         )
         observed["result"]["started_at"] = observed["result"]["ended_at"]
+        self.operations.append(observed)
         return native.agent_result(
             intent_id=str(intent.operation_id),
             session=session,

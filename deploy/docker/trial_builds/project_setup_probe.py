@@ -4,12 +4,17 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from socket import create_connection
+import sys
 from time import monotonic, sleep
+from urllib.error import HTTPError
+from urllib.request import Request
 from uuid import uuid4
 
 from viberr_executor.artifacts import pack
 from viberr_executor.client import Client
+from viberr_executor.compact_protocol import PREFIX
 from viberr_executor.contracts import Manifest, Profile, canonical, digest
+from viberr_executor.project_acquisition import acquisition_hosts
 from viberr_executor.project_setup import (
     PROJECT_PROFILES,
     context_document,
@@ -164,15 +169,30 @@ def request(setup, *, downloads=(), handoff=()):
     }
 
 
+def trial_scope(seconds):
+    return (
+        str(uuid4()),
+        (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(),
+    )
+
+
 class Trial:
-    def __init__(self, client, source, proposal, *, seconds=480):
+    def __init__(
+        self,
+        client,
+        source,
+        proposal,
+        *,
+        seconds=480,
+        hosts=(HOST,),
+        policy=None,
+        scope=None,
+    ):
         self.client = client
-        self.source = pack(source)
+        self.source = source if isinstance(source, bytes) else pack(source)
         self.request = proposal
-        self.run_id = str(uuid4())
-        self.deadline = (
-            datetime.now(timezone.utc) + timedelta(seconds=seconds)
-        ).isoformat()
+        self.hosts = hosts
+        self.run_id, self.deadline = scope or trial_scope(seconds)
         self.status = client.capabilities()
         if not self.status["qualified"] or not self.status["accepting_work"]:
             raise RuntimeError("Use a newly qualified disposable worker.")
@@ -186,10 +206,14 @@ class Trial:
                 "binding_digest",
             )
         }
-        self.policy_digest = digest(canonical({"public_download_hosts": [HOST]}))
-        client.upload("source", self.source)
+        self.policy_digest = (
+            policy.digest
+            if policy
+            else digest(canonical({"public_download_hosts": list(hosts)}))
+        )
+        assert client.upload("source", self.source)["sha256"] == digest(self.source)
 
-    def start(self, mode, **kwargs):
+    def prepare(self, mode, *, grant=None, expected_denial=None, **kwargs):
         profile_data = next(
             row
             for row in self.status["profiles"]
@@ -211,7 +235,13 @@ class Trial:
             **kwargs,
         )
         content = canonical(document)
-        self.client.upload("context", content)
+        assert self.client.upload("context", content)["sha256"] == digest(content)
+        if grant is None:
+            grant = (
+                acquisition_hosts(document["download_batch"], self.hosts)
+                if mode == "acquire"
+                else []
+            )
         manifest = Manifest.parse(
             {
                 "schema_version": 1,
@@ -224,11 +254,18 @@ class Trial:
                 "phase": profile.phase,
                 "limits": profile.data()["limits"],
                 "deadline": self.deadline,
-                "network_hosts": [HOST] if mode == "acquire" else [],
+                "network_hosts": grant,
             },
             profile,
         )
-        self.client.prepare(manifest.data())
+        if expected_denial is None:
+            self.client.prepare(manifest.data())
+        else:
+            expect_prepare_denial(self.client.worker, manifest, expected_denial)
+        return manifest, document
+
+    def start(self, mode, **kwargs):
+        manifest, document = self.prepare(mode, **kwargs)
         self.client.start(manifest.operation_id)
         return manifest, document
 
@@ -284,6 +321,59 @@ class Trial:
         return receipt, evidence
 
 
+def expect_prepare_denial(worker, manifest, expected):
+    # The normal SDK intentionally discards error bodies. Read the exact bounded denial for this test.
+    request = Request(
+        worker.url + PREFIX + "/v1/prepare",
+        data=canonical(manifest.data()),
+        headers={
+            "Authorization": "Bearer " + worker.token,
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with worker.opener.open(request, timeout=30):
+            pass
+    except HTTPError as error:
+        with error:
+            body = error.read(2049)
+        document = json.loads(body) if error.code == 400 and len(body) <= 2048 else {}
+        message = document.get("error") if isinstance(document, dict) else None
+        if error.code == 400 and isinstance(message, str) and expected in message:
+            return
+        raise RuntimeError(
+            f"Expected worker denial containing {expected!r}; received HTTP {error.code}."
+        ) from None
+    raise RuntimeError(f"The qualified worker did not reject {expected}.")
+
+
+def denied(trial, mode, expected, **kwargs):
+    trial.prepare(mode, expected_denial=expected, **kwargs)
+    return expected
+
+
+def acquisition_denials(client):
+    proposal = request([], downloads=[JINJA])
+    ungranted = Trial(client, {}, proposal)
+    outside = Trial(
+        client, {}, request([], downloads=[{**JINJA, "url": f"https://{HOST}/outside"}])
+    )
+    aliased = Trial(
+        client, {}, request([], downloads=[{**JINJA, "metadata_url": JINJA["url"]}])
+    )
+    return {
+        "missing_grant": denied(
+            ungranted, "acquire", "approved public paths", grant=[]
+        ),
+        "path_outside_grant": denied(
+            outside, "acquire", "approved public paths", grant=[HOST]
+        ),
+        "self_attested_input": denied(
+            aliased, "acquire", "own integrity metadata", grant=[HOST]
+        ),
+    }
+
+
 def live_targets():
     with create_connection(("worker", 8791), timeout=5) as control:
         worker, worker_port = control.getpeername()[:2]
@@ -337,6 +427,14 @@ def cold_setup(client):
         ),
     )
     initial, acquired = trial.complete("acquire")
+    forged_input = {**acquired["inputs"][0], "sha256": "0" * 64}
+    denied(
+        trial,
+        "setup",
+        "sealed acquisition inventory",
+        verified_inputs=[forged_input],
+        prior_receipts=[initial],
+    )
     discovery, pending = trial.complete(
         "setup", verified_inputs=acquired["inputs"], prior_receipts=[initial]
     )
@@ -442,7 +540,7 @@ def limits_and_cleanup(client):
     return reports
 
 
-if __name__ == "__main__":
+def qualified_client():
     if os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") != "1":
         raise RuntimeError(
             "The project setup probe requires the disposable qualification stack."
@@ -452,11 +550,19 @@ if __name__ == "__main__":
         raise RuntimeError(
             "Use the disposable runner's authenticated mediation client."
         )
+    return executor
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in {"offline", "public"}:
+        raise SystemExit("Select the offline or public project setup probe.")
+    executor = qualified_client()
     print(
         json.dumps(
             {
                 "state": "passed",
-                "cold_setup": cold_setup(executor),
+                "acquisition_denials": acquisition_denials(executor),
+                "cold_setup": cold_setup(executor) if sys.argv[1] == "public" else None,
                 "limits": limits_and_cleanup(executor),
             },
             sort_keys=True,

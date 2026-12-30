@@ -1,30 +1,21 @@
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, call
 
-from viberr_executor.artifacts import pack
-from viberr_executor.build_plan import package_host, parse_build_plan
+from viberr_executor.artifacts import extract, pack
 from viberr_executor.contracts import canonical, digest
-from viberr_executor.tool_resolution import (
-    TOOL_RESOLUTION_PROFILE_ID,
-    catalog_digest,
-    package_pin,
-    reviewed_packages,
-    tool_resolution_catalog,
-)
+from viberr_executor.project_setup import PROJECT_PROFILES
 from viberr_executor.validation_profile import ValidationProfile
-from viberr_runner.automatic import (
-    AutomaticChecksError,
-    freeze_automatic_checks,
-    proposed_tool_requests,
-    resolve_automatic_checks,
-    with_resolved_tools,
-)
-from viberr_runner.factory_routing import (
-    content_visual_kinds,
-    default_configuration,
-    route,
-)
+from viberr_runner.automatic import AutomaticChecksError
+from viberr_runner.factory_roles import prompt
 from viberr_runner.native_validation import CandidateSource
+from viberr_runner.project_setup import (
+    freeze_project_setup,
+    protected_project_inputs,
+    rebind_project_setup,
+)
 
 from .trial_builds import rehearsal_build, rehearsal_runner
 
@@ -34,180 +25,229 @@ class RehearsalBuildTests(TestCase):
         return CandidateSource("1" * 40, "2" * 40, pack(files))
 
     def freeze(self, issue_number, source):
-        proposal = rehearsal_build.automatic_proposal(
-            issue_number, source.archive, tool_resolution_catalog()
-        )
-        requests = proposed_tool_requests(proposal)
-        self.assertEqual(proposal["packages"], [])
-        self.assertEqual(
-            [row["name"] for row in requests], ["corretto", "kotlin", "node"]
-        )
-        packages = [
-            package_pin(pin)
-            for row in requests
-            for pin in reviewed_packages()[row["name"], row["version"]]
-        ]
-        resolved = with_resolved_tools(
-            proposal,
-            packages,
-            {
-                "operation_id": "f04bfc3e-a0ed-44ae-9238-cb0304edb72a",
-                "source_digest": source.digest,
-                "catalog_digest": catalog_digest(),
-                "receipt_digest": "3" * 64,
-                "packages_digest": digest(canonical(packages)),
-            },
-        )
-        return freeze_automatic_checks(resolved, source)
+        proposal = rehearsal_build.automatic_proposal(issue_number, source.archive)
+        request = freeze_project_setup(proposal, source, allow_anticipated=True)
+        return {
+            "request": request,
+            "protected_inputs": protected_project_inputs(request, source),
+        }
 
-    def test_first_candidate_discovers_locked_compiler_from_plan_only_base(self):
-        base = rehearsal_build.base_files()
-        self.assertEqual(list(base), ["PLAN.md"])
-        source = self.source(base)
+    def test_plan_only_intake_requires_candidate_sources_and_behavior(self):
+        source = self.source(rehearsal_build.base_files())
         frozen = self.freeze(1, source)
-        self.assertEqual(frozen["inputs"][0]["sha256"], digest(base["PLAN.md"][1]))
-        with self.assertRaisesRegex(
-            AutomaticChecksError, "Required build input is missing"
-        ):
-            resolve_automatic_checks(frozen, source)
-
+        request = frozen["request"]
+        self.assertEqual(request["downloads"], [])
+        self.assertEqual(frozen["protected_inputs"], [])
+        self.assertEqual(
+            {item["path"] for item in request["inputs"] if not item["sha256"]},
+            {"frame-reader.sh", "frame-test.sh", "package-frame.py"},
+        )
+        with self.assertRaises(AutomaticChecksError):
+            rebind_project_setup(frozen, source)
         candidate = self.source(rehearsal_build.candidate_files(1))
-        plan = parse_build_plan(resolve_automatic_checks(frozen, candidate))
-        self.assertEqual(
-            {package_host(pin) for pin in plan.packages},
-            {"corretto.aws", "nodejs.org", "repo.maven.apache.org"},
-        )
-        self.assertEqual(
-            {(pin.name, pin.version) for pin in plan.packages if pin.format == "file"},
-            rehearsal_build.COMPILER_ARTIFACTS,
-        )
-        self.assertEqual(len(plan.packages), len(frozen["packages"]))
+        rebound = rebind_project_setup(frozen, candidate)
+        self.assertTrue(all(item["sha256"] for item in rebound["inputs"]))
+        self.assertEqual(rebound["checks"], request["checks"])
+        self.assertEqual(sum("behavior" in check for check in rebound["checks"]), 1)
 
-    def test_intake_requires_the_source_plan_and_advertised_toolchain(self):
-        base = rehearsal_build.base_files()
+    def test_followup_preserves_existing_verifiers_and_adds_new_behavior(self):
+        base = rehearsal_build.candidate_files(1)
         source = self.source(base)
-        catalog = tool_resolution_catalog()
-        plan = base["PLAN.md"][1].replace(b"JVM Kotlin", b"unspecified")
-        changed = self.source({"PLAN.md": (0o644, plan)})
-        with self.assertRaisesRegex(RuntimeError, "PLAN.md must describe"):
-            rehearsal_build.automatic_proposal(1, changed.archive, catalog)
-        with self.assertRaisesRegex(RuntimeError, "catalog does not advertise"):
-            rehearsal_build.automatic_proposal(
-                1, source.archive, [row for row in catalog if row["name"] != "node"]
-            )
+        frozen = self.freeze(2, source)
+        self.assertEqual(
+            [item["path"] for item in frozen["protected_inputs"]],
+            ["frame-test.sh", "package-frame.py"],
+        )
+        candidate = rehearsal_build.candidate_files(2)
+        rebound = rebind_project_setup(frozen, self.source(candidate))
+        self.assertEqual(sum("behavior" in check for check in rebound["checks"]), 2)
+        self.assertEqual(set(base) & set(candidate), set(base))
+        for path in base:
+            self.assertEqual(candidate[path], base[path])
 
-        node = next(row for row in catalog if row["name"] == "node")
-        node["version"] = "22.15.0"
-        proposal = rehearsal_build.automatic_proposal(1, source.archive, catalog)
-        self.assertIn({"name": "node", "version": "22.15.0"}, proposal["tool_requests"])
+        changed = {**candidate, "frame-test.sh": (0o755, b"substituted\n")}
+        with self.assertRaisesRegex(AutomaticChecksError, "verifier input"):
+            rebind_project_setup(frozen, self.source(changed))
 
-    def test_provider_delegates_pre_edit_resolution_and_preserves_its_scope(self):
+    def test_frozen_rehearsal_suite_checks_application_and_writes_its_own_junit(self):
+        frozen = self.freeze(1, self.source(rehearsal_build.base_files()))
+        check = frozen["request"]["checks"][0]
+        files = rehearsal_build.candidate_files(1)
+        for name, additions in (
+            ("working", {}),
+            (
+                "broken application",
+                {"frame-reader.sh": (0o755, b"#!/bin/sh\nprintf 'frame=0\\n'\n")},
+            ),
+            (
+                "forged report",
+                {
+                    "frame-test.sh": (
+                        0o755,
+                        b"#!/bin/sh\nprintf '<testsuite tests=\"2\"/>\\n'\n",
+                    )
+                },
+            ),
+            ("skipped suite", {"frame-test.sh": (0o755, b"#!/bin/sh\nexit 0\n")}),
+        ):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                root = Path(directory)
+                source, scratch = root / "source", root / "scratch"
+                extract(pack({**files, **additions}), source)
+                scratch.mkdir()
+                helper = root / check["helper"]["path"]
+                helper.write_text(check["helper"]["text"])
+                helper.chmod(0o755)
+                argv = [
+                    value.replace("${VERIFIERS}", str(root))
+                    .replace("${SOURCE}", str(source))
+                    .replace("${SCRATCH}", str(scratch))
+                    for value in check["argv"]
+                ]
+                result = subprocess.run(
+                    argv, cwd=source, capture_output=True, timeout=3
+                )
+                report = scratch / Path(rehearsal_build.SUITE).name
+                self.assertEqual(result.returncode, 0 if name == "working" else 1)
+                if name == "working":
+                    self.assertIn(b'tests="2"', report.read_bytes())
+                else:
+                    self.assertFalse(report.exists())
+
+    def provider(self):
         worker = Mock()
         worker.capabilities.return_value = {
             "instance_id": "worker",
             "worker_boot": "boot",
             "binding_digest": "a" * 64,
+            "profiles": [],
         }
         worker.upload.side_effect = lambda kind, data: {"sha256": digest(data)}
-        provider = rehearsal_runner.Provider(
+        return (
+            rehearsal_runner.Provider(
+                worker,
+                ValidationProfile("sha256:" + "a" * 64, "sha256:" + "b" * 64, "c" * 64),
+                rehearsal_runner.Interruptions(),
+                rehearsal_build,
+            ),
             worker,
-            ValidationProfile("sha256:" + "a" * 64, "sha256:" + "b" * 64, "c" * 64),
-            rehearsal_runner.Interruptions(),
-            rehearsal_build,
         )
-        provider.current_run = ("run", 1, False)
+
+    def test_provider_delegates_exact_offline_setup_and_rejects_other_scope(self):
+        provider, worker = self.provider()
         source = pack(rehearsal_build.base_files())
-        context = canonical({"kind": "tool-resolution"})
+        context = canonical({"mode": "setup"})
         manifest = {
-            "profile_id": TOOL_RESOLUTION_PROFILE_ID,
+            "profile_id": PROJECT_PROFILES["setup"],
             "phase": "setup",
             "run_id": "run",
-            "operation_id": "resolve",
+            "operation_id": "prepare",
             "source_digest": provider.upload("source", source)["sha256"],
             "context_digest": provider.upload("context", context)["sha256"],
+            "network_hosts": [],
         }
-        with self.assertRaisesRegex(RuntimeError, "after intake"):
+        with self.assertRaisesRegex(RuntimeError, "scoped claim"):
             provider.prepare(manifest)
+        provider.current_run = ("run", 1, False)
+        with self.assertRaisesRegex(RuntimeError, "offline authority"):
+            provider.prepare({**manifest, "network_hosts": ["registry.example.org"]})
         worker.upload.assert_not_called()
 
-        provider.calls.append({"run_id": "run", "role": "intake"})
         self.assertIs(provider.prepare(manifest), worker.prepare.return_value)
         self.assertEqual(
             worker.upload.call_args_list,
             [call("source", source), call("context", context)],
         )
         worker.prepare.assert_called_once_with(manifest)
-        self.assertIs(provider.start("resolve"), worker.start.return_value)
-        worker.start.assert_called_once_with("resolve")
-        self.assertIs(provider.status("resolve"), worker.status.return_value)
+        self.assertIs(provider.start("prepare"), worker.start.return_value)
+        worker.start.assert_called_once_with("prepare")
+        self.assertIs(provider.status("prepare"), worker.status.return_value)
         self.assertIs(
-            provider.termination_receipt("resolve"),
+            provider.termination_receipt("prepare"),
             worker.termination_receipt.return_value,
         )
-        self.assertNotIn("resolve", provider.manifests)
+        self.assertNotIn("prepare", provider.manifests)
 
-        with self.assertRaisesRegex(RuntimeError, "once after intake"):
-            provider.prepare({**manifest, "operation_id": "duplicate"})
-        offline = {
-            **manifest,
-            "profile_id": "dynamic-build-validation",
-            "phase": "validation",
-            "operation_id": "offline",
-            "network_hosts": [],
-            "context_digest": provider.upload(
-                "context",
-                canonical(
-                    {"environment_preparation": {"resolution_operation_id": "resolve"}}
-                ),
-            )["sha256"],
-        }
-        self.assertIs(provider.prepare(offline), worker.prepare.return_value)
-        worker.prepare.assert_called_with(offline)
-        self.assertIs(provider.start("offline"), worker.start.return_value)
-        self.assertNotIn("offline", provider.manifests)
-        with self.assertRaisesRegex(RuntimeError, "original tool resolution"):
-            provider.prepare({**offline, "network_hosts": ["nodejs.org"]})
+    def test_provider_delegates_verification_only_for_its_prepared_candidate(self):
+        provider, worker = self.provider()
         provider.current_run = ("run", 1, True)
-        with self.assertRaisesRegex(RuntimeError, "after intake"):
-            provider.prepare(manifest)
-        self.assertEqual(worker.prepare.call_count, 2)
+        candidate = rehearsal_build.candidate_files(1)
+        source = pack(candidate)
+        source_digest = provider.upload("source", source)["sha256"]
+        setup_context = canonical({"mode": "setup"})
+        setup = {
+            "profile_id": PROJECT_PROFILES["setup"],
+            "phase": "setup",
+            "run_id": "run",
+            "operation_id": "setup",
+            "source_digest": source_digest,
+            "context_digest": provider.upload("context", setup_context)["sha256"],
+            "deadline": "deadline",
+            "network_hosts": [],
+        }
+        context = canonical(
+            {"mode": "verify", "verification": {"setup_operation_id": "setup"}}
+        )
+        verification = {
+            **setup,
+            "profile_id": PROJECT_PROFILES["verify"],
+            "phase": "validation",
+            "operation_id": "verify",
+            "context_digest": provider.upload("context", context)["sha256"],
+        }
+        with self.assertRaisesRegex(
+            RuntimeError, "requires setup for this exact rehearsal candidate"
+        ):
+            provider.prepare(verification)
+        provider.prepare(setup)
+        worker.reset_mock()
+        base = pack(rehearsal_build.base_files())
+        changed_mode = pack(
+            {**candidate, "frame-reader.sh": (0o644, candidate["frame-reader.sh"][1])}
+        )
+        for changes in (
+            {"phase": "setup"},
+            {"profile_id": PROJECT_PROFILES["setup"]},
+            {"run_id": "different-run"},
+            {"source_digest": provider.upload("source", base)["sha256"]},
+            {"source_digest": provider.upload("source", changed_mode)["sha256"]},
+            {"network_hosts": ["registry.example.org"]},
+        ):
+            with (
+                self.subTest(changes=changes),
+                self.assertRaisesRegex(RuntimeError, "offline authority"),
+            ):
+                provider.prepare({**verification, **changes})
+        with self.assertRaisesRegex(
+            RuntimeError, "requires setup for this exact rehearsal candidate"
+        ):
+            provider.prepare({**verification, "deadline": "different-deadline"})
+        worker.prepare.assert_not_called()
+        worker.upload.assert_not_called()
 
-    def test_protocol_candidate_preserves_bootstrap_and_requires_exact_vectors(self):
-        first = rehearsal_build.candidate_files(1)
-        second = rehearsal_build.candidate_files(2)
-        self.assertEqual({path: second[path] for path in first}, first)
-        self.assertFalse(any(path.startswith(".github/workflows/") for path in second))
-        vectors = rehearsal_build.VECTORS
-        frozen = self.freeze(2, self.source(first))
-        plan = parse_build_plan(resolve_automatic_checks(frozen, self.source(second)))
-        locks = {lock.path: lock.sha256 for lock in plan.locks}
-        self.assertEqual(locks[vectors], digest(second[vectors][1]))
-        self.assertIn("${SOURCE}/" + vectors, plan.checks[1].argv)
-        self.assertIn("protocol.test.mjs", plan.checks[2].argv)
-        del second[vectors]
-        with self.assertRaisesRegex(AutomaticChecksError, r"protocol/vectors\.txt"):
-            resolve_automatic_checks(frozen, self.source(second))
+        self.assertIs(provider.prepare(verification), worker.prepare.return_value)
+        self.assertEqual(
+            worker.upload.call_args_list,
+            [call("source", source), call("context", context)],
+        )
+        worker.prepare.assert_called_once_with(verification)
+        self.assertEqual(provider.setup_operations, {"setup": setup})
+        self.assertIs(provider.start("verify"), worker.start.return_value)
+        worker.start.assert_called_once_with("verify")
 
-    def test_rehearsal_candidates_route_to_code_and_security_review(self):
-        before = rehearsal_build.base_files()
-        intake = {"risk": "low", "surfaces": ["security"]}
-        for issue in (1, 2):
-            with self.subTest(issue=issue):
-                after = rehearsal_build.candidate_files(issue)
-                paths = sorted(
-                    path
-                    for path in before.keys() | after.keys()
-                    if before.get(path) != after.get(path)
-                )
-                routing = route(
-                    default_configuration(),
-                    intake,
-                    paths,
-                    visual_paths=content_visual_kinds(paths, before, after),
-                )
-                self.assertEqual(routing["visual_requirements"], [])
-                self.assertEqual(
-                    routing["required_reviewers"],
-                    ["reviewer-code", "reviewer-security"],
-                )
-                before = after
+    def test_retained_builder_prompt_requires_the_actual_unchanged_candidate_instruction(
+        self,
+    ):
+        config = {"roles": {"build": {}}}
+        context = {
+            "source": {
+                "body": "Inspect the complete retained candidate and attest to. Keep every file byte and mode unchanged."
+            }
+        }
+        for retained in (False, True):
+            text, _, _ = prompt(
+                "build", context, config, retained_replay=retained, project_setup={}
+            )
+            rehearsal_runner.require_retained_builder_prompt(text, retained)
+            with self.assertRaisesRegex(RuntimeError, "build authorization"):
+                rehearsal_runner.require_retained_builder_prompt(text, not retained)

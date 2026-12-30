@@ -1,6 +1,9 @@
+from contextlib import contextmanager
 import fcntl
+from itertools import islice
 import os
 import shutil
+import stat
 from time import monotonic
 from pathlib import Path
 from typing import Any, Callable
@@ -8,10 +11,12 @@ from uuid import UUID
 
 from .client import APIError, AuthenticationError, Client, InvalidResponse
 from .journal import Journal, JournalError
+from .native_contract import identifier, sha
 from datetime import UTC, datetime
 
 MINIMUM_FREE_BYTES = 1024 * 1024 * 1024
 OCCUPIED_CLEANUP_INTERVAL = 30
+PROJECT_BASELINE_BATCH = 100
 
 
 class Maintenance:
@@ -32,6 +37,7 @@ class Maintenance:
         self.mediation = mediation
         self.next_occupied_cleanup = 0.0
         self.worker_health = worker_health
+        self.project_baseline_entries = None
 
     def has_disk_capacity(self) -> bool:
         return self.disk_usage(self.journal.directory).free >= MINIMUM_FREE_BYTES
@@ -97,10 +103,27 @@ class Maintenance:
 
     def __call__(self, state: dict[str, Any], configuration: dict[str, Any]) -> bool:
         self.connection_cleanup(state)
-        report = self.client.request("POST", "/api/v1/runner/retention/", {})
+        active = (state.get("run") or {}).get("run", {})
+        protected = {
+            state.get("remote_active_run_id"),
+            active.get("id"),
+            (state.get("operation") or {}).get("run_id"),
+        }
+        baseline_protected = protected | {
+            (active.get("configuration_snapshot") or {}).get(
+                "project_setup_baseline_run_id"
+            )
+        }
+        selected = self.project_baseline_candidates(baseline_protected)
+        report = self.client.request(
+            "POST",
+            "/api/v1/runner/retention/",
+            {"project_baseline_run_ids": selected} if selected else {},
+        )
         candidates = report.get("workspaces")
         if (
-            report.get("schema_version") != 1
+            type(report.get("schema_version")) is not int
+            or report["schema_version"] != 1
             or not isinstance(candidates, list)
             or len(candidates) > 100
         ):
@@ -110,12 +133,9 @@ class Maintenance:
         counters = state.setdefault(
             "maintenance", {"removed": 0, "missing": 0, "busy": 0}
         )
-        protected = {
-            state.get("remote_active_run_id"),
-            (state.get("run") or {}).get("run", {}).get("id"),
-        }
-        if state.get("operation"):
-            protected.add(state["operation"].get("run_id"))
+        self.remove_project_baselines(
+            report.get("project_baseline_receipts", None if selected else {}), selected
+        )
         for resource, candidates in (
             ("workspace", candidates),
             ("logs", report.get("logs", [])),
@@ -161,6 +181,80 @@ class Maintenance:
         self.journal.save(state)
         self.report_health(counters)
         return not counters["blocking_reason"]
+
+    @contextmanager
+    def project_baseline_directory(self):
+        root = self.journal.directory / "project-baselines"
+        try:
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            yield None
+            return
+        except OSError as exc:
+            raise InvalidResponse(
+                "Project baseline retention requires a private directory."
+            ) from exc
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise InvalidResponse(
+                    "Project baseline retention requires a private directory."
+                )
+            yield directory
+        finally:
+            os.close(directory)
+
+    def scan_project_baselines(self):
+        with self.project_baseline_directory() as directory:
+            if directory is not None:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        yield entry.name if entry.is_dir(follow_symlinks=False) else ""
+
+    def project_baseline_candidates(self, protected):
+        if self.project_baseline_entries is None:
+            self.project_baseline_entries = self.scan_project_baselines()
+        page = list(islice(self.project_baseline_entries, PROJECT_BASELINE_BATCH))
+        if len(page) < PROJECT_BASELINE_BATCH:
+            self.project_baseline_entries = None
+        selected = []
+        for value in page:
+            try:
+                if identifier(value) not in protected:
+                    selected.append(value)
+            except ValueError:
+                continue
+        return selected
+
+    def remove_project_baselines(self, receipts, selected):
+        if not isinstance(receipts, dict) or set(receipts) - set(selected):
+            raise InvalidResponse("Project baseline retention receipts are invalid.")
+        for finish_digest in receipts.values():
+            try:
+                sha(finish_digest)
+            except ValueError:
+                raise InvalidResponse(
+                    "Project baseline retention receipts are invalid."
+                ) from None
+        if receipts:
+            with self.project_baseline_directory() as directory:
+                if directory is not None:
+                    for run_id in receipts:
+                        try:
+                            info = os.stat(
+                                run_id, dir_fd=directory, follow_symlinks=False
+                            )
+                            if (
+                                not stat.S_ISDIR(info.st_mode)
+                                or info.st_uid != os.getuid()
+                                or info.st_mode & 0o077
+                            ):
+                                raise InvalidResponse(
+                                    "Project baseline retention requires a private run directory."
+                                )
+                            shutil.rmtree(run_id, dir_fd=directory)
+                        except FileNotFoundError:
+                            continue
 
     def connection_cleanup(self, state):
         if self.mediation is None:

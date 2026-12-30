@@ -22,6 +22,7 @@ from runner_control.test_support import (
     provision_controller,
     provision_test_profile,
 )
+from viberr_runner.policy import ExecutionPolicy
 
 from .github import GitHubAPIError, fetch_analysis_revision
 from .models import QueueItem
@@ -374,6 +375,30 @@ class AnalysisQueueTests(TestCase):
             "requires the Python 3.12 unittest checks",
             analysis_wait_reason(QueueItem.objects.get(pk=self.item.pk)),
         )
+
+    def test_analysis_requires_explicit_project_checks_even_with_a_fixed_runner_recipe(
+        self,
+    ):
+        settings = self.runner.configuration.get()
+        settings.execution_policy = ExecutionPolicy(
+            validation_profile=ValidationChecks.STDLIB
+        ).to_data()
+        settings.save(update_fields=["execution_policy"])
+        for selection in (ValidationChecks.AUTOMATIC, "", ValidationChecks.UNSUPPORTED):
+            with self.subTest(selection=selection):
+                self.project.validation_profile = selection
+                self.project.save(update_fields=["validation_profile"])
+                item = QueueItem.objects.get(pk=self.item.pk)
+                self.assertIn(
+                    "requires the Python 3.12 unittest checks",
+                    analysis_wait_reason(item),
+                )
+                self.assertIsNone(claim_item(item, native=True, analysis=True))
+                with self.assertRaisesMessage(
+                    ValidationError, "configuration or source changed"
+                ):
+                    reconcile_analysis(self.project, revision())
+        self.assertFalse(Run.objects.filter(item=self.item).exists())
 
     def test_tombstone_blocks_discovery_on_future_days(self):
         QueueItem.objects.filter(pk=self.item.pk).update(deleted_at=NOW)

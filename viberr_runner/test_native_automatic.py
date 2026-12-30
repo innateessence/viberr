@@ -1,88 +1,78 @@
-import importlib.util
-import json
-import tempfile
-import unittest
-from copy import deepcopy
-from dataclasses import replace
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from unittest.mock import Mock, patch
-from uuid import uuid4
+"""Runner integration for the generic project verification receipt."""
 
-from .native_contract import NativeContractError
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from importlib.util import find_spec
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase, skipUnless
+from unittest.mock import Mock, patch
+from uuid import UUID, uuid4, uuid5
+
 from .native_contract import (
-    validate_native_artifact,
+    NativeContractError,
     validation_evidence,
     validation_intent,
     validation_result,
 )
-from .native_resources import NativeResources
 from .native_validation import CandidateSource, ValidationRunner
-from .policy import ExecutionPolicy
 from .test_native_validation import ClientFixture
 
-SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
+SDK_AVAILABLE = find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
-    from viberr_executor.artifacts import pack
-    from viberr_executor.build_downloads import SETUP_WAIT_REASONS, DownloadExit
-    from viberr_executor.build_plan import PACKAGE_HOSTS
-    from viberr_executor.contracts import Rejected, canonical, digest
-    from viberr_executor.dynamic_build import BUILD_WAITING_EXPORT_ERROR
+    from viberr_executor.artifacts import pack, unpack
+    from viberr_executor.compact_profiles import PROJECT_SETUP_ARGV
+    from viberr_executor.contracts import Profile, Rejected, canonical, digest
+    from viberr_executor.project_setup import (
+        bind_inputs,
+        context_document,
+        verified_inputs_digest,
+    )
     from viberr_executor.validation_profile import (
-        AUTOMATIC_DEPENDENCY_DIGEST,
         AUTOMATIC_PROFILE_ID,
+        PROJECT_SETUP_DEPENDENCY_DIGEST,
         ValidationProfile,
     )
-    from .automatic import AutomaticChecksError
-    from .native_automatic import corrected_tool_requests
-    from .test_automatic import proposed_checks
+    from .project_validation import CHECK_ID, same_candidate
 
 
-@unittest.skipUnless(
-    SDK_AVAILABLE, "Install the native-runtime extra for Automatic checks"
-)
-class IntakeSetupCorrectionTests(unittest.TestCase):
-    def setUp(self):
-        self.initial = {
-            "verdict": "accept",
-            "scope": "Exercise the original checks.",
-            "criteria": [
-                {"id": "original", "description": "Keep every original check."}
-            ],
-            "automatic_checks": {
-                **proposed_checks(),
-                "tool_requests": [{"name": "node", "version": "22.14.0"}],
-            },
-        }
-        self.revised = deepcopy(self.initial)
-        self.revised["automatic_checks"]["tool_requests"].append(
-            {"name": "npm:uglify-js", "version": "3.19.3"}
-        )
-
-    def test_correction_adds_an_eligible_tool_with_all_requirements_intact(self):
-        self.assertEqual(
-            corrected_tool_requests(self.initial, self.revised),
-            self.revised["automatic_checks"]["tool_requests"],
-        )
-        with self.assertRaisesRegex(AutomaticChecksError, "must revise"):
-            corrected_tool_requests(self.initial, self.initial)
-
-    def test_revision_cannot_drop_checks_inputs_or_issue_criteria(self):
-        for section, key in (
-            (None, "criteria"),
-            ("automatic_checks", "inputs"),
-            ("automatic_checks", "checks"),
-        ):
-            with self.subTest(key=key):
-                revised = deepcopy(self.revised)
-                (revised[section] if section else revised)[key].pop()
-                with self.assertRaisesRegex(
-                    AutomaticChecksError, "original intake requirements"
-                ):
-                    corrected_tool_requests(self.initial, revised)
+def project_request():
+    return {
+        "schema_version": 1,
+        "inputs": [{"path": "subject", "sha256": ""}],
+        "downloads": [],
+        "setup": [],
+        "checks": [
+            {
+                "cwd": ".",
+                "argv": ["${SOURCE}/subject"],
+                "evidence": [],
+                "behavior": {
+                    "subject": "source/subject",
+                    "cases": [
+                        {"stdin": "2\n", "stdout": "4\n"},
+                        {"stdin": "3\n", "stdout": "9\n"},
+                    ],
+                },
+            }
+        ],
+        "handoff": [],
+    }
 
 
-class AutomaticClient(ClientFixture):
+def project_profile():
+    return ValidationProfile(
+        "sha256:" + "a" * 64,
+        "",
+        PROJECT_SETUP_DEPENDENCY_DIGEST,
+        AUTOMATIC_PROFILE_ID,
+        version=2,
+    )
+
+
+class ProjectVerificationClient(ClientFixture):
     def __init__(self, profile):
         super().__init__(profile)
         self.contexts = {}
@@ -93,10 +83,23 @@ class AutomaticClient(ClientFixture):
             "worker_boot": str(uuid4()),
             "binding_digest": "c" * 64,
         }
-        self.fail_setup = False
+        self.time = datetime.now(timezone.utc).timestamp()
+        self.fail_check = False
 
     def capabilities(self):
-        return {**super().capabilities(), **self.identity}
+        from viberr_executor.compact_profiles import profiles
+
+        registered, _ = profiles(self.profile.image, "0" * 64)
+        return {
+            **super().capabilities(),
+            **self.identity,
+            "image_digest": self.profile.image,
+            "project_setup_recipe_digest": self.profile.digest,
+            "profiles": [
+                {**profile.data(), "profile_digest": profile.digest}
+                for profile in registered
+            ],
+        }
 
     def upload(self, kind, content):
         response = super().upload(kind, content)
@@ -105,70 +108,76 @@ class AutomaticClient(ClientFixture):
         return response
 
     def prepare(self, manifest):
-        context = self.contexts[manifest["context_digest"]]
-        if manifest["phase"] == "validation":
-            setup = self.manifests[context["setup_operation_id"]]
-            setup_context = self.contexts[setup["context_digest"]]
-            assert setup["source_digest"] == manifest["source_digest"]
-            assert setup["run_id"] == manifest["run_id"]
-            assert setup_context["native_binding"] == context["native_binding"]
-            assert setup_context["plan"] == context["plan"]
         super().prepare(manifest)
-        self.states[manifest["operation_id"]].update(
-            execution_identity=self.identity,
-            worker_boot=self.identity["worker_boot"],
+        value = self.states[manifest["operation_id"]]
+        value.update(
+            execution_identity=self.identity, worker_boot=self.identity["worker_boot"]
         )
-        return self.states[manifest["operation_id"]]
+        return value
 
     def start(self, operation):
+        super().start(operation)
         manifest = self.manifests[operation]
         context = self.contexts[manifest["context_digest"]]
-        plan_digest = digest(canonical(context["plan"]))
-        if manifest["phase"] == "validation":
-            setup = self.states[context["setup_operation_id"]]["result"]
-            assert setup["dynamic_build"]["plan_digest"] == plan_digest
-        super().start(operation)
         result = self.states[operation]["result"]
-        if self.fail_setup and manifest["phase"] == "setup":
-            result.update(
-                exit_code=20,
-                wait_reason="A pinned build package was unavailable.",
-                export_error=BUILD_WAITING_EXPORT_ERROR,
-            )
-            result.pop("artifact")
-        elif manifest["phase"] == "setup":
-            result["dynamic_build"] = {
-                "plan_digest": plan_digest,
-                "downloaded_bytes": 0,
+        result.update(schema_version=1, started_at=self.time, ended_at=self.time + 1)
+        self.time += 2
+        if context["mode"] == "setup":
+            result["project_setup_binding"] = {
+                "context_digest": manifest["context_digest"],
+                "request_digest": digest(canonical(context["request"])),
+                "policy_digest": context["policy_digest"],
+            }
+            result["project_setup"] = {
+                "inputs": [],
+                "launches": [],
+                "next_downloads": None,
+                "handoff": [],
             }
         else:
-            result["automatic_checks"] = {
+            request = context["request"]["checks"]
+            subject_digest = context["request"]["inputs"][0]["sha256"]
+            result["project_verification"] = {
                 "schema_version": 1,
-                "plan_digest": plan_digest,
-                "source_digest": manifest["source_digest"],
-                "state": "passed",
-                "tools": [],
-                "checks": [
-                    {
-                        "cwd": ".",
-                        "argv": ["${TOOLS}/bin/test-runner"],
-                        "state": "passed",
-                        "exit_code": 0,
-                        "evidence": [
-                            {
-                                "kind": "junit",
-                                "path": "scratch/results.xml",
-                                "sha256": "e" * 64,
-                                "bytes": 173,
-                                "tests": 1,
-                                "skipped": 0,
-                                "failures": 0,
-                                "errors": 0,
-                            }
-                        ],
-                    }
-                ],
+                "state": "failed" if self.fail_check else "passed",
+                "binding_digest": digest(canonical(context["verification"])),
+                "replay_digest": digest(canonical(context["prior_receipts"])),
+                "checks": (
+                    []
+                    if self.fail_check
+                    else [
+                        {
+                            "check_digest": digest(canonical(check)),
+                            "executable_sha256": subject_digest,
+                            "exit_code": 0,
+                            "stdout_sha256": "3" * 64,
+                            "evidence_digest": digest(canonical([])),
+                            "evidence_count": 0,
+                            "counts": dict.fromkeys(
+                                ("tests", "skipped", "failures", "errors", "issues"), 0
+                            ),
+                            "behavior": {
+                                "subject_sha256": subject_digest,
+                                "cases": [
+                                    {
+                                        "exit_code": 0,
+                                        "stdout_sha256": digest(
+                                            case["stdout"].encode()
+                                        ),
+                                    }
+                                    for case in check["behavior"]["cases"]
+                                ],
+                            },
+                            "suite_subject_sha256": None,
+                            "controls": [],
+                        }
+                        for check in request
+                    ]
+                ),
+                "build_outputs": [],
             }
+            if self.fail_check:
+                result["exit_code"] = 1
         self.seal(operation)
 
     def seal(self, operation):
@@ -183,21 +192,10 @@ class AutomaticClient(ClientFixture):
                 {
                     "manifest": self.manifests[operation],
                     "result": result,
-                    "boot": value["worker_boot"],
+                    "boot": self.identity["worker_boot"],
                 }
             )
         )
-
-    def stop(self, operation):
-        if self.states[operation]["state"] != "exited":
-            super().stop(operation)
-            self.states[operation]["result"].update(
-                operation_id=operation,
-                run_id=self.manifests[operation]["run_id"],
-                canceled=True,
-            )
-            self.seal(operation)
-        return self.states[operation]
 
     def termination_receipt(self, operation):
         return {
@@ -207,61 +205,141 @@ class AutomaticClient(ClientFixture):
             "run_id": self.manifests[operation]["run_id"],
             "manifest_digest": digest(canonical(self.manifests[operation])),
             "state": self.states[operation]["state"],
+            "resources_terminated": self.states[operation].get("descendants_terminated")
+            is True,
+            "receipt_digest": self.states[operation].get("receipt_digest", ""),
         }
 
-
-@unittest.skipUnless(
-    SDK_AVAILABLE, "Install the native-runtime extra for Automatic checks"
-)
-class NativeAutomaticTests(unittest.TestCase):
-    def setUp(self):
-        self.profile = ValidationProfile(
-            "sha256:" + "a" * 64, "", AUTOMATIC_DEPENDENCY_DIGEST, AUTOMATIC_PROFILE_ID
+    def prepare_session(
+        self, *, run_id, attempt_id, source, policy, deadline, purpose, baseline
+    ):
+        profile = self.profile
+        [verify] = profile.executor_profiles()
+        setup = Profile(
+            "project-setup",
+            1,
+            profile.image,
+            "setup",
+            PROJECT_SETUP_ARGV,
+            verify.limits,
         )
-        self.policy = replace(
-            ExecutionPolicy(),
-            validation_profile=AUTOMATIC_PROFILE_ID,
-            network_hosts=PACKAGE_HOSTS,
+        request = bind_inputs(project_request(), unpack(source.archive))
+        setup_context = context_document(
+            request,
+            mode="setup",
+            source_digest=source.digest,
+            policy_digest=policy.digest,
+            worker_binding=self.identity["binding_digest"],
         )
-        lock = b"immutable baseline input\n"
-        self.source = CandidateSource(
-            "b" * 40, "d" * 40, pack({"PLAN.md": (0o644, lock)})
-        )
-        self.plan = {
-            "schema_version": 2,
-            "locks": [{"path": "PLAN.md", "sha256": digest(lock)}],
-            "packages": [],
-            "checks": [
-                {
-                    "cwd": ".",
-                    "argv": ["${TOOLS}/bin/test-runner"],
-                    "evidence": [{"kind": "junit", "path": "scratch/results.xml"}],
-                },
+        self.upload("source", source.archive)
+        setup_id = str(uuid4())
+        setup_manifest = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "operation_id": setup_id,
+            "profile_id": setup.profile_id,
+            "profile_digest": setup.digest,
+            "source_digest": source.digest,
+            "context_digest": self.upload("context", canonical(setup_context))[
+                "sha256"
             ],
+            "phase": "setup",
+            "limits": setup.data()["limits"],
+            "deadline": deadline,
+            "network_hosts": [],
         }
-        self.run_id = str(uuid4())
-        self.client = AutomaticClient(self.profile)
-        self.runner = ValidationRunner(self.client)
+        self.prepare(setup_manifest)
+        self.start(setup_id)
+        observed = self.status(setup_id)
+        result = observed["result"]
+        setup_receipt = {
+            "operation_id": setup_id,
+            "receipt_digest": observed["receipt_digest"],
+        }
+        certificate = {
+            "manifest": setup_manifest,
+            "execution_identity": self.identity,
+            "receipt_digest": observed["receipt_digest"],
+            "result_digest": digest(canonical(result)),
+            "started_at": result["started_at"],
+            "ended_at": result["ended_at"],
+            "binding": result["project_setup_binding"],
+            "handoff_digest": digest(canonical([])),
+        }
+        certificate["certificate_digest"] = digest(canonical(certificate))
+        binding = {
+            "commit_sha": source.commit_sha,
+            "tree_sha": source.tree_sha,
+            "purpose": purpose,
+            "baseline_digest": baseline,
+            "checks_digest": digest(canonical(request["checks"])),
+            "verifier_digest": digest(canonical([])),
+            "request_digest": digest(canonical(request)),
+            "inputs_digest": verified_inputs_digest([]),
+            "setup_operation_id": setup_id,
+            "setup_receipt_digest": setup_receipt["receipt_digest"],
+            "prior_receipts_digest": digest(canonical([setup_receipt])),
+        }
+        context = context_document(
+            request,
+            mode="verify",
+            source_digest=source.digest,
+            policy_digest=policy.digest,
+            worker_binding=self.identity["binding_digest"],
+            prior_receipts=[setup_receipt],
+            verification=binding,
+            protected_inputs=[],
+            build_outputs=[],
+        )
+        manifest = {
+            **setup_manifest,
+            "phase": "validation",
+            "operation_id": str(uuid5(UUID(attempt_id), CHECK_ID)),
+            "profile_id": verify.profile_id,
+            "profile_digest": verify.digest,
+            "context_digest": self.upload("context", canonical(context))["sha256"],
+        }
+        self.prepare(manifest)
+        return {
+            "schema_version": 1,
+            "run_id": run_id,
+            "attempt_id": attempt_id,
+            "profile": profile.data(),
+            "profile_digest": profile.digest,
+            "tree_sha": source.tree_sha,
+            "source_digest": source.digest,
+            "operations": [{"id": CHECK_ID, "manifest": manifest}],
+            "purpose": purpose,
+            "project_setup": {**binding, "execution_identity": self.identity},
+            "project_setup_certificate": certificate,
+            "project_context": context,
+        }
 
-    def prepare(self, **overrides):
-        return self.runner.prepare(
-            **{
-                "run_id": self.run_id,
-                "attempt_id": str(uuid4()),
-                "source": self.source,
-                "profile": self.profile,
-                "policy": self.policy,
-                "deadline": (
-                    datetime.now(timezone.utc) + timedelta(minutes=10)
-                ).isoformat(),
-                "automatic_plan": self.plan,
-                "automatic_baseline": "e" * 64,
-                "purpose": "independent",
-                **overrides,
-            }
+
+@skipUnless(SDK_AVAILABLE, "Executor SDK is required for project verification.")
+class ProjectVerificationTests(TestCase):
+    def setUp(self):
+        from .policy import ExecutionPolicy
+
+        self.worker = ProjectVerificationClient(project_profile())
+        self.runner = ValidationRunner(self.worker)
+        self.request = {
+            "run_id": str(uuid4()),
+            "source": CandidateSource(
+                "a" * 40, "b" * 40, pack({"subject": (0o755, b"subject")})
+            ),
+            "policy": ExecutionPolicy(validation_profile=AUTOMATIC_PROFILE_ID),
+            "deadline": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+            "baseline": "e" * 64,
+        }
+
+    def prepare(self, purpose="builder"):
+        return self.worker.prepare_session(
+            attempt_id=str(uuid4()), purpose=purpose, **self.request
         )
 
-    def result(self, session, observed):
+    def record(self, session):
+        observed = self.runner.status(session)
         return validation_result(
             intent_id=str(uuid4()),
             session=session,
@@ -269,348 +347,478 @@ class NativeAutomaticTests(unittest.TestCase):
             result=observed,
         )
 
-    def test_build_output_selection_stays_in_the_independent_worker_context(self):
-        paths = ["scratch/package.zip"]
-        for purpose in ("builder", "independent"):
-            with self.subTest(purpose=purpose):
-                session = self.prepare(purpose=purpose, build_outputs=paths)
-                setup, verification = (
-                    self.client.contexts[entry["manifest"]["context_digest"]]
-                    for entry in ValidationRunner.checked(session)
-                )
-                self.assertNotIn("build_outputs", setup)
-                if purpose == "builder":
-                    self.assertNotIn("build_outputs", verification)
-                    self.assertNotIn("build_outputs", session)
-                    continue
-                self.assertEqual(verification["build_outputs"], paths)
-                intent = validation_intent(
-                    context_id=str(uuid4()),
-                    context_digest="1" * 64,
-                    policy_digest=self.policy.digest,
-                    attempt=0,
-                    session=session,
-                    workspace_id=str(uuid4()),
-                )
-                self.assertNotIn("build_outputs", intent["data"])
-                with self.assertRaises(Rejected):
-                    ValidationRunner.checked(
-                        {**session, "build_outputs": ["scratch/other.zip"]}
-                    )
-
-    def test_invalid_optional_selection_does_not_change_verification(self):
-        session = self.prepare(build_outputs=["scratch/.cache/package.zip"])
-        self.assertNotIn("build_outputs", session)
-        self.runner.start(session)
-        self.assertEqual(self.runner.start(session)["state"], "passed")
-
-    def test_native_visual_review_reopens_the_exact_protected_validation_capture(self):
-        from .factory_visual import VisualEvidenceError, native_reference
-
-        command = {"cwd": ".", "argv": ["python", "-I", "${SOURCE}/render.py"]}
-        output = {
-            "kind": "native-x11",
-            "path": "scratch/render.png",
-            "sha256": "2" * 64,
-            "bytes": 768,
-            "width": 640,
-            "height": 480,
-            "repetitions": 2,
-        }
-        self.plan["checks"].append(
-            {**command, "evidence": [{"kind": output["kind"], "path": output["path"]}]}
+    def test_distinct_setup_and_verify_ids_are_required_for_two_passes(self):
+        builder = self.prepare()
+        self.assertEqual(self.runner.start(builder)["state"], "passed")
+        independent = self.prepare("independent")
+        self.assertEqual(self.runner.start(independent)["state"], "passed")
+        self.assertTrue(
+            same_candidate(builder["project_setup"], independent["project_setup"])
         )
-        original_start = self.client.start
-
-        def start(operation):
-            original_start(operation)
-            if self.client.manifests[operation]["phase"] == "validation":
-                result = self.client.states[operation]["result"]
-                result["automatic_checks"]["checks"].append(
-                    {**command, "state": "passed", "exit_code": 0, "evidence": [output]}
-                )
-                self.client.seal(operation)
-
-        with patch.object(self.client, "start", side_effect=start):
-            session = self.prepare()
-            self.runner.start(session)
-            outcome = self.runner.start(session)
-        self.assertEqual(outcome["state"], "passed")
-        result = self.result(session, outcome)
-        binding = {
-            "head_sha": self.source.commit_sha,
-            "tree_sha": self.source.tree_sha,
-            "source_digest": self.source.digest,
-            "run_id": self.run_id,
-        }
-        operation = session["operations"][-1]["manifest"]["operation_id"]
-        receipt = result["checks"][-1]["receipt"]
-        worker_report = {
-            "operation_id": operation,
-            "run_id": self.run_id,
-            "tree_sha": self.source.tree_sha,
-            "source_digest": self.source.digest,
-            "commit_sha": self.source.commit_sha,
-            "execution_identity": self.client.identity,
-            "evidence": output,
-            "result_digest": receipt["receipt_digest"],
-            "receipt_digest": self.client.states[operation]["receipt_digest"],
-        }
-        worker = Mock()
-        worker.native_result.return_value = (worker_report, b"validated by the client")
-        self.assertEqual(
-            native_reference(result, binding, client=worker),
-            {"operation_id": operation, "artifact_digest": output["sha256"]},
+        self.assertEqual(len(set(self.worker.started)), 4)
+        self.assertEqual(self.record(independent)["state"], "passed")
+        self.assertNotEqual(builder["operations"], independent["operations"])
+        with self.assertRaisesRegex(NativeContractError, "Builder checks"):
+            validation_evidence(self.record(builder))
+        changed = {**independent["project_setup"], "commit_sha": "c" * 40}
+        self.assertFalse(same_candidate(builder["project_setup"], changed))
+        changed = {**independent["project_setup"], "inputs_digest": "0" * 64}
+        self.assertFalse(same_candidate(builder["project_setup"], changed))
+        self.assertFalse(
+            same_candidate(builder["project_setup"], builder["project_setup"])
         )
-        worker.native_result.assert_called_once_with(operation)
-        with self.assertRaisesRegex(VisualEvidenceError, "exact candidate"):
-            native_reference(result, {**binding, "head_sha": "e" * 40})
-        worker_report["execution_identity"] = {
-            **self.client.identity,
-            "worker_boot": str(uuid4()),
-        }
-        with self.assertRaisesRegex(VisualEvidenceError, "protected candidate receipt"):
-            native_reference(result, binding, client=worker)
 
-    def test_recovery_runs_setup_then_same_boot_offline_checks(self):
+    def test_intent_projects_the_setup_certificate_and_withholds_private_cases(self):
         session = self.prepare()
-        entries = ValidationRunner.checked(session)
-        setup, verification = [entry["manifest"]["operation_id"] for entry in entries]
-        self.assertEqual(self.client.started, [])
-        self.runner.start(session)
-        self.assertEqual(self.client.started, [setup])
-        recovered = ValidationRunner(self.client)
-        outcome = recovered.start(session)
-        self.assertEqual(self.client.started, [setup, verification])
-        self.assertEqual(outcome["state"], "passed")
-        self.assertEqual(
-            outcome["automatic_checks"]["checks"][0]["evidence"][0]["tests"], 1
-        )
-
         intent = validation_intent(
             context_id=str(uuid4()),
-            context_digest="1" * 64,
-            policy_digest=self.policy.digest,
+            context_digest="d" * 64,
+            policy_digest=self.request["policy"].digest,
             attempt=0,
             session=session,
             workspace_id=str(uuid4()),
         )
-        self.assertNotIn("automatic_plan", intent["data"])
-        evidence = self.result(session, outcome)
-        self.assertEqual(evidence["automatic"], intent["data"]["automatic"])
-        self.assertEqual(evidence["automatic_checks"], outcome["automatic_checks"])
-        for change in ("missing", "wrong-plan", "wrong-candidate", "all-skipped"):
-            with self.subTest(change=change):
-                altered = deepcopy(evidence)
-                report = altered["automatic_checks"]
-                if change == "missing":
-                    del altered["automatic_checks"]
-                elif change == "wrong-plan":
-                    report["plan_digest"] = "0" * 64
-                elif change == "wrong-candidate":
-                    report["source_digest"] = "0" * 64
-                else:
-                    report["checks"][0]["evidence"][0].update(tests=0, skipped=1)
-                with self.assertRaises((NativeContractError, Rejected)):
-                    validate_native_artifact("native_validation", altered)
+        self.assertEqual(
+            intent["data"]["project_setup_certificate"],
+            session["project_setup_certificate"],
+        )
+        self.assertEqual(intent["data"]["project_setup"], session["project_setup"])
+        self.assertNotIn("project_context", intent["data"])
+        self.assertNotIn(b'"stdout"', canonical(intent))
 
-    def test_passing_builder_checks_are_valid_results_only(self):
-        session = self.prepare(purpose="builder")
-        self.runner.start(session)
-        outcome = self.runner.start(session)
-        result = self.result(session, outcome)
-        self.assertEqual(result["purpose"], "builder")
-        validate_native_artifact("native_validation", result)
-        with self.assertRaisesRegex(NativeContractError, "cannot authorize completion"):
-            validation_evidence(result)
-
-    def test_setup_wait_stops_offline_slot_without_launching_it(self):
-        self.client.fail_setup = True
+    def test_forged_false_pass_and_changed_worker_report_are_rejected(self):
         session = self.prepare()
-        with tempfile.TemporaryDirectory() as directory:
-            resources = NativeResources(Path(directory))
-            resources.bind(self.run_id, self.client)
-            for entry in session["operations"]:
-                resources.operation(self.run_id, entry["manifest"], kind="validation")
-            setup, verification = self.runner.identities(session)
-            resources.dispatch(self.run_id, setup)
-            observed = self.runner.start(session)
-            self.assertEqual(observed["state"], "waiting")
-            self.assertEqual(self.client.started, [setup])
-            operations = resources.reconcile(self.run_id, self.client, stop=True)[
-                "operations"
-            ]
-            self.assertEqual(
-                {entry["operation_id"] for entry in operations}, {setup, verification}
-            )
-            self.assertTrue(self.client.status(verification)["result"]["canceled"])
-            evidence = self.result(session, observed)
-            self.assertEqual(
-                evidence["automatic_blocker"], "A pinned build package was unavailable."
-            )
-            self.assertEqual(evidence["state"], "waiting")
+        operation = session["operations"][0]["manifest"]["operation_id"]
+        self.worker.start(operation)
+        result = self.worker.states[operation]["result"]
+        original = deepcopy(result["project_verification"])
+        result["project_verification"]["checks"][0]["behavior"]["cases"][0][
+            "stdout_sha256"
+        ] = ("9" * 64)
+        self.worker.seal(operation)
+        with self.assertRaisesRegex(Rejected, "case differs"):
+            self.runner.status(session)
+        result["project_verification"] = original
+        with self.assertRaisesRegex(Rejected, "sealed"):
+            self.runner.status(session)
+        result.pop("project_verification")
+        self.worker.seal(operation)
+        with self.assertRaisesRegex(Rejected, "omitted"):
+            self.runner.status(session)
 
-    def test_setup_environment_recovery_requires_a_typed_protected_result(self):
-        self.client.fail_setup = True
+    def test_stale_setup_result_and_changed_boot_do_not_start_verification(self):
         session = self.prepare()
-        self.runner.start(session)
-        setup = self.client.started[0]
-        saved = self.client.status(setup)["result"]
-        for exit_code in DownloadExit:
-            with self.subTest(exit_code=exit_code):
-                saved.update(
-                    exit_code=int(exit_code),
-                    wait_reason=SETUP_WAIT_REASONS[exit_code],
-                    export_error=BUILD_WAITING_EXPORT_ERROR,
-                )
-                self.client.seal(setup)
-                observed = self.runner.status(session)
-                self.assertEqual(observed["state"], "waiting")
-                self.assertEqual(
-                    observed["automatic_blocker"], SETUP_WAIT_REASONS[exit_code]
-                )
-                self.assertEqual(
-                    observed["environment_blocker"], exit_code != DownloadExit.INTEGRITY
-                )
+        session["project_setup_certificate"]["receipt_digest"] = "1" * 64
+        with self.assertRaises(ValueError):
+            self.runner.start(session)
+        session = self.prepare()
+        operation = session["operations"][0]["manifest"]["operation_id"]
+        self.worker.states[operation]["worker_boot"] = str(uuid4())
+        with self.assertRaisesRegex(Rejected, "another worker boot"):
+            self.runner.start(session)
+        self.assertNotIn(operation, self.worker.started)
 
-    def test_setup_environment_recovery_rejects_contradictory_receipts(self):
-        self.client.fail_setup = True
-        session = self.prepare()
-        self.runner.start(session)
-        setup = self.client.started[0]
-        saved = self.client.status(setup)["result"]
-        environment_receipt = {
-            **saved,
-            "exit_code": int(DownloadExit.WORKSPACE),
-            "wait_reason": SETUP_WAIT_REASONS[DownloadExit.WORKSPACE],
-            "export_error": BUILD_WAITING_EXPORT_ERROR,
-        }
-        deadline = datetime.fromisoformat(
-            self.client.manifests[setup]["deadline"]
-        ).timestamp()
-        for overrides in (
-            {"exit_code": str(DownloadExit.WORKSPACE)},
-            {"wait_reason": SETUP_WAIT_REASONS[DownloadExit.UNAVAILABLE]},
-            {"wait_reason": ""},
-            {
-                "export_error": "Worker task failed; inspect bounded redacted diagnostics."
-            },
-            {
-                "export_error": "Phase evidence was rejected after confirmed process cleanup."
-            },
-            {"export_error": ""},
-            {"canceled": True},
-            {"timed_out": True},
-            {"log_truncated": True},
-            {"ended_at": deadline},
-            {"started_at": saved["ended_at"] + 1},
-            {"error": "Unknown failure"},
-            {"artifact": {}},
-            {"dynamic_build": None},
-            {"automatic_checks": {}},
-            {"tool_resolution": {}},
+    def test_unclassified_visuals_require_evidence_instead_of_another_path_rule(self):
+        from .factory_visual import VisualEvidenceError, require_supported_visuals
+
+        routing = {"visual_requirements": ["unknown", "web"]}
+        with self.assertRaisesRegex(
+            VisualEvidenceError, "inspectable source and qualified verification"
         ):
-            with self.subTest(overrides=overrides):
-                saved.clear()
-                saved.update(environment_receipt, **overrides)
-                self.client.seal(setup)
-                observed = self.runner.status(session)
-                self.assertEqual(observed["state"], "waiting")
-                self.assertFalse(observed["environment_blocker"])
+            require_supported_visuals(routing)
 
-        saved.clear()
-        saved.update(environment_receipt)
-        with self.assertRaisesRegex(Rejected, "sealed worker receipt"):
-            self.runner.status(session)
+    def test_followup_dispatch_reconstructs_both_passes_before_review(self):
+        from .factory_lifecycle import FactoryLifecycle
+        from .native_candidate import validate_candidate
+        from .native_resources import NativeResources
+        from .policy import ExecutionPolicy
+        from .project_setup import (
+            freeze_project_setup,
+            prepare_project_setup,
+            save_project_baseline,
+        )
+        from .workspaces import git
 
-    def test_zero_exit_cannot_cover_missing_or_changed_protected_report(self):
-        session = self.prepare()
-        self.runner.start(session)
-        self.runner.start(session)
-        operation = self.client.started[-1]
-        result = self.client.status(operation)["result"]
-        report = result.pop("automatic_checks")
-        self.client.seal(operation)
-        observed = self.runner.status(session)
-        self.assertEqual(observed["state"], "failed")
-        self.assertEqual(self.result(session, observed)["state"], "failed")
-        result["automatic_checks"] = report
-        report["checks"][0]["argv"] = ["${TOOLS}/bin/other-test"]
-        self.client.seal(operation)
-        self.assertEqual(self.runner.status(session)["state"], "failed")
+        deadline = self.request["deadline"]
+        policy = ExecutionPolicy(validation_profile=AUTOMATIC_PROFILE_ID)
+        profile = self.worker.profile
+        boot = self.worker.identity
+        with TemporaryDirectory() as directory:
+            journal = SimpleNamespace(directory=Path(directory))
+            checkout = journal.directory / "checkout"
+            checkout.mkdir()
+            git(["init", "-q"], checkout)
+            subject = checkout / "subject"
+            subject.write_text("Original subject\n")
+            subject.chmod(0o755)
 
-    def test_offline_timeout_waits_only_for_a_sealed_uncanceled_result(self):
-        session = self.prepare()
-        self.runner.start(session)
-        self.runner.start(session)
-        operation = self.client.started[-1]
-        result = self.client.status(operation)["result"]
-        del result["automatic_checks"]
-        del result["artifact"]
-        result.update(exit_code=-15, timed_out=True)
-        with self.assertRaisesRegex(Rejected, "sealed worker receipt"):
-            self.runner.status(session)
+            def committed_source():
+                git(["add", "--", "subject"], checkout)
+                git(
+                    [
+                        "-c",
+                        "user.name=Validation",
+                        "-c",
+                        "user.email=validation@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "-qm",
+                        "Subject change",
+                    ],
+                    checkout,
+                )
+                return CandidateSource.from_git(
+                    checkout, git(["rev-parse", "HEAD"], checkout)
+                )
 
-        self.client.seal(operation)
-        observed = self.runner.status(session)
-        self.assertEqual(observed["state"], "waiting")
-        self.assertNotIn("automatic_checks", observed)
-        evidence = self.result(session, observed)
-        self.assertEqual(evidence["state"], "waiting")
-        self.assertIn("deadline expired", evidence["automatic_blocker"])
+            source = committed_source()
+            subject.write_text("Changed subject for the follow-up\n")
+            candidate = committed_source()
+            resources = NativeResources(journal.directory)
+            original_id = str(uuid4())
+            resources.bind(original_id, self.worker)
+            host = SimpleNamespace(
+                executor=self.worker,
+                journal=journal,
+                resources=resources,
+                run_id=original_id,
+                selected_profile=profile,
+                snapshot={
+                    "project_setup_version": 1,
+                    "project_setup_recipe_digest": profile.digest,
+                },
+                policy=policy,
+                private_fix=False,
+                save=lambda: None,
+                checkpoint=lambda **_: True,
+                native={
+                    "context": {
+                        "document": {
+                            "policy_digest": policy.digest,
+                            "runtime_binding_digest": boot["binding_digest"],
+                            "validation_profile": {"profile_digest": profile.digest},
+                            "repository": {"base_revision": source.commit_sha},
+                            "factory": {
+                                "profiles": {"intake": {"qualification": boot}}
+                            },
+                        }
+                    },
+                },
+            )
+            intake = {}
+            request = freeze_project_setup(project_request(), source)
+            self.assertIsNone(
+                prepare_project_setup(
+                    host,
+                    intake,
+                    source,
+                    request,
+                    self.worker.capabilities(),
+                    deadline=deadline,
+                    announce=False,
+                )
+            )
+            prepared = prepare_project_setup(
+                host,
+                intake,
+                source,
+                request,
+                self.worker.capabilities(),
+                deadline=deadline,
+                announce=False,
+            )
+            baseline = save_project_baseline(host, source, prepared)
+            host.run_id = self.request["run_id"]
+            resources.bind(host.run_id, self.worker)
+            host.followup = {"pull_number": 17}
+            host.snapshot.update(
+                followup=host.followup,
+                execution_policy=policy.to_data(),
+                project_setup_baseline=baseline,
+                project_setup_baseline_run_id=original_id,
+            )
+            host.native["context"].update(id=str(uuid4()), digest="0" * 64)
+            host.native["workspace_id"] = str(uuid4())
+            host.native["candidate"] = {
+                "workspace": {
+                    "base_revision": source.commit_sha,
+                    "commit_sha": candidate.commit_sha,
+                    "tree_sha": candidate.tree_sha,
+                },
+                "source_digest": candidate.digest,
+                "requirements_digest": profile.dependency_digest,
+            }
+            host.native["plan"] = {"id": str(uuid4()), "digest": "8" * 64}
+            host.native["phase"] = "validation"
+            host.workspace = lambda: SimpleNamespace(checkout=checkout)
+            host.validator = self.runner
+            host.factory_enabled = True
+            host.stage_deadline = lambda _field: deadline
+            host.status = lambda *_args, **_fields: None
+            host.context_binding = lambda: {
+                "context_id": host.native["context"]["id"],
+                "context_digest": host.native["context"]["digest"],
+                "policy_digest": policy.digest,
+                "attempt": 0,
+            }
+            host.token = "fixture-claim"
+            intents, validations = {}, []
 
-        result.update(canceled=True, wait_reason="The stage expired.")
-        self.client.seal(operation)
-        observed = self.runner.status(session)
-        self.assertEqual(observed["state"], "failed")
-        self.assertIn("canceled", observed["automatic_blocker"])
+            def record_intent(payload, key):
+                intent_id, previous = intents.setdefault(key, (str(uuid4()), payload))
+                self.assertEqual(previous, payload)
+                return intent_id
 
-    def test_revalidation_never_accepts_passing_evidence_after_the_deadline(self):
-        session = self.prepare()
-        self.runner.start(session)
-        self.assertEqual(self.runner.start(session)["state"], "passed")
-        manifest = session["operations"][-1]["manifest"]
-        operation = manifest["operation_id"]
-        deadline = datetime.fromisoformat(manifest["deadline"]).timestamp()
-        status = self.client.status(operation)
-        result = status["result"]
-        result.update(ended_at=deadline + 1, timed_out=False)
-        with self.assertRaisesRegex(Rejected, "sealed worker receipt"):
-            self.runner.status(session)
+            def record_result(kind, payload, _key):
+                self.assertEqual(kind, "native_validation")
+                result_id = str(uuid4())
+                validations.append((result_id, payload))
+                return result_id
 
-        self.client.seal(operation)
-        observed = self.runner.status(session)
-        self.assertEqual(observed["state"], "waiting")
-        self.assertNotIn("automatic_checks", observed)
-        self.assertEqual(self.result(session, observed)["state"], "waiting")
+            def record_factory(_path, request):
+                document = request["document"]
+                return {
+                    "artifact": {
+                        "id": str(uuid4()),
+                        "document": document,
+                        "digest": digest(canonical(document)),
+                    }
+                }
 
-        status["state"] = "unknown"
-        status["descendants_terminated"] = False
-        self.assertEqual(self.runner.status(session)["state"], "unknown")
+            host.intent, host.artifact, host.metadata_request = (
+                record_intent,
+                record_result,
+                record_factory,
+            )
+            factory = FactoryLifecycle(host)
+            factory.state["stage"] = "awaiting-gate"
+            factory.save_artifact(
+                "build",
+                {"summary": "Address the follow-up.", "criteria": ["criterion-1"]},
+                key="build:1",
+                source=candidate,
+                execution={
+                    "intent_id": str(uuid4()),
+                    "result_id": str(uuid4()),
+                    "operation_id": str(uuid4()),
+                    "adapter": "codex",
+                    "model": "fixture",
+                    "agent_version": "fixture",
+                    "session_id": str(uuid4()),
+                    "input_source_digest": source.digest,
+                    "input_digest": "1" * 64,
+                    "prompt_digest": "2" * 64,
+                    "execution_identity": boot,
+                    "started_at": 1,
+                    "ended_at": 2,
+                },
+            )
+            for stage in ("running", "running", "continue"):
+                self.assertEqual(validate_candidate(host), stage)
+            self.assertEqual(
+                host.native["builder_validation"]["workspace_id"],
+                host.native["workspace_id"],
+            )
+            self.assertNotIn("checks:1", factory.state["artifacts"])
+            for stage in ("running", "running", "continue"):
+                self.assertEqual(validate_candidate(host), stage)
+            self.assertEqual(
+                [payload["data"]["purpose"] for _, payload in intents.values()],
+                ["builder", "independent"],
+            )
+            first, second = [item[1]["project_setup"] for item in validations]
+            self.assertTrue(same_candidate(first, second))
+            self.assertEqual(first["baseline_digest"], baseline["baseline_digest"])
+            self.assertEqual(first["commit_sha"], candidate.commit_sha)
+            self.assertNotEqual(
+                first["setup_operation_id"], prepared["handoff"]["operation_id"]
+            )
+            checks = factory.state["artifacts"]["checks:1"]["document"]
+            self.assertEqual(checks["payload"]["validation_id"], validations[-1][0])
+            self.assertEqual(checks["head_sha"], candidate.commit_sha)
+            self.assertEqual(factory.state["stage"], "review")
 
-    def test_reject_supplied_v1_or_unbound_candidate_or_policy(self):
-        for change in ("v1", "lock", "hosts"):
-            with self.subTest(change=change):
-                plan = deepcopy(self.plan)
-                policy = self.policy
-                if change == "v1":
-                    plan["schema_version"] = 1
-                elif change == "lock":
-                    plan["locks"][0]["sha256"] = "0" * 64
+    def test_paused_project_validation_refreshes_and_resumes_only_the_owned_operation(
+        self,
+    ):
+        from .native_lifecycle import NativeFailure, NativeLifecycle
+
+        for phase in ("setup", "validation"):
+            with self.subTest(phase=phase), TemporaryDirectory() as directory:
+                session = self.prepare()
+                identity = session["project_setup"]["execution_identity"]
+                manifest = (
+                    session["project_setup_certificate"]["manifest"]
+                    if phase == "setup"
+                    else session["operations"][0]["manifest"]
+                )
+                operation_id = manifest["operation_id"]
+                worker = self.worker
+                worker.states[operation_id]["state"] = "running"
+                worker.pause, worker.resume = Mock(), Mock()
+                capabilities = {
+                    **worker.capabilities(),
+                    "accepting_work": False,
+                    "fenced": False,
+                    "active_operation_id": operation_id,
+                }
+                journal = SimpleNamespace(
+                    directory=Path(directory), save=lambda _: None
+                )
+                controls = Mock(side_effect=[False, True, True])
+                registry = Mock()
+                registry.create.return_value.diagnostics.return_value = {
+                    "auth_available": True
+                }
+                lifecycle = NativeLifecycle(
+                    SimpleNamespace(
+                        client=Mock(), journal=journal, checkpoint=controls
+                    ),
+                    executor=worker,
+                    registry=registry,
+                    validation_profile=worker.profile,
+                )
+                validation = (
+                    {
+                        "project_preparation": {
+                            "operations": [
+                                {
+                                    "manifest": manifest,
+                                    "execution_identity": identity,
+                                    "prepared": True,
+                                }
+                            ]
+                        }
+                    }
+                    if phase == "setup"
+                    else {"session": session}
+                )
+                run_id = self.request["run_id"]
+                lifecycle.state = {
+                    "run": {
+                        "run": {
+                            "id": run_id,
+                            "configuration_snapshot": {
+                                "project_setup_version": 1,
+                                "project_setup_recipe_digest": worker.profile.digest,
+                                "execution_policy": self.request["policy"].to_data(),
+                            },
+                        },
+                        "item": {"source": "github"},
+                    },
+                    "native": {
+                        "phase": "validation",
+                        "validation": validation,
+                        "source_checked_at": 0,
+                        "context": {
+                            "document": {
+                                "runtime_binding_digest": identity["binding_digest"],
+                                "validation_profile": {
+                                    "profile_digest": worker.profile.digest
+                                },
+                                "account": {"backend": "codex", "model": "fixture"},
+                            }
+                        },
+                    },
+                }
+                lifecycle.status = Mock()
+                lifecycle.local_checkpoint = Mock(return_value=True)
+                lifecycle.implementation_grant = Mock()
+                lifecycle.refresh_source = Mock(
+                    return_value={
+                        "eligible": True,
+                        "repository": {"default_branch": "main"},
+                    }
+                )
+                with patch.object(worker, "capabilities", return_value=capabilities):
+                    lifecycle.resources.bind(run_id, worker)
+                    lifecycle.resources.operation(run_id, manifest, kind=phase)
+                    lifecycle.resources.dispatch(run_id, operation_id)
+                    self.assertFalse(lifecycle.checkpoint())
+                    self.assertTrue(lifecycle.native["paused"])
+                    self.assertTrue(lifecycle.checkpoint())
+                    self.assertFalse(lifecycle.native["paused"])
+                    lifecycle.refresh_source.assert_called_once()
+                    self.assertEqual(
+                        [call.kwargs for call in controls.call_args_list], [{}, {}, {}]
+                    )
+                    worker.pause.assert_called_once_with(operation_id)
+                    worker.resume.assert_called_once_with(operation_id)
+                    with self.assertRaises(NativeFailure):
+                        lifecycle.require_runtime(
+                            {**capabilities, "active_operation_id": str(uuid4())},
+                            supervising=True,
+                        )
+
+    def test_rejected_or_redacted_project_metadata_retains_its_operation_identity(self):
+        from .client import APIError, NotFoundError
+        from .native_lifecycle import (
+            NativeLifecycle,
+            NativeMetadataRejected,
+            PROJECT_EVIDENCE_HOLD,
+        )
+        from .recovery import ReconciliationRequired
+
+        for failure in ("rejected", "redacted"):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory:
+                journal = SimpleNamespace(
+                    directory=Path(directory), save=lambda _: None
+                )
+                client = Mock()
+                lifecycle = NativeLifecycle(
+                    SimpleNamespace(client=client, journal=journal),
+                    executor=self.worker,
+                )
+                run_id = self.request["run_id"]
+                lifecycle.state = {
+                    "run": {
+                        "run": {
+                            "id": run_id,
+                            "configuration_snapshot": {"project_setup_version": 1},
+                        },
+                        "item": {"source": "github", "claim_token": "fixture-claim"},
+                    },
+                    "native": {},
+                }
+                payload = {
+                    "project_verification": {
+                        "state": "passed",
+                        "binding_digest": "d" * 64,
+                    }
+                }
+                if failure == "rejected":
+                    client.request.side_effect = [
+                        APIError("sensitive server response"),
+                        NotFoundError("absent"),
+                    ]
+                    expected_error = NativeMetadataRejected
                 else:
-                    policy = replace(policy, network_hosts=())
-                with self.assertRaises(Rejected):
-                    self.prepare(automatic_plan=plan, policy=policy)
-        self.assertEqual(self.client.started, [])
 
-    def test_recovery_rejects_changed_commit_or_boot(self):
-        session = self.prepare()
-        changed = deepcopy(session)
-        changed["automatic"]["commit_sha"] = "c" * 40
-        with self.assertRaises(Rejected):
-            self.runner.status(changed)
-        changed = deepcopy(session)
-        changed["automatic"]["execution_identity"]["worker_boot"] = str(uuid4())
-        with self.assertRaises(Rejected):
-            self.runner.status(changed)
-        self.assertEqual(self.client.started, [])
+                    def redacted_ack(_method, _path, body):
+                        return {
+                            "evidence": {
+                                "operation_id": body["operation_id"],
+                                "kind": body["kind"],
+                                "data": {"project_verification": "[redacted]"},
+                            }
+                        }
+
+                    client.request.side_effect = redacted_ack
+                    expected_error = ReconciliationRequired
+                with self.assertRaises(expected_error) as failed:
+                    lifecycle.artifact("native_validation", payload, "verify-result")
+                self.assertEqual(str(failed.exception), PROJECT_EVIDENCE_HOLD)
+                record = lifecycle.native["metadata"]["verify-result"]
+                self.assertFalse(record["acknowledged"])
+                if failure == "rejected":
+                    self.assertIn(
+                        record["operation_id"], lifecycle.native["rejected_metadata"]
+                    )
+                    self.assertIsNone(lifecycle.state["request"])
+                else:
+                    self.assertEqual(
+                        lifecycle.state["request"]["payload"]["operation_id"],
+                        record["operation_id"],
+                    )
+                    self.assertIsNone(lifecycle.state["request"]["response"])

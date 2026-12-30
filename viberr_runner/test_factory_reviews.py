@@ -19,7 +19,7 @@ from viberr_runner.factory_reviews import (
     collect_factory_paths,
     synthesis_sections,
 )
-from viberr_runner.factory_routing import default_configuration
+from viberr_runner.factory_routing import default_configuration, route
 from viberr_runner.client import APIError, ConflictError
 from viberr_runner.native_contract import digest
 from viberr_runner.native_sessions import NativeSessionError
@@ -29,6 +29,7 @@ from viberr_runner.native_workspace import (
     read_review_manifest,
     save_review_manifest,
 )
+from viberr_runner.policy import VIBERR_VALIDATION_PROFILE
 from viberr_runner.recovery import ReconciliationRequired
 from viberr_runner.review_batches import Change, Hunk, ReviewFile, partition_review
 from viberr_runner.workspaces import WorkspaceError, git
@@ -87,7 +88,10 @@ class Factory:
                 },
             },
             run_id=str(uuid4()),
-            snapshot={"effective": {"factory": config}},
+            snapshot={
+                "effective": {"factory": config},
+                "execution_policy": {"validation_profile": VIBERR_VALIDATION_PROFILE},
+            },
             workspace=lambda: SimpleNamespace(checkout=Path("/candidate")),
             save=Mock(),
             executor=Mock(),
@@ -96,7 +100,10 @@ class Factory:
             journal=SimpleNamespace(directory=Path("/private")),
             status=Mock(),
             policy=SimpleNamespace(
-                cpu_limit=1, memory_mb=512, pids_limit=64, workspace_mb=64
+                cpu_limit=1,
+                memory_mb=512,
+                pids_limit=64,
+                workspace_mb=64,
             ),
             stage_deadline=lambda field: "2030-01-01T00:00:00+00:00",
         )
@@ -302,6 +309,80 @@ class FactoryReviewTests(unittest.TestCase):
         self.assertEqual(self.factory.host.native["phase"], "delivery")
         self.assertTrue(self.factory.state["current_decision"])
 
+    def nonvisual_project_review(self, ui_result):
+        host = self.factory.host
+        host.snapshot["project_setup_version"] = 1
+        host.native["candidate"]["factory_visual_paths"] = {}
+        host.native["validation"]["session"]["purpose"] = "independent"
+        self.factory.results.update(
+            {
+                "reviewer-code": reviewer(),
+                "reviewer-security": reviewer(),
+                "reviewer-ux": reviewer(),
+                "reviewer-ui": ui_result,
+                "decision": self.decision,
+            }
+        )
+        for role in ("build", "checks"):
+            self.factory.state["artifacts"][f"{role}:1"]["document"][
+                "configuration_digest"
+            ] = digest(host.snapshot)
+
+    def test_nonvisual_project_ui_confirmation_reaches_decision_and_publication(self):
+        from viberr_runner.factory_delivery import require_review_chain
+
+        self.nonvisual_project_review({**reviewer(), "visual_impact": "none"})
+        self.assertEqual(self.loop.step(), "continue")
+        self.assertEqual(self.loop.step(), "continue")
+        self.assertEqual(self.factory.host.native["phase"], "delivery")
+        roles = [
+            "build",
+            "checks",
+            "routing",
+            "reviewer-code",
+            "reviewer-security",
+            "reviewer-ux",
+            "reviewer-ui",
+            "decision",
+        ]
+        records = [deepcopy(self.loop.artifact(role)) for role in roles]
+        for sequence, record in enumerate(records, 1):
+            document = record["document"]
+            record["sequence"] = sequence
+            if document["role"] in {
+                "build",
+                "decision",
+                "reviewer-code",
+                "reviewer-security",
+                "reviewer-ux",
+                "reviewer-ui",
+            }:
+                document["execution"] = {
+                    field: str(uuid4())
+                    for field in (
+                        "session_id",
+                        "operation_id",
+                        "intent_id",
+                        "result_id",
+                    )
+                }
+        binding = {
+            key: value
+            for key, value in records[0]["document"].items()
+            if key not in {"role", "round", "payload", "execution"}
+        }
+        result = require_review_chain(records, binding, ["criterion-1", "criterion-2"])
+        self.assertEqual(result["decision_id"], records[-1]["id"])
+
+    def test_nonvisual_project_ui_pass_without_confirmation_cannot_authorize_decision(
+        self,
+    ):
+        self.nonvisual_project_review(reviewer())
+        with self.assertRaisesRegex(FactoryReviewError, "must confirm"):
+            self.loop.step()
+        self.assertEqual(self.factory.state["stage"], "review")
+        self.assertNotIn("decision", [role for role, *_ in self.factory.calls])
+
     def test_failed_gate_saves_actual_diagnostic_and_dispatches_no_reviewers(self):
         self.loop.repair = Mock(return_value="continue")
         self.assertEqual(
@@ -506,24 +587,80 @@ class FactoryReviewTests(unittest.TestCase):
     @unittest.skipUnless(
         SDK_AVAILABLE, "Install native-runtime extras for candidate archives"
     )
-    def test_native_proof_cannot_substitute_for_an_unsupported_web_capture(self):
+    def test_automatic_web_proof_cannot_invoke_the_legacy_application_harness(self):
         from viberr_executor.artifacts import pack
 
-        self.factory.host.native["candidate"].update(
-            factory_paths=["lib/MainScreen.kt", "static/ui.js"], factory_visual_paths={}
+        self.factory.host.snapshot["project_setup_version"] = 1
+        for files in (
+            {"web.js": (0o644, b"document.body.hidden = true;")},
+            {"viberr_app/settings.py": (0o644, b"project settings")},
+        ):
+            source = CandidateSource(
+                self.factory.source.commit_sha,
+                self.factory.source.tree_sha,
+                pack(files),
+            )
+            with patch.object(FactoryBrowserCapture, "step") as browser:
+                with self.assertRaisesRegex(
+                    ValueError, "Qualify an offline browser verification setup"
+                ):
+                    self.loop.capture_visual({"visual_requirements": ["web"]}, source)
+            browser.assert_not_called()
+
+    @unittest.skipUnless(
+        SDK_AVAILABLE, "Install native-runtime extras for candidate archives"
+    )
+    def test_only_fixed_viberr_with_its_harness_can_run_the_legacy_browser(self):
+        from viberr_executor.artifacts import pack
+        from viberr_executor.validation_profile import STDLIB_PROFILE_ID
+
+        routing = route(
+            self.factory.host.snapshot["effective"]["factory"],
+            self.factory.state["artifacts"]["intake"]["document"]["payload"],
+            ["static/screen.js"],
+            visual_paths={},
         )
-        source = CandidateSource(
+        self.factory.save_artifact(
+            "routing", routing, key="routing:1", source=self.factory.source
+        )
+        without_harness = CandidateSource(
             self.factory.source.commit_sha,
             self.factory.source.tree_sha,
-            pack({"static/ui.js": (0o644, b"document.body.hidden = true;")}),
+            pack({"screen.html": (0o644, b"<p>Screen</p>")}),
         )
-        with patch("viberr_runner.factory_reviews.native_reference") as native:
-            with patch.object(FactoryBrowserCapture, "step") as browser:
-                routing = self.loop.routing()
-                self.assertEqual(routing["visual_requirements"], ["native", "web"])
-                with self.assertRaisesRegex(ValueError, "no supported browser harness"):
-                    self.loop.capture_visual(routing, source)
-        native.assert_called_once()
+        with_harness = CandidateSource(
+            self.factory.source.commit_sha,
+            self.factory.source.tree_sha,
+            pack({"viberr_app/settings.py": (0o644, b"# settings")}),
+        )
+        with patch.object(
+            FactoryBrowserCapture, "step", return_value={"archive_digest": "a" * 64}
+        ) as browser:
+            with self.assertRaisesRegex(
+                ValueError, "no supported browser harness for this project"
+            ):
+                self.loop.capture_visual(routing, without_harness)
+            browser.assert_not_called()
+            self.assertEqual(
+                self.loop.capture_visual(routing, with_harness),
+                {"web": {"archive_digest": "a" * 64}},
+            )
+            browser.assert_called_once_with(with_harness)
+
+        self.factory.host.snapshot["execution_policy"][
+            "validation_profile"
+        ] = STDLIB_PROFILE_ID
+        with (
+            patch(
+                "viberr_executor.artifacts.unpack",
+                side_effect=AssertionError("Inspect the candidate archive"),
+            ),
+            patch.object(FactoryBrowserCapture, "step") as browser,
+            self.assertRaisesRegex(
+                ValueError, "unavailable for this fixed validation recipe"
+            ),
+        ):
+            self.loop.capture_visual(routing, with_harness)
         browser.assert_not_called()
 
     def test_native_proof_is_required_by_review_decision_and_sent_to_ui_roles(self):

@@ -2,18 +2,11 @@
 
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
 import resource
 import sys
-
-from .dynamic_build import VALIDATION_ARGV
-from .worker import NATIVE_APP_UID
-
-
-def descriptor_limit(argv):
-    # Gradle's offline Android build needs more files than the other fixed recipes.
-    return 512 if tuple(argv) == VALIDATION_ARGV else 128
 
 
 def main():
@@ -32,34 +25,31 @@ def main():
         raise OSError(ctypes.get_errno(), "Cannot prohibit task privilege escalation.")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     args = sys.argv[1:]
-    native = args[0] == "--native-render"
-    automatic = native or args[0] == "--automatic"
+    project = args[0] == "--project-check"
+    automatic = project or args[0] == "--automatic"
     error_descriptor = None
     if automatic:
         error_descriptor = int(args[1])
         os.set_inheritable(error_descriptor, False)
         args = args[2:]
     file_size, directory, *argv = args
-    descriptors = 512 if automatic else descriptor_limit(argv)
+    descriptors = 512 if automatic else 128
     resource.setrlimit(resource.RLIMIT_NOFILE, (descriptors, descriptors))
     file_limit = int(file_size)
     resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
     os.setgroups([])
-    uid = NATIVE_APP_UID if native else 1000
-    os.setgid(uid)
-    os.setuid(uid)
+    os.setgid(1000)
+    os.setuid(1000)
     os.umask(0o077)
     try:
         os.chdir(directory)
-        if native:
-            from .native_isolation import restrict
+        if project:
+            from .native_isolation import restrict_project
 
-            restrict(
-                Path(os.environ["VIBERR_VALIDATION_DIR"]) / "source",
-                Path(os.environ["VIBERR_DEPENDENCY_DIR"]),
-                Path(os.environ["VIBERR_BUILD_DIR"]),
-                Path(os.environ["XAUTHORITY"]),
+            source, tools, inputs, verifiers, private, *outputs = map(
+                Path, json.loads(os.environ.pop("VIBERR_PROJECT_CHECK_PATHS"))
             )
+            restrict_project(source, tools, inputs, verifiers, private, outputs)
         if automatic:
             os.execvpe(argv[0], argv, dict(os.environ))
         os.execve(argv[0], argv, dict(os.environ))

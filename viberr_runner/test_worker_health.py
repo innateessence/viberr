@@ -47,10 +47,13 @@ class WorkerHealthTests(TestCase):
         capabilities.assert_called_once()
         capabilities.return_value["automatic_environment"] = "a" * 64
         self.assertEqual(WorkerHealth()()["automatic_environment"], "a" * 64)
+        capabilities.return_value["project_setup_recipe_digest"] = "c" * 64
+        self.assertEqual(WorkerHealth()()["project_setup_recipe_digest"], "c" * 64)
         capabilities.return_value["qualified"] = False
         unqualified = WorkerHealth()()
         self.assertEqual(unqualified["worker_qualification"], "unqualified")
         self.assertNotIn("automatic_environment", unqualified)
+        self.assertNotIn("project_setup_recipe_digest", unqualified)
         capabilities.side_effect = ExecutorUnavailable("internal details")
         self.assertEqual(WorkerHealth()()["worker_qualification"], "unavailable")
 

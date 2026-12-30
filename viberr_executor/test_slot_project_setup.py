@@ -11,8 +11,7 @@ from .artifacts import pack
 from .build_plan import MAX_DOWNLOAD_BYTES
 from .compact_profiles import profiles
 from .compact_worker import CompactWorkerRuntime
-from .contracts import Manifest, Rejected, canonical, digest
-from .dynamic_build import BuildWaiting
+from .contracts import BuildWaiting, Manifest, Rejected, canonical, digest
 from .project_setup import PROJECT_PROFILES, context_document, parse_request
 from .project_setup_task import HANDOFF, PROVENANCE, SETUP_REPORT
 from .slots import SlotRuntime
@@ -259,7 +258,14 @@ class ProjectSetupChainTests(TestCase):
         with self.assertRaisesRegex(Rejected, "registered builder"):
             setup.handoff(manifest, reviewer, attachment, install=True)
 
-        builder = self.worker.profiles["factory-build"]
+        with self.assertRaisesRegex(Rejected, "registered builder"):
+            setup.handoff(
+                manifest,
+                self.worker.profiles["factory-build"],
+                attachment,
+                install=True,
+            )
+        builder = self.worker.profiles["automatic-build"]
         self.worker.inputs = self.worker.directory / "fixture-input"
         self.worker.inputs.mkdir()
         handoff = self.worker.path(operation) / HANDOFF

@@ -4,14 +4,16 @@ from datetime import datetime
 import json
 import os
 import shutil
+import time
 from types import SimpleNamespace
 
-from .artifacts import extract, unpack
+from .artifacts import extract, source_tree, unpack
 from .build_cache import BuildCache, InvalidBlob, verified_copy
 from .build_downloads import read_package
 from .build_plan import MAX_DOWNLOAD_BYTES, MAX_PLAN_BYTES
 from .contracts import (
     MAX_CONTEXT,
+    BuildWaiting,
     Manifest,
     Rejected,
     canonical,
@@ -19,10 +21,10 @@ from .contracts import (
     identifier,
     sha256,
 )
-from .dynamic_build import BuildWaiting
 from .project_acquisition import acquisition_hosts
 from .project_setup import (
     MAX_PRIOR_RECEIPTS,
+    _verification_observation,
     bind_inputs,
     check_context,
     validate_observation,
@@ -168,7 +170,29 @@ class ProjectSetup:
     def metadata(self, manifest):
         identity = self.worker.execution_identity()
         document = self.context(manifest, identity)
-        files = unpack((self.worker.artifacts / manifest.source_digest).read_bytes())
+        source = (self.worker.artifacts / manifest.source_digest).read_bytes()
+        files = unpack(source)
+        if document["mode"] == "verify":
+            verification = document.get("verification")
+            if verification is None:
+                raise Rejected(
+                    "Fresh project verification requires frozen independent evidence."
+                )
+            tree = verification["tree_sha"]
+            if source_tree(source, len(tree)) != tree:
+                raise Rejected(
+                    "The verification archive differs from its exact committed tree."
+                )
+            for row in document["protected_inputs"]:
+                found = files.get(row["path"])
+                if (
+                    found is None
+                    or found[0] != row["mode"]
+                    or digest(found[1]) != row["sha256"]
+                ):
+                    raise Rejected(
+                        "A protected verifier differs from its frozen candidate binding."
+                    )
         if (
             bind_inputs(document["request"], files, allow_anticipated=True)
             != document["request"]
@@ -321,6 +345,8 @@ class ProjectSetup:
 
     def observe(self, record, result):
         path = self.worker.path(record["operation_id"])
+        if record["project_setup_mode"] == "verify":
+            return self.observe_verification(record, result, path)
         if record["project_setup_mode"] != "acquire":
             report = json.loads(self.read(path / SETUP_REPORT, MAX_CONTEXT))
             if reason := report.pop("wait_reason"):
@@ -361,6 +387,50 @@ class ProjectSetup:
         self.cache.stage(incoming, blobs, protected, cancel)
         durable(path / PROVENANCE, canonical(proofs))
 
+    def observe_verification(self, record, result, path):
+        from .build_outputs import BuildOutputError
+        from .project_verification import OUTPUTS, REPORT
+
+        document = self.worker.context(record)
+        report = json.loads(self.read(path / REPORT, MAX_CONTEXT))
+        proof = _verification_observation(
+            report["proof"], document, clean_exit=result["exit_code"] == 0
+        )
+        if reason := report["wait_reason"]:
+            result["wait_reason"] = reason
+        if failure := report["failure"]:
+            result["project_verification_failure"] = failure
+        saved = []
+        manifest = record["manifest"]
+        deadline = datetime.fromisoformat(manifest["deadline"]).timestamp()
+        cancel = PreparationCancellation(
+            self.worker.cancel, min(deadline - 5, time.time() + 10)
+        )
+
+        def active():
+            if cancel.is_set():
+                raise BuildOutputError(
+                    "Verified project package retention exceeded its deadline."
+                )
+
+        for output in proof["build_outputs"]:
+            if output["path"] not in document["build_outputs"]:
+                raise Rejected(
+                    "Project verification selected an unauthorized build package."
+                )
+            try:
+                self.worker.build_output_store.stage(
+                    manifest["run_id"],
+                    manifest["operation_id"],
+                    self.directory / OUTPUTS,
+                    output,
+                    active,
+                )
+            except (OSError, Rejected, BuildOutputError):
+                continue
+            saved.append(output)
+        result["project_verification"] = {**proof, "build_outputs": saved}
+
     def finalize(self, operation, record, result):
         path = self.worker.path(operation)
         deadline = datetime.fromisoformat(record["manifest"]["deadline"]).timestamp()
@@ -373,8 +443,19 @@ class ProjectSetup:
         ):
             result.pop("project_setup", None)
             result.pop("project_setup_failure", None)
+            result.pop("project_verification", None)
+            result.pop("project_verification_failure", None)
         if "project_setup" in result:
             result["project_setup_binding"] = record["project_setup_binding"]
+        if record["project_setup_mode"] == "verify":
+            proof = result.get("project_verification", {})
+            accepted = proof.get("state") == "passed"
+            if not accepted:
+                self.worker.build_output_store.discard(
+                    record["manifest"]["run_id"], operation
+                )
+            clean_operation_files(path, verification=bool(proof))
+            return
         retained_provenance = False
         try:
             if (
@@ -395,7 +476,7 @@ class ProjectSetup:
                 )
 
     def handoff(self, manifest, profile, attachment, *, install=False):
-        if profile.profile_id != "factory-build":
+        if profile.profile_id != "automatic-build":
             raise Rejected(
                 "Generated project handoff is available only to the registered builder."
             )

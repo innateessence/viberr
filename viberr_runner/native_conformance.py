@@ -79,7 +79,7 @@ def _identifier(value):
 
 
 def validate_role_binding(
-    entry, role, *, runtime_binding_digest, execution_identity=None
+    entry, role, *, runtime_binding_digest, execution_identity=None, project_setup=False
 ):
     if not isinstance(entry, dict):
         raise NativeSessionError(f"Factory {role} has no qualified worker profile.")
@@ -130,6 +130,12 @@ def validate_role_binding(
     required.add("candidate_write_only" if role == "build" else "source_write_denied")
     if role == "browser":
         required.add("browser_rendered")
+    if project_setup and role != "browser":
+        if entry["profile_id"] != f"automatic-{role}":
+            raise NativeSessionError(
+                "Automatic work requires an isolated project model role."
+            )
+        required.add("project_model_filesystem_v1")
     if not isinstance(checks, dict) or any(
         checks.get(key) is not True for key in required
     ):
@@ -137,7 +143,7 @@ def validate_role_binding(
     return deepcopy(entry)
 
 
-def _require_role(capabilities, role, entry):
+def _require_role(capabilities, role, entry, *, project_setup=False):
     from viberr_executor.contracts import Profile
 
     selected = validate_role_binding(
@@ -148,6 +154,7 @@ def _require_role(capabilities, role, entry):
             key: capabilities[key]
             for key in ("instance_id", "worker_boot", "binding_digest")
         },
+        project_setup=project_setup,
     )
     profiles = capabilities.get("profiles")
     if not isinstance(profiles, list):
@@ -176,10 +183,17 @@ def _require_role(capabilities, role, entry):
         raise NativeSessionError(
             f"Factory {role} profile differs from its registration."
         )
+    if project_setup and role != "browser":
+        from viberr_executor.integrated_profiles import ARGV
+
+        if profile.argv != (*ARGV, "--project-model") or profile.database_image:
+            raise NativeSessionError("The project model launch recipe is unqualified.")
     return selected
 
 
-def require_factory_capabilities(capabilities, roles, *, browser=False):
+def require_factory_capabilities(
+    capabilities, roles, *, browser=False, project_setup=False
+):
     if (
         not isinstance(capabilities, dict)
         or capabilities.get("runtime") != "compact-worker-v1"
@@ -201,18 +215,30 @@ def require_factory_capabilities(capabilities, roles, *, browser=False):
         )
     if not isinstance(roles, (list, tuple, set)) or not roles:
         raise NativeSessionError("Factory requires an explicit role set.")
-    installed = capabilities.get("factory_roles")
+    installed = capabilities.get("project_roles" if project_setup else "factory_roles")
     if not isinstance(installed, dict):
         raise NativeSessionError("Factory role permission probes are unavailable.")
     selected = {}
     for role in roles:
         source_access(role)
-        selected[role] = _require_role(capabilities, role, installed.get(role))
+        selected[role] = _require_role(
+            capabilities, role, installed.get(role), project_setup=project_setup
+        )
     if browser:
         selected["browser"] = _require_role(
             capabilities, "browser", capabilities.get("factory_browser")
         )
     return selected
+
+
+def require_project_model_provider(profile, provider):
+    if (
+        profile["qualification"]["checks"].get(f"project_model_{provider}_v1")
+        is not True
+    ):
+        raise NativeSessionError(
+            "The selected provider's project model isolation is unqualified."
+        )
 
 
 def require_private_review(profile, *, analysis=False, triage=False):
@@ -396,14 +422,21 @@ def parse_role_result(provider, transcript):
 
 
 class FactoryNativeAdapter:
-    def __init__(self, adapter, role, capabilities):
+    def __init__(self, adapter, role, capabilities, *, project_setup=False):
         self.adapter, self.role = adapter, role
         self.capabilities = deepcopy(capabilities)
-        self.profile = require_factory_capabilities(capabilities, [role])[role]
+        self.project_setup = project_setup
+        self.profile = require_factory_capabilities(
+            capabilities, [role], project_setup=project_setup
+        )[role]
+        if project_setup and (provider := getattr(adapter, "provider", None)):
+            require_project_model_provider(self.profile, provider)
         self.prepared = {}
 
     def _session(self, session):
         session = NativeSession.from_data(session.to_data())
+        if self.project_setup:
+            require_project_model_provider(self.profile, session.adapter)
         operation = session.manifest["operation_id"]
         if (
             session.manifest["profile_id"] != self.profile["profile_id"]

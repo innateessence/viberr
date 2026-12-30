@@ -169,18 +169,18 @@ export_volume() { :; }
         self,
         *,
         qualification_status=0,
+        cache_status=0,
         archive_status=0,
         transfer_status=0,
         driver_status=0,
-        intake_status=0,
         setup_status=0,
+        offline=False,
     ):
         function = self.section(
             "checks.sh", "qualify_trial_worker() {", "create_rehearsal_browser() {"
         )
         stub = """
 VIBERR_TOOLS_IMAGE=exported-tools
-VIBERR_ENVIRONMENT_INTAKE_SECOND_VERSION=3.19.3
 docker() {
   [[ $* == *'--network none --read-only --cap-drop ALL'* ]]
   [[ $* == *'--entrypoint tar exported-tools -C /app/deploy/docker/trial_builds -cf - .' ]]
@@ -188,35 +188,29 @@ docker() {
   return "$ARCHIVE_STATUS"
 }
 compose() {
+  if [[ $* == *'exec -T worker python -I -c '* ]]; then
+    printf 'cache-witness\n' >> "$output/trace"
+    if ((CACHE_STATUS == 0)); then echo '{"project_input_cache":"empty"}'; fi
+    return "$CACHE_STATUS"
+  fi
   if [[ $* == *'tar --no-same-owner -xf - -C /tmp/trial-builds' ]]; then
     printf '%s\n' "$*" >> "$output/trace"
     tar -tf -
     return "$TRANSFER_STATUS"
   fi
-  if [[ $* == *'python -I - /tmp/trial-builds'* ]]; then
-    [[ $* == *'--user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 runner'* ]]
-    case "$(cat)" in
-      'trusted acceptance input')
-        [[ $* == *'python -I - /tmp/trial-builds' ]]
-        echo 'driver diagnostics' >&2
-        if ((DRIVER_STATUS == 0)); then echo '{"passed":true}'; fi
-        return "$DRIVER_STATUS"
-        ;;
-      'trusted environment intake input')
-        [[ $* == *'python -I - /tmp/trial-builds 3.19.2 3.19.3' ]]
-        echo 'environment intake diagnostics' >&2
-        if ((INTAKE_STATUS == 0)); then echo '{"cases":6}'; fi
-        return "$INTAKE_STATUS"
-        ;;
-      *) return 98 ;;
-    esac
-  fi
-  if [[ $* == *'VIBERR_MEDIATION_URL=http://127.0.0.1:8792 runner python -I -' ]]; then
-    [[ $* == *'--user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1'* ]]
-    [[ $(cat) == 'trusted project setup input' ]]
-    echo 'project setup diagnostics' >&2
-    if ((SETUP_STATUS == 0)); then echo '{"state":"passed"}'; fi
-    return "$SETUP_STATUS"
+  if [[ $* == *'runner python -I /tmp/trial-builds/'* ]]; then
+    [[ $* == *'--user 10001:10001 -e VIBERR_DISPOSABLE_ACCEPTANCE=1 -e VIBERR_MEDIATION_URL=http://127.0.0.1:8792'* ]]
+    printf '%s\n' "$*" >> "$output/trace"
+    if [[ $* == *'project_setup_probe.py '* ]]; then
+      [[ $* == *"project_setup_probe.py $ACQUISITION" ]]
+      echo 'project setup diagnostics' >&2
+      if ((SETUP_STATUS == 0)); then echo '{"state":"passed"}'; fi
+      return "$SETUP_STATUS"
+    fi
+    [[ $* == *'project_verify_probe.py' ]]
+    echo 'driver diagnostics' >&2
+    if ((DRIVER_STATUS == 0)); then echo '{"passed":true}'; fi
+    return "$DRIVER_STATUS"
   fi
   printf '%s\n' "$*" >> "$output/trace"
 }
@@ -228,9 +222,8 @@ observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
             root = Path(directory)
             fixture = root / "source/deploy/docker/trial_builds"
             fixture.mkdir(parents=True)
-            (fixture / "acceptance.py").write_text("trusted acceptance input")
-            (fixture / "environment_intake_runner.py").write_text(
-                "trusted environment intake input"
+            (fixture / "project_verify_probe.py").write_text(
+                "trusted verification input"
             )
             (fixture / "project_setup_probe.py").write_text(
                 "trusted project setup input"
@@ -238,11 +231,16 @@ observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
             result = self.run_shell(
                 f"scratch={shlex.quote(directory)}\noutput=$scratch\n"
                 f"QUALIFICATION_STATUS={qualification_status}\nARCHIVE_STATUS={archive_status}\n"
+                f"CACHE_STATUS={cache_status}\n"
                 f"TRANSFER_STATUS={transfer_status}\nDRIVER_STATUS={driver_status}\n"
-                f"INTAKE_STATUS={intake_status}\nSETUP_STATUS={setup_status}\n"
+                f"SETUP_STATUS={setup_status}\nACQUISITION={'offline' if offline else 'public'}\n"
                 + stub
                 + function
-                + "\nrun_trial_builds\n"
+                + (
+                    "\nrun_trial_regressions offline\n"
+                    if offline
+                    else "\nrun_trial_builds\n"
+                )
             )
             evidence = {
                 path.name: path.read_text() for path in root.iterdir() if path.is_file()
@@ -262,50 +260,50 @@ observe_phase() { printf '%s\n' "$1" >> "$output/trace"; }
                 self.assertEqual(result.returncode, 43, result.stderr)
                 self.assertNotIn("trial-builds.json", evidence)
 
+    def test_public_trial_requires_empty_worker_cache_before_transferring_fixtures(
+        self,
+    ):
+        result, evidence = self.trial_builds(cache_status=47)
+        self.assertEqual(result.returncode, 47, result.stderr)
+        self.assertIn("cache-witness\n", evidence["trace"])
+        self.assertNotIn("trial-builds-input.log", evidence)
+
     def test_trial_builds_preserve_driver_failure_and_keep_diagnostics_separate(self):
         result, evidence = self.trial_builds(driver_status=42)
         self.assertEqual(result.returncode, 42, result.stderr)
         self.assertEqual(evidence["trial-builds.json"], "")
         self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
-        self.assertNotIn("environment-intake.json", evidence)
+        self.assertEqual(evidence["project-setup.json"], '{"state":"passed"}\n')
         self.assertNotIn("\ntrial-builds\n", evidence["trace"])
 
-    def test_trial_builds_preserve_project_setup_failure_and_prior_reports(self):
+    def test_trial_builds_preserve_project_setup_failure_before_verification(self):
         result, evidence = self.trial_builds(setup_status=46)
         self.assertEqual(result.returncode, 46, result.stderr)
-        self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
-        self.assertEqual(evidence["environment-intake.json"], '{"cases":6}\n')
+        self.assertNotIn("trial-builds.json", evidence)
         self.assertEqual(evidence["project-setup.json"], "")
         self.assertEqual(evidence["project-setup.log"], "project setup diagnostics\n")
         self.assertNotIn("\ntrial-builds\n", evidence["trace"])
 
-    def test_trial_builds_preserve_intake_driver_failure_and_the_first_report(self):
-        result, evidence = self.trial_builds(intake_status=45)
-        self.assertEqual(result.returncode, 45, result.stderr)
-        self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
-        self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
-        self.assertEqual(evidence["environment-intake.json"], "")
-        self.assertEqual(
-            evidence["environment-intake.log"], "environment intake diagnostics\n"
-        )
-        self.assertNotIn("\ntrial-builds\n", evidence["trace"])
+    def test_boundary_uses_the_offline_trial_after_qualification(self):
+        result, evidence = self.trial_builds(offline=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("cache-witness\n", evidence["trace"])
+        self.assertIn("project_setup_probe.py offline\n", evidence["trace"])
+        self.assertNotIn("project_setup_probe.py public", evidence["trace"])
+        self.assertIn("project_verify_probe.py\n", evidence["trace"])
 
     def test_trial_builds_report_clean_json_and_the_exported_fixture_stream(self):
         result, evidence = self.trial_builds()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            evidence["trial-cache.json"], '{"project_input_cache":"empty"}\n'
+        )
         self.assertEqual(evidence["trial-builds.json"], '{"passed":true}\n')
         self.assertEqual(evidence["trial-builds.log"], "driver diagnostics\n")
-        self.assertEqual(evidence["environment-intake.json"], '{"cases":6}\n')
         self.assertEqual(evidence["project-setup.json"], '{"state":"passed"}\n')
         self.assertEqual(evidence["project-setup.log"], "project setup diagnostics\n")
-        self.assertEqual(
-            evidence["environment-intake.log"], "environment intake diagnostics\n"
-        )
-        self.assertIn("./acceptance.py\n", evidence["trial-builds-input.log"])
         self.assertIn("./project_setup_probe.py\n", evidence["trial-builds-input.log"])
-        self.assertIn(
-            "./environment_intake_runner.py\n", evidence["trial-builds-input.log"]
-        )
+        self.assertIn("./project_verify_probe.py\n", evidence["trial-builds-input.log"])
         self.assertIn("exec -T --user 10001:10001 runner sh -ec", evidence["trace"])
         self.assertIn("\ntrial-builds\n", evidence["trace"])
 
@@ -407,6 +405,7 @@ run_trial_rehearsal
                 root = Path(directory)
                 fixture = root / "deploy/docker/trial_builds"
                 fixture.mkdir(parents=True)
+                (fixture / "rehearsal_app.py").touch()
                 (fixture / "rehearsal_runner.py").touch()
                 (fixture / "rehearsal_browser.py").touch()
                 (root / "scratch").mkdir()
