@@ -9,8 +9,10 @@ from unittest import TestCase, skipUnless
 
 from .automatic import (
     AutomaticChecksError,
+    AutomaticEnvironmentError,
     MissingAutomaticVerificationInputs,
     append_native_visual_check,
+    baseline_digest,
     cache_binding,
     committed_tool_pins,
     freeze_automatic_checks,
@@ -18,7 +20,9 @@ from .automatic import (
     proposed_tool_requests,
     resolve_automatic_checks,
     save_baseline,
+    with_resolved_tools,
 )
+from .native_contract import digest
 from .native_validation import CandidateSource
 
 PACKAGE = {
@@ -73,6 +77,16 @@ def bound_npm_source(files, manifest):
         for path, content in files.items()
     ]
     return source({**files, "packages.json": encoded({**manifest, "inputs": inputs})})
+
+
+def legacy_tool_receipt(base, packages):
+    return {
+        "operation_id": "00000000-0000-0000-0000-000000000001",
+        "source_digest": base.digest,
+        "catalog_digest": "b" * 64,
+        "receipt_digest": "c" * 64,
+        "packages_digest": digest(packages),
+    }
 
 
 def npm_fixture(version="1.0.0"):
@@ -152,8 +166,256 @@ class AutomaticChecksTests(TestCase):
         ):
             proposed_tool_requests({**proposal, "packages": [PACKAGE]})
         selected["url"] = "https://example.org/toolchain"
-        with self.assertRaisesRegex(AutomaticChecksError, "one exact release"):
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "name, version and optional root"
+        ):
             proposed_tool_requests(proposal)
+
+    def test_monorepo_can_request_different_releases_of_each_tool(self):
+        default = {"name": "node", "version": "22.14.0"}
+        web = {"name": "node", "version": "20.19.0", "root": "apps/web"}
+        cli = {"name": "npm:uglify-js", "version": "^3.19.0", "root": "apps/web"}
+        watch = {"name": "npm:@zeppos/zeus-cli", "version": "~1.8.0", "root": "watch"}
+        proposal = {
+            **proposed_checks(),
+            "tool_requests": [watch, cli, web, {**default, "root": "."}],
+        }
+        self.assertEqual(proposed_tool_requests(proposal), [default, web, cli, watch])
+        self.assertEqual(proposal["tool_requests"][-1]["root"], ".")
+        proposal["tool_requests"].append({**cli, "version": "3.18.0"})
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "per tool in each project root"
+        ) as conflict:
+            proposed_tool_requests(proposal)
+        self.assertEqual(conflict.exception.outcome, "needs_input")
+
+    def test_tool_request_fields_cannot_select_sources_or_escape_the_project(self):
+        request = {"name": "npm:@scope/package", "version": "1.2.3"}
+        invalid = (
+            {"url": "https://registry.npmjs.org/package"},
+            {"sha256": "a" * 64},
+            {"target": "path"},
+            {"version": "latest"},
+            {"version": "*"},
+            {"version": ">=1.1.0"},
+            {"version": "1.02.3"},
+            {"version": "1.2.3-beta"},
+            {"version": "10000.2.3"},
+            {"version": "file:../package"},
+            {"name": "npm:@scope/../../package"},
+            {"name": "npm:Package"},
+            {"root": "../parent"},
+            {"root": "/absolute"},
+            {"root": "repo/.git"},
+            {"root": "web//nested"},
+            {"root": "web/./nested"},
+            {"root": "web\\nested"},
+            {"root": "/".join(["long" * 62] * 2)},
+        )
+        for change in invalid:
+            with self.subTest(change=change), self.assertRaises(AutomaticChecksError):
+                proposed_tool_requests(
+                    {**proposed_checks(), "tool_requests": [{**request, **change}]}
+                )
+
+    def test_tool_requests_validate_the_complete_draft_before_resolution(self):
+        requests = [{"name": "node", "version": "22.14.0"}]
+        proposal = {**proposed_checks(), "tool_requests": requests}
+        with self.assertRaises(AutomaticEnvironmentError):
+            proposed_tool_requests({**proposal, "tool_requests": requests * 25})
+        with self.assertRaisesRegex(AutomaticChecksError, "at least one JUnit suite"):
+            proposed_tool_requests({**proposal, "checks": proposal["checks"][1:]})
+        large = {
+            **proposal,
+            "inputs": [
+                {"path": "a" * 200 + f"/file-{index}", "sha256": ""}
+                for index in range(52)
+            ],
+        }
+        self.assertEqual(proposed_tool_requests(large), requests)
+        large["tool_requests"] = [
+            {
+                "name": "npm:" + "a" * 120 + str(index),
+                "version": "1.0.0",
+                "root": "a" * 140,
+            }
+            for index in range(24)
+        ]
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "proposal exceeds its byte limit"
+        ):
+            proposed_tool_requests(large)
+
+    def test_scoped_requests_need_a_bound_receipt_and_preserve_locked_inputs(self):
+        _, files, manifest, checksum = npm_fixture("1.2.3")
+        files["watch/.nvmrc"] = b"22.14.0"
+        base = source(files)
+        proposal = proposed_checks()
+        proposal["inputs"] = [{"path": "watch/package-lock.json", "sha256": ""}]
+        requests = [{"name": "npm:fixture", "version": "^1.2.0", "root": "watch"}]
+        proposal["tool_requests"] = requests
+        packages = [
+            {
+                **manifest["packages"][0],
+                "target": "roots/watch/npm/fixture",
+                "sha512": checksum,
+            }
+        ]
+        legacy = legacy_tool_receipt(base, packages)
+        binding = {
+            "operation_id": legacy["operation_id"],
+            "source_digest": base.digest,
+            "policy_digest": "d" * 64,
+            "proposal_digest": digest(proposal),
+            "worker_boot": "00000000-0000-0000-0000-000000000002",
+        }
+        receipt = {
+            **legacy,
+            **binding,
+            "schema_version": 2,
+            "request_digest": digest(requests),
+        }
+        legacy_pins = manifest["packages"]
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "bounded names and exact versions"
+        ):
+            with_resolved_tools(
+                proposal, legacy_pins, legacy_tool_receipt(base, legacy_pins)
+            )
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "authenticated setup operation"
+        ):
+            with_resolved_tools(proposal, packages, receipt)
+        with self.assertRaisesRegex(AutomaticChecksError, "canonical UUID"):
+            with_resolved_tools(
+                proposal,
+                packages,
+                {**receipt, "worker_boot": "invalid"},
+                binding=binding,
+            )
+        for field in binding:
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(
+                    AutomaticChecksError, "authenticated setup operation"
+                ),
+            ):
+                with_resolved_tools(
+                    proposal, packages, receipt, binding={**binding, field: None}
+                )
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "authenticated setup operation"
+        ):
+            with_resolved_tools(
+                {**proposal, "checks": proposal["checks"][:1]},
+                packages,
+                receipt,
+                binding=binding,
+            )
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "requests differ from the setup receipt"
+        ):
+            with_resolved_tools(
+                proposal,
+                packages,
+                {**receipt, "request_digest": "e" * 64},
+                binding=binding,
+            )
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "pins differ from the setup receipt"
+        ):
+            with_resolved_tools(
+                proposal,
+                [{**packages[0], "version": "1.2.4"}],
+                receipt,
+                binding=binding,
+            )
+        with self.assertRaisesRegex(AutomaticChecksError, "Only the worker records"):
+            proposed_tool_requests({**proposal, "tool_resolution": receipt})
+        with self.assertRaises(AutomaticChecksError):
+            freeze_automatic_checks(proposal, base)
+        resolved = with_resolved_tools(proposal, packages, receipt, binding=binding)
+        with self.assertRaisesRegex(AutomaticChecksError, "Only the worker records"):
+            committed_tool_pins(resolved, base)
+        frozen = freeze_automatic_checks(resolved, base)
+        self.assertEqual(proposed_tool_requests(frozen), [])
+        self.assertEqual(frozen["tool_resolution"], receipt)
+        self.assertEqual(frozen["tools"], requests)
+        self.assertEqual({item["path"] for item in frozen["inputs"]}, set(files))
+        self.assertEqual(
+            baseline_digest(frozen), baseline_digest(json.loads(encoded(frozen)))
+        )
+        plan = resolve_automatic_checks(frozen, base)
+        self.assertEqual(plan["schema_version"], 2)
+        self.assertEqual(plan["packages"], packages)
+        self.assertEqual(plan["checks"], proposal["checks"])
+        for path in ("admin/package.json", "watch/.nvmrc", "nested/.tool-versions"):
+            with (
+                self.subTest(path=path),
+                self.assertRaisesRegex(AutomaticChecksError, "exact lock inputs"),
+            ):
+                resolve_automatic_checks(
+                    frozen, source({**files, path: b"unexpected input"})
+                )
+        extra_lock = {
+            "schema_version": 1,
+            "artifacts": [{**PACKAGE, "target": "roots/admin/fixture-tool"}],
+        }
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "reserved for verified setup packages"
+        ):
+            resolve_automatic_checks(
+                frozen, source({**files, "admin/tools.lock.json": encoded(extra_lock)})
+            )
+
+        capture = {
+            "cwd": ".",
+            "argv": ["python", "-I", "${SOURCE}/render.py"],
+            "evidence": [{"kind": "native-x11", "path": "scratch/render.png"}],
+        }
+        retained = append_native_visual_check(
+            json.loads(encoded(frozen)), {"native_check": capture}
+        )
+        self.assertEqual(retained["tool_resolution"], receipt)
+        candidate = source({**files, "render.py": b"# capture entrypoint"})
+        self.assertEqual(
+            resolve_automatic_checks(retained, candidate)["checks"],
+            [*plan["checks"], capture],
+        )
+
+    def test_old_receipts_and_anticipated_inputs_still_round_trip(self):
+        proposal = {
+            **proposed_checks(),
+            "inputs": [
+                {"path": "PLAN.md", "sha256": "", "dependency": False},
+                {"path": "module/artifacts.lock.json", "sha256": ""},
+            ],
+            "tool_requests": [{"name": "node", "version": "22.14.0"}],
+        }
+        base_files = {
+            "PLAN.md": b"Build the module and report tests.",
+            ".nvmrc": b"22.14.0",
+        }
+        base = source(base_files)
+        packages = [PACKAGE]
+        receipt = legacy_tool_receipt(base, packages)
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "authenticated setup operation"
+        ):
+            with_resolved_tools(
+                proposal, packages, receipt, binding={"source_digest": base.digest}
+            )
+        frozen = freeze_automatic_checks(
+            with_resolved_tools(proposal, packages, receipt), base
+        )
+        self.assertEqual(frozen["inputs"][1]["sha256"], "")
+        retained = json.loads(encoded(frozen))
+        self.assertEqual(baseline_digest(retained), baseline_digest(frozen))
+        lock = {"schema_version": 1, "artifacts": [PACKAGE]}
+        candidate = source({**base_files, "module/artifacts.lock.json": encoded(lock)})
+        plan = resolve_automatic_checks(retained, candidate)
+        self.assertEqual(plan["checks"], proposal["checks"])
+        self.assertEqual(plan["packages"], packages)
 
     def test_native_visual_check_can_extend_only_an_unchanged_cached_baseline(self):
         baseline = freeze_automatic_checks(
