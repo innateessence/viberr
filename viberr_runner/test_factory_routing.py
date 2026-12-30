@@ -253,11 +253,11 @@ class FactoryRoutingTests(unittest.TestCase):
                 native: (0o644, manifest.replace(b".Screen", b".Other")),
             },
         )
-        self.assertEqual(inspected, {"native": [native], "web": [web]})
+        self.assertEqual(inspected, {"android": [native], "web": [web]})
         result = route(
             self.configuration, self.intake, [web, native], visual_paths=inspected
         )
-        self.assertEqual(result["visual_requirements"], ["native", "web"])
+        self.assertEqual(result["visual_requirements"], ["android", "web"])
 
     def test_unknown_and_generic_ui_intake_require_conservative_coverage(self):
         for intake, path in (

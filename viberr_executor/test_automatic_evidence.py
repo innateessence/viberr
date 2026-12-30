@@ -25,7 +25,9 @@ from .automatic_evidence import (
     MAX_ARTIFACT_BYTES,
     NATIVE_ARTIFACT,
     EvidenceError,
+    _android_dex,
     inspect_output,
+    native_output,
     parse_report,
     report_for,
     require_absent,
@@ -73,6 +75,14 @@ def raw_plan():
         "packages": [],
         "checks": [{"cwd": ".", "argv": list(TEST_ARGV), "evidence": [dict(JUNIT)]}],
     }
+
+
+def zip_bytes(entries):
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=ZIP_DEFLATED) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return data.getvalue()
 
 
 class EvidenceTests(unittest.TestCase):
@@ -167,6 +177,24 @@ class EvidenceTests(unittest.TestCase):
         self.write(Evidence("native-x11", "scratch/screen.png"), b"copied frame")
         with self.assertRaisesRegex(EvidenceError, "worker capture"):
             inspect_output(self.root, parse_build_plan(raw).checks[-1].evidence[0])
+
+    def test_gradle_screenshot_cannot_declare_a_protected_native_capture(self):
+        raw = raw_plan()
+        check = {
+            "cwd": ".",
+            "argv": ["${TOOLS}/gradle/bin/gradle", "testDebugUnitTest"],
+        }
+        raw["checks"].append(check)
+        for kind, reason in (
+            ("android-screenshot", "Unsupported check evidence"),
+            ("native-x11", "image-owned Python launch"),
+        ):
+            check["evidence"] = [{"kind": kind, "path": "scratch/robolectric.png"}]
+            with (
+                self.subTest(kind=kind),
+                self.assertRaisesRegex(BuildPlanError, reason),
+            ):
+                parse_build_plan(raw)
 
     def test_junit_accepts_native_suite_names_test_mode_and_pinned_launchers(self):
         for args in (
@@ -304,11 +332,7 @@ class EvidenceTests(unittest.TestCase):
             ({"classes.dex": b"dex\n", "../path": b"x"}, "valid ZIP"),
         ):
             with self.subTest(error=error):
-                data = io.BytesIO()
-                with ZipFile(data, "w", compression=ZIP_DEFLATED) as zipper:
-                    for name, content in entries.items():
-                        zipper.writestr(name, content)
-                self.write(archive, data.getvalue())
+                self.write(archive, zip_bytes(entries))
                 if error is None:
                     self.assertEqual(
                         inspect_output(self.root, archive)["required_entries"],
@@ -320,6 +344,109 @@ class EvidenceTests(unittest.TestCase):
         self.write(archive, b"not an archive")
         with self.assertRaisesRegex(EvidenceError, "ZIP artifact"):
             inspect_output(self.root, archive)
+
+    def test_zepp_package_requires_its_declared_device_archive_and_app_manifest(self):
+        output = Evidence("zip", "scratch/watch.zab", ("manifest.json",))
+        manifest = canonical({"configVersion": "1.0", "zpks": [{"name": "watch.zpk"}]})
+        app_json = canonical({"app": {"appId": 42, "appName": "Fixture watch"}})
+        device = zip_bytes({"app.json": app_json, "app.js": b"App({})"})
+        target = zip_bytes({"device.zip": device})
+        content = zip_bytes({"manifest.json": manifest, "watch.zpk": target})
+        self.write(output, content)
+        self.assertEqual(inspect_output(self.root, output)["sha256"], digest(content))
+
+        for bad_manifest, bad_target, reason in (
+            (b'{"zpks": [], "metadata": NaN}', target, "invalid manifest.json"),
+            (b"{}", target, "must declare device packages"),
+            (
+                canonical({"zpks": [{"name": "other.zpk"}]}),
+                target,
+                "declares an invalid device package",
+            ),
+            (manifest, b"ZIP placeholder", "not a valid ZIP"),
+            (manifest, zip_bytes({"app.json": app_json}), "missing device.zip"),
+            (
+                manifest,
+                zip_bytes({"device.zip": zip_bytes({"app.json": b"broken JSON"})}),
+                "invalid app.json",
+            ),
+            (
+                manifest,
+                zip_bytes({"device.zip": zip_bytes({"app.json": b"{}"})}),
+                "invalid app identity",
+            ),
+            (
+                manifest,
+                zip_bytes({"device.zip": zip_bytes({"app.json": app_json})}),
+                "lacks packaged app code",
+            ),
+            (
+                manifest,
+                zip_bytes(
+                    {"device.zip": zip_bytes({"app.json": app_json, "../bad": b"x"})}
+                ),
+                "not a valid ZIP",
+            ),
+        ):
+            with (
+                self.subTest(reason=reason),
+                self.assertRaisesRegex(EvidenceError, reason),
+            ):
+                self.write(
+                    output,
+                    zip_bytes({"manifest.json": bad_manifest, "watch.zpk": bad_target}),
+                )
+                inspect_output(self.root, output)
+
+    def test_old_zepp_zip_evidence_can_keep_generic_member_validation(self):
+        output = Evidence("zip", "scratch/watch.zab", ("watch.js",))
+        content = zip_bytes({"watch.js": b"App({})"})
+        self.write(output, content)
+        self.assertEqual(inspect_output(self.root, output)["sha256"], digest(content))
+
+    def test_apk_evidence_rejects_binary_manifest_and_dex_prefix_placeholders(self):
+        manifest, dex = "AndroidManifest.xml", "classes.dex"
+        output = Evidence(
+            "zip",
+            "scratch/app.apk",
+            (manifest, dex),
+            ((manifest, b"\x03\x00\x08\x00"), (dex, b"dex\n")),
+        )
+        dex_prefix = b"dex\n035\0" + bytes(240)
+        self.write(
+            output,
+            zip_bytes({manifest: b"\x03\x00\x08\x00" + bytes(64), dex: dex_prefix}),
+        )
+        with self.assertRaisesRegex(EvidenceError, "compiled binary Android manifest"):
+            inspect_output(self.root, output)
+        self.assertFalse(_android_dex(io.BytesIO(dex_prefix), len(dex_prefix)))
+        with self.assertRaisesRegex(EvidenceError, "unsupported DEX 041"):
+            _android_dex(io.BytesIO(b"dex\n041\0" + bytes(240)), 248)
+
+    def test_zepp_package_shares_entry_and_expanded_size_limits_across_archives(self):
+        output = Evidence("zip", "scratch/watch.zab", ("manifest.json",))
+        device = zip_bytes(
+            {
+                "app.json": canonical(
+                    {"app": {"appId": 42, "appName": "Fixture watch"}}
+                ),
+                "assets/padded": b"a" * 4096,
+            }
+        )
+        content = zip_bytes(
+            {
+                "manifest.json": canonical({"zpks": [{"name": "watch.zpk"}]}),
+                "watch.zpk": zip_bytes({"device.zip": device}),
+            }
+        )
+        self.write(output, content)
+        for limit, value in (("MAX_ZIP_ENTRIES", 4), ("MAX_ZIP_EXPANDED_BYTES", 2048)):
+            with (
+                self.subTest(limit=limit),
+                patch("viberr_executor.automatic_evidence." + limit, value),
+                self.assertRaisesRegex(EvidenceError, "inventory exceeds its bounds"),
+            ):
+                inspect_output(self.root, output)
 
     def test_protected_report_requires_matching_digests_and_passed_evidence(self):
         plan = parse_build_plan(raw_plan())
@@ -624,6 +751,35 @@ class AutomaticSubprocessTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(report["checks"][0]["evidence"][0]["tests"], 2)
 
+    def test_automatic_worker_rejects_zepp_zip_placeholders(self):
+        package = zip_bytes(
+            {
+                "manifest.json": canonical({"zpks": [{"name": "watch.zpk"}]}),
+                "watch.zpk": zip_bytes({"device.zip": b"placeholder"}),
+            }
+        )
+        status, report = self.execute(
+            SAFE_TEST + f"""
+    def test_build_package(self):
+        import os
+        from pathlib import Path
+
+        package = Path(os.environ["VIBERR_BUILD_DIR"]) / "watch.zab"
+        package.write_bytes({package!r})
+""",
+            extra_evidence=(
+                {
+                    "kind": "zip",
+                    "path": "scratch/watch.zab",
+                    "required_entries": ["manifest.json"],
+                },
+            ),
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("not a valid ZIP", report["reason"])
+        self.assertEqual(report["checks"][0]["evidence"][0]["tests"], 2)
+        self.assertEqual(len(report["checks"][0]["evidence"]), 1)
+
     def test_real_native_screen_is_captured_twice_from_fresh_worker_source(self):
         status, report = self.execute(
             extra={"src/screen.py": (0o644, NATIVE_SCREEN)}, after=(NATIVE_CHECK,)
@@ -665,6 +821,35 @@ time.sleep(30)
         )
         self.assertEqual(status, 1)
         self.assertIn("no stable, visible window", report["reason"])
+        self.assertIsNone(self.captured_png)
+        self.assertEqual(task_pids(), [])
+
+    def test_ordinary_test_screenshot_does_not_create_protected_native_evidence(self):
+        from .native_render_task import _png
+
+        content = _png(bytes.fromhex("285c900010387000") * (640 * 240))
+        status, report = self.execute(
+            SAFE_TEST + f"""
+    def test_save_screenshot(self):
+        import os
+        from pathlib import Path
+
+        screenshot = Path(os.environ["VIBERR_BUILD_DIR"]) / "robolectric.png"
+        screenshot.write_bytes({content!r})
+""",
+            extra_evidence=(
+                {
+                    "kind": "file",
+                    "path": "scratch/robolectric.png",
+                    "prefix": "89504e47",
+                },
+            ),
+        )
+        self.assertEqual(status, 0, report)
+        junit, screenshot = report["checks"][0]["evidence"]
+        self.assertEqual(junit["tests"], 2)
+        self.assertEqual(screenshot["sha256"], digest(content))
+        self.assertIsNone(native_output(report))
         self.assertIsNone(self.captured_png)
         self.assertEqual(task_pids(), [])
 

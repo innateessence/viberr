@@ -134,12 +134,18 @@ def prompt(
     documentation_urls=(),
     references=(),
     retained_replay=False,
+    platform_verification=False,
 ):
     expected = ROLE_OUTPUTS.get(
         role, REVIEW_OUTPUT if role.startswith("reviewer-") else None
     )
     if expected is None:
         raise NativeSessionError("Choose a registered factory role.")
+    if role == "intake" and platform_verification:
+        expected = {
+            **expected,
+            "surfaces": [*expected["surfaces"], "android-ui", "zepp-os-ui"],
+        }
     selected = configuration["roles"][role]
     data = {"context": context, "previous_artifacts": payload or {}}
     if review_stage is not None:
@@ -207,6 +213,13 @@ def prompt(
         )
     elif role == "build":
         text.append(BUILD_STORAGE_INSTRUCTIONS)
+    if role == "intake" and platform_verification:
+        text.append(
+            "Identify each requested screen change with its actual platform, including for a repository that "
+            "has yet to add application files. Use android-ui for Android, zepp-os-ui for Zepp OS, web-ui "
+            "for browser pages, and native-ui for other native screens. Keep physical-device verification "
+            "separate and preserve every requested criterion. A platform renderer hold is handled by the runner."
+        )
     if retained_replay and role in {"intake", "specification"}:
         text.append(
             "The source already includes the retained candidate. Independently assess the frozen request and "
@@ -230,6 +243,13 @@ def prompt(
             "independent review and available evidence verify the entire requested outcome. Preserve any "
             "required external or manual verification as pending. This field cannot waive required checks, "
             "review coverage, or implementation. Omit it if the verdict is unresolved."
+        )
+    if automatic and role == "intake" and platform_verification:
+        text.append(
+            "For Android keep or propose a JVM unit test command with JUnit, Android lint and APK "
+            "assembly that verifies the binary manifest and DEX. For Zepp OS keep or propose Node "
+            "unit tests with JUnit and a Zeus build with the ZAB manifest and target package. Preserve "
+            "the project's applicable lint. Use native-x11 only for a Linux X11 application."
         )
     if role == "intake" and documentation_urls:
         data["approved_documentation"] = [

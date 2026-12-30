@@ -46,15 +46,17 @@ the ordinary check and code-review path. Dependency manifests, Gradle build
 files and JavaScript build configuration also get security review.
 
 Web and native UI require both UX and UI reviewers. The supervisor inspects both
-versions of affected source files for UI markers, including Compose and native
-view imports. Renames account for the source and destination. Deletions account
-for the removed source. Accepted intake can add `web-ui`, `native-ui` or
-`security`. The older `ui` surface uses the visual requirements identified by
-the inspected change. A project can add a `web-ui` or `native-ui` rule for its
-own path conventions. Unknown changes require every reviewer at high risk and
-stop delivery until the project can establish the affected surface. A repair
-retains the prior reviewer and visual requirements and gathers fresh proof for
-its new candidate.
+versions of affected source files for UI markers, including Android Compose,
+Android layouts, Zepp OS widgets and Zepp OS pages. Renames account for the
+source and destination. Deletions account for the removed source. Accepted
+intake can add `web-ui`, `native-ui`, `android-ui`, `zepp-os-ui` or `security`.
+Intake names each requested screen platform even when the repository still needs
+its first application files. The older `ui` surface uses the visual requirements
+identified by the inspected change. Projects can add rules for their own path
+conventions. Unknown changes require every reviewer at high risk and stop
+delivery until the project can establish the affected surface. A repair retains
+the prior reviewer and visual requirements and gathers fresh proof for its new
+candidate.
 
 Built-in security routes cover root and nested authentication, credential,
 security and middleware modules; trusted runner/control/app code; queue authority;
@@ -101,21 +103,56 @@ the run. Review inputs that exceed the bounded batch or evidence limits also
 block completion.
 
 Web visual proof uses qualified Chromium and a registered browser harness. The
-production harness captures the Viberr application's root page. Web reviewers
-check that the captured page covers the affected surface and block when it is
-irrelevant. An unsupported web project
-reports that its browser harness is missing. Native visual proof uses an
-independent Automatic `native-x11` check. The worker runs the exact committed
-Python render entrypoint with `python -I "${SOURCE}/path/to/render.py"`. It
-captures the live X11 window twice and seals a reproducible image. Use a scratch
-PNG destination and keep the project's separate JUnit evidence. The worker
-provides reviewers with the sealed pixels. Reviewers verify that the entrypoint
-renders the affected screen and reject unrelated render output. Device-specific
-behavior requires its own verification. Platforms without a supported renderer,
-including Android emulator tasks, have an explicit visual-evidence blocker.
-A mixed change requires both types of proof.
+production harness captures the Viberr application's root page. Reviewers check
+that the capture covers the affected surface and block when the harness is missing
+or its capture is irrelevant.
+
+Linux desktop visual proof uses an independent Automatic `native-x11` check.
+The worker runs the exact committed Python render entrypoint with
+`python -I "${SOURCE}/path/to/render.py"`, captures the live X11 window twice and
+seals a reproducible image. Use a scratch PNG destination and keep the project's
+separate JUnit evidence. Reviewers verify that the entrypoint renders the affected
+screen. A mixed change requires compatible proof for every affected platform.
 Each UX and UI review invocation binds the exact capture references in its
 worker manifest. The app checks those references before approving dispatch.
+
+Android and Zepp OS screen changes wait for a compatible offline renderer that
+can capture the exact candidate's production UI on a qualified worker. A screen
+platform identified during intake holds the run before specification and build.
+The runner checks the committed candidate before validation in case intake missed
+the screen change. Automatic runs report **Waiting** when the required renderer
+is unavailable. Fixed-profile runs finish with a failure that names the missing
+renderer. Requeue manually after the worker qualifies a compatible renderer.
+The current worker qualifies Chromium and X11. Android and Zepp
+OS require their own rendering runtimes. JUnit reports, successful builds, static
+images, Android Studio previews and mocked watch APIs cannot satisfy the screen
+gate. Physical device behavior is manual verification and appears under
+**Remaining verification** in publication where applicable.
+
+Android native-graphics testing can exercise production Compose on the JVM.
+To use that route for protected evidence, the worker needs an independent capture
+boundary. The Android Emulator also offers software execution for x86 images.
+A compatible offline image and repeatable capture under the worker's device and
+resource limits still need qualification.
+[Android Robolectric guidance](https://developer.android.com/training/testing/local-tests/robolectric) ·
+[Android Emulator options](https://developer.android.com/studio/run/emulator-commandline).
+
+The Zepp OS Linux Simulator can run an application for a target watch after
+installation of its separate device simulator. A worker qualification needs a
+pinned simulator and target bundle, offline installation of the exact candidate
+and an independently captured frame.
+[Zepp OS Simulator guide](https://docs.zepp.com/docs/guides/tools/simulator/).
+
+Code-only changes to Android or Zepp OS projects still use Automatic platform
+checks. Run each platform's checks from its project directory. For Android, a
+Gradle command in a parent directory can also target the module with explicit
+test, lint and assembly tasks. Android requires JVM unit tests with JUnit,
+Android lint and an APK with a binary manifest and DEX. Zepp OS requires Node
+unit tests with JUnit and a Zeus-built ZAB. The worker checks its manifest and the
+nested device archives for their declared package contents. Keep applicable lint
+and other checks the project has already frozen. The worker binds these reports
+and package checks to the exact committed candidate before independent review.
+Publication keeps physical-device verification pending for a platform change.
 
 Native capture requires the worker's Linux Docker image on x86-64 or ARM64 with
 Xvfb, libX11 and Landlock ABI 3 or later. The renderer uses a separate worker

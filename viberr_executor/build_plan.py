@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import re
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from .artifacts import safe_path
 from .contracts import Rejected, canonical, digest, sha256
@@ -201,6 +201,20 @@ def evidence_path(value: Any) -> str:
     ):
         raise BuildPlanError("Evidence requires an exact path under source or scratch.")
     return path
+
+
+def android_apk_evidence(kind: str, path: str, required_entries: Iterable[str]) -> bool:
+    return (
+        kind == "zip"
+        and path.lower().endswith(".apk")
+        and {"AndroidManifest.xml", "classes.dex"} <= set(required_entries)
+    )
+
+
+def zepp_zab_evidence(kind: str, path: str, required_entries: Iterable[str]) -> bool:
+    return (
+        kind == "zip" and path.endswith(".zab") and "manifest.json" in required_entries
+    )
 
 
 def native_evidence_path(value: Any) -> str:

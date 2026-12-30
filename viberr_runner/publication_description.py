@@ -182,6 +182,15 @@ def accepted_publication_scope(native, run_id):
     return None
 
 
+def requires_physical_verification(native, workspace, result):
+    candidate = native.get("candidate", {})
+    return bool(
+        candidate.get("factory_platforms")
+        and candidate.get("workspace", {}).get("commit_sha") == workspace["commit_sha"]
+        and candidate["source_digest"] == result["source_digest"]
+    )
+
+
 def archived_decision_pending(archive, run_id):
     try:
         factory = archive["factory"]
@@ -408,10 +417,15 @@ def describe_pull(host, workspace, result, number, marker, decision_pending):
         )
     intake_pending = scope["pending_verification"] if scope else []
     inherited, confirmed = inherited_verification(host.native, host.run_id)
+    physical = (
+        ["device"]
+        if requires_physical_verification(host.native, workspace, result)
+        else []
+    )
     pending = [
         PUBLICATION_VERIFICATION[key]
         for key in dict.fromkeys(
-            [*inherited, *intake_pending, *(decision_pending or [])]
+            [*inherited, *intake_pending, *(decision_pending or []), *physical]
         )
     ]
     if skipped:

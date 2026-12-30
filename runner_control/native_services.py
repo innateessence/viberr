@@ -14,6 +14,8 @@ from viberr_runner.factory_contract import repair_limit, validate_review_report
 from viberr_runner.factory_coverage import MAX_BATCHED_RUN_OPERATIONS
 from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.factory_routing import AGENT_ROLES
+from viberr_runner.factory_visual import require_workspace_platform_verification
+from viberr_runner.platform_verification import PLATFORM_VERIFICATION_VERSION
 from viberr_runner.policy import ExecutionPolicy
 from work_queue.models import QueueItem
 from work_queue.services import (
@@ -971,6 +973,10 @@ def validation_profile_binding(run, value, workspace, ctx):
             )
         validate_automatic_binding(run, value, workspace, ctx)
         return None
+    try:
+        require_workspace_platform_verification(workspace, None)
+    except ValueError as exc:
+        raise RunConflict(str(exc)) from None
     if selected.digest == parent.digest:
         if proof is not None:
             raise RunConflict(
@@ -1016,6 +1022,10 @@ def validate_automatic_binding(run, value, workspace, ctx):
     candidate = workspace["workspace"]
     binding = automatic_binding(value.get("automatic"), candidate["tree_sha"])
     proposal = automatic_baseline(run, ctx)
+    try:
+        require_workspace_platform_verification(workspace, proposal)
+    except ValueError as exc:
+        raise RunConflict(str(exc)) from None
     expected = {
         "commit_sha": candidate["commit_sha"],
         "baseline_digest": baseline_digest(proposal),
@@ -1414,6 +1424,15 @@ def validate_workspace_binding(run, value):
     ):
         raise RunConflict(
             "Factory candidate import requires its inspected visual path inventory."
+        )
+    platform_verification = (
+        factory_enabled
+        and run.configuration_snapshot.get("factory_platform_verification_version")
+        == PLATFORM_VERIFICATION_VERSION
+    )
+    if platform_verification != ("factory_platforms" in value):
+        raise RunConflict(
+            "Factory candidate import requires its frozen platform verification inventory."
         )
     if (
         factory_enabled

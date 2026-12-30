@@ -7,6 +7,24 @@ import json
 from pathlib import PurePosixPath
 import re
 
+from .platform_verification import (
+    ANDROID,
+    ANDROID_MANIFEST,
+    ANDROID_SOURCE,
+    ANDROID_UI_USAGE,
+    COMPOSE_SOURCE,
+    PLATFORM_SURFACES,
+    PLATFORMS,
+    ZEPP_MANIFEST,
+    ZEPP_OS,
+    ZEPP_UI_SOURCE,
+    ZEPP_UI_USAGE,
+    platform_projects,
+    platform_relative_path,
+    platform_test_path,
+    zepp_entrypoints,
+    zepp_visual_path,
+)
 from .automatic import BUILD_FILENAMES, dependency_path
 
 AGENT_ROLES = (
@@ -34,8 +52,9 @@ SURFACE_REVIEWERS = {
     "security": ("reviewer-security",),
     "ui": ("reviewer-ux", "reviewer-ui"),
 }
-VISUAL_SURFACES = {"web-ui": "web", "native-ui": "native"}
-VISUAL_KINDS = {"native", "unknown", "web"}
+VISUAL_SURFACES = {"web-ui": "web", "native-ui": "native", **PLATFORM_SURFACES}
+VISUAL_KINDS = {"native", "unknown", "web", *PLATFORMS}
+PLATFORM_TEST_PATHS = "platform-tests"
 SURFACES = {*SURFACE_REVIEWERS, *VISUAL_SURFACES}
 PROTECTED_PATHS = (
     ".github/workflows/**",
@@ -103,7 +122,6 @@ KNOWN_PATHS = (
 SCRIPT_SUFFIXES = {".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx", ".cts", ".mts"}
 NATIVE_CODE_SUFFIXES = {".kt", ".kts", ".java", ".swift"}
 CODE_SUFFIXES = SCRIPT_SUFFIXES | NATIVE_CODE_SUFFIXES | {".go", ".py"}
-ANDROID_MANIFEST = "androidmanifest.xml"
 NATIVE_SOURCE = re.compile(
     r"@(?:androidx\.compose\.[\w.]+\.)?(?:Composable|Preview)\b"
     r"|\b(?:import\s+(?:androidx\.(?:compose|activity|fragment)|android\.(?:app|view|widget)"
@@ -298,13 +316,75 @@ def changed_paths(paths):
 
 def inspectable_visual_path(path):
     name = PurePosixPath(path.lower())
-    return name.name == ANDROID_MANIFEST or name.suffix in CODE_SUFFIXES
+    return (
+        name.name in {ANDROID_MANIFEST, ZEPP_MANIFEST}
+        or name.suffix in CODE_SUFFIXES
+        or bool({"assets", "res"} & set(name.parts[:-1]))
+    )
 
 
-def content_visual_kinds(paths, before, after):
+def _platform_test_in_each_tree(path, platform, versions):
+    observed = False
+    for files, projects in versions:
+        if path.as_posix() in files:
+            observed = True
+            relative = platform_relative_path(path, projects[platform])
+            if relative is None or not platform_test_path(relative, platform):
+                return False
+    return observed
+
+
+def content_visual_kinds(paths, before, after, *, platform_aware=True):
     result = {}
+    if platform_aware:
+        old_projects, new_projects = platform_projects(before), platform_projects(after)
+        versions = ((before, old_projects), (after, new_projects))
+        projects = {
+            platform: old_projects[platform] | new_projects[platform]
+            for platform in PLATFORMS
+        }
+        watch_entries = zepp_entrypoints(
+            before, old_projects[ZEPP_OS]
+        ) | zepp_entrypoints(after, new_projects[ZEPP_OS])
     for path in paths:
         if not inspectable_visual_path(path):
+            continue
+        name = PurePosixPath(path)
+        lowered = PurePosixPath(path.lower())
+        android_path = (
+            platform_relative_path(name, projects[ANDROID]) if platform_aware else None
+        )
+        zepp_path = (
+            platform_relative_path(name, projects[ZEPP_OS]) if platform_aware else None
+        )
+        android_test = android_path is not None and _platform_test_in_each_tree(
+            name, ANDROID, versions
+        )
+        watch_surface = zepp_path is not None and any(
+            zepp_visual_path(name, relative, watch_entries)
+            for _, projects_in_tree in versions
+            if (relative := platform_relative_path(name, projects_in_tree[ZEPP_OS]))
+            is not None
+        )
+        zepp_test = (
+            zepp_path is not None
+            and not watch_surface
+            and _platform_test_in_each_tree(name, ZEPP_OS, versions)
+        )
+        android = android_path is not None and not android_test
+        zepp = zepp_path is not None and not zepp_test
+        if (android_test or zepp_test) and not (android or zepp):
+            result.setdefault(PLATFORM_TEST_PATHS, set()).add(path)
+        if android and (
+            path_requirements(path)[1]
+            or "assets" in lowered.parts[:-1]
+            or "res" in lowered.parts[:-1]
+            and any(part.split("-", 1)[0] == "xml" for part in lowered.parts[:-1])
+        ):
+            result.setdefault(ANDROID, set()).add(path)
+        if watch_surface:
+            result.setdefault(ZEPP_OS, set()).add(path)
+        if lowered.name != ANDROID_MANIFEST and lowered.suffix not in CODE_SUFFIXES:
             continue
         sources = []
         for files in (before, after):
@@ -316,32 +396,68 @@ def content_visual_kinds(paths, before, after):
                 result.setdefault("unknown", set()).add(path)
             else:
                 sources.append(source)
-        name = PurePosixPath(path.lower())
-        if name.name == ANDROID_MANIFEST:
+        if lowered.name == ANDROID_MANIFEST:
             if len(sources) == 2 and ANDROID_VISUAL.findall(
                 sources[0]
             ) != ANDROID_VISUAL.findall(sources[1]):
-                result.setdefault("native", set()).add(path)
+                result.setdefault(ANDROID if platform_aware else "native", set()).add(
+                    path
+                )
             continue
+        android_marker = ANDROID_UI_USAGE if android_test else ANDROID_SOURCE
+        zepp_marker = ZEPP_UI_USAGE if zepp_test else ZEPP_UI_SOURCE
         for source in sources:
-            if NATIVE_SOURCE.search(source) or (
-                name.suffix == ".py"
+            android_code = platform_aware and lowered.suffix in {".java", ".kt", ".kts"}
+            if android_code and (
+                android_marker.search(source)
+                or android
+                and COMPOSE_SOURCE.search(source)
+            ):
+                result.setdefault(ANDROID, set()).add(path)
+            elif (
+                not (android_code and android_path is not None)
+                and NATIVE_SOURCE.search(source)
+            ) or (
+                lowered.suffix == ".py"
                 and "libX11" in source
                 and X11_WINDOW.search(source)
             ):
                 result.setdefault("native", set()).add(path)
-            if name.suffix in SCRIPT_SUFFIXES and WEB_SCRIPT.search(source):
+            if (
+                platform_aware
+                and lowered.suffix in SCRIPT_SUFFIXES
+                and zepp_marker.search(source)
+            ):
+                result.setdefault(ZEPP_OS, set()).add(path)
+            if lowered.suffix in SCRIPT_SUFFIXES and WEB_SCRIPT.search(source):
                 result.setdefault("web", set()).add(path)
     return {kind: sorted(entries) for kind, entries in result.items()}
 
 
 def validate_visual_paths(value, paths):
-    if not isinstance(value, dict) or set(value) - VISUAL_KINDS:
+    if not isinstance(value, dict) or set(value) - (
+        VISUAL_KINDS | {PLATFORM_TEST_PATHS}
+    ):
         raise FactoryRoutingError("Invalid inspected visual path inventory.")
     for entries in value.values():
         if changed_paths(entries) != entries or not set(entries) <= set(paths):
             raise FactoryRoutingError("Visual paths must match the inspected change.")
     return value
+
+
+def add_platform_path_rules(inspected, paths, configuration):
+    for rule in configuration.get("path_rules", ()):
+        platforms = {
+            PLATFORM_SURFACES[surface]
+            for surface in rule["surfaces"]
+            if surface in PLATFORM_SURFACES
+        }
+        if not platforms:
+            continue
+        matched = {path for path in paths if fnmatchcase(path, rule["pattern"])}
+        if matched:
+            for platform in platforms:
+                inspected[platform] = sorted(matched.union(inspected.get(platform, ())))
 
 
 def path_requirements(path):
@@ -429,7 +545,10 @@ def route(
     if risk not in ("low", "medium", "high"):
         risk = "high"
     unknown = bool(surfaces - (set(SURFACE_REVIEWERS) if legacy else SURFACES))
-    visual = set(inspected)
+    visual = set(inspected) & VISUAL_KINDS
+    platform_tests = set(inspected.get(PLATFORM_TEST_PATHS, ()))
+    for kind in visual:
+        platform_tests.difference_update(inspected[kind])
     generic_ui = "ui" in surfaces
     reviewers = {"reviewer-code"}
     if previous is not None:
@@ -465,9 +584,21 @@ def route(
         web, native, security = (
             (False, False, False) if legacy else path_requirements(path)
         )
-        native = native or path in inspected.get("native", [])
-        matched = web or native or security
-        if web:
+        if path in platform_tests:
+            web = native = False
+        platform_visual = {
+            kind for kind in PLATFORMS if path in inspected.get(kind, [])
+        }
+        security = security or (
+            ZEPP_OS in platform_visual and PurePosixPath(path).name == ZEPP_MANIFEST
+        )
+        native = (native and ANDROID not in platform_visual) or path in inspected.get(
+            "native", []
+        )
+        matched = (
+            web or native or security or bool(platform_visual) or path in platform_tests
+        )
+        if web and not platform_visual:
             visual.add("web")
         if native:
             visual.add("native")
@@ -476,7 +607,7 @@ def route(
         for rule in settings["path_rules"]:
             if fnmatchcase(path, rule["pattern"]):
                 matches = set(rule["surfaces"])
-                if "ui" in matches:
+                if "ui" in matches and not platform_visual:
                     visual.add("web")
                 surfaces.update(matches)
                 matched = matched or bool(matches)
