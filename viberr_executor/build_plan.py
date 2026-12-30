@@ -408,14 +408,30 @@ def parse_packages(values: Any, version: int = 2) -> tuple[Package, ...]:
     return packages
 
 
-def parse_build_plan(data: Any) -> BuildPlan:
+def require_separate_tool_targets(packages: tuple[Package, ...], count: int) -> None:
+    tool_targets = tuple(package.target for package in packages[:count])
+    for package in packages[count:]:
+        if any(
+            target == "."
+            or package.target == "."
+            or package.target == target
+            or package.target.startswith(target + "/")
+            or target.startswith(package.target + "/")
+            for target in tool_targets
+        ):
+            raise BuildPlanError(
+                "Dependency packages cannot overlap verified tool targets."
+            )
+
+
+def parse_build_plan(data: Any, *, preparation: bool = False) -> BuildPlan:
     data = _fields(data, {"schema_version", "locks", "packages", "checks"})
     version = data["schema_version"]
     if type(version) is not int or version not in (1, 2):
         raise BuildPlanError("Unsupported build plan version.")
     locks = []
     seen_locks = set()
-    for value in _items(data["locks"], 1, 128):
+    for value in _items(data["locks"], 0 if preparation else 1, 128):
         lock = _fields(value, set(Lock.__dataclass_fields__))
         path = relative_path(lock["path"])
         if path in seen_locks:

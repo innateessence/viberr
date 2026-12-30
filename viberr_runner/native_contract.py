@@ -611,7 +611,7 @@ def validation_intent(
         {
             key: value
             for key, value in session.items()
-            if key not in {"automatic_plan", "build_outputs"}
+            if key not in {"automatic_plan", "build_outputs", "scoped_tool_count"}
         }
     )
     data["profile"] = profile_reference(profile_from_data(data["profile"]))

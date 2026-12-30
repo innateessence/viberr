@@ -375,7 +375,11 @@ def validate_candidate(host):
         deadline = host.stage_deadline("validation_timeout_seconds")
         options = {}
         if selected.is_automatic:
-            from .automatic import AutomaticChecksError, candidate_plan
+            from .automatic import (
+                AutomaticChecksError,
+                candidate_plan,
+                uses_bound_resolution,
+            )
 
             if datetime.fromisoformat(deadline) <= datetime.now(timezone.utc):
                 return host.automatic_block(
@@ -394,6 +398,17 @@ def validate_candidate(host):
             options = {
                 key: data[key] for key in ("automatic_plan", "automatic_baseline")
             }
+            proposal = host.automatic_checks
+            if proposal is not None and uses_bound_resolution(proposal):
+                tools = proposal["packages"]
+                if data["automatic_plan"]["packages"][: len(tools)] != tools:
+                    return host.automatic_block(
+                        AutomaticChecksError(
+                            "The candidate plan differs from the verified tool pins.",
+                            "waiting",
+                        )
+                    )
+                options["scoped_tool_count"] = len(tools)
             options["purpose"] = purpose
             if purpose == "independent" and host.snapshot.get("build_outputs"):
                 options["build_outputs"] = host.snapshot["build_outputs"]

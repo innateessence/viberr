@@ -17,7 +17,12 @@ from .build_plan import (
     relative_path,
 )
 from .contracts import Profile, Rejected, canonical, digest, sha256
-from .dynamic_build import SETUP_PROFILE_ID, VALIDATION_PROFILE_ID, BuildWaiting
+from .dynamic_build import (
+    PREPARATION_SCHEMA,
+    SETUP_PROFILE_ID,
+    VALIDATION_PROFILE_ID,
+    BuildWaiting,
+)
 from .tool_resolution_npm import (
     NPM_HOST,
     matches_npm_release,
@@ -133,6 +138,7 @@ def automatic_environment(profiles):
             {
                 "catalog_digest": catalog_digest(),
                 "profiles": relevant,
+                "environment_preparation": PREPARATION_SCHEMA,
                 "package_origins": PACKAGE_ORIGINS,
                 "package_bytes": MAX_PACKAGE_BYTES,
                 "download_bytes": MAX_DOWNLOAD_BYTES,
@@ -207,14 +213,14 @@ def tool_target(root, target):
     return relative_path(f"roots/{root}/{target}")
 
 
-def tool_resolution_context(requests, worker_binding, *, junit_tools=()):
+def tool_resolution_context(requests, worker_binding, *, junit_tools=(), proposal=None):
     if not isinstance(junit_tools, (list, tuple)) or len(junit_tools) > 32:
         raise Rejected(
             "Tool resolution accepts a bounded list of JUnit launcher paths."
         )
     if not all(isinstance(path, str) for path in junit_tools):
         raise Rejected("Tool resolution requires exact JUnit launcher paths.")
-    return {
+    document = {
         "schema_version": TOOL_RESOLUTION_SCHEMA,
         "kind": "tool-resolution",
         "catalog_digest": catalog_digest(),
@@ -224,6 +230,14 @@ def tool_resolution_context(requests, worker_binding, *, junit_tools=()):
             {junit_tool_path("${TOOLS}/" + path) for path in junit_tools}
         ),
     }
+    if proposal is not None:
+        if not isinstance(proposal, dict) or proposal.keys() != {
+            "proposal_digest",
+            "policy_digest",
+        }:
+            raise Rejected("Tool resolution requires the original proposal and policy.")
+        document["proposal"] = {key: sha256(value) for key, value in proposal.items()}
+    return document
 
 
 def check_tool_resolution_context(document, worker_binding):
@@ -231,6 +245,7 @@ def check_tool_resolution_context(document, worker_binding):
         document.get("requests"),
         worker_binding,
         junit_tools=document.get("junit_tools"),
+        proposal=document.get("proposal"),
     )
     if canonical(document) != canonical(expected):
         raise Rejected(

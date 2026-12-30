@@ -22,6 +22,7 @@ from .build_plan import (
     PATH_VARIABLE,
     BuildPlan,
     BuildPlanError,
+    Package,
     parse_build_plan,
 )
 from .contracts import MAX_ARCHIVE
@@ -29,9 +30,35 @@ from .contracts import MAX_ARCHIVE
 DOWNLOAD_WAIT = 20
 VALIDATION_WAIT = 21
 PHASES = {"download": "setup", "validate": "validation", "materialize": "validation"}
+RUNTIME_LAYOUTS = {
+    "node": (
+        "node",
+        None,
+        "tar",
+        "https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.xz",
+    ),
+    "go": (
+        "go",
+        "GOROOT",
+        "tar",
+        "https://dl.google.com/go/go{version}.linux-amd64.tar.gz",
+    ),
+    "corretto": (
+        "jdk",
+        "JAVA_HOME",
+        "tar",
+        "https://corretto.aws/downloads/resources/{version}/amazon-corretto-{version}-linux-x64.tar.gz",
+    ),
+    "gradle": (
+        "gradle",
+        None,
+        "zip",
+        "https://mirrors.huaweicloud.com/gradle/gradle-{version}-bin.zip",
+    ),
+}
 
 
-def _plan(path: Path) -> BuildPlan:
+def _plan(path: Path, *, preparation: bool = False) -> BuildPlan:
     with read_package(path) as stream:
         content = stream.read(MAX_PLAN_BYTES + 1)
     if len(content) > MAX_PLAN_BYTES:
@@ -40,7 +67,7 @@ def _plan(path: Path) -> BuildPlan:
         data = json.loads(content)
     except (ValueError, UnicodeError, RecursionError):
         raise BuildPlanError("Build plan is not valid JSON.") from None
-    return parse_build_plan(data)
+    return parse_build_plan(data, preparation=preparation)
 
 
 def _verify_locks(plan: BuildPlan, source: Path) -> None:
@@ -83,6 +110,58 @@ def command_environment(source: Path, tools: Path, scratch: Path) -> dict[str, s
         "VIBERR_DEPENDENCY_DIR": str(tools),
         "VIBERR_VALIDATION_DIR": str(source.parent),
     }
+
+
+def project_environment(
+    source: Path, tools: Path, scratch: Path, cwd: str, packages: tuple[Package, ...]
+) -> dict[str, str]:
+    environment = command_environment(source, tools, scratch)
+    roots = [tools]
+    if cwd != ".":
+        project = tools / "roots" / cwd
+        roots[:0] = [
+            project,
+            *(
+                p
+                for p in project.parents
+                if p.is_relative_to(tools / "roots") and p != tools / "roots"
+            ),
+        ]
+    paths = []
+    approved = set()
+    for package in packages:
+        layout = RUNTIME_LAYOUTS.get(package.name)
+        if layout is None:
+            continue
+        _, _, archive_type, archive_url = layout
+        if (
+            package.format == archive_type
+            and package.strip_components == 1
+            and package.url == archive_url.format(version=package.version)
+        ):
+            approved.add((package.name, tools / package.target))
+    for root in roots:
+        for name, (directory, setting, _, _) in RUNTIME_LAYOUTS.items():
+            target = root / directory
+            bin_dir = target / "bin"
+            if (
+                (name, target) in approved
+                and bin_dir.is_dir()
+                and os.pathsep not in str(bin_dir)
+            ):
+                paths.append(str(bin_dir))
+                if setting:
+                    environment.setdefault(setting, str(bin_dir.parent))
+    environment.update(
+        PATH=os.pathsep.join([*paths, environment["PATH"]]),
+        GOTOOLCHAIN="local",
+        GOPROXY="off",
+        GOSUMDB="off",
+        GRADLE_USER_HOME=str(scratch / "home" / "gradle"),
+        npm_config_offline="true",
+        npm_config_cache=str(scratch / "home" / "npm"),
+    )
+    return environment
 
 
 def check_argv(
@@ -148,7 +227,11 @@ def run(mode: str, environment: Mapping[str, str]) -> int:
             for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
         ):
             raise BuildPlanError("Build validation requires an offline phase.")
-        plan = _plan(Path(environment["VIBERR_BUILD_PLAN"]))
+        preparation = (
+            mode == "materialize"
+            and environment.get("VIBERR_PREPARE_ENVIRONMENT") == "1"
+        )
+        plan = _plan(Path(environment["VIBERR_BUILD_PLAN"]), preparation=preparation)
         packages = Path(environment["VIBERR_BUILD_PACKAGES"])
         if mode == "download":
             _verify_locks(plan, Path("/work"))

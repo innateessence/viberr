@@ -929,7 +929,7 @@ class NativeLifecycle:
             if setup and (
                 idle or active_operation_id == setup["manifest"]["operation_id"]
             ):
-                kind = "setup"
+                kind = setup["manifest"]["phase"]
                 frozen_operation_id = setup["manifest"]["operation_id"]
                 session = setup
             else:
@@ -1002,7 +1002,14 @@ class NativeLifecycle:
         if self.native["phase"] != "factory" or factory.get("stage") != "intake":
             return None
         setup = factory.get("roles", {}).get("intake", {}).get("tool_resolution", {})
-        return setup if setup.get("prepared") else None
+        for entry in (
+            setup.get("environment_preparation", {}),
+            setup.get("package_setup", {}),
+            setup,
+        ):
+            if entry.get("prepared"):
+                return entry
+        return None
 
     def supervising_prompt(self, stage):
         if stage == "agent":

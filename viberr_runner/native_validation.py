@@ -272,6 +272,7 @@ class ValidationRunner:
         deadline: str,
         automatic_plan=None,
         automatic_baseline=None,
+        scoped_tool_count=None,
         purpose=None,
         build_outputs=None,
     ) -> dict:
@@ -304,6 +305,8 @@ class ValidationRunner:
             from .native_automatic import prepare_automatic
 
             session["purpose"] = automatic_validation_purpose(purpose)
+            if scoped_tool_count is not None:
+                session["scoped_tool_count"] = scoped_tool_count
             if build_outputs:
                 from .build_outputs import selected_build_outputs
 
@@ -319,10 +322,12 @@ class ValidationRunner:
                 automatic_baseline,
                 capabilities,
                 deadline,
+                scoped_tool_count=scoped_tool_count,
             )
         if (
             automatic_plan is not None
             or automatic_baseline is not None
+            or scoped_tool_count is not None
             or purpose is not None
             or build_outputs
         ):
@@ -407,6 +412,8 @@ class ValidationRunner:
             automatic_validation_purpose(session.get("purpose"))
             if not metadata_only:
                 expected.add("automatic_plan")
+                if "scoped_tool_count" in session:
+                    expected.add("scoped_tool_count")
                 if "build_outputs" in session:
                     from .build_outputs import selected_build_outputs
 
@@ -486,6 +493,7 @@ class ValidationRunner:
                             session["automatic"],
                             setup_id,
                             session.get("build_outputs") if setup_id else None,
+                            scoped_tool_count=session.get("scoped_tool_count"),
                         )
                     )
             if (

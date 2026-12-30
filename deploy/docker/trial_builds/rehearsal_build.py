@@ -8,6 +8,7 @@ from viberr_executor.automatic_evidence import require_plan_report
 from viberr_executor.contracts import canonical, digest
 from viberr_executor.tool_resolution import maven_package_pins, tool_resolution_catalog
 from viberr_runner.automatic import (
+    RESOLUTION_BINDING_FIELDS,
     baseline_digest,
     freeze_automatic_checks,
     resolve_automatic_checks,
@@ -178,7 +179,13 @@ def verify_build(
         "The candidate differs from the checked-in rehearsal fixture.",
     )
     draft = automatic_proposal(issue_number, base.archive, tool_resolution_catalog())
-    expected = with_resolved_tools(draft, frozen["packages"], frozen["tool_resolution"])
+    receipt = frozen["tool_resolution"]
+    binding = (
+        {key: receipt[key] for key in RESOLUTION_BINDING_FIELDS}
+        if receipt.get("schema_version") == 2
+        else None
+    )
+    expected = with_resolved_tools(draft, frozen["packages"], receipt, binding=binding)
     require(
         frozen == freeze_automatic_checks(expected, base),
         "The accepted Automatic checks differ from the frozen rehearsal plan.",
