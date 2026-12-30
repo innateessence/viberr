@@ -7,8 +7,6 @@ from pathlib import Path
 import re
 import sys
 
-from .automatic_evidence import EvidenceError
-from .automatic_task import verify_junit_tool
 from .build_downloads import (
     STORAGE_ERRORS,
     DownloadExit,
@@ -19,10 +17,8 @@ from .build_downloads import (
     read_package,
     response_length,
 )
-from .build_packages import materialize_packages
 from .build_plan import MAX_DOWNLOAD_BYTES, MAX_PACKAGE_BYTES, MAX_PLAN_BYTES, BuildPlan
 from .contracts import Rejected, canonical
-from .dynamic_build import BuildWaiting
 from .tool_resolution import (
     ToolUnavailable,
     check_tool_resolution_context,
@@ -34,24 +30,24 @@ from .tool_resolution import (
     validate_resolved_pins,
 )
 from .tool_resolution_npm import (
-    NPM_ORIGIN,
     NpmRelease,
+    NpmReleaseMissing,
     npm_release,
     stage_npm_release,
-    verify_npm_manifest,
 )
 
 NODE_METADATA_LIMIT = 64 * 1024
 GO_METADATA_LIMIT = 4 * 1024 * 1024
 RESOLVED_PINS = "resolved-pins.json"
-RESOLVED_TOOLS = "resolved-tools"
 TOOL_METADATA_EXIT = 25
 TOOL_LAUNCHER_EXIT = 26
 TOOL_PLAN_EXIT = 27
+TOOL_RELEASE_MISSING_EXIT = 28
 TOOL_WAIT_REASONS = {
     TOOL_METADATA_EXIT: "An exact release could not be verified using approved publisher metadata.",
     TOOL_LAUNCHER_EXIT: "A required JUnit launcher is unavailable in the resolved Linux toolchain.",
     TOOL_PLAN_EXIT: "The resolved tool pins did not meet the worker's build plan limits.",
+    TOOL_RELEASE_MISSING_EXIT: "The npm registry has no matching release for a requested tool.",
 }
 
 
@@ -159,6 +155,8 @@ def resolve_pins(requests, directory, proxy):
             if key not in npm_requests:
                 try:
                     release = npm_release(name[4:], version, endpoint)
+                except NpmReleaseMissing:
+                    raise
                 except (OSError, HTTPException, ValueError, RecursionError):
                     raise ToolUnavailable(
                         f"The npm registry could not verify {name[4:]} {version}."
@@ -251,34 +249,12 @@ def run(environment):
             raise Rejected("The verified tool pins exceed their receipt byte limit.")
         plan = BuildPlan((), packages, (), 2)
         download_packages(plan, directory, proxy)
-        npm_packages = tuple(
-            package for package in packages if package.url.startswith(NPM_ORIGIN + "/")
-        )
-        if document["junit_tools"] or npm_packages:
-            validation = directory / RESOLVED_TOOLS
-            validation.mkdir(mode=0o700)
-            tools = validation / "tools"
-            materialize_packages(
-                plan if document["junit_tools"] else BuildPlan((), npm_packages, (), 2),
-                directory,
-                tools,
-            )
-            for package in npm_packages:
-                verify_npm_manifest(package, tools)
-                print(
-                    f"Verified {package.name} {package.version} with npm registry SHA-512 and archive identity.",
-                    flush=True,
-                )
-            for path in document["junit_tools"]:
-                try:
-                    verify_junit_tool(validation, "${TOOLS}/" + path, sealed=False)
-                except (EvidenceError, BuildWaiting):
-                    print(f"Unavailable JUnit launcher: {path}", flush=True)
-                    return TOOL_LAUNCHER_EXIT
         with (directory / RESOLVED_PINS).open("xb") as stream:
             stream.write(receipt)
         print("Requested tool artifacts verified.", flush=True)
         return 0
+    except NpmReleaseMissing:
+        return TOOL_RELEASE_MISSING_EXIT
     except ToolUnavailable as error:
         print(str(error), flush=True)
         return TOOL_METADATA_EXIT

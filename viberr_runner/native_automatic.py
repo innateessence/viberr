@@ -68,7 +68,14 @@ def plan_digests(plan):
     }
 
 
-def automatic_context(plan, binding, setup_operation_id=None, build_outputs=None):
+def automatic_context(
+    plan,
+    binding,
+    setup_operation_id=None,
+    build_outputs=None,
+    *,
+    scoped_tool_count=None,
+):
     return canonical(
         context_document(
             plan,
@@ -76,6 +83,7 @@ def automatic_context(plan, binding, setup_operation_id=None, build_outputs=None
             setup_operation_id,
             native_binding={key: binding[key] for key in BINDING_KEYS},
             build_outputs=build_outputs,
+            scoped_tool_count=scoped_tool_count,
         )
     )
 
@@ -99,7 +107,16 @@ def authorize_automatic_profiles(policy, profiles):
 
 
 def prepare_automatic(
-    client, session, source, profile, plan, baseline, capabilities, deadline
+    client,
+    session,
+    source,
+    profile,
+    plan,
+    baseline,
+    capabilities,
+    deadline,
+    *,
+    scoped_tool_count=None,
 ):
     parsed, digests = plan_digests(plan)
     validate_locks(parsed, unpack(source.archive))
@@ -124,6 +141,7 @@ def prepare_automatic(
             binding,
             None if setup else setup_id,
             None if setup else session.get("build_outputs"),
+            scoped_tool_count=scoped_tool_count,
         )
         context_digest = digest(context)
         if client.upload("context", context)["sha256"] != context_digest:

@@ -3,8 +3,10 @@
 from bisect import bisect_left
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
 import subprocess
@@ -23,20 +25,35 @@ from .automatic_evidence import (
     require_passing,
     require_plan_report,
 )
-from .build_downloads import STORAGE_ERRORS, read_package
+from .build_downloads import STORAGE_ERRORS, PackageError, read_package
 from .build_plan import (
     NATIVE_EVIDENCE,
     NATIVE_HEIGHT,
     NATIVE_REPETITIONS,
     NATIVE_WIDTH,
+    PATH_VARIABLE,
     BuildPlan,
+    BuildPlanError,
     Check,
+    Package,
     junit_entrypoint,
     junit_tool_path,
+    package_host,
+    relative_path,
 )
-from .build_task import VALIDATION_WAIT, _plan, check_argv, command_environment
-from .contracts import MAX_ARCHIVE, Rejected, canonical, digest, sha256
-from .dynamic_build import BuildWaiting
+from .build_task import (
+    VALIDATION_WAIT,
+    _plan,
+    check_argv,
+    command_environment,
+    project_environment,
+)
+from .contracts import MAX_ARCHIVE, MAX_CONTEXT, Rejected, canonical, digest, sha256
+from .dynamic_build import (
+    PREPARATION_LAUNCHER_MISSING,
+    BuildWaiting,
+    preparation_report,
+)
 from .runtime import durable
 from .worker import terminate_children
 
@@ -258,6 +275,8 @@ def _run_checks(
     file_limit: int,
     source: bytes,
     receipt: Path,
+    *,
+    scoped_tools: int = 0,
 ) -> None:
     source_files = {
         name: digest(content) for name, (_, content) in unpack(source).items()
@@ -265,9 +284,10 @@ def _run_checks(
     paths = sorted(source_files)
     originals = set(source_files.values())
     _verify_source(validation, source)
-    environment = command_environment(
-        validation / "source", validation / "tools", validation / "scratch"
+    source_dir, tools, scratch = (
+        validation / name for name in ("source", "tools", "scratch")
     )
+    image_environment = command_environment(source_dir, tools, scratch)
     for check in plan.checks:
         require_absent(validation, check.evidence)
     native_png = b""
@@ -315,6 +335,13 @@ def _run_checks(
                 ],
             )
             continue
+        environment = (
+            project_environment(
+                source_dir, tools, scratch, check.cwd, plan.packages[:scoped_tools]
+            )
+            if scoped_tools
+            else image_environment
+        )
         _run_check(check, row, validation, environment, file_limit, paths)
         _verify_source(validation, source)
         for entry in check.evidence:
@@ -328,6 +355,261 @@ def _run_checks(
         row["state"] = "passed"
     if native_png:
         durable(receipt.with_name(NATIVE_ARTIFACT), native_png)
+
+
+def _materialize(
+    validation: Path, environment: Mapping[str, str], file_limit: int
+) -> None:
+    scratch = validation / "scratch"
+    for part in (scratch, scratch / "home", scratch / "tmp"):
+        part.mkdir(mode=0o700)
+        os.chown(part, 1000, 1000)
+    materialize_environment = command_environment(
+        validation / "source", validation / "tools", scratch
+    )
+    for key in (
+        "VIBERR_BUILD_PLAN",
+        "VIBERR_BUILD_PACKAGES",
+        "VIBERR_PREPARE_ENVIRONMENT",
+    ):
+        if key in environment:
+            materialize_environment[key] = environment[key]
+    status, error = _launch(
+        MATERIALIZE_ARGV, validation / "source", materialize_environment, file_limit
+    )
+    if status or error is not None:
+        raise BuildWaiting(
+            "Locked tools or dependencies could not be materialized within the worker."
+        )
+    _seal_tools(validation)
+
+
+def _tool_launcher_path(launcher: str) -> str:
+    try:
+        path = relative_path(launcher.removeprefix("${TOOLS}/"))
+    except BuildPlanError:
+        raise EvidenceError(
+            "Tool launchers require a canonical path under ${TOOLS}."
+        ) from None
+    if PATH_VARIABLE.search(path):
+        raise EvidenceError("Tool launchers require a canonical path under ${TOOLS}.")
+    return path
+
+
+def _probe_tools(
+    plan: BuildPlan, tools_count: int, validation: Path, file_limit: int
+) -> None:
+    from .tool_resolution_npm import NPM_ORIGIN, verify_npm_manifest
+
+    source, tools, scratch = (
+        validation / part for part in ("source", "tools", "scratch")
+    )
+    approved_tools = plan.packages[:tools_count]
+    for check in plan.checks:
+        executable = check.argv[0]
+        launchers = [executable]
+        if len(check.argv) > 1 and (
+            executable == "node" or executable.endswith("/bin/node")
+        ):
+            launchers.append(check.argv[1])
+        for launcher in launchers:
+            if launcher.startswith("${TOOLS}/"):
+                launcher_path = _tool_launcher_path(launcher)
+                if inspect_path(validation, "tools/" + launcher_path) is None:
+                    raise BuildWaiting(PREPARATION_LAUNCHER_MISSING)
+        if any(entry.kind == "junit" for entry in check.evidence):
+            junit_path = junit_tool_path(executable)
+            if not any(
+                junit_path.startswith(package.target + "/")
+                for package in approved_tools
+            ):
+                raise BuildWaiting(PREPARATION_LAUNCHER_MISSING)
+            try:
+                verify_junit_tool(validation, check.argv[0])
+            except BuildWaiting:
+                raise BuildWaiting(PREPARATION_LAUNCHER_MISSING) from None
+    inputs = validation / "probe-inputs"
+    inputs.mkdir(mode=0o700)
+    for name, content in (
+        ("probe.js", "if (1 + 1 !== 2) process.exit(1);\n"),
+        ("probe.go", "package probe\nfunc Value() int { return 2 }\n"),
+        ("Probe.java", "class Probe { int value() { return 2; } }\n"),
+    ):
+        path = inputs / name
+        path.write_text(content, encoding="ascii")
+        path.chmod(0o444)
+    inputs.chmod(0o555)
+    for package in approved_tools:
+        if package.url.startswith(NPM_ORIGIN + "/"):
+            continue
+        target = tools / package.target
+        tool = {"node": "node", "go": "go", "jdk": "corretto", "aapt2": "aapt2"}.get(
+            target.name
+        )
+        if package.name != tool:
+            continue
+        root = target.parent.relative_to(tools).as_posix()
+        cwd = root.removeprefix("roots/") if root.startswith("roots/") else "."
+        commands = {
+            "node": (
+                ("bin/node", "--version"),
+                ("bin/node", str(inputs / "probe.js")),
+            ),
+            "go": (
+                ("bin/go", "version"),
+                (
+                    "bin/go",
+                    "tool",
+                    "compile",
+                    "-o",
+                    str(scratch / "probe.o"),
+                    str(inputs / "probe.go"),
+                ),
+            ),
+            "corretto": (
+                ("bin/java", "-version"),
+                ("bin/javac", "-d", str(scratch), str(inputs / "Probe.java")),
+            ),
+            "aapt2": (("aapt2", "version"),),
+        }
+        print(f"Probing {package.name} {package.version} offline.", flush=True)
+        settings = project_environment(source, tools, scratch, cwd, approved_tools)
+        for command in commands[package.name]:
+            status, error = _launch(
+                [str(target / command[0]), *command[1:]], scratch, settings, file_limit
+            )
+            if error is not None or status:
+                raise BuildWaiting(
+                    f"The offline probe failed for {package.name} {package.version}."
+                )
+    for package in plan.packages:
+        if package.url.startswith(NPM_ORIGIN + "/"):
+            manifest = verify_npm_manifest(package, tools)
+            if package in approved_tools:
+                _probe_npm_cli(
+                    package,
+                    manifest.get("bin"),
+                    plan,
+                    approved_tools,
+                    validation,
+                    file_limit,
+                )
+
+
+def _probe_npm_cli(
+    package: Package,
+    bins: object,
+    plan: BuildPlan,
+    approved: tuple[Package, ...],
+    validation: Path,
+    file_limit: int,
+) -> None:
+    tools, scratch = validation / "tools", validation / "scratch"
+    node_paths = {
+        str(tools / tool.target / "bin/node")
+        for tool in approved
+        if tool.name == "node" and package_host(tool) == "nodejs.org"
+    }
+    prefix = "${TOOLS}/" + package.target + "/"
+    commands = []
+    for check in plan.checks:
+        executable = check.argv[0]
+        if executable.startswith(prefix):
+            commands.append((check.cwd, executable, executable))
+        elif (
+            len(check.argv) > 1
+            and check.argv[1].startswith(prefix)
+            and (
+                executable == "node"
+                or executable.startswith("${TOOLS}/")
+                and executable.endswith("/bin/node")
+            )
+        ):
+            commands.append((check.cwd, executable, check.argv[1]))
+    if not commands:
+        return
+    if isinstance(bins, str):
+        values = [bins]
+    elif isinstance(bins, dict):
+        values = list(bins.values())
+    else:
+        values = []
+    launchers = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        try:
+            path = relative_path(package.target + "/" + value.removeprefix("./"))
+        except BuildPlanError:
+            continue
+        launchers.add(path)
+    for cwd, executable, selected in sorted(set(commands)):
+        path = _tool_launcher_path(selected)
+        if path not in launchers:
+            raise BuildWaiting(
+                f"A selected CLI path is not published by {package.name} {package.version}."
+            )
+        info = inspect_path(validation, "tools/" + path)
+        if (
+            info is None
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != 0
+            or info.st_mode & 0o222
+        ):
+            raise BuildWaiting(
+                f"The published CLI launcher is unavailable for {package.name} {package.version}."
+            )
+        settings = project_environment(
+            validation / "source", tools, scratch, cwd, approved
+        )
+        argv = [str(tools / path), "--version"]
+        if executable != selected:
+            node = (
+                shutil.which("node", path=settings["PATH"])
+                if executable == "node"
+                else str(tools / _tool_launcher_path(executable))
+            )
+            if node is None or node not in node_paths:
+                raise BuildWaiting(
+                    f"A verified Node runtime is required for {package.name} {package.version}."
+                )
+            verify_junit_tool(
+                validation, "${TOOLS}/" + Path(node).relative_to(tools).as_posix()
+            )
+            argv.insert(0, node)
+        print(f"Probing {package.name} {package.version} CLI offline.", flush=True)
+        status, error = _launch(argv, scratch, settings, file_limit)
+        if error is not None or status:
+            raise BuildWaiting(
+                f"The offline CLI probe failed for {package.name} {package.version}."
+            )
+
+
+def _prepare(
+    plan: BuildPlan,
+    validation: Path,
+    environment: Mapping[str, str],
+    file_limit: int,
+    source: bytes,
+) -> str:
+    try:
+        _verify_source(validation, source)
+        _materialize(validation, environment, file_limit)
+        _probe_tools(
+            plan, int(environment["VIBERR_RESOLVED_TOOL_COUNT"]), validation, file_limit
+        )
+        _verify_source(validation, source)
+    except (BuildWaiting, EvidenceError, PackageError) as exc:
+        return str(exc)[:256]
+    except OSError as exc:
+        if exc.errno in STORAGE_ERRORS or exc.errno in {
+            errno.EAGAIN,
+            errno.ENOMEM,
+            errno.EMFILE,
+        }:
+            return "Required worker resources are unavailable during preparation."
+        return "Required preparation files are missing or unreadable."
+    return ""
 
 
 def run(
@@ -357,10 +639,36 @@ def run(
             "Automatic validation requires the credential-free offline worker."
         )
     plan_path = Path(environment["VIBERR_BUILD_PLAN"])
-    plan = _plan(plan_path)
+    preparation = environment.get("VIBERR_PREPARE_ENVIRONMENT") == "1"
+    plan = _plan(plan_path, preparation=preparation)
     if plan.version != 2:
         raise BuildWaiting("Automatic validation requires version two check evidence.")
     validation = Path(environment["VIBERR_VALIDATION_DIR"]).resolve(strict=True)
+    if preparation:
+        with read_package(Path(environment["VIBERR_CONTEXT"])) as stream:
+            content = stream.read(MAX_CONTEXT + 1)
+        if len(content) > MAX_CONTEXT:
+            raise BuildWaiting(
+                "Environment preparation context exceeds its byte limit."
+            )
+        with read_package(plan_path.with_name("source.tar")) as stream:
+            source = stream.read(MAX_ARCHIVE + 1)
+        if len(source) > MAX_ARCHIVE or digest(source) != source_digest:
+            raise BuildWaiting(
+                "The preparation source archive differs from its protected digest."
+            )
+        reason = _prepare(plan, validation, environment, file_limit, source)
+        if reason:
+            print(f"Environment preparation waiting. {reason}", flush=True)
+        durable(
+            receipt,
+            canonical(
+                preparation_report(
+                    json.loads(content), source_digest, plan_digest, reason=reason
+                )
+            ),
+        )
+        return AUTOMATIC_EXITS["waiting" if reason else "passed"]
     report = report_for(plan, sha256(source_digest), sha256(plan_digest))
     try:
         with read_package(plan_path.with_name("source.tar")) as stream:
@@ -369,24 +677,16 @@ def run(
             raise EvidenceError(
                 "The validation source archive does not match its protected digest."
             )
-        scratch = validation / "scratch"
-        for part in (scratch, scratch / "home", scratch / "tmp"):
-            part.mkdir(mode=0o700)
-            os.chown(part, 1000, 1000)
-        materialize_environment = command_environment(
-            validation / "source", validation / "tools", scratch
+        _materialize(validation, environment, file_limit)
+        _run_checks(
+            plan,
+            report,
+            validation,
+            file_limit,
+            source,
+            receipt,
+            scoped_tools=int(environment.get("VIBERR_SCOPED_BUILD_TOOLS", "0")),
         )
-        for key in ("VIBERR_BUILD_PLAN", "VIBERR_BUILD_PACKAGES"):
-            materialize_environment[key] = environment[key]
-        status, _ = _launch(
-            MATERIALIZE_ARGV, validation / "source", materialize_environment, file_limit
-        )
-        if status:
-            raise BuildWaiting(
-                "Locked tools or dependencies could not be materialized within the worker."
-            )
-        _seal_tools(validation)
-        _run_checks(plan, report, validation, file_limit, source, receipt)
     except BuildWaiting as exc:
         _record_failure(report, "waiting", str(exc))
     except EvidenceError as exc:

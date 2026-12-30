@@ -17,6 +17,8 @@ from viberr_executor.build_plan import BuildPlanError
 from viberr_executor.client import Client, ExecutorRejected, ExecutorUnavailable
 from viberr_executor.contracts import canonical, digest
 from viberr_executor.control_token import read_control_token
+from viberr_runner.automatic_setup import sealed_result
+from viberr_runner.native_automatic import check_worker
 from viberr_runner.dynamic_build import DynamicBuild
 
 ANDROID_CONFIG = (
@@ -740,9 +742,15 @@ def verify_cold_resolution(client, native, frozen, proposal):
     manifest = entry["manifest"]
     operation_id = manifest["operation_id"]
     observed = client.status(operation_id)
+    check_worker(observed, manifest, entry)
     result = observed["result"]["tool_resolution"]
     packages = result["packages"]
     binding = frozen["tool_resolution"]
+    preparation = entry["environment_preparation"]
+    offline_manifest = preparation["manifest"]
+    offline = client.status(offline_manifest["operation_id"])
+    check_worker(offline, offline_manifest, preparation)
+    proof = sealed_result(offline, preparation)["environment_preparation"]
     sizes = {package["sha256"]: package["size"] for package in packages}
     require(
         not proposal["packages"]
@@ -758,6 +766,22 @@ def verify_cold_resolution(client, native, frozen, proposal):
         and binding["packages_digest"] == digest(canonical(packages)),
         "Accepted intake did not freeze the exact verified cold worker resolution.",
     )
+    require(
+        binding["schema_version"] == 2
+        and binding["proposal_digest"]
+        == entry["proposal_digest"]
+        == digest(canonical(proposal))
+        and binding["request_digest"] == digest(canonical(frozen["tools"]))
+        and binding["worker_boot"] == preparation["execution_identity"]["worker_boot"]
+        and preparation["receipt_digest"] == offline["receipt_digest"]
+        and offline_manifest["network_hosts"] == []
+        and proof["state"] == "prepared"
+        and proof["source_digest"] == manifest["source_digest"]
+        and proof["binding"]["policy_digest"] == binding["policy_digest"]
+        and proof["binding"]["resolution_operation_id"] == operation_id
+        and proof["binding"]["resolution_receipt_digest"] == observed["receipt_digest"],
+        "Accepted intake did not prove the exact resolution in a separate offline workspace.",
+    )
     print(
         f"Resolved {len(packages)} packages and verified {result['downloaded_bytes']} downloaded bytes",
         file=sys.stderr,
@@ -772,6 +796,7 @@ def verify_cold_resolution(client, native, frozen, proposal):
         "packages_sha256": binding["packages_digest"],
         "downloaded_bytes": result["downloaded_bytes"],
         "package_count": len(packages),
+        "preparation_receipt_sha256": offline["receipt_digest"],
         "requests": result["requests"],
     }
 
@@ -851,12 +876,21 @@ def run_first_automatic_build(client, profile, policy, base, build_cases):
             return simulated
 
         def prepare(self, manifest):
-            if manifest["profile_id"] != TOOL_RESOLUTION_PROFILE_ID:
+            if manifest["phase"] == "agent":
                 return super().prepare(manifest)
+            document = json.loads(self.artifacts[manifest["context_digest"]])
+            require(
+                manifest["profile_id"]
+                in {TOOL_RESOLUTION_PROFILE_ID, "dynamic-build-setup"}
+                or manifest["profile_id"] == "dynamic-build-validation"
+                and "environment_preparation" in document
+                and not manifest["network_hosts"],
+                "Only pre-edit environment preparation may use the real worker through intake.",
+            )
             require(
                 fixture.started_profiles() == ["factory-intake"]
                 and not fixture.task_branch(),
-                "The resolver was dispatched after the builder could edit the base.",
+                "Preparation was dispatched after the builder could edit the base.",
             )
             require(
                 self.artifacts[manifest["source_digest"]] == baseline_source.archive,

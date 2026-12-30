@@ -45,6 +45,7 @@ if SDK_AVAILABLE:
     from viberr_executor.client import ExecutorUnavailable
     from viberr_executor.compact_profiles import profiles as worker_profiles
     from viberr_executor.compact_role_qualification import role_entry
+    from viberr_executor.dynamic_build import VALIDATION_PROFILE_ID, preparation_report
     from viberr_executor.tool_resolution import (
         TOOL_RESOLUTION_PROFILE_ID,
         catalog_digest,
@@ -310,6 +311,7 @@ class AutomaticRoleExecutor(RoleExecutor):
     omit_verification_input = False
     add_workflow = False
     skipped_tests = 0
+    omit_environment_proof = False
 
     def capabilities(self):
         return {**super().capabilities(), "image_digest": self.agent.image}
@@ -368,6 +370,19 @@ class AutomaticRoleExecutor(RoleExecutor):
         result = observed["result"]
         context = json.loads(self.artifacts[manifest["context_digest"]])
         plan = digest(context["plan"])
+        if "environment_preparation" in context:
+            assert manifest["network_hosts"] == []
+            assert identity not in self.connections
+            assert self.states[context["setup_operation_id"]]["state"] == "exited"
+            result.pop("artifact", None)
+            if not self.omit_environment_proof:
+                result["environment_preparation"] = preparation_report(
+                    context, manifest["source_digest"], plan
+                )
+            observed["receipt_digest"] = digest(
+                {"manifest": manifest, "result": result, "boot": self.boot}
+            )
+            return
         source = unpack(self.artifacts[manifest["source_digest"]])
         assert "build.plan" in source
         assert identity not in self.connections
@@ -1857,20 +1872,28 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.executor.results["intake"]["automatic_checks"]["tool_requests"] = [
             {"name": "node", "version": "22.14.0"}
         ]
+        for check in self.executor.results["intake"]["automatic_checks"]["checks"]:
+            if any(row["kind"] == "junit" for row in check["evidence"]):
+                check["argv"] = ["${TOOLS}/node/bin/node", "--test"]
         self.executor.results["build"] = {"summary": "Improved answer", "criteria": {}}
         self.advance(
             lambda: self.state["native"].get("factory", {}).get("stage") == "build"
         )
         self.assertEqual(
             self.started_profiles(),
-            ["factory-intake", TOOL_RESOLUTION_PROFILE_ID, "factory-specification"],
+            [
+                "factory-intake",
+                TOOL_RESOLUTION_PROFILE_ID,
+                VALIDATION_PROFILE_ID,
+                "factory-specification",
+            ],
         )
         self.assertEqual(self.task_branch(), "")
         frozen = self.queue.factory_artifacts[0]["document"]["payload"][
             "automatic_checks"
         ]
         self.assertEqual(frozen["inputs"][0]["sha256"], hashlib.sha256(b"").hexdigest())
-        self.advance(lambda: len(self.executor.started) == 4)
+        self.advance(lambda: len(self.executor.started) == 5)
         build = self.state["native"]["factory"]["roles"]["build:1"]["request"]["prompt"]
         self.assertIn(frozen["inputs"][0]["sha256"], build)
         self.assertEqual(self.task_branch(), self.workspace.branch_name)
@@ -1892,7 +1915,7 @@ class FactorySpecSessionTests(unittest.TestCase):
         proposal["inputs"] = [{"path": "build.plan", "sha256": "", "dependency": False}]
         proposal["tool_requests"] = [{"name": "node", "version": "22.14.0"}]
         proposal["checks"] = proposal["checks"][:1]
-        proposal["checks"][0]["argv"] = ["${TOOLS}/bin/test-runner"]
+        proposal["checks"][0]["argv"] = ["${TOOLS}/node/bin/node", "--test"]
         self.executor.results["intake"]["automatic_checks"] = proposal
         self.executor.results["build"] = {
             "summary": "Add the first working build.",
@@ -1915,6 +1938,32 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertGreater(self.state["native"]["source_checked_at"], 0)
         self.assertEqual(self.task_branch(), "")
         self.assertEqual(self.queue.factory_artifacts, [])
+
+    def test_running_offline_preparation_resumes_without_accepting_intake(self):
+        self.prepare_automatic_first_build(factory=True)
+        self.advance(lambda: VALIDATION_PROFILE_ID in self.started_profiles())
+        operation = self.executor.started[-1]
+        native_fixture.NativeLifecycleTests.occupied_worker(self, operation)
+        self.state["native"]["source_checked_at"] = 0
+        self.journal.save(self.state)
+        self.state = self.journal.load()
+
+        self.assertEqual(self.step(), "running")
+        self.assertEqual(self.executor.started[-1], operation)
+        self.assertGreater(self.state["native"]["source_checked_at"], 0)
+        self.assertEqual(self.queue.factory_artifacts, [])
+        self.assertEqual(self.task_branch(), "")
+
+    def test_sealed_success_without_offline_proof_cannot_accept_intake(self):
+        self.prepare_automatic_first_build(factory=True)
+        self.executor.omit_environment_proof = True
+        self.advance(lambda: VALIDATION_PROFILE_ID in self.started_profiles())
+        with self.assertRaisesRegex(
+            ReconciliationRequired, "prove the requested environment"
+        ):
+            self.step()
+        self.assertEqual(self.queue.factory_artifacts, [])
+        self.assertEqual(self.task_branch(), "")
 
     def test_running_automatic_setup_can_refresh_source_after_restart(self):
         self.prepare_automatic_first_build(factory=True)

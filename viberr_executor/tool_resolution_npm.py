@@ -11,6 +11,7 @@ from urllib.parse import quote
 from .build_downloads import (
     DownloadExit,
     PackageError,
+    PublisherNotFound,
     publisher_response,
     read_package,
     response_length,
@@ -83,8 +84,19 @@ def _json_record(content):
     return data
 
 
+class NpmReleaseMissing(Rejected):
+    """The registry has no matching release for the requested package."""
+
+
 def _npm_metadata(endpoint, path, *, exact):
     accept = "application/json" if exact else "application/vnd.npm.install-v1+json"
+    try:
+        return _read_metadata(endpoint, path, accept)
+    except PublisherNotFound:
+        raise NpmReleaseMissing("The npm registry has no matching release.") from None
+
+
+def _read_metadata(endpoint, path, accept):
     with publisher_response(endpoint, NPM_HOST, path, accept=accept) as response:
         length = response_length(response)
         if length is None and not response.chunked:
@@ -117,7 +129,14 @@ def _release_record(endpoint, name, constraint, lock):
         default="",
     )
     if not version:
-        raise Rejected("npm registry metadata contains no matching stable release.")
+        if not versions or any(
+            not isinstance(release, dict) or release.get("version") != key
+            for key, release in versions.items()
+        ):
+            raise Rejected(
+                "npm registry metadata does not identify the requested package releases."
+            )
+        raise NpmReleaseMissing("The npm registry has no matching stable release.")
     return version, versions[version]
 
 
@@ -266,7 +285,7 @@ def stage_npm_release(
             temporary.unlink(missing_ok=True)
 
 
-def verify_npm_manifest(package: Package, tools: Path) -> None:
+def verify_npm_manifest(package: Package, tools: Path) -> dict[str, object]:
     try:
         with read_package(tools / package.target / "package.json") as stream:
             content = stream.read(MAX_MANIFEST_BYTES + 1)
@@ -275,6 +294,7 @@ def verify_npm_manifest(package: Package, tools: Path) -> None:
         data = _json_record(content)
         if data.get("name") != package.name or data.get("version") != package.version:
             raise ValueError("npm package manifest identity differs from the pin.")
+        return data
     except (OSError, ValueError, RecursionError):
         raise PackageError(
             f"{package.name} {package.version}: archive lacks a matching regular package.json.",

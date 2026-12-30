@@ -35,10 +35,14 @@ from .automatic_evidence import (
     validate_report,
     verify_native_png,
 )
-from .automatic_task import AUTOMATIC_ARGV
+from .automatic_task import AUTOMATIC_ARGV, _probe_tools
 from .build_plan import BuildPlanError, Evidence, parse_build_plan
 from .contracts import Rejected, canonical, digest
-from .dynamic_build import VALIDATION_ARGV, context_document
+from .dynamic_build import (
+    PREPARATION_LAUNCHER_MISSING,
+    VALIDATION_ARGV,
+    context_document,
+)
 from .slot_build_outputs import BuildOutputStore
 from .slot_processes import task_states
 from .worker import NATIVE_RENDER_UID, kill_task_group, task_pids, terminate_children
@@ -96,6 +100,31 @@ class EvidenceTests(unittest.TestCase):
 
     def write(self, entry, content):
         (self.root / entry.path).write_bytes(content)
+
+    def test_non_junit_tool_operands_are_checked_before_filesystem_inspection(self):
+        for operand in (
+            "${TOOLS}/../source/launcher.js",
+            "${TOOLS}//absolute/launcher.js",
+            "${TOOLS}/npm/./launcher.js",
+            "${TOOLS}/${SOURCE}/launcher.js",
+        ):
+            raw = raw_plan()
+            raw["checks"].insert(
+                0,
+                {
+                    "cwd": ".",
+                    "argv": ["node", operand],
+                    "evidence": [{"kind": "file", "path": "scratch/output.js"}],
+                },
+            )
+            plan = parse_build_plan(raw)
+            with (
+                self.subTest(operand=operand),
+                patch("viberr_executor.automatic_task.inspect_path") as inspect,
+            ):
+                with self.assertRaisesRegex(EvidenceError, "canonical path under"):
+                    _probe_tools(plan, 0, self.root, 4096)
+                inspect.assert_not_called()
 
     def test_version_one_stays_compatible_and_version_two_requires_evidence(self):
         raw = raw_plan()
@@ -577,6 +606,8 @@ class AutomaticSubprocessTests(unittest.TestCase):
         interrupt="",
         inspect_capture=None,
         extra_evidence=(),
+        preparation=False,
+        scoped_nodes=(),
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -634,6 +665,31 @@ class AutomaticSubprocessTests(unittest.TestCase):
             packages = inputs / "packages"
             packages.mkdir()
             (packages / tool_digest).write_bytes(tool_package)
+            for project, version in scoped_nodes:
+                node = pack(
+                    {
+                        f"node-v{version}/bin/node": (
+                            0o755,
+                            f"#!/bin/sh\nprintf '{version}'\n".encode(),
+                        )
+                    }
+                )
+                checksum = digest(node)
+                (packages / checksum).write_bytes(node)
+                raw["packages"].append(
+                    {
+                        "name": "node",
+                        "version": version,
+                        "url": f"https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.xz",
+                        "sha256": checksum,
+                        "size": len(node),
+                        "target": f"roots/{project}/node",
+                        "format": "tar",
+                        "strip_components": 1,
+                    }
+                )
+            if scoped_nodes:
+                plan.write_bytes(canonical(raw))
             receipt = private / "result.json"
             arguments = [
                 *AUTOMATIC_ARGV,
@@ -648,6 +704,28 @@ class AutomaticSubprocessTests(unittest.TestCase):
                 "VIBERR_BUILD_PLAN": str(plan),
                 "VIBERR_BUILD_PACKAGES": str(packages),
             }
+            if preparation:
+                resolution_id = str(uuid4())
+                context = context_document(
+                    raw,
+                    "a" * 64,
+                    resolution_id,
+                    environment_preparation={
+                        "resolution_operation_id": resolution_id,
+                        "resolution_receipt_digest": "b" * 64,
+                        "policy_digest": "c" * 64,
+                        "proposal_digest": "d" * 64,
+                        "request_digest": "e" * 64,
+                    },
+                )
+                (inputs / "context.json").write_bytes(canonical(context))
+                environment.update(
+                    VIBERR_CONTEXT=str(inputs / "context.json"),
+                    VIBERR_PREPARE_ENVIRONMENT="1",
+                    VIBERR_RESOLVED_TOOL_COUNT="1",
+                )
+            if scoped_nodes:
+                environment["VIBERR_SCOPED_BUILD_TOOLS"] = str(len(raw["packages"]))
             if interrupt:
                 with subprocess.Popen(
                     arguments, env=environment, start_new_session=True
@@ -675,6 +753,77 @@ class AutomaticSubprocessTests(unittest.TestCase):
             if inspect_capture is not None:
                 inspect_capture(root, raw, report)
             return status, report
+
+    def test_preparation_seals_tools_and_checks_the_launcher_without_running_candidate(
+        self,
+    ):
+        def inspect_workspace(root, _plan, report):
+            workspace = root / "validation"
+            self.assertEqual(report["state"], "prepared")
+            launcher = (workspace / "tools" / "fixture" / "test-runtime").stat()
+            self.assertEqual((launcher.st_uid, launcher.st_mode & 0o777), (0, 0o555))
+            self.assertEqual(
+                (workspace / "source" / "check.py").read_bytes(),
+                b"raise SystemExit(99)\n",
+            )
+            self.assertFalse((workspace / "scratch" / "fresh.xml").exists())
+
+        status, _ = self.execute(
+            "raise SystemExit(99)\n",
+            preparation=True,
+            inspect_capture=inspect_workspace,
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(task_pids(), [])
+
+    def test_preparation_missing_launcher_returns_a_waiting_proof(self):
+        status, report = self.execute(
+            preparation=True, argv=["${TOOLS}/fixture/missing-runtime", "--test"]
+        )
+        self.assertEqual(status, 21)
+        self.assertEqual(report["state"], "waiting")
+        self.assertEqual(report["reason"], PREPARATION_LAUNCHER_MISSING)
+        self.assertEqual(task_pids(), [])
+
+    def test_preparation_blocks_a_check_when_its_requested_cli_is_missing(self):
+        cli = {
+            "cwd": ".",
+            "argv": ["node", "${TOOLS}/npm/missing/bin/cli.js"],
+            "evidence": [{"kind": "file", "path": "scratch/output.js"}],
+        }
+        status, report = self.execute(preparation=True, before=(cli,))
+        self.assertEqual(status, 21)
+        self.assertEqual(report["reason"], PREPARATION_LAUNCHER_MISSING)
+        self.assertEqual(task_pids(), [])
+
+    def test_normal_automatic_checks_use_the_selected_runtime_for_each_project(self):
+        scoped = (("web", "22.14.0"), ("watch", "22.15.0"))
+        files, checks = {}, []
+        for project, version in scoped:
+            files[f"{project}/check.py"] = (
+                0o644,
+                f"""
+import os
+from pathlib import Path
+import subprocess
+
+assert os.environ['npm_config_offline'] == 'true'
+selected = subprocess.check_output(['node'])
+assert selected == {version.encode()!r}, selected
+Path(os.environ['VIBERR_BUILD_DIR'], '{project}.txt').write_bytes(selected)
+""".encode(),
+            )
+            checks.append(
+                {
+                    "cwd": project,
+                    "argv": ["python", "-I", "check.py"],
+                    "evidence": [{"kind": "file", "path": f"scratch/{project}.txt"}],
+                }
+            )
+        status, report = self.execute(extra=files, before=checks, scoped_nodes=scoped)
+        self.assertEqual(status, 0, report)
+        self.assertEqual(report["state"], "passed")
+        self.assertEqual(task_pids(), [])
 
     def test_task_uid_generates_unsigned_jar_for_private_capture(self):
         from .compact_worker import CompactWorkerRuntime

@@ -28,6 +28,10 @@ class PackageError(ValueError):
         self.setup_exit = setup_exit
 
 
+class PublisherNotFound(PackageError):
+    """The approved origin responded with a missing resource."""
+
+
 class DownloadExit(IntEnum):
     INTEGRITY = 22
     UNAVAILABLE = 23
@@ -166,7 +170,8 @@ def publisher_response(
         connection.request(method, url_path, headers=headers)
         with connection.getresponse() as response:
             if response.status != 200:
-                raise PackageError(
+                error = PublisherNotFound if response.status == 404 else PackageError
+                raise error(
                     f"Package source refused the download (HTTP {response.status}).",
                     setup_exit=DownloadExit.UNAVAILABLE,
                 )

@@ -19,6 +19,7 @@ from .automatic_evidence import inspect_output, report_for
 from .build_cache import BuildCache, cache_key
 from .build_downloads import SETUP_WAIT_REASONS, DownloadExit
 from .build_plan import Package, parse_build_plan
+from .build_task import project_environment
 from .compact_profiles import profiles
 from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .client import Client, ExecutorRejected
@@ -40,7 +41,12 @@ from .test_build_outputs import (
     malformed_utf8_package,
     package as output_package,
 )
-from .tool_resolution import TOOL_RESOLUTION_PROFILE_ID, tool_resolution_context
+from .tool_resolution import (
+    TOOL_RESOLUTION_PROFILE_ID,
+    catalog_digest,
+    reviewed_tool_pins,
+    tool_resolution_context,
+)
 
 
 def package(name, content):
@@ -62,6 +68,48 @@ class BuildProfileLimitTests(unittest.TestCase):
         self.assertEqual(descriptor_limit(SETUP_ARGV), 128)
         self.assertEqual(descriptor_limit((*VALIDATION_ARGV, "another-argument")), 128)
         self.assertEqual(descriptor_limit(("/usr/bin/false",)), 128)
+
+    def test_project_path_uses_only_approved_runtime_origins_and_absolute_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            tools = base / "tools"
+            for root in ("web", "watch", "colon:root", "unsafe"):
+                (tools / "roots" / root / "node/bin").mkdir(parents=True)
+            packages = parse_build_plan(
+                {
+                    "schema_version": 2,
+                    "locks": [{"path": "lock", "sha256": "a" * 64}],
+                    "packages": [
+                        *reviewed_tool_pins("node", "22.14.0", "web"),
+                        *reviewed_tool_pins("node", "22.14.0", "watch"),
+                        *reviewed_tool_pins("node", "22.14.0", "colon:root"),
+                        {
+                            **reviewed_tool_pins("node", "22.14.0", "unsafe")[0],
+                            "url": "https://registry.npmjs.org/node/-/node-22.14.0.tgz",
+                        },
+                    ],
+                    "checks": [
+                        {
+                            "cwd": ".",
+                            "argv": ["${TOOLS}/node/bin/node", "--test"],
+                            "evidence": [{"kind": "junit", "path": "scratch/test.xml"}],
+                        }
+                    ],
+                }
+            ).packages
+            for root in ("web", "watch", "colon:root", "unsafe"):
+                env = project_environment(
+                    base / "source", tools, base / "scratch", root, packages
+                )
+                expected = (
+                    [str(tools / "roots" / root / "node/bin")]
+                    if root in {"web", "watch"}
+                    else []
+                )
+                self.assertEqual(
+                    env["PATH"].split(os.pathsep),
+                    [*expected, "/usr/local/bin", "/usr/bin", "/bin"],
+                )
 
 
 class BuildCacheTests(unittest.TestCase):
@@ -348,6 +396,154 @@ class DynamicBuildContractTests(unittest.TestCase):
         self.assertEqual(
             str(waiting.exception), SETUP_WAIT_REASONS[DownloadExit.WORKSPACE]
         )
+
+    def test_preparation_requires_the_exact_sealed_resolution_and_offline_profile(self):
+        client = self.build.client
+        _, resolution, original = self.tool_resolution_job()
+        proposal = {"policy_digest": "c" * 64, "proposal_digest": "d" * 64}
+        original["proposal"] = proposal
+        resolution["context_digest"] = digest(canonical(original))
+        client.upload("context", canonical(original))
+        client.prepare(resolution)
+        profile = self.runtime.profiles[VALIDATION_PROFILE_ID]
+        packages = reviewed_tool_pins("node", "22.14.0", ".")
+        plan = {
+            "schema_version": 2,
+            "locks": [],
+            "packages": packages,
+            "checks": [
+                {
+                    "cwd": ".",
+                    "argv": ["${TOOLS}/node/bin/node", "--test"],
+                    "evidence": [{"kind": "junit", "path": "scratch/test.xml"}],
+                },
+            ],
+        }
+        resolved_id = resolution["operation_id"]
+        binding = {
+            **proposal,
+            "request_digest": digest(canonical(original["requests"])),
+            "resolution_operation_id": resolved_id,
+            "resolution_receipt_digest": "e" * 64,
+        }
+        preparation = context_document(
+            plan,
+            original["worker_binding"],
+            resolved_id,
+            environment_preparation=binding,
+        )
+        manifest = {
+            **resolution,
+            "operation_id": str(uuid4()),
+            "phase": "validation",
+            "network_hosts": [],
+            "profile_id": profile.profile_id,
+            "profile_digest": profile.digest,
+            "context_digest": digest(canonical(preparation)),
+        }
+        client.upload("context", canonical(preparation))
+        with self.assertRaises(ExecutorRejected) as pending:
+            client.prepare(manifest)
+        self.assertEqual(pending.exception.http_status, 409)
+        record = self.runtime.record(resolved_id)
+        record.update(
+            state="exited",
+            receipt_digest="e" * 64,
+            result={
+                "tool_resolution": {
+                    "schema_version": 1,
+                    "requests": original["requests"],
+                    "packages": packages,
+                    "downloaded_bytes": 0,
+                    "catalog_digest": catalog_digest(),
+                    "junit_tools": original["junit_tools"],
+                }
+            },
+        )
+        with patch.object(self.runtime, "successful_build_setup", return_value=record):
+            for change in (
+                {"proposal_digest": "f" * 64},
+                {"resolution_receipt_digest": "f" * 64},
+            ):
+                copy = deepcopy(preparation)
+                copy["environment_preparation"].update(change)
+                checksum = digest(canonical(copy))
+                client.upload("context", canonical(copy))
+                with self.subTest(change=change), self.assertRaises(ExecutorRejected):
+                    client.prepare({**manifest, "context_digest": checksum})
+            self.assertEqual(client.prepare(manifest)["state"], "not-started")
+        operation = manifest["operation_id"]
+        record = self.runtime.record(operation)
+        for failure in ("canceled", "timed_out"):
+            result = {
+                "canceled": False,
+                "timed_out": False,
+                "terminated": True,
+                "environment_preparation": {"state": "prepared"},
+                "artifact": {},
+            }
+            result[failure] = True
+            self.runtime.finalize_phase(operation, record, result)
+            self.assertNotIn("environment_preparation", result)
+            self.assertNotIn("artifact", result)
+
+    def test_scoped_candidate_dependency_locks_cannot_extend_an_approved_runtime(self):
+        client = self.build.client
+        worker_binding = client.capabilities()["binding_digest"]
+        tools = [
+            *reviewed_tool_pins("node", "22.14.0", "."),
+            *reviewed_tool_pins("corretto", "11.0.28.6.1", "."),
+        ]
+        dependency = {**self.plan["packages"][0], "target": "node/bin/extra"}
+        lock = canonical({"schema_version": 1, "artifacts": [dependency]})
+        source = pack({"candidate.lock.json": (0o644, lock)})
+        client.upload("source", source)
+        plan = {
+            "schema_version": 2,
+            "locks": [{"path": "candidate.lock.json", "sha256": digest(lock)}],
+            "packages": [*tools, dependency],
+            "checks": [
+                {
+                    "cwd": ".",
+                    "argv": ["${TOOLS}/jdk/bin/java", "-version"],
+                    "evidence": [{"kind": "junit", "path": "scratch/test.xml"}],
+                }
+            ],
+        }
+        native_binding = {
+            "commit_sha": "a" * 40,
+            "tree_sha": "b" * 40,
+            "baseline_digest": "c" * 64,
+        }
+        for profile_id in (SETUP_PROFILE_ID, VALIDATION_PROFILE_ID):
+            profile = self.runtime.profiles[profile_id]
+            context = context_document(
+                plan,
+                worker_binding,
+                str(uuid4()) if profile.phase == "validation" else None,
+                native_binding=native_binding,
+                scoped_tool_count=len(tools),
+            )
+            content = canonical(context)
+            client.upload("context", content)
+            manifest = {
+                "schema_version": 1,
+                "run_id": self.run_id,
+                "operation_id": str(uuid4()),
+                "profile_id": profile_id,
+                "phase": profile.phase,
+                "profile_digest": profile.digest,
+                "source_digest": digest(source),
+                "context_digest": digest(content),
+                "network_hosts": list(profile.network_hosts),
+                "limits": profile.data()["limits"],
+                "deadline": self.deadline,
+            }
+            with (
+                self.subTest(profile=profile_id),
+                self.assertRaisesRegex(Rejected, "overlap verified tool targets"),
+            ):
+                self.runtime.prepare(manifest)
 
     def validation(self, setup_operation_id, *, source=None, plan=None, run_id=None):
         return self.build.prepare_validation(

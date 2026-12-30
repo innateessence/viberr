@@ -3,7 +3,12 @@
 import re
 
 from .build_outputs import BuildOutputError, parse_build_outputs
-from .build_plan import PACKAGE_HOSTS, package_host, parse_build_plan
+from .build_plan import (
+    PACKAGE_HOSTS,
+    package_host,
+    parse_build_plan,
+    require_separate_tool_targets,
+)
 from .contracts import Profile, Rejected, canonical, digest, identifier, sha256
 
 SETUP_PROFILE_ID = "dynamic-build-setup"
@@ -16,6 +21,38 @@ WAITING_EXITS = {
     20: "A pinned build package was unavailable or failed download verification.",
     21: "The pinned build environment could not be materialized within the slot limits.",
 }
+PREPARATION_SCHEMA = 1
+PREPARATION_LAUNCHER_MISSING = (
+    "A required launcher is unavailable in the resolved Linux toolchain."
+)
+
+
+def preparation_binding(value):
+    if not isinstance(value, dict) or value.keys() != {
+        "resolution_operation_id",
+        "resolution_receipt_digest",
+        "policy_digest",
+        "proposal_digest",
+        "request_digest",
+    }:
+        raise Rejected(
+            "Environment preparation requires the original resolution and proposal."
+        )
+    identifier(value["resolution_operation_id"])
+    for key in value.keys() - {"resolution_operation_id"}:
+        sha256(value[key])
+    return value
+
+
+def preparation_report(document, source_digest, plan_digest, *, reason=""):
+    return {
+        "schema_version": PREPARATION_SCHEMA,
+        "source_digest": sha256(source_digest),
+        "plan_digest": sha256(plan_digest),
+        "binding": preparation_binding(document["environment_preparation"]),
+        "state": "waiting" if reason else "prepared",
+        "reason": reason,
+    }
 
 
 class BuildWaiting(Rejected):
@@ -36,6 +73,8 @@ def context_document(
     *,
     native_binding=None,
     build_outputs=None,
+    environment_preparation=None,
+    scoped_tool_count=None,
 ):
     result = {
         "schema_version": 1,
@@ -45,6 +84,16 @@ def context_document(
     }
     if setup_operation_id is not None:
         result["setup_operation_id"] = identifier(setup_operation_id)
+    if environment_preparation is not None:
+        if (
+            setup_operation_id is None
+            or native_binding is not None
+            or build_outputs is not None
+            or not isinstance(plan, dict)
+            or plan.get("schema_version") != 2
+        ):
+            raise Rejected("Environment preparation requires an offline check plan.")
+        result["environment_preparation"] = preparation_binding(environment_preparation)
     if build_outputs is not None:
         try:
             selected = parse_build_outputs(build_outputs)
@@ -77,12 +126,26 @@ def context_document(
             )
         sha256(native_binding["baseline_digest"])
         result["native_binding"] = native_binding
+    if scoped_tool_count is not None:
+        if (
+            native_binding is None
+            or environment_preparation is not None
+            or type(scoped_tool_count) is not int
+            or not isinstance(plan.get("packages"), list)
+            or not 1 <= scoped_tool_count <= len(plan["packages"])
+        ):
+            raise Rejected(
+                "Scoped build tools require a bounded prefix of the bound Automatic plan."
+            )
+        result["scoped_tool_count"] = scoped_tool_count
     return result
 
 
 def check_context(document, profile, worker_binding):
     plan = document.get("plan")
     setup = document.get("setup_operation_id")
+    preparation = document.get("environment_preparation")
+    scoped_tool_count = document.get("scoped_tool_count")
     if (profile.argv == VALIDATION_ARGV) != (setup is not None) or canonical(
         document
     ) != canonical(
@@ -92,12 +155,17 @@ def check_context(document, profile, worker_binding):
             setup,
             native_binding=document.get("native_binding"),
             build_outputs=document.get("build_outputs"),
+            environment_preparation=preparation,
+            scoped_tool_count=scoped_tool_count,
         )
     ):
         raise Rejected(
             "Build context differs from the registered phase or worker policy."
         )
-    return parse_build_plan(plan), digest(canonical(plan))
+    parsed = parse_build_plan(plan, preparation=preparation is not None)
+    if scoped_tool_count is not None:
+        require_separate_tool_targets(parsed.packages, scoped_tool_count)
+    return parsed, digest(canonical(plan))
 
 
 def plan_hosts(plan):

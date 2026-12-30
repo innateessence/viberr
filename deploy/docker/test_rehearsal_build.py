@@ -117,9 +117,10 @@ class RehearsalBuildTests(TestCase):
         )
         provider.current_run = ("run", 1, False)
         source = pack(rehearsal_build.base_files())
-        context = b"resolver context"
+        context = canonical({"kind": "tool-resolution"})
         manifest = {
             "profile_id": TOOL_RESOLUTION_PROFILE_ID,
+            "phase": "setup",
             "run_id": "run",
             "operation_id": "resolve",
             "source_digest": provider.upload("source", source)["sha256"],
@@ -147,10 +148,29 @@ class RehearsalBuildTests(TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "once after intake"):
             provider.prepare({**manifest, "operation_id": "duplicate"})
+        offline = {
+            **manifest,
+            "profile_id": "dynamic-build-validation",
+            "phase": "validation",
+            "operation_id": "offline",
+            "network_hosts": [],
+            "context_digest": provider.upload(
+                "context",
+                canonical(
+                    {"environment_preparation": {"resolution_operation_id": "resolve"}}
+                ),
+            )["sha256"],
+        }
+        self.assertIs(provider.prepare(offline), worker.prepare.return_value)
+        worker.prepare.assert_called_with(offline)
+        self.assertIs(provider.start("offline"), worker.start.return_value)
+        self.assertNotIn("offline", provider.manifests)
+        with self.assertRaisesRegex(RuntimeError, "original tool resolution"):
+            provider.prepare({**offline, "network_hosts": ["nodejs.org"]})
         provider.current_run = ("run", 1, True)
         with self.assertRaisesRegex(RuntimeError, "after intake"):
             provider.prepare(manifest)
-        worker.prepare.assert_called_once()
+        self.assertEqual(worker.prepare.call_count, 2)
 
     def test_protocol_candidate_preserves_bootstrap_and_requires_exact_vectors(self):
         first = rehearsal_build.candidate_files(1)

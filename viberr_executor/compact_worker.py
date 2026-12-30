@@ -22,7 +22,7 @@ from .automatic_evidence import (
     require_plan_report,
     verify_native_png,
 )
-from .automatic_task import AUTOMATIC_EXITS, verify_junit_tool
+from .automatic_task import AUTOMATIC_EXITS
 from .build_cache import BuildCache, cache_key
 from .build_downloads import SETUP_WAIT_REASONS
 from .build_outputs import (
@@ -32,7 +32,12 @@ from .build_outputs import (
     build_output_plan_paths,
     parse_build_outputs,
 )
-from .build_plan import MAX_NATIVE_BYTES, NATIVE_EVIDENCE, validate_locks
+from .build_plan import (
+    MAX_NATIVE_BYTES,
+    NATIVE_EVIDENCE,
+    require_separate_tool_targets,
+    validate_locks,
+)
 from .client import Client
 from .compact_profiles import (
     REQUIRED_BOUNDARY_CHECKS,
@@ -65,6 +70,7 @@ from .dynamic_build import (
     BuildWaiting,
     check_context,
     plan_hosts,
+    preparation_report,
 )
 from .local_database import LocalDatabase
 from .private_review_task import (
@@ -91,8 +97,9 @@ from .tool_resolution import (
     reviewed_packages,
     tool_resolution_hosts,
     validate_resolved_pins,
+    validate_tool_resolution,
 )
-from .tool_resolution_task import RESOLVED_TOOLS, TOOL_WAIT_REASONS, read_resolved_pins
+from .tool_resolution_task import TOOL_WAIT_REASONS, read_resolved_pins
 from .validation_profile import (
     STDLIB_ARGV,
     STDLIB_PROFILE_ID,
@@ -328,7 +335,8 @@ class CompactWorkerRuntime(SlotRuntime):
         source = (self.artifacts / manifest.source_digest).read_bytes()
         validate_locks(plan, unpack(source))
         native_binding = document.get("native_binding")
-        if any(
+        preparation = document.get("environment_preparation")
+        if preparation is None and any(
             entry.kind == NATIVE_EVIDENCE
             for check in plan.checks
             for entry in check.evidence
@@ -343,19 +351,97 @@ class CompactWorkerRuntime(SlotRuntime):
                 )
         metadata = {"build_plan_digest": plan_digest, "build_hosts": plan_hosts(plan)}
         if plan.version == 2:
-            metadata.update(build_plan_version=2, native_build_binding=native_binding)
+            metadata.update(
+                build_plan_version=2,
+                native_build_binding=native_binding,
+                scoped_tool_count=document.get("scoped_tool_count"),
+            )
         if document.get("build_outputs"):
             metadata["build_outputs_selected"] = True
-        if profile.argv == VALIDATION_ARGV:
+        if preparation is not None:
+            self.require_preparation_setup(
+                document, manifest.data(), plan, plan_digest, identity
+            )
+            metadata["environment_preparation"] = True
+        elif profile.argv == VALIDATION_ARGV:
             self.require_build_setup(
                 document["setup_operation_id"],
                 manifest.data(),
                 plan_digest,
                 identity,
                 native_binding=native_binding,
+                scoped_tool_count=document.get("scoped_tool_count"),
                 allow_pending=plan.version == 2,
             )
         return metadata
+
+    def require_preparation_setup(
+        self, document, manifest, plan, plan_digest, identity
+    ):
+        binding = document["environment_preparation"]
+        resolution_id = binding["resolution_operation_id"]
+        setup = self.successful_build_setup(resolution_id)
+        if setup is None or (
+            setup["manifest"]["profile_id"] != TOOL_RESOLUTION_PROFILE_ID
+            or setup["manifest"]["run_id"] != manifest["run_id"]
+            or setup["manifest"]["source_digest"] != manifest["source_digest"]
+            or setup["manifest"]["deadline"] != manifest["deadline"]
+            or setup["execution_identity"] != identity
+            or "source" in setup.get("resources_removed", ())
+            or setup["receipt_digest"] != binding["resolution_receipt_digest"]
+        ):
+            raise Conflict(
+                "Environment preparation requires the sealed resolution for this source and boot."
+            )
+        resolved = check_tool_resolution_context(
+            self.context(setup), identity["binding_digest"]
+        )
+        proposal = resolved.get("proposal")
+        if (
+            proposal is None
+            or any(
+                proposal[key] != binding[key]
+                for key in ("policy_digest", "proposal_digest")
+            )
+            or digest(canonical(resolved["requests"])) != binding["request_digest"]
+        ):
+            raise Rejected(
+                "Environment preparation differs from the original tool request or policy."
+            )
+        pins = validate_tool_resolution(
+            setup["result"]["tool_resolution"],
+            resolved["requests"],
+            junit_tools=resolved["junit_tools"],
+        )
+        count = len(pins)
+        if document["plan"]["packages"][:count] != pins:
+            raise Rejected(
+                "Environment preparation differs from the original verified tools."
+            )
+        require_separate_tool_targets(plan.packages, count)
+        junit_paths = sorted(
+            {
+                check.argv[0].removeprefix("${TOOLS}/")
+                for check in plan.checks
+                if any(entry.kind == "junit" for entry in check.evidence)
+            }
+        )
+        if junit_paths != resolved["junit_tools"]:
+            raise Rejected(
+                "Environment preparation differs from the required JUnit launchers."
+            )
+        setup_id = document["setup_operation_id"]
+        if setup_id != resolution_id:
+            self.require_build_setup(setup_id, manifest, plan_digest, identity)
+            if self.record(setup_id)["manifest"]["deadline"] != manifest["deadline"]:
+                raise Rejected(
+                    "Preparation must use the original package setup allowance."
+                )
+        elif len(plan.packages) != count:
+            raise Rejected(
+                "Environment preparation requires verified setup for its additional packages."
+            )
+        return count
 
     def successful_build_setup(self, operation_id):
         setup = self.record(operation_id)
@@ -409,6 +495,7 @@ class CompactWorkerRuntime(SlotRuntime):
         identity,
         *,
         native_binding=None,
+        scoped_tool_count=None,
         allow_pending=False,
     ):
         setup = self.record(operation_id)
@@ -423,6 +510,7 @@ class CompactWorkerRuntime(SlotRuntime):
             or original.get("source_digest") != manifest["source_digest"]
             or setup.get("build_plan_digest") != plan_digest
             or setup.get("native_build_binding") != native_binding
+            or setup.get("scoped_tool_count") != scoped_tool_count
         ):
             raise Conflict(
                 "Offline build validation requires a verified setup for the same run, source and plan."
@@ -602,7 +690,18 @@ class CompactWorkerRuntime(SlotRuntime):
                 return super().start(operation_id)
             if self.active or self.fenced:
                 raise Conflict("Worker phase is active or fenced.")
-            if (
+            if record.get("environment_preparation"):
+                document = self.context(record)
+                identity = self.execution_identity()
+                plan, plan_digest = check_context(
+                    document,
+                    self.profile_for(record["manifest"]),
+                    identity["binding_digest"],
+                )
+                self.require_preparation_setup(
+                    document, record["manifest"], plan, plan_digest, identity
+                )
+            elif (
                 record.get("build_plan_version") == 2
                 and record["manifest"]["phase"] == "validation"
             ):
@@ -613,6 +712,7 @@ class CompactWorkerRuntime(SlotRuntime):
                     record["build_plan_digest"],
                     self.execution_identity(),
                     native_binding=record.get("native_build_binding"),
+                    scoped_tool_count=record.get("scoped_tool_count"),
                 )
             if record["manifest"]["profile_id"] == "factory-" + ROLE:
                 workflow = private_workflow(self.context(record), ROLE)
@@ -780,14 +880,25 @@ class CompactWorkerRuntime(SlotRuntime):
             if plan_digest != record["build_plan_digest"]:
                 raise Rejected("The prepared build plan changed before launch.")
             packages = plan.packages
-        if not download:
+        if record.get("environment_preparation"):
+            count = self.require_preparation_setup(
+                document, manifest, plan, plan_digest, identity
+            )
+            environment["VIBERR_PREPARE_ENVIRONMENT"] = "1"
+            environment["VIBERR_RESOLVED_TOOL_COUNT"] = str(count)
+        elif not download:
             self.require_build_setup(
                 document["setup_operation_id"],
                 manifest,
                 plan_digest,
                 identity,
                 native_binding=document.get("native_binding"),
+                scoped_tool_count=document.get("scoped_tool_count"),
             )
+            if document.get("scoped_tool_count") is not None:
+                environment["VIBERR_SCOPED_BUILD_TOOLS"] = str(
+                    document["scoped_tool_count"]
+                )
         directory = self.scratch / "verified-packages"
         directory.mkdir(mode=0o700)
         cancel = PreparationCancellation(
@@ -823,10 +934,30 @@ class CompactWorkerRuntime(SlotRuntime):
             content = stream.read(MAX_REPORT_BYTES + 1)
         if len(content) > MAX_REPORT_BYTES:
             raise Rejected("Automatic validation receipt exceeds its byte limit.")
-        report = parse_report(
-            json.loads(content), source_digest=source_digest, plan_digest=plan_digest
-        )
         context = self.context(record)
+        report = json.loads(content)
+        if record.get("environment_preparation"):
+            reason = report.get("reason") if isinstance(report, dict) else None
+            if (
+                not isinstance(reason, str)
+                or len(reason) > 256
+                or reason
+                and not reason.isprintable()
+                or report
+                != preparation_report(
+                    context, source_digest, plan_digest, reason=reason
+                )
+                or result["exit_code"]
+                != AUTOMATIC_EXITS["waiting" if reason else "passed"]
+            ):
+                raise Rejected(
+                    "Environment preparation proof differs from the protected operation."
+                )
+            result["environment_preparation"] = report
+            return
+        report = parse_report(
+            report, source_digest=source_digest, plan_digest=plan_digest
+        )
         plan, bound_digest = check_context(
             context, profile, record["execution_identity"]["binding_digest"]
         )
@@ -854,6 +985,11 @@ class CompactWorkerRuntime(SlotRuntime):
             self.complete_tool_resolution(record, result)
             return
         if profile.argv not in {SETUP_ARGV, VALIDATION_ARGV}:
+            return
+        if record.get("environment_preparation"):
+            reason = result["environment_preparation"]["reason"]
+            if reason:
+                raise BuildWaiting(reason)
             return
         if (
             profile.argv == SETUP_ARGV
@@ -906,10 +1042,6 @@ class CompactWorkerRuntime(SlotRuntime):
         directory = self.scratch / "verified-packages"
         pins = read_resolved_pins(directory)
         packages = validate_resolved_pins(pins, document["requests"])
-        for path in document["junit_tools"]:
-            verify_junit_tool(
-                directory / RESOLVED_TOOLS, "${TOOLS}/" + path, sealed=False
-            )
         known_digests = {
             package.sha256
             for package in packages
@@ -982,6 +1114,28 @@ class CompactWorkerRuntime(SlotRuntime):
             return result
 
     def finalize_phase(self, operation_id, record, result):
+        if record.get("environment_preparation"):
+            path = self.path(operation_id)
+            for name in (
+                "automatic-checks.json",
+                "automatic-checks.pending",
+                "source.tar",
+            ):
+                (path / name).unlink(missing_ok=True)
+            result.pop("artifact", None)
+            deadline = datetime.fromisoformat(
+                record["manifest"]["deadline"]
+            ).timestamp()
+            result["timed_out"] = result["timed_out"] or time.time() >= deadline
+            proof = result.get("environment_preparation", {})
+            if (
+                result["timed_out"]
+                or result["canceled"]
+                or not result["terminated"]
+                or (proof.get("state") == "prepared" and result.get("export_error"))
+            ):
+                result.pop("environment_preparation", None)
+            return
         if (
             record.get("build_plan_version") == 2
             and record["manifest"]["phase"] == "validation"

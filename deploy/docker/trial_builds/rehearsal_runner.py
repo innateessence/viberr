@@ -33,7 +33,7 @@ from viberr_executor.validation_profile import (
     AUTOMATIC_PROFILE_ID,
     ValidationProfile,
 )
-from viberr_runner.automatic_setup import resolution_observation
+from viberr_runner.automatic_setup import resolution_observation, sealed_result
 from viberr_runner.backend_registry import BackendRegistry
 from viberr_runner.client import AmbiguousRequest, Client, NoRedirects
 from viberr_runner.controller import Controller
@@ -473,6 +473,7 @@ class Provider(RoleExecutor):
         self.calls = []
         self.logical_calls = set()
         self.resolver_operations = {}
+        self.preparation_operations = {}
         self.no_change = True
         self.current_run = None
         caps = real.capabilities()
@@ -495,24 +496,40 @@ class Provider(RoleExecutor):
         return super().request(path)
 
     def prepare(self, manifest):
-        if manifest["profile_id"] == TOOL_RESOLUTION_PROFILE_ID:
-            return self.prepare_resolution(manifest)
-        require(
-            manifest["phase"] == "agent",
-            "Validation must use the real worker directly.",
-        )
-        return super().prepare(manifest)
+        if manifest["phase"] == "agent":
+            return super().prepare(manifest)
+        return self.prepare_environment(manifest)
 
-    def prepare_resolution(self, manifest):
+    def prepare_environment(self, manifest):
         require(
             self.current_run is not None, "Tool resolution requires a scoped claim."
         )
         run_id, number, retained = self.current_run
         operation = manifest["operation_id"]
+        profile_id = manifest["profile_id"]
+        document = json.loads(self.artifacts[manifest["context_digest"]])
+        if profile_id == TOOL_RESOLUTION_PROFILE_ID:
+            operations = self.resolver_operations
+            key = run_id
+        else:
+            resolution = self.resolver_operations.get(run_id)
+            proof = document.get("environment_preparation", {})
+            require(
+                resolution is not None
+                and (
+                    profile_id == "dynamic-build-setup"
+                    or profile_id == "dynamic-build-validation"
+                    and proof.get("resolution_operation_id") == resolution
+                    and not manifest["network_hosts"]
+                ),
+                "Offline intake preparation requires the original tool resolution.",
+            )
+            operations = self.preparation_operations
+            key = (run_id, profile_id)
         require(
             not retained
             and manifest["run_id"] == run_id
-            and self.resolver_operations.get(run_id, operation) == operation
+            and operations.get(key, operation) == operation
             and [call["role"] for call in self.calls if call["run_id"] == run_id]
             == ["intake"],
             "Tool resolution must run once after intake and before implementation.",
@@ -531,7 +548,7 @@ class Provider(RoleExecutor):
                 "The real worker received different tool resolution inputs.",
             )
         prepared = self.real.prepare(manifest)
-        self.resolver_operations[run_id] = operation
+        operations[key] = operation
         return prepared
 
     def status(self, operation):
@@ -986,6 +1003,11 @@ class Rehearsal:
             observed, entry, frozen["tools"], ["node/bin/node"]
         )
         result = observed["result"]["tool_resolution"]
+        preparation = entry["environment_preparation"]
+        offline_manifest = preparation["manifest"]
+        offline = self.worker.status(offline_manifest["operation_id"])
+        check_worker(offline, offline_manifest, preparation)
+        proof = sealed_result(offline, preparation)["environment_preparation"]
         require(
             manifest["profile_id"] == TOOL_RESOLUTION_PROFILE_ID
             and manifest["run_id"] == run_id
@@ -995,8 +1017,24 @@ class Rehearsal:
             and self.worker.termination_receipt(operation)["resources_terminated"]
             is True
             and frozen["packages"] == packages
+            and preparation["receipt_digest"] == offline["receipt_digest"]
+            and offline_manifest["operation_id"]
+            == self.provider.preparation_operations.get(
+                (run_id, offline_manifest["profile_id"])
+            )
+            and proof["state"] == "prepared"
+            and proof["source_digest"] == base.digest
+            and proof["binding"]["resolution_operation_id"] == operation
+            and proof["binding"]["resolution_receipt_digest"]
+            == observed["receipt_digest"]
+            and offline_manifest["network_hosts"] == []
             and binding
             == {
+                "schema_version": 2,
+                "policy_digest": proof["binding"]["policy_digest"],
+                "proposal_digest": entry["proposal_digest"],
+                "request_digest": digest(canonical(frozen["tools"])),
+                "worker_boot": entry["execution_identity"]["worker_boot"],
                 "operation_id": operation,
                 "source_digest": base.digest,
                 "catalog_digest": result["catalog_digest"],
@@ -1011,6 +1049,7 @@ class Rehearsal:
             "requests": result["requests"],
             "downloaded_bytes": result["downloaded_bytes"],
             "package_count": len(packages),
+            "preparation_receipt_sha256": offline["receipt_digest"],
         }
 
     def until(self, predicate, phase, *, seconds=1200):

@@ -5,11 +5,24 @@ from uuid import uuid4
 
 from viberr_executor.build_downloads import SETUP_WAIT_REASONS, DownloadExit
 from viberr_executor.contracts import Manifest, Rejected, canonical, digest
-from viberr_executor.dynamic_build import BUILD_WAITING_EXPORT_ERROR
+from viberr_executor.dynamic_build import (
+    BUILD_WAITING_EXPORT_ERROR,
+    PREPARATION_LAUNCHER_MISSING,
+    context_document,
+    plan_hosts,
+    preparation_report,
+)
+from viberr_executor.tool_resolution_task import (
+    TOOL_RELEASE_MISSING_EXIT,
+    TOOL_WAIT_REASONS,
+)
 
 from .automatic import (
     AutomaticChecksError,
     AutomaticEnvironmentError,
+    dependency_inputs,
+    freeze_automatic_checks,
+    resolve_packages,
     with_resolved_tools,
 )
 from .native_automatic import IDENTITY_KEYS, authorize_automatic_profiles, check_worker
@@ -17,9 +30,18 @@ from .native_contract import validate_execution_identity
 from .recovery import ReconciliationRequired
 
 
-def resolution_observation(observed, entry, requests, junit_tools):
-    from viberr_executor.tool_resolution import validate_tool_resolution
+class PreparationCorrection(AutomaticChecksError):
+    def __init__(self, message, reason, entry, observed):
+        super().__init__(message, "waiting")
+        self.setup_failure = {
+            "operation_id": entry["manifest"]["operation_id"],
+            "receipt_digest": observed["receipt_digest"],
+            "reason": reason,
+            "deadline": entry["manifest"]["deadline"],
+        }
 
+
+def sealed_result(observed, entry):
     manifest = entry["manifest"]
     identity = entry["execution_identity"]
     result = observed.get("result")
@@ -44,6 +66,13 @@ def resolution_observation(observed, entry, requests, junit_tools):
         raise ReconciliationRequired(
             "Automatic tool setup differs from its sealed worker receipt."
         )
+    return result
+
+
+def resolution_observation(observed, entry, requests, junit_tools):
+    from viberr_executor.tool_resolution import validate_tool_resolution
+
+    result = sealed_result(observed, entry)
     if (
         type(result.get("exit_code")) is not int
         or result["exit_code"] != 0
@@ -89,7 +118,6 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
     from viberr_executor.tool_resolution import (
         ToolUnavailable,
         parse_tool_requests,
-        tool_resolution_catalog,
         tool_resolution_context,
         tool_resolution_hosts,
         tool_resolution_profile,
@@ -97,14 +125,12 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
 
     identity = {key: capabilities.get(key) for key in IDENTITY_KEYS}
     validate_execution_identity(identity)
-    if (
-        identity["binding_digest"]
-        != host.native["context"]["document"]["runtime_binding_digest"]
-    ):
+    frozen_context = host.native["context"]["document"]
+    if identity["binding_digest"] != frozen_context["runtime_binding_digest"]:
         raise ReconciliationRequired(
             "Automatic tool setup requires the pinned worker boot."
         )
-    if entry and entry["execution_identity"] != identity:
+    if "manifest" in entry and entry["execution_identity"] != identity:
         raise ReconciliationRequired(
             "Preserve the original Automatic tool setup worker boot."
         )
@@ -117,19 +143,6 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
         authorize_automatic_profiles(host.policy, profiles)
     except Rejected as exc:
         raise AutomaticEnvironmentError(str(exc)) from None
-    profile = tool_resolution_profile(capabilities["image_digest"], profiles[0].limits)
-    if not any(
-        item == {**profile.data(), "profile_digest": profile.digest}
-        for item in capabilities["profiles"]
-    ):
-        raise AutomaticEnvironmentError(
-            "The qualified worker does not support Automatic tool resolution."
-        )
-    tool_limit = len(tool_resolution_catalog())
-    if len(requests) > tool_limit:
-        raise AutomaticEnvironmentError(
-            f"This worker can prepare at most {tool_limit} distinct tool releases at once."
-        )
     try:
         requests = parse_tool_requests(requests)
         required_hosts = tool_resolution_hosts(requests)
@@ -137,6 +150,16 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
         raise AutomaticEnvironmentError(str(exc)) from None
     except Rejected as exc:
         raise AutomaticChecksError(str(exc)) from None
+    resolution_profile = tool_resolution_profile(
+        capabilities["image_digest"], profiles[0].limits
+    )
+    for profile in (*profiles, resolution_profile):
+        if {**profile.data(), "profile_digest": profile.digest} not in capabilities[
+            "profiles"
+        ]:
+            raise AutomaticEnvironmentError(
+                "The qualified worker does not support Automatic environment preparation."
+            )
     if not set(required_hosts) <= set(host.policy.network_hosts):
         raise AutomaticEnvironmentError(
             "The frozen execution policy does not authorize the requested tools' publishers."
@@ -148,27 +171,18 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
             if any(output["kind"] == "junit" for output in check["evidence"])
         }
     )
-    context = canonical(
-        tool_resolution_context(
-            requests, identity["binding_digest"], junit_tools=junit_tools
-        )
-    )
-    binding = {
-        "source_digest": source.digest,
-        "context_digest": digest(context),
-        "profile_digest": profile.digest,
-    }
     proposal_digest = digest(canonical(proposal))
-    if entry:
-        manifest = entry["manifest"]
-        if (
-            manifest["run_id"] != host.run_id
-            or any(manifest[key] != value for key, value in binding.items())
-            or entry["proposal_digest"] != proposal_digest
-        ):
+    policy_digest = frozen_context["policy_digest"]
+    if policy_digest != host.policy.digest:
+        raise ReconciliationRequired(
+            "Automatic setup requires the original execution policy."
+        )
+    if "manifest" in entry:
+        if entry["proposal_digest"] != proposal_digest:
             raise ReconciliationRequired(
-                "The original Automatic tool setup inputs changed."
+                "The original Automatic tool proposal changed."
             )
+        deadline = datetime.fromisoformat(entry["manifest"]["deadline"])
     else:
         now = datetime.now(timezone.utc)
         allowance = min(3600, host.snapshot["global"]["validation_timeout_seconds"])
@@ -176,9 +190,245 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
             datetime.fromisoformat(host.native["deadline"]),
             now + timedelta(seconds=allowance),
         )
-        if deadline <= now:
+        if "deadline" in entry:
+            pinned = datetime.fromisoformat(entry["deadline"])
+            if pinned > deadline:
+                raise ReconciliationRequired(
+                    "The original Automatic preparation allowance changed."
+                )
+            deadline = pinned
+        entry["proposal_digest"] = proposal_digest
+    context = tool_resolution_context(
+        requests,
+        identity["binding_digest"],
+        junit_tools=junit_tools,
+        proposal={"policy_digest": policy_digest, "proposal_digest": proposal_digest},
+    )
+    observed = preparation_operation(
+        host,
+        entry,
+        source,
+        identity,
+        resolution_profile,
+        context,
+        deadline,
+        capabilities,
+    )
+    if observed is None:
+        return None
+    try:
+        packages = resolution_observation(observed, entry, requests, junit_tools)
+    except AutomaticChecksError:
+        result = observed["result"]
+        reason = TOOL_WAIT_REASONS[TOOL_RELEASE_MISSING_EXIT]
+        if (
+            conclusive_preparation_exit(result, entry, TOOL_RELEASE_MISSING_EXIT)
+            and result.get("wait_reason") == reason
+            and result.get("export_error") == BUILD_WAITING_EXPORT_ERROR
+            and not {"artifact", "tool_resolution"} & result.keys()
+        ):
+            raise PreparationCorrection(
+                reason, "release_unavailable", entry, observed
+            ) from None
+        raise
+    require_preparation_success(observed["result"], entry)
+    operation_id = entry["manifest"]["operation_id"]
+    binding = {
+        "operation_id": operation_id,
+        "source_digest": source.digest,
+        "proposal_digest": entry["proposal_digest"],
+        "policy_digest": policy_digest,
+        "worker_boot": identity["worker_boot"],
+    }
+    request_digest = digest(canonical(requests))
+    resolved = with_resolved_tools(
+        proposal,
+        packages,
+        {
+            **binding,
+            "schema_version": 2,
+            "request_digest": request_digest,
+            "catalog_digest": observed["result"]["tool_resolution"]["catalog_digest"],
+            "receipt_digest": observed["receipt_digest"],
+            "packages_digest": digest(canonical(packages)),
+        },
+        binding=binding,
+    )
+    plan, parsed = preparation_plan(resolved, source)
+    if not set(plan_hosts(parsed)) <= set(host.policy.network_hosts):
+        raise AutomaticEnvironmentError(
+            "The frozen policy does not authorize the required package publishers."
+        )
+    if len(parsed.packages) > len(packages):
+        acquisition = entry.setdefault("package_setup", {})
+        document = context_document(plan, identity["binding_digest"])
+        download = preparation_operation(
+            host,
+            acquisition,
+            source,
+            identity,
+            profiles[0],
+            document,
+            deadline,
+            capabilities,
+        )
+        if download is None:
+            return None
+        result = sealed_result(download, acquisition)
+        require_preparation_success(result, acquisition)
+        if result.get("dynamic_build", {}).get("plan_digest") != digest(
+            canonical(plan)
+        ):
+            raise ReconciliationRequired(
+                "Automatic package setup did not verify the exact package plan."
+            )
+        operation_id = acquisition["manifest"]["operation_id"]
+    document = context_document(
+        plan,
+        identity["binding_digest"],
+        operation_id,
+        environment_preparation={
+            "resolution_operation_id": binding["operation_id"],
+            "resolution_receipt_digest": observed["receipt_digest"],
+            "policy_digest": policy_digest,
+            "proposal_digest": proposal_digest,
+            "request_digest": request_digest,
+        },
+    )
+    preparation = entry.setdefault("environment_preparation", {})
+    offline = preparation_operation(
+        host,
+        preparation,
+        source,
+        identity,
+        profiles[1],
+        document,
+        deadline,
+        capabilities,
+    )
+    if offline is None:
+        return None
+    output = sealed_result(offline, preparation)
+    try:
+        require_preparation_success(output, preparation)
+    except AutomaticChecksError:
+        expected = preparation_report(
+            document,
+            source.digest,
+            digest(canonical(plan)),
+            reason=PREPARATION_LAUNCHER_MISSING,
+        )
+        if (
+            output.get("environment_preparation") == expected
+            and output.get("wait_reason") == PREPARATION_LAUNCHER_MISSING
+            and output.get("export_error") == BUILD_WAITING_EXPORT_ERROR
+            and conclusive_preparation_exit(output, preparation, 21)
+        ):
+            raise PreparationCorrection(
+                PREPARATION_LAUNCHER_MISSING, "launcher_missing", preparation, offline
+            ) from None
+        raise
+    if output.get("environment_preparation") != preparation_report(
+        document, source.digest, digest(canonical(plan))
+    ):
+        raise ReconciliationRequired(
+            "The worker did not prove the requested environment offline."
+        )
+    if (
+        preparation.get("receipt_digest", offline["receipt_digest"])
+        != offline["receipt_digest"]
+    ):
+        raise ReconciliationRequired(
+            "The original environment preparation proof changed."
+        )
+    if "receipt_digest" not in preparation:
+        preparation["receipt_digest"] = offline["receipt_digest"]
+        host.save()
+    return resolved
+
+
+def preparation_plan(proposal, source):
+    from viberr_executor.artifacts import unpack
+    from viberr_executor.build_plan import BuildPlanError, parse_build_plan
+
+    frozen = freeze_automatic_checks(proposal, source)
+    hashes = {row["path"]: row["sha256"] for row in frozen["inputs"] if row["sha256"]}
+    dependencies = dependency_inputs(frozen, frozen["inputs"])
+    packages = resolve_packages(
+        frozen, unpack(source.archive), hashes, dependencies, set()
+    )
+    plan = {
+        "schema_version": 2,
+        "locks": [
+            {"path": path, "sha256": checksum} for path, checksum in hashes.items()
+        ],
+        "packages": packages,
+        "checks": frozen["checks"],
+    }
+    try:
+        return plan, parse_build_plan(plan, preparation=True)
+    except BuildPlanError as exc:
+        raise AutomaticChecksError(str(exc), "waiting") from None
+
+
+def conclusive_preparation_exit(result, entry, exit_code):
+    deadline = datetime.fromisoformat(entry["manifest"]["deadline"]).timestamp()
+    return (
+        type(result.get("exit_code")) is int
+        and result["exit_code"] == exit_code
+        and result.get("timed_out") is False
+        and result.get("canceled") is False
+        and result.get("log_truncated") is False
+        and not result.get("error")
+        and type(result.get("started_at")) in (int, float)
+        and type(result.get("ended_at")) in (int, float)
+        and 0 < result["started_at"] <= result["ended_at"] < deadline
+    )
+
+
+def require_preparation_success(result, entry):
+    if conclusive_preparation_exit(result, entry, 0) and not (
+        result.get("export_error") or result.get("wait_reason")
+    ):
+        return
+    reason = result.get("wait_reason")
+    if result.get("canceled") is True:
+        reason = "Automatic environment preparation was canceled."
+    elif result.get("timed_out") is True:
+        reason = "The Automatic environment preparation allowance expired."
+    elif (
+        not isinstance(reason, str)
+        or not 0 < len(reason) <= 500
+        or not reason.isprintable()
+    ):
+        reason = "Automatic environment preparation failed. Inspect the worker's redacted diagnostics."
+    raise AutomaticChecksError(reason, "waiting")
+
+
+def preparation_operation(
+    host, entry, source, identity, profile, document, deadline, capabilities
+):
+    context = canonical(document)
+    binding = {
+        "source_digest": source.digest,
+        "context_digest": digest(context),
+        "profile_digest": profile.digest,
+    }
+    if "manifest" in entry:
+        manifest = entry["manifest"]
+        if (
+            manifest["run_id"] != host.run_id
+            or any(manifest[key] != value for key, value in binding.items())
+            or entry["execution_identity"] != identity
+            or datetime.fromisoformat(manifest["deadline"]) != deadline
+        ):
+            raise ReconciliationRequired(
+                "The original Automatic environment preparation inputs changed."
+            )
+    else:
+        if deadline <= datetime.now(timezone.utc):
             raise AutomaticChecksError(
-                "The Automatic tool setup allowance expired before preparation.",
+                "The Automatic environment allowance expired before preparation.",
                 "waiting",
             )
         manifest = {
@@ -193,17 +443,13 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
             "network_hosts": list(profile.network_hosts),
         }
         Manifest.parse(manifest, profile)
-        entry.update(
-            manifest=manifest,
-            execution_identity=identity,
-            proposal_digest=proposal_digest,
-        )
+        entry.update(manifest=manifest, execution_identity=identity)
         host.save()
     operation_id = manifest["operation_id"]
     if not entry.get("prepared"):
-        if datetime.fromisoformat(manifest["deadline"]) <= datetime.now(timezone.utc):
+        if deadline <= datetime.now(timezone.utc):
             raise AutomaticChecksError(
-                "The Automatic tool setup allowance expired before preparation.",
+                "The Automatic environment allowance expired before preparation.",
                 "waiting",
             )
         if capabilities.get("accepting_work") is not True:
@@ -212,33 +458,21 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
         for kind, content in (("source", source.archive), ("context", context)):
             if host.executor.upload(kind, content)["sha256"] != digest(content):
                 raise ReconciliationRequired(
-                    "Automatic tool setup upload differs from its frozen input."
+                    "Automatic environment upload differs from its frozen input."
                 )
         check_worker(host.executor.prepare(manifest), manifest, entry)
-        host.resources.operation(host.run_id, manifest, kind="setup")
+        host.resources.operation(host.run_id, manifest, kind=profile.phase)
         entry["prepared"] = True
         host.save()
     observed = host.executor.status(operation_id)
     check_worker(observed, manifest, entry)
     if observed["state"] == "exited":
-        packages = resolution_observation(observed, entry, requests, junit_tools)
-        return with_resolved_tools(
-            proposal,
-            packages,
-            {
-                "operation_id": operation_id,
-                "source_digest": source.digest,
-                "catalog_digest": observed["result"]["tool_resolution"][
-                    "catalog_digest"
-                ],
-                "receipt_digest": observed["receipt_digest"],
-                "packages_digest": digest(canonical(packages)),
-            },
-        )
+        return observed
     if observed["state"] == "not-started":
-        if datetime.fromisoformat(manifest["deadline"]) <= datetime.now(timezone.utc):
+        if deadline <= datetime.now(timezone.utc):
             raise AutomaticChecksError(
-                "The Automatic tool setup allowance expired before dispatch.", "waiting"
+                "The Automatic environment allowance expired before dispatch.",
+                "waiting",
             )
         if not host.checkpoint(force_source=True):
             return None
@@ -246,7 +480,7 @@ def prepare_intake_tools(host, entry, source, proposal, requests, capabilities):
         host.executor.start(operation_id)
     elif observed["state"] != "running":
         raise ReconciliationRequired(
-            "Automatic tool setup is uncertain; retain its original operation."
+            "Automatic environment preparation is uncertain. Retain its original operation."
         )
     first_status = not entry.get("reported_running")
     host.status(

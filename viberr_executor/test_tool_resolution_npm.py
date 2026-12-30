@@ -13,7 +13,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from .build_downloads import DownloadExit, PackageError
-from .build_plan import MAX_PACKAGE_BYTES, parse_packages
+from .build_packages import materialize_packages
+from .build_plan import MAX_PACKAGE_BYTES, BuildPlan, parse_packages
 from .contracts import Rejected, canonical, digest
 from .tool_resolution import (
     npm_tool_pin,
@@ -28,10 +29,11 @@ from .tool_resolution_npm import (
     npm_release,
     npm_tarball_url,
     stage_npm_release,
+    verify_npm_manifest,
 )
 from .tool_resolution_task import (
-    RESOLVED_TOOLS,
     TOOL_METADATA_EXIT,
+    TOOL_RELEASE_MISSING_EXIT,
     read_resolved_pins,
     run,
 )
@@ -247,10 +249,21 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(self.setup_tools([REQUEST, second]), 0)
         pins = read_resolved_pins(self.directory)
         self.assertEqual([pin["version"] for pin in pins], ["1.2.1", "1.3.0"])
+        tools = self.root / "offline-tools"
+        self.assertEqual(
+            set(self.directory.iterdir()),
+            {
+                self.directory / "resolved-pins.json",
+                *(self.directory / pin["sha256"] for pin in pins),
+            },
+        )
+        packages = parse_packages(pins)
+        materialize_packages(BuildPlan((), packages, (), 2), self.directory, tools)
+        for package in packages:
+            verify_npm_manifest(package, tools)
+            self.assertTrue((tools / package.target / "bin/cli.js").is_file())
+            self.assertFalse((tools / package.target / ".bin").exists())
         for pin in pins:
-            tools = self.directory / RESOLVED_TOOLS / "tools" / pin["target"]
-            self.assertTrue((tools / "bin/cli.js").is_file())
-            self.assertFalse((tools / ".bin").exists())
             self.assertEqual(
                 pin["sha256"], digest((self.directory / pin["sha256"]).read_bytes())
             )
@@ -476,10 +489,28 @@ class RegistryTests(unittest.TestCase):
                 self.directory.mkdir()
                 self.env["VIBERR_BUILD_PACKAGES"] = str(self.directory)
                 self.add_version(version, body=body)
-                self.assertEqual(
-                    self.setup_tools([{**REQUEST, "version": version}]),
-                    DownloadExit.INTEGRITY,
-                )
-                with self.assertRaises(FileNotFoundError):
-                    read_resolved_pins(self.directory)
+                self.assertEqual(self.setup_tools([{**REQUEST, "version": version}]), 0)
+                packages = parse_packages(read_resolved_pins(self.directory))
+                tools = self.root / f"offline-{number}"
+                with self.assertRaises(PackageError):
+                    materialize_packages(
+                        BuildPlan((), packages, (), 2), self.directory, tools
+                    )
+                    verify_npm_manifest(packages[0], tools)
                 self.assertFalse((self.directory / "escape").exists())
+
+    def test_missing_release_has_a_distinct_setup_exit(self):
+        version = "1.2.1"
+        self.reply("GET", f"{METADATA}/{version}", b"", status=404)
+        self.assertEqual(
+            self.setup_tools([{**REQUEST, "version": version}]),
+            TOOL_RELEASE_MISSING_EXIT,
+        )
+        self.assertEqual(
+            self.setup_tools([{**REQUEST, "version": "^9.9.9"}]),
+            TOOL_RELEASE_MISSING_EXIT,
+        )
+        self.reply("GET", f"{METADATA}/{version}", b"{}")
+        self.assertEqual(
+            self.setup_tools([{**REQUEST, "version": version}]), TOOL_METADATA_EXIT
+        )

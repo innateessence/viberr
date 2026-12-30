@@ -36,6 +36,7 @@ from .build_plan import (
 
 @dataclass
 class _Budget:
+    available: int = MAX_EXPANDED_BYTES
     entries: int = 0
     written: int = 0
     tar_bytes: int = 0
@@ -49,6 +50,10 @@ class _Budget:
         self.written += size
         if size < 0 or self.written > MAX_EXPANDED_BYTES:
             raise PackageError("Package trees exceed the expanded byte limit.")
+        if self.written > self.available:
+            raise PackageError(
+                "Package expansion exceeds the remaining bounded workspace."
+            )
 
 
 class _Writer:
@@ -391,7 +396,8 @@ def _zip(source: BinaryIO, package: Package, output: _Writer, prefix: Path) -> i
 def materialize_packages(plan: BuildPlan, packages: Path, directory: Path) -> None:
     directory.mkdir(mode=0o700)
     root = directory.resolve(strict=True)
-    output = _Writer(root, _Budget())
+    filesystem = os.statvfs(root)
+    output = _Writer(root, _Budget(available=filesystem.f_frsize * filesystem.f_bavail))
     for package in plan.packages:
         try:
             with read_package(packages / package.sha256) as content:
