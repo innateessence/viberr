@@ -37,7 +37,13 @@ from .contracts import (
     identifier,
     sha256,
 )
-from .dynamic_build import SETUP_ARGV, VALIDATION_ARGV, BuildWaiting
+from .dynamic_build import (
+    BUILD_WAITING_EXPORT_ERROR,
+    SETUP_ARGV,
+    VALIDATION_ARGV,
+    BuildWaiting,
+)
+from .tool_resolution import TOOL_RESOLUTION_ARGV
 from .runtime import durable
 from .secret_material import contains_secret, protection_material, redact
 from .slot_ipc_cleanup import cleanup as cleanup_task_ipc
@@ -608,7 +614,7 @@ class SlotRuntime:
         )
         samples = (
             BuildResourceSamples(self.scratch)
-            if profile.argv in {SETUP_ARGV, VALIDATION_ARGV}
+            if profile.argv in {SETUP_ARGV, VALIDATION_ARGV, TOOL_RESOLUTION_ARGV}
             else None
         )
         try:
@@ -721,7 +727,7 @@ class SlotRuntime:
                 if (
                     profile.phase == "validation"
                     or dependency_build
-                    or profile.argv == SETUP_ARGV
+                    or profile.argv in {SETUP_ARGV, TOOL_RESOLUTION_ARGV}
                 ) and source != original:
                     raise Rejected(
                         "Setup or validation modified its exact source input."
@@ -741,7 +747,7 @@ class SlotRuntime:
         except BuildWaiting as error:
             result["timed_out"] = time.time() >= deadline
             result["wait_reason"] = str(error)
-            result["export_error"] = "The verified build environment is unavailable."
+            result["export_error"] = BUILD_WAITING_EXPORT_ERROR
             result.pop("artifact", None)
             (self.path(operation_id) / "source.tar").unlink(missing_ok=True)
         except Exception:

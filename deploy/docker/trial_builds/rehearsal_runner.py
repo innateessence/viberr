@@ -26,12 +26,14 @@ from viberr_executor.client import (
     ExecutorNotFound,
     ExecutorUnavailable,
 )
-from viberr_executor.contracts import digest
+from viberr_executor.contracts import canonical, digest
 from viberr_executor.control_token import read_control_token
+from viberr_executor.tool_resolution import TOOL_RESOLUTION_PROFILE_ID
 from viberr_executor.validation_profile import (
     AUTOMATIC_PROFILE_ID,
     ValidationProfile,
 )
+from viberr_runner.automatic_setup import resolution_observation
 from viberr_runner.backend_registry import BackendRegistry
 from viberr_runner.client import AmbiguousRequest, Client, NoRedirects
 from viberr_runner.controller import Controller
@@ -44,6 +46,7 @@ from viberr_runner.delivery import (
 from viberr_runner.journal import Journal
 from viberr_runner.lifecycle import Lifecycle
 from viberr_runner.maintenance import Maintenance
+from viberr_runner.native_automatic import check_worker
 from viberr_runner.native_codex import AUTH_PROMPT
 from viberr_runner.native_lifecycle import NativeLifecycle
 from viberr_runner.native_resources import NativeResources
@@ -469,6 +472,7 @@ class Provider(RoleExecutor):
         self.builds = builds
         self.calls = []
         self.logical_calls = set()
+        self.resolver_operations = {}
         self.no_change = True
         self.current_run = None
         caps = real.capabilities()
@@ -491,11 +495,44 @@ class Provider(RoleExecutor):
         return super().request(path)
 
     def prepare(self, manifest):
+        if manifest["profile_id"] == TOOL_RESOLUTION_PROFILE_ID:
+            return self.prepare_resolution(manifest)
         require(
             manifest["phase"] == "agent",
             "Validation must use the real worker directly.",
         )
         return super().prepare(manifest)
+
+    def prepare_resolution(self, manifest):
+        require(
+            self.current_run is not None, "Tool resolution requires a scoped claim."
+        )
+        run_id, number, retained = self.current_run
+        operation = manifest["operation_id"]
+        require(
+            not retained
+            and manifest["run_id"] == run_id
+            and self.resolver_operations.get(run_id, operation) == operation
+            and [call["role"] for call in self.calls if call["run_id"] == run_id]
+            == ["intake"],
+            "Tool resolution must run once after intake and before implementation.",
+        )
+        base = (
+            self.builds.base_files() if number == 1 else self.builds.candidate_files(1)
+        )
+        require(
+            self.artifacts[manifest["source_digest"]] == pack(base),
+            "Tool resolution did not receive the expected pre-edit source.",
+        )
+        for kind in ("source", "context"):
+            checksum = manifest[f"{kind}_digest"]
+            require(
+                self.real.upload(kind, self.artifacts[checksum])["sha256"] == checksum,
+                "The real worker received different tool resolution inputs.",
+            )
+        prepared = self.real.prepare(manifest)
+        self.resolver_operations[run_id] = operation
+        return prepared
 
     def status(self, operation):
         if operation in self.manifests:
@@ -528,6 +565,8 @@ class Provider(RoleExecutor):
         return self.real.build_output_chunk(*args, **kwargs)
 
     def start(self, operation):
+        if operation not in self.manifests:
+            return self.real.start(operation)
         if self.states[operation]["state"] != "not-started":
             return self.status(operation)
         manifest = self.manifests[operation]
@@ -566,9 +605,17 @@ class Provider(RoleExecutor):
         else:
             prompt = context["prompt"].rsplit("\n\nQuoted task data: ", 1)
             data = json.loads(prompt[-1])
-            self.results[role] = self.result(role, number, data)
+            self.results[role] = self.result(role, number, data, source)
             stage = data.get("review_stage")
             purpose = role
+            if role == "build" and not retained:
+                resolution = data["automatic_checks"]["tool_resolution"]
+                require(
+                    resolution["source_digest"] == manifest["source_digest"]
+                    and resolution["operation_id"]
+                    == self.resolver_operations.get(run_id),
+                    "The builder must use the real worker's pre-edit resolution.",
+                )
         key = (
             run_id,
             purpose,
@@ -618,7 +665,7 @@ class Provider(RoleExecutor):
             self.faults.lose("model-start", operation, ExecutorUnavailable)
         return observed
 
-    def result(self, role, number, data):
+    def result(self, role, number, data, source):
         previous = data["previous_artifacts"]
         if role == "intake":
             criteria = [
@@ -646,7 +693,9 @@ class Provider(RoleExecutor):
                 },
             }
             if "automatic_checks" not in data:
-                result["automatic_checks"] = self.builds.automatic_proposal(number)
+                result["automatic_checks"] = self.builds.automatic_proposal(
+                    number, source, data["supported_tool_resolution"]
+                )
             if number == 1:
                 require(
                     data["approved_documentation"] == [{"id": 1, "url": REFERENCE_URL}],
@@ -889,23 +938,80 @@ class Rehearsal:
         workspace = native["candidate"]["workspace"]
         checkout = Path(native["workspace"]["directory"]) / "checkout"
         source = CandidateSource.from_git(checkout, workspace["commit_sha"])
+        base = CandidateSource.from_git(checkout, workspace["base_revision"])
+        factory = native["factory"]
+        frozen = factory["artifacts"]["intake"]["document"]["payload"][
+            "automatic_checks"
+        ]
         proof = self.builds.verify_build(
             number,
+            base,
             source,
+            frozen,
             records["builder"]["payload"],
             records["independent"]["payload"],
         )
-        proof["independent_validation_id"] = records["independent"]["operation_id"]
-        proof["base_sha"] = workspace["base_revision"]
-        proof["base_tree_sha"] = git(
-            ["rev-parse", f"{proof['base_sha']}^{{tree}}"], checkout
+        proof["tool_resolution"] = self.verify_resolution(
+            run_id, base, frozen, factory, self.claims[run_id]["retained_fix"]
         )
+        proof["independent_validation_id"] = records["independent"]["operation_id"]
+        proof["base_sha"] = base.commit_sha
+        proof["base_tree_sha"] = base.tree_sha
         proof["parent_sha"] = git(["rev-parse", f"{source.commit_sha}^"], checkout)
         require(
             proof["base_sha"] == proof["parent_sha"],
             "The candidate commit parent differs from the pinned base.",
         )
         self.validations[run_id] = proof
+
+    def verify_resolution(self, run_id, base, frozen, factory, retained):
+        binding = frozen["tool_resolution"]
+        entry = factory["roles"]["intake"].get("tool_resolution")
+        if retained:
+            original = self.validations[retained["original_run_id"]]["tool_resolution"]
+            require(
+                entry is None
+                and run_id not in self.provider.resolver_operations
+                and binding == original["binding"],
+                "Retained publication must reuse its own verified intake resolution.",
+            )
+            return original
+
+        require(entry is not None, "The completed run is missing its tool resolution.")
+        manifest = entry["manifest"]
+        operation = manifest["operation_id"]
+        observed = self.worker.status(operation)
+        check_worker(observed, manifest, entry)
+        packages = resolution_observation(
+            observed, entry, frozen["tools"], ["node/bin/node"]
+        )
+        result = observed["result"]["tool_resolution"]
+        require(
+            manifest["profile_id"] == TOOL_RESOLUTION_PROFILE_ID
+            and manifest["run_id"] == run_id
+            and manifest["source_digest"] == base.digest
+            and operation == self.provider.resolver_operations.get(run_id)
+            and observed["state"] == "exited"
+            and self.worker.termination_receipt(operation)["resources_terminated"]
+            is True
+            and frozen["packages"] == packages
+            and binding
+            == {
+                "operation_id": operation,
+                "source_digest": base.digest,
+                "catalog_digest": result["catalog_digest"],
+                "receipt_digest": observed["receipt_digest"],
+                "packages_digest": digest(canonical(packages)),
+            },
+            "The rehearsal must freeze the verified worker resolution for its pre-edit base.",
+        )
+        return {
+            "binding": binding,
+            "worker_boot": entry["execution_identity"]["worker_boot"],
+            "requests": result["requests"],
+            "downloaded_bytes": result["downloaded_bytes"],
+            "package_count": len(packages),
+        }
 
     def until(self, predicate, phase, *, seconds=1200):
         progress_at = monotonic()
@@ -1376,6 +1482,7 @@ class Rehearsal:
                     "tree_sha",
                     "source_sha256",
                     "plan_sha256",
+                    "tool_resolution",
                 )
             ),
             "The published candidate or its verification plan differs from the private fix.",

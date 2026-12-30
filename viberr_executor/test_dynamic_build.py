@@ -10,18 +10,21 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from viberr_runner.automatic import AutomaticEnvironmentError
+from viberr_runner.automatic_setup import resolution_observation
 from viberr_runner.dynamic_build import DynamicBuild
 
 from .artifacts import extract, pack, snapshot
 from .automatic_evidence import inspect_output, report_for
 from .build_cache import BuildCache, cache_key
-from .build_downloads import SETUP_WAIT_REASONS
+from .build_downloads import SETUP_WAIT_REASONS, DownloadExit
 from .build_plan import Package, parse_build_plan
 from .compact_profiles import profiles
 from .compact_worker import CompactHandler, CompactWorkerRuntime
 from .client import Client, ExecutorRejected
 from .contracts import Rejected, canonical, digest
 from .dynamic_build import (
+    BUILD_WAITING_EXPORT_ERROR,
     SETUP_ARGV,
     SETUP_PROFILE_ID,
     VALIDATION_ARGV,
@@ -37,6 +40,7 @@ from .test_build_outputs import (
     malformed_utf8_package,
     package as output_package,
 )
+from .tool_resolution import TOOL_RESOLUTION_PROFILE_ID, tool_resolution_context
 
 
 def package(name, content):
@@ -244,6 +248,106 @@ class DynamicBuildContractTests(unittest.TestCase):
             deadline=self.deadline,
         )
         return operation_id
+
+    def tool_resolution_job(self):
+        client = self.build.client
+        capability = client.capabilities()
+        profile = self.runtime.profiles[TOOL_RESOLUTION_PROFILE_ID]
+        requests = [{"name": "node", "version": "22.14.0"}]
+        context = tool_resolution_context(
+            requests, capability["binding_digest"], junit_tools=["node/bin/node"]
+        )
+        operation_id = str(uuid4())
+        client.upload("source", self.source)
+        client.upload("context", canonical(context))
+        manifest = {
+            "schema_version": 1,
+            "run_id": self.run_id,
+            "operation_id": operation_id,
+            "profile_id": profile.profile_id,
+            "phase": "setup",
+            "profile_digest": profile.digest,
+            "source_digest": digest(self.source),
+            "context_digest": digest(canonical(context)),
+            "network_hosts": list(profile.network_hosts),
+            "limits": profile.data()["limits"],
+            "deadline": self.deadline,
+        }
+        return profile, manifest, context
+
+    def test_tool_resolution_preparation_binds_exact_source_context_and_hosts(self):
+        client = self.build.client
+        capability = client.capabilities()
+        profile, manifest, context = self.tool_resolution_job()
+        operation_id = manifest["operation_id"]
+        self.assertEqual(client.prepare(manifest)["state"], "not-started")
+        binding = self.runtime.connection_binding(operation_id)
+        self.assertEqual(
+            binding["build_setup"],
+            {"profile_id": profile.profile_id, "hosts": ["nodejs.org"]},
+        )
+        self.assertEqual(binding["scope"]["source_digest"], digest(self.source))
+        self.assertEqual(binding["scope"]["context_digest"], digest(canonical(context)))
+        self.assertEqual(binding["provider"], "")
+        self.assertIsNone(binding["credential_id"])
+        with self.assertRaises(ExecutorRejected):
+            client.prepare({**manifest, "source_digest": "c" * 64})
+        stale = canonical({**context, "worker_binding": "c" * 64})
+        client.upload("context", stale)
+        with self.assertRaises(ExecutorRejected):
+            client.prepare(
+                {
+                    **manifest,
+                    "operation_id": str(uuid4()),
+                    "context_digest": digest(stale),
+                }
+            )
+        self.reboot()
+        result = client.start(operation_id)
+        self.assertEqual(result["state"], "exited")
+        self.assertEqual(result["worker_boot"], capability["worker_boot"])
+        self.assertNotEqual(result["worker_boot"], self.runtime.boot)
+        self.assertTrue(result["result"]["canceled"])
+        self.assertFalse(self.runtime.active)
+        with self.assertRaisesRegex(Rejected, "does not belong to this worker boot"):
+            self.runtime.connection_binding(operation_id)
+
+    def test_tool_resolution_receipt_classifies_bounded_workspace_exhaustion(self):
+        profile, manifest, context = self.tool_resolution_job()
+        client = self.build.client
+        operation_id = manifest["operation_id"]
+        prepared = client.prepare(manifest)
+        self.runtime.work = self.root / "work"
+        self.runtime.scratch = self.root / "scratch"
+        extract(self.source, self.runtime.work)
+        self.runtime.scratch.mkdir()
+        with (
+            tempfile.TemporaryFile() as stdout,
+            patch("viberr_executor.slots.subprocess.Popen") as launch,
+            patch("viberr_executor.slots.terminate_children"),
+            patch.object(self.runtime, "reset"),
+        ):
+            launch.return_value = Mock(stdout=stdout)
+            launch.return_value.wait.return_value = int(DownloadExit.WORKSPACE)
+            self.runtime.run(operation_id, profile, environment={})
+
+        observed = client.status(operation_id)
+        result = observed["result"]
+        self.assertEqual(observed["state"], "exited")
+        self.assertEqual(result["export_error"], BUILD_WAITING_EXPORT_ERROR)
+        self.assertNotIn("artifact", result)
+        self.assertNotIn("tool_resolution", result)
+        entry = {
+            "manifest": manifest,
+            "execution_identity": prepared["execution_identity"],
+        }
+        with self.assertRaises(AutomaticEnvironmentError) as waiting:
+            resolution_observation(
+                observed, entry, context["requests"], context["junit_tools"]
+            )
+        self.assertEqual(
+            str(waiting.exception), SETUP_WAIT_REASONS[DownloadExit.WORKSPACE]
+        )
 
     def validation(self, setup_operation_id, *, source=None, plan=None, run_id=None):
         return self.build.prepare_validation(

@@ -1,6 +1,7 @@
 """Fetch only locked package bytes through the worker's scoped HTTPS tunnel."""
 
 from base64 import b64encode
+from contextlib import contextmanager
 from enum import IntEnum
 import errno
 import hashlib
@@ -114,19 +115,19 @@ def _proxy(value: str) -> tuple[str, str]:
     )
 
 
-def _download(package: Package, path: Path, endpoint: tuple[str, str]) -> None:
-    host = package_host(package)
-    url_path = package.url.removeprefix(f"https://{host}")
+@contextmanager
+def publisher_response(
+    endpoint: tuple[str, str], host: str, url_path: str, method: str = "GET"
+):
     proxy, token = endpoint
     authorization = b64encode(f"grant:{token}".encode("ascii")).decode("ascii")
     connection = HTTPSConnection(proxy, 3128, timeout=45)
     connection.set_tunnel(
         host, 443, headers={"Proxy-Authorization": f"Basic {authorization}"}
     )
-    temporary = None
     try:
         connection.request(
-            "GET", url_path, headers={"Host": host, "Accept-Encoding": "identity"}
+            method, url_path, headers={"Host": host, "Accept-Encoding": "identity"}
         )
         with connection.getresponse() as response:
             if response.status != 200:
@@ -140,13 +141,31 @@ def _download(package: Package, path: Path, endpoint: tuple[str, str]) -> None:
                     "Package source returned an unsupported content encoding.",
                     setup_exit=DownloadExit.INTEGRITY,
                 )
-            length = response.getheader("Content-Length")
-            if length is not None and (
-                len(length) > 10
-                or not length.isascii()
-                or not length.isdecimal()
-                or int(length) != package.size
-            ):
+            yield response
+    finally:
+        connection.close()
+
+
+def response_length(response) -> int | None:
+    length = response.getheader("Content-Length")
+    if length is None:
+        return None
+    if len(length) > 10 or not length.isascii() or not length.isdecimal():
+        raise PackageError(
+            "Package source returned an invalid content length.",
+            setup_exit=DownloadExit.INTEGRITY,
+        )
+    return int(length)
+
+
+def _download(package: Package, path: Path, endpoint: tuple[str, str]) -> None:
+    host = package_host(package)
+    url_path = package.url.removeprefix(f"https://{host}")
+    temporary = None
+    try:
+        with publisher_response(endpoint, host, url_path) as response:
+            length = response_length(response)
+            if length is not None and length != package.size:
                 raise PackageError(
                     "Package source returned an unexpected content length.",
                     setup_exit=DownloadExit.INTEGRITY,
@@ -158,7 +177,6 @@ def _download(package: Package, path: Path, endpoint: tuple[str, str]) -> None:
                 transfer(response, package, output)
             temporary.replace(path)
     finally:
-        connection.close()
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 

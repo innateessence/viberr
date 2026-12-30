@@ -11,6 +11,7 @@ VALIDATION_PROFILE_ID = "dynamic-build-validation"
 TASK_ARGV = ("/usr/local/bin/python", "-I", "-m", "viberr_executor.build_task")
 SETUP_ARGV = (*TASK_ARGV, "download")
 VALIDATION_ARGV = (*TASK_ARGV, "validate")
+BUILD_WAITING_EXPORT_ERROR = "The verified build environment is unavailable."
 WAITING_EXITS = {
     20: "A pinned build package was unavailable or failed download verification.",
     21: "The pinned build environment could not be materialized within the slot limits.",

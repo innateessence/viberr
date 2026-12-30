@@ -4,7 +4,7 @@ from copy import deepcopy
 import hashlib
 import json
 
-from .automatic import PROMPT_SCHEMA, is_automatic_profile
+from .automatic import PROMPT_SCHEMA, automatic_prompt_view, is_automatic_profile
 from .factory_contract import (
     PUBLICATION_ACTIONS,
     PUBLICATION_AREAS,
@@ -159,10 +159,19 @@ def prompt(
     automatic = is_automatic_profile(
         context.get("validation_profile", {}).get("profile_id")
     )
+    resolved_tools = (
+        automatic_baseline is not None and "tool_resolution" in automatic_baseline
+    )
     if role == "intake" and automatic and (automatic_baseline is None or append_visual):
+        automatic_schema = {
+            **PROMPT_SCHEMA,
+            "tool_requests": [{"name": "tool ID", "version": "exact release"}],
+        }
+        if append_visual and resolved_tools:
+            automatic_schema = {"native_check": PROMPT_SCHEMA["checks"][0]}
         expected = {
             **expected,
-            "automatic_checks": PROMPT_SCHEMA,
+            "automatic_checks": automatic_schema,
             "questions_about": "automatic_checks (only for ambiguous project checks)",
         }
     if role == "intake" and documentation_urls:
@@ -266,35 +275,52 @@ def prompt(
         data["documentation"] = references
         text.append(DOCUMENTATION_INSTRUCTIONS)
     if automatic_baseline is not None:
-        data["automatic_checks"] = automatic_baseline
+        data["automatic_checks"] = automatic_prompt_view(
+            automatic_baseline, include_tool_layout=role == "build"
+        )
+    if role == "specification" and "intake" in (payload or {}):
+        intake = payload["intake"]
+        baseline = intake["document"]["payload"].get("automatic_checks")
+        if baseline is not None and "tool_resolution" in baseline:
+            data["previous_artifacts"] = deepcopy(payload)
+            data["previous_artifacts"]["intake"]["document"]["payload"][
+                "automatic_checks"
+            ] = automatic_prompt_view(baseline, include_tool_layout=True)
     if automatic and role == "intake":
         if automatic_baseline is not None:
             if retained_replay:
                 text.append(
-                    "Preserve the original verified Automatic checks exactly as supplied. Record the scope and "
+                    "Omit automatic_checks so the runner can preserve the original verified checks. Record the scope and "
                     "criteria independently against the retained candidate."
                 )
             elif append_visual:
+                addition = (
+                    "supply automatic_checks with only the native_check field. The worker will preserve the verified baseline."
+                    if resolved_tools
+                    else "supply the full automatic_checks with one appended native-x11 check. "
+                    "Append the render entrypoint input with an empty hash and dependency false if it is absent from the baseline."
+                )
                 text.append(
                     "Keep every verified baseline check and input. If the requested native screen needs "
-                    "visual verification and the baseline has no native-x11 check, supply the full automatic_checks "
-                    "with one appended native-x11 check. "
+                    "visual verification and the baseline has no native-x11 check, "
+                    + addition
+                    + " "
                     'Use argv ["python", "-I", "${SOURCE}/path/to/render.py"] with one scratch PNG output. '
-                    "Append the render entrypoint input with an empty hash and dependency false if it is "
-                    "absent from the baseline. Otherwise reuse the baseline unchanged."
+                    "Omit automatic_checks to reuse the baseline unchanged."
                 )
             elif pull_request_feedback is None:
                 text.append(
-                    "A project check baseline already matches this source and worker policy. Keep it unchanged. "
+                    "A project check baseline already matches this source and worker policy. Omit automatic_checks. "
                     "Record the issue-specific scope and criteria in the intake fields."
                 )
             else:
                 text.append(
-                    "Preserve the original accepted Automatic checks as supplied. Record scope and criteria "
+                    "Omit automatic_checks so the runner can preserve the original verified checks. Record scope and criteria "
                     "for the pull request feedback in the intake fields."
                 )
         else:
             from viberr_executor.build_plan import PACKAGE_ORIGINS
+            from viberr_executor.tool_resolution import tool_resolution_catalog
 
             text.append(
                 "Independently inspect the exact source snapshot's repository instructions, CI, manifests, "
@@ -308,11 +334,14 @@ def prompt(
                 "If the project checks cannot be determined, use verdict needs_info, set questions_about "
                 "to automatic_checks and ask a concrete question in questions. Omit questions_about "
                 "for missing task information, and omit automatic_checks unless the verdict is accept. "
-                "Use optional tools entries with name and version strings. Each package pin needs name, "
-                "version, url, sha256, size, format, target and strip_components. Use approved public "
-                "artifact paths and verifiable source or publisher metadata. Never guess URLs, versions, "
-                "sizes or digests. Surface any missing verified pins in your rationale. Freeze verified "
-                "tool pins in packages. A source path ending in .lock.json "
+                "For supported tools, set packages to [] and supply tool_requests using exact tool names and "
+                "releases from supported_tool_resolution. The worker obtains the verified package metadata "
+                "and prepares the tools before implementation. Select a compatible release for the documented "
+                "stack. Use early project files and planned check commands to choose the tool paths and "
+                "releases. If the resolver cannot provide a tool, use exact package pins already verified "
+                "from the inspected source or report the required unavailable tool. Each existing package pin "
+                "needs name, version, url, sha256, size, format, target and strip_components. Omit tool_requests "
+                "with an existing pinned closure. Never guess package URLs, sizes or digests. A source path ending in .lock.json "
                 "can hold a generic exact artifact lock with schema_version 1 and artifacts containing "
                 "the complete set of package pins that the offline build consumes. Keep other dependency "
                 "inputs separately resolved. For an npm v3 lock of exact direct registry dependencies, "
@@ -342,6 +371,7 @@ def prompt(
                 "offline validation. Tool setup must use pins and cannot invoke repository scripts."
             )
             data["approved_package_origins"] = PACKAGE_ORIGINS
+            data["supported_tool_resolution"] = tool_resolution_catalog()
     elif automatic and role == "build" and not retained_replay:
         text.append(
             "Keep every frozen Automatic command and its evidence contract. Add any anticipated inputs, "

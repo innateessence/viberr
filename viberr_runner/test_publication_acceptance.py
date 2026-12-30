@@ -352,6 +352,7 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
         from viberr_executor.build_plan import PACKAGE_HOSTS
         from viberr_executor.compact_profiles import profiles
         from viberr_executor.contracts import Profile
+        from viberr_executor.tool_resolution import TOOL_RESOLUTION_HOSTS
         from viberr_executor.validation_profile import STDLIB_PROFILE_ID
         from viberr_executor.worker_resources import worker_limits
         from viberr_runner.compact_connections import HOSTS
@@ -405,8 +406,22 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
             limits,
             network_hosts=PACKAGE_HOSTS,
         )
+        tool_setup = Profile(
+            "dynamic-tool-resolution",
+            1,
+            image,
+            "setup",
+            (
+                "/usr/local/bin/python",
+                "-I",
+                "-m",
+                "viberr_executor.tool_resolution_task",
+            ),
+            limits,
+            network_hosts=TOOL_RESOLUTION_HOSTS,
+        )
         setups = [value for value in installed if value.phase == "setup"]
-        self.assertCountEqual(setups, [python_setup, build_setup])
+        self.assertCountEqual(setups, [python_setup, build_setup, tool_setup])
         self.assertTrue(
             all(
                 not value.backend_secret_env and not value.database_image
@@ -415,10 +430,12 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
         )
         python_hosts = {"pypi.org", "files.pythonhosted.org"}
         build_hosts = set(PACKAGE_HOSTS)
-        package_hosts = python_hosts | build_hosts
+        tool_hosts = set(TOOL_RESOLUTION_HOSTS)
+        package_hosts = python_hosts | build_hosts | tool_hosts
         setup_hosts = {
             python_setup.profile_id: python_hosts,
             build_setup.profile_id: build_hosts,
+            tool_setup.profile_id: tool_hosts,
         }
         for profile in installed:
             with self.subTest(profile=profile.profile_id):

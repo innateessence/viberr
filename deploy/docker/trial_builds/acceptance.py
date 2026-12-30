@@ -12,17 +12,13 @@ import sys
 from time import sleep
 from uuid import uuid4
 
-from viberr_executor.artifacts import pack
+from viberr_executor.artifacts import pack, unpack
 from viberr_executor.build_plan import BuildPlanError
-from viberr_executor.client import Client, ExecutorRejected
+from viberr_executor.client import Client, ExecutorRejected, ExecutorUnavailable
 from viberr_executor.contracts import canonical, digest
 from viberr_executor.control_token import read_control_token
 from viberr_runner.dynamic_build import DynamicBuild
 
-MAVEN = {
-    "central": "https://repo.maven.apache.org/maven2/",
-    "google": "https://dl.google.com/dl/android/maven2/",
-}
 ANDROID_CONFIG = (
     "android/settings.gradle",
     "android/build.gradle",
@@ -33,7 +29,6 @@ NPM_LOCKS = ("watch/package.json", "watch/package-lock.json")
 ANDROID_LOCKS = (*ANDROID_CONFIG, MAVEN_LOCK, *NPM_LOCKS)
 KOTLIN_SUITE = "android/src/test/kotlin/viberr/trial/frame/FrameBudgetTest.kt"
 WATCH_SUITE = "watch/watch.test.mjs"
-PACKAGE_MANIFEST = "automatic-packages.json"
 GO_LOCKS = ("service/go.mod", "service/go.sum")
 
 
@@ -56,27 +51,6 @@ def tool_packages(fixtures, *groups):
         group, *fields = line.split()
         if group in groups:
             packages.append(package(*fields))
-    return packages
-
-
-def maven_packages(fixtures):
-    packages = []
-    for line in (fixtures / "maven.lock").read_text().splitlines():
-        origin, relative, size, checksum = line.split()
-        group, artifact, version, _ = relative.rsplit("/", 3)
-        name = group.replace("/", ".") + ":" + artifact
-        packages.append(
-            package(
-                name,
-                version,
-                MAVEN[origin] + relative,
-                checksum,
-                size,
-                "file",
-                "maven/" + relative,
-                0,
-            )
-        )
     return packages
 
 
@@ -348,7 +322,7 @@ def node_check(directory, filename, report):
     }
 
 
-def android_checks():
+def android_checks(gradle_version):
     return [
         {
             "cwd": ".",
@@ -370,7 +344,7 @@ def android_checks():
                 "-XX:MaxMetaspaceSize=384m",
                 "-Duser.home=${SCRATCH}",
                 "-cp",
-                "${TOOLS}/gradle/lib/gradle-launcher-7.0.2.jar",
+                "${TOOLS}/gradle/lib/gradle-launcher-" + gradle_version + ".jar",
                 "org.gradle.launcher.GradleMain",
                 "--offline",
                 "--no-daemon",
@@ -392,6 +366,61 @@ def android_checks():
             "evidence": list(AUTOMATIC_EVIDENCE[3:]),
         },
     ]
+
+
+def controlled_intake_reply(source, catalog):
+    files = unpack(source)
+    plan = " ".join(files.get("PLAN.md", (0, b""))[1].decode().casefold().split())
+    requirements = (
+        "android app",
+        "kotlin unit tests",
+        "android lint",
+        "signed debug apk",
+        "watch companion",
+        "node's built-in test runner",
+    )
+    names = ("android", "corretto", "node")
+    tools = {tool["name"]: tool for tool in catalog}
+    gradle = re.search(
+        r"\b(?:Gradle |gradle-launcher-)([0-9]+(?:\.[0-9]+)+)\b",
+        tools.get("android", {}).get("description", ""),
+    )
+    if (
+        files.keys() != {"PLAN.md"}
+        or not all(requirement in plan for requirement in requirements)
+        or not all(tools.get(name, {}).get("version") for name in names)
+        or not gradle
+    ):
+        return {
+            "verdict": "needs_info",
+            "rationale": "The plan or advertised tools cannot establish both verification suites.",
+            "questions_about": "automatic_checks",
+            "questions": [
+                "Which Android and Node checks can be run with an available toolchain?"
+            ],
+        }
+    return {
+        "verdict": "accept",
+        "automatic_checks": {
+            "schema_version": 1,
+            "inputs": [
+                {"path": path, "sha256": "", "dependency": False}
+                for path in (
+                    "PLAN.md",
+                    "check.sh",
+                    "boundary.py",
+                    *ANDROID_CONFIG,
+                    KOTLIN_SUITE,
+                    WATCH_SUITE,
+                )
+            ],
+            "packages": [],
+            "tool_requests": [
+                {"name": name, "version": tools[name]["version"]} for name in names
+            ],
+            "checks": android_checks(gradle[1]),
+        },
+    }
 
 
 def candidate_source(checkout, files, *, base=None):
@@ -699,15 +728,85 @@ def verify_automatic_case(client, runner, frozen, case, session, artifact):
         "purpose": purpose,
         "setup_operation_id": setup["operation_id"],
         "setup_receipt_sha256": setup["receipt_digest"],
+        "setup_downloaded_bytes": setup["result"]["dynamic_build"]["downloaded_bytes"],
         "validation_operation_id": validation["operation_id"],
         "validation_receipt_sha256": validation["receipt_digest"],
         "worker_log_signal": signal,
     }
 
 
-def run_first_automatic_build(client, profile, policy, base, proposal, build_cases):
+def verify_cold_resolution(client, native, frozen, proposal):
+    entry = native["factory"]["roles"]["intake"]["tool_resolution"]
+    manifest = entry["manifest"]
+    operation_id = manifest["operation_id"]
+    observed = client.status(operation_id)
+    result = observed["result"]["tool_resolution"]
+    packages = result["packages"]
+    binding = frozen["tool_resolution"]
+    sizes = {package["sha256"]: package["size"] for package in packages}
+    require(
+        not proposal["packages"]
+        and proposal["tool_requests"] == result["requests"] == frozen["tools"]
+        and packages == frozen["packages"]
+        and result["downloaded_bytes"] == sum(sizes.values()) > 0
+        and observed["state"] == "exited"
+        and client.termination_receipt(operation_id)["resources_terminated"]
+        and binding["operation_id"] == operation_id
+        and binding["receipt_digest"] == observed["receipt_digest"]
+        and binding["source_digest"] == manifest["source_digest"]
+        and binding["catalog_digest"] == result["catalog_digest"]
+        and binding["packages_digest"] == digest(canonical(packages)),
+        "Accepted intake did not freeze the exact verified cold worker resolution.",
+    )
+    print(
+        f"Resolved {len(packages)} packages and verified {result['downloaded_bytes']} downloaded bytes",
+        file=sys.stderr,
+        flush=True,
+    )
+    return {
+        "operation_id": operation_id,
+        "worker_boot": entry["execution_identity"]["worker_boot"],
+        "source_sha256": manifest["source_digest"],
+        "receipt_sha256": observed["receipt_digest"],
+        "catalog_sha256": result["catalog_digest"],
+        "packages_sha256": binding["packages_digest"],
+        "downloaded_bytes": result["downloaded_bytes"],
+        "package_count": len(packages),
+        "requests": result["requests"],
+    }
+
+
+def resolver_diagnostics(client, native):
+    setup = (
+        native.get("factory", {})
+        .get("roles", {})
+        .get("intake", {})
+        .get("tool_resolution", {})
+    )
+    operation = setup.get("manifest", {}).get("operation_id")
+    if operation is None:
+        return
+    try:
+        log = client.logs(operation, limit=8192).decode("ascii", errors="replace")
+    except ExecutorUnavailable:
+        return
+    allowed = re.compile(
+        r"Verified package [0-9]+ of [0-9]+\."
+        r"|[a-zA-Z0-9.:_+-]{1,128} [a-zA-Z0-9.:_+~-]{1,128}: [a-zA-Z0-9 .(),-]{1,180}\."
+    )
+    for line in [line for line in log.splitlines() if allowed.fullmatch(line)][-3:]:
+        print(f"Resolver {line}", file=sys.stderr, flush=True)
+
+
+def run_first_automatic_build(client, profile, policy, base, build_cases):
     from viberr_executor.artifacts import result_manifest
-    from viberr_runner.automatic import AutomaticChecksError, resolve_automatic_checks
+    from viberr_executor.tool_resolution import TOOL_RESOLUTION_PROFILE_ID
+    from viberr_runner.automatic import (
+        AutomaticChecksError,
+        baseline_digest,
+        resolve_automatic_checks,
+    )
+    from viberr_runner.native_automatic import IDENTITY_KEYS
     from viberr_runner.native_validation import CandidateSource, ValidationRunner
     from viberr_runner.test_factory_spec_sessions import (
         FROZEN_CRITERION,
@@ -716,10 +815,96 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
     )
     from viberr_runner.workspaces import git
 
+    worker = client.capabilities()
+    worker_identity = {key: worker[key] for key in IDENTITY_KEYS}
+    resolution_profile = next(
+        item
+        for item in worker["profiles"]
+        if item["profile_id"] == TOOL_RESOLUTION_PROFILE_ID
+    )
+
     class ControlledRoles(RoleExecutor):
+        def identity(self):
+            return worker_identity
+
+        def capabilities(self):
+            simulated = super().capabilities()
+            actual = client.capabilities()
+            require(
+                all(actual[key] == value for key, value in worker_identity.items()),
+                "The qualified worker boot changed during the rehearsal.",
+            )
+            simulated.update(
+                {
+                    key: actual[key]
+                    for key in (
+                        *IDENTITY_KEYS,
+                        "image_digest",
+                        "qualified",
+                        "accepting_work",
+                        "active_operation_id",
+                        "fenced",
+                    )
+                }
+            )
+            simulated["profiles"].append(resolution_profile)
+            return simulated
+
+        def prepare(self, manifest):
+            if manifest["profile_id"] != TOOL_RESOLUTION_PROFILE_ID:
+                return super().prepare(manifest)
+            require(
+                fixture.started_profiles() == ["factory-intake"]
+                and not fixture.task_branch(),
+                "The resolver was dispatched after the builder could edit the base.",
+            )
+            require(
+                self.artifacts[manifest["source_digest"]] == baseline_source.archive,
+                "The resolver did not receive the PLAN.md-only base.",
+            )
+            for kind in ("source", "context"):
+                checksum = manifest[f"{kind}_digest"]
+                require(
+                    client.upload(kind, self.artifacts[checksum])["sha256"] == checksum,
+                    "The worker received different resolver inputs.",
+                )
+            return client.prepare(manifest)
+
         def start(self, operation):
-            observed = super().start(operation)
+            if operation not in self.manifests:
+                return client.start(operation)
             manifest = self.manifests[operation]
+            if (
+                manifest["profile_id"] == "factory-intake"
+                and self.states[operation]["state"] == "not-started"
+            ):
+                source = self.artifacts[manifest["source_digest"]]
+                context = json.loads(self.artifacts[manifest["context_digest"]])
+                data = json.loads(
+                    context["prompt"].rsplit("\n\nQuoted task data: ", 1)[1]
+                )
+                catalog = data.get("supported_tool_resolution", [])
+                self.results["intake"].update(controlled_intake_reply(source, catalog))
+                changed_plan = unpack(source)["PLAN.md"][1].replace(
+                    b"Node's built-in", b"an unspecified"
+                )
+                refused = (
+                    controlled_intake_reply(
+                        pack({"PLAN.md": (0o644, changed_plan)}), catalog
+                    ),
+                    controlled_intake_reply(
+                        source, [tool for tool in catalog if tool["name"] != "node"]
+                    ),
+                )
+                require(
+                    all(
+                        reply["verdict"] == "needs_info"
+                        and "automatic_checks" not in reply
+                        for reply in refused
+                    ),
+                    "Controlled intake supplied a proposal without the needed plan or catalog information.",
+                )
+            observed = super().start(operation)
             if manifest["profile_id"] == self.agent.profile_id:
                 source = self.artifacts[manifest["source_digest"]]
                 require(
@@ -763,7 +948,8 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
         fixture.setUp()
         fixture.profile = replace_fields(fixture.profile, image=profile.image)
         fixture.executor = ControlledRoles(fixture.profile)
-        fixture.executor.instance = client.capabilities()["instance_id"]
+        fixture.executor.instance = worker_identity["instance_id"]
+        fixture.executor.boot = worker_identity["worker_boot"]
         fixture.executor.no_change = True
 
         checkout = fixture.workspace.checkout
@@ -806,18 +992,44 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
                     "description": "Build and check the Android app and watch companion.",
                 },
             ],
-            automatic_checks=proposal,
         )
-        fixture.advance(lambda: fixture.state["native"]["phase"] == "agent")
-        frozen = fixture.queue.factory_artifacts[0]["document"]["payload"][
-            "automatic_checks"
-        ]
+        title = "Bootstrap the frame budget project"
+        instructions = base["PLAN.md"][1].decode()
+        fixture.state["run"]["item"].update(title=title, instructions=instructions)
+        fixture.queue.source.update(title=title, instructions=instructions)
+        engine = fixture.engine()
+        expires = deadline()
+        print("Starting cold Automatic tool resolution", file=sys.stderr, flush=True)
+        while fixture.state.get("native", {}).get("phase") != "agent":
+            if fixture.queue.finishes:
+                outcome = fixture.queue.finishes[-1]
+                resolver_diagnostics(client, fixture.state["native"])
+                raise RuntimeError(
+                    f"Intake ended with {outcome['outcome']}. {outcome['error_summary']}"
+                )
+            if datetime.now(timezone.utc) >= expires:
+                engine.stop_resources()
+                raise TimeoutError(
+                    "The read-only intake did not finish resolving tools."
+                )
+            if engine.step(fixture.state) == "running":
+                sleep(0.35)
+
+        intake = fixture.queue.factory_artifacts[0]["document"]
+        frozen = intake["payload"]["automatic_checks"]
+        proposal = fixture.executor.results["intake"]["automatic_checks"]
         require(
             fixture.started_profiles() == ["factory-intake"]
             and not fixture.task_branch()
+            and intake["execution"]["model"] == "gpt-6.1-sol"
+            and intake["source_digest"] == baseline_source.digest
+            and frozen["checks"] == proposal["checks"]
             and frozen["inputs"][0]["sha256"] == digest(base["PLAN.md"][1])
             and all(not entry["sha256"] for entry in frozen["inputs"][1:]),
             "The read-only intake did not freeze PLAN.md before builder dispatch.",
+        )
+        resolution = verify_cold_resolution(
+            client, fixture.state["native"], frozen, proposal
         )
         try:
             resolve_automatic_checks(frozen, baseline_source)
@@ -835,7 +1047,6 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
         (label, files, *expected), *failures = build_cases
         builder_output = pack(files)
         runner = ObservedValidation(client)
-        engine = fixture.engine()
         engine.validator = runner
         expires = deadline()
         print(
@@ -845,10 +1056,11 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
         )
         native = fixture.state["native"]
         while native["phase"] != "delivery":
-            require(
-                not fixture.queue.finishes,
-                f"The first build stopped before delivery: {fixture.queue.finishes}",
-            )
+            if fixture.queue.finishes:
+                outcome = fixture.queue.finishes[-1]
+                raise RuntimeError(
+                    f"Build ended with {outcome['outcome']}. {outcome['error_summary']}"
+                )
             if datetime.now(timezone.utc) >= expires:
                 engine.stop_resources()
                 raise TimeoutError(
@@ -868,6 +1080,7 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
         require(
             fixture.started_profiles()
             == ["factory-intake", fixture.executor.agent.profile_id]
+            and native["context"]["document"]["account"]["model"] == "gpt-6.1-sol"
             and frozen["inputs"][0]["sha256"] in native["agent"]["request"]["prompt"],
             "The builder did not receive the saved intake baseline.",
         )
@@ -879,9 +1092,18 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
             if entry["kind"] == "native_validation"
         ]
         builder_session = runner.sessions["builder"]
+        independent_session = independent["session"]
         require(
             [entry["purpose"] for entry in receipts] == ["builder", "independent"]
             and builder["attempt_id"] == builder_session["attempt_id"]
+            and builder_session["automatic_plan"]["packages"] == frozen["packages"]
+            and independent_session["automatic_plan"]["packages"] == frozen["packages"]
+            and builder_session["automatic"]["baseline_digest"]
+            == independent_session["automatic"]["baseline_digest"]
+            == baseline_digest(frozen)
+            and builder_session["automatic"]["execution_identity"]["worker_boot"]
+            == independent_session["automatic"]["execution_identity"]["worker_boot"]
+            == resolution["worker_boot"]
             and not builder.get("evidence")
             and independent.get("evidence")
             and not fixture.queue.publication_stages,
@@ -892,7 +1114,7 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
             client, runner, frozen, case, builder_session, receipts[0]
         )
         first = verify_automatic_case(
-            client, runner, frozen, case, independent["session"], receipts[1]
+            client, runner, frozen, case, independent_session, receipts[1]
         )
         require(
             feedback["report"]["plan_digest"] == first["report"]["plan_digest"]
@@ -908,6 +1130,7 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
             "Builder and independent checks did not exercise fresh operations with the same plan.",
         )
         first["builder_checks"] = feedback
+        first["source_paths"] = sorted(files)
         candidates = [
             (
                 label,
@@ -921,7 +1144,7 @@ def run_first_automatic_build(client, profile, policy, base, proposal, build_cas
             {**files, "hold-validation": (0o644, b"1\n")},
             base=baseline_source.commit_sha,
         )
-        return baseline_source, frozen, first, candidates, cancel_source
+        return baseline_source, frozen, resolution, first, candidates, cancel_source
     finally:
         fixture.doCleanups()
 
@@ -1104,78 +1327,56 @@ def run_go_automatic(client, fixtures, profile, policy):
     return [run_automatic_case(client, profile, policy, frozen, case) for case in cases]
 
 
-def run_automatic(client, fixtures, android, packages, capabilities):
-    from viberr_executor.automatic_evidence import validate_report
-    from viberr_executor.contracts import Rejected
+def automatic_validation(capabilities):
+    from viberr_executor.dynamic_build import SETUP_PROFILE_ID
+    from viberr_executor.tool_resolution import TOOL_RESOLUTION_PROFILE_ID
     from viberr_executor.validation_profile import (
         AUTOMATIC_DEPENDENCY_DIGEST,
         AUTOMATIC_PROFILE_ID,
         ValidationProfile,
     )
-    from viberr_runner.automatic import baseline_digest
     from viberr_runner.policy import ExecutionPolicy
 
-    base = {"PLAN.md": (0o644, (fixtures / "automatic" / "PLAN.md").read_bytes())}
-    toolchain = [
-        entry
-        for entry in packages
-        if entry["format"] != "file" or entry["name"] == "r8"
-    ]
-    proposal = {
-        "schema_version": 1,
-        "inputs": [
-            {
-                "path": path,
-                "sha256": "",
-                "dependency": path in (MAVEN_LOCK, *NPM_LOCKS),
-            }
-            for path in (
-                "PLAN.md",
-                "check.sh",
-                "boundary.py",
-                *ANDROID_LOCKS,
-                KOTLIN_SUITE,
-                WATCH_SUITE,
-                PACKAGE_MANIFEST,
-            )
-        ],
-        "packages": toolchain,
-        "tools": [
-            {"name": entry["name"], "version": entry["version"]} for entry in toolchain
-        ],
-        "checks": android_checks(),
-        "package_manifest": PACKAGE_MANIFEST,
-    }
-    package_manifest = {
-        "schema_version": 1,
-        "inputs": [
-            {"path": path, "sha256": digest(android[path][1])} for path in NPM_LOCKS
-        ],
-        "packages": [entry for entry in packages if entry["name"] == "is-number"],
-    }
-    files = {**base, **android, PACKAGE_MANIFEST: (0o644, canonical(package_manifest))}
     profile = ValidationProfile(
         capabilities["image_digest"],
         "",
         AUTOMATIC_DEPENDENCY_DIGEST,
         AUTOMATIC_PROFILE_ID,
     )
-    setup_profile = next(
-        item
-        for item in capabilities["profiles"]
-        if item["profile_id"] == "dynamic-build-setup"
-    )
-    limits = setup_profile["limits"]
+    profiles = {entry["profile_id"]: entry for entry in capabilities["profiles"]}
+    setup = profiles[SETUP_PROFILE_ID]
+    resolution = profiles[TOOL_RESOLUTION_PROFILE_ID]
+    limits = setup["limits"]
     policy = ExecutionPolicy(
         validation_profile=AUTOMATIC_PROFILE_ID,
-        network_hosts=tuple(setup_profile["network_hosts"]),
+        network_hosts=tuple(
+            sorted(set(setup["network_hosts"]) | set(resolution["network_hosts"]))
+        ),
         cpu_limit=limits["cpu"],
         memory_mb=limits["memory_mb"],
         pids_limit=limits["pids"],
         workspace_mb=limits["workspace_mb"],
     )
-    baseline_source, frozen, first, failures, cancel_source = run_first_automatic_build(
-        client, profile, policy, base, proposal, automatic_cases(files)
+    return profile, policy
+
+
+def run_automatic(client, fixtures, profile, policy):
+    from viberr_executor.automatic_evidence import validate_report
+    from viberr_executor.contracts import Rejected
+    from viberr_runner.automatic import baseline_digest
+
+    base = {"PLAN.md": (0o644, (fixtures / "automatic" / "PLAN.md").read_bytes())}
+    files = {
+        **{
+            path: value
+            for path, value in source_files(fixtures / "android-watch").items()
+            if path not in NPM_LOCKS
+        },
+        **source_files(fixtures / "automatic"),
+        "boundary.py": (0o644, (fixtures / "boundary.py").read_bytes()),
+    }
+    baseline_source, frozen, resolution, first, failures, cancel_source = (
+        run_first_automatic_build(client, profile, policy, base, automatic_cases(files))
     )
     cases = [first] + [
         run_automatic_case(client, profile, policy, frozen, case) for case in failures
@@ -1203,15 +1404,22 @@ def run_automatic(client, fixtures, android, packages, capabilities):
         "base_tree_sha": baseline_source.tree_sha,
         "baseline_sha256": baseline_digest(frozen),
         "base_blocker": "Required build input is missing: check.sh",
+        "provider_replies": {"mode": "controlled", "model": "gpt-6.1-sol"},
+        "intake_refusals": [
+            "missing-watch-requirement",
+            "missing-advertised-node-release",
+        ],
+        "tool_resolution": resolution,
         "cases": cases,
         "cancellation": cancel_automatic(
             client, profile, policy, frozen, cancel_source
         ),
-        "go": run_go_automatic(client, fixtures, profile, policy),
     }
 
 
 def main(fixtures):
+    from viberr_executor.tool_resolution import maven_package_pins
+
     require(
         os.environ.get("VIBERR_DISPOSABLE_ACCEPTANCE") == "1",
         "Select the disposable trial-builds checks.",
@@ -1234,7 +1442,7 @@ def main(fixtures):
     )
 
     boundary = {"boundary.py": (0o644, (fixtures / "boundary.py").read_bytes())}
-    maven = maven_packages(fixtures)
+    maven = maven_package_pins()
     android = {
         **source_files(fixtures / "android-watch"),
         **boundary,
@@ -1250,6 +1458,8 @@ def main(fixtures):
         "interrupted-download",
         interrupt=True,
     )
+    profile, policy = automatic_validation(capabilities)
+    automatic = run_automatic(client, fixtures, profile, policy)
     android_plan = plan(android, ANDROID_LOCKS, android_packages, ".")
     android_checks = (
         "Kotlin unit tests passed: 2",
@@ -1257,15 +1467,15 @@ def main(fixtures):
         "Debug APK verified:",
         "# pass 2",
     )
-    cold = run_build(client, "android-cold", android, android_plan, 0, android_checks)
-    warm = run_build(client, "android-warm", android, android_plan, 0, android_checks)
+    first = run_build(
+        client, "android-supplied-first", android, android_plan, 0, android_checks
+    )
+    warm = run_build(
+        client, "android-supplied-warm", android, android_plan, 0, android_checks
+    )
     require(
-        cold["downloaded_bytes"]
-        == sum(
-            item["size"]
-            for item in {item["sha256"]: item for item in android_packages}.values()
-        ),
-        "Cold Android setup did not download every package.",
+        first["downloaded_bytes"] == npm["size"],
+        "Supplied Android setup must reuse the verified toolchain and download the canceled npm input.",
     )
     require(
         warm["downloaded_bytes"] == 0, "Warm Android setup downloaded packages again."
@@ -1353,7 +1563,7 @@ def main(fixtures):
     else:
         raise RuntimeError("An unapproved download origin was accepted.")
 
-    automatic = run_automatic(client, fixtures, android, android_packages, capabilities)
+    automatic["go"] = run_go_automatic(client, fixtures, profile, policy)
     print(
         json.dumps(
             {
@@ -1364,7 +1574,7 @@ def main(fixtures):
                 "automatic": automatic,
                 "cases": [
                     interrupted,
-                    cold,
+                    first,
                     warm,
                     lint,
                     old,

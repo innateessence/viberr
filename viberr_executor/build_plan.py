@@ -389,23 +389,8 @@ def _check(value: Any, version: int) -> Check:
     return Check(command.cwd, command.argv, evidence)
 
 
-def parse_build_plan(data: Any) -> BuildPlan:
-    data = _fields(data, {"schema_version", "locks", "packages", "checks"})
-    version = data["schema_version"]
-    if type(version) is not int or version not in (1, 2):
-        raise BuildPlanError("Unsupported build plan version.")
-    locks = []
-    seen_locks = set()
-    for value in _items(data["locks"], 1, 128):
-        lock = _fields(value, set(Lock.__dataclass_fields__))
-        path = relative_path(lock["path"])
-        if path in seen_locks:
-            raise BuildPlanError("Duplicate build lock path.")
-        seen_locks.add(path)
-        locks.append(Lock(path, _sha256(lock["sha256"])))
-    packages = tuple(
-        _package(value, version) for value in _items(data["packages"], 0, 512)
-    )
+def parse_packages(values: Any, version: int = 2) -> tuple[Package, ...]:
+    packages = tuple(_package(value, version) for value in _items(values, 0, 512))
     sizes: dict[str, int] = {}
     seen_packages = set()
     for package in packages:
@@ -420,6 +405,24 @@ def parse_build_plan(data: Any) -> BuildPlan:
         seen_packages.add(key)
     if sum(sizes.values()) > MAX_DOWNLOAD_BYTES:
         raise BuildPlanError("Plan exceeds the total package download limit.")
+    return packages
+
+
+def parse_build_plan(data: Any) -> BuildPlan:
+    data = _fields(data, {"schema_version", "locks", "packages", "checks"})
+    version = data["schema_version"]
+    if type(version) is not int or version not in (1, 2):
+        raise BuildPlanError("Unsupported build plan version.")
+    locks = []
+    seen_locks = set()
+    for value in _items(data["locks"], 1, 128):
+        lock = _fields(value, set(Lock.__dataclass_fields__))
+        path = relative_path(lock["path"])
+        if path in seen_locks:
+            raise BuildPlanError("Duplicate build lock path.")
+        seen_locks.add(path)
+        locks.append(Lock(path, _sha256(lock["sha256"])))
+    packages = parse_packages(data["packages"], version)
     checks = tuple(_check(value, version) for value in _items(data["checks"], 1, 32))
     if version == 2:
         evidence = [entry for check in checks for entry in check.evidence]

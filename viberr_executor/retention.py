@@ -68,4 +68,9 @@ def compact_result(record: dict) -> None:
     dynamic_build = result.get("dynamic_build", {})
     if "plan_digest" in dynamic_build:
         summary["dynamic_build"] = {"plan_digest": dynamic_build["plan_digest"]}
+    tool_resolution = result.get("tool_resolution", {})
+    if "catalog_digest" in tool_resolution:
+        summary["tool_resolution"] = {
+            "catalog_digest": tool_resolution["catalog_digest"]
+        }
     record["result"] = summary

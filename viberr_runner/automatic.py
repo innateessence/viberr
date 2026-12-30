@@ -11,6 +11,7 @@ from .native_workspace import atomic_bytes
 from .workspaces import private_directory
 
 MAX_PROPOSAL = 16 * 1024
+MAX_FROZEN_PROPOSAL = 224 * 1024
 MAX_MANIFEST = 256 * 1024
 MAX_INPUTS = 128
 TERMINAL_OUTCOMES = {"needs_input", "waiting"}
@@ -83,6 +84,13 @@ class AutomaticChecksError(ValueError):
         super().__init__(message)
 
 
+class AutomaticEnvironmentError(AutomaticChecksError):
+    environment_blocker = True
+
+    def __init__(self, message):
+        super().__init__(message, outcome="waiting")
+
+
 class MissingAutomaticVerificationInputs(AutomaticChecksError):
     def __init__(self, paths):
         self.paths = sorted(paths)
@@ -131,13 +139,60 @@ def check_plan(plan, *, resolved=False):
         raise AutomaticChecksError(str(exc), outcome) from None
 
 
+def proposed_tool_requests(proposal):
+    """Keep unresolved selections out of the accepted Automatic plan schema."""
+    if not isinstance(proposal, dict) or "tool_requests" not in proposal:
+        return []
+    requests = proposal["tool_requests"]
+    if not isinstance(requests, list) or not requests:
+        raise AutomaticChecksError("Select exact build tool releases.")
+    if any(
+        not isinstance(request, dict)
+        or set(request) != {"name", "version"}
+        or not isinstance(request["name"], str)
+        or not re.fullmatch(r"[a-z0-9-]{1,32}", request["name"])
+        or not isinstance(request["version"], str)
+        or not re.fullmatch(r"[0-9][0-9.]{0,31}", request["version"])
+        for request in requests
+    ) or len({request["name"] for request in requests}) != len(requests):
+        raise AutomaticChecksError("Select one exact release for each requested tool.")
+    if len(requests) > 24:
+        raise AutomaticEnvironmentError(
+            "Automatic intake can prepare at most 24 distinct tool releases."
+        )
+    draft = {key: value for key, value in proposal.items() if key != "tool_requests"}
+    if draft.get("packages") or "tools" in draft:
+        raise AutomaticChecksError(
+            "Use either resolver tool requests or previously verified tool pins."
+        )
+    validate_automatic_checks(draft)
+    return requests
+
+
+def with_resolved_tools(proposal, packages, receipt):
+    requests = proposed_tool_requests(proposal)
+    if not requests:
+        raise AutomaticChecksError("Verified tools require the original tool requests.")
+    if not isinstance(packages, list) or not packages:
+        raise AutomaticChecksError(
+            "The worker did not resolve the requested tools.", "waiting"
+        )
+    resolved = {key: value for key, value in proposal.items() if key != "tool_requests"}
+    resolved.update(packages=packages, tools=requests, tool_resolution=receipt)
+    validate_automatic_checks(resolved)
+    return resolved
+
+
 def validate_automatic_checks(proposal):
     from viberr_executor.build_plan import BuildPlanError, relative_path
+    from viberr_executor.contracts import Rejected, identifier
 
     required = {"schema_version", "inputs", "packages", "checks"}
     if (
         not isinstance(proposal, dict)
-        or not required <= proposal.keys() <= required | {"package_manifest", "tools"}
+        or not required
+        <= proposal.keys()
+        <= required | {"package_manifest", "tools", "tool_resolution"}
         or type(proposal["schema_version"]) is not int
         or proposal["schema_version"] != 1
     ):
@@ -146,9 +201,45 @@ def validate_automatic_checks(proposal):
         )
     inputs = proposal["inputs"]
     packages = proposal["packages"]
+    has_resolution = "tool_resolution" in proposal
+    if has_resolution:
+        receipt = proposal["tool_resolution"]
+        if (
+            not isinstance(receipt, dict)
+            or set(receipt)
+            != {
+                "operation_id",
+                "source_digest",
+                "catalog_digest",
+                "receipt_digest",
+                "packages_digest",
+            }
+            or any(
+                not isinstance(receipt[field], str)
+                or not re.fullmatch("[a-f0-9]{64}", receipt[field])
+                for field in receipt.keys() - {"operation_id"}
+            )
+        ):
+            raise AutomaticChecksError(
+                "Verified tool pins require a sealed resolution receipt."
+            )
+        try:
+            identifier(receipt["operation_id"])
+        except Rejected as exc:
+            raise AutomaticChecksError(str(exc)) from None
+        if (
+            not packages
+            or receipt["packages_digest"] != digest(packages)
+            or not proposal.get("tools")
+        ):
+            raise AutomaticChecksError(
+                "Verified tool pins differ from the setup receipt."
+            )
     if not isinstance(inputs, list) or not 1 <= len(inputs) <= MAX_INPUTS:
         raise AutomaticChecksError("Identify the build and verification input paths.")
-    if not isinstance(packages, list) or len(packages) > 24:
+    if not isinstance(packages, list) or len(packages) > (
+        512 if has_resolution else 24
+    ):
         raise AutomaticChecksError(
             "Supply up to 24 tool pins and use a committed package manifest for larger closures."
         )
@@ -188,7 +279,9 @@ def validate_automatic_checks(proposal):
                 raise AutomaticChecksError(
                     "Give the package manifest a separate path from dependency and build inputs."
                 )
-        if len(canonical(proposal)) > MAX_PROPOSAL:
+        if len(canonical(proposal)) > (
+            MAX_FROZEN_PROPOSAL if has_resolution else MAX_PROPOSAL
+        ):
             raise AutomaticChecksError(
                 "The Automatic checks proposal exceeds its byte limit."
             )
@@ -214,6 +307,18 @@ def validate_automatic_checks(proposal):
         )
     check_plan(build_plan(proposal, locks, packages))
     return proposal
+
+
+def automatic_prompt_view(proposal, *, include_tool_layout=False):
+    if "tool_resolution" not in proposal:
+        return proposal
+    view = {key: value for key, value in proposal.items() if key != "packages"}
+    if include_tool_layout:
+        view["tool_layout"] = [
+            {key: package[key] for key in ("name", "version", "target")}
+            for package in proposal["packages"]
+        ]
+    return view
 
 
 def filename(path):
@@ -315,6 +420,26 @@ def artifact_lock(path, files):
     ):
         raise AutomaticChecksError(f"Invalid exact artifact lock: {path}", "waiting")
     return data["artifacts"]
+
+
+def committed_tool_pins(proposal, source):
+    from viberr_executor.artifacts import unpack
+
+    validate_automatic_checks(proposal)
+    if not proposal["packages"]:
+        raise AutomaticChecksError(
+            "Request the exact releases needed to launch the required JUnit tests."
+        )
+    files = unpack(source.archive)
+    verified = []
+    for entry in source_inputs(proposal, files):
+        path = entry["path"]
+        if path in files and path.endswith(".lock.json"):
+            verified.extend(artifact_lock(path, files))
+    if any(pin not in verified for pin in proposal["packages"]):
+        raise AutomaticChecksError(
+            "Request exact tools from the resolver or select the tool pins already committed in an exact artifact lock."
+        )
 
 
 def npm_artifact(path, name, version, data):
@@ -506,6 +631,8 @@ def scoped_packages(path, files, hashes, dependencies):
 
 
 def resolve_packages(proposal, files, hashes, dependencies, changed):
+    from viberr_executor.build_plan import BuildPlanError, parse_packages
+
     packages = list(proposal["packages"])
     verified = set()
     manifest = proposal.get("package_manifest")
@@ -517,7 +644,12 @@ def resolve_packages(proposal, files, hashes, dependencies, changed):
         }
     for path in sorted(dependencies & hashes.keys()):
         if path.endswith(".lock.json"):
-            packages.extend(artifact_lock(path, files))
+            pins = artifact_lock(path, files)
+            try:
+                parse_packages(pins)
+            except BuildPlanError as exc:
+                raise AutomaticChecksError(str(exc), "waiting") from None
+            packages.extend(pin for pin in pins if pin not in proposal["packages"])
             verified.add(path)
     unresolved = sorted(changed - verified)
     if unresolved:
@@ -587,6 +719,23 @@ def append_native_visual_check(baseline, proposed):
 
     if proposed is None or proposed == baseline:
         return baseline
+    if (
+        "tool_resolution" in baseline
+        and isinstance(proposed, dict)
+        and set(proposed) == {"native_check"}
+    ):
+        check = proposed["native_check"]
+        proposed = {**baseline, "checks": [*baseline["checks"], check]}
+        validate_automatic_checks(proposed)
+        try:
+            entrypoint = native_entrypoint(tuple(check["argv"]))
+        except ValueError as exc:
+            raise AutomaticChecksError(str(exc)) from None
+        if entrypoint not in {entry["path"] for entry in baseline["inputs"]}:
+            proposed["inputs"] = [
+                *baseline["inputs"],
+                {"path": entrypoint, "sha256": "", "dependency": False},
+            ]
     validate_automatic_checks(proposed)
     existing = baseline["checks"]
     if (
@@ -691,7 +840,7 @@ def load_baseline(directory, binding, source):
     path = directory / "automatic" / str(binding["project"])
     try:
         with path.open("rb") as stream:
-            saved = json.loads(stream.read(MAX_PROPOSAL * 2 + 1))
+            saved = json.loads(stream.read(MAX_FROZEN_PROPOSAL + MAX_PROPOSAL + 1))
         if saved["binding"] != binding:
             return None
         proposal = saved["proposal"]

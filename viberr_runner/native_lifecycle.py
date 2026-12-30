@@ -787,7 +787,11 @@ class NativeLifecycle:
                 self.require_factory_role_registration(factory_role, capabilities)
             self.require_runtime(
                 capabilities,
-                supervising=(active_prompt or self.native["phase"] == "validation")
+                supervising=(
+                    active_prompt
+                    or self.native["phase"] == "validation"
+                    or self.intake_tool_setup()
+                )
                 and not force_source
                 and publication_intent is None,
             )
@@ -916,8 +920,16 @@ class NativeLifecycle:
             frozen_operation_id = agent.get("request", {}).get("operation_id")
             session = agent.get("session") or {}
         elif phase == "factory":
-            frozen_operation_id, operation = self.active_factory_operation()
-            session = operation.get("session") or {}
+            setup = self.intake_tool_setup()
+            if setup and (
+                idle or active_operation_id == setup["manifest"]["operation_id"]
+            ):
+                kind = "setup"
+                frozen_operation_id = setup["manifest"]["operation_id"]
+                session = setup
+            else:
+                frozen_operation_id, operation = self.active_factory_operation()
+                session = operation.get("session") or {}
         elif phase == "validation" and not (allow_exited or self.native.get("paused")):
             validation = self.native.get("validation", {}).get("session", {})
             if "automatic" not in validation:
@@ -979,6 +991,13 @@ class NativeLifecycle:
                 "Active native operation lacks current worker status and presence proof."
             )
         return operation_id
+
+    def intake_tool_setup(self):
+        factory = self.native.get("factory", {})
+        if self.native["phase"] != "factory" or factory.get("stage") != "intake":
+            return None
+        setup = factory.get("roles", {}).get("intake", {}).get("tool_resolution", {})
+        return setup if setup.get("prepared") else None
 
     def supervising_prompt(self, stage):
         if stage == "agent":
@@ -1852,6 +1871,8 @@ class NativeLifecycle:
                 )
             )
         if automatic_project(self.snapshot):
+            from .automatic import automatic_prompt_view
+
             handoff = "The worker verifies the committed candidate independently."
             if self.followup is None:
                 handoff = (
@@ -1865,7 +1886,12 @@ class NativeLifecycle:
                 "and downloaded tools run in the credential-free worker. "
                 + handoff
                 + "\n"
-                + json.dumps(self.automatic_checks, ensure_ascii=False)
+                + json.dumps(
+                    automatic_prompt_view(
+                        self.automatic_checks, include_tool_layout=True
+                    ),
+                    ensure_ascii=False,
+                )
             )
         if self.native.get("repair_diagnostic"):
             parts.append(

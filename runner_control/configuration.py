@@ -21,6 +21,7 @@ from projects.access import (
 from projects.models import Project, ProjectMode, ValidationChecks
 from projects.validators import normalize_fork_url
 from viberr_executor.build_plan import PACKAGE_HOSTS
+from viberr_executor.tool_resolution import TOOL_RESOLUTION_HOSTS
 from viberr_runner.native_contract import NativeContractError, validate_fork
 from viberr_runner.factory_delivery import factory_enabled as frozen_factory_enabled
 from viberr_runner.gates import SUBSCRIPTION_BACKENDS
@@ -305,7 +306,11 @@ def project_configuration(
         policy = replace(policy, validation_profile=project.validation_profile)
     automatic_selected = project.validation_profile == ValidationChecks.AUTOMATIC
     if automatic_selected:
-        setup_hosts = tuple(dict.fromkeys((*policy.network_hosts, *PACKAGE_HOSTS)))
+        setup_hosts = tuple(
+            dict.fromkeys(
+                (*policy.network_hosts, *PACKAGE_HOSTS, *TOOL_RESOLUTION_HOSTS)
+            )
+        )
         expanded = replace(policy, network_hosts=setup_hosts)
         try:
             policy = ExecutionPolicy.from_data(expanded.to_data())

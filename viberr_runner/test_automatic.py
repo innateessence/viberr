@@ -12,8 +12,10 @@ from .automatic import (
     MissingAutomaticVerificationInputs,
     append_native_visual_check,
     cache_binding,
+    committed_tool_pins,
     freeze_automatic_checks,
     load_baseline,
+    proposed_tool_requests,
     resolve_automatic_checks,
     save_baseline,
 )
@@ -126,6 +128,33 @@ def npm_fixture(version="1.0.0"):
     "Install the native-runtime extra for Automatic checks",
 )
 class AutomaticChecksTests(TestCase):
+    def test_fresh_package_pins_must_be_committed_or_requested_from_the_worker(self):
+        proposal = proposed_checks()
+        proposal["packages"] = [PACKAGE]
+        base = {"requirements.txt": b""}
+        with self.assertRaisesRegex(AutomaticChecksError, "already committed"):
+            committed_tool_pins(proposal, source(base))
+
+        lock = {"schema_version": 1, "artifacts": [PACKAGE]}
+        with_lock = source({**base, "tools.lock.json": encoded(lock)})
+        committed_tool_pins(proposal, with_lock)
+        frozen = freeze_automatic_checks(proposal, with_lock)
+        self.assertEqual(
+            resolve_automatic_checks(frozen, with_lock)["packages"], [PACKAGE]
+        )
+
+    def test_provisional_selection_accepts_tool_releases_without_package_metadata(self):
+        selected = {"name": "node", "version": "22.14.0"}
+        proposal = {**proposed_checks(), "tool_requests": [selected]}
+        self.assertEqual(proposed_tool_requests(proposal), [selected])
+        with self.assertRaisesRegex(
+            AutomaticChecksError, "either resolver tool requests"
+        ):
+            proposed_tool_requests({**proposal, "packages": [PACKAGE]})
+        selected["url"] = "https://example.org/toolchain"
+        with self.assertRaisesRegex(AutomaticChecksError, "one exact release"):
+            proposed_tool_requests(proposal)
+
     def test_native_visual_check_can_extend_only_an_unchanged_cached_baseline(self):
         baseline = freeze_automatic_checks(
             proposed_checks(), source({"requirements.txt": b""})
