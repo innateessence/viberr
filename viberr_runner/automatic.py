@@ -1,6 +1,5 @@
 """Freeze repository checks at intake and bind them to exact candidate bytes."""
 
-from base64 import b64decode, b64encode
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -94,26 +93,10 @@ JVM_DEPENDENCY_FILENAMES = BUILD_FILENAMES | {
 LOCK_NAME = re.compile(
     r"(?:^|[._-])(?:lock|locks|lockfile|lockb)(?:\.(?:json|ya?ml|toml|xml|txt|hcl))?$"
 )
-NPM_LOCKS = {"npm-shrinkwrap.json", "package-lock.json"}
 NPM_NAME = r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*"
-NPM_NUMBER = r"(?:0|[1-9][0-9]*)"
-NPM_IDENTIFIER = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
-NPM_VERSION = re.compile(
-    rf"{NPM_NUMBER}\.{NPM_NUMBER}\.{NPM_NUMBER}(?:-{NPM_IDENTIFIER})?(?:\+{NPM_IDENTIFIER})?"
-)
 NPM_REQUEST_NUMBER = r"(?:0|[1-9][0-9]{0,3})"
 NPM_REQUEST_VERSION = re.compile(
     rf"[\^~]?{NPM_REQUEST_NUMBER}(?:\.{NPM_REQUEST_NUMBER}){{2}}"
-)
-NPM_DIRECT_FIELDS = ("dependencies", "devDependencies")
-NPM_UNSUPPORTED_FIELDS = (
-    "bundleDependencies",
-    "bundledDependencies",
-    "optionalDependencies",
-    "overrides",
-    "peerDependencies",
-    "peerDependenciesMeta",
-    "workspaces",
 )
 PROMPT_SCHEMA = {
     "schema_version": 1,
@@ -182,12 +165,20 @@ def automatic_project(snapshot):
 
 
 def build_plan(proposal, locks, packages):
-    return {
+    from .npm_packages import project_npm_inputs
+
+    plan = {
         "schema_version": 2,
         "locks": locks,
         "packages": packages,
         "checks": proposal["checks"],
     }
+    npm = project_npm_inputs(
+        proposal, {lock["path"] for lock in locks if lock["sha256"] != "0" * 64}
+    )
+    if npm:
+        plan["npm_projects"] = npm
+    return plan
 
 
 def check_plan(plan, *, resolved=False):
@@ -469,7 +460,14 @@ def validate_automatic_checks(proposal):
         not isinstance(proposal, dict)
         or not required
         <= proposal.keys()
-        <= required | {"package_manifest", "tools", "tool_resolution", "jvm_resolution"}
+        <= required
+        | {
+            "package_manifest",
+            "tools",
+            "tool_resolution",
+            "generated_npm_lock",
+            "jvm_resolution",
+        }
         or type(proposal["schema_version"]) is not int
         or proposal["schema_version"] != 1
     ):
@@ -519,6 +517,23 @@ def validate_automatic_checks(proposal):
                     "sha256": entry["sha256"] or "0" * 64,
                 }
             )
+        if "generated_npm_lock" in proposal:
+            from viberr_executor.npm_bootstrap import lock_reference
+
+            reference = lock_reference(proposal["generated_npm_lock"])
+            if (
+                not bound_resolution
+                or "smoke_operation_id" not in reference
+                or reference["source_digest"]
+                != proposal["tool_resolution"]["source_digest"]
+                or not any(
+                    lock["path"] == reference["path"] and lock["sha256"] == "0" * 64
+                    for lock in locks
+                )
+            ):
+                raise AutomaticChecksError(
+                    "The generated npm lock must bind an anticipated input in the original source."
+                )
         if "package_manifest" in proposal:
             manifest = relative_path(proposal["package_manifest"])
             if manifest not in {lock["path"] for lock in locks}:
@@ -569,7 +584,7 @@ def automatic_prompt_view(proposal, *, include_tool_layout=False):
     view = {
         key: value
         for key, value in proposal.items()
-        if key not in {"packages", "jvm_resolution"}
+        if key not in {"packages", "jvm_resolution", "generated_npm_lock"}
     }
     if include_tool_layout:
         view["tool_layout"] = [
@@ -577,6 +592,25 @@ def automatic_prompt_view(proposal, *, include_tool_layout=False):
             for package in proposal["packages"]
         ]
     return view
+
+
+def prepared_npm_lock_for_source(proposal, run_id, source_digest):
+    reference = proposal.get("generated_npm_lock") if proposal else None
+    if (
+        reference is not None
+        and reference["run_id"] == run_id
+        and reference["source_digest"] == source_digest
+    ):
+        return reference
+    return None
+
+
+def npm_lock_input(reference):
+    return {
+        "input": "/input/npm-package-lock.json",
+        "path": reference["path"],
+        "sha256": reference["sha256"],
+    }
 
 
 def filename(path):
@@ -716,199 +750,17 @@ def committed_tool_pins(proposal, source):
         )
 
 
-def npm_artifact(path, name, version, data):
-    if (
-        not isinstance(data, dict)
-        or data.get("version") != version
-        or data.get("name", name) != name
-    ):
-        raise AutomaticChecksError(
-            f"Regenerate the npm lock for {name} at its exact declared version: {path}",
-            "waiting",
-        )
-    if any(
-        data.get(field)
-        for field in (*NPM_DIRECT_FIELDS, *NPM_UNSUPPORTED_FIELDS, "inBundle", "link")
-    ):
-        raise AutomaticChecksError(
-            f"Automatic npm resolution cannot verify transitive, bundled or linked packages: {path}",
-            "waiting",
-        )
-    url = f"https://registry.npmjs.org/{name}/-/{filename(name)}-{version}.tgz"
-    integrity = data.get("integrity")
-    if data.get("resolved") != url:
-        raise AutomaticChecksError(
-            f"Use the canonical npm registry artifact for {name}: {path}", "waiting"
-        )
-    try:
-        algorithm, _, encoded = (
-            integrity.partition("-") if isinstance(integrity, str) else ("", "", "")
-        )
-        size = {"sha256": 32, "sha512": 64}.get(algorithm)
-        if size is None or len(encoded) != 4 * ((size + 2) // 3):
-            raise ValueError
-        checksum = b64decode(encoded, validate=True)
-        if len(checksum) != size or b64encode(checksum).decode() != encoded:
-            raise ValueError
-    except ValueError:
-        raise AutomaticChecksError(
-            f"Provide canonical SHA-256 or SHA-512 npm lock integrity for {name}: {path}",
-            "waiting",
-        ) from None
-    return url, (name, version, algorithm, checksum.hex())
-
-
-def npm_artifacts(path, manifest, files):
-    data = resolution_file(path, files)
-    declarations = resolution_file(manifest, files)
-    locked = data.get("packages")
-    root = locked.get("") if isinstance(locked, dict) else None
-    if (
-        type(data.get("lockfileVersion")) is not int
-        or data["lockfileVersion"] != 3
-        or not isinstance(root, dict)
-        or "dependencies" in data
-        or any(root.get(key) != declarations.get(key) for key in ("name", "version"))
-        or any(
-            key in data and data[key] != declarations.get(key)
-            for key in ("name", "version")
-        )
-    ):
-        raise AutomaticChecksError(
-            f"Regenerate an npm v3 lock that matches its package.json: {path}",
-            "waiting",
-        )
-    if any(
-        declarations.get(field) or root.get(field) for field in NPM_UNSUPPORTED_FIELDS
-    ):
-        raise AutomaticChecksError(
-            f"Automatic npm resolution supports direct registry dependencies only: {path}",
-            "waiting",
-        )
-
-    required = {}
-    for field in NPM_DIRECT_FIELDS:
-        direct = declarations.get(field, {})
-        if not isinstance(direct, dict) or direct != root.get(field, {}):
-            raise AutomaticChecksError(
-                f"Regenerate the npm lock from the current package.json dependencies: {path}",
-                "waiting",
-            )
-        for name, version in direct.items():
-            if (
-                not re.fullmatch(NPM_NAME, name)
-                or not isinstance(version, str)
-                or not NPM_VERSION.fullmatch(version)
-                or required.setdefault(name, version) != version
-            ):
-                raise AutomaticChecksError(
-                    f"Use one exact registry version per direct dependency in {manifest}.",
-                    "waiting",
-                )
-
-    locations = {f"node_modules/{name}" for name in required}
-    if locked.keys() != locations | {""}:
-        raise AutomaticChecksError(
-            f"Regenerate the npm lock with exactly the declared direct packages: {path}",
-            "waiting",
-        )
-    return dict(
-        npm_artifact(path, name, version, locked[f"node_modules/{name}"])
-        for name, version in required.items()
-    )
-
-
-def scoped_packages(path, files, hashes, dependencies):
-    data = resolution_file(path, files)
-    if (
-        data.keys() != {"schema_version", "inputs", "packages"}
-        or type(data["schema_version"]) is not int
-        or data["schema_version"] != 1
-        or not isinstance(data["inputs"], list)
-        or not isinstance(data["packages"], list)
-    ):
-        raise AutomaticChecksError(
-            f"Invalid scoped package manifest: {path}", "waiting"
-        )
-    bound = set()
-    for entry in data["inputs"]:
-        if not isinstance(entry, dict) or entry.keys() != {"path", "sha256"}:
-            raise AutomaticChecksError(
-                f"Invalid package manifest input: {path}", "waiting"
-            )
-        source = entry["path"]
-        if not isinstance(source, str) or source not in dependencies or source in bound:
-            raise AutomaticChecksError(
-                f"Invalid package manifest input: {path}", "waiting"
-            )
-        if not hashes.get(source) or hashes[source] != entry["sha256"]:
-            raise AutomaticChecksError(
-                f"Package manifest does not bind the exact input: {source}", "waiting"
-            )
-        bound.add(source)
-
-    expected = {}
-    verified = set()
-    for lock in sorted(bound):
-        if filename(lock) not in NPM_LOCKS:
-            continue
-        directory = lock.removesuffix(filename(lock))
-        manifest = directory + "package.json"
-        if manifest not in bound or any(
-            alternate != filename(lock) and directory + alternate in files
-            for alternate in NPM_LOCKS
-        ):
-            raise AutomaticChecksError(
-                f"Bind one npm lock and its package.json: {lock}", "waiting"
-            )
-        for url, identity in npm_artifacts(lock, manifest, files).items():
-            if expected.setdefault(url, identity) != identity:
-                raise AutomaticChecksError(
-                    f"Conflicting locked npm artifact: {lock}", "waiting"
-                )
-        verified.update((lock, manifest))
-    if verified != bound:
-        missing = next(iter(sorted(bound - verified)))
-        raise AutomaticChecksError(
-            f"Cannot verify dependency input: {missing}", "waiting"
-        )
-
-    pins = []
-    seen = set()
-    for package in data["packages"]:
-        url = package.get("url") if isinstance(package, dict) else None
-        identity = expected.get(url) if isinstance(url, str) else None
-        if identity is None or url in seen:
-            raise AutomaticChecksError(
-                f"Package manifest contains an unrelated or duplicate pin: {path}",
-                "waiting",
-            )
-        name, version, algorithm, checksum = identity
-        if (
-            (package.get("name"), package.get("version")) != (name, version)
-            or (algorithm == "sha256" and package.get("sha256") != checksum)
-            or "sha512" in package
-        ):
-            raise AutomaticChecksError(
-                f"Package pin differs from its locked npm artifact: {path}", "waiting"
-            )
-        pins.append(
-            {**package, "sha512": checksum} if algorithm == "sha512" else package
-        )
-        seen.add(url)
-    if seen != expected.keys():
-        raise AutomaticChecksError(
-            f"Supply verified URL, byte size and SHA-256 pins for all locked npm artifacts: {path}",
-            "waiting",
-        )
-    return pins, verified
-
-
 def resolve_packages(proposal, files, hashes, dependencies, changed):
     from viberr_executor.build_plan import BuildPlanError, parse_packages
 
+    from .npm_packages import NPM_LOCKS, project_npm_inputs, scoped_packages
+
     packages = [*proposal["packages"], *validated_jvm_packages(proposal)]
-    verified = set()
+    verified = {
+        path
+        for project in project_npm_inputs(proposal, hashes.keys())
+        for path in (project["manifest"], project["lock"])
+    }
     manifest = proposal.get("package_manifest")
     if manifest in hashes:
         scoped, verified = scoped_packages(manifest, files, hashes, dependencies)
@@ -1069,11 +921,29 @@ def baseline_digest(proposal):
     return digest(validate_automatic_checks(proposal))
 
 
-def resolve_automatic_checks(proposal, source, *, candidate_feedback=False):
+def require_generated_npm_lock(proposal, files):
+    generated = proposal.get("generated_npm_lock")
+    if generated is None:
+        return
+    value = files.get(generated["path"])
+    if value is None or sha256(value[1]).hexdigest() != generated["sha256"]:
+        raise AutomaticChecksError(
+            f"Include the verified first-build npm lock at {generated['path']}.",
+            "waiting",
+        )
+
+
+def resolve_automatic_checks(
+    proposal, source, *, candidate_feedback=False, require_generated_lock=True
+):
     from viberr_executor.artifacts import unpack
+
+    from .npm_packages import project_npm_inputs
 
     proposal = validate_automatic_checks(proposal)
     files = unpack(source.archive)
+    if require_generated_lock:
+        require_generated_npm_lock(proposal, files)
     entries = source_inputs(proposal, files)
     dependencies = dependency_inputs(proposal, entries)
     repairable = verification_inputs(proposal) if candidate_feedback else set()
@@ -1098,18 +968,29 @@ def resolve_automatic_checks(proposal, source, *, candidate_feedback=False):
         raise MissingAutomaticVerificationInputs(missing)
     # Discovered candidate inputs are bound by the source digest. Plan lock
     # entries also have to match the paths recorded in accepted intake.
+    paths = [entry["path"] for entry in proposal["inputs"]]
+    npm_paths = {
+        path
+        for project in project_npm_inputs(proposal, hashes.keys())
+        for path in (project["manifest"], project["lock"])
+    }
     locks = [
-        {"path": entry["path"], "sha256": hashes[entry["path"]]}
-        for entry in proposal["inputs"]
+        {"path": path, "sha256": hashes[path]}
+        for path in [*paths, *sorted(npm_paths - set(paths))]
     ]
     return resolved_plan(proposal, locks, packages)
 
 
 def candidate_plan(host, source, *, candidate_feedback=False):
     proposal = host.automatic_checks
+    generated = proposal.get("generated_npm_lock")
     return (
         resolve_automatic_checks(
-            proposal, source, candidate_feedback=candidate_feedback
+            proposal,
+            source,
+            candidate_feedback=candidate_feedback,
+            require_generated_lock=generated is not None
+            and generated["run_id"] == host.run_id,
         ),
         baseline_digest(proposal),
     )
@@ -1146,5 +1027,7 @@ def load_baseline(directory, binding, source):
 
 
 def save_baseline(directory, binding, proposal):
+    if "generated_npm_lock" in proposal:
+        return
     path = private_directory(directory / "automatic") / str(binding["project"])
     atomic_bytes(path, canonical({"binding": binding, "proposal": proposal}))

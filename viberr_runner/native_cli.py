@@ -223,6 +223,7 @@ class NativeCLIAdapter:
         factory_role=None,
         browser_capture=None,
         native_capture=None,
+        prepared_npm_lock=None,
     ):
         value = {
             "schema_version": 1,
@@ -264,6 +265,14 @@ class NativeCLIAdapter:
             value["native_capture"] = validate_native_capture(
                 factory_role, native_capture
             )
+        if prepared_npm_lock is not None:
+            from viberr_executor.npm_bootstrap import lock_reference
+
+            if factory_role not in {None, "build"} or prompt == AUTH_PROMPT:
+                raise NativeSessionError(
+                    "A prepared npm lock requires an editable builder session."
+                )
+            value["prepared_npm_lock"] = lock_reference(prepared_npm_lock)
         return value
 
     def prepare(
@@ -280,6 +289,7 @@ class NativeCLIAdapter:
         factory_role=None,
         browser_capture=None,
         native_capture=None,
+        prepared_npm_lock=None,
         expected_visual_inputs_digest=None,
     ):
         if self.provider == "geminicli" and not (
@@ -323,6 +333,7 @@ class NativeCLIAdapter:
             factory_role=factory_role,
             browser_capture=browser_capture,
             native_capture=native_capture,
+            prepared_npm_lock=prepared_npm_lock,
         )
         if expected_visual_inputs_digest is not None:
             from viberr_executor.contracts import visual_inputs_digest

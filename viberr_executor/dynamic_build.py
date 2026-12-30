@@ -112,6 +112,8 @@ def context_document(
     build_outputs=None,
     environment_preparation=None,
     scoped_tool_count=None,
+    npm_bootstrap=None,
+    npm_smoke=None,
 ):
     result = {
         "schema_version": 1,
@@ -177,6 +179,38 @@ def context_document(
                 "Scoped build tools require a bounded prefix of the bound Automatic plan."
             )
         result["scoped_tool_count"] = scoped_tool_count
+    if npm_bootstrap is not None:
+        from .npm_bootstrap import bootstrap_context
+
+        if (
+            native_binding is not None
+            or not isinstance(plan, dict)
+            or plan.get("schema_version") != 2
+            or (setup_operation_id is not None and environment_preparation is None)
+        ):
+            raise Rejected("npm bootstrap requires the original Automatic preparation.")
+        result["npm_bootstrap"] = bootstrap_context(
+            npm_bootstrap, offline=setup_operation_id is not None
+        )
+    if npm_smoke is not None:
+        from .npm_bootstrap import lock_reference
+
+        if (
+            native_binding is not None
+            or npm_bootstrap is not None
+            or not isinstance(plan, dict)
+            or plan.get("schema_version") != 2
+            or setup_operation_id is not None
+            and environment_preparation is None
+            or not isinstance(npm_smoke, dict)
+            or npm_smoke.keys() != {"lock", "base_probe_id"}
+        ):
+            raise Rejected(
+                "npm smoke tests require the original Automatic preparation and generated lock."
+            )
+        identifier(npm_smoke["base_probe_id"])
+        lock_reference(npm_smoke["lock"])
+        result["npm_smoke"] = npm_smoke
     return result
 
 
@@ -196,6 +230,8 @@ def check_context(document, profile, worker_binding):
             build_outputs=document.get("build_outputs"),
             environment_preparation=preparation,
             scoped_tool_count=scoped_tool_count,
+            npm_bootstrap=document.get("npm_bootstrap"),
+            npm_smoke=document.get("npm_smoke"),
         )
     ):
         raise Rejected(
@@ -208,4 +244,7 @@ def check_context(document, profile, worker_binding):
 
 
 def plan_hosts(plan):
-    return sorted({package_host(package) for package in plan.packages})
+    hosts = {package_host(package) for package in plan.packages}
+    if plan.npm_projects:
+        hosts.add("registry.npmjs.org")
+    return sorted(hosts)

@@ -37,7 +37,7 @@ from viberr_runner.workspaces import git
 
 from . import test_native_lifecycle as native_fixture
 from .test_native_delivery import GitHub, Transport
-from .test_automatic import proposed_checks
+from .test_automatic import npm_fixture, proposed_checks
 
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
@@ -435,6 +435,43 @@ class AutomaticRoleExecutor(RoleExecutor):
         observed["receipt_digest"] = digest(
             {"manifest": manifest, "result": result, "boot": self.boot}
         )
+
+
+class AutomaticNpmExecutor(AutomaticRoleExecutor):
+    def __init__(self, profile):
+        super().__init__(profile)
+        _, files, _, _ = npm_fixture()
+        self.manifest = files["watch/package.json"]
+        self.lock = files["watch/package-lock.json"]
+        self.candidate_lock: bytes | None = self.lock
+
+    def start(self, identity):
+        if self.states[identity]["state"] != "not-started":
+            return self.status(identity)
+        super().start(identity)
+        manifest = self.manifests[identity]
+        context = json.loads(self.artifacts[manifest["context_digest"]])
+        observed = self.states[identity]
+        result = observed["result"]
+        if "npm_bootstrap" in context:
+            result["npm_bootstrap"] = {
+                "path": "package-lock.json",
+                "size": len(self.lock),
+                "sha256": hashlib.sha256(self.lock).hexdigest(),
+            }
+            observed["receipt_digest"] = digest(
+                {"manifest": manifest, "result": result, "boot": self.boot}
+            )
+        if (
+            manifest["profile_id"] in {self.agent.profile_id, "factory-build"}
+            and self.candidate_lock is not None
+        ):
+            source = self.artifacts[manifest["source_digest"]]
+            files = unpack(self.outputs[identity])
+            files["package-lock.json"] = (0o644, self.candidate_lock)
+            self.outputs[identity] = pack(files)
+            result["artifact"] = result_manifest(source, self.outputs[identity])
+        return self.status(identity)
 
 
 class AutomaticGradleExecutor(AutomaticRoleExecutor):
@@ -1978,6 +2015,223 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertIn(frozen["inputs"][0]["sha256"], build)
         self.assertEqual(self.task_branch(), self.workspace.branch_name)
 
+    def prepare_npm_first_build(self, *, factory):
+        self.executor = AutomaticNpmExecutor(self.profile)
+        self.automatic_issue(factory=factory)
+        proposal = proposed_checks()
+        proposal["tool_requests"] = [{"name": "node", "version": "22.14.0"}]
+        proposal["inputs"] = [
+            {"path": "package.json", "sha256": ""},
+            {"path": "package-lock.json", "sha256": ""},
+        ]
+        proposal["checks"] = proposal["checks"][:1]
+        proposal["checks"][0]["argv"] = ["${TOOLS}/node/bin/node", "--test"]
+        self.executor.results["intake"]["automatic_checks"] = proposal
+        self.executor.results["build"] = {
+            "summary": "Add the first npm lock.",
+            "criteria": [entry["id"] for entry in CRITERIA],
+        }
+        checkout = self.workspace.checkout
+        (checkout / "package.json").write_bytes(self.executor.manifest)
+        (checkout / "build.plan").write_text("fixture check interface v1\n")
+        git(["add", "--", "package.json", "build.plan"], checkout)
+        git(
+            [
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Declare an npm dependency",
+            ],
+            checkout,
+        )
+        revision = git(["rev-parse", "HEAD"], checkout)
+        for ref in ("refs/heads/main", "refs/remotes/origin/main"):
+            git(["update-ref", ref, revision], checkout)
+        self.workspace = replace(self.workspace, base_revision=revision)
+        (self.workspace.directory / "workspace.json").write_text(
+            json.dumps(
+                {**asdict(self.workspace), "directory": str(self.workspace.directory)}
+            )
+        )
+        return proposal
+
+    def assert_prepared_npm_dispatch(self, *, factory):
+        profile_id = "factory-build" if factory else self.executor.agent.profile_id
+        self.advance(lambda: profile_id in self.started_profiles())
+        baseline = self.queue.factory_artifacts[0]["document"]["payload"][
+            "automatic_checks"
+        ]
+        reference = baseline["generated_npm_lock"]
+        for operation in self.executor.started:
+            manifest = self.executor.manifests[operation]
+            if manifest["phase"] != "agent":
+                continue
+            context = json.loads(self.executor.artifacts[manifest["context_digest"]])
+            if manifest["profile_id"] == profile_id:
+                self.assertEqual(context["prepared_npm_lock"], reference)
+                self.assertIn("/input/npm-package-lock.json", context["prompt"])
+                self.assertIn(reference["sha256"], context["prompt"])
+            else:
+                self.assertNotIn("prepared_npm_lock", context)
+                self.assertNotIn(reference["receipt_digest"], context["prompt"])
+                self.assertNotIn("/input/npm-package-lock.json", context["prompt"])
+        self.assertNotIn(
+            "generated_npm_lock", self.state["native"]["context"]["document"]
+        )
+        return reference
+
+    def test_ordinary_npm_builder_dispatches_with_the_prepared_lock(self):
+        self.prepare_npm_first_build(factory=False)
+        self.assert_prepared_npm_dispatch(factory=False)
+        native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        validations = [
+            row["data"]
+            for row in self.queue.artifacts
+            if row["kind"] == "native_validation"
+        ]
+        self.assertEqual(
+            [(row["purpose"], row["state"]) for row in validations],
+            [("builder", "passed"), ("independent", "passed")],
+        )
+
+    def test_factory_npm_attachment_is_excluded_from_nonbuilder_prompts(self):
+        self.prepare_npm_first_build(factory=True)
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["effective"]["factory"]["known_paths"] = ["check"]
+        reference = self.assert_prepared_npm_dispatch(factory=True)
+        self.executor.results["reviewer-code"] = {
+            "verdict": "pass",
+            "findings": [],
+            "coverage": [entry["id"] for entry in CRITERIA],
+        }
+        self.advance(lambda: "factory-reviewer-code" in self.started_profiles())
+        operation = self.executor.started[-1]
+        manifest = self.executor.manifests[operation]
+        self.assertEqual(manifest["profile_id"], "factory-reviewer-code")
+        context = json.loads(self.executor.artifacts[manifest["context_digest"]])
+        self.assertNotIn("prepared_npm_lock", context)
+        self.assertNotIn("/input/npm-package-lock.json", context["prompt"])
+        self.assertNotIn(reference["smoke_operation_id"], context["prompt"])
+
+    def assert_first_npm_lock_required(self, changed):
+        self.prepare_npm_first_build(factory=False)
+        self.executor.candidate_lock = self.executor.lock + b"\n" if changed else None
+        self.assert_prepared_npm_dispatch(factory=False)
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "waiting")
+        self.assertIn(
+            "verified first-build npm lock", self.queue.finishes[-1]["error_summary"]
+        )
+        self.assertFalse(
+            any(row["kind"] == "native_validation" for row in self.queue.artifacts)
+        )
+
+    def test_first_npm_lock_rejects_changed_bytes(self):
+        self.assert_first_npm_lock_required(changed=True)
+
+    def test_first_npm_lock_rejects_missing_file(self):
+        self.assert_first_npm_lock_required(changed=False)
+
+    def test_npm_followup_validates_new_lock_without_the_old_attachment(self):
+        from .automatic import freeze_automatic_checks, with_resolved_tools
+        from .npm_prepare import bind_generated_lock
+
+        proposal = self.prepare_npm_first_build(factory=False)
+        checkout = self.workspace.checkout
+        base = CandidateSource.from_git(checkout, self.workspace.base_revision)
+        original = str(uuid4())
+        packages = [package_pin(pin) for pin in reviewed_packages()["node", "22.14.0"]]
+        binding = {
+            "operation_id": str(uuid4()),
+            "source_digest": base.digest,
+            "policy_digest": "e" * 64,
+            "proposal_digest": digest(proposal),
+            "worker_boot": self.executor.boot,
+        }
+        resolved = with_resolved_tools(
+            proposal,
+            packages,
+            {
+                **binding,
+                "schema_version": 2,
+                "request_digest": digest(proposal["tool_requests"]),
+                "catalog_digest": catalog_digest(),
+                "receipt_digest": "c" * 64,
+                "packages_digest": digest(packages),
+            },
+            binding=binding,
+        )
+        lock = self.executor.lock
+        reference = {
+            "operation_id": str(uuid4()),
+            "receipt_digest": "b" * 64,
+            "run_id": original,
+            "source_digest": base.digest,
+            "path": "package-lock.json",
+            "size": len(lock),
+            "sha256": hashlib.sha256(lock).hexdigest(),
+            "smoke_operation_id": str(uuid4()),
+            "smoke_receipt_digest": "a" * 64,
+        }
+        baseline = freeze_automatic_checks(
+            bind_generated_lock(resolved, reference), base
+        )
+        (checkout / "package-lock.json").write_bytes(lock)
+        git(["add", "--", "package-lock.json"], checkout)
+        git(
+            [
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Include the prepared lock",
+            ],
+            checkout,
+        )
+        head = CandidateSource.from_git(checkout, git(["rev-parse", "HEAD"], checkout))
+        self.configure_automatic_followup(baseline, head, original)
+        self.executor.results["intake"].pop("automatic_checks")
+        self.executor.candidate_lock = lock + b"\n"
+        with patch.object(
+            NativeLifecycle, "verify_followup", return_value="Add a review regression."
+        ):
+            native_fixture.NativeLifecycleTests.advance(self, "delivery")
+        for operation in self.executor.started:
+            manifest = self.executor.manifests[operation]
+            context = json.loads(self.executor.artifacts[manifest["context_digest"]])
+            if manifest["phase"] == "agent":
+                self.assertNotIn("prepared_npm_lock", context)
+                self.assertNotIn("/input/npm-package-lock.json", context["prompt"])
+                self.assertNotIn(reference["smoke_operation_id"], context["prompt"])
+            if manifest["profile_id"] == VALIDATION_PROFILE_ID:
+                self.assertIn(
+                    {
+                        "path": "package-lock.json",
+                        "sha256": hashlib.sha256(
+                            self.executor.candidate_lock
+                        ).hexdigest(),
+                    },
+                    context["plan"]["locks"],
+                )
+        receipts = [
+            row["data"]
+            for row in self.queue.artifacts
+            if row["kind"] == "native_validation"
+        ]
+        self.assertEqual(
+            [(row["purpose"], row["state"]) for row in receipts],
+            [("independent", "passed")],
+        )
+
     def test_gradle_preparation_acquires_only_the_offline_maven_requests(self):
         self.executor = AutomaticGradleExecutor(self.profile)
         self.automatic_issue(factory=True)
@@ -2607,10 +2861,43 @@ class FactorySpecSessionTests(unittest.TestCase):
     def test_factory_builder_repairs_missing_accepted_verification_input(self):
         self.assert_missing_automatic_input_repairs(factory=True)
 
+    def configure_automatic_followup(self, baseline, head, original):
+        from .automatic import baseline_digest
+
+        git(["checkout", "-b", self.workspace.branch_name], self.workspace.checkout)
+        self.host.workspaces.prepare = lambda *_args, **_kwargs: self.workspace
+        snapshot = self.state["run"]["run"]["configuration_snapshot"]
+        snapshot["followup"] = {
+            "run_id": original,
+            "owner_id": 1,
+            "pull_number": 19,
+            "event": {"kind": "review", "id": 33, "attempt": 1, "digest": "a" * 64},
+            "workspace": {
+                "repository_id": 17,
+                "repository": "owner/repo",
+                "branch": self.workspace.branch_name,
+                "base_branch": "main",
+                "base_revision": self.workspace.base_revision,
+                "tree_sha": head.tree_sha,
+                "commit_sha": head.commit_sha,
+            },
+        }
+        snapshot["automatic_followup_baseline"] = {
+            "run_id": original,
+            "digest": baseline_digest(baseline),
+            "proposal": baseline,
+        }
+        self.executor.results["intake"]["criteria"].append(
+            {
+                "id": "followup",
+                "description": "Address the current pull request feedback and preserve the original task's accepted behavior.",
+            }
+        )
+
     def test_followup_retains_original_first_build_checks_and_ignores_intake_downgrade(
         self,
     ):
-        from .automatic import baseline_digest, freeze_automatic_checks
+        from .automatic import freeze_automatic_checks
         from .native_validation import CandidateSource
 
         self.executor = AutomaticRoleExecutor(self.profile)
@@ -2645,40 +2932,11 @@ class FactorySpecSessionTests(unittest.TestCase):
             checkout,
         )
         head = CandidateSource.from_git(checkout, git(["rev-parse", "HEAD"], checkout))
-        git(["checkout", "-b", self.workspace.branch_name], checkout)
-        self.host.workspaces.prepare = lambda *_args, **_kwargs: self.workspace
-        original = str(uuid4())
-        snapshot = self.state["run"]["run"]["configuration_snapshot"]
-        snapshot["followup"] = {
-            "run_id": original,
-            "owner_id": 1,
-            "pull_number": 19,
-            "event": {"kind": "review", "id": 33, "attempt": 1, "digest": "a" * 64},
-            "workspace": {
-                "repository_id": 17,
-                "repository": "owner/repo",
-                "branch": self.workspace.branch_name,
-                "base_branch": "main",
-                "base_revision": self.workspace.base_revision,
-                "tree_sha": head.tree_sha,
-                "commit_sha": head.commit_sha,
-            },
-        }
-        snapshot["automatic_followup_baseline"] = {
-            "run_id": original,
-            "digest": baseline_digest(baseline),
-            "proposal": baseline,
-        }
+        self.configure_automatic_followup(baseline, head, str(uuid4()))
         self.executor.results["intake"]["automatic_checks"] = {
             **proposal,
             "checks": proposal["checks"][:1],
         }
-        self.executor.results["intake"]["criteria"].append(
-            {
-                "id": "followup",
-                "description": "Address the current pull request feedback and preserve the original task's accepted behavior.",
-            }
-        )
         with (
             patch.object(
                 NativeLifecycle,

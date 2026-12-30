@@ -305,7 +305,7 @@ def prepare_intake_tools(
             raise AutomaticEnvironmentError(
                 "The frozen policy does not authorize the required package publishers."
             )
-        if index == 0 and len(parsed.packages) > len(packages):
+        if index == 0 and (len(parsed.packages) > len(packages) or parsed.npm_projects):
             acquisition = state.setdefault("package_setup", {})
             document = context_document(plan, identity["binding_digest"])
             download = preparation_operation(
@@ -522,8 +522,89 @@ def prepare_intake_tools(
                 "receipt_digest": offline["receipt_digest"],
                 "source_digest": source.digest,
             }
+        if expected_tool_pins is None:
+            resolved = prepare_intake_npm(
+                host,
+                entry,
+                source,
+                resolved,
+                plan,
+                identity,
+                profiles,
+                deadline,
+                capabilities,
+                document,
+                preparation,
+                total_transferred,
+            )
         return resolved
     raise AssertionError("Gradle preparation exceeded its closed round limit")
+
+
+def prepare_intake_npm(
+    host,
+    entry,
+    source,
+    resolved,
+    plan,
+    identity,
+    profiles,
+    deadline,
+    capabilities,
+    document,
+    preparation,
+    total_transferred,
+):
+    from .npm_prepare import (
+        bind_generated_lock,
+        bootstrap_project,
+        prepare_generated_lock,
+        verify_generated_lock,
+    )
+
+    project = bootstrap_project(resolved, source)
+    if project is None:
+        return resolved
+    if "registry.npmjs.org" not in host.policy.network_hosts:
+        raise AutomaticEnvironmentError(
+            "The frozen policy does not authorize npm publisher metadata."
+        )
+    if total_transferred >= MAX_DOWNLOAD_BYTES:
+        raise AutomaticChecksError(
+            "npm requires room in the shared preparation transfer allowance.", "waiting"
+        )
+    base_probe_id = preparation["manifest"]["operation_id"]
+    binding = document["environment_preparation"]
+    reference = prepare_generated_lock(
+        host,
+        entry.setdefault("npm_bootstrap", {}),
+        source,
+        plan,
+        project,
+        identity,
+        profiles,
+        deadline,
+        capabilities,
+        document["setup_operation_id"],
+        binding,
+        base_probe_id,
+    )
+    if reference is None:
+        return None
+    reference = verify_generated_lock(
+        host,
+        entry.setdefault("npm_smoke", {}),
+        source,
+        plan,
+        reference,
+        identity,
+        profiles,
+        deadline,
+        capabilities,
+        binding,
+        base_probe_id,
+    )
+    return None if reference is None else bind_generated_lock(resolved, reference)
 
 
 def prepare_intake_pins(host, entry, source, proposal, capabilities):
@@ -613,20 +694,19 @@ def preparation_plan(proposal, source):
     from viberr_executor.artifacts import unpack
     from viberr_executor.build_plan import BuildPlanError, parse_build_plan
 
+    from .automatic import build_plan
+
     frozen = freeze_automatic_checks(proposal, source)
     hashes = {row["path"]: row["sha256"] for row in frozen["inputs"] if row["sha256"]}
     dependencies = dependency_inputs(frozen, frozen["inputs"])
     packages = resolve_packages(
         frozen, unpack(source.archive), hashes, dependencies, set()
     )
-    plan = {
-        "schema_version": 2,
-        "locks": [
-            {"path": path, "sha256": checksum} for path, checksum in hashes.items()
-        ],
-        "packages": packages,
-        "checks": frozen["checks"],
-    }
+    plan = build_plan(
+        frozen,
+        [{"path": path, "sha256": checksum} for path, checksum in hashes.items()],
+        packages,
+    )
     try:
         return plan, parse_build_plan(plan, preparation=True)
     except BuildPlanError as exc:
@@ -776,7 +856,20 @@ def current_preparation(entry, operation_id=None, *, dispatched=None):
         for state in states
         for name in ("maven_resolution", "environment_preparation", "package_setup")
     ]
-    for candidate in [*candidates, entry]:
+    npm = entry.get("npm_bootstrap", {})
+    smoke = entry.get("npm_smoke", {})
+    npm_candidates = [
+        npm[number].get(phase, {})
+        for number in sorted(npm, key=int, reverse=True)
+        for phase in ("metadata", "resolution")
+    ]
+    for candidate in [
+        smoke.get("validation", {}),
+        smoke.get("setup", {}),
+        *npm_candidates,
+        *candidates,
+        entry,
+    ]:
         if not candidate.get("prepared"):
             continue
         identity = candidate["manifest"]["operation_id"]
@@ -788,9 +881,18 @@ def current_preparation(entry, operation_id=None, *, dispatched=None):
 
 
 def prepare_candidate_jvm(host, entry, source, deadline):
-    from .automatic import baseline_digest, resolve_automatic_checks
+    from viberr_executor.artifacts import unpack
+
+    from .automatic import (
+        baseline_digest,
+        require_generated_npm_lock,
+        resolve_automatic_checks,
+    )
 
     original = host.automatic_checks
+    generated = original.get("generated_npm_lock")
+    if generated is not None and generated["run_id"] == host.run_id:
+        require_generated_npm_lock(original, unpack(source.archive))
     proposal = {
         "schema_version": original["schema_version"],
         "packages": [],

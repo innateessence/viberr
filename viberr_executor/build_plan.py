@@ -77,11 +77,20 @@ class Check:
 
 
 @dataclass(frozen=True)
+class NpmProject:
+    root: str
+    manifest: str
+    lock: str
+    node: str
+
+
+@dataclass(frozen=True)
 class BuildPlan:
     locks: tuple[Lock, ...]
     packages: tuple[Package, ...]
     checks: tuple[Check, ...]
     version: int = 1
+    npm_projects: tuple[NpmProject, ...] = ()
 
 
 def relative_path(value: Any, *, root: bool = False) -> str:
@@ -425,7 +434,10 @@ def require_separate_tool_targets(packages: tuple[Package, ...], count: int) -> 
 
 
 def parse_build_plan(data: Any, *, preparation: bool = False) -> BuildPlan:
-    data = _fields(data, {"schema_version", "locks", "packages", "checks"})
+    fields = {"schema_version", "locks", "packages", "checks"}
+    if isinstance(data, dict) and "npm_projects" in data:
+        fields.add("npm_projects")
+    data = _fields(data, fields)
     version = data["schema_version"]
     if type(version) is not int or version not in (1, 2):
         raise BuildPlanError("Unsupported build plan version.")
@@ -439,6 +451,11 @@ def parse_build_plan(data: Any, *, preparation: bool = False) -> BuildPlan:
         seen_locks.add(path)
         locks.append(Lock(path, _sha256(lock["sha256"])))
     packages = parse_packages(data["packages"], version)
+    npm_projects = ()
+    if "npm_projects" in data:
+        if version != 2:
+            raise BuildPlanError("npm projects require an Automatic build plan.")
+        npm_projects = parse_npm_projects(data["npm_projects"], seen_locks, packages)
     checks = tuple(_check(value, version) for value in _items(data["checks"], 1, 32))
     if version == 2:
         evidence = [entry for check in checks for entry in check.evidence]
@@ -458,7 +475,45 @@ def parse_build_plan(data: Any, *, preparation: bool = False) -> BuildPlan:
             )
     if len(canonical(data)) > MAX_PLAN_BYTES:
         raise BuildPlanError("Build plan exceeds its byte limit.")
-    return BuildPlan(tuple(locks), packages, checks, version)
+    return BuildPlan(tuple(locks), packages, checks, version, npm_projects)
+
+
+def parse_npm_projects(values, paths, packages):
+    from .npm_locks import NPM_LOCKS
+
+    targets = {
+        package.target
+        for package in packages
+        if package.name == "node"
+        and package.format == "tar"
+        and package_host(package) == "nodejs.org"
+    }
+    projects = {}
+    for value in _items(values, 1, 16):
+        row = _fields(value, set(NpmProject.__dataclass_fields__))
+        root = relative_path(row["root"], root=True)
+        manifest = relative_path(row["manifest"])
+        lock = relative_path(row["lock"])
+        node = relative_path(row["node"])
+        prefix = "" if root == "." else root + "/"
+        approved = {"node"}
+        if prefix:
+            approved.add(f"roots/{prefix}node")
+        if (
+            root in projects
+            or manifest != prefix + "package.json"
+            or lock not in {prefix + name for name in NPM_LOCKS}
+            or not {manifest, lock} <= paths
+            or node not in targets & approved
+            or ":" in node
+        ):
+            raise BuildPlanError(
+                "Each npm project must bind its own manifest, lock and verified Node tool."
+            )
+        if any(prefix + name in paths for name in NPM_LOCKS if prefix + name != lock):
+            raise BuildPlanError("Bind one npm lock per Automatic project root.")
+        projects[root] = NpmProject(root, manifest, lock, node)
+    return tuple(projects[root] for root in sorted(projects))
 
 
 def validate_locks(plan: BuildPlan, files: Mapping[str, tuple[int, bytes]]) -> None:

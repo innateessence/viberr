@@ -91,24 +91,38 @@ class NpmReleaseMissing(Rejected):
 def _npm_metadata(endpoint, path, *, exact):
     accept = "application/json" if exact else "application/vnd.npm.install-v1+json"
     try:
-        return _read_metadata(endpoint, path, accept)
+        record, _ = _read_metadata(endpoint, path, accept)
+        return record
     except PublisherNotFound:
         raise NpmReleaseMissing("The npm registry has no matching release.") from None
 
 
-def _read_metadata(endpoint, path, accept):
+def npm_packument(name, endpoint, *, remaining):
+    if not valid_npm_name(name) or remaining <= 0:
+        raise Rejected(
+            "npm metadata requires a bounded registry identity and byte allowance."
+        )
+    return _read_metadata(
+        endpoint,
+        "/" + quote(name, safe="@"),
+        "application/vnd.npm.install-v1+json",
+        limit=min(remaining, MAX_METADATA_BYTES),
+    )
+
+
+def _read_metadata(endpoint, path, accept, *, limit=MAX_METADATA_BYTES):
     with publisher_response(endpoint, NPM_HOST, path, accept=accept) as response:
         length = response_length(response)
         if length is None and not response.chunked:
             raise Rejected("npm registry metadata has no complete response framing.")
-        if length is not None and not 0 < length <= MAX_METADATA_BYTES:
+        if length is not None and not 0 < length <= limit:
             raise Rejected("npm registry metadata exceeds its byte limit.")
-        content = response.read(MAX_METADATA_BYTES + 1)
-        if not content or len(content) > MAX_METADATA_BYTES:
+        content = response.read(limit + 1)
+        if not content or len(content) > limit:
             raise Rejected("npm registry metadata exceeds its byte limit.")
         if length is not None and len(content) != length:
             raise Rejected("npm registry metadata is incomplete.")
-    return _json_record(content)
+    return _json_record(content), len(content)
 
 
 def _release_record(endpoint, name, constraint, lock):
