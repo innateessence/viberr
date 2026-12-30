@@ -3,6 +3,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -26,9 +27,15 @@ from .tool_resolution import (
     reviewed_packages,
     tool_resolution_context,
     tool_resolution_hosts,
+    validate_resolved_pins,
     validate_tool_resolution,
 )
-from .tool_resolution_task import go_archive, node_checksum, publisher_metadata
+from .tool_resolution_task import (
+    go_archive,
+    node_checksum,
+    publisher_metadata,
+    resolve_pins,
+)
 
 
 class ToolResolutionTests(unittest.TestCase):
@@ -124,6 +131,43 @@ class ToolResolutionTests(unittest.TestCase):
             self.assertEqual(
                 parse_packages([package_pin(package) for package in release]), release
             )
+
+    def test_identical_builtin_releases_share_one_publisher_pin_across_roots(self):
+        for name, version in (("node", "22.15.0"), ("go", "1.25.2")):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                requests = [
+                    {"name": name, "version": version, "root": "first"},
+                    {"name": name, "version": version, "root": "second"},
+                ]
+                token = "a" * 48
+                with patch(
+                    "viberr_executor.tool_resolution_task.publisher_metadata",
+                    return_value=("b" * 64, 893),
+                ) as metadata:
+                    pins = resolve_pins(
+                        requests,
+                        Path(directory),
+                        f"http://grant:{token}@172.17.0.42:3128",
+                    )
+                metadata.assert_called_once_with(name, version, ("172.17.0.42", token))
+                self.assertEqual(
+                    [pin["target"] for pin in pins],
+                    [f"roots/first/{name}", f"roots/second/{name}"],
+                )
+                self.assertEqual(
+                    validate_resolved_pins(pins, requests), parse_packages(pins)
+                )
+                for changes in (
+                    {"sha256": "c" * 64},
+                    {"sha256": "c" * 64, "size": 899},
+                ):
+                    with (
+                        self.subTest(changes=changes),
+                        self.assertRaisesRegex(Rejected, "conflicting pins"),
+                    ):
+                        validate_resolved_pins(
+                            [pins[0], {**pins[1], **changes}], requests
+                        )
 
     def test_environment_identity_survives_image_rebuild_and_detects_policy_changes(
         self,

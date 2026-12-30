@@ -1,8 +1,8 @@
-"""Worker contract for resolving tool IDs without accepting artifact URLs."""
+"""Worker contract for resolving bounded tool requests."""
 
 from dataclasses import asdict, replace
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 
 from .build_plan import (
@@ -14,9 +14,17 @@ from .build_plan import (
     junit_tool_path,
     package_host,
     parse_packages,
+    relative_path,
 )
 from .contracts import Profile, Rejected, canonical, digest, sha256
 from .dynamic_build import SETUP_PROFILE_ID, VALIDATION_PROFILE_ID, BuildWaiting
+from .tool_resolution_npm import (
+    NPM_HOST,
+    matches_npm_release,
+    npm_tarball_url,
+    valid_npm_constraint,
+    valid_npm_name,
+)
 
 TOOL_RESOLUTION_PROFILE_ID = "dynamic-tool-resolution"
 TOOL_RESOLUTION_ARGV = (
@@ -32,9 +40,11 @@ TOOL_RESOLUTION_HOSTS = (
     "go.dev",
     "mirrors.huaweicloud.com",
     "nodejs.org",
+    NPM_HOST,
     "repo.maven.apache.org",
 )
 TOOL_RESOLUTION_SCHEMA = 1
+MAX_TOOL_REQUESTS = 24
 CATALOG_FILES = tuple(
     Path(__file__).with_name(name) for name in ("tool_release.lock", "tool_maven.lock")
 )
@@ -134,33 +144,67 @@ def automatic_environment(profiles):
 
 
 def parse_tool_requests(requests):
-    if not isinstance(requests, list) or not 1 <= len(requests) <= len(OPTIONS):
-        raise Rejected(
-            "Tool resolution requires a bounded list of exact tool requests."
-        )
+    if not isinstance(requests, list) or not 1 <= len(requests) <= MAX_TOOL_REQUESTS:
+        raise Rejected("Tool resolution requires a bounded list of tool requests.")
+    supported = {name: version for name, version, _ in OPTIONS}
+    normalized = {}
+    target_roots = {}
     for row in requests:
         if (
             not isinstance(row, dict)
-            or set(row) != {"name", "version"}
-            or not (
-                isinstance(row["name"], str)
-                and re.fullmatch(r"[a-z0-9-]{1,32}", row["name"])
-                and isinstance(row["version"], str)
-                and re.fullmatch(r"[0-9][0-9.]{0,31}", row["version"])
-            )
+            or not {"name", "version"} <= row.keys() <= {"name", "version", "root"}
+            or not isinstance(row["name"], str)
+            or not isinstance(row["version"], str)
         ):
-            raise Rejected("Tool requests accept only a name and an exact version.")
-    if len({row["name"] for row in requests}) != len(requests):
-        raise Rejected("Tool resolution accepts one version of each tool.")
-    supported = {name: version for name, version, _ in OPTIONS}
-    for row in requests:
+            raise Rejected("Tool requests accept a name, version, and optional root.")
         name, version = row["name"], row["version"]
-        if version == supported.get(name) or (
-            name in PUBLISHERS and VERSION.fullmatch(version)
+        root = relative_path(row.get("root", "."), root=True)
+        if (root, name) in normalized:
+            raise Rejected("Tool resolution accepts one version of each tool per root.")
+        if name.startswith("npm:"):
+            package = name[4:]
+            if not valid_npm_name(package) or not valid_npm_constraint(version):
+                raise Rejected(
+                    "npm tool requests require a package and stable version constraint."
+                )
+            targets = (f"npm/{package}",)
+        else:
+            if (
+                not re.fullmatch(r"[a-z0-9-]{1,32}", name)
+                or len(version) > 32
+                or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version)
+            ):
+                raise Rejected(
+                    "Built-in tool requests require a name and exact version."
+                )
+            if version != supported.get(name) and not (
+                name in PUBLISHERS and VERSION.fullmatch(version)
+            ):
+                raise ToolUnavailable(f"The worker cannot resolve {name} {version}.")
+            targets = tuple(
+                package.target
+                for package in reviewed_packages().get((name, version), ())
+            ) or (name,)
+        for target in targets:
+            scoped = tool_target(root, target)
+            if target_roots.setdefault(scoped, root) != root:
+                raise Rejected("Tool install paths overlap across project roots.")
+        normalized[root, name] = {"name": name, "version": version}
+        if root != ".":
+            normalized[root, name]["root"] = root
+    for target, root in target_roots.items():
+        if any(
+            target_roots.get(parent.as_posix(), root) != root
+            for parent in PurePosixPath(target).parents
         ):
-            continue
-        raise ToolUnavailable(f"The worker cannot resolve {name} {version}.")
-    return sorted(requests, key=lambda row: row["name"])
+            raise Rejected("Tool install paths overlap across project roots.")
+    return [normalized[key] for key in sorted(normalized)]
+
+
+def tool_target(root, target):
+    if root == ".":
+        return target
+    return relative_path(f"roots/{root}/{target}")
 
 
 def tool_resolution_context(requests, worker_binding, *, junit_tools=()):
@@ -279,6 +323,9 @@ def tool_resolution_hosts(requests):
     hosts = set()
     for row in parse_tool_requests(requests):
         tool = row["name"], row["version"]
+        if row["name"].startswith("npm:"):
+            hosts.add(NPM_HOST)
+            continue
         reviewed = reviewed_packages().get(tool)
         if reviewed is None:
             hosts.update(PUBLISHERS[tool[0]])
@@ -297,7 +344,7 @@ def publisher_archive(name, version):
     raise ToolUnavailable("The worker has no publisher for this tool.")
 
 
-def publisher_pin(name, version, checksum, size):
+def publisher_pin(name, version, checksum, size, *, root="."):
     return {
         "name": name,
         "version": version,
@@ -305,7 +352,28 @@ def publisher_pin(name, version, checksum, size):
         "sha256": sha256(checksum),
         "size": size,
         "format": "tar",
-        "target": name,
+        "target": tool_target(root, name),
+        "strip_components": 1,
+    }
+
+
+def reviewed_tool_pins(name, version, root):
+    return [
+        {**package_pin(package), "target": tool_target(root, package.target)}
+        for package in reviewed_packages().get((name, version), ())
+    ]
+
+
+def npm_tool_pin(name, version, checksum, integrity, size, *, root="."):
+    return {
+        "name": name,
+        "version": version,
+        "url": npm_tarball_url(name, version),
+        "sha256": checksum,
+        "sha512": integrity,
+        "size": size,
+        "format": "tar",
+        "target": tool_target(root, f"npm/{name}"),
         "strip_components": 1,
     }
 
@@ -313,16 +381,40 @@ def publisher_pin(name, version, checksum, size):
 def validate_resolved_pins(pins, requests):
     packages = parse_packages(pins)
     expected = []
-    for row in requests:
+    by_url = {}
+    for package in packages:
+        integrity = (package.sha256, package.sha512, package.size)
+        if by_url.setdefault(package.url, integrity) != integrity:
+            raise Rejected("The tool resolver reported conflicting pins for a release.")
+    for row in parse_tool_requests(requests):
         name, version = row["name"], row["version"]
-        known = reviewed_packages().get((name, version))
-        if known is not None:
-            expected.extend(package_pin(package) for package in known)
+        root = row.get("root", ".")
+        known = reviewed_tool_pins(name, version, root)
+        if known:
+            expected.extend(known)
             continue
         if len(expected) >= len(packages):
             raise Rejected("The tool resolver did not report a requested release.")
         package = packages[len(expected)]
-        expected.append(publisher_pin(name, version, package.sha256, package.size))
+        if name.startswith("npm:"):
+            if not package.sha512 or not matches_npm_release(package.version, version):
+                raise Rejected(
+                    "The npm release does not verify the requested constraint."
+                )
+            expected.append(
+                npm_tool_pin(
+                    name[4:],
+                    package.version,
+                    package.sha256,
+                    package.sha512,
+                    package.size,
+                    root=root,
+                )
+            )
+        else:
+            expected.append(
+                publisher_pin(name, version, package.sha256, package.size, root=root)
+            )
     if pins != expected:
         raise Rejected("Tool resolution pins differ from the requested tool releases.")
     return packages

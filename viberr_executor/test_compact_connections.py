@@ -29,6 +29,7 @@ from .client import ExecutorNotFound
 from .compact_connections import WorkerConnections
 from .contracts import Conflict, Rejected, canonical, digest
 from .dynamic_build import SETUP_PROFILE_ID
+from .tool_resolution import TOOL_RESOLUTION_PROFILE_ID
 from .managed_login import account_fingerprint, install_login, write_login_record
 from .secret_material import redact
 from .test_browser_login import CODEX_TEST_ID
@@ -532,6 +533,23 @@ class ConnectionTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(Rejected, "registered profile"):
             self.manager.activate(self.worker.scope)
+
+    def test_registry_grant_is_bound_to_the_running_tool_resolver(self):
+        self.worker.scope["phase"] = "setup"
+        self.worker.build_setup = {
+            "profile_id": TOOL_RESOLUTION_PROFILE_ID,
+            "hosts": ["registry.npmjs.org"],
+        }
+        token = self.manager.activate(self.worker.scope)["token"]
+        self.assertEqual(
+            self.manager.grant(token, host="registry.npmjs.org")["provider"], "setup"
+        )
+        for host in ("nodejs.org", "pypi.org", "www.npmjs.com"):
+            with self.assertRaises(Rejected):
+                self.manager.grant(token, host=host)
+        self.manager.revoke(self.worker.scope, token)
+        with self.assertRaises(Rejected):
+            self.manager.grant(token, host="registry.npmjs.org")
 
     def test_validation_cannot_receive_public_egress(self):
         self.worker.scope["phase"] = "validation"

@@ -20,17 +20,25 @@ from .build_downloads import (
     response_length,
 )
 from .build_packages import materialize_packages
-from .build_plan import MAX_PACKAGE_BYTES, MAX_PLAN_BYTES, BuildPlan
+from .build_plan import MAX_DOWNLOAD_BYTES, MAX_PACKAGE_BYTES, MAX_PLAN_BYTES, BuildPlan
 from .contracts import Rejected, canonical
 from .dynamic_build import BuildWaiting
 from .tool_resolution import (
     ToolUnavailable,
     check_tool_resolution_context,
-    package_pin,
+    npm_tool_pin,
     publisher_archive,
     publisher_pin,
-    reviewed_packages,
+    reviewed_tool_pins,
+    tool_target,
     validate_resolved_pins,
+)
+from .tool_resolution_npm import (
+    NPM_ORIGIN,
+    NpmRelease,
+    npm_release,
+    stage_npm_release,
+    verify_npm_manifest,
 )
 
 NODE_METADATA_LIMIT = 64 * 1024
@@ -49,9 +57,14 @@ TOOL_WAIT_REASONS = {
 
 def _metadata(endpoint, host, path, limit):
     with publisher_response(endpoint, host, path) as response:
+        length = response_length(response)
+        if length is not None and not 0 < length <= limit:
+            raise ToolUnavailable("Publisher metadata exceeds its byte limit.")
         data = response.read(limit + 1)
         if not data or len(data) > limit:
             raise ToolUnavailable("Publisher metadata exceeds its byte limit.")
+        if length is not None and len(data) != length:
+            raise ToolUnavailable("Publisher metadata is incomplete.")
         return data
 
 
@@ -121,14 +134,85 @@ def publisher_metadata(name, version, endpoint):
     return checksum, size
 
 
-def _release_pin(name, version, proxy):
+def _release_pin(name, version, endpoint):
     try:
-        checksum, size = publisher_metadata(name, version, _proxy(proxy))
+        checksum, size = publisher_metadata(name, version, endpoint)
         return publisher_pin(name, version, checksum, size)
     except (OSError, HTTPException, Rejected, ValueError, RecursionError):
         raise ToolUnavailable(
             f"The approved publisher could not verify {name} {version}."
         ) from None
+
+
+def resolve_pins(requests, directory, proxy):
+    endpoint = _proxy(proxy)
+    prepared = []
+    npm_requests = {}
+    npm_releases = {}
+    publisher_pins = {}
+    known_bytes = {}
+    for row in requests:
+        name, version = row["name"], row["version"]
+        root = row.get("root", ".")
+        if name.startswith("npm:"):
+            key = name, version
+            if key not in npm_requests:
+                try:
+                    release = npm_release(name[4:], version, endpoint)
+                except (OSError, HTTPException, ValueError, RecursionError):
+                    raise ToolUnavailable(
+                        f"The npm registry could not verify {name[4:]} {version}."
+                    ) from None
+                if npm_releases.setdefault(release.url, release) != release:
+                    raise ToolUnavailable(
+                        "The npm registry returned conflicting release metadata."
+                    )
+                npm_requests[key] = release
+            prepared.append((root, npm_requests[key]))
+        else:
+            known = reviewed_tool_pins(name, version, root)
+            if not known:
+                key = name, version
+                if key not in publisher_pins:
+                    publisher_pins[key] = _release_pin(name, version, endpoint)
+                pin = publisher_pins[key]
+                known = [{**pin, "target": tool_target(root, pin["target"])}]
+            known_bytes.update((pin["sha256"], pin["size"]) for pin in known)
+            prepared.append((root, known))
+    remaining = MAX_DOWNLOAD_BYTES - sum(known_bytes.values())
+    if (
+        remaining < 0
+        or sum(
+            1 if isinstance(group, NpmRelease) else len(group) for _, group in prepared
+        )
+        > 512
+    ):
+        raise Rejected("Tool resolution exceeds the aggregate package budget.")
+
+    pins = []
+    staged = {}
+    for root, group in prepared:
+        if not isinstance(group, NpmRelease):
+            pins.extend(group)
+            continue
+        if group.url not in staged:
+            try:
+                staged[group.url] = stage_npm_release(
+                    group, directory, endpoint, remaining=remaining
+                )
+            except HTTPException:
+                raise PackageError(
+                    "The npm archive download was interrupted.",
+                    setup_exit=DownloadExit.UNAVAILABLE,
+                ) from None
+            remaining -= staged[group.url][1]
+        checksum, size = staged[group.url]
+        pins.append(
+            npm_tool_pin(
+                group.name, group.version, checksum, group.sha512, size, root=root
+            )
+        )
+    return pins
 
 
 def _read_json(path):
@@ -159,21 +243,32 @@ def run(environment):
         document = _read_json(Path(environment["VIBERR_CONTEXT"]))
         document = check_tool_resolution_context(document, document["worker_binding"])
         proxy = environment.get("HTTPS_PROXY", "")
-        pins = []
-        for row in document["requests"]:
-            name, version = row["name"], row["version"]
-            known = reviewed_packages().get((name, version))
-            if known is None:
-                pins.append(_release_pin(name, version, proxy))
-            else:
-                pins.extend(package_pin(package) for package in known)
-        plan = BuildPlan((), validate_resolved_pins(pins, document["requests"]), (), 2)
         directory = Path(environment["VIBERR_BUILD_PACKAGES"])
+        pins = resolve_pins(document["requests"], directory, proxy)
+        packages = validate_resolved_pins(pins, document["requests"])
+        receipt = canonical(pins)
+        if len(receipt) > MAX_PLAN_BYTES:
+            raise Rejected("The verified tool pins exceed their receipt byte limit.")
+        plan = BuildPlan((), packages, (), 2)
         download_packages(plan, directory, proxy)
-        if document["junit_tools"]:
+        npm_packages = tuple(
+            package for package in packages if package.url.startswith(NPM_ORIGIN + "/")
+        )
+        if document["junit_tools"] or npm_packages:
             validation = directory / RESOLVED_TOOLS
             validation.mkdir(mode=0o700)
-            materialize_packages(plan, directory, validation / "tools")
+            tools = validation / "tools"
+            materialize_packages(
+                plan if document["junit_tools"] else BuildPlan((), npm_packages, (), 2),
+                directory,
+                tools,
+            )
+            for package in npm_packages:
+                verify_npm_manifest(package, tools)
+                print(
+                    f"Verified {package.name} {package.version} with npm registry SHA-512 and archive identity.",
+                    flush=True,
+                )
             for path in document["junit_tools"]:
                 try:
                     verify_junit_tool(validation, "${TOOLS}/" + path, sealed=False)
@@ -181,7 +276,7 @@ def run(environment):
                     print(f"Unavailable JUnit launcher: {path}", flush=True)
                     return TOOL_LAUNCHER_EXIT
         with (directory / RESOLVED_PINS).open("xb") as stream:
-            stream.write(canonical(pins))
+            stream.write(receipt)
         print("Requested tool artifacts verified.", flush=True)
         return 0
     except ToolUnavailable as error:
