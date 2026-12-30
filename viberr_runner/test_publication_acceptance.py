@@ -420,8 +420,39 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
             limits,
             network_hosts=TOOL_RESOLUTION_HOSTS,
         )
+        project_task = (
+            "/usr/local/bin/python",
+            "-I",
+            "-m",
+            "viberr_executor.project_setup_task",
+        )
+        project_acquire = Profile(
+            "project-acquire",
+            1,
+            image,
+            "setup",
+            (*project_task, "acquire"),
+            limits,
+            network_hosts=PACKAGE_HOSTS,
+            backend_secret_env="",
+            database_image="",
+        )
+        project_setup = Profile(
+            "project-setup",
+            1,
+            image,
+            "setup",
+            (*project_task, "setup"),
+            limits,
+            network_hosts=(),
+            backend_secret_env="",
+            database_image="",
+        )
         setups = [value for value in installed if value.phase == "setup"]
-        self.assertCountEqual(setups, [python_setup, build_setup, tool_setup])
+        self.assertCountEqual(
+            setups,
+            [python_setup, build_setup, tool_setup, project_acquire, project_setup],
+        )
         self.assertTrue(
             all(
                 not value.backend_secret_env and not value.database_image
@@ -436,6 +467,8 @@ class NativeAcceptanceEvidenceTests(unittest.TestCase):
             python_setup.profile_id: python_hosts,
             build_setup.profile_id: build_hosts,
             tool_setup.profile_id: tool_hosts,
+            project_acquire.profile_id: build_hosts,
+            project_setup.profile_id: set(),
         }
         for profile in installed:
             with self.subTest(profile=profile.profile_id):
