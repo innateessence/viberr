@@ -12,7 +12,11 @@ from viberr_app.workspace_navigation import return_link, return_query
 from viberr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
 
 from work_queue.models import IssueDecision, QueueItem
-from work_queue.services import review_retry_available
+from work_queue.services import (
+    automatic_wait_attempt,
+    automatic_wait_can_retry,
+    review_retry_available,
+)
 
 from .build_outputs import build_output_metadata
 from .configuration import (
@@ -436,6 +440,12 @@ def detail(request, run_id):
             "run": safe_run,
             "automatic_check_summary": automatic_check_summary(
                 run, safe_run, redaction=redaction
+            ),
+            "automatic_retry": bool(
+                getattr(safe_run, "automatic_outcome", "")
+                and run.item_id
+                and automatic_wait_attempt(run.item, run)
+                and automatic_wait_can_retry(run.item, run)
             ),
             "show_build_outputs": show_build_outputs,
             "build_outputs": build_output_metadata(run) if show_build_outputs else [],

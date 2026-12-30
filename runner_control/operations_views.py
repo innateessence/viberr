@@ -41,6 +41,7 @@ def retry(request, run_id):
     from django.contrib import messages
     from work_queue.models import QueueItem
     from work_queue.services import requeue_items
+    from viberr_runner.automatic import TERMINAL_OUTCOMES
     from .models import Run
 
     run = get_object_or_404(Run, pk=run_id)
@@ -70,7 +71,14 @@ def retry(request, run_id):
             "Retry requested; the current native attempt keeps ownership until termination is confirmed.",
         )
     elif result["held"]:
-        messages.warning(request, "Existing delivery must be reconciled before retry.")
+        messages.warning(
+            request,
+            (
+                "This attempt cannot safely be retried. Check the issue and its current readiness in Queue."
+                if run.native_outcome in TERMINAL_OUTCOMES
+                else "Existing delivery must be reconciled before retry."
+            ),
+        )
     elif result["requeued"]:
         messages.success(request, "Work queued for a new attempt.")
     else:

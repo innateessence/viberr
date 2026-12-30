@@ -2775,6 +2775,26 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertEqual(self.executor.started, [])
         self.assertEqual(self.queue.plans, [])
 
+    def test_worker_environment_change_stops_automatic_retry_before_agent_start(self):
+        self.automatic_issue()
+        self.state["run"]["run"]["configuration_snapshot"].update(
+            automatic_environment="a" * 64,
+            automatic_environment_retry=True,
+        )
+        capabilities = self.executor.capabilities
+        with patch.object(
+            self.executor,
+            "capabilities",
+            side_effect=lambda: {**capabilities(), "automatic_environment": "b" * 64},
+        ):
+            self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.started_profiles(), [])
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "waiting")
+        self.assertIn(
+            "Automatic environment changed after the claim",
+            self.queue.finishes[-1]["error_summary"],
+        )
+
 
 class FactoryRoleContractTests(unittest.TestCase):
     def test_specification_can_add_but_not_rewrite_accepted_criteria(self):

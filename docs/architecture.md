@@ -130,8 +130,17 @@ Projects with larger dependency closures can supply their artifact pins in a
 declared source manifest. Changed dependencies require a reconciled package
 closure. Mandatory outputs include JUnit results with executed tests and
 any declared lint or archive evidence. History records the discovery, verified
-results, or a precise **Waiting** or **Needs input** reason. An unresolved check
-releases the claim after resource termination and requires an explicit retry.
+results, or a precise **Waiting for environment**, **Waiting**, or **Needs input**
+reason. An unresolved check releases the claim after resource termination. Queue
+can offer one automatic retry on the same source and original runner profile
+when that profile's checks or the qualified worker's Automatic capabilities
+change. The claim checks the condition again and the runner checks the worker
+before starting an agent. A worker restart, new schedule window, or quota
+refill does not release that wait. When setup or issue requirements need a
+decision, review the saved reason and use **Retry after changes**. An edited
+issue must be reset for assessment before another implementation attempt.
+For a current assessment asking for input, **Reassess** returns the issue to
+the normal assessment queue and records the operator action.
 
 Account login is explicit operator activity. The app binds browser login requests
 to one saved connection, version, browser session and the enrolled runner. The

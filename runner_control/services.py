@@ -22,7 +22,12 @@ from viberr_runner.private_fix import (
 from viberr_runner.private_fix import operation_id as private_fix_operation
 
 from work_queue.models import QueueItem
-from work_queue.services import claim_item, finish_item, reserve_triage
+from work_queue.services import (
+    claim_item,
+    finish_item,
+    requeue_environment_claim,
+    reserve_triage,
+)
 from work_queue.trial_scope import (
     TRIAL_SCOPE_CONFLICT,
     current_trial_scope,
@@ -31,6 +36,7 @@ from work_queue.trial_scope import (
 )
 
 from .auth import token_digest
+from .automatic_recovery import qualified_automatic_environment
 from .configuration import locked_configuration_snapshot
 from .models import Run, RunEvidence, RunnerController, RunnerIdentity
 
@@ -295,6 +301,7 @@ def claim_run(
     review = current.source == QueueItem.Source.PULL
     analysis = current.source == QueueItem.Source.ANALYSIS
     triage = selection["workflow"] == "triage"
+    environment_retry = current.status == QueueItem.Status.FAILED
     revision, snapshot = locked_configuration_snapshot(
         project,
         profile["revision"],
@@ -303,7 +310,22 @@ def claim_run(
         analysis=analysis,
         triage=triage,
         document=profile,
+        environment_retry=environment_retry,
     )
+    automatic = not (triage or review or analysis) and automatic_project(snapshot)
+    environment = (
+        qualified_automatic_environment(runner)
+        if automatic or environment_retry
+        else ""
+    )
+    if environment_retry and not requeue_environment_claim(
+        current, runner, snapshot, environment
+    ):
+        raise RunConflict(
+            "The Automatic environment is still blocked; fetch candidates again."
+        )
+    if environment_retry:
+        snapshot["automatic_environment_retry"] = True
     if triage:
         item = reserve_triage(current, run_id=run_id)
     else:
@@ -361,6 +383,8 @@ def claim_run(
         )
         if outputs:
             snapshot["build_outputs"] = outputs
+    if automatic and environment:
+        snapshot["automatic_environment"] = environment
     if (
         not triage
         and snapshot.get("execution_kind") == "native"

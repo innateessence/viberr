@@ -14,7 +14,8 @@ MAX_PROPOSAL = 16 * 1024
 MAX_FROZEN_PROPOSAL = 224 * 1024
 MAX_MANIFEST = 256 * 1024
 MAX_INPUTS = 128
-TERMINAL_OUTCOMES = {"needs_input", "waiting"}
+ENVIRONMENT_BLOCKED = "environment_blocked"
+TERMINAL_OUTCOMES = {"needs_input", "waiting", ENVIRONMENT_BLOCKED}
 DEPENDENCY_FILENAMES = {
     "cargo.toml",
     "composer.json",
@@ -79,8 +80,12 @@ PROMPT_SCHEMA = {
 
 
 class AutomaticChecksError(ValueError):
-    def __init__(self, message, outcome="needs_input"):
+    environment_blocker = False
+
+    def __init__(self, message, outcome="needs_input", *, environment_blocker=False):
         self.outcome = outcome
+        if environment_blocker:
+            self.environment_blocker = True
         super().__init__(message)
 
 

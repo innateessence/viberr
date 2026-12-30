@@ -6,7 +6,7 @@ from credentials.models import RunnerPreflightGrant, SubscriptionLogin
 from viberr_runner.automatic import automatic_project
 from viberr_runner.token_budgets import valid_policy
 from work_queue.models import QueueItem
-from work_queue.services import claimable_items
+from work_queue.services import automatic_environment_candidates, claimable_items
 from work_queue.trial_scope import current_trial_scope
 
 from .configuration import shared_configuration
@@ -128,6 +128,8 @@ def item_binding(item, *, retained_request_id=None):
             item.pk,
             item.project_id,
             item.source,
+            item.status,
+            str(item.claim_token) if item.status == QueueItem.Status.FAILED else "",
             item.priority,
             item.issue_revision,
             item.assessment_version,
@@ -158,6 +160,11 @@ def selections(runner, configuration, *, manual_only):
     ):
         return [], documents, False
     choices = eligible_pairs(documents.values())
+    environment_retries = (
+        {}
+        if manual_only
+        else automatic_environment_candidates(runner, choices["native"])
+    )
     limits = {
         profile_id: profile["global"]["tasks_per_turn"]
         for profile_id, profile in documents.items()
@@ -182,6 +189,7 @@ def selections(runner, configuration, *, manual_only):
         include_triage=True,
         include_retained=True,
         triage_project_ids=choices["triage"],
+        environment_retry_ids=environment_retries,
         followup_configurations={
             project_id: configs.values()
             for project_id, configs in followup_configurations.items()
@@ -202,6 +210,9 @@ def selections(runner, configuration, *, manual_only):
         if documentation.wait_reason(item, workflow):
             continue
         eligible = choices[workflow][item.project_id]
+        if item.status == QueueItem.Status.FAILED:
+            retry_profile = environment_retries[item.pk]
+            eligible = {retry_profile: eligible[retry_profile]}
         marker = retained.get(item.pk)
         if marker is not None:
             if manual_only or marker.replay_id is not None:

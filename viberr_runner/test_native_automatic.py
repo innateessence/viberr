@@ -24,8 +24,10 @@ from .test_native_validation import ClientFixture
 SDK_AVAILABLE = importlib.util.find_spec("viberr_executor") is not None
 if SDK_AVAILABLE:
     from viberr_executor.artifacts import pack
+    from viberr_executor.build_downloads import SETUP_WAIT_REASONS, DownloadExit
     from viberr_executor.build_plan import PACKAGE_HOSTS
     from viberr_executor.contracts import Rejected, canonical, digest
+    from viberr_executor.dynamic_build import BUILD_WAITING_EXPORT_ERROR
     from viberr_executor.validation_profile import (
         AUTOMATIC_DEPENDENCY_DIGEST,
         AUTOMATIC_PROFILE_ID,
@@ -84,7 +86,7 @@ class AutomaticClient(ClientFixture):
             result.update(
                 exit_code=20,
                 wait_reason="A pinned build package was unavailable.",
-                export_error="The verified build environment is unavailable.",
+                export_error=BUILD_WAITING_EXPORT_ERROR,
             )
             result.pop("artifact")
         elif manifest["phase"] == "setup":
@@ -400,6 +402,79 @@ class NativeAutomaticTests(unittest.TestCase):
                 evidence["automatic_blocker"], "A pinned build package was unavailable."
             )
             self.assertEqual(evidence["state"], "waiting")
+
+    def test_setup_environment_recovery_requires_a_typed_protected_result(self):
+        self.client.fail_setup = True
+        session = self.prepare()
+        self.runner.start(session)
+        setup = self.client.started[0]
+        saved = self.client.status(setup)["result"]
+        for exit_code in DownloadExit:
+            with self.subTest(exit_code=exit_code):
+                saved.update(
+                    exit_code=int(exit_code),
+                    wait_reason=SETUP_WAIT_REASONS[exit_code],
+                    export_error=BUILD_WAITING_EXPORT_ERROR,
+                )
+                self.client.seal(setup)
+                observed = self.runner.status(session)
+                self.assertEqual(observed["state"], "waiting")
+                self.assertEqual(
+                    observed["automatic_blocker"], SETUP_WAIT_REASONS[exit_code]
+                )
+                self.assertEqual(
+                    observed["environment_blocker"], exit_code != DownloadExit.INTEGRITY
+                )
+
+    def test_setup_environment_recovery_rejects_contradictory_receipts(self):
+        self.client.fail_setup = True
+        session = self.prepare()
+        self.runner.start(session)
+        setup = self.client.started[0]
+        saved = self.client.status(setup)["result"]
+        environment_receipt = {
+            **saved,
+            "exit_code": int(DownloadExit.WORKSPACE),
+            "wait_reason": SETUP_WAIT_REASONS[DownloadExit.WORKSPACE],
+            "export_error": BUILD_WAITING_EXPORT_ERROR,
+        }
+        deadline = datetime.fromisoformat(
+            self.client.manifests[setup]["deadline"]
+        ).timestamp()
+        for overrides in (
+            {"exit_code": str(DownloadExit.WORKSPACE)},
+            {"wait_reason": SETUP_WAIT_REASONS[DownloadExit.UNAVAILABLE]},
+            {"wait_reason": ""},
+            {
+                "export_error": "Worker task failed; inspect bounded redacted diagnostics."
+            },
+            {
+                "export_error": "Phase evidence was rejected after confirmed process cleanup."
+            },
+            {"export_error": ""},
+            {"canceled": True},
+            {"timed_out": True},
+            {"log_truncated": True},
+            {"ended_at": deadline},
+            {"started_at": saved["ended_at"] + 1},
+            {"error": "Unknown failure"},
+            {"artifact": {}},
+            {"dynamic_build": None},
+            {"automatic_checks": {}},
+            {"tool_resolution": {}},
+        ):
+            with self.subTest(overrides=overrides):
+                saved.clear()
+                saved.update(environment_receipt, **overrides)
+                self.client.seal(setup)
+                observed = self.runner.status(session)
+                self.assertEqual(observed["state"], "waiting")
+                self.assertFalse(observed["environment_blocker"])
+
+        saved.clear()
+        saved.update(environment_receipt)
+        with self.assertRaisesRegex(Rejected, "sealed worker receipt"):
+            self.runner.status(session)
 
     def test_zero_exit_cannot_cover_missing_or_changed_protected_report(self):
         session = self.prepare()

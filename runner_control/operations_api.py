@@ -81,7 +81,10 @@ def _removed(runner, run_id, status, resource):
 @runner_api_view("POST")
 def health(request):
     from .models import RunnerHealth
-    from viberr_runner.worker_health import WORKER_QUALIFICATION
+    from viberr_runner.worker_health import (
+        WORKER_QUALIFICATION,
+        valid_automatic_environment,
+    )
 
     counters = ("free_bytes", "minimum_free_bytes", "removed", "missing", "busy")
     data = read_body(
@@ -93,6 +96,7 @@ def health(request):
             *CONNECTION_REASONS,
             "worker_qualification",
             "worker_qualification_checked_at",
+            "automatic_environment",
         ],
     )
     for key in (*counters, *(key for key in CONNECTION_COUNTS if key in data)):
@@ -112,6 +116,15 @@ def health(request):
             raise ValidationError(
                 {"worker_qualification_checked_at": "Send a Unix timestamp."}
             )
+    if "automatic_environment" in data and (
+        data.get("worker_qualification") != "qualified"
+        or not valid_automatic_environment(data["automatic_environment"])
+    ):
+        raise ValidationError(
+            {
+                "automatic_environment": "Send a digest for a qualified Automatic environment."
+            }
+        )
     from .configuration import shared_configuration
 
     secrets = [

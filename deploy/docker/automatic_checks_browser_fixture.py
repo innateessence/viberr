@@ -498,7 +498,11 @@ def add_issue_assessments():
 def add_queue_readiness():
     from datetime import UTC, datetime
 
+    from django.utils import timezone
     from projects.models import Project, ProjectMode, ValidationChecks
+    from runner_control.auth import token_digest
+    from runner_control.models import Run, RunEvidence, RunnerIdentity
+    from viberr_runner.automatic import ENVIRONMENT_BLOCKED
     from work_queue.decisions import assessment_input_digest, triage_identity
     from work_queue.github import issue_revision
     from work_queue.models import QueueItem
@@ -675,6 +679,49 @@ def add_queue_readiness():
             title="Check the runbook",
             instructions="Read the updated registry runbook.",
         )
+        identity, _ = RunnerIdentity.objects.get_or_create(
+            name="queue-blocker-fixture", defaults={"enabled": False}
+        )
+        for title, outcome, reason in (
+            (
+                "Run the registry snapshot checks",
+                ENVIRONMENT_BLOCKED,
+                "The qualified worker has no approved SDK package.",
+            ),
+            (
+                "Verify cache behavior offline",
+                "needs_input",
+                "Which offline test command should verify cache precedence?",
+            ),
+        ):
+            item = QueueItem.objects.create(
+                project=project,
+                title=title,
+                status=QueueItem.Status.FAILED,
+                claim_token=uuid4(),
+                finished_at=timezone.now(),
+                error_summary=reason,
+            )
+            run = Run.objects.create(
+                runner=identity,
+                item=item,
+                state=Run.State.COMPLETED,
+                stage=Run.Stage.FINISHED,
+                finished_at=item.finished_at,
+                result_status=QueueItem.Status.FAILED,
+                native_outcome=outcome,
+                error_summary=reason,
+                claim_digest=token_digest(str(item.claim_token)),
+                configuration_snapshot={
+                    "execution_kind": "native",
+                    "execution_policy": {
+                        "validation_profile": ValidationChecks.AUTOMATIC
+                    },
+                },
+            )
+            RunEvidence.objects.create(
+                run=run, operation_id=uuid4(), kind="native_termination", payload={}
+            )
 
 
 def add_subscription_windows():

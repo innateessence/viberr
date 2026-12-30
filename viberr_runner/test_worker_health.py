@@ -45,8 +45,12 @@ class WorkerHealthTests(TestCase):
         )
         self.assertEqual(observer(), report)
         capabilities.assert_called_once()
+        capabilities.return_value["automatic_environment"] = "a" * 64
+        self.assertEqual(WorkerHealth()()["automatic_environment"], "a" * 64)
         capabilities.return_value["qualified"] = False
-        self.assertEqual(WorkerHealth()()["worker_qualification"], "unqualified")
+        unqualified = WorkerHealth()()
+        self.assertEqual(unqualified["worker_qualification"], "unqualified")
+        self.assertNotIn("automatic_environment", unqualified)
         capabilities.side_effect = ExecutorUnavailable("internal details")
         self.assertEqual(WorkerHealth()()["worker_qualification"], "unavailable")
 
