@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 import re
 
-from .native_contract import NativeContractError, canonical, digest
+from .native_contract import NativeContractError, canonical, digest, identifier
 from .native_workspace import atomic_bytes
 from .workspaces import private_directory
 
@@ -14,6 +14,29 @@ MAX_PROPOSAL = 16 * 1024
 MAX_FROZEN_PROPOSAL = 224 * 1024
 MAX_MANIFEST = 256 * 1024
 MAX_INPUTS = 128
+MAX_TOOL_REQUESTS = 24
+LEGACY_RECEIPT_FIELDS = {
+    "operation_id",
+    "source_digest",
+    "catalog_digest",
+    "receipt_digest",
+    "packages_digest",
+}
+RESOLUTION_BINDING_FIELDS = {
+    "source_digest",
+    "operation_id",
+    "policy_digest",
+    "proposal_digest",
+    "worker_boot",
+}
+RESOLUTION_RECEIPT_FIELDS = (
+    LEGACY_RECEIPT_FIELDS
+    | RESOLUTION_BINDING_FIELDS
+    | {
+        "schema_version",
+        "request_digest",
+    }
+)
 ENVIRONMENT_BLOCKED = "environment_blocked"
 TERMINAL_OUTCOMES = {"needs_input", "waiting", ENVIRONMENT_BLOCKED}
 DEPENDENCY_FILENAMES = {
@@ -45,6 +68,16 @@ BUILD_FILENAMES = {
     "settings.gradle",
     "settings.gradle.kts",
 }
+VERSION_FILENAMES = {
+    ".go-version",
+    ".java-version",
+    ".node-version",
+    ".nvmrc",
+    ".python-version",
+    ".ruby-version",
+    ".sdkmanrc",
+    ".tool-versions",
+}
 LOCK_NAME = re.compile(
     r"(?:^|[._-])(?:lock|locks|lockfile|lockb)(?:\.(?:json|ya?ml|toml|xml|txt|hcl))?$"
 )
@@ -54,6 +87,10 @@ NPM_NUMBER = r"(?:0|[1-9][0-9]*)"
 NPM_IDENTIFIER = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 NPM_VERSION = re.compile(
     rf"{NPM_NUMBER}\.{NPM_NUMBER}\.{NPM_NUMBER}(?:-{NPM_IDENTIFIER})?(?:\+{NPM_IDENTIFIER})?"
+)
+NPM_REQUEST_NUMBER = r"(?:0|[1-9][0-9]{0,3})"
+NPM_REQUEST_VERSION = re.compile(
+    rf"[\^~]?{NPM_REQUEST_NUMBER}(?:\.{NPM_REQUEST_NUMBER}){{2}}"
 )
 NPM_DIRECT_FIELDS = ("dependencies", "devDependencies")
 NPM_UNSUPPORTED_FIELDS = (
@@ -144,37 +181,84 @@ def check_plan(plan, *, resolved=False):
         raise AutomaticChecksError(str(exc), outcome) from None
 
 
+def parse_tool_request_rows(requests):
+    from viberr_executor.build_plan import BuildPlanError, relative_path
+
+    if not isinstance(requests, list) or not requests:
+        raise AutomaticChecksError("Supply a nonempty list of tool requests.")
+    if len(requests) > MAX_TOOL_REQUESTS:
+        raise AutomaticEnvironmentError(
+            f"Automatic intake can prepare at most {MAX_TOOL_REQUESTS} tool requests."
+        )
+    parsed = {}
+    for request in requests:
+        if (
+            not isinstance(request, dict)
+            or not {"name", "version"} <= request.keys() <= {"name", "version", "root"}
+            or not isinstance(request["name"], str)
+            or not isinstance(request["version"], str)
+        ):
+            raise AutomaticChecksError(
+                "Tool requests accept only a name, version and optional root."
+            )
+        name, version = request["name"], request["version"]
+        target = name
+        if name.startswith("npm:"):
+            package = name.removeprefix("npm:")
+            if len(package) > 128 or not re.fullmatch(NPM_NAME, package):
+                raise AutomaticChecksError("Use a bounded npm registry package name.")
+            if not NPM_REQUEST_VERSION.fullmatch(version):
+                raise AutomaticChecksError(
+                    "Request a stable npm release or a bounded ^ or ~ version range."
+                )
+            target = f"npm/{package}"
+        elif (
+            not re.fullmatch(r"[a-z0-9-]{1,32}", name)
+            or len(version) > 32
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version)
+        ):
+            raise AutomaticChecksError(
+                "Request an exact release for each named build tool."
+            )
+        try:
+            root = relative_path(request.get("root", "."), root=True)
+            if root != ".":
+                relative_path(f"roots/{root}/{target}")
+        except BuildPlanError:
+            raise AutomaticChecksError(
+                "Use canonical repository-relative tool roots."
+            ) from None
+        if (root, name) in parsed:
+            raise AutomaticChecksError(
+                "Choose one version requirement per tool in each project root."
+            )
+        parsed[root, name] = {"name": name, "version": version}
+        if root != ".":
+            parsed[root, name]["root"] = root
+    return [parsed[key] for key in sorted(parsed)]
+
+
 def proposed_tool_requests(proposal):
-    """Keep unresolved selections out of the accepted Automatic plan schema."""
+    """Validate draft requests without admitting them to the accepted plan."""
     if not isinstance(proposal, dict) or "tool_requests" not in proposal:
         return []
-    requests = proposal["tool_requests"]
-    if not isinstance(requests, list) or not requests:
-        raise AutomaticChecksError("Select exact build tool releases.")
-    if any(
-        not isinstance(request, dict)
-        or set(request) != {"name", "version"}
-        or not isinstance(request["name"], str)
-        or not re.fullmatch(r"[a-z0-9-]{1,32}", request["name"])
-        or not isinstance(request["version"], str)
-        or not re.fullmatch(r"[0-9][0-9.]{0,31}", request["version"])
-        for request in requests
-    ) or len({request["name"] for request in requests}) != len(requests):
-        raise AutomaticChecksError("Select one exact release for each requested tool.")
-    if len(requests) > 24:
-        raise AutomaticEnvironmentError(
-            "Automatic intake can prepare at most 24 distinct tool releases."
-        )
     draft = {key: value for key, value in proposal.items() if key != "tool_requests"}
+    if "tool_resolution" in draft:
+        raise AutomaticChecksError("Only the worker records tool resolution receipts.")
     if draft.get("packages") or "tools" in draft:
         raise AutomaticChecksError(
             "Use either resolver tool requests or previously verified tool pins."
         )
+    requests = parse_tool_request_rows(proposal["tool_requests"])
     validate_automatic_checks(draft)
+    if len(canonical(proposal)) > MAX_PROPOSAL:
+        raise AutomaticChecksError(
+            "The Automatic checks proposal exceeds its byte limit."
+        )
     return requests
 
 
-def with_resolved_tools(proposal, packages, receipt):
+def with_resolved_tools(proposal, packages, receipt, *, binding=None):
     requests = proposed_tool_requests(proposal)
     if not requests:
         raise AutomaticChecksError("Verified tools require the original tool requests.")
@@ -185,12 +269,62 @@ def with_resolved_tools(proposal, packages, receipt):
     resolved = {key: value for key, value in proposal.items() if key != "tool_requests"}
     resolved.update(packages=packages, tools=requests, tool_resolution=receipt)
     validate_automatic_checks(resolved)
+    if binding is not None or set(receipt) == RESOLUTION_RECEIPT_FIELDS:
+        if (
+            set(receipt) != RESOLUTION_RECEIPT_FIELDS
+            or binding != {key: receipt[key] for key in RESOLUTION_BINDING_FIELDS}
+            or receipt["proposal_digest"] != digest(proposal)
+        ):
+            raise AutomaticChecksError(
+                "Tool resolution differs from the authenticated setup operation.",
+                "waiting",
+            )
     return resolved
+
+
+def validate_resolution_receipt(receipt, packages, tools):
+    if not isinstance(receipt, dict) or receipt.keys() not in (
+        LEGACY_RECEIPT_FIELDS,
+        RESOLUTION_RECEIPT_FIELDS,
+    ):
+        raise AutomaticChecksError(
+            "Verified tool pins require a sealed resolution receipt."
+        )
+    bound = receipt.keys() == RESOLUTION_RECEIPT_FIELDS
+    if bound and (
+        type(receipt["schema_version"]) is not int or receipt["schema_version"] != 2
+    ):
+        raise AutomaticChecksError("Unsupported tool resolution receipt version.")
+    identifiers = {"operation_id", "worker_boot"} if bound else {"operation_id"}
+    try:
+        for field in identifiers:
+            identifier(receipt[field])
+        if any(
+            not isinstance(receipt[field], str)
+            or not re.fullmatch("[a-f0-9]{64}", receipt[field])
+            for field in receipt.keys() - identifiers - {"schema_version"}
+        ):
+            raise AutomaticChecksError(
+                "Verified tool pins require a sealed resolution receipt."
+            )
+        if not packages or receipt["packages_digest"] != digest(packages) or not tools:
+            raise AutomaticChecksError(
+                "Verified tool pins differ from the setup receipt."
+            )
+        if bound and (
+            tools != parse_tool_request_rows(tools)
+            or receipt["request_digest"] != digest(tools)
+        ):
+            raise AutomaticChecksError(
+                "Verified tool requests differ from the setup receipt."
+            )
+    except NativeContractError as exc:
+        raise AutomaticChecksError(str(exc)) from None
+    return bound
 
 
 def validate_automatic_checks(proposal):
     from viberr_executor.build_plan import BuildPlanError, relative_path
-    from viberr_executor.contracts import Rejected, identifier
 
     required = {"schema_version", "inputs", "packages", "checks"}
     if (
@@ -206,40 +340,11 @@ def validate_automatic_checks(proposal):
         )
     inputs = proposal["inputs"]
     packages = proposal["packages"]
+    tools = proposal.get("tools", [])
     has_resolution = "tool_resolution" in proposal
-    if has_resolution:
-        receipt = proposal["tool_resolution"]
-        if (
-            not isinstance(receipt, dict)
-            or set(receipt)
-            != {
-                "operation_id",
-                "source_digest",
-                "catalog_digest",
-                "receipt_digest",
-                "packages_digest",
-            }
-            or any(
-                not isinstance(receipt[field], str)
-                or not re.fullmatch("[a-f0-9]{64}", receipt[field])
-                for field in receipt.keys() - {"operation_id"}
-            )
-        ):
-            raise AutomaticChecksError(
-                "Verified tool pins require a sealed resolution receipt."
-            )
-        try:
-            identifier(receipt["operation_id"])
-        except Rejected as exc:
-            raise AutomaticChecksError(str(exc)) from None
-        if (
-            not packages
-            or receipt["packages_digest"] != digest(packages)
-            or not proposal.get("tools")
-        ):
-            raise AutomaticChecksError(
-                "Verified tool pins differ from the setup receipt."
-            )
+    bound_resolution = has_resolution and validate_resolution_receipt(
+        proposal["tool_resolution"], packages, tools
+    )
     if not isinstance(inputs, list) or not 1 <= len(inputs) <= MAX_INPUTS:
         raise AutomaticChecksError("Identify the build and verification input paths.")
     if not isinstance(packages, list) or len(packages) > (
@@ -248,7 +353,9 @@ def validate_automatic_checks(proposal):
         raise AutomaticChecksError(
             "Supply up to 24 tool pins and use a committed package manifest for larger closures."
         )
-    if any(isinstance(pin, dict) and "sha512" in pin for pin in packages):
+    if not bound_resolution and any(
+        isinstance(pin, dict) and "sha512" in pin for pin in packages
+    ):
         raise AutomaticChecksError("Supply SHA-256 tool pins for Automatic checks.")
     locks = []
     try:
@@ -280,7 +387,10 @@ def validate_automatic_checks(proposal):
                 raise AutomaticChecksError(
                     "Include the package manifest among the frozen input paths."
                 )
-            if dependency_path(manifest) or filename(manifest) in BUILD_FILENAMES:
+            if (
+                dependency_path(manifest, version_selectors=bound_resolution)
+                or filename(manifest) in BUILD_FILENAMES
+            ):
                 raise AutomaticChecksError(
                     "Give the package manifest a separate path from dependency and build inputs."
                 )
@@ -292,10 +402,9 @@ def validate_automatic_checks(proposal):
             )
     except (BuildPlanError, NativeContractError) as exc:
         raise AutomaticChecksError(str(exc)) from None
-    tools = proposal.get("tools", [])
-    if (
+    if not bound_resolution and (
         not isinstance(tools, list)
-        or len(tools) > 24
+        or len(tools) > MAX_TOOL_REQUESTS
         or any(
             not isinstance(tool, dict)
             or set(tool) != {"name", "version"}
@@ -330,10 +439,11 @@ def filename(path):
     return path.rsplit("/", 1)[-1]
 
 
-def dependency_path(path):
+def dependency_path(path, *, version_selectors=False):
     *directories, name = path.lower().split("/")
     return (
         name in DEPENDENCY_FILENAMES
+        or (version_selectors and name in VERSION_FILENAMES)
         or bool(LOCK_NAME.search(name))
         or name == "npm-shrinkwrap.json"
         or (
@@ -346,16 +456,23 @@ def dependency_path(path):
     )
 
 
+def uses_bound_resolution(proposal):
+    return proposal.get("tool_resolution", {}).get("schema_version") == 2
+
+
 def source_inputs(proposal, files):
     from viberr_executor.build_plan import BuildPlanError, relative_path
 
     entries = proposal["inputs"]
     known = {entry["path"] for entry in entries}
+    # Older baselines did not record these files and cannot distinguish them from candidate additions.
+    version_selectors = uses_bound_resolution(proposal)
     try:
         extra = [
             {"path": relative_path(path), "sha256": "", "dependency": True}
             for path in sorted(files.keys() - known)
-            if dependency_path(path) or filename(path).lower() in BUILD_FILENAMES
+            if dependency_path(path, version_selectors=version_selectors)
+            or filename(path).lower() in BUILD_FILENAMES
         ]
     except BuildPlanError as exc:
         raise AutomaticChecksError(str(exc), "waiting") from None
@@ -366,22 +483,28 @@ def source_inputs(proposal, files):
     return entries + extra
 
 
-def dependency_inputs(entries, manifest):
+def dependency_inputs(proposal, entries):
+    manifest = proposal.get("package_manifest")
+    version_selectors = uses_bound_resolution(proposal)
     return {
         entry["path"]
         for entry in entries
         if entry["path"] != manifest
-        and (entry.get("dependency", True) or dependency_path(entry["path"]))
+        and (
+            entry.get("dependency", True)
+            or dependency_path(entry["path"], version_selectors=version_selectors)
+        )
     }
 
 
 def verification_inputs(proposal):
+    version_selectors = uses_bound_resolution(proposal)
     return {
         entry["path"]
         for entry in proposal["inputs"]
         if entry.get("dependency") is False
         and entry["path"] != proposal.get("package_manifest")
-        and not dependency_path(entry["path"])
+        and not dependency_path(entry["path"], version_selectors=version_selectors)
     }
 
 
@@ -431,6 +554,8 @@ def committed_tool_pins(proposal, source):
     from viberr_executor.artifacts import unpack
 
     validate_automatic_checks(proposal)
+    if "tool_resolution" in proposal:
+        raise AutomaticChecksError("Only the worker records tool resolution receipts.")
     if not proposal["packages"]:
         raise AutomaticChecksError(
             "Request the exact releases needed to launch the required JUnit tests."
@@ -677,6 +802,11 @@ def resolved_plan(proposal, locks, packages):
     ]
     for package in parsed.packages[len(proposal["packages"]) :]:
         root = package.target.split("/", 1)[0]
+        if root == "roots" and uses_bound_resolution(proposal):
+            raise AutomaticChecksError(
+                "Rooted tool targets are reserved for verified setup packages.",
+                "waiting",
+            )
         if root == ".":
             raise AutomaticChecksError(
                 "Resolved dependency packages must use a dedicated tools subdirectory.",
@@ -709,7 +839,7 @@ def freeze_automatic_checks(proposal, source):
         entry["sha256"] = sha
         if sha:
             hashes[path] = sha
-    dependencies = dependency_inputs(entries, proposal.get("package_manifest"))
+    dependencies = dependency_inputs(proposal, entries)
     packages = resolve_packages(proposal, files, hashes, dependencies, set())
     locks = [
         {"path": entry["path"], "sha256": entry["sha256"] or "0" * 64}
@@ -786,7 +916,7 @@ def resolve_automatic_checks(proposal, source, *, candidate_feedback=False):
     proposal = validate_automatic_checks(proposal)
     files = unpack(source.archive)
     entries = source_inputs(proposal, files)
-    dependencies = dependency_inputs(entries, proposal.get("package_manifest"))
+    dependencies = dependency_inputs(proposal, entries)
     repairable = verification_inputs(proposal) if candidate_feedback else set()
     missing = []
     hashes = {}
