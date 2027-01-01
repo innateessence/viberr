@@ -31,7 +31,7 @@ from viberr_runner.private_fix import (
     OUTCOME,
     operation_id as private_fix_operation,
 )
-from viberr_runner.project_validation import VERIFICATION_FIELDS
+from viberr_runner.project_validation import FAILURE_REASONS, VERIFICATION_FIELDS
 from viberr_runner.retained_candidate import capture_candidate, encode_bundle
 from viberr_runner.test_retained_candidate import RetainedCandidateFixture
 from viberr_runner.workspaces import Workspace, git
@@ -41,7 +41,7 @@ from .build_outputs import download_build_output, prepare_upload, store_build_ou
 from .factory_delivery import validate_factory_workspace
 from .factory_models import FactoryArtifact
 from .factory_native import artifact_record
-from .models import RetainedFix, Run
+from .models import RetainedFix, Run, RunEvidence
 from .native_services import passing_workspace_validation
 from .publication_observations import observe_run
 from .private_fix_evidence import private_fix_summary
@@ -62,7 +62,9 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
     def setUp(self):
         super().setUp()
         self.save_context()
-        self.save_role_document(self.project_intake(include_junit=True))
+        self.save_role_document(
+            self.project_intake(include_junit=True, observe_download=True)
+        )
         specification = self.complete_role("specification", self.specification)
         self.plan = self.save_plan(self.plan_document(specification))
         self.review_plan = {
@@ -88,7 +90,7 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
             },
         )
 
-    def intent(self, purpose, *, setup=None):
+    def intent(self, purpose, *, setup=None, inputs=None):
         source = self.workspace_entry.payload["source_digest"]
         request_digest = contract.digest(["request bound to the candidate", source])
         certificate = setup or self.setup_certificate(
@@ -108,7 +110,7 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
             "setup_operation_id": certificate["manifest"]["operation_id"],
             "setup_receipt_digest": certificate["receipt_digest"],
             "prior_receipts_digest": contract.digest([certificate["receipt_digest"]]),
-            "inputs_digest": verified_inputs_digest([]),
+            "inputs_digest": verified_inputs_digest(inputs or []),
             "execution_identity": self.worker_identity,
         }
         manifest = {
@@ -140,7 +142,7 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
             },
         }
 
-    def result(self, intent_id, intent, *, build_outputs=None):
+    def result(self, intent_id, intent, *, build_outputs=None, failure=None):
         data = intent["data"]
         binding = data["project_setup"]
         manifest = data["operations"][0]["manifest"]
@@ -204,8 +206,15 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
         }
         observed = self.observed(manifest["operation_id"], self.changed, self.changed)
         observed["result"]["started_at"] = observed["result"]["ended_at"]
+        if failure:
+            report["state"] = "failed"
+            report["checks"][0]["exit_code"] = 1
+            observed["result"]["exit_code"] = 1
         observed["result"]["project_verification"] = report
         self.operations.append(observed)
+        receipt = contract.receipt_summary(observed)
+        if failure:
+            receipt["project_failure_kind"] = failure
         return {
             "schema_version": 1,
             "intent_id": str(intent_id),
@@ -221,11 +230,10 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
                     "project_setup",
                 )
             },
-            "state": "passed",
-            "checks": [
-                {"id": "project-verify", "receipt": contract.receipt_summary(observed)}
-            ],
+            "state": report["state"],
+            "checks": [{"id": "project-verify", "receipt": receipt}],
             "project_verification": report,
+            **({"project_diagnostic": FAILURE_REASONS[failure]} if failure else {}),
         }
 
     def push(self, workspace):
@@ -240,16 +248,22 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
             ),
         )
 
-    def record_project_pass(self, purpose):
+    def record_project_pass(self, purpose, *, observation=None, inputs=None):
         intent_id, result_id = uuid4(), uuid4()
-        intent = self.intent(purpose)
+        intent = self.intent(purpose, inputs=inputs)
+        if observation is not None:
+            certificate = intent["data"]["project_setup_certificate"]
+            certificate.pop("certificate_digest")
+            certificate["project_setup_observation"] = observation
+            certificate["certificate_digest"] = contract.digest(certificate)
         dispatch = self.artifact("native_intent", intent, intent_id)
         self.assertEqual(dispatch.status_code, 200, dispatch.content)
         self.intent_ids.append(str(intent_id))
-        result = self.artifact(
-            "native_validation", self.result(intent_id, intent), result_id
-        )
-        self.assertEqual(result.status_code, 200, result.content)
+        result = self.result(intent_id, intent)
+        if observation is not None:
+            result["project_setup_observation"] = observation
+        response = self.artifact("native_validation", result, result_id)
+        self.assertEqual(response.status_code, 200, response.content)
         return self.run.evidence.get(operation_id=result_id)
 
     @override_settings(VIBERR_API_TOKEN=OPERATOR_TOKEN)
@@ -304,8 +318,11 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
                 store_build_output(
                     self.runner, self.run.pk, self.claim, binding, OUTPUT_PATH, content
                 )
-            summary = self.client.get(url).context["automatic_check_summary"]
-            self.assertEqual(summary["state"], "passed")
+            history = self.client.get(url)
+            summary = history.context["automatic_check_summary"]
+            self.assertEqual(summary["passes"][-1]["state"], "passed")
+            self.assertContains(history, "Independent verification")
+            self.assertContains(history, "Download reuse was not recorded.")
             _, downloaded = download_build_output(self.run.pk, output_id)
             self.assertEqual(bytes(downloaded), content)
 
@@ -327,6 +344,162 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
             summary = self.client.get(url).context["automatic_check_summary"]
             self.assertTrue(summary["unavailable"])
             self.assertIsNone(download_build_output(self.run.pk, output_id))
+
+    def test_history_reports_observed_checks_and_reuse_for_the_exact_candidate(self):
+        inputs = [
+            {
+                "url": f"https://example.org/releases/fixture-{index}.bin",
+                "target": f"fixture-{index}.bin",
+                "sha256": str(index) * 64,
+                "size": 100,
+                "provenance_digest": "a" * 64,
+            }
+            for index in (1, 2)
+        ]
+        cold = {
+            "acquisition_operations": 1,
+            "setup_operations": 2,
+            "setup_commands": 3,
+            "verified_inputs": 2,
+            "reused_inputs": 0,
+            "downloaded_inputs": 2,
+        }
+        self.record_project_pass("builder", observation=cold, inputs=inputs)
+        self.record_project_pass(
+            "independent",
+            observation={**cold, "reused_inputs": 2, "downloaded_inputs": 0},
+            inputs=inputs,
+        )
+
+        response = self.client.get(reverse("runner_plan_detail", args=[self.run.pk]))
+        summary = response.context["automatic_check_summary"]
+        self.assertEqual(summary["candidate"], self.workspace["commit_sha"])
+        self.assertEqual(
+            [
+                (entry["purpose"], entry["observation"]["reused_inputs"])
+                for entry in summary["passes"]
+            ],
+            [("builder", 0), ("independent", 2)],
+        )
+        self.assertContains(response, "Behavioral cases 2 · Exit codes 0, 0", count=2)
+        self.assertContains(response, "Tests 2 · Skipped 2", count=2)
+        self.assertNotContains(
+            response, "Tests 0 · Skipped 0 · Failures 0 · Errors 0 · Issues 0"
+        )
+        self.assertContains(
+            response, "<dt>Setup commands launched</dt><dd>3</dd>", count=2, html=True
+        )
+        self.assertNotContains(response, "project_setup_certificate")
+        self.assertNotContains(response, "project_verification&quot;")
+        self.assertNotContains(response, inputs[0]["url"])
+
+    def test_history_withholds_candidate_checks_from_an_earlier_workspace(self):
+        self.record_project_pass("builder")
+        self.record_project_pass("independent")
+        url = reverse("runner_plan_detail", args=[self.run.pk])
+        archived = self.client.get(url)
+        self.assertContains(archived, "Independent verification")
+        self.assertContains(archived, "Download reuse was not recorded.")
+
+        # The commit identity alone cannot bind a result to a newer inspection.
+        RunEvidence.objects.create(
+            run=self.run,
+            operation_id=uuid4(),
+            kind="native_workspace",
+            payload=self.workspace_entry.payload,
+        )
+        Run.objects.filter(pk=self.run.pk).update(
+            native_status={"validation_status": "passed"}
+        )
+        expired = self.client.get(url)
+        self.assertContains(expired, "Waiting for checks on the current candidate.")
+        self.assertNotContains(expired, "Observed checks")
+        history = self.client.get(reverse("runner_plan_history"))
+        [run] = history.context["runs"]
+        self.assertEqual(run.native_status["validation_status"], "not_started")
+
+    def test_history_does_not_call_reported_progress_a_verified_pass(self):
+        Run.objects.filter(pk=self.run.pk).update(
+            native_status={"validation_status": "passed"}
+        )
+        self.assertFalse(self.run.evidence.filter(kind="native_validation").exists())
+        history = self.client.get(reverse("runner_plan_history"))
+        [run] = history.context["runs"]
+        self.assertEqual(run.native_status["validation_status"], "not_started")
+
+        self.record_project_pass("builder")
+        history = self.client.get(reverse("runner_plan_history"))
+        [run] = history.context["runs"]
+        self.assertEqual(run.native_status["validation_status"], "not_started")
+
+        self.record_project_pass("independent")
+        history = self.client.get(reverse("runner_plan_history"))
+        [run] = history.context["runs"]
+        self.assertEqual(run.native_status["validation_status"], "passed")
+
+    def test_failed_independent_candidate_retains_worker_diagnostic_in_history(self):
+        self.record_project_pass("builder")
+        intent = self.intent("independent")
+        intent_id, result_id = uuid4(), uuid4()
+        registered = self.artifact("native_intent", intent, intent_id)
+        self.assertEqual(registered.status_code, 200, registered.content)
+        result = self.result(intent_id, intent, failure="command_failed")
+        saved = self.artifact("native_validation", result, result_id)
+        self.assertEqual(saved.status_code, 200, saved.content)
+        proof = self.run.evidence.get(operation_id=result_id).payload
+        self.assertEqual(
+            proof["project_setup"]["commit_sha"], self.workspace["commit_sha"]
+        )
+        self.assertEqual(
+            proof["checks"][0]["receipt"]["project_failure_kind"], "command_failed"
+        )
+
+        history = self.client.get(reverse("runner_plan_detail", args=[self.run.pk]))
+        independent = history.context["automatic_check_summary"]["passes"][-1]
+        self.assertEqual(
+            (independent["purpose"], independent["state"]), ("independent", "failed")
+        )
+        self.assertContains(history, "A required project check command failed.")
+        self.assertContains(
+            history, "Review the failed checks and address the cause before retrying."
+        )
+        self.assertNotContains(history, "project_diagnostic")
+        self.assertNotContains(history, "project_failure_kind")
+
+    def test_setup_counts_must_match_the_exact_intent_certificate(self):
+        intent_id = uuid4()
+        intent = self.intent("builder")
+        certificate = intent["data"]["project_setup_certificate"]
+        certificate.pop("certificate_digest")
+        observation = {
+            "acquisition_operations": 0,
+            "setup_operations": 1,
+            "setup_commands": 0,
+            "verified_inputs": 0,
+            "reused_inputs": 0,
+            "downloaded_inputs": 0,
+        }
+        certificate["project_setup_observation"] = observation
+        certificate["certificate_digest"] = contract.digest(certificate)
+        dispatch = self.artifact("native_intent", intent, intent_id)
+        self.assertEqual(dispatch.status_code, 200, dispatch.content)
+        result = self.result(intent_id, intent)
+        for artifact in (
+            result,
+            {
+                **result,
+                "project_setup_observation": {**observation, "setup_commands": 1},
+            },
+        ):
+            with self.subTest(observation=artifact.get("project_setup_observation")):
+                self.assertContains(
+                    self.artifact("native_validation", artifact),
+                    "counts differ from the recorded setup certificate",
+                    status_code=409,
+                )
+        result["project_setup_observation"] = observation
+        accepted = self.artifact("native_validation", result)
+        self.assertEqual(accepted.status_code, 200, accepted.content)
 
     def test_requires_two_fresh_passes_on_the_same_exact_candidate(self):
         early = self.artifact("native_intent", self.intent("independent"))
@@ -649,6 +822,13 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
             result_url=self.pull["url"],
             outcome="delivered",
         )
+        original_history = self.client.get(
+            reverse("runner_plan_detail", args=[original.pk])
+        )
+        self.assertContains(original_history, "Intake setup")
+        self.assertContains(
+            original_history, "<dt>Fresh downloads</dt><dd>1</dd>", html=True
+        )
         prior_workspace = deepcopy(self.workspace)
         provider = Provider(prior_workspace, self.pull)
         provider.raw.update(
@@ -736,6 +916,15 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
             },
         )
         self.assertEqual(accepted.status_code, 200, accepted.content)
+        inherited_history = self.client.get(
+            reverse("runner_plan_detail", args=[self.run.pk])
+        )
+        self.assertContains(inherited_history, "Inherited intake checks")
+        self.assertContains(
+            inherited_history, "2 required checks frozen by the original intake."
+        )
+        self.assertNotContains(inherited_history, "Setup commands launched")
+        self.assertNotContains(inherited_history, "Fresh downloads")
         specification = self.complete_role("specification", self.specification)
         self.plan = self.save_plan(self.plan_document(specification))
         self.complete_candidate(
@@ -944,8 +1133,14 @@ class PrivateProjectPreviewApiTests(AutomaticFactoryFixture, TestCase):
             self.assertEqual(private_fix_summary(self.run)["diff_status"], "expired")
             with self.assertRaises(contract.NativeContractError):
                 validate_saved_validation(self.run, validation.payload)
-            summary = self.client.get(url).context["automatic_check_summary"]
-            self.assertEqual(summary["state"], "passed")
+            history = self.client.get(url)
+            summary = history.context["automatic_check_summary"]
+            self.assertEqual(
+                [(entry["purpose"], entry["state"]) for entry in summary["passes"]],
+                [("builder", "passed"), ("independent", "passed")],
+            )
+            self.assertContains(history, "Independent verification")
+            self.assertContains(history, "Download reuse was not recorded.")
 
             workspace = self.run.evidence.filter(pk=self.workspace_entry.pk)
             recorded = workspace.get().payload

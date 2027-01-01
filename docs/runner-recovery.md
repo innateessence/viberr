@@ -5,11 +5,12 @@ The trusted runner keeps its journal in the private `runner-data` volume at
 effects and saves durable checkpoints around dispatch, validation and publication.
 The app stores scoped run history and immutable public evidence separately.
 
-A lost response is uncertainty, not permission to repeat work. Reconcile the
-original operation UUID, worker instance/boot, manifest and protected receipt.
-Unknown or unconfirmed execution retains its fence. Terminal success needs actual
-confirmed descendant termination and verified export bytes; disappearance alone
-does not establish a successful result.
+A lost response leaves the original operation pending reconciliation. For a
+worker operation, match the operation UUID, worker instance and boot, manifest
+and protected receipt before starting any further work. Unknown or unconfirmed
+execution retains its fence.
+Terminal success requires confirmed descendant termination and verified
+export bytes.
 
 Pause/resume operates on the same task without extending its frozen deadline.
 Cancellation requires confirmed cleanup. Controller or worker restart preserves
@@ -36,11 +37,11 @@ escalate to the operator responsible for recovery. Keep the journal and login
 lease intact. Once the runner confirms settlement, qualify the current worker
 boot before resuming.
 
-Delivery intents retain exact repository, base, candidate commit, verified branch
-and PR identities. Reconcile an ambiguous GitHub response by those identities
-before publishing again. A delivered PR does not mean it was merged or deployed.
-Human review releases the worker slot, while dependent work waits for trusted
-merge evidence and exact ancestry.
+Delivery intents retain exact repository, base, candidate commit, verified
+branch and PR identities. Reconcile an ambiguous GitHub response by those
+identities before publishing again. Confirmed delivery releases the worker slot
+for other eligible work. A human decides whether to merge, and dependent work
+waits for verified merge evidence and exact ancestry.
 
 Open an owned attempt from **Activity** or **History** to inspect its evidence
 or request cancellation. Wait for termination confirmation. Pause the selected
@@ -48,8 +49,37 @@ profile from **Code Runners** to hold new claims and pause work at its next safe
 checkpoint. The controller reconciles interrupted work from its journal and
 the protected worker and GitHub records. Use the [maintenance drain](docker-operations.md#drain-backup-and-upgrade)
 when taking the stack down.
-Removed credentials remain revoked; retained private history is available only
-for ownership/recovery and redaction checks.
+Removed credentials remain revoked. Retained private history supports
+ownership, recovery and redaction checks.
+
+## Automatic environment holds
+
+Open the current item in **Queue** and its **History** attempt. A settled
+environment hold can retry automatically once with the original runner profile,
+current authority and the project's **Automatic** selection. The qualified
+worker must keep its previous effective capabilities and satisfy the recorded
+blocker in one of two ways.
+
+- The effective acquisition grant now includes every approved public host
+  recorded as missing.
+- The qualified limit for the exact resource the worker recorded as exhausted
+  during setup has increased. Eligible limits are memory, process count and
+  workspace space.
+
+The app and runner recheck the gain before the next attempt. Rebooting,
+polling, resetting quota or opening a schedule window alone cannot qualify
+the retry. Reconcile uncertain operations by their original identities
+before any retry.
+
+Use **Retry after changes** when offered after resolving a setup or check hold.
+If an edited issue has a stale assessment, use **Reset** to return it to triage.
+A dependency remains held until Git confirms the required human merge.
+
+Archived Automatic evidence describes its original run only. A fresh setup,
+retry or publication requires current authority and verified evidence.
+Reconcile active operations with their matching images before upgrading.
+
+## Retention
 
 Retention separates source/exports from private logs. Purge only acknowledged,
 terminal resources belonging to the expected run. Active, unknown, unconfirmed
@@ -85,7 +115,7 @@ acknowledged reporting before retrying.
 
 Drain before upgrading or taking a quiescent backup. Restore only into empty
 volumes in a separate Docker project, retaining the snapshot's own recipe and
-credentials. Restore disables processing and replaces controller/worker authority;
-old tokens and reports never establish the restored installation's readiness.
+credentials. Restore disables processing and replaces controller and worker authority.
+Qualify the restored worker and selected accounts before dispatch.
 See [Docker operations](docker-operations.md) for the supported commands and
 [release acceptance](plan.md#release-acceptance) for current proof requirements.

@@ -1,8 +1,10 @@
 # Verified public project inputs
 
 Automatic project setup requests exact public HTTPS artifact URLs and stages
-the verified bytes at the requested relative paths. Existing public origin and
-path policy and the frozen runner grant authorize downloads. The worker checks
+the verified bytes at the requested relative paths. The registered worker
+policy, project execution policy and current scoped runner grant authorize
+downloads. Approval for documentation consultation applies only to reading
+the approved pages. The worker checks
 every reference independently, including those discovered by an offline
 project tool. The grant belongs to the acquisition process and ends with that
 operation.
@@ -15,7 +17,10 @@ SHA-256 or SHA-512 sidecar. A project can suggest the metadata URL. The worker
 verifies the public link and the integrity evidence before streaming the
 artifact. Disallowed paths, redirects, missing published links, unsupported
 integrity evidence and mismatched bytes hold setup. The receipt identifies
-the bytes, size and provenance for offline staging.
+the bytes, size and provenance for offline staging. A cached copy may replace
+the artifact transfer only after the downloader checks the current grant,
+published evidence and the cached bytes. Every setup starts with fresh
+writable storage.
 
 Package names, version constraints, registry metadata formats and archive
 installation are decisions the agent and project tools make. The worker

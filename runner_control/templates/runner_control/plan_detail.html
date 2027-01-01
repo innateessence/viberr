@@ -50,9 +50,7 @@
 <p>Recovery: stop the owning runner before inspecting its private journal and volume. Resume with that same volume and controller identity. A missing volume or uncertain external outcome requires reconciliation; elapsed time grants no ownership.</p>{% endif %}
 {% if run.item.deleted_at %}<p class="field-hint">This work item was deleted. Its history is retained; it cannot be retried.</p>{% elif retained_retry_admin %}
 <p>Use the work queue admin to requeue this task for a fresh attempt.</p>
-{% elif automatic_retry %}
-<form method="post" class="operator-action" action="{% url 'runner_operator_retry' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<button class="button-filter" type="submit">Retry after changes</button></form>
-{% elif native_run and not triage_run and not run.automatic_outcome and run.state != "empty" and run.state != "obsolete" and not retained_replay and not retained_fix.request_id %}
+{% elif native_run and not triage_run and not run.automatic_blocker and run.state != "empty" and run.state != "obsolete" and not retained_replay and not retained_fix.request_id %}
 <form method="post" class="operator-action" action="{% url 'runner_operator_retry' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<button class="button-filter" type="submit">{% if run.state == "active" %}Stop and retry{% else %}Retry task{% endif %}</button></form>
 {% endif %}
 <details><summary>Effective configuration at claim · {{ run.configuration_revision }}</summary><pre>{{ configuration_json }}</pre></details>

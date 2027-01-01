@@ -18,6 +18,7 @@ from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
 from django.http import JsonResponse
 from django.utils.crypto import constant_time_compare
+from viberr_runner.factory_routing import REVIEWERS
 
 RUNNER_TOKEN = "trial-rehearsal-runner"
 OPERATOR_TOKEN = "trial-rehearsal-operator"
@@ -112,7 +113,7 @@ def completed_run_digest(run):
 
 
 def factory_proof(run):
-    roles = ["intake", "specification", "build", "reviewer-code", "reviewer-security"]
+    roles = ("intake", "specification", "build", *REVIEWERS)
     results = {
         str(result_id): payload["receipt"]
         for result_id, payload in run.evidence.filter(kind="native_agent").values_list(
@@ -136,13 +137,16 @@ def factory_proof(run):
             **{
                 key: document[key]
                 for key in (
+                    "run_id",
                     "context_id",
+                    "specification_id",
                     "base_sha",
                     "head_sha",
                     "tree_sha",
                     "source_digest",
                 )
             },
+            "execution_operation_id": document["execution"]["operation_id"],
             "receipts": [
                 {
                     key: results[result_id][key]
@@ -157,6 +161,8 @@ def factory_proof(run):
                 for result_id in result_ids
             ],
         }
+        if artifact.role in REVIEWERS:
+            proofs[artifact.role]["verdict"] = document["payload"]["verdict"]
     return proofs
 
 

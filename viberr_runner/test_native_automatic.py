@@ -13,11 +13,15 @@ from uuid import UUID, uuid4, uuid5
 
 from .native_contract import (
     NativeContractError,
+    receipt_summary,
+    validate_native_artifact,
+    validate_recorded_project_result,
     validation_evidence,
     validation_intent,
     validation_result,
 )
 from .native_validation import CandidateSource, ValidationRunner
+from .recovery import ReconciliationRequired
 from .test_native_validation import ClientFixture
 
 SDK_AVAILABLE = find_spec("viberr_executor") is not None
@@ -85,6 +89,7 @@ class ProjectVerificationClient(ClientFixture):
         }
         self.time = datetime.now(timezone.utc).timestamp()
         self.fail_check = False
+        self.acquisition_counts = None
 
     def capabilities(self):
         from viberr_executor.compact_profiles import profiles
@@ -122,18 +127,42 @@ class ProjectVerificationClient(ClientFixture):
         result = self.states[operation]["result"]
         result.update(schema_version=1, started_at=self.time, ended_at=self.time + 1)
         self.time += 2
-        if context["mode"] == "setup":
+        if context["mode"] in {"acquire", "setup"}:
             result["project_setup_binding"] = {
                 "context_digest": manifest["context_digest"],
                 "request_digest": digest(canonical(context["request"])),
                 "policy_digest": context["policy_digest"],
             }
             result["project_setup"] = {
-                "inputs": [],
-                "launches": [],
+                "inputs": context["verified_inputs"],
+                "launches": [
+                    {
+                        "cwd": step["cwd"],
+                        "argv": step["argv"],
+                        "executable_sha256": "2" * 64,
+                        "exit_code": 0,
+                        "stdout_sha256": digest(b""),
+                        "outputs": [],
+                    }
+                    for step in context["request"]["setup"]
+                    if context["mode"] == "setup"
+                ],
                 "next_downloads": None,
                 "handoff": [],
             }
+            if context["mode"] == "acquire":
+                result["project_setup"]["inputs"] = [
+                    {
+                        "url": row["url"],
+                        "target": row["target"],
+                        "sha256": digest(row["target"].encode()),
+                        "size": len(row["target"]),
+                        "provenance_digest": digest(row["url"].encode()),
+                    }
+                    for row in context["download_batch"]
+                ]
+                if self.acquisition_counts is not None:
+                    result["project_acquisition"] = self.acquisition_counts
         else:
             request = context["request"]["checks"]
             subject_digest = context["request"]["inputs"][0]["sha256"]
@@ -386,6 +415,172 @@ class ProjectVerificationTests(TestCase):
         self.assertNotIn("project_context", intent["data"])
         self.assertNotIn(b'"stdout"', canonical(intent))
 
+    def test_setup_counts_come_from_validated_acquisition_and_setup_receipts(self):
+        from .native_resources import NativeResources
+        from .policy import ExecutionPolicy
+        from .project_setup import freeze_project_setup, prepare_project_setup
+
+        source = self.request["source"]
+        deadline = self.request["deadline"]
+        host_name = "deb.debian.org"
+        policy = ExecutionPolicy(
+            validation_profile=AUTOMATIC_PROFILE_ID, network_hosts=(host_name,)
+        )
+        proposal = project_request()
+        proposal["downloads"] = [
+            {
+                "url": f"https://{host_name}/debian/pool/main/fixture/{target}",
+                "target": target,
+            }
+            for target in ("alpha", "beta")
+        ]
+        proposal["setup"] = [{"cwd": ".", "argv": ["${SOURCE}/subject"], "outputs": []}]
+        request = freeze_project_setup(proposal, source)
+        capabilities = self.worker.capabilities()
+        recipe = self.worker.profile.digest
+        with TemporaryDirectory() as directory:
+            resources = NativeResources(Path(directory))
+            host = SimpleNamespace(
+                executor=self.worker,
+                resources=resources,
+                snapshot={"project_setup_recipe_digest": recipe},
+                policy=policy,
+                native={
+                    "context": {
+                        "document": {
+                            "policy_digest": policy.digest,
+                            "runtime_binding_digest": self.worker.identity[
+                                "binding_digest"
+                            ],
+                            "validation_profile": {"profile_digest": recipe},
+                            "factory": {
+                                "profiles": {
+                                    "intake": {"qualification": self.worker.identity}
+                                }
+                            },
+                        }
+                    }
+                },
+                save=lambda: None,
+                checkpoint=lambda **_: True,
+            )
+            for counters, split in (
+                (
+                    {"reused_inputs": 1, "reused_bytes": 4, "transferred_bytes": 7},
+                    {"reused_inputs": 1, "downloaded_inputs": 1},
+                ),
+                (None, {}),
+                ({"reused_inputs": 2, "reused_bytes": 4, "transferred_bytes": 7}, None),
+            ):
+                with self.subTest(counters=counters):
+                    host.run_id = str(uuid4())
+                    resources.bind(host.run_id, self.worker)
+                    self.worker.acquisition_counts = counters
+                    journal = {}
+
+                    def prepare():
+                        return prepare_project_setup(
+                            host,
+                            journal,
+                            source,
+                            request,
+                            capabilities,
+                            deadline=deadline,
+                            announce=False,
+                        )
+
+                    self.assertIsNone(prepare())
+                    if split is None:
+                        with self.assertRaisesRegex(
+                            ReconciliationRequired, "reuse counts differ"
+                        ):
+                            prepare()
+                        continue
+                    self.assertIsNone(prepare())
+                    certificate = prepare()["setup"]
+                    self.assertEqual(
+                        certificate["project_setup_observation"],
+                        {
+                            "acquisition_operations": 1,
+                            "setup_operations": 1,
+                            "setup_commands": 1,
+                            "verified_inputs": 2,
+                            **split,
+                        },
+                    )
+                    self.assertEqual(prepare()["setup"], certificate)
+                    journal["binding"]["observation_version"] = 0
+                    with self.assertRaisesRegex(
+                        ReconciliationRequired, "setup authority or request changed"
+                    ):
+                        prepare()
+
+    def test_resealed_setup_counts_must_match_the_private_verification_context(self):
+        session = self.prepare()
+        certificate = session["project_setup_certificate"]
+        certificate.pop("certificate_digest")
+        certificate["project_setup_observation"] = {
+            "acquisition_operations": 0,
+            "setup_operations": 1,
+            "setup_commands": 1,
+            "verified_inputs": 0,
+        }
+        certificate["certificate_digest"] = digest(canonical(certificate))
+        with self.assertRaisesRegex(Rejected, "exact verification context"):
+            self.runner.start(session)
+
+    def test_recorded_counts_require_the_original_setup_certificate(self):
+        session = self.prepare()
+        certificate = session["project_setup_certificate"]
+        certificate.pop("certificate_digest")
+        certificate["project_setup_observation"] = {
+            "acquisition_operations": 0,
+            "setup_operations": 1,
+            "setup_commands": 0,
+            "verified_inputs": 0,
+        }
+        certificate["certificate_digest"] = digest(canonical(certificate))
+        intent = validation_intent(
+            context_id=str(uuid4()),
+            context_digest="d" * 64,
+            policy_digest=self.request["policy"].digest,
+            attempt=0,
+            session=session,
+            workspace_id=str(uuid4()),
+        )
+        self.runner.start(session)
+        result = self.record(session)
+        recipe_digest = "0" * 64
+        profile_digest = digest(
+            canonical({**session["profile"], "recipe_digest": recipe_digest})
+        )
+        intent_data = intent["data"]
+        intent_data["profile_digest"] = profile_digest
+        intent_data["profile"].update(
+            recipe_digest=recipe_digest, profile_digest=profile_digest
+        )
+        result["profile"] = intent_data["profile"]
+        with self.assertRaises(NativeContractError):
+            validate_native_artifact("native_validation", result)
+        validate_recorded_project_result(
+            result, intent=intent, claimed_profile_digest=profile_digest
+        )
+
+        result["project_setup_observation"]["setup_commands"] = 1
+        with self.assertRaisesRegex(NativeContractError, "counts differ"):
+            validate_recorded_project_result(
+                result, intent=intent, claimed_profile_digest=profile_digest
+            )
+
+        result.pop("project_setup_observation")
+        certificate = intent_data["project_setup_certificate"]
+        certificate.pop("project_setup_observation")
+        certificate.pop("certificate_digest")
+        certificate["certificate_digest"] = digest(canonical(certificate))
+        validate_recorded_project_result(
+            result, intent=intent, claimed_profile_digest=profile_digest
+        )
+
     def test_forged_false_pass_and_changed_worker_report_are_rejected(self):
         session = self.prepare()
         operation = session["operations"][0]["manifest"]["operation_id"]
@@ -405,6 +600,78 @@ class ProjectVerificationTests(TestCase):
         self.worker.seal(operation)
         with self.assertRaisesRegex(Rejected, "omitted"):
             self.runner.status(session)
+
+    def test_failed_verification_records_only_the_sealed_failure_diagnostic(self):
+        from .factory_scenarios import validate_validation_binding
+        from .project_validation import FAILURE_REASONS
+
+        session = self.prepare()
+        operation = session["operations"][0]["manifest"]["operation_id"]
+        self.worker.fail_check = True
+        self.worker.start(operation)
+        worker_result = self.worker.states[operation]["result"]
+        worker_result["project_verification_failure"] = {
+            "kind": "command_failed",
+            "check": 0,
+        }
+        self.worker.seal(operation)
+        self.assertNotIn("project_diagnostic", self.record(session))
+
+        certificate = session["project_setup_certificate"]
+        certificate.pop("certificate_digest")
+        certificate["project_setup_observation"] = {
+            "acquisition_operations": 0,
+            "setup_operations": 1,
+            "setup_commands": 0,
+            "verified_inputs": 0,
+        }
+        certificate["certificate_digest"] = digest(canonical(certificate))
+        result = self.record(session)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(
+            result["project_diagnostic"], "A required project check command failed."
+        )
+        receipt = result["checks"][0]["receipt"]
+        self.assertEqual(receipt["project_failure_kind"], "command_failed")
+        intent = validation_intent(
+            context_id=str(uuid4()),
+            context_digest="d" * 64,
+            policy_digest=self.request["policy"].digest,
+            attempt=0,
+            session=session,
+            workspace_id=str(uuid4()),
+        )
+        receipts = {operation: receipt_summary(self.worker.status(operation))}
+        validate_validation_binding(intent, result, receipts, worker=self.worker)
+
+        spoofed = deepcopy(result)
+        spoofed["project_diagnostic"] = FAILURE_REASONS["stale_output"]
+        spoofed["checks"][0]["receipt"]["project_failure_kind"] = "stale_output"
+        with self.assertRaisesRegex(ValueError, "authenticated worker failure"):
+            validate_validation_binding(intent, spoofed, receipts, worker=self.worker)
+        for change in (
+            {"project_diagnostic": FAILURE_REASONS["evidence_rejected"]},
+            {"project_diagnostic": "Untrusted project output."},
+            {"state": "waiting"},
+            {"state": "passed"},
+        ):
+            with self.subTest(change=change), self.assertRaises(NativeContractError):
+                validate_native_artifact("native_validation", {**result, **change})
+        receipt.pop("project_failure_kind")
+        with self.assertRaisesRegex(NativeContractError, "protected worker failure"):
+            validate_native_artifact("native_validation", result)
+
+        outcome = self.runner.status(session)
+        operations = deepcopy(self.runner.reconcile(session)["operations"])
+        operations[0]["result"]["project_verification_failure"]["kind"] = "stale_output"
+        outcome["project_diagnostic"] = FAILURE_REASONS["stale_output"]
+        with self.assertRaises(NativeContractError):
+            validation_result(
+                intent_id=str(uuid4()),
+                session=session,
+                operations=operations,
+                result=outcome,
+            )
 
     def test_stale_setup_result_and_changed_boot_do_not_start_verification(self):
         session = self.prepare()
@@ -634,6 +901,18 @@ class ProjectVerificationTests(TestCase):
             self.assertNotEqual(
                 first["setup_operation_id"], prepared["handoff"]["operation_id"]
             )
+            for _, validation in validations:
+                self.assertEqual(
+                    validation["project_setup_observation"],
+                    {
+                        "acquisition_operations": 0,
+                        "setup_operations": 1,
+                        "setup_commands": 0,
+                        "verified_inputs": 0,
+                        "reused_inputs": 0,
+                        "downloaded_inputs": 0,
+                    },
+                )
             checks = factory.state["artifacts"]["checks:1"]["document"]
             self.assertEqual(checks["payload"]["validation_id"], validations[-1][0])
             self.assertEqual(checks["head_sha"], candidate.commit_sha)

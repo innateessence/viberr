@@ -17,6 +17,7 @@ from django.db import DatabaseError
 
 from projects.models import Project
 from projects.validators import normalize_repository_url
+from runner_control.automatic_presentation import automatic_diagnostic
 from runner_control.models import Run
 from runner_control.plan_presentation import (
     WorkspaceRedaction,
@@ -88,8 +89,20 @@ def queue_display(items, projects, query, latest_import, form):
     redaction = WorkspaceRedaction()
     for item in items:
         item.error_summary = redaction.redact_catalog_echoes(
-            item.latest_documentation_urls, item.error_summary
+            item.latest_documentation_urls,
+            (
+                automatic_diagnostic(item.error_summary)
+                if getattr(item, "automatic_blocked", False)
+                else item.error_summary
+            ),
         )
+        item.automatic_reason = redaction.redact_catalog_echoes(
+            item.latest_documentation_urls, getattr(item, "automatic_reason", "")
+        )
+        if item.readiness.get("reason"):
+            item.readiness["reason"] = redaction.redact_catalog_echoes(
+                item.latest_documentation_urls, item.readiness["reason"]
+            )
     data, error = redaction.present(
         [
             query,
@@ -107,6 +120,7 @@ def queue_display(items, projects, query, latest_import, form):
             submission,
             errors,
             [readiness_text(item.readiness) for item in items],
+            [item.automatic_reason for item in items],
         ],
         secrets=[
             token
@@ -147,11 +161,13 @@ def queue_display(items, projects, query, latest_import, form):
             item.project.name = f"Project #{item.project_id}"
             item.project.repository_url = ""
     if data is not None:
-        for item, texts in zip(items, data[6], strict=True):
+        for item, texts, reason in zip(items, data[6], data[7], strict=True):
             item.readiness = apply_readiness_text(item.readiness, texts)
+            item.automatic_reason = reason
     else:
         for item in items:
             item.readiness = {}
+            item.automatic_reason = ""
     if form.is_bound:
         submitted = form.data.copy()
         values = data[4] if data is not None else ["", ""]

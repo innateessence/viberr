@@ -50,10 +50,12 @@ same-repository prerequisites. A verified merge releases a dependency for an
 unchanged issue. Edits make the assessment stale and block implementation.
 [Issue assessment](runner-settings.md#issue-assessment).
 
-For a suitable issue, Viberr implements the change, runs supported checks,
-and repairs failures within configured limits. Open **History** and choose a
-**Fixed privately** attempt to see its candidate commit, trusted checks and
-retained redacted diff. Private fixes stay in Viberr and do not add to
+Select **Automatic** to let intake determine setup and checks from the pinned
+repository and issue. The worker verifies approved inputs and runs fresh
+offline checks on the exact candidate. A suitable issue can proceed to
+implementation and bounded repair. Check **Queue** for holds and **History**
+for observed outcomes. Open a **Fixed privately** attempt to see its candidate
+commit, trusted checks and retained redacted diff. Private fixes stay in Viberr and do not add to
 Dashboard's GitHub contribution counts. GitHub delivery
 requires passing checks, publication access and room under the open PR limit,
 which defaults to one. Viberr can push to an authorized fork and open the PR

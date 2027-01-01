@@ -1,6 +1,7 @@
 from uuid import uuid4
 
-from django.test import TestCase, override_settings
+from django.template.loader import render_to_string
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -12,8 +13,40 @@ from viberr_runner.factory_contract import artifact_document
 from viberr_runner.native_contract import digest
 from work_queue.models import QueueItem
 
+from .automatic_presentation import project_pass_details
 from .factory_models import FactoryArtifact
 from .models import ContextSnapshot, Run, RunEvidence, RunnerIdentity
+
+
+class ProjectCheckPresentationTests(SimpleTestCase):
+    def test_output_check_shows_observed_output_instead_of_zero_suite_counts(self):
+        counts = {"tests": 0, "skipped": 0, "failures": 0, "errors": 0, "issues": 0}
+        output_check = {
+            "exit_code": 0,
+            "evidence_count": 1,
+            "counts": counts,
+            "behavior": None,
+            "controls": [],
+        }
+        lint_check = {**output_check, "exit_code": 1, "counts": {**counts, "issues": 2}}
+        verification = project_pass_details(
+            {
+                "state": "failed",
+                "purpose": "independent",
+                "project_verification": {"checks": [output_check, lint_check]},
+            },
+            reason="",
+        )
+        response = render_to_string(
+            "runner_control/_automatic_checks.html",
+            {"automatic_check_summary": {"passes": [verification]}},
+        )
+        self.assertEqual(response.count("Observed outputs 1"), 1)
+        self.assertNotIn(
+            "Tests 0 · Skipped 0 · Failures 0 · Errors 0 · Issues 0", response
+        )
+        self.assertIn("Issues 2", response)
+        self.assertIn("Exit 1", response)
 
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)

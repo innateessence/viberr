@@ -845,7 +845,7 @@ class AutomaticFactoryFixture(FactoryNativeFixture):
         }
         return {**certificate, "certificate_digest": contract.digest(certificate)}
 
-    def project_intake(self, *, include_junit=False):
+    def project_intake(self, *, include_junit=False, observe_download=False):
         from viberr_executor.project_setup import parse_request
         from viberr_runner.test_factory_spec_sessions import PROJECT_PROPOSAL
 
@@ -865,8 +865,8 @@ class AutomaticFactoryFixture(FactoryNativeFixture):
         request = parse_request(
             {
                 **PROJECT_PROPOSAL,
-                "downloads": [],
-                "setup": [],
+                "downloads": PROJECT_PROPOSAL["downloads"] if observe_download else [],
+                "setup": PROJECT_PROPOSAL["setup"] if observe_download else [],
                 "inputs": inputs,
                 "checks": checks,
             }
@@ -876,6 +876,17 @@ class AutomaticFactoryFixture(FactoryNativeFixture):
         setup = self.setup_certificate(
             request_digest, digest(self.original), result.payload["receipt"]["ended_at"]
         )
+        if observe_download:
+            setup.pop("certificate_digest")
+            setup["project_setup_observation"] = {
+                "acquisition_operations": 1,
+                "setup_operations": 1,
+                "setup_commands": 1,
+                "verified_inputs": 1,
+                "downloaded_inputs": 1,
+                "reused_inputs": 0,
+            }
+            setup["certificate_digest"] = contract.digest(setup)
         baseline = {
             "schema_version": 1,
             "source_digest": digest(self.original),
@@ -1446,6 +1457,59 @@ class AutomaticIntakeTests(AutomaticFactoryFixture, TestCase):
         self.assertContains(queue, question)
         detail = self.client.get(reverse("runner_plan_detail", args=[run.pk]))
         self.assertContains(detail, question)
+        self.assertContains(detail, "Review the reported requirement before retrying.")
+        self.assertNotContains(detail, "Answer the product question")
+
+    def test_product_question_reaches_queue_and_history_without_automatic_retry(self):
+        self.save_context()
+        question = "Should a stale registry response be usable?"
+        rationale = "The expected registry behavior needs a decision."
+        question_marker = "ghp_test_question_redaction_marker"
+        rationale_marker = "ghp_test_rationale_redaction_marker"
+        intake = self.complete_role(
+            "intake",
+            {
+                **self.intake,
+                "verdict": "needs_info",
+                "questions": [f"{question} {question_marker}"],
+                "rationale": f"{rationale} {rationale_marker}",
+            },
+        )
+        self.terminate()
+        run = finish_run(
+            runner=self.runner,
+            run_id=self.run.pk,
+            claim_token=self.claim,
+            status=QueueItem.Status.FAILED,
+            outcome="needs_info",
+            error_summary=f"{rationale} {rationale_marker}",
+        )
+        queue = self.client.get(reverse("index"), {"status": "failed"})
+        self.assertContains(queue, '#automatic-checks">Needs product input</a>')
+        self.assertContains(queue, f"{rationale} [redacted]")
+        self.assertNotContains(queue, "Retry after changes")
+        history = self.client.get(reverse("runner_plan_history"))
+        self.assertContains(history, "Needs product input")
+        detail = self.client.get(reverse("runner_plan_detail", args=[run.pk]))
+        self.assertContains(detail, "Intake questions")
+        self.assertContains(detail, f"<li>{question} [redacted]</li>", html=True)
+        self.assertContains(detail, "Saved role payload")
+        [preview] = detail.context["factory_artifacts"]
+        preview_payload = json.loads(preview["payload_json"])
+        self.assertEqual(preview_payload["questions"], [f"{question} [redacted]"])
+        self.assertEqual(preview_payload["rationale"], f"{rationale} [redacted]")
+        for response in (queue, history, detail):
+            self.assertNotContains(response, question_marker)
+            self.assertNotContains(response, rationale_marker)
+        self.assertContains(detail, "Retry task")
+        self.assertNotContains(detail, "Retry after changes")
+        intake.refresh_from_db()
+        self.assertEqual(
+            intake.document["payload"]["questions"], [f"{question} {question_marker}"]
+        )
+        self.assertEqual(
+            intake.document["payload"]["rationale"], f"{rationale} {rationale_marker}"
+        )
 
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)

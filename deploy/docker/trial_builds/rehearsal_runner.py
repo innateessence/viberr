@@ -47,6 +47,7 @@ from viberr_runner.journal import Journal
 from viberr_runner.lifecycle import Lifecycle
 from viberr_runner.maintenance import Maintenance
 from viberr_runner.native_codex import AUTH_PROMPT
+from viberr_runner.native_contract import receipt_summary
 from viberr_runner.native_lifecycle import NativeLifecycle
 from viberr_runner.native_resources import NativeResources
 from viberr_runner.native_validation import CandidateSource, ValidationRunner
@@ -72,6 +73,13 @@ REPOSITORY = "example/project"
 REPOSITORY_ID = 99
 ISSUE_IDS = {1: 1001, 2: 1002}
 FIRST_PULL = 18
+ACKNOWLEDGMENTS = {"claim", "model-start", "push", "create-pr", "finish"}
+REQUIRED_REVIEWERS = (
+    "reviewer-code",
+    "reviewer-security",
+    "reviewer-ui",
+    "reviewer-ux",
+)
 REPOSITORY_URL = f"https://github.com/{REPOSITORY}.git"
 REFERENCE_URL = "https://docs.example.net/watch/frame-format"
 REFERENCE = (
@@ -127,7 +135,7 @@ def publication_progress(native):
 
 class Interruptions:
     def __init__(self):
-        self.pending = {"claim", "model-start", "push", "create-pr", "finish"}
+        self.pending = ACKNOWLEDGMENTS.copy()
         self.last = None
 
     def lose(self, event, identity, exception):
@@ -138,18 +146,35 @@ class Interruptions:
 
 
 class QueueClient(Client):
-    def __init__(self, faults):
+    def __init__(self, faults, claim_posts, delivery_finish_posts):
         super().__init__(APP, TOKEN, max_bytes=8388608)
         self.faults = faults
+        self.claim_posts = claim_posts
+        self.delivery_finish_posts = delivery_finish_posts
         self.claims = {}
 
     def request(self, method, path, payload=None, **kwargs):
-        response = super().request(method, path, payload, **kwargs)
-        if (
+        claim = method == "POST" and path == "/api/v1/runner/runs/claim/"
+        delivery_finish = (
             method == "POST"
-            and path == "/api/v1/runner/runs/claim/"
-            and response.get("run")
-        ):
+            and path.endswith("/finish/")
+            and payload.get("outcome") == "delivered"
+        )
+        if claim and not payload.get("settle_empty"):
+            identity = payload["run_id"]
+            self.claim_posts[identity] += 1
+            require(
+                self.claim_posts[identity] == 1, "The controller repeated a claim POST."
+            )
+        if delivery_finish:
+            identity = path.split("/")[-3]
+            self.delivery_finish_posts[identity] += 1
+            require(
+                self.delivery_finish_posts[identity] == 1,
+                "The controller reposted a delivered completion.",
+            )
+        response = super().request(method, path, payload, **kwargs)
+        if claim and response.get("run"):
             identity, number = claim_identity(response["run"], response["item"])
             require(
                 identity not in self.claims, "The controller repeated a claim POST."
@@ -162,12 +187,8 @@ class QueueClient(Client):
                 ),
             }
             self.faults.lose("claim", identity, AmbiguousRequest)
-        if (
-            method == "POST"
-            and path.endswith("/finish/")
-            and payload.get("outcome") == "delivered"
-        ):
-            self.faults.lose("finish", path.split("/")[-3], AmbiguousRequest)
+        if delivery_finish:
+            self.faults.lose("finish", identity, AmbiguousRequest)
         return response
 
 
@@ -484,6 +505,9 @@ class Provider(RoleExecutor):
         self.builds = builds
         self.calls = []
         self.logical_calls = set()
+        self.model_start_attempts = Counter()
+        self.lost_model_start = None
+        self.recovered_model_receipts = set()
         self.setup_operations = {}
         self.no_change = True
         self.current_run = None
@@ -573,9 +597,26 @@ class Provider(RoleExecutor):
         return self.real.export(operation, source)
 
     def status(self, operation):
-        if operation in self.manifests:
-            return super().status(operation)
-        return self.real.status(operation)
+        if operation not in self.manifests:
+            return self.real.status(operation)
+        observed = super().status(operation)
+        if operation == self.lost_model_start and observed["state"] == "exited":
+            self.recovered_model_receipts.add(
+                receipt_summary(observed)["receipt_digest"]
+            )
+        return observed
+
+    def verify_model_recovery(self, operation):
+        require(
+            self.model_start_attempts
+            == {call["operation_id"]: 1 for call in self.calls},
+            "Model recovery repeated a start request or did not account for a controlled operation.",
+        )
+        require(
+            operation == self.lost_model_start
+            and self.recovered_model_receipts == {self.calls[0]["receipt_digest"]},
+            "The lost model start must recover the original protected result by status readback.",
+        )
 
     def termination_receipt(self, operation):
         if operation in self.manifests:
@@ -605,12 +646,13 @@ class Provider(RoleExecutor):
     def start(self, operation):
         if operation not in self.manifests:
             return self.real.start(operation)
-        if self.states[operation]["state"] != "not-started":
-            return self.status(operation)
         manifest = self.manifests[operation]
         context = json.loads(self.artifacts[manifest["context_digest"]])
         if context["prompt"] == AUTH_PROMPT:
             return super().start(operation)
+        self.model_start_attempts[operation] += 1
+        if self.states[operation]["state"] != "not-started":
+            return self.status(operation)
         require(
             self.current_run is not None,
             "A model operation requires a scoped machine claim.",
@@ -691,9 +733,11 @@ class Provider(RoleExecutor):
                 "issue": number,
                 "role": purpose,
                 "stage": stage,
+                "receipt_digest": receipt_summary(observed)["receipt_digest"],
             }
         )
-        if purpose == "triage":
+        if purpose == "triage" and "model-start" in self.faults.pending:
+            self.lost_model_start = operation
             self.faults.lose("model-start", operation, ExecutorUnavailable)
         return observed
 
@@ -775,7 +819,7 @@ class Provider(RoleExecutor):
         require(role == "decision", "Unexpected factory role in rehearsal.")
         result = {
             "verdict": "ready",
-            "rationale": "Required checks and both independent reviewers passed for this candidate.",
+            "rationale": "Required checks and all routed reviewers passed for this candidate.",
             "artifact_ids": [record["id"] for record in previous["required_artifacts"]],
         }
         if "publication_specification" in previous:
@@ -798,6 +842,53 @@ def claim_identity(run, item):
         "The protected machine claim differs from the two selected issue IDs.",
     )
     return run["id"], number
+
+
+def verify_reviewers(run, candidate, model_calls):
+    run_id = run["id"]
+    proofs = run["factory_proof"]
+    build = proofs["build"]
+    for role in REQUIRED_REVIEWERS:
+        proof = proofs.get(role, {})
+        require(
+            proof.get("run_id") == run_id
+            and proof.get("verdict") == "pass"
+            and proof.get("context_id")
+            and proof["context_id"] == build["context_id"]
+            and proof.get("specification_id")
+            and proof["specification_id"] == build["specification_id"]
+            and proof.get("base_sha") == candidate["base_sha"]
+            and proof.get("head_sha") == candidate["commit_sha"]
+            and proof.get("tree_sha") == candidate["tree_sha"]
+            and proof.get("source_digest") == candidate["source_sha256"],
+            f"The completed fix lacks {role} approval for its exact candidate.",
+        )
+        receipts = proof["receipts"]
+        controlled = {
+            call["operation_id"]: call["receipt_digest"]
+            for call in model_calls
+            if call["run_id"] == run_id
+            and call["issue"] == run["number"]
+            and call["role"] == role
+        }
+        require(
+            receipts
+            and proof["execution_operation_id"] in controlled
+            and len(receipts) == len(controlled)
+            and {
+                receipt["operation_id"]: receipt["receipt_digest"]
+                for receipt in receipts
+            }
+            == controlled
+            and all(
+                receipt["run_id"] == run_id
+                and receipt["source_digest"]
+                == receipt["export_digest"]
+                == candidate["source_sha256"]
+                for receipt in receipts
+            ),
+            f"The completed fix lacks the exact controlled {role} receipt for that candidate.",
+        )
 
 
 class RehearsalLifecycle(Lifecycle):
@@ -845,6 +936,8 @@ class Rehearsal:
         self.completed = []
         self.validations = {}
         self.claims = {}
+        self.claim_posts = Counter()
+        self.delivery_finish_posts = Counter()
         self.retained_publication = None
         self.generation = 0
         self.reference_fetches = 0
@@ -886,7 +979,7 @@ class Rehearsal:
 
     def cycle(self):
         self.generation += 1
-        queue = QueueClient(self.faults)
+        queue = QueueClient(self.faults, self.claim_posts, self.delivery_finish_posts)
         queue.claims = self.claims
         with Journal(self.journal_directory) as journal:
             state = journal.load()
@@ -1006,6 +1099,10 @@ class Rehearsal:
         setup = frozen["setup"]
         manifest = setup["manifest"]
         operation = manifest["operation_id"]
+        require(
+            setup.get("project_setup_observation") == self.builds.SETUP_OBSERVATION,
+            "Intake did not report the observed offline setup and zero acquired inputs.",
+        )
         if retained:
             original = self.validations[retained["original_run_id"]]["intake_setup"]
             require(
@@ -1399,9 +1496,10 @@ class Rehearsal:
                 "The tested runner checkout is unavailable before cleanup.",
             )
             NativeResources(journal.directory).purge(run_id, self.provider, "workspace")
-            removed = Maintenance(QueueClient(self.faults), journal, workspaces).remove(
-                run_id, workspaces
+            queue = QueueClient(
+                self.faults, self.claim_posts, self.delivery_finish_posts
             )
+            removed = Maintenance(queue, journal, workspaces).remove(run_id, workspaces)
             require(
                 removed == "removed" and not (workspaces / run_id).exists(),
                 "The tested runner workspace was not removed.",
@@ -1527,8 +1625,7 @@ class Rehearsal:
             "intake",
             "specification",
             "build",
-            "reviewer-code",
-            "reviewer-security",
+            *REQUIRED_REVIEWERS,
         ):
             before = original["factory_proof"][role]
             after = replay["factory_proof"][role]
@@ -1564,7 +1661,9 @@ class Rehearsal:
 
     def proof(self, database, merge, waiting):
         require(
-            not self.faults.pending and len(self.interruptions) == 5,
+            not self.faults.pending
+            and Counter(event["event"] for event in self.interruptions)
+            == Counter(ACKNOWLEDGMENTS),
             "The controller did not recover every injected lost response.",
         )
         require(
@@ -1611,15 +1710,15 @@ class Rehearsal:
             "Worker proofs and completed fixes differ.",
         )
         for run in fixes:
-            phases = self.validations[run["id"]]["phases"]
+            candidate = self.validations[run["id"]]
+            phases = candidate["phases"]
             require(
                 {
                     "intake",
                     "specification",
                     "build",
                     "checks",
-                    "reviewer-code",
-                    "reviewer-security",
+                    *REQUIRED_REVIEWERS,
                     "decision",
                 }
                 <= set(run["artifacts"])
@@ -1632,10 +1731,44 @@ class Rehearsal:
                 ),
                 "The completed fix lacks current worker evidence or independent factory gates.",
             )
+            verify_reviewers(run, candidate, self.provider.calls)
         delivered = [run for run in self.completed if run["outcome"] == "delivered"]
         require(
             [run["issue"] for run in delivered] == [1, 2],
             "The delivered issue order did not follow the verified prerequisite.",
+        )
+        require(
+            all(self.claim_posts[run_id] == 1 for run_id in self.claims)
+            and self.delivery_finish_posts
+            == Counter(run["run_id"] for run in delivered),
+            "Each admitted claim and delivered completion must be posted once.",
+        )
+        lost = {event["event"]: event["operation"] for event in self.interruptions}
+        first_pull = self.remote.pulls[FIRST_PULL]
+        require(
+            lost["claim"] == self.completed[0]["run_id"]
+            and lost["model-start"] == self.provider.calls[0]["operation_id"]
+            and lost["push"] == first_pull["head"]["ref"]
+            and lost["create-pr"] == FIRST_PULL
+            and lost["finish"] == delivered[0]["run_id"],
+            "The lost responses must correspond to the recovered first claim, model launch and delivery.",
+        )
+        self.provider.verify_model_recovery(lost["model-start"])
+        observations = database["publication_observations"]
+        require(
+            [
+                (step["phase"], step["base_sha"], step["issue_2_readiness"])
+                for step in observations
+            ]
+            == [
+                ("open", self.initial, "waiting"),
+                ("closed", self.initial, "waiting"),
+                ("missing-ancestry", self.initial, "waiting"),
+                ("merged", merge, "ready"),
+            ]
+            and len(database["merge_evidence"]) == 1
+            and database["merge_evidence"][0]["merge_sha"] == merge,
+            "Only the Git-verified human merge may release the dependency.",
         )
         retained_publication = self.verify_retained_publication(
             database, delivered[0]["run_id"]
@@ -1694,10 +1827,14 @@ class Rehearsal:
             "worker_boot": self.capabilities["worker_boot"],
             "worker_binding": self.capabilities["binding_digest"],
             "fixture_model_calls": self.provider.calls,
+            "model_start_attempts": dict(self.provider.model_start_attempts),
+            "recovered_model_receipts": sorted(self.provider.recovered_model_receipts),
             "fixture_weekly_usage_reads": self.usage.requests,
             "fixture_documentation_reads": self.reference_fetches,
             "controller_generations": self.generation,
             "machine_claims": self.claims,
+            "claim_posts": {run_id: self.claim_posts[run_id] for run_id in self.claims},
+            "delivered_completion_posts": dict(self.delivery_finish_posts),
             "lost_responses": self.interruptions,
             "database": database,
             "waiting_after_private": waiting,

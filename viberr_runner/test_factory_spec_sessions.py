@@ -783,6 +783,55 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertEqual(self.executor.started.count(acquire), 1)
         self.assertEqual(self.started_profiles().count("automatic-intake"), 1)
 
+    def test_upgrade_replays_saved_intake_from_a_legacy_preparation(self):
+        self.project_setup_issue()
+        self.advance(lambda: len(self.executor.started) == 5)
+        started = self.executor.started.copy()
+        preparation = self.state["native"]["factory"]["roles"]["intake"][
+            "project_setup"
+        ]
+        preparation["binding"].pop("observation_version", None)
+        self.journal.save(self.state)
+        request = self.queue.request
+        saved = None
+        lost_readback = False
+
+        def interrupted_ack(method, path, payload=None):
+            nonlocal saved, lost_readback
+            if method == "GET" and "/operations/" in path and saved:
+                if not lost_readback:
+                    lost_readback = True
+                    raise APIError("Fixture interrupted artifact readback.")
+                return {"response": saved}
+            if "/factory/artifacts/" not in path:
+                return request(method, path, payload)
+            self.assertIsNone(saved)
+            saved = request(method, path, payload)
+            raise APIError("Fixture lost the saved intake response.")
+
+        self.queue.request = interrupted_ack
+        with self.assertRaisesRegex(APIError, "interrupted artifact readback"):
+            self.step()
+        self.state = self.journal.load()
+        original = deepcopy(self.state)
+        frozen = self.state["native"]["factory"]["artifact_requests"]["intake"]
+        published = saved["artifact"]
+        self.assertEqual(frozen["document"], published["document"])
+        baseline = published["document"]["payload"]["project_setup"]
+        self.assertNotIn("project_setup_observation", baseline["setup"])
+
+        frozen["document"]["payload"]["rationale"] = "Changed intake evidence."
+        with self.assertRaisesRegex(
+            ReconciliationRequired, "changed before acknowledgement"
+        ):
+            self.step()
+        self.state = original
+        self.journal.save(self.state)
+        self.advance(self.accepted_project_setup)
+        self.assertEqual(self.accepted_project_setup(), baseline)
+        self.assertEqual(self.executor.started, started)
+        self.assertEqual(self.queue.factory_artifacts, [published])
+
     def test_project_setup_corrects_omitted_input_once_using_the_original_deadline(
         self,
     ):

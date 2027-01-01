@@ -4,56 +4,14 @@ import os
 from uuid import uuid4
 
 
-def add_missing_inputs(project, identity):
-    from credentials.models import Credential
-    from django.utils import timezone
+def save_browser_intake(run, payload):
     from runner_control.factory_models import FactoryArtifact
-    from runner_control.models import ContextSnapshot, Run, RunEvidence
+    from runner_control.models import ContextSnapshot
     from viberr_runner.factory_contract import artifact_document
     from viberr_runner.native_contract import digest
-    from work_queue.models import QueueItem
 
-    segment = "fixture-redaction-segment"
-    missing = f"watch/{segment}/check.sh"
     context_document = {"execution_kind": "native"}
-    context_id = uuid4()
-    finished = timezone.now()
-    credential = Credential(
-        name="Retired browser redaction fixture",
-        kind=Credential.Kind.TOKEN,
-        deleted_at=finished,
-    )
-    credential.set_secret(segment)
-    credential.save()
-    item = QueueItem.objects.create(
-        project=project,
-        title="Restore the watch verification script",
-        status="failed",
-        finished_at=finished,
-    )
-    run = Run.objects.create(
-        runner=identity,
-        item=item,
-        state="completed",
-        stage="finished",
-        finished_at=finished,
-        result_status="failed",
-        native_status={"validation_status": "not_started", "repair_count": 0},
-        native_outcome="failed",
-        context_reference=str(context_id),
-        configuration_snapshot={
-            "execution_kind": "native",
-            "credential_references": [
-                {"id": credential.pk, "secret_version": credential.secret_version}
-            ],
-            "execution_policy": {
-                "validation_profile": project.validation_profile,
-                "repair_limit": 0,
-            },
-        },
-    )
     context = ContextSnapshot.objects.create(
-        id=context_id,
         run=run,
         operation_id=uuid4(),
         sequence=1,
@@ -63,13 +21,15 @@ def add_missing_inputs(project, identity):
         resolved_base_branch="main",
         discussion_digest="2" * 64,
     )
+    run.context_reference = str(context.pk)
+    run.save(update_fields=["context_reference"])
     operation = uuid4()
     intake = artifact_document(
         run_id=str(run.pk),
         operation_id=str(operation),
         role="intake",
         round=1,
-        context_id=str(context_id),
+        context_id=run.context_reference,
         context_digest=context.digest,
         specification_id=None,
         specification_digest="",
@@ -99,7 +59,65 @@ def add_missing_inputs(project, identity):
             "started_at": 1.0,
             "ended_at": 2.0,
         },
-        payload={
+        payload=payload,
+    )
+    FactoryArtifact.objects.create(
+        run=run,
+        context=context,
+        operation_id=operation,
+        sequence=1,
+        round=1,
+        role="intake",
+        document=intake,
+        digest=digest(intake),
+    )
+
+
+def add_missing_inputs(project, identity):
+    from credentials.models import Credential
+    from django.utils import timezone
+    from runner_control.models import Run, RunEvidence
+    from work_queue.models import QueueItem
+
+    segment = "fixture-redaction-segment"
+    missing = f"watch/{segment}/check.sh"
+    finished = timezone.now()
+    credential = Credential(
+        name="Retired browser redaction fixture",
+        kind=Credential.Kind.TOKEN,
+        deleted_at=finished,
+    )
+    credential.set_secret(segment)
+    credential.save()
+    item = QueueItem.objects.create(
+        project=project,
+        title="Restore the watch verification script",
+        status="failed",
+        finished_at=finished,
+    )
+    run = Run.objects.create(
+        runner=identity,
+        item=item,
+        state="completed",
+        stage="finished",
+        finished_at=finished,
+        result_status="failed",
+        native_status={"validation_status": "not_started", "repair_count": 0},
+        native_outcome="failed",
+        configuration_snapshot={
+            "execution_kind": "native",
+            "credential_references": [
+                {"id": credential.pk, "secret_version": credential.secret_version}
+            ],
+            "execution_policy": {
+                "validation_profile": project.validation_profile,
+                "repair_limit": 0,
+            },
+        },
+    )
+    save_browser_intake(
+        run,
+        {
             "verdict": "accept",
             "scope": "Restore watch verification.",
             "criteria": ["Run the watch tests offline."],
@@ -124,22 +142,12 @@ def add_missing_inputs(project, identity):
             },
         },
     )
-    FactoryArtifact.objects.create(
-        run=run,
-        context=context,
-        operation_id=operation,
-        sequence=1,
-        round=1,
-        role="intake",
-        document=intake,
-        digest=digest(intake),
-    )
     RunEvidence.objects.create(
         run=run,
         operation_id=uuid4(),
         kind="native_workspace",
         payload={
-            "context_id": str(context_id),
+            "context_id": run.context_reference,
             "attempt": 0,
             "source_digest": "8" * 64,
             "workspace": {"commit_sha": "9" * 40, "tree_sha": "a" * 40},
@@ -167,10 +175,7 @@ def add_build_outputs():
     )
     from runner_control.models import Run, RunBuildOutput
     from runner_control.settings_models import RunnerSettings
-    from runner_control.test_build_outputs import (
-        automatic_build_receipt,
-        save_build_output_validation,
-    )
+    from runner_control.test_build_outputs import automatic_build_receipt
     from runner_control.test_support import approve_test_project
     from work_queue.models import QueueItem
 
@@ -212,7 +217,7 @@ def add_build_outputs():
         archive.writestr(ZipInfo("app.txt"), "Fixture package\n")
     package = archive_bytes.getvalue()
     proof = automatic_build_receipt(run, package, path=path)
-    validation = save_build_output_validation(run, proof)
+    [validation] = save_browser_project_verifications(run, [proof])
     operation_id = UUID(proof["checks"][-1]["receipt"]["operation_id"])
     binding = verify_output_binding(run, validation, operation_id, path)
     RunBuildOutput.objects.create(
@@ -228,6 +233,211 @@ def add_build_outputs():
     )
     if not build_output_metadata(run):
         raise RuntimeError("The disposable build output fixture is unavailable.")
+
+
+def save_browser_project_verifications(run, proofs):
+    from runner_control.automatic_recovery import (
+        PROJECT_SETUP_RECIPE,
+        PROJECT_SETUP_VERSION,
+    )
+    from runner_control.models import ContextSnapshot
+    from viberr_runner.native_contract import digest, validate_native_artifact
+    from viberr_runner.project_validation import same_candidate
+
+    document = {"execution_kind": "native"}
+    context = ContextSnapshot.objects.create(
+        run=run,
+        operation_id=uuid4(),
+        sequence=1,
+        digest=digest(document),
+        document=document,
+        inspected_base_commit="1" * 40,
+        resolved_base_branch="main",
+        discussion_digest="2" * 64,
+    )
+    first = proofs[0]
+    run.context_reference = str(context.pk)
+    run.configuration_snapshot.update(
+        project_setup_version=PROJECT_SETUP_VERSION,
+        **{PROJECT_SETUP_RECIPE: first["profile"]["profile_digest"]},
+    )
+    run.save(update_fields=["context_reference", "configuration_snapshot"])
+    provenance = {"context_id": str(context.pk), "context_digest": context.digest}
+    workspace = run.evidence.create(
+        kind="native_workspace",
+        operation_id=uuid4(),
+        payload={
+            **provenance,
+            "attempt": 0,
+            "source_digest": first["source_digest"],
+            "workspace": {
+                "commit_sha": first["project_setup"]["commit_sha"],
+                "tree_sha": first["tree_sha"],
+            },
+        },
+    )
+    validations = []
+    for proof in proofs:
+        if proof is not first and (
+            proof["source_digest"] != first["source_digest"]
+            or not same_candidate(first["project_setup"], proof["project_setup"])
+        ):
+            raise RuntimeError(
+                "The browser verification passes must bind the same candidate."
+            )
+        validate_native_artifact("native_validation", proof)
+        run.evidence.create(
+            kind="native_intent",
+            operation_id=proof["intent_id"],
+            payload={
+                **provenance,
+                "attempt": 0,
+                "kind": "validation",
+                "data": {
+                    "workspace_id": str(workspace.operation_id),
+                    **{
+                        field: proof[field]
+                        for field in (
+                            "run_id",
+                            "source_digest",
+                            "tree_sha",
+                            "purpose",
+                            "project_setup",
+                        )
+                    },
+                },
+            },
+        )
+        validations.append(
+            run.evidence.create(
+                kind="native_validation", operation_id=uuid4(), payload=proof
+            )
+        )
+    return validations
+
+
+def registry_check_proof(run, purpose, reused, *, worker=None, failed=False):
+    from hashlib import sha256
+
+    from runner_control.test_build_outputs import automatic_build_receipt, package_bytes
+    from viberr_executor.project_setup import (
+        CONTROL_REPLACEMENTS,
+        verified_inputs_digest,
+    )
+    from viberr_runner.native_contract import digest
+    from viberr_runner.project_validation import FAILURE_REASONS, VERIFICATION_FIELDS
+
+    proof = automatic_build_receipt(run, package_bytes(), purpose=purpose)
+    binding = proof["project_setup"]
+    report = proof["project_verification"]
+    receipt = proof["checks"][0]["receipt"]
+    if worker is not None:
+        binding["execution_identity"] = receipt["execution_identity"] = worker
+    report["build_outputs"] = []
+    suite = report["checks"][1]
+    suite["suite_subject_sha256"] = "5" * 64
+    suite["counts"]["tests"] = 6
+    suite["controls"] = [
+        {
+            "case": None,
+            "replacement": replacement,
+            "exit_code": 1,
+            "stdout_sha256": "0" * 64,
+            "evidence_digest": "1" * 64,
+        }
+        for replacement in CONTROL_REPLACEMENTS
+    ]
+    if failed:
+        proof["state"] = report["state"] = "failed"
+        receipt.update(exit_code=1, project_failure_kind="command_failed")
+        proof["project_diagnostic"] = FAILURE_REASONS["command_failed"]
+        suite["exit_code"] = 1
+        suite["stdout_sha256"] = sha256(
+            b"secret registry value from the failed test"
+        ).hexdigest()
+        suite["counts"]["failures"] = 1
+    prior_receipts = []
+    if reused is not None:
+        proof["project_setup_observation"] = {
+            "setup_operations": 1,
+            "setup_commands": 2,
+            "verified_inputs": 2,
+            "acquisition_operations": 1,
+            "reused_inputs": reused,
+            "downloaded_inputs": 2 - reused,
+        }
+        binding["inputs_digest"] = verified_inputs_digest(
+            [
+                {
+                    "url": f"https://downloads.example.com/{target}",
+                    "target": target,
+                    "sha256": sha256(target.encode()).hexdigest(),
+                    "size": len(target),
+                    "provenance_digest": "a" * 64,
+                }
+                for target in ("tool.tar", "registry.dat")
+            ]
+        )
+        acquisition = str(uuid4())
+        prior_receipts.append(
+            {"operation_id": acquisition, "receipt_digest": digest(acquisition)}
+        )
+    setup_operation = binding["setup_operation_id"]
+    binding["setup_receipt_digest"] = digest(setup_operation)
+    prior_receipts.append(
+        {
+            "operation_id": setup_operation,
+            "receipt_digest": binding["setup_receipt_digest"],
+        }
+    )
+    binding["prior_receipts_digest"] = digest(prior_receipts)
+    report["binding_digest"] = digest(
+        {field: binding[field] for field in VERIFICATION_FIELDS}
+    )
+    receipt["project_verification_digest"] = digest(report)
+    return proof
+
+
+def add_project_setup_history(project, identity):
+    from django.utils import timezone
+    from runner_control.models import Run
+    from work_queue.models import QueueItem
+
+    for title, observations, failed in (
+        ("Verify the registry snapshot", (("builder", 0), ("independent", 2)), False),
+        ("Verify the archived registry snapshot", (("independent", None),), False),
+        ("Catch a registry assertion failure", (("independent", None),), True),
+    ):
+        finished = timezone.now()
+        status = QueueItem.Status.FAILED if failed else QueueItem.Status.SUCCEEDED
+        item = QueueItem.objects.create(
+            project=project,
+            title=title,
+            status=status,
+            finished_at=finished,
+        )
+        run = Run.objects.create(
+            runner=identity,
+            item=item,
+            state=Run.State.COMPLETED,
+            stage=Run.Stage.FINISHED,
+            finished_at=finished,
+            result_status=status,
+            native_outcome="failed" if failed else "",
+            configuration_snapshot={
+                "execution_kind": "native",
+                "execution_policy": {"validation_profile": project.validation_profile},
+            },
+        )
+        worker = None
+        proofs = []
+        for purpose, reused in observations:
+            proof = registry_check_proof(
+                run, purpose, reused, worker=worker, failed=failed
+            )
+            worker = proof["project_setup"]["execution_identity"]
+            proofs.append(proof)
+        save_browser_project_verifications(run, proofs)
 
 
 def add_visual_review(project, identity):
@@ -503,6 +713,7 @@ def add_issue_assessments():
 def add_queue_readiness():
     from datetime import UTC, datetime
 
+    from credentials.models import Credential
     from django.utils import timezone
     from projects.models import Project, ProjectMode, ValidationChecks
     from runner_control.auth import token_digest
@@ -692,6 +903,13 @@ def add_queue_readiness():
         identity, _ = RunnerIdentity.objects.get_or_create(
             name="queue-blocker-fixture", defaults={"enabled": False}
         )
+        credential = Credential(
+            name=f"Retired environment diagnostic fixture for {name}",
+            kind=Credential.Kind.TOKEN,
+            deleted_at=timezone.now(),
+        )
+        credential.set_secret("fixture-registry-sdk-authority")
+        credential.save()
         for title, outcome, reason, current in (
             (
                 "Run the registry snapshot checks",
@@ -700,20 +918,53 @@ def add_queue_readiness():
                 False,
             ),
             (
+                "Acquire the approved registry SDK",
+                ENVIRONMENT_BLOCKED,
+                "Download approval is required for SDK fixture-registry-sdk-authority.",
+                True,
+            ),
+            (
                 "Verify cache behavior offline",
                 "needs_input",
-                "Which offline test command should verify cache precedence?",
+                "Choose the command that verifies cache precedence offline.",
+                True,
+            ),
+            (
+                "Decide when to serve cached registry data",
+                "needs_info",
+                "Intake needs information. The issue leaves the cache fallback policy open.",
                 True,
             ),
         ):
-            item = QueueItem.objects.create(
-                project=project,
-                title=title,
-                status=QueueItem.Status.FAILED,
-                claim_token=uuid4(),
-                finished_at=timezone.now(),
-                error_summary=reason,
-            )
+            if outcome == "needs_info":
+                item = save_issue(
+                    project,
+                    12,
+                    title,
+                    "Define the cache response for an upstream timeout.",
+                )
+                assess(item)
+                item.status = QueueItem.Status.FAILED
+                item.claim_token = uuid4()
+                item.finished_at = timezone.now()
+                item.error_summary = reason
+                item.save(
+                    update_fields=[
+                        "status",
+                        "claim_token",
+                        "finished_at",
+                        "error_summary",
+                    ]
+                )
+            else:
+                item = QueueItem.objects.create(
+                    project=project,
+                    title=title,
+                    status=QueueItem.Status.FAILED,
+                    claim_token=uuid4(),
+                    finished_at=timezone.now(),
+                    error_summary=reason,
+                )
             run = Run.objects.create(
                 runner=identity,
                 item=item,
@@ -726,6 +977,13 @@ def add_queue_readiness():
                 claim_digest=token_digest(str(item.claim_token)),
                 configuration_snapshot={
                     "execution_kind": "native",
+                    "issue_intake_required": outcome == "needs_info",
+                    "credential_references": [
+                        {
+                            "id": credential.pk,
+                            "secret_version": credential.secret_version,
+                        }
+                    ],
                     "execution_policy": ExecutionPolicy(
                         validation_profile=ValidationChecks.AUTOMATIC
                     ).to_data(),
@@ -742,6 +1000,21 @@ def add_queue_readiness():
             RunEvidence.objects.create(
                 run=run, operation_id=uuid4(), kind="native_termination", payload={}
             )
+            if outcome == "needs_info":
+                save_browser_intake(
+                    run,
+                    {
+                        "verdict": "needs_info",
+                        "scope": "Define the registry cache fallback.",
+                        "criteria": [],
+                        "rationale": "The issue leaves the cache fallback policy open.",
+                        "risk": "low",
+                        "surfaces": [],
+                        "questions": [
+                            "Should the registry return cached data when an upstream request times out?"
+                        ],
+                    },
+                )
 
 
 def add_subscription_windows():
@@ -1072,6 +1345,7 @@ def main():
             },
         )
         add_missing_inputs(project, identity)
+        add_project_setup_history(project, identity)
         add_visual_review(project, identity)
         add_retained_history()
 

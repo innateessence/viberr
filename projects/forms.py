@@ -165,7 +165,7 @@ class ProjectForm(forms.ModelForm):
         choices=ValidationChecks.choices,
         required=False,
         help_text=(
-            "Automatic discovers build and test requirements for fixes. "
+            "Choose Automatic to discover build and test requirements from the repository and task. "
             "Python 3.12 unittest runs tests in tests/ without third-party packages. "
             "Reviews work with any checks selection."
         ),

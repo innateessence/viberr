@@ -491,6 +491,10 @@ class QueueReadinessTests(TestCase):
             self.project, 3, body="Depends on: #1", revision="f" * 64
         )
         self.assertEqual(self.row(waiting).readiness["state"], "waiting")
+        queued = self.client.get(self.index)
+        self.assertContains(queued, "Waiting for dependency")
+        self.assertContains(queued, "Waiting for verified merge of #1.")
+        self.assertContains(queued, "A human must merge the prerequisite pull request.")
         record_verified_merge(
             repository_id=self.project.github_repository_id,
             issue_number=1,
@@ -502,6 +506,7 @@ class QueueReadinessTests(TestCase):
         )
         self.assertEqual(self.row(waiting).readiness["state"], "ready")
         self.assertEqual(self.row(waiting).readiness["blockers"], [])
+        self.assertNotContains(self.client.get(self.index), "Waiting for dependency")
         self.assertEqual(self.row(stale).readiness["state"], "stale")
         self.assertIsNone(claim_item(stale))
         self.assertIsNotNone(claim_item(waiting))

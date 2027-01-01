@@ -197,23 +197,21 @@ the default runner; each runner's editor shows its own effective project
 configuration. Setup/validation commands are lists of strings, executed only
 inside the configured isolated task policy.
 
-Choose **Checks** in the project editor. **Automatic** discovers build and test
-requirements during intake for fixes, including manually queued fixes. The worker
-prepares tools and dependencies from approved package sources and runs the required
-checks offline against the candidate. Open the attempt in **History** to see the
-detected tools, check commands and results, and any setup or verification blocker.
-Private project analysis requires **Python 3.12 unittest**. **Viberr** runs its installed eight-check
-recipe. **Python 3.12 unittest** discovers tests in `tests/` for standard-library
-projects, including projects with source in `src/`. The worker runs those checks
-without third-party packages. Missing or failing tests block pull request delivery.
-New projects start with **No supported checks**, which allows issue monitoring and
-sync while native work waits for a recipe. The queue API accepts manual submissions.
-New claims require an approved managed runner and current project access.
-Existing projects can keep **Use runner settings** to inherit their assigned
-runner's validation policy. The editor previews the default runner. Selecting
-an explicit option applies it to every runner for that project.
-Changing the recipe invalidates preflight for future claims and prevents further
-execution or publication under an incompatible active policy.
+Choose **Automatic** under **Checks** for issue fixes, including manually
+queued fixes. Intake chooses the setup and mandatory checks from the pinned
+source and task. The worker verifies inputs from approved public sources and
+performs fresh offline checks on the exact candidate. Open the attempt in
+**History** for observed results, known download reuse and the next action.
+See [environment preparation](environment-preparation.md).
+
+New projects start with **No supported checks**, which allows monitoring and
+sync while fixes wait for a supported selection. Existing explicit **Viberr**
+and **Python 3.12 unittest** selections retain their own policies. Existing
+projects can also keep **Use runner settings** to inherit the assigned runner's
+policy. The project editor previews the default runner. Selecting an explicit
+option applies it to every runner for that project. If the installed worker
+cannot honor a saved selection, the work stays held. Changing checks
+invalidates preflight for future claims and holds incompatible active work.
 
 **Review PRs** can run on monitored repositories with **No supported checks**.
 Private reviews use the connection and model resolved for PR reviews,

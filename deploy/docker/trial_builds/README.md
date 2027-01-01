@@ -13,9 +13,18 @@ download portion disabled.
 `bash deploy/docker/checks.sh trial-rehearsal` exercises the real machine API
 and runner lifecycle using a plan-only fixture and controlled responses. It
 checks private fixes, retained build outputs, independent review and simulated
-publication. Trial sources and driver scripts are streamed into disposable
-check containers from the tools image or the exported candidate. The installed
-worker does not use trial files for project setup or verification.
+publication. The second issue stays blocked after a private fix, an open or
+unmerged pull request, and a provider merge report whose commit is absent from
+the actual Git base. It becomes ready after the simulated human merge reaches
+that base. `trial-rehearsal.json` records the Git-bound transition and the
+reconciled claim, model start, push, PR creation and completion responses.
+Each selected issue gets one simulated push, PR and delivered completion.
+The browser job records desktop and phone views of Queue and History with
+keyboard navigation through the prerequisite and verification evidence.
+
+Trial sources and driver scripts are streamed into disposable check containers
+from the tools image or the exported candidate. The installed worker does not
+use trial files for project setup or verification.
 
 ## Independently selected repositories
 

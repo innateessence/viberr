@@ -490,9 +490,14 @@ async def capture_queue_readiness(page, name, folder):
             "Reconcile its existing operations with the matching worker image.",
         ),
         (
+            "Acquire the approved registry SDK",
+            "Waiting for environment",
+            "Download approval is required for SDK [redacted].",
+        ),
+        (
             "Verify cache behavior offline",
             "Needs input",
-            "Which offline test command should verify cache precedence?",
+            "Choose the command that verifies cache precedence offline.",
         ),
     ):
         blocked = row(title)
@@ -540,7 +545,13 @@ async def capture_queue_readiness(page, name, folder):
     await expect(
         waiting.get_by_text("Assessment text withheld.", exact=True)
     ).to_be_visible()
+    await expect(
+        waiting.get_by_text(
+            "A human must merge the prerequisite pull request.", exact=False
+        )
+    ).to_be_visible()
     assert "queue_browser_fixture_placeholder" not in await page.content()
+    assert "fixture-registry-sdk-authority" not in await page.content()
 
     await summary("Resolve cache precedence").press("Space")
     clarification = row("Resolve cache precedence")
@@ -599,6 +610,84 @@ async def capture_queue_readiness(page, name, folder):
     ).to_be_visible()
     captures = [await screenshot("queue-readiness")]
     queue_url = page.url
+    for title, status, filename in (
+        (
+            "Acquire the approved registry SDK",
+            "Waiting for environment",
+            "automatic-environment-hold",
+        ),
+        ("Verify cache behavior offline", "Needs input", "automatic-checks-input"),
+        (
+            "Decide when to serve cached registry data",
+            "Needs product input",
+            "automatic-product-question",
+        ),
+    ):
+        blocked = row(title)
+        link = blocked.get_by_role("link", name=status, exact=True)
+        if status == "Needs product input":
+            await expect(link.locator("..")).to_contain_text(
+                "The issue leaves the cache fallback policy open."
+            )
+        path = folder / f"queue-{filename}-{name}.png"
+        await blocked.screenshot(path=str(path))
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+
+        await link.focus()
+        await expect(link).to_be_focused()
+        await page.keyboard.press("Enter")
+        evidence = page.get_by_role("region", name="Automatic checks", exact=True)
+        await expect(evidence.get_by_text(status, exact=True)).to_be_visible()
+        await expect(evidence.get_by_text("Next action", exact=True)).to_be_visible()
+        if status == "Waiting for environment":
+            await expect(
+                evidence.get_by_text(
+                    "Download approval is required for SDK [redacted].", exact=True
+                )
+            ).to_be_visible()
+            await expect(
+                evidence.get_by_text(
+                    "Review the environment requirement above.", exact=False
+                )
+            ).to_be_visible()
+            assert "fixture-registry-sdk-authority" not in await page.content()
+        elif status == "Needs product input":
+            await expect(
+                evidence.get_by_role("heading", name="Intake questions", exact=True)
+            ).to_be_visible()
+            await expect(
+                evidence.get_by_text(
+                    "Should the registry return cached data when an upstream request times out?",
+                    exact=True,
+                )
+            ).to_be_visible()
+            await expect(
+                evidence.get_by_text(
+                    "Answer the product question in the issue before retrying.",
+                    exact=True,
+                )
+            ).to_be_visible()
+        else:
+            await expect(
+                evidence.get_by_text(
+                    "Review the reported requirement before retrying.", exact=True
+                )
+            ).to_be_visible()
+        await expect(
+            evidence.get_by_role("button", name="Retry after changes", exact=True)
+        ).to_have_count(0 if status == "Needs product input" else 1)
+        path = folder / f"history-{filename}-{name}.png"
+        await evidence.screenshot(path=str(path))
+        captures.append(
+            {"path": str(path.relative_to(ROOT)), "bytes": len(png_bytes(path))}
+        )
+        await page.goto(queue_url, wait_until="networkidle")
+
+    await current.get_by_text("Verify cache behavior offline", exact=True).press(
+        "Enter"
+    )
     await current.get_by_role("button", name="Retry after changes").click()
     await expect(
         page.get_by_text("Work queued for a new attempt.", exact=True)
@@ -1068,6 +1157,80 @@ async def capture_automatic_checks(page, name, folder):
     ).to_be_visible()
     assert "fixture-redaction-segment" not in await page.content()
     await screenshot("history-automatic-pre-check", evidence)
+
+    for title, filename in (
+        ("Verify the registry snapshot", "history-project-setup"),
+        ("Verify the archived registry snapshot", "history-project-setup-archived"),
+        ("Catch a registry assertion failure", "history-project-check-failure"),
+    ):
+        await page.goto(BASE + "/runner/runs/", wait_until="networkidle")
+        attempt = page.get_by_role("row").filter(
+            has=page.get_by_text(title, exact=True)
+        )
+        link = attempt.get_by_role("link", name="Automatic checks", exact=True)
+        await link.focus()
+        await expect(link).to_be_focused()
+        await page.keyboard.press("Enter")
+        independent = evidence.get_by_role(
+            "heading", name="Independent verification", exact=True
+        ).locator("..")
+        await expect(independent.get_by_text("Tests 6", exact=False)).to_be_visible()
+        if title == "Catch a registry assertion failure":
+            await expect(independent.get_by_text("Failed", exact=True)).to_be_visible()
+            await expect(independent.get_by_text("Exit 1", exact=True)).to_be_visible()
+            await expect(
+                independent.get_by_text(
+                    "A required project check command failed.", exact=True
+                )
+            ).to_be_visible()
+            await expect(independent.get_by_text("Passed", exact=True)).to_have_count(0)
+            await expect(
+                independent.get_by_text("Reused downloads", exact=True)
+            ).to_have_count(0)
+            await expect(
+                evidence.get_by_role("heading", name="Next action", exact=True)
+            ).to_be_visible()
+            content = await page.content()
+            raw = b"secret registry value from the failed test"
+            assert (
+                raw.decode() not in content and sha256(raw).hexdigest() not in content
+            )
+        else:
+            await expect(independent.get_by_text("Passed", exact=True)).to_be_visible()
+        if title == "Verify the registry snapshot":
+            builder = evidence.get_by_role(
+                "heading", name="Builder checks", exact=True
+            ).locator("..")
+            for section, reused in ((builder, 0), (independent, 2)):
+                await expect(
+                    section.get_by_text("Observed setup", exact=True)
+                ).to_be_visible()
+                for metric, value in (
+                    ("Offline setup runs", 1),
+                    ("Setup commands launched", 2),
+                    ("Acquisition batches", 1),
+                    ("Verified inputs", 2),
+                    ("Reused downloads", reused),
+                    ("Fresh downloads", 2 - reused),
+                ):
+                    count = (
+                        section.get_by_text(metric, exact=True)
+                        .locator("..")
+                        .locator("dd")
+                    )
+                    await expect(count).to_have_text(str(value))
+                await expect(section.get_by_text("Passed", exact=True)).to_be_visible()
+                await expect(
+                    section.get_by_text("Behavioral cases 2", exact=False)
+                ).to_be_visible()
+        else:
+            await expect(
+                independent.get_by_text("Download reuse was not recorded.", exact=True)
+            ).to_be_visible()
+            await expect(
+                independent.get_by_text("Reused downloads", exact=True)
+            ).to_have_count(0)
+        await screenshot(filename, evidence)
     return captures
 
 

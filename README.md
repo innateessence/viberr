@@ -73,12 +73,18 @@ the allowed runners in **Projects**. One profile can use different
 accounts and models for fixes, reviews and analysis. Use **Schedules** to
 choose processing hours and **Token Budgets** to create subscription reserves
 and drain stages for weekly and five-hour windows. Assign these in **Code Runners**.
-Fixes require supported
-checks. Analysis requires **Python 3.12 unittest**.
-Eligible GitHub issues need a private assessment before they can enter fix intake.
-Open **Readiness details** in Queue to see saved reasons, prerequisite links,
-and private questions. Reset stale issues for another assessment or use Ignore
-to exclude them locally. An upgrade preserves active and completed work.
+For fixes, select **Automatic** under **Projects → Advanced settings → Checks**.
+Intake uses the pinned repository and issue to choose tools and meaningful
+checks. The worker verifies downloads from approved public sources and rebuilds
+the setup offline for each exact candidate. **Analyze project** has its own
+check selection requirement. [Environment preparation](docs/environment-preparation.md),
+[private project analysis](docs/runner-settings.md#private-project-analysis).
+
+Eligible GitHub issues need a private assessment before fix intake. Open
+**Readiness details** in **Queue** for holds, prerequisites and private
+questions. Open the attempt in **History** for observed setup and check
+outcomes and the next action. Use **Retry after changes** when offered or
+reset stale issues for another assessment.
 [Code runner setup](docs/runner-settings.md#models-and-schedules),
 [issue assessment](docs/runner-settings.md#issue-assessment),
 [Queue readiness](docs/docker-operations.md#queue-readiness).
@@ -100,11 +106,15 @@ bash deploy/docker/checks.sh trial-rehearsal
 ```
 
 The fixture starts with only `PLAN.md`. It exercises issue discovery, scoped
-triage, Automatic checks, review, publication recovery and a simulated human
-merge before the second issue can start. The report and Queue and History
-screenshots are fixture evidence. Formal release acceptance uses an eligible
-pair with trusted CI already on the base and an explicit dependency directive.
-Applying the scope to a real project requires separate authorization.
+triage, Automatic checks, review and recovery from lost responses. A simulated
+human merge releases the second issue. The report and desktop and phone
+captures record the disposable Queue and History workflow. Live discovery of
+an unfamiliar setup remains unverified pending a separately authorized blind
+trial. Required mobile, device and other visual evidence needs separate
+qualification.
+Formal release acceptance uses an eligible pair with trusted CI already on
+the base and an explicit dependency directive. Applying the scope to a real
+project requires separate authorization.
 [Rehearsal and operator procedure](docs/docker-operations.md#two-issue-trial),
 [formal release acceptance](docs/factory-acceptance.md#freeze-two-actual-source-tasks).
 
