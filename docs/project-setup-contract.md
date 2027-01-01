@@ -170,6 +170,30 @@ replay and records the observed executable, subject, evidence and control
 digests. Candidate reports remain project data. Existing platform and visual
 requirements still apply.
 
+## Reuse downloads and recover attempts
+
+The worker can reuse immutable bytes from completed acquisition receipts. It
+checks the current authorization and independent integrity evidence on each use
+and verifies the cached bytes before staging them. If the bytes are stale,
+corrupt or unavailable, acquisition must verify a fresh authorized download.
+Setup directories, candidate checks and their receipts are recreated for every
+run. The cache contains neither writable project state nor agent decisions.
+
+After an interrupted acknowledgement, the runner reconciles the original claim
+and operation IDs before it schedules further work. An Automatic environment
+hold can open one automatic retry after confirmed termination and before any
+delivery intent or result. The current qualified worker and the same runner
+profile must grant every missing approved acquisition host or increase the
+specific worker ceiling observed in the sealed setup failure. The claim retains
+the effective limits and acquisition grants so the controller can compare them
+with the current worker. A reduction in either prevents automatic retry.
+
+Polling, a reboot, an image or recipe change alone, a quota reset and model-only
+network access leave the hold in place. Ordinary check failures and unavailable
+platform or verification evidence have their existing failure or waiting paths.
+A compatible held run with older evidence, or one that holds again after its
+automatic retry, requires the existing **Retry after changes** action.
+
 ## Archived behavior and replacement owners
 
 The previous pipeline froze intake in `factory_lifecycle.py`, prepared a

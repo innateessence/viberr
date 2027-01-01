@@ -12,6 +12,10 @@ from viberr_runner.delivery import DeliveryError
 from viberr_runner.factory_delivery import factory_enabled
 from viberr_runner.private_fix import KIND, OUTCOME, operation_id, safe_diff
 
+from .archived_validation import (
+    require_archived_private_termination,
+    validate_archived_project_binding,
+)
 from .automatic_recovery import project_setup_claim
 from .factory_delivery import validate_factory_workspace
 from .factory_native import latest_artifact
@@ -23,6 +27,7 @@ from .native_services import (
     saved,
 )
 from .models import Run, RunRetention
+from .project_setup_authority import bind_project_verification, project_builder_evidence
 from .services import PUBLICATION_RECEIPTS, RunConflict, is_private_run
 
 
@@ -56,6 +61,11 @@ def sanitize_preview(value, *, control_secrets=(), run=None):
 
 
 def bound_result(run, value):
+    _, workspace, checks = _bound_result(run, value)
+    return workspace, checks
+
+
+def _bound_result(run, value, *, archived_context=None):
     snapshot = run.configuration_snapshot
     if (
         snapshot.get("fix_intent") != "private"
@@ -69,7 +79,7 @@ def bound_result(run, value):
         or run.evidence.filter(kind="native_intent", payload__kind="delivery").exists()
     ):
         raise RunConflict("Private fix evidence requires an owned nonpublishing fix.")
-    ctx = context(run, value["context_id"], value["context_digest"])
+    ctx = archived_context or context(run, value["context_id"], value["context_digest"])
     workspace = saved(run, value["workspace_id"], "native_workspace")
     validation = saved(run, value["validation_id"], "native_validation")
     intents = run.evidence.filter(kind="native_intent")
@@ -100,7 +110,18 @@ def bound_result(run, value):
         raise RunConflict(
             "Private fix evidence requires the latest changed candidate and trusted checks."
         )
-    checks = passing_workspace_validation(run, ctx, value["workspace_id"], source)
+    if archived_context is None:
+        checks = passing_workspace_validation(run, ctx, value["workspace_id"], source)
+    else:
+        checks = validation.payload
+        if checks["state"] != "passed" or checks.get("purpose") != "independent":
+            raise RunConflict("Independent validation must pass for a saved preview.")
+        prior, builder = project_builder_evidence(
+            run, latest_check.payload, latest_check.operation_id
+        )
+        for result, intent in ((checks, latest_check), (builder.payload, prior)):
+            validate_archived_project_binding(run, result, intent, workspace, ctx)
+            bind_project_verification(run, result, source, ctx)
     if project_setup_claim(snapshot) and not factory_enabled(snapshot):
         from viberr_runner.factory_delivery import require_private_project_preview
 
@@ -111,7 +132,7 @@ def bound_result(run, value):
             raise RunConflict(str(exc)) from None
     else:
         validate_factory_workspace(run, source["workspace"], ctx)
-    return source["workspace"], checks
+    return ctx, source["workspace"], checks
 
 
 def bind_private_fix(run, document, operation, value):
@@ -128,6 +149,30 @@ def require_private_success(run, document):
     contract.validate_native_artifact(KIND, entry.payload)
     authorize(run, document)
     bound_result(run, entry.payload)
+
+
+def completed_private_result(run, value):
+    if run.state != Run.State.COMPLETED:
+        raise RunConflict("Private result inspection requires a completed run.")
+    try:
+        result = _bound_result(run, value)
+    except contract.NativeContractError:
+        if not project_setup_claim(run.configuration_snapshot):
+            raise
+        ctx = run.contexts.filter(
+            pk=value["context_id"], digest=value["context_digest"]
+        ).first()
+        if ctx is None:
+            raise
+        try:
+            contract.profile_from_reference(ctx.document["validation_profile"])
+        except contract.NativeContractError:
+            result = _bound_result(run, value, archived_context=ctx)
+            require_archived_private_termination(run)
+            return result
+        raise
+    require_termination(run)
+    return result
 
 
 def private_fix_summary(run):
@@ -153,8 +198,7 @@ def private_fix_summary(run):
         return summary
     try:
         contract.validate_native_artifact(KIND, entry.payload)
-        workspace, validation = bound_result(run, entry.payload)
-        require_termination(run)
+        _, workspace, validation = completed_private_result(run, entry.payload)
         value = sanitize_preview(entry.payload, run=run)
         return {
             "diff": value["diff"],

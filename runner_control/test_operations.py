@@ -648,6 +648,16 @@ class OperatorPresentationTests(TestCase):
         )
 
     def test_health_api_validates_optional_worker_qualification(self):
+        from viberr_executor.worker_resources import worker_limits
+        from viberr_runner.worker_health import (
+            PROJECT_SETUP_CAPABILITIES,
+            PROJECT_SETUP_RECIPE,
+        )
+
+        capabilities = {
+            "limits": worker_limits().__dict__,
+            "acquisition_hosts": ["publisher.example.org"],
+        }
         report = {
             "free_bytes": 2000000000,
             "minimum_free_bytes": 1000000000,
@@ -658,6 +668,8 @@ class OperatorPresentationTests(TestCase):
             "worker_qualification": "qualified",
             "connection_recovery_reason": "Verify original login for previous-global-selection",
             "worker_qualification_checked_at": 1800000000,
+            PROJECT_SETUP_RECIPE: "b" * 64,
+            PROJECT_SETUP_CAPABILITIES: capabilities,
         }
         url = reverse("runner_health")
         self.assertEqual(
@@ -666,6 +678,7 @@ class OperatorPresentationTests(TestCase):
         )
         self.health.refresh_from_db()
         self.assertEqual(self.health.report["worker_qualification"], "qualified")
+        self.assertEqual(self.health.report[PROJECT_SETUP_CAPABILITIES], capabilities)
         self.assertEqual(
             self.health.report["connection_recovery_reason"],
             "Verify original login for [redacted]",
@@ -673,6 +686,13 @@ class OperatorPresentationTests(TestCase):
         for invalid in (
             {"worker_qualification": "credential detail"},
             {"worker_qualification_checked_at": True},
+            {PROJECT_SETUP_RECIPE: ""},
+            {
+                PROJECT_SETUP_CAPABILITIES: {
+                    **capabilities,
+                    "acquisition_hosts": ["unknown.internal"],
+                }
+            },
         ):
             response = self.client.post(
                 url, {**report, **invalid}, content_type="application/json"

@@ -53,10 +53,10 @@ FAILURE_REASONS = {
     "stdout_mismatch": "Observed output differed from a frozen expectation.",
     "subject_changed": "A behavioral check did not use the same exact subject.",
 }
-ENVIRONMENT_FAILURES = {
-    "control_unavailable",
+VERIFICATION_HOLDS = {
     "isolation_unavailable",
     "platform_unavailable",
+    "control_unavailable",
     "setup_replay",
 }
 
@@ -338,7 +338,7 @@ def verification_failure(result, report):
     kind = failure.get("kind")
     if not isinstance(kind, str) or kind not in FAILURE_REASONS:
         return None
-    return FAILURE_REASONS[kind], kind in ENVIRONMENT_FAILURES
+    return FAILURE_REASONS[kind], kind in VERIFICATION_HOLDS
 
 
 def same_candidate(first, second):

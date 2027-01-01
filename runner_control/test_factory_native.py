@@ -42,7 +42,7 @@ from .factory_services import save_artifact
 from .configuration import effective_project_configuration
 from .native_services import selected_account, update_status
 from .plan_presentation import WorkspaceRedaction
-from .models import RunnerIdentity
+from .models import Run, RunnerIdentity
 from .plan_services import save_context, save_plan
 from .retention import acknowledge, purge_run
 from .services import RunConflict, claim_run, finish_run
@@ -1018,6 +1018,141 @@ class AutomaticManualClaimTests(native_fixture.NativeProtocolMixin, TestCase):
 
 @override_settings(VIBERR_CREDENTIAL_KEY=TEST_KEY)
 class AutomaticIntakeTests(AutomaticFactoryFixture, TestCase):
+
+    def test_resource_retry_requires_its_own_failed_offline_setup_receipt(self):
+        from viberr_executor.project_setup import context_document
+        from viberr_runner.test_factory_spec_sessions import PROJECT_PROPOSAL
+        from work_queue.services import automatic_environment_candidates
+
+        from .automatic_recovery import PROJECT_SETUP_CAPABILITIES, PROJECT_SETUP_RECIPE
+
+        self.save_context()
+        setup_profile = self.executor.project_profiles["setup"]
+        capabilities = {
+            "limits": setup_profile.data()["limits"],
+            "acquisition_hosts": [],
+        }
+        snapshot = self.run.configuration_snapshot
+        snapshot[PROJECT_SETUP_CAPABILITIES] = capabilities
+        self.run.save(update_fields=["configuration_snapshot"])
+        source = self.executor.upload("source", self.original)["sha256"]
+        request = {**PROJECT_PROPOSAL, "downloads": []}
+        document = context_document(
+            request,
+            mode="setup",
+            source_digest=source,
+            policy_digest=snapshot["policy_digest"],
+            worker_binding=self.worker_identity["binding_digest"],
+        )
+        context_digest = self.executor.upload("context", contract.canonical(document))[
+            "sha256"
+        ]
+        manifest = self.setup_certificate(
+            contract.digest(request), source, timezone.now().timestamp()
+        )["manifest"]
+        manifest["context_digest"] = context_digest
+        operation = manifest["operation_id"]
+        self.executor.project_wait = (
+            "Offline project setup exhausted a worker resource limit."
+        )
+        self.executor.project_resource_limit = "memory_mb"
+        self.executor.prepare(manifest)
+        observed = self.executor.start(operation)
+        receipt = contract.receipt_summary(observed)
+        payload = contract.termination_record(
+            intent_ids=[],
+            operations=[],
+            local_processes=[],
+            publications=[],
+            project_setup_blocker={
+                "resource_limit": "memory_mb",
+                "operation_id": operation,
+                "receipt_digest": observed["receipt_digest"],
+                "result_digest": receipt["receipt_digest"],
+                "proof": {
+                    "manifest": manifest,
+                    "receipt": receipt,
+                    "presence": self.executor.termination_receipt(operation),
+                    "binding": observed["result"]["project_setup_binding"],
+                },
+            },
+        )
+
+        def post_termination(value):
+            return self.post(
+                "runner_artifact",
+                {
+                    "claim_token": str(self.claim),
+                    "operation_id": str(uuid4()),
+                    "kind": "native_termination",
+                    "data": value,
+                },
+            )
+
+        for key, invalid in (
+            ("proof", {}),
+            ("operation_id", str(uuid4())),
+            ("result_digest", "f" * 64),
+            ("receipt_digest", "f" * 64),
+            ("resource_limit", "workspace_mb"),
+        ):
+            with self.subTest(key=key):
+                forged = copy.deepcopy(payload)
+                forged["project_setup_blocker"][key] = invalid
+                self.assertEqual(post_termination(forged).status_code, 400)
+        passing = copy.deepcopy(payload)
+        passing["project_setup_blocker"]["proof"]["receipt"]["exit_code"] = 0
+        self.assertEqual(post_termination(passing).status_code, 400)
+        cross_run = copy.deepcopy(payload)
+        proof = cross_run["project_setup_blocker"]["proof"]
+        other = str(uuid4())
+        for part in ("manifest", "receipt", "presence"):
+            proof[part]["run_id"] = other
+        proof["presence"]["manifest_digest"] = contract.digest(proof["manifest"])
+        self.assertEqual(post_termination(cross_run).status_code, 409)
+
+        saved = post_termination(payload)
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.assertEqual(saved.json()["evidence"]["data"], payload)
+        finish_run(
+            runner=self.runner,
+            run_id=self.run.pk,
+            claim_token=self.claim,
+            status=QueueItem.Status.FAILED,
+            result_url="",
+            error_summary=self.executor.project_wait,
+            outcome="environment_blocked",
+        )
+        details = self.client.get(reverse("runner_plan_detail", args=[self.run.pk]))
+        self.assertNotContains(details, "project_setup_blocker")
+        policy = snapshot["execution_policy"]
+        memory_mb = policy["memory_mb"] * 2
+        profile_id = snapshot["runner_configuration_id"]
+        configured = {
+            self.project.pk: {
+                profile_id: (
+                    {"execution_policy": {**policy, "memory_mb": memory_mb}},
+                    [],
+                )
+            }
+        }
+        self.assertEqual(automatic_environment_candidates(self.runner, configured), {})
+        with patch.dict("os.environ", {"VIBERR_WORKER_MEMORY_LIMIT": f"{memory_mb}m"}):
+            recipe = self.profile.digest
+        expanded = {
+            **capabilities,
+            "limits": {**capabilities["limits"], "memory_mb": memory_mb},
+        }
+        report = project_health(
+            self, **{PROJECT_SETUP_RECIPE: recipe, PROJECT_SETUP_CAPABILITIES: expanded}
+        )
+        self.assertEqual(report.status_code, 200, report.content)
+        self.assertEqual(
+            automatic_environment_candidates(self.runner, configured),
+            {self.item.pk: profile_id},
+        )
+        Run.objects.filter(pk=self.run.pk).update(context_reference="")
+        self.assertEqual(automatic_environment_candidates(self.runner, configured), {})
 
     def test_project_setup_failure_admits_only_one_correction_on_its_frozen_claim(self):
         from viberr_executor.compact_profiles import PROJECT_SETUP_ARGV

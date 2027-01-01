@@ -107,11 +107,13 @@ def _removed(runner, run_id, status, resource):
 
 @runner_api_view("POST")
 def health(request):
-    from .automatic_recovery import PROJECT_SETUP_RECIPE
     from .models import RunnerHealth
     from viberr_runner.worker_health import (
+        PROJECT_SETUP_CAPABILITIES,
+        PROJECT_SETUP_RECIPE,
         WORKER_QUALIFICATION,
         valid_automatic_environment,
+        valid_project_setup_capabilities,
     )
 
     counters = ("free_bytes", "minimum_free_bytes", "removed", "missing", "busy")
@@ -126,6 +128,7 @@ def health(request):
             "worker_qualification_checked_at",
             "automatic_environment",
             PROJECT_SETUP_RECIPE,
+            PROJECT_SETUP_CAPABILITIES,
         ],
     )
     for key in (*counters, *(key for key in CONNECTION_COUNTS if key in data)):
@@ -153,6 +156,15 @@ def health(request):
             raise ValidationError(
                 {field: "Send a digest for a qualified Automatic environment."}
             )
+    if PROJECT_SETUP_CAPABILITIES in data and (
+        PROJECT_SETUP_RECIPE not in data
+        or not valid_project_setup_capabilities(data[PROJECT_SETUP_CAPABILITIES])
+    ):
+        raise ValidationError(
+            {
+                PROJECT_SETUP_CAPABILITIES: "Send the qualified project resource and acquisition capabilities."
+            }
+        )
     from .configuration import shared_configuration
 
     secrets = [

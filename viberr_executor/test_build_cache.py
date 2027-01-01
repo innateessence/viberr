@@ -27,9 +27,7 @@ class BuildCacheTests(TestCase):
 
     def stage(self, *blobs, protected=()):
         missing = {blob.sha256: blob for blob in blobs}
-        self.cache.stage(
-            self.incoming, missing, set(missing) | set(protected), self.cancel
-        )
+        self.cache.stage(self.incoming, missing, set(protected), self.cancel)
 
     def populate(self, content):
         blob = SimpleNamespace(sha256=digest(content), size=len(content))
@@ -96,10 +94,10 @@ class BuildCacheTests(TestCase):
         self.stage(keep)
         second = self.publish() / keep.sha256
         with patch("viberr_executor.build_cache.MAX_CACHE_FILES", 2):
-            self.stage(new, protected={keep.sha256})
+            self.stage(new, protected={second})
             third = self.publish() / new.sha256
             with self.assertRaisesRegex(BuildWaiting, "cache limit"):
-                self.stage(old, protected={keep.sha256, new.sha256})
+                self.stage(old, protected={second, third})
         self.assertFalse(first.exists())
         self.assertEqual(second.read_bytes(), b"keep")
         self.assertEqual(third.read_bytes(), b"new")

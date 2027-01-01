@@ -34,6 +34,7 @@ from .automatic_recovery import (
     PROJECT_SETUP_UNQUALIFIED,
     current_worker_health,
     project_setup_claim,
+    validate_project_setup_blocker_binding,
 )
 from .configuration import (
     authorize_project_access,
@@ -1704,13 +1705,19 @@ def validate_delivery_binding(run, value):
 
 
 def validate_termination_binding(run, value):
+    _validate_termination_binding(run, value, contract.intent_operations)
+
+
+def _validate_termination_binding(run, value, intent_operations):
+    if "project_setup_blocker" in value:
+        validate_project_setup_blocker_binding(run, value["project_setup_blocker"])
     intents = {str(entry.operation_id): entry.payload for entry in all_intents(run)}
     if set(value["intent_ids"]) != set(intents):
         raise RunConflict("Termination must cover every registered native intent.")
     expected = {
         identity
         for intent in intents.values()
-        for identity in contract.intent_operations(intent)
+        for identity in intent_operations(intent)
     }
     actual = {entry["operation_id"]: entry for entry in value["operations"]}
     if set(actual) != expected or any(
@@ -1789,13 +1796,17 @@ def validate_termination_binding(run, value):
 
 
 def require_termination(run):
+    _require_termination(run, validate_termination_binding)
+
+
+def _require_termination(run, validate):
     if run.configuration_snapshot.get("fix_intent") != "private" and not registered(
         run
     ):
         return
     for entry in run.evidence.filter(kind="native_termination").order_by("-pk"):
         try:
-            validate_termination_binding(run, entry.payload)
+            validate(run, entry.payload)
             return
         except RunConflict:
             continue

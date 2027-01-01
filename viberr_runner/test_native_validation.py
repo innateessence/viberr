@@ -20,6 +20,7 @@ if SDK_AVAILABLE:
     from viberr_executor.artifacts import pack, unpack, result_manifest
     from viberr_executor.contracts import Conflict, Rejected, digest
     from viberr_executor.validation_profile import (
+        AUTOMATIC_PROFILE_ID,
         CHECK_IDS,
         STDLIB_PROFILE_ID,
         ValidationProfile,
@@ -258,6 +259,59 @@ class NativeValidationTests(unittest.TestCase):
         operation = session["operations"][0]["manifest"]["operation_id"]
         self.client.states[operation]["state"] = "unknown"
         self.assertEqual(self.runner.start(session)["state"], "unknown")
+        self.assertEqual(self.client.started, [])
+
+    def test_project_verification_holds_and_check_failures_remain_distinct(self):
+        run_id, operation_id = str(uuid4()), str(uuid4())
+        manifest = {"run_id": run_id, "operation_id": operation_id}
+        identity = {"worker_boot": str(uuid4())}
+        session = {
+            "profile": self.profile.for_recipe(AUTOMATIC_PROFILE_ID).data(),
+            "project_setup": {"execution_identity": identity},
+        }
+        proof = {"state": "failed"}
+        self.client.states[operation_id] = {
+            "operation_id": operation_id,
+            "state": "exited",
+            "worker_boot": identity["worker_boot"],
+            "execution_identity": identity,
+            "result": {
+                "operation_id": operation_id,
+                "run_id": run_id,
+                "exit_code": 1,
+                "project_verification": proof,
+            },
+        }
+        result = self.client.states[operation_id]["result"]
+        with (
+            patch.object(
+                self.runner,
+                "checked",
+                return_value=[{"id": "project-verify", "manifest": manifest}],
+            ),
+            patch(
+                "viberr_runner.project_validation.verify_observation",
+                return_value=proof,
+            ),
+        ):
+            for kind, state in (
+                ("isolation_unavailable", "waiting"),
+                ("platform_unavailable", "waiting"),
+                ("control_unavailable", "waiting"),
+                ("setup_replay", "waiting"),
+                ("command_failed", "failed"),
+                ("behavior_mismatch", "failed"),
+            ):
+                with self.subTest(kind=kind):
+                    result["project_verification_failure"] = {"kind": kind}
+                    observed = self.runner.status(session)
+                    self.assertEqual(observed["state"], state)
+                    self.assertNotIn("environment_blocker", observed)
+            result["project_verification_failure"] = {"kind": "command_failed"}
+            result["wait_reason"] = "Qualify project verification isolation."
+            observed = self.runner.status(session)
+            self.assertEqual(observed["state"], "waiting")
+            self.assertNotIn("environment_blocker", observed)
         self.assertEqual(self.client.started, [])
 
     def test_failed_check_stops_later_check_dispatch(self):

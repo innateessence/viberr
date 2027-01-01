@@ -1,6 +1,7 @@
 """Image-owned launchers for public acquisition and unprivileged offline setup."""
 
 import ctypes
+import errno
 from hashlib import sha256
 from http.client import HTTPException
 import json
@@ -56,6 +57,10 @@ class WorkspaceLimit(Rejected):
     pass
 
 
+class WorkspaceFull(Rejected):
+    pass
+
+
 def clean_operation_files(
     directory, *, handoff=False, provenance=False, verification=False
 ):
@@ -91,13 +96,17 @@ def _acquire():
     hosts = acquisition_hosts(batch, config["hosts"])
     directory = Path(os.environ["VIBERR_PROJECT_DIRECTORY"])
     publisher = PublisherInputs(
-        _proxy(os.environ["HTTPS_PROXY"]), hosts, config["remaining"]
+        _proxy(os.environ["HTTPS_PROXY"]),
+        hosts,
+        config["remaining"],
+        input_bytes=config["input_bytes"],
     )
     rows, proofs = [], []
     reason = ""
     try:
-        for entry in batch:
-            row, proof = publisher.fetch(entry, directory)
+        for entry, name in zip(batch, config["candidates"], strict=True):
+            candidate = directory.parent / "cached" / name if name is not None else None
+            row, proof = publisher.fetch(entry, directory, candidate)
             rows.append(row)
             proofs.append(proof)
     except AcquisitionHold as error:
@@ -124,6 +133,8 @@ def _acquire():
                 "inputs": rows,
                 "proofs": proofs,
                 "transferred": publisher.transferred,
+                "reused_inputs": publisher.reused_inputs,
+                "reused_bytes": publisher.reused_bytes,
                 "wait_reason": reason,
             }
         ),
@@ -290,7 +301,12 @@ def _step(root, step, environment, limit, *, quiet=False):
     if info is None or not stat.S_ISDIR(info.st_mode):
         raise Rejected("A required project working directory is missing or unsafe.")
     if helper := step.get("helper"):
-        _stage_helper(root, helper)
+        try:
+            _stage_helper(root, helper)
+        except OSError as error:
+            if error.errno == errno.ENOSPC and not os.statvfs(root).f_bavail:
+                raise WorkspaceFull from None
+            raise
     before = {path: inspect_path(root, path) for path in step["outputs"]}
     if step.get("requests") in before and before[step["requests"]] is not None:
         raise Rejected("A download batch must be produced by this project command.")
@@ -375,9 +391,11 @@ def _setup(report, root, context_path, limit):
     }
     launches, handoff = [], []
     pending, failure, reason, status = None, None, "", 0
-    events = limit_events()
+    resource_limit = None
     try:
         for index, step in enumerate(request["setup"]):
+            oom_before, pids_before = limit_events()
+            workspace_before = os.statvfs(root).f_bavail
             try:
                 launch, missing = _step(
                     root, step, environment, limit, quiet=document["mode"] == "verify"
@@ -391,12 +409,22 @@ def _setup(report, root, context_path, limit):
                 break
             launches.append(launch)
             if launch["exit_code"]:
-                if (
-                    launch["exit_code"] == -signal.SIGXFSZ
-                    or not os.statvfs(root).f_bavail
-                    or limit_events() != events
-                ):
+                oom, pids = limit_events()
+                workspace_full = not os.statvfs(root).f_bavail
+                reached = [
+                    name
+                    for name, exhausted in (
+                        ("memory_mb", oom > oom_before),
+                        ("pids", pids > pids_before),
+                        ("workspace_mb", workspace_before > 0 and workspace_full),
+                    )
+                    if exhausted
+                ]
+                file_ceiling = launch["exit_code"] == -signal.SIGXFSZ
+                if file_ceiling or reached or workspace_full:
                     reason = "Offline project setup exhausted a worker resource limit."
+                if len(reached) == 1 and not file_ceiling:
+                    resource_limit = reached[0]
                 status = 1
                 break
             if missing:
@@ -419,6 +447,10 @@ def _setup(report, root, context_path, limit):
     except WorkspaceLimit:
         reason = "The installed project tools exceed the bounded workspace size or file count."
         status = 1
+    except WorkspaceFull:
+        reason = "Offline project setup exhausted its bounded workspace."
+        resource_limit = "workspace_mb"
+        status = 1
     except (Rejected, ValueError):
         print(
             "An offline setup command or its declared outputs did not meet the project request.",
@@ -434,19 +466,17 @@ def _setup(report, root, context_path, limit):
                 flush=True,
             )
         status = 1
-    durable(
-        report,
-        canonical(
-            {
-                "inputs": document["verified_inputs"],
-                "launches": launches,
-                "next_downloads": pending,
-                "handoff": handoff,
-                "wait_reason": reason,
-                "failure": failure,
-            }
-        ),
-    )
+    observation = {
+        "inputs": document["verified_inputs"],
+        "launches": launches,
+        "next_downloads": pending,
+        "handoff": handoff,
+        "wait_reason": reason,
+        "failure": failure,
+    }
+    if document["mode"] == "setup" and resource_limit is not None:
+        observation["resource_limit"] = resource_limit
+    durable(report, canonical(observation))
     return status
 
 

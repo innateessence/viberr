@@ -11,6 +11,7 @@ from urllib.request import Request
 from uuid import uuid4
 
 from viberr_executor.artifacts import pack
+from viberr_executor.build_plan import MAX_DOWNLOAD_BYTES
 from viberr_executor.client import Client
 from viberr_executor.compact_protocol import PREFIX
 from viberr_executor.contracts import Manifest, Profile, canonical, digest
@@ -52,6 +53,7 @@ assert not (set(os.environ) & {
 for value in ('/input/context', '/run/viberr/worker/control-token', '/control/project-input-cache'):
     assert not os.access(value, os.R_OK), value
 assert not Path('/input/project-acquisition.json').exists()
+assert not (scratch.parent / 'cached').exists()
 for host, port in json.loads(Path('network.json').read_bytes()):
     try:
         with socket.create_connection((host, port), timeout=1):
@@ -121,7 +123,8 @@ for name, target, version in (
 ):
     with (inputs / target).open('rb') as artifact:
         inventory[name] = {'sha256': file_digest(artifact, 'sha256').hexdigest(), 'version': version}
-Path('environment.lock').write_text(json.dumps(inventory, sort_keys=True, separators=(',', ':')))
+with Path('environment.lock').open('x') as output:
+    json.dump(inventory, output, sort_keys=True, separators=(',', ':'))
 """
 
 STORAGE = b"""
@@ -385,7 +388,7 @@ def live_targets():
     return [*targets, ("127.0.0.1", worker_port)]
 
 
-def cold_setup(client):
+def public_setup(client):
     trial = Trial(
         client,
         {
@@ -463,7 +466,45 @@ def cold_setup(client):
     ]
     _, exported = client.export(completed["operation_id"], trial.source)
     assert exported == trial.source
-    return [initial, discovery, supplemental, completed]
+    acquisition = [
+        client.status(receipt["operation_id"])["result"]["project_acquisition"]
+        for receipt in (initial, supplemental)
+    ]
+    sizes = [acquired["inputs"][0]["size"], added["inputs"][0]["size"]]
+    assert sum(row["transferred_bytes"] for row in acquisition) <= MAX_DOWNLOAD_BYTES
+    return (
+        [initial, discovery, supplemental, completed],
+        acquisition,
+        sizes,
+        setup["handoff"],
+    )
+
+
+def public_reuse(client):
+    cold, cold_metrics, cold_sizes, cold_handoff = public_setup(client)
+    warm, warm_metrics, warm_sizes, warm_handoff = public_setup(client)
+    assert cold_sizes == warm_sizes and cold_handoff == warm_handoff
+    for field in ("operation_id", "receipt_digest"):
+        assert {row[field] for row in cold}.isdisjoint(row[field] for row in warm)
+    for phase, cold_input, warm_input, size in zip(
+        ("initial", "supplemental"), cold_metrics, warm_metrics, cold_sizes, strict=True
+    ):
+        assert cold_input["reused_inputs"] == cold_input["reused_bytes"] == 0, (
+            f"Cold {phase} acquisition unexpectedly reused {cold_input['reused_inputs']} "
+            f"inputs and {cold_input['reused_bytes']} bytes."
+        )
+        assert (
+            warm_input["reused_inputs"] == 1 and warm_input["reused_bytes"] == size
+        ), (
+            f"Warm {phase} acquisition reused {warm_input['reused_inputs']} inputs and "
+            f"{warm_input['reused_bytes']} bytes. Expected 1 input and {size} bytes."
+        )
+        assert 0 < warm_input["transferred_bytes"] < cold_input["transferred_bytes"]
+    return {
+        "cold_setup": cold,
+        "warm_setup": warm,
+        "acquisition_reuse": {"cold": cold_metrics, "warm": warm_metrics},
+    }
 
 
 def limits_and_cleanup(client):
@@ -536,6 +577,9 @@ def limits_and_cleanup(client):
             assert result["exit_code"] != 0 and result.get("wait_reason")
             if name == "disk_full":
                 assert result["project_setup"]["launches"][0]["exit_code"] == 7
+                assert result.get("project_setup_resource_limit") == "workspace_mb"
+            else:
+                assert "project_setup_resource_limit" not in result
         reports[name] = value["receipt_digest"]
     return reports
 
@@ -557,12 +601,13 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in {"offline", "public"}:
         raise SystemExit("Select the offline or public project setup probe.")
     executor = qualified_client()
+    reuse = public_reuse(executor) if sys.argv[1] == "public" else {"cold_setup": None}
     print(
         json.dumps(
             {
                 "state": "passed",
                 "acquisition_denials": acquisition_denials(executor),
-                "cold_setup": cold_setup(executor) if sys.argv[1] == "public" else None,
+                **reuse,
                 "limits": limits_and_cleanup(executor),
             },
             sort_keys=True,

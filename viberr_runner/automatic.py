@@ -40,19 +40,16 @@ HASH = re.compile(r"[0-9a-f]{64}")
 
 
 class AutomaticChecksError(ValueError):
-    environment_blocker = False
+    environment_blocker = None
 
-    def __init__(self, message, outcome="needs_input", *, environment_blocker=False):
+    def __init__(self, message, outcome="needs_input"):
         self.outcome = outcome
-        if environment_blocker:
-            self.environment_blocker = True
         super().__init__(message)
 
 
 class AutomaticEnvironmentError(AutomaticChecksError):
-    environment_blocker = True
-
-    def __init__(self, message):
+    def __init__(self, message, *, blocker=None):
+        self.environment_blocker = blocker
         super().__init__(message, outcome="waiting")
 
 

@@ -393,6 +393,7 @@ class ProjectSetupExecutor(RoleExecutor):
         self.project_failures = 0
         self.lose_setup_start = False
         self.project_wait = ""
+        self.project_resource_limit = None
         self.missing_setup = None
         self.project_log = b"Missing input declared by the project bootstrap.\n"
         self.inventory_size = 0
@@ -467,6 +468,8 @@ class ProjectSetupExecutor(RoleExecutor):
             outputs = []
             if self.project_wait:
                 result.update(exit_code=91, wait_reason=self.project_wait)
+                if self.project_resource_limit:
+                    result["project_setup_resource_limit"] = self.project_resource_limit
             elif self.missing_setup:
                 result.update(
                     exit_code=1,
@@ -827,6 +830,53 @@ class FactorySpecSessionTests(unittest.TestCase):
         self.assertEqual(self.started_profiles().count("automatic-intake"), 1)
         self.assertNotIn("intake_setup_correction", self.state["native"])
         self.assertIn("authorization changed", self.queue.finishes[-1]["error_summary"])
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "waiting")
+
+    def test_project_setup_resource_hold_reconciles_the_original_receipt(self):
+        self.project_setup_issue()
+        self.executor.project_wait = (
+            "Offline project setup exhausted a worker resource limit."
+        )
+        self.executor.project_resource_limit = "memory_mb"
+        self.executor.lose_setup_start = True
+        self.advance(
+            lambda: self.started_profiles() == ["automatic-intake", "project-acquire"]
+        )
+        with self.assertRaises(ReconciliationRequired):
+            self.step()
+        original = self.executor.started[-1]
+        self.state = self.journal.load()
+        self.advance(lambda: bool(self.queue.finishes))
+        self.assertEqual(self.queue.finishes[-1]["outcome"], "environment_blocked")
+        [termination] = [
+            entry["data"]
+            for entry in self.queue.artifacts
+            if entry["kind"] == "native_termination"
+        ]
+        observed = self.executor.status(original)
+        blocker = termination["project_setup_blocker"]
+        self.assertEqual(
+            {key: value for key, value in blocker.items() if key != "proof"},
+            {
+                "resource_limit": "memory_mb",
+                "operation_id": original,
+                "receipt_digest": observed["receipt_digest"],
+                "result_digest": digest(observed["result"]),
+            },
+        )
+        self.assertEqual(
+            blocker["proof"]["presence"], self.executor.termination_receipt(original)
+        )
+        self.assertEqual(
+            blocker["proof"]["manifest"], self.executor.manifests[original]
+        )
+        self.assertEqual(
+            blocker["proof"]["receipt"]["project_setup_resource_limit"], "memory_mb"
+        )
+        self.assertEqual(
+            self.started_profiles(),
+            ["automatic-intake", "project-acquire", "project-setup"],
+        )
 
     def test_project_setup_has_no_correction_when_repair_allowance_is_exhausted(self):
         self.project_setup_issue()

@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace
 
 from .artifacts import extract, source_tree, unpack
-from .build_cache import BuildCache, InvalidBlob, verified_copy
+from .build_cache import BuildCache, InvalidBlob, require_active, verified_copy
 from .build_downloads import read_package
 from .build_plan import MAX_DOWNLOAD_BYTES, MAX_PLAN_BYTES
 from .contracts import (
@@ -24,6 +24,7 @@ from .contracts import (
 from .project_acquisition import acquisition_hosts
 from .project_setup import (
     MAX_PRIOR_RECEIPTS,
+    SETUP_RESOURCE_LIMITS,
     _verification_observation,
     bind_inputs,
     check_context,
@@ -45,8 +46,33 @@ class ProjectSetup:
     def __init__(self, worker):
         self.worker = worker
         self.cache = BuildCache(worker.directory / "project-input-cache")
-        # Fresh setup operations are bound to this boot.
-        self.cache.prune_unsealed(lambda _operation: False)
+        self.cache.prune_unsealed(self.sealed_acquisition_inputs)
+
+    def sealed_acquisition_inputs(self, operation):
+        record = self.worker.record(operation)
+        result = record.get("result", {})
+        if (
+            record.get("state") == "exited"
+            and record.get("project_setup_mode") == "acquire"
+            and record.get("descendants_terminated") is True
+            and result.get("terminated") is True
+            and "source" not in record.get("resources_removed", [])
+            and result.get("exit_code") == 0
+            and result.get("project_setup")
+            and not any(
+                result.get(key)
+                for key in (
+                    "canceled",
+                    "timed_out",
+                    "export_error",
+                    "wait_reason",
+                    "log_truncated",
+                )
+            )
+            and record.get("receipt_digest") == self.worker.receipt_digest(record)
+        ):
+            return result["project_setup"]["inputs"]
+        return []
 
     @property
     def directory(self):
@@ -250,6 +276,50 @@ class ProjectSetup:
         directory.mkdir(mode=0o700)
         os.chown(directory, 1000, 1000)
 
+    def stage_cached_inputs(self, batch, input_bytes, cancel):
+        require_active(cancel)
+        directory = self.directory / "cached"
+        directory.mkdir(mode=0o711)
+        directory.chmod(0o711)
+        # Leave room for a complete incoming batch even when a candidate is stale.
+        budget = min(
+            input_bytes, shutil.disk_usage(directory).free - input_bytes - MAX_CONTEXT
+        )
+        wanted = {entry["url"] for entry in batch}
+        candidates = {}
+        with self.worker.lock:
+            generations = sorted(
+                self.cache.generations(),
+                key=lambda path: path.stat().st_mtime_ns,
+                reverse=True,
+            )
+        for generation in generations:
+            require_active(cancel)
+            if not wanted or budget <= 0:
+                break
+            for row in self.sealed_acquisition_inputs(generation.name):
+                url = row["url"]
+                if url not in wanted or row["size"] > budget:
+                    continue
+                name = str(len(candidates))
+                package = SimpleNamespace(
+                    sha256=sha256(row["sha256"]), size=row["size"]
+                )
+                try:
+                    verified_copy(
+                        generation / package.sha256,
+                        directory / name,
+                        package,
+                        cancel,
+                        cached=True,
+                    )
+                except (InvalidBlob, OSError):
+                    continue
+                wanted.remove(url)
+                candidates[url] = name
+                budget -= package.size
+        return [candidates.get(entry["url"]) for entry in batch]
+
     def reserve(self, record, profile):
         manifest = Manifest.parse(record["manifest"], profile)
         remaining = self.remaining(manifest)
@@ -273,6 +343,16 @@ class ProjectSetup:
             self.worker.work.chmod(0o700)
             (self.worker.inputs / "source.tar").chmod(0o400)
             self.writable(self.directory / "incoming")
+            input_bytes = MAX_DOWNLOAD_BYTES - sum(
+                row["size"] for _, row in available.values()
+            )
+            cancel = PreparationCancellation(
+                self.worker.cancel,
+                datetime.fromisoformat(manifest.deadline).timestamp(),
+            )
+            candidates = self.stage_cached_inputs(
+                document["download_batch"], input_bytes, cancel
+            )
             config = self.worker.inputs / "project-acquisition.json"
             durable(
                 config,
@@ -281,6 +361,8 @@ class ProjectSetup:
                         "batch": document["download_batch"],
                         "hosts": record["build_hosts"],
                         "remaining": remaining,
+                        "input_bytes": input_bytes,
+                        "candidates": candidates,
                     }
                 ),
                 0o444,
@@ -291,7 +373,10 @@ class ProjectSetup:
             )
             record["project_setup_reserved"] = remaining
             record["project_setup_cache_protected"] = sorted(
-                {row["sha256"] for _, row in available.values()}
+                {
+                    f"{operation}/{row['sha256']}"
+                    for operation, row in available.values()
+                }
             )
         else:
             self.prepare_offline(manifest, available)
@@ -349,8 +434,20 @@ class ProjectSetup:
             return self.observe_verification(record, result, path)
         if record["project_setup_mode"] != "acquire":
             report = json.loads(self.read(path / SETUP_REPORT, MAX_CONTEXT))
-            if reason := report.pop("wait_reason"):
+            reason = report.pop("wait_reason")
+            if reason:
                 result["wait_reason"] = reason
+            resource_limit = report.pop("resource_limit", None)
+            if resource_limit is not None:
+                if (
+                    resource_limit not in SETUP_RESOURCE_LIMITS
+                    or not reason
+                    or result["exit_code"] in (None, 0)
+                ):
+                    raise Rejected(
+                        "Project setup reported inconsistent resource evidence."
+                    )
+                result["project_setup_resource_limit"] = resource_limit
             if failure := report.pop("failure"):
                 result["project_setup_failure"] = failure
             result["project_setup"] = report
@@ -359,10 +456,24 @@ class ProjectSetup:
         report = json.loads(self.read(incoming / ACQUISITION_REPORT, MAX_CONTEXT))
         spent = report["transferred"]
         reserved = record["project_setup_reserved"]
-        if type(spent) is not int or not 0 <= spent <= reserved + 1:
+        if type(spent) is not int or not 0 <= spent <= reserved:
             raise Rejected("Project acquisition reported inconsistent transfer use.")
-        record["project_setup_transfer"] = min(spent, reserved)
+        record["project_setup_transfer"] = spent
         rows, proofs = report["inputs"], report["proofs"]
+        reused_inputs, reused_bytes = report["reused_inputs"], report["reused_bytes"]
+        if (
+            type(reused_inputs) is not int
+            or not 0 <= reused_inputs <= len(rows)
+            or type(reused_bytes) is not int
+            or not reused_inputs <= reused_bytes <= sum(row["size"] for row in rows)
+            or bool(reused_inputs) != bool(reused_bytes)
+        ):
+            raise Rejected("Project acquisition reported inconsistent reuse.")
+        result["project_acquisition"] = {
+            "transferred_bytes": spent,
+            "reused_inputs": reused_inputs,
+            "reused_bytes": reused_bytes,
+        }
         result["project_setup"] = {
             "inputs": rows,
             "launches": [],
@@ -383,7 +494,10 @@ class ProjectSetup:
             blobs[checksum] = SimpleNamespace(sha256=checksum, size=row["size"])
         deadline = datetime.fromisoformat(record["manifest"]["deadline"]).timestamp()
         cancel = PreparationCancellation(self.worker.cancel, deadline)
-        protected = set(blobs) | set(record["project_setup_cache_protected"])
+        protected = {
+            self.cache.directory / path
+            for path in record["project_setup_cache_protected"]
+        }
         self.cache.stage(incoming, blobs, protected, cancel)
         durable(path / PROVENANCE, canonical(proofs))
 
@@ -442,7 +556,9 @@ class ProjectSetup:
             or result.get("export_error")
         ):
             result.pop("project_setup", None)
+            result.pop("project_acquisition", None)
             result.pop("project_setup_failure", None)
+            result.pop("project_setup_resource_limit", None)
             result.pop("project_verification", None)
             result.pop("project_verification_failure", None)
         if "project_setup" in result:

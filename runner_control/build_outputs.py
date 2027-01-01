@@ -22,6 +22,7 @@ from viberr_executor.slot_build_outputs import STAGING_SECONDS
 from viberr_runner import native_contract as contract
 from viberr_runner.automatic import automatic_project
 
+from .archived_validation import validate_saved_validation
 from .configuration import authorize_project_access, configuration_for_run
 from .models import Run, RunBuildOutput
 from .native_services import lock_scope, saved, validate_validation_binding
@@ -143,6 +144,14 @@ def verify_current_output_workspace(run, proof):
 
 
 def verify_output_binding(run, validation, operation_id, path):
+    try:
+        contract.validate_native_artifact("native_validation", validation.payload)
+    except contract.NativeContractError:
+        raise RunConflict(UNAVAILABLE) from None
+    return _output_binding(run, validation, operation_id, path)
+
+
+def _output_binding(run, validation, operation_id, path):
     proof = validation.payload
     try:
         if (
@@ -154,7 +163,6 @@ def verify_output_binding(run, validation, operation_id, path):
             or proof.get("profile", {}).get("profile_id") != ValidationChecks.AUTOMATIC
         ):
             raise RunConflict(UNAVAILABLE)
-        contract.validate_native_artifact("native_validation", proof)
         verification = proof["checks"][-1]["receipt"]
         if "project_setup" in proof:
             output = next(
@@ -317,13 +325,14 @@ def available_build_outputs(run, *, output_id=None):
         if output.path not in paths:
             continue
         try:
-            binding = verify_output_binding(
+            validate_saved_validation(run, output.validation.payload)
+            binding = _output_binding(
                 run, output.validation, output.operation_id, output.path
             )
             expiry = min(
                 output.expires_at, output_expiry(run, output.validation, document)
             )
-        except RunConflict:
+        except (RunConflict, contract.NativeContractError):
             continue
         if expiry > now and output_matches(output, binding):
             available.append((output, expiry))

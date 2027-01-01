@@ -19,7 +19,7 @@ from viberr_runner.retained_candidate import (
 from .api import run_response
 from .auth import runner_api_view
 from .models import Run
-from .retained_fixes import available_fix, load_bundle, read_fix, store_fix
+from .retained_fixes import downloadable_fix, load_bundle, read_fix, store_fix
 from .services import RunConflict, uuid_field
 
 
@@ -102,7 +102,7 @@ def read(request, run_id):
 @sensitive_variables()
 def download(request, run_id):
     original = Run.objects.filter(pk=run_id).first()
-    fix = available_fix(original, lock=True) if original is not None else None
+    fix = downloadable_fix(original, lock=True) if original is not None else None
     try:
         if fix is None:
             raise RunConflict("The retained private candidate is unavailable.")

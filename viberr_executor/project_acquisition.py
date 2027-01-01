@@ -12,11 +12,13 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from .build_downloads import (
     DownloadExit,
     PackageError,
+    STORAGE_ERRORS,
     publisher_response,
+    read_package,
     response_length,
     verify_package_bytes,
 )
-from .build_plan import MAX_PACKAGE_BYTES, PACKAGE_ORIGINS
+from .build_plan import MAX_DOWNLOAD_BYTES, MAX_PACKAGE_BYTES, PACKAGE_ORIGINS
 from .contracts import Rejected, canonical, digest
 
 MAX_METADATA_BYTES = 4 * 1024 * 1024
@@ -161,7 +163,15 @@ def _integrity(content, metadata_url, artifact_url):
 
 
 class PublisherInputs:
-    def __init__(self, endpoint, hosts, remaining, *, respond=publisher_response):
+    def __init__(
+        self,
+        endpoint,
+        hosts,
+        remaining,
+        *,
+        respond=publisher_response,
+        input_bytes=MAX_DOWNLOAD_BYTES,
+    ):
         self.endpoint, self.hosts, self.remaining = endpoint, hosts, remaining
         self.respond = respond
         self.indexes = {}
@@ -169,6 +179,9 @@ class PublisherInputs:
         self.metadata_bytes = 0
         self.reads = 0
         self.transferred = 0
+        self.input_bytes = input_bytes
+        self.reused_inputs = 0
+        self.reused_bytes = 0
 
     def response(self, url):
         _origin_root(url, self.hosts)
@@ -183,17 +196,30 @@ class PublisherInputs:
                 "Project acquisition reached its cumulative download limit."
             )
 
-    def counted(self, response):
+    def counted(self, response, length):
         owner = self
 
         class Reader:
+            unread = length
+
             def read(self, size):
+                if self.unread == 0:
+                    return b""
+                if not owner.remaining:
+                    raise AcquisitionHold(
+                        "Project acquisition reached its cumulative download limit."
+                    )
+                size = min(size, owner.remaining)
+                if self.unread is not None:
+                    size = min(size, self.unread)
                 try:
                     block = response.read(size)
                 except IncompleteRead as error:
                     owner.spend(len(error.partial))
                     raise
                 owner.spend(len(block))
+                if self.unread is not None:
+                    self.unread -= len(block)
                 return block
 
         return Reader()
@@ -212,11 +238,16 @@ class PublisherInputs:
                 expected = response_length(response)
                 if expected is not None and not 0 < expected <= limit:
                     raise AcquisitionHold("Publisher metadata exceeds its byte limit.")
-                content = self.counted(response).read(limit + 1)
+                content = self.counted(response, expected).read(limit + 1)
             self.metadata_bytes += len(content)
+            # Without Content-Length a read at the transfer limit cannot prove EOF.
+            may_have_more = (
+                expected is None and len(content) == limit and not self.remaining
+            )
             if (
                 not content
                 or len(content) > limit
+                or may_have_more
                 or expected not in (None, len(content))
             ):
                 raise AcquisitionHold(
@@ -292,14 +323,52 @@ class PublisherInputs:
         }
         return integrity, proof
 
-    def fetch(self, entry, directory):
-        integrity, proof = self.evidence(entry)
-        limit = min(MAX_PACKAGE_BYTES, self.remaining)
+    @staticmethod
+    def materialize(source, directory, integrity, limit, size):
+        with NamedTemporaryFile(dir=directory, delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                checksum, actual_size = verify_package_bytes(
+                    source,
+                    limit=limit,
+                    size=size,
+                    sha256=integrity.sha256,
+                    sha512=integrity.sha512,
+                    output=output,
+                )
+                output.close()
+                temporary.replace(directory / checksum)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return checksum, actual_size
+
+    def reuse(self, path, directory, integrity, limit):
+        if path is None:
+            return None
+        try:
+            with read_package(path) as stream:
+                return self.materialize(
+                    stream, directory, integrity, limit, integrity.size
+                )
+        except PackageError:
+            return None
+        except OSError as error:
+            if error.errno in STORAGE_ERRORS:
+                raise
+            return None
+
+    def download(self, url, directory, integrity, limit):
+        limit = min(limit, self.remaining)
         if limit <= 0:
             raise AcquisitionHold(
                 "Project acquisition reached its cumulative download limit."
             )
-        with self.response(entry["url"]) as response:
+        if integrity.size is not None and integrity.size > limit:
+            raise PackageError(
+                "The input size differs from its verified bound.",
+                setup_exit=DownloadExit.INTEGRITY,
+            )
+        with self.response(url) as response:
             length = response_length(response)
             if length is not None and (
                 not 0 < length <= limit or integrity.size not in (None, length)
@@ -308,21 +377,27 @@ class PublisherInputs:
                     "The input size differs from its verified bound.",
                     setup_exit=DownloadExit.INTEGRITY,
                 )
-            with NamedTemporaryFile(dir=directory, delete=False) as output:
-                temporary = Path(output.name)
-                try:
-                    checksum, size = verify_package_bytes(
-                        self.counted(response),
-                        limit=limit,
-                        size=integrity.size or length,
-                        sha256=integrity.sha256,
-                        sha512=integrity.sha512,
-                        output=output,
-                    )
-                    output.close()
-                    temporary.replace(directory / checksum)
-                finally:
-                    temporary.unlink(missing_ok=True)
+            return self.materialize(
+                self.counted(response, length),
+                directory,
+                integrity,
+                limit,
+                integrity.size or length,
+            )
+
+    def fetch(self, entry, directory, candidate=None):
+        integrity, proof = self.evidence(entry)
+        limit = min(MAX_PACKAGE_BYTES, self.input_bytes)
+        if limit <= 0 or (integrity.size is not None and integrity.size > limit):
+            raise AcquisitionHold("Project acquisition reached its input byte limit.")
+        reused = self.reuse(candidate, directory, integrity, limit)
+        if reused is None:
+            checksum, size = self.download(entry["url"], directory, integrity, limit)
+        else:
+            checksum, size = reused
+            self.reused_inputs += 1
+            self.reused_bytes += size
+        self.input_bytes -= size
         return {
             "url": entry["url"],
             "target": entry["target"],

@@ -2467,11 +2467,10 @@ class NativeLifecycle:
         return "pending"
 
     def automatic_block(self, error):
-        outcome = (
-            ENVIRONMENT_BLOCKED
-            if getattr(error, "environment_blocker", False)
-            else error.outcome
-        )
+        blocker = error.environment_blocker
+        outcome = ENVIRONMENT_BLOCKED if blocker else error.outcome
+        if blocker:
+            self.native["project_setup_blocker"] = blocker
         self.native.update(outcome=outcome, failure=str(error)[:2000])
         self.save()
         return self.finish_failure()
@@ -2574,7 +2573,12 @@ class NativeLifecycle:
         return FactoryBaseUpdate(self).step()
 
     def terminate(self):
-        from .native_contract import termination_record, intent_operations
+        from .native_contract import (
+            digest,
+            intent_operations,
+            receipt_summary,
+            termination_record,
+        )
 
         prepared = self.native.get("metadata", {}).get("termination")
         if prepared:
@@ -2583,6 +2587,48 @@ class NativeLifecycle:
 
         ProcessTracker(self.journal, self.state).recover()
         observations = self.stop_resources()
+        blocker = (
+            self.native.get("project_setup_blocker")
+            if self.native.get("outcome") == ENVIRONMENT_BLOCKED
+            else None
+        )
+        if blocker and "resource_limit" in blocker:
+            observed = next(
+                (
+                    entry
+                    for entry in observations["operations"]
+                    if (
+                        entry["operation_id"] == blocker["operation_id"]
+                        and entry.get("state") == "exited"
+                        and entry.get("descendants_terminated") is True
+                        and entry.get("receipt_digest") == blocker["receipt_digest"]
+                        and entry.get("result", {}).get("project_setup_resource_limit")
+                        == blocker["resource_limit"]
+                        and digest(entry.get("result")) == blocker.get("result_digest")
+                    )
+                ),
+                None,
+            )
+            if observed is None:
+                raise ReconciliationRequired(
+                    "Project setup lost its original resource limit receipt."
+                )
+            resources = self.resources.load(self.run_id)
+            operation = blocker["operation_id"]
+            try:
+                proof = {
+                    "manifest": resources["operations"][operation]["manifest"],
+                    "presence": self.resources.verify_presence(
+                        resources, operation, self.executor
+                    ),
+                    "receipt": receipt_summary(observed),
+                    "binding": observed["result"]["project_setup_binding"],
+                }
+            except (NativeContractError, KeyError):
+                raise ReconciliationRequired(
+                    "Project setup resource evidence is incomplete."
+                ) from None
+            blocker = {**blocker, "proof": proof}
         expected = {
             operation
             for intent in self.native.get("intents", {}).values()
@@ -2619,8 +2665,6 @@ class NativeLifecycle:
             for value in observations["builds"]
             if value["build_id"] in build_ids
         ]
-        from .native_contract import NativeContractError
-
         try:
             payload = termination_record(
                 intent_ids=list(self.native.get("intents", {})),
@@ -2630,6 +2674,7 @@ class NativeLifecycle:
                     [] if self.read_only else self.state.get("processes", {})
                 ),
                 publications=publications,
+                project_setup_blocker=blocker,
             )
         except NativeContractError:
             raise ReconciliationRequired(

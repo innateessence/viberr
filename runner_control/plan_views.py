@@ -51,7 +51,7 @@ from .plan_presentation import (
     visible_factory_documents,
 )
 from .private_fix_evidence import private_fix_summary
-from .retained_fixes import available_fix, fix_expired
+from .retained_fixes import available_fix, downloadable_fix, fix_expired
 from .retained_selection import (
     BUNDLE_EXPIRED,
     failed_replay_without_dispatch,
@@ -275,7 +275,8 @@ def system(request):
 
 
 def _retained_fix_detail(run):
-    fix = available_fix(run)
+    publishable = available_fix(run)
+    fix = publishable or downloadable_fix(run)
     marker = fix or RetainedFix.objects.defer("bundle").filter(original=run).first()
     publication = (
         {
@@ -287,7 +288,9 @@ def _retained_fix_detail(run):
         else {}
     )
     can_download = fix is not None and bool(settings.VIBERR_API_TOKEN)
-    can_request = can_download and not publication.get("request_id")
+    can_request = (
+        publishable is not None and can_download and not publication.get("request_id")
+    )
     retry_admin = False
     if marker and marker.request_id and not marker.replay_id:
         wait_reason, retry_admin = pending_request_status(run, marker)

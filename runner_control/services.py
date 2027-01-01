@@ -37,9 +37,11 @@ from work_queue.trial_scope import (
 
 from .auth import token_digest
 from .automatic_recovery import (
+    PROJECT_SETUP_CAPABILITIES,
     PROJECT_SETUP_RECIPE,
     PROJECT_SETUP_UNQUALIFIED,
     PROJECT_SETUP_VERSION,
+    effective_project_setup_capabilities,
     project_setup_claim,
     qualified_automatic_environment,
 )
@@ -322,7 +324,7 @@ def claim_run(
     environment = (
         qualified_automatic_environment(runner)
         if automatic or environment_retry
-        else ""
+        else {}
     )
     if automatic:
         if not environment:
@@ -335,7 +337,12 @@ def claim_run(
         except DeliveryError as exc:
             raise RunConflict(str(exc)) from None
         snapshot["project_setup_version"] = PROJECT_SETUP_VERSION
-        snapshot[PROJECT_SETUP_RECIPE] = environment
+        snapshot[PROJECT_SETUP_RECIPE] = environment[PROJECT_SETUP_RECIPE]
+        capabilities = effective_project_setup_capabilities(
+            environment, snapshot["execution_policy"]
+        )
+        if capabilities is not None:
+            snapshot[PROJECT_SETUP_CAPABILITIES] = capabilities
     if environment_retry and not requeue_environment_claim(
         current, runner, snapshot, environment
     ):

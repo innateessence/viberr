@@ -7,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from viberr_runner.maintenance import MINIMUM_FREE_BYTES
+from viberr_runner.worker_health import PROJECT_SETUP_RECIPE
 
 from .trial_builds import rehearsal_runner
 
@@ -34,7 +35,7 @@ class RehearsalClaimTests(TestCase):
             method, path, report = queue.request.call_args.args
             self.assertEqual((method, path), ("POST", "/api/v1/runner/health/"))
             self.assertEqual(report["worker_qualification"], "qualified")
-            self.assertEqual(report["project_setup_recipe_digest"], recipe)
+            self.assertEqual(report[PROJECT_SETUP_RECIPE], recipe)
             self.assertGreater(report["worker_qualification_checked_at"], 0)
             self.assertEqual(report["free_bytes"], MINIMUM_FREE_BYTES)
             self.assertEqual(report["blocking_reason"], "")
@@ -64,7 +65,7 @@ class RehearsalClaimTests(TestCase):
                 patch.object(
                     rehearsal.worker_health,
                     "qualification",
-                    return_value=("qualified", "", recipe),
+                    return_value=("qualified", {PROJECT_SETUP_RECIPE: recipe}),
                 ),
                 patch.object(
                     rehearsal_runner.Controller,

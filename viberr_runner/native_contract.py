@@ -690,8 +690,7 @@ def delivery_intent(
     )
 
 
-@checked
-def validate_intent(value):
+def _validate_intent_envelope(value):
     fields(
         value,
         {
@@ -711,6 +710,11 @@ def validate_intent(value):
     sha(value["policy_digest"])
     if type(value["attempt"]) is not int or not 0 <= value["attempt"] <= 2:
         raise NativeContractError("Native work permits at most2 repairs.")
+
+
+@checked
+def validate_intent(value):
+    _validate_intent_envelope(value)
     data = value["data"]
     kind = value["kind"]
     if kind == "agent":
@@ -927,6 +931,8 @@ def receipt_summary(observed):
         value["automatic_checks_digest"] = digest(result["automatic_checks"])
     if isinstance(result.get("project_verification"), dict):
         value["project_verification_digest"] = digest(result["project_verification"])
+    if "project_setup_resource_limit" in result:
+        value["project_setup_resource_limit"] = result["project_setup_resource_limit"]
     build = result.get("dynamic_build")
     if isinstance(build, dict) and "plan_digest" in build:
         value["build_plan_digest"] = build["plan_digest"]
@@ -936,6 +942,7 @@ def receipt_summary(observed):
 
 @checked
 def validate_receipt(value):
+    resource = {"project_setup_resource_limit"} & value.keys()
     build_fields = {
         "automatic_checks_digest",
         "build_plan_digest",
@@ -963,8 +970,16 @@ def validate_receipt(value):
             "inventory_digest",
             "error",
         }
-        | build_fields,
+        | build_fields
+        | resource,
     )
+    if resource:
+        from viberr_executor.project_setup import SETUP_RESOURCE_LIMITS
+
+        if value["project_setup_resource_limit"] not in SETUP_RESOURCE_LIMITS:
+            raise NativeContractError(
+                "Native receipt has an invalid setup resource limit."
+            )
     if type(value["schema_version"]) is not int or value["schema_version"] != 2:
         raise NativeContractError(
             "Native receipts require protected worker identities."
@@ -1258,7 +1273,13 @@ def unique_ids(value):
 
 @checked
 def termination_record(
-    *, intent_ids, operations, local_processes, publications, builds=()
+    *,
+    intent_ids,
+    operations,
+    local_processes,
+    publications,
+    builds=(),
+    project_setup_blocker=None,
 ):
     if isinstance(local_processes, dict):
         local_processes = [
@@ -1284,6 +1305,11 @@ def termination_record(
             "local_processes": local_processes,
             "publications": publications,
             "builds": list(builds),
+            **(
+                {"project_setup_blocker": project_setup_blocker}
+                if project_setup_blocker
+                else {}
+            ),
         },
     )
 
@@ -1425,6 +1451,156 @@ def _passing_validation_evidence(value):
         "tree_sha": value["tree_sha"],
         "checks": checks,
     }
+
+
+def _validate_validation_result(value, selected):
+    automatic_fields = set()
+    if selected.is_automatic:
+        from .native_validation import automatic_validation_purpose
+
+        if selected.version == 2:
+            automatic_fields = {"project_setup", "purpose"} | (
+                {"project_verification", "automatic_blocker"} & value.keys()
+            )
+        else:
+            automatic_fields = {"automatic", "purpose"} | (
+                {"automatic_checks", "automatic_blocker"} & value.keys()
+            )
+        automatic_validation_purpose(value.get("purpose"))
+    fields(
+        value,
+        {
+            "schema_version",
+            "intent_id",
+            "run_id",
+            "tree_sha",
+            "source_digest",
+            "profile",
+            "checks",
+            "state",
+            "provenance",
+        }
+        | automatic_fields,
+    )
+    identifier(value["intent_id"])
+    identifier(value["run_id"])
+    sha(value["tree_sha"], git=True)
+    sha(value["source_digest"])
+    if not isinstance(value["checks"], list) or [
+        entry.get("id") for entry in value["checks"]
+    ] != list(selected.check_ids):
+        raise NativeContractError(
+            "Native validation requires every fixed check in order."
+        )
+    operations = []
+    for entry in value["checks"]:
+        fields(entry, {"id", "receipt"})
+        validate_receipt(entry["receipt"])
+        if entry["receipt"]["run_id"] != value["run_id"]:
+            raise NativeContractError("Validation receipt belongs to another run.")
+        operations.append(entry["receipt"]["operation_id"])
+    unique_ids(operations)
+    states = (
+        {"passed", "failed", "waiting"}
+        if selected.is_automatic
+        else {"passed", "failed"}
+    )
+    if value["state"] not in states:
+        raise NativeContractError("Native validation must be terminal.")
+    if value["state"] == "passed":
+        _passing_validation_evidence(value)
+    elif selected.is_automatic:
+        if selected.version == 2:
+            validate_project_result(value)
+        else:
+            validate_automatic_result(value)
+
+
+class _RecordedProjectProfile:
+    is_automatic = True
+    version = 2
+
+    def __init__(self, profile_digest, fixed):
+        self.digest = profile_digest
+        self.fixed = fixed
+        self.check_ids = (fixed.profile_id,)
+
+    def executor_profiles(self):
+        return [self.fixed]
+
+
+def _validate_recorded_project_intent(intent, claimed_profile_digest):
+    from viberr_executor.compact_profiles import project_verify_profile
+    from viberr_executor.contracts import Limits
+    from viberr_executor.validation_profile import (
+        AUTOMATIC_PROFILE_ID,
+        PROJECT_SETUP_DEPENDENCY_DIGEST,
+    )
+
+    from .project_validation import CHECK_ID, checked_session
+
+    _validate_intent_envelope(intent)
+    if intent["kind"] != "validation":
+        raise NativeContractError("Recorded project intent must be validation.")
+    intent_data = intent["data"]
+    identifier(intent_data["workspace_id"])
+    reference = intent_data["profile"]
+    fields(reference, PROFILE_FIELDS)
+    archived = {
+        "schema_version": 1,
+        "profile_id": AUTOMATIC_PROFILE_ID,
+        "version": 2,
+        "recipe_digest": sha(reference["recipe_digest"]),
+        "image": sha(reference["image"], image=True),
+        "database_image": "",
+        "dependency_digest": PROJECT_SETUP_DEPENDENCY_DIGEST,
+        "required_checks": [CHECK_ID],
+    }
+    [operation] = intent_data["operations"]
+    fixed = project_verify_profile(
+        archived["image"], Limits.parse(operation["manifest"]["limits"])
+    )
+    complete = {**archived, "executor_profiles": [fixed.data()]}
+    if (
+        canonical(reference)
+        != canonical({**archived, "profile_digest": claimed_profile_digest})
+        or digest(complete) != claimed_profile_digest
+        or intent_data["provenance"] is not None
+    ):
+        raise NativeContractError(
+            "Recorded validation differs from its claimed profile."
+        )
+    profile = _RecordedProjectProfile(claimed_profile_digest, fixed)
+    checked_session(
+        {
+            **{
+                key: entry
+                for key, entry in intent_data.items()
+                if key not in {"workspace_id", "provenance"}
+            },
+            "profile": complete,
+        },
+        profile,
+        metadata_only=True,
+    )
+    return profile
+
+
+@checked
+def recorded_project_intent_operations(intent, *, claimed_profile_digest):
+    """Read operation IDs from a saved v2 intent for historical termination checks."""
+    _validate_recorded_project_intent(intent, claimed_profile_digest)
+    return [intent["data"]["operations"][0]["manifest"]["operation_id"]]
+
+
+@checked
+def validate_recorded_project_result(value, *, intent, claimed_profile_digest):
+    """Check retained v2 evidence against its original claim and operation limits."""
+    if type(value["schema_version"]) is not int or value["schema_version"] != 1:
+        raise NativeContractError("Supply version1 native metadata.")
+    profile = _validate_recorded_project_intent(intent, claimed_profile_digest)
+    _validate_validation_result(value, profile)
+    copied(value)
 
 
 @checked
@@ -1585,69 +1761,12 @@ def validate_native_artifact(kind, value):
         validate_workspace(value["workspace"])
     elif kind == "native_validation":
         selected = profile_from_reference(value["profile"])
-        automatic_fields = set()
-        if selected.is_automatic:
-            from .native_validation import automatic_validation_purpose
-
-            if selected.version == 2:
-                automatic_fields = {"project_setup", "purpose"} | (
-                    {"project_verification", "automatic_blocker"} & value.keys()
-                )
-            else:
-                automatic_fields = {"automatic", "purpose"} | (
-                    {"automatic_checks", "automatic_blocker"} & value.keys()
-                )
-            automatic_validation_purpose(value.get("purpose"))
-        fields(
-            value,
-            {
-                "schema_version",
-                "intent_id",
-                "run_id",
-                "tree_sha",
-                "source_digest",
-                "profile",
-                "checks",
-                "state",
-                "provenance",
-            }
-            | automatic_fields,
-        )
-        identifier(value["intent_id"])
-        identifier(value["run_id"])
-        sha(value["tree_sha"], git=True)
-        sha(value["source_digest"])
-        from viberr_executor.validation_profile import validate_dependency_provenance
-
-        if not isinstance(value["checks"], list) or [
-            entry.get("id") for entry in value["checks"]
-        ] != list(selected.check_ids):
-            raise NativeContractError(
-                "Native validation requires every fixed check in order."
-            )
-        operations = []
-        for entry in value["checks"]:
-            fields(entry, {"id", "receipt"})
-            validate_receipt(entry["receipt"])
-            if entry["receipt"]["run_id"] != value["run_id"]:
-                raise NativeContractError("Validation receipt belongs to another run.")
-            operations.append(entry["receipt"]["operation_id"])
-        unique_ids(operations)
-        states = (
-            {"passed", "failed", "waiting"}
-            if selected.is_automatic
-            else {"passed", "failed"}
-        )
-        if value["state"] not in states:
-            raise NativeContractError("Native validation must be terminal.")
-        if value["state"] == "passed":
-            _passing_validation_evidence(value)
-        elif selected.is_automatic:
-            if selected.version == 2:
-                validate_project_result(value)
-            else:
-                validate_automatic_result(value)
+        _validate_validation_result(value, selected)
         if value["provenance"] is not None:
+            from viberr_executor.validation_profile import (
+                validate_dependency_provenance,
+            )
+
             validate_dependency_provenance(
                 value["provenance"], selected, run_id=value["run_id"]
             )
@@ -1699,8 +1818,11 @@ def validate_termination(value):
             "local_processes",
             "publications",
             "builds",
-        },
+        }
+        | ({"project_setup_blocker"} if "project_setup_blocker" in value else set()),
     )
+    if "project_setup_blocker" in value:
+        validate_project_setup_blocker(value["project_setup_blocker"])
     unique_ids(value["intent_ids"])
     if not isinstance(value["operations"], list) or len(value["operations"]) > 128:
         raise NativeContractError("Native termination operations must be bounded.")
@@ -1792,6 +1914,76 @@ def validate_termination(value):
             raise NativeContractError(
                 "Native dependency qualification still owns resources."
             )
+
+
+@checked
+def validate_project_setup_blocker(blocker):
+    from viberr_executor.contracts import public_host
+    from viberr_executor.project_setup import SETUP_RESOURCE_LIMITS
+
+    if isinstance(blocker, dict) and set(blocker) == {"missing_acquisition_hosts"}:
+        hosts = blocker["missing_acquisition_hosts"]
+        if (
+            not isinstance(hosts, list)
+            or not 0 < len(hosts) <= 64
+            or not all(map(public_host, hosts))
+            or hosts != sorted(set(hosts))
+        ):
+            raise NativeContractError(
+                "An acquisition blocker requires missing public hosts."
+            )
+        return
+    fields(
+        blocker,
+        {"resource_limit", "operation_id", "receipt_digest", "result_digest", "proof"},
+    )
+    if blocker["resource_limit"] not in SETUP_RESOURCE_LIMITS:
+        raise NativeContractError(
+            "A setup resource blocker requires an observed worker limit."
+        )
+    identifier(blocker["operation_id"])
+    sha(blocker["receipt_digest"])
+    sha(blocker["result_digest"])
+    proof = blocker["proof"]
+    fields(proof, {"manifest", "receipt", "presence", "binding"})
+    setup = manifest(proof["manifest"])
+    receipt = validate_receipt(proof["receipt"])
+    presence = proof["presence"]
+    binding = proof["binding"]
+    fields(binding, {"request_digest", "policy_digest", "context_digest"})
+    for checksum in binding.values():
+        sha(checksum)
+    # Presence seals the worker envelope. The summary digests its result alone.
+    expected_presence = {
+        "schema_version": 1,
+        "operation_id": blocker["operation_id"],
+        "run_id": setup["run_id"],
+        "instance_id": receipt["execution_identity"]["instance_id"],
+        "manifest_digest": digest(setup),
+        "state": "exited",
+        "resources_terminated": True,
+        "receipt_digest": blocker["receipt_digest"],
+    }
+    if (
+        canonical(presence) != canonical(expected_presence)
+        or setup["operation_id"] != blocker["operation_id"]
+        or receipt["operation_id"] != blocker["operation_id"]
+        or receipt["run_id"] != setup["run_id"]
+        or receipt["receipt_digest"] != blocker["result_digest"]
+        or receipt.get("project_setup_resource_limit") != blocker["resource_limit"]
+        or not receipt["exit_code"]
+        or any(
+            receipt[key] for key in ("timed_out", "canceled", "log_truncated", "error")
+        )
+        or not receipt["log_digest"]
+        or not receipt["started_at"]
+        or not receipt["ended_at"]
+        or receipt["ended_at"] >= timestamp(setup["deadline"]).timestamp()
+        or setup["context_digest"] != binding["context_digest"]
+    ):
+        raise NativeContractError(
+            "Resource hold differs from its failed setup operation receipt."
+        )
 
 
 @checked
