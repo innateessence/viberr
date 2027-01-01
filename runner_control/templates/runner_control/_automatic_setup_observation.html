@@ -1,0 +1,14 @@
+{% if observation %}
+<h4>Observed setup</h4>
+<dl class="run-facts automatic-observations">
+  <div><dt>Offline setup runs</dt><dd>{{ observation.setup_operations }}</dd></div>
+  <div><dt>Setup commands launched</dt><dd>{{ observation.setup_commands }}</dd></div>
+  <div><dt>Acquisition batches</dt><dd>{{ observation.acquisition_operations }}</dd></div>
+  <div><dt>Verified inputs</dt><dd>{{ observation.verified_inputs }}</dd></div>
+  {% if observation.reused_inputs != None %}
+  <div><dt>Reused downloads</dt><dd>{{ observation.reused_inputs }}</dd></div>
+  <div><dt>Fresh downloads</dt><dd>{{ observation.downloaded_inputs }}</dd></div>
+  {% endif %}
+</dl>
+{% else %}<p class="field-hint">Setup counts were not recorded.</p>{% endif %}
+{% if observation.reused_inputs == None %}<p class="field-hint">Download reuse was not recorded.</p>{% endif %}

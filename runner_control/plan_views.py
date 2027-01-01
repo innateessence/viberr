@@ -13,10 +13,12 @@ from viberr_runner.private_fix import KIND as PRIVATE_FIX_EVIDENCE
 
 from work_queue.models import IssueDecision, QueueItem
 from work_queue.services import (
+    automatic_retry_reason,
     automatic_wait_attempt,
     automatic_wait_can_retry,
     review_retry_available,
 )
+from viberr_runner.automatic import ENVIRONMENT_BLOCKED
 
 from .build_outputs import build_output_metadata
 from .configuration import (
@@ -436,20 +438,55 @@ def detail(request, run_id):
         )
         .first()
     )
+    automatic_retry = False
+    next_action = ""
+    automatic_recovery_note = ""
+    product_questions = []
+    check_summary = automatic_check_summary(run, safe_run, redaction=redaction)
+    if getattr(safe_run, "automatic_outcome", "") and run.item_id:
+        if run.native_outcome == "needs_info":
+            product_questions = safe_run.factory.get("intake_report", {}).get(
+                "questions", ()
+            )
+        attempt = automatic_wait_attempt(run.item, run)
+        automatic_retry = bool(
+            attempt
+            and not run.item.deleted_at
+            and automatic_wait_can_retry(run.item, attempt)
+        )
+        hold = automatic_retry_reason(run.item, run.configuration_snapshot)
+        if safe_run.presentation_error:
+            next_action = "Review current Queue readiness before retrying."
+        elif hold:
+            next_action = hold
+        elif run.native_outcome == ENVIRONMENT_BLOCKED:
+            next_action = "Review the environment requirement above."
+            if run.configuration_snapshot.get("automatic_environment_retry"):
+                automatic_recovery_note = "This task has used its automatic retry."
+        elif run.native_outcome == "needs_info":
+            next_action = (
+                "Answer the product question in the issue before retrying."
+                if run.item.source == QueueItem.Source.GITHUB
+                else "Clarify the product requirement before retrying."
+            )
+        elif run.native_outcome == "needs_input":
+            next_action = "Review the reported requirement before retrying."
+        else:
+            next_action = "Resolve the reported blocker before retrying."
+    elif (
+        check_summary.get("passes") and check_summary["passes"][-1]["state"] == "failed"
+    ):
+        next_action = "Review the failed checks and address the cause before retrying."
     response = render(
         request,
         "runner_control/plan_detail.html",
         {
             "run": safe_run,
-            "automatic_check_summary": automatic_check_summary(
-                run, safe_run, redaction=redaction
-            ),
-            "automatic_retry": bool(
-                getattr(safe_run, "automatic_outcome", "")
-                and run.item_id
-                and automatic_wait_attempt(run.item, run)
-                and automatic_wait_can_retry(run.item, run)
-            ),
+            "automatic_check_summary": check_summary,
+            "automatic_retry": automatic_retry,
+            "automatic_next_action": next_action,
+            "automatic_recovery_note": automatic_recovery_note,
+            "product_questions": product_questions,
             "show_build_outputs": show_build_outputs,
             "build_outputs": build_output_metadata(run) if show_build_outputs else [],
             "factory_artifacts": factory,

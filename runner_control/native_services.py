@@ -1619,6 +1619,13 @@ def validate_validation_binding(run, value):
     ):
         if value.get(key) != data.get(key):
             raise RunConflict("Validation result differs from its immutable intent.")
+    certificate = data.get("project_setup_certificate", {})
+    if value.get("project_setup_observation") != certificate.get(
+        "project_setup_observation"
+    ):
+        raise RunConflict(
+            "Project setup counts differ from the recorded setup certificate."
+        )
     ctx = context(run, intent["context_id"], intent["context_digest"])
     workspace = workspace_fact(run, data["workspace_id"], ctx).payload
     validation_profile_binding(run, value, workspace, ctx)

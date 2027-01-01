@@ -247,8 +247,13 @@ def validate_validation_binding(intent, validation, receipts, *, worker=None):
         ),
         "Scenario validation changed its original run, profile or source.",
     )
+    setup = session.get("project_setup_certificate", {})
+    require(
+        validation.get("project_setup_observation")
+        == setup.get("project_setup_observation"),
+        "Scenario setup counts differ from their original certificate.",
+    )
     if "project_setup" in session and worker is not None:
-        setup = session["project_setup_certificate"]
         manifest = setup["manifest"]
         observed = worker.status(identifier(manifest["operation_id"]))
         require(
@@ -258,7 +263,8 @@ def validate_validation_binding(intent, validation, receipts, *, worker=None):
         )
         verify_operation_manifest(worker, manifest, status=observed)
     for check, original in zip(validation["checks"], session["operations"]):
-        receipt = check["receipt"]
+        receipt = check["receipt"].copy()
+        failure = receipt.pop("project_failure_kind", None)
         manifest = original["manifest"]
         require(
             check["id"] == original["id"]
@@ -273,8 +279,22 @@ def validate_validation_binding(intent, validation, receipts, *, worker=None):
             == validation["source_digest"],
             "Scenario validation receipt differs from original source or operation.",
         )
-        if worker is not None:
+        status = (
             authenticate_manifest(worker, manifest, receipt)
+            if worker is not None
+            else None
+        )
+        if failure is not None:
+            from .project_validation import verification_failure_kind
+
+            require(
+                status is not None
+                and verification_failure_kind(
+                    status["result"], status["result"].get("project_verification")
+                )
+                == failure,
+                "Scenario diagnostic differs from its authenticated worker failure.",
+            )
 
 
 class History:
@@ -799,7 +819,8 @@ class History:
             "Scenario validation source or outcome differs.",
         )
         for check in validation["checks"]:
-            receipt = check["receipt"]
+            receipt = check["receipt"].copy()
+            receipt.pop("project_failure_kind", None)
             require(
                 self.receipts.get(receipt["operation_id"]) == receipt,
                 "Validation operation lacks confirmed original termination.",

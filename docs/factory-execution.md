@@ -9,20 +9,19 @@ Decision → Authorized PR → Human merge
 ```
 
 Intake and specification freeze scope, risk, acceptance criteria and affected
-surfaces. Only the builder may modify candidate source. Code review always runs.
-Trusted paths and intake surfaces add security and UX/UI reviewers. Missing
-required role or browser capability stops dispatch. Review and decision sessions
+surfaces. Only the builder may modify candidate source. Automatic factory
+review requires code, security, UX and UI reviewers. Missing required role or
+browser capability stops dispatch. Review and decision sessions
 each use the approved review connection with read-only source. Intake,
 specification and build use the fixes connection. Role settings cannot change
 the selected account, backend, executable, network policy or tool grants.
 
-Automatic issue fixes run qualified read-only intake before creating a task
-branch, with or without factory mode. Intake assesses whether the issue has a
-clear, bounded fix and records the verdict in History. Accepted issues proceed
-with the recorded criteria. A qualified intake profile is required for automatic
-issue claims. When factory mode is off, intake uses the selected implementation
-model and instructions. Run the model-free `compact_worker qualify-roles`
-step after worker boundary qualification on each boot.
+Automatic issue fixes use qualified read-only intake before creating a task
+branch. Intake records its verdict and freezes the required checks before edits.
+Private fixes can use the selected implementation model for intake and build
+when independent review is optional. Automatic publication requires qualified
+factory review. Run the model-free `compact_worker qualify-roles` step after
+worker boundary qualification on each boot.
 
 In the project's **Advanced settings**, operators can approve individual public
 HTTPS pages. They can also approve an origin such as `https://docs.zepp.com/`
@@ -102,12 +101,11 @@ the named checks that passed for the exact committed candidate. It uses bounded
 scope and verification choices from the existing intake. File paths, issue and
 review prose, commands and logs stay private. The Git summary counts additions,
 updates and removals. A rename contributes one removal and one addition.
-Each Automatic check has its own row with evidence types and any verified JUnit
-counts, including reported skips. Fixed profiles report their configured check
-names. Individual test case counts and skips are unavailable for fixed profiles.
-The description records earlier failed
-validation attempts when present and states whether the pinned base has GitHub
-Actions workflow files. A candidate workflow cannot supply a GitHub Actions pass
+The PR description shows the types of evidence and any verified test counts
+for each Automatic check, including reported skips. Fixed profiles report
+their configured checks. The description records earlier validation failures
+when present and states whether the pinned base has GitHub Actions workflow
+files. A candidate workflow cannot supply a GitHub Actions pass
 for its own delivery.
 
 The PR links to the verified upstream issue number. `Fixes #N` requires the

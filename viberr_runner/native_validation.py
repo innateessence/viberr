@@ -459,6 +459,7 @@ class ValidationRunner:
         checks = []
         project_setup = session.get("project_setup")
         evidence = {}
+        project_diagnostic = None
         for entry in self.checked(session):
             if not project_setup:
                 self.client.prepare(entry["manifest"])
@@ -508,7 +509,7 @@ class ValidationRunner:
                             "automatic_blocker": diagnostic,
                             **evidence,
                         }
-                    evidence["project_diagnostic"] = diagnostic
+                    project_diagnostic = diagnostic
             if (
                 project_setup
                 and not evidence.get("project_verification")
@@ -536,6 +537,8 @@ class ValidationRunner:
                 or result.get("export_error")
                 or not isinstance(result.get("artifact"), dict)
             ):
+                if project_diagnostic is not None:
+                    evidence["project_diagnostic"] = project_diagnostic
                 return {
                     "state": "failed",
                     "check_id": entry["id"],

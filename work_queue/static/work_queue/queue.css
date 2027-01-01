@@ -291,6 +291,13 @@ main details[open]:not(.item-details):not(.add-panel) > summary { margin-bottom:
 .run-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; padding: 16px 0; margin: 0; border-top: 1px solid var(--border); }
 .run-facts dt { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
 .run-facts dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.automatic-phase { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
+.plan-section .automatic-phase h3 { margin: 0 0 8px; }
+.automatic-phase h4 { margin: 16px 0 8px; }
+.run-facts.automatic-observations { grid-template-columns: repeat(auto-fit, minmax(min(100%, 118px), 1fr)); gap: 10px 16px; padding: 0; border: 0; }
+.automatic-results { padding-inline-start: 24px; }
+.automatic-results li { padding: 6px 8px; background: var(--raised); border-radius: 3px; }
+.automatic-results .cell-note { margin-top: 3px; }
 .build-output-digest { grid-column: 1 / -1; }
 .build-output-download { max-width: 100%; }
 .build-output-download span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
@@ -396,6 +403,7 @@ main details[open]:not(.item-details):not(.add-panel) > summary { margin-bottom:
 .workspace-table .workspace-row-title > a, .workspace-table .item-details > summary { color: var(--accent); }
 .workspace-table .date-cell { color: var(--muted); }
 .workspace-table .status-pill { white-space: normal; }
+.queue-table a.status-pill { min-height: 24px; }
 .workspace-table .item-options { margin-top: 4px; }
 .workspace-table .item-options > summary { color: var(--muted); font-size: 11px; }
 .workspace-table .warning-text a { text-decoration: underline; text-underline-offset: 2px; }

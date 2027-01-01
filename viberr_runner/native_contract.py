@@ -941,13 +941,16 @@ def receipt_summary(observed):
 
 
 @checked
-def validate_receipt(value):
+def validate_receipt(value, *, project_failure=False):
     resource = {"project_setup_resource_limit"} & value.keys()
     build_fields = {
         "automatic_checks_digest",
         "build_plan_digest",
         "project_verification_digest",
     } & value.keys()
+    if project_failure and "project_failure_kind" in value:
+        build_fields.add("project_failure_kind")
+        text(value["project_failure_kind"], 50)
     fields(
         value,
         {
@@ -990,7 +993,7 @@ def validate_receipt(value):
     if value["state"] != "exited" or value["descendants_terminated"] is not True:
         raise NativeContractError("Native receipt is not terminal.")
     sha(value["receipt_digest"])
-    for key in build_fields:
+    for key in build_fields - {"project_failure_kind"}:
         sha(value[key])
     for key in ("log_digest", "source_digest", "export_digest", "inventory_digest"):
         sha(value[key], empty=True)
@@ -1128,14 +1131,49 @@ def validation_result(*, intent_id, session, operations, provenance=None, result
             )
         if profile.version == 2:
             value["project_setup"] = session["project_setup"]
+            certificate = session["project_setup_certificate"]
+            if "project_setup_observation" in certificate:
+                value["project_setup_observation"] = certificate[
+                    "project_setup_observation"
+                ]
+            manifest = session["operations"][0]["manifest"]
+            observed = by_id[manifest["operation_id"]]
             if "project_verification" in result:
-                operation = session["operations"][0]["manifest"]["operation_id"]
-                report = by_id[operation]["result"].get("project_verification")
+                report = observed["result"].get("project_verification")
                 if report != result["project_verification"]:
                     raise NativeContractError(
                         "Project verification differs from its protected worker result."
                     )
                 value["project_verification"] = report
+            if "project_diagnostic" in result:
+                from .project_validation import (
+                    FAILURE_REASONS,
+                    VERIFICATION_HOLDS,
+                    verification_failure_kind,
+                    verify_observation,
+                )
+
+                if result["state"] != "failed" or "project_verification" not in value:
+                    raise NativeContractError(
+                        "Project diagnostics require a failed worker verification."
+                    )
+                report = verify_observation(
+                    observed, manifest, session, profile.executor_profiles()[0]
+                )
+                failure = verification_failure_kind(observed["result"], report)
+                if (
+                    failure is None
+                    or failure in VERIFICATION_HOLDS
+                    or observed["result"].get("wait_reason")
+                    or result["project_diagnostic"] != FAILURE_REASONS[failure]
+                ):
+                    raise NativeContractError(
+                        "Project diagnostic differs from its protected worker failure."
+                    )
+                # Existing preparations must reproduce unacknowledged results.
+                if "project_setup_observation" in certificate:
+                    value["project_diagnostic"] = FAILURE_REASONS[failure]
+                    checks[0]["receipt"]["project_failure_kind"] = failure
         else:
             value["automatic"] = session["automatic"]
         value["purpose"] = session["purpose"]
@@ -1351,13 +1389,32 @@ def validate_automatic_result(value):
 
 @checked
 def validate_project_result(value):
-    from viberr_executor.project_setup import validate_verification_report
+    from viberr_executor.project_setup import (
+        validate_verification_report,
+        verified_inputs_digest,
+    )
 
-    from .project_validation import VERIFICATION_FIELDS, verification_binding
+    from .project_setup import validate_project_setup_observation
+    from .project_validation import (
+        FAILURE_REASONS,
+        VERIFICATION_FIELDS,
+        VERIFICATION_HOLDS,
+        verification_binding,
+    )
 
     binding = verification_binding(
         value["project_setup"], tree_sha=value["tree_sha"], purpose=value["purpose"]
     )
+    if "project_setup_observation" in value:
+        observation = validate_project_setup_observation(
+            value["project_setup_observation"]
+        )
+        if (observation["verified_inputs"] == 0) != (
+            binding["inputs_digest"] == verified_inputs_digest([])
+        ):
+            raise NativeContractError(
+                "Project setup counts differ from the verified input binding."
+            )
     [check] = value["checks"]
     receipt = check["receipt"]
     if (
@@ -1379,6 +1436,22 @@ def validate_project_result(value):
             )
     elif "project_verification_digest" in receipt:
         raise NativeContractError("Project verification omitted an observed report.")
+    if "project_diagnostic" in value or "project_failure_kind" in receipt:
+        failure = receipt.get("project_failure_kind")
+        if (
+            value["state"] != "failed"
+            or not report
+            or report["state"] != "failed"
+            or type(receipt["exit_code"]) is not int
+            or receipt["exit_code"] == 0
+            or "automatic_blocker" in value
+            or failure not in FAILURE_REASONS
+            or failure in VERIFICATION_HOLDS
+            or value.get("project_diagnostic") != FAILURE_REASONS[failure]
+        ):
+            raise NativeContractError(
+                "Project diagnostic differs from its protected worker failure."
+            )
     if value["state"] == "passed" and (
         not report
         or report["state"] != "passed"
@@ -1460,7 +1533,13 @@ def _validate_validation_result(value, selected):
 
         if selected.version == 2:
             automatic_fields = {"project_setup", "purpose"} | (
-                {"project_verification", "automatic_blocker"} & value.keys()
+                {
+                    "project_setup_observation",
+                    "project_verification",
+                    "project_diagnostic",
+                    "automatic_blocker",
+                }
+                & value.keys()
             )
         else:
             automatic_fields = {"automatic", "purpose"} | (
@@ -1495,7 +1574,10 @@ def _validate_validation_result(value, selected):
     operations = []
     for entry in value["checks"]:
         fields(entry, {"id", "receipt"})
-        validate_receipt(entry["receipt"])
+        validate_receipt(
+            entry["receipt"],
+            project_failure=selected.is_automatic and selected.version == 2,
+        )
         if entry["receipt"]["run_id"] != value["run_id"]:
             raise NativeContractError("Validation receipt belongs to another run.")
         operations.append(entry["receipt"]["operation_id"])
@@ -1600,6 +1682,13 @@ def validate_recorded_project_result(value, *, intent, claimed_profile_digest):
         raise NativeContractError("Supply version1 native metadata.")
     profile = _validate_recorded_project_intent(intent, claimed_profile_digest)
     _validate_validation_result(value, profile)
+    certificate = intent["data"]["project_setup_certificate"]
+    if value.get("project_setup_observation") != certificate.get(
+        "project_setup_observation"
+    ):
+        raise NativeContractError(
+            "Recorded setup counts differ from the setup certificate."
+        )
     copied(value)
 
 

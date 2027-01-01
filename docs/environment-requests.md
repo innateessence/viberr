@@ -16,9 +16,11 @@ claim.
 
 ## Setup and required checks
 
-Acquisition uses approved public URL prefixes and integrity evidence from the
-publisher. Offline setup reads verified raw files through `${INPUTS}`, installs
-into `${TOOLS}`, and uses disposable `${SOURCE}` and `${SCRATCH}` directories.
+Acquisition uses approved public URL prefixes, a temporary runner grant and
+integrity evidence from the publisher. Cache reuse requires the same current
+grant, publisher evidence and verified bytes. Offline setup reads verified
+raw files through `${INPUTS}`, installs into `${TOOLS}` and uses disposable
+`${SOURCE}` and `${SCRATCH}` directories.
 To discover more inputs, a setup step can write a declared scratch output as a
 canonical JSON batch of download references, or `[]` when complete. The
 runner uses the original policy, deadline and operation allowance for

@@ -8,6 +8,14 @@ from viberr_runner.native_contract import receipt_passed, validate_native_artifa
 from viberr_runner.project_validation import CHECK_ID, same_candidate
 
 REHEARSAL = Path(__file__).with_name("rehearsal")
+SETUP_OBSERVATION = {
+    "acquisition_operations": 0,
+    "setup_operations": 1,
+    "setup_commands": 0,
+    "verified_inputs": 0,
+    "reused_inputs": 0,
+    "downloaded_inputs": 0,
+}
 PACKAGE = "scratch/frame-package.zip"
 SUITE = "scratch/frame-results.xml"
 PROTOCOL_SUITE = "scratch/protocol-results.xml"
@@ -212,10 +220,16 @@ def verify_build(issue_number, source, frozen, builder_artifact, independent_art
             check["id"] == CHECK_ID and receipt_passed(receipt),
             "The qualified worker did not pass project verification.",
         )
+        observation = artifact.get("project_setup_observation")
+        require(
+            observation == SETUP_OBSERVATION,
+            f"{purpose} did not report the observed offline setup and zero acquired inputs.",
+        )
         phases[purpose] = {
             "run_id": artifact["run_id"],
             "worker_boot": binding["execution_identity"]["worker_boot"],
             "build_outputs": report["build_outputs"],
+            "project_setup_observation": observation,
             "operations": [
                 {
                     "id": CHECK_ID,

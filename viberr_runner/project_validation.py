@@ -309,6 +309,21 @@ def checked_session(session, profile, *, metadata_only):
             raise Rejected(
                 "The private project verification context differs from its frozen session."
             )
+        observation = setup.get("project_setup_observation")
+        if observation is not None:
+            setups = observation["setup_operations"]
+            acquisitions = observation["acquisition_operations"]
+            commands = len(document["request"]["setup"])
+            observed_commands = observation["setup_commands"]
+            if (
+                observation["verified_inputs"] != len(document["verified_inputs"])
+                or setups + acquisitions != len(document["prior_receipts"])
+                or setups - acquisitions != int(not document["request"]["downloads"])
+                or not commands + setups - 1 <= observed_commands <= commands * setups
+            ):
+                raise Rejected(
+                    "Project setup counts differ from the exact verification context."
+                )
     return entries
 
 
@@ -331,12 +346,19 @@ def verify_observation(observed, manifest, session, profile):
     return report
 
 
-def verification_failure(result, report):
+def verification_failure_kind(result, report):
     failure = result.get("project_verification_failure")
     if not report or not isinstance(failure, dict) or report["state"] != "failed":
         return None
     kind = failure.get("kind")
     if not isinstance(kind, str) or kind not in FAILURE_REASONS:
+        return None
+    return kind
+
+
+def verification_failure(result, report):
+    kind = verification_failure_kind(result, report)
+    if kind is None:
         return None
     return FAILURE_REASONS[kind], kind in VERIFICATION_HOLDS
 

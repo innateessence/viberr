@@ -1,3 +1,5 @@
+from collections import Counter
+from copy import deepcopy
 from functools import partial
 import os
 from pathlib import Path
@@ -46,6 +48,8 @@ class RehearsalClaimTests(TestCase):
                 journal_directory=Path(temporary) / "controller",
                 generation=0,
                 claims={},
+                claim_posts=Counter(),
+                delivery_finish_posts=Counter(),
                 faults=rehearsal_runner.Interruptions(),
                 usage=None,
                 stage=(None, None, ""),
@@ -75,6 +79,90 @@ class RehearsalClaimTests(TestCase):
             ):
                 self.assertEqual(rehearsal_runner.Rehearsal.cycle(rehearsal), "empty")
             disk_usage.assert_called_once_with(rehearsal.journal_directory)
+
+    def test_lost_delivery_finish_is_counted_and_cannot_be_reposted(self):
+        faults = rehearsal_runner.Interruptions()
+        finish_posts = Counter()
+        identity = "77cc902c-6a3a-4ac3-9d5f-25c8166400fa"
+        path = f"/api/v1/runner/runs/{identity}/finish/"
+        payload = {"outcome": "delivered"}
+
+        with patch.object(
+            rehearsal_runner.Client, "request", return_value={}
+        ) as request:
+            for exception in (rehearsal_runner.AmbiguousRequest, RuntimeError):
+                queue = rehearsal_runner.QueueClient(faults, Counter(), finish_posts)
+                with self.assertRaises(exception):
+                    queue.request("POST", path, payload)
+
+        request.assert_called_once_with("POST", path, payload)
+        self.assertEqual(finish_posts, {identity: 2})
+        self.assertEqual(faults.last, {"event": "finish", "operation": identity})
+
+
+class RehearsalReviewerTests(TestCase):
+    def test_every_reviewer_must_prove_the_actual_candidate_and_controlled_receipts(
+        self,
+    ):
+        run = {"id": "review-run", "number": 2, "factory_proof": {}}
+        candidate = {
+            "base_sha": "base",
+            "commit_sha": "candidate",
+            "tree_sha": "tree",
+            "source_sha256": "source",
+        }
+        authority = {"context_id": "context", "specification_id": "specification"}
+        run["factory_proof"]["build"] = authority
+        calls = []
+        for role in (
+            "reviewer-code",
+            "reviewer-security",
+            "reviewer-ui",
+            "reviewer-ux",
+        ):
+            operation = f"{role}-operation"
+            receipt = {
+                "operation_id": operation,
+                "run_id": run["id"],
+                "receipt_digest": f"{role}-receipt",
+                "source_digest": candidate["source_sha256"],
+                "export_digest": candidate["source_sha256"],
+            }
+            calls.append({**receipt, "issue": run["number"], "role": role})
+            run["factory_proof"][role] = {
+                **authority,
+                "run_id": run["id"],
+                "verdict": "pass",
+                "base_sha": candidate["base_sha"],
+                "head_sha": candidate["commit_sha"],
+                "tree_sha": candidate["tree_sha"],
+                "source_digest": candidate["source_sha256"],
+                "execution_operation_id": operation,
+                "receipts": [receipt],
+            }
+        rehearsal_runner.verify_reviewers(run, candidate, calls)
+
+        missing = deepcopy(run)
+        del missing["factory_proof"]["reviewer-ui"]
+        with self.assertRaisesRegex(RuntimeError, "reviewer-ui approval"):
+            rehearsal_runner.verify_reviewers(missing, candidate, calls)
+
+        for field in ("base_sha", "head_sha", "tree_sha", "source_digest"):
+            with self.subTest(binding=field):
+                changed = deepcopy(run)
+                changed["factory_proof"]["reviewer-ux"][field] = "different candidate"
+                with self.assertRaisesRegex(RuntimeError, "reviewer-ux approval"):
+                    rehearsal_runner.verify_reviewers(changed, candidate, calls)
+
+        for field in ("run_id", "operation_id", "receipt_digest", "export_digest"):
+            with self.subTest(receipt=field):
+                changed = deepcopy(run)
+                review = changed["factory_proof"]["reviewer-ux"]
+                review["receipts"][0][field] = "different evidence"
+                with self.assertRaisesRegex(
+                    RuntimeError, "controlled reviewer-ux receipt"
+                ):
+                    rehearsal_runner.verify_reviewers(changed, candidate, calls)
 
 
 class RehearsalWatchdogTests(TestCase):

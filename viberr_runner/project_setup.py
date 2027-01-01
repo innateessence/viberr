@@ -357,8 +357,39 @@ def junit_checks(request):
     ]
 
 
+def validate_project_setup_observation(value):
+    counts = {
+        "acquisition_operations",
+        "setup_operations",
+        "setup_commands",
+        "verified_inputs",
+    }
+    reuse = {"reused_inputs", "downloaded_inputs"}
+    if not isinstance(value, dict) or set(value) not in (counts, counts | reuse):
+        raise Rejected("Record only bounded project setup counts.")
+    if any(type(count) is not int or count < 0 for count in value.values()):
+        raise Rejected("Project setup observation counts must be nonnegative integers.")
+    acquisitions = value["acquisition_operations"]
+    setups = value["setup_operations"]
+    inputs = value["verified_inputs"]
+    if (
+        setups == 0
+        or setups not in (acquisitions, acquisitions + 1)
+        or setups + acquisitions > MAX_PRIOR_RECEIPTS
+        or not setups - 1 <= value["setup_commands"] <= setups * MAX_COMMANDS
+        or not acquisitions <= inputs <= MAX_DOWNLOADS
+        or bool(acquisitions) != bool(inputs)
+        or (
+            "reused_inputs" in value
+            and value["reused_inputs"] + value["downloaded_inputs"] != inputs
+        )
+    ):
+        raise Rejected("Project setup observation counts do not agree.")
+    return value
+
+
 def validate_project_setup_certificate(value):
-    if not isinstance(value, dict) or set(value) != {
+    if not isinstance(value, dict) or set(value) - {"project_setup_observation"} != {
         "manifest",
         "execution_identity",
         "receipt_digest",
@@ -403,6 +434,8 @@ def validate_project_setup_certificate(value):
         *binding.values(),
     ):
         sha256(checksum)
+    if "project_setup_observation" in value:
+        validate_project_setup_observation(value["project_setup_observation"])
     return value
 
 
@@ -659,6 +692,34 @@ def _output_evidence(observed, operation, profile, document, identity):
         identity,
         policy_digest=document["policy_digest"],
     )
+
+
+def _reused_project_inputs(result, inputs):
+    if "project_acquisition" not in result:
+        return None
+    metrics = result["project_acquisition"]
+    if not isinstance(metrics, dict) or set(metrics) != {
+        "reused_inputs",
+        "reused_bytes",
+        "transferred_bytes",
+    }:
+        raise Rejected("Project acquisition lacks its bounded reuse counts.")
+    reused, reused_bytes, transferred = (
+        metrics["reused_inputs"],
+        metrics["reused_bytes"],
+        metrics["transferred_bytes"],
+    )
+    sizes = sorted(row["size"] for row in inputs)
+    if (
+        any(type(count) is not int for count in metrics.values())
+        or not 0 <= reused <= len(sizes)
+        or not sum(sizes[:reused]) <= reused_bytes <= sum(sizes[len(sizes) - reused :])
+        or not sum(sizes) - reused_bytes <= transferred <= MAX_DOWNLOAD_BYTES
+    ):
+        raise Rejected(
+            "Project acquisition reuse counts differ from its verified inputs."
+        )
+    return reused
 
 
 def _classify_project_setup_failure(correction, *, request=None):
@@ -990,12 +1051,29 @@ def prepare_project_setup(
         "deadline": deadline,
         "profiles": {mode: profile.digest for mode, profile in profiles.items()},
     }
-    if entry.setdefault("binding", binding) != binding:
+    # Replaying a preparation must reproduce its original setup certificate.
+    previous = entry.get("binding", {})
+    record_observation = "binding" not in entry or (
+        isinstance(previous, dict) and "observation_version" in previous
+    )
+    if record_observation:
+        binding["observation_version"] = 1
+    if (
+        ("binding" not in entry and entry.get("operations"))
+        or entry.setdefault("binding", binding) != binding
+        or record_observation
+        and type(entry["binding"]["observation_version"]) is not int
+    ):
         raise ReconciliationRequired(
             "The original project setup authority or request changed."
         )
     operations = entry.setdefault("operations", [])
     known_downloads, inputs, receipts = [], [], []
+    acquisitions = 0
+    setup_commands = 0
+    reused_inputs = 0
+    # Legacy acquisition receipts can verify inputs without reporting reuse.
+    reuse_known = True
     batch = request["downloads"]
     for index in range(MAX_PRIOR_RECEIPTS):
         mode = "acquire" if batch else "setup"
@@ -1100,6 +1178,10 @@ def prepare_project_setup(
             evidence = _output_evidence(
                 observed, operation, profile, document, identity
             )
+            if mode == "setup" and "project_acquisition" in result:
+                raise Rejected(
+                    "Offline setup cannot record project acquisition counts."
+                )
         except Rejected as exc:
             raise ReconciliationRequired(str(exc)) from None
         if not conclusive_preparation_exit(result, operation, result.get("exit_code")):
@@ -1107,8 +1189,19 @@ def prepare_project_setup(
                 "Project setup did not finish conclusively.", "waiting"
             )
         receipts.append(reference)
+        if mode == "setup":
+            setup_commands += len(evidence["launches"])
         next_downloads = evidence["next_downloads"]
         if mode == "acquire" and result["exit_code"] == 0:
+            try:
+                reused = _reused_project_inputs(result, evidence["inputs"])
+            except Rejected as exc:
+                raise ReconciliationRequired(str(exc)) from None
+            acquisitions += 1
+            if reused is None:
+                reuse_known = False
+            else:
+                reused_inputs += reused
             inputs.extend(evidence["inputs"])
             batch = []
         elif next_downloads:
@@ -1128,6 +1221,21 @@ def prepare_project_setup(
                 "binding": result["project_setup_binding"],
                 "handoff_digest": _digest(evidence["handoff"]),
             }
+            if record_observation:
+                observation = {
+                    "acquisition_operations": acquisitions,
+                    "setup_operations": len(receipts) - acquisitions,
+                    "setup_commands": setup_commands,
+                    "verified_inputs": len(inputs),
+                }
+                if reuse_known:
+                    observation.update(
+                        reused_inputs=reused_inputs,
+                        downloaded_inputs=len(inputs) - reused_inputs,
+                    )
+                certificate["project_setup_observation"] = (
+                    validate_project_setup_observation(observation)
+                )
             certificate["certificate_digest"] = _digest(certificate)
             return {
                 "request": request,

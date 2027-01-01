@@ -10,6 +10,7 @@
       {% if decision.reason|length > 125 and decision.reason != decision.assessment.reason and decision.reason != decision.assessment.question %}<p>{{ decision.reason }}</p>{% endif %}
       {% if decision.blockers %}
       <p class="readiness-detail-label">Blocking prerequisites</p>
+      {% if decision.verified_merge %}<p>A human must merge the prerequisite pull request. Viberr waits for verification in Git.</p>{% endif %}
       <ul class="readiness-blockers">
         {% for blocker in decision.blockers %}
         <li>{% if blocker.url %}<a href="{{ blocker.url }}" target="_blank" rel="noopener noreferrer" aria-label="Issue #{{ blocker.number }} · blocking prerequisite">Issue #{{ blocker.number }}</a>{% else %}Issue #{{ blocker.number }}{% endif %}</li>

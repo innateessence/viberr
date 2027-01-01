@@ -1,13 +1,55 @@
 <section class="panel plan-section" aria-labelledby="automatic-checks">
-  <h2 id="automatic-checks">Automatic checks</h2>
+  <h2 id="automatic-checks" tabindex="-1">Automatic checks</h2>
   {% if run.automatic_outcome %}
   <p><span class="status-pill status-blocked">{{ run.automatic_outcome }}</span></p>
-  {% if run.error_summary %}<p role="status">{{ run.error_summary }}</p>{% endif %}
+  {% if run.error_summary %}<p role="status">{{ run.error_summary }}</p>{% elif run.wait_reason and not automatic_check_summary.unavailable %}<p role="status">{{ run.wait_reason }}</p>{% endif %}
+  {% endif %}
+  {% if product_questions %}
+  <h3>Intake questions</h3>
+  <ul>{% for question in product_questions %}<li>{{ question }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if automatic_check_summary.intake %}
+  <div class="automatic-phase">
+    {% if automatic_check_summary.intake.inherited %}
+    <h3>Inherited intake checks</h3>
+    <p>This attempt uses the {{ automatic_check_summary.intake.check_count }} required checks frozen by the original intake.</p>
+    {% else %}
+    <h3>Intake setup</h3>
+    <p>Offline setup completed. {{ automatic_check_summary.intake.check_count }} required checks frozen.</p>
+    {% include "runner_control/_automatic_setup_observation.html" with observation=automatic_check_summary.intake.observation only %}
+    {% endif %}
+  </div>
+  {% elif automatic_check_summary.intake_unavailable %}
+  <p>Saved intake setup evidence is unavailable.</p>
   {% endif %}
   {% if automatic_check_summary.unavailable %}
   <p role="status">{{ automatic_check_summary.reason|default:"Saved check evidence is unavailable." }}</p>
   {% elif automatic_check_summary.superseded %}
   <p>Waiting for checks on the current candidate.</p>
+  {% elif automatic_check_summary.passes %}
+  <p>Candidate commit <code>{{ automatic_check_summary.candidate }}</code></p>
+  {% for pass in automatic_check_summary.passes %}
+  <div class="automatic-phase">
+    <h3>{{ pass.purpose_label }}</h3>
+    <p><span class="status-pill {% if pass.state == 'passed' %}status-succeeded{% elif pass.state == 'waiting' %}status-blocked{% else %}status-failed{% endif %}">{{ pass.state|capfirst }}</span></p>
+    {% include "runner_control/_automatic_setup_observation.html" with observation=pass.observation only %}
+    {% if pass.reason and pass.reason != run.error_summary %}<p role="status">{{ pass.reason }}</p>{% endif %}
+    {% if pass.checks %}
+    <h4>Observed checks</h4>
+    <ol class="automatic-results">
+      {% for check in pass.checks %}
+      <li>
+        <strong>{{ check.label }}</strong> <span class="status-pill{% if check.exit_code != 0 %} status-failed{% endif %}">Exit {{ check.exit_code }}</span>
+        {% if not check.counts and not check.cases %}<span class="cell-note">Observed outputs {{ check.output_count }}</span>{% endif %}
+        {% if check.counts or check.controls %}<span class="cell-note">{% for label, count in check.counts %}{% if not forloop.first %} · {% endif %}{{ label }} {{ count }}{% endfor %}{% if check.controls %}{% if check.counts %} · {% endif %}Negative controls {{ check.controls }}{% endif %}</span>{% endif %}
+        {% if check.cases %}<span class="cell-note">Behavioral cases {{ check.cases|length }} · Exit codes {{ check.cases|join:", " }}</span>{% endif %}
+      </li>
+      {% endfor %}
+    </ol>
+    {% else %}<p>No worker check results were recorded.</p>{% endif %}
+  </div>
+  {% endfor %}
+  {% if automatic_check_summary.independent_required %}<p>Independent verification is still required for this candidate.</p>{% endif %}
   {% elif automatic_check_summary.state %}
   {% if automatic_check_summary.purpose_label %}<h3>{{ automatic_check_summary.purpose_label }}</h3>{% endif %}
   {% if not run.automatic_outcome or automatic_check_summary.state != 'waiting' %}
@@ -45,5 +87,15 @@
   <h3>Planned verification commands</h3>
   <p>No command results were recorded.</p>
   <ul>{% for check in automatic_check_summary.planned.checks %}<li><code>{{ check.command }}</code>{% if check.cwd != '.' %}<span class="cell-note">Working directory <code>{{ check.cwd }}</code></span>{% endif %}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if automatic_next_action %}
+  <div class="automatic-phase">
+    <h3>Next action</h3>
+    <p>{{ automatic_next_action }}{% if automatic_retry and run.native_outcome == 'environment_blocked' %} Once it is resolved, use Retry after changes.{% endif %}</p>
+    {% if automatic_recovery_note %}<p class="field-hint">{{ automatic_recovery_note }}</p>{% endif %}
+    {% if automatic_retry and not run.item.deleted_at %}
+    <form method="post" class="operator-action" action="{% url 'runner_operator_retry' run.pk %}{% if back_query %}?{{ back_query }}{% endif %}">{% csrf_token %}<button class="button-filter" type="submit">Retry after changes</button></form>
+    {% endif %}
+  </div>
   {% endif %}
 </section>

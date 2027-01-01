@@ -2,15 +2,15 @@
 
 Viberr dispatches only into a registered, authenticated, qualified
 `compact-worker-v1` runtime. The app controls frozen configuration, ownership and
-grants; the trusted runner controls native dispatch and publication; the worker
+grants. The trusted runner controls native dispatch and publication. The worker
 enforces the task boundary. Host execution and runtime Docker-daemon control are
 unsupported.
 
-Trusted project configuration selects an installed validation recipe, native provider,
-account/model, registered profiles, permitted network hosts, time/token/repair
-budgets, resource limits and delivery behavior. Task content cannot change these
-permissions. Unknown capabilities/versions, arbitrary host paths, wildcard/private
-network escapes and invalid limits are rejected.
+Trusted project configuration selects checks, native provider, account and model,
+registered profiles, authorized network destinations, time and repair budgets,
+resource limits and delivery behavior. Task content cannot change these
+permissions. The runner rejects unknown capabilities or versions, arbitrary host
+paths, wildcard or private network access and invalid limits.
 
 Routine setup, context retrieval, editing and validation need no per-command or
 plan approval inside that policy. Immutable specifications and role JSON describe
@@ -72,25 +72,27 @@ Dependency artifacts are run-bound, and protected tool changes cannot replace
 the checks that evaluate them. Publication requires the complete current factory
 chain, original terminal receipts and exact source/export verification.
 
-Choose **Checks** in Projects. **Automatic** opts fixes into a build plan based on
-the pinned base. The worker can fetch tools and dependencies only from its
-approved package sources during setup. Changed or newly discovered dependency
-inputs require an exact lock resolution and verified artifact pins. The npm v3
-adapter supports exact direct registry packages. The worker
-runs verification offline against the exact candidate and requires evidence for
-the frozen checks. Open the attempt in **History** for check results and setup
-blockers, including unavailable pins and unsupported dependency inputs. Ambiguous
-requirements need operator input. Project analysis requires **Python 3.12 unittest**.
+Choose **Automatic** under **Checks** for issue fixes. Intake chooses tools,
+setup and required checks from the pinned project and issue. Only the trusted
+downloader receives an acquisition grant, limited to approved public origins
+and paths. Each input requires verified publisher evidence and current
+authorization, including a cached download. Setup and checks run offline,
+separate from the private model session and its credentials. See
+[environment preparation](environment-preparation.md).
 
-**Viberr** runs the eight checks for this repository,
-including the disposable PostgreSQL checks. **Python 3.12 unittest** runs the
-project's `tests/test*.py` suite with the repository root and `src/` on the import
-path. It requires a suite that runs on the Python standard library. Tests that
-fail, cannot be imported, are absent, or are all skipped block publication.
-The worker runs this recipe offline without credentials, a database, or dependency
-installation. A project without a supported recipe can still be monitored.
+The runner freezes required checks and verifier inputs before edits. The
+worker binds each pass to the exact candidate and records fresh, independently
+verifiable results. Exit codes or agent assertions alone cannot establish
+success. Work waits when required evidence, permission, platform support or
+resources are missing. Read the reason in Queue and open the attempt in History
+for observed results and the next action.
 
-Use PR delivery. Every PR requires a human merge, and automatic deployment remains
-disabled. Configuration changes do not qualify a worker, provider or account.
+Explicit fixed check selections retain their existing policy and history.
+If the installed worker cannot honor a saved selection, the work stays held.
+Project analysis has a separate eligibility rule and a narrowly scoped
+verification path. See [private project analysis](runner-settings.md#private-project-analysis).
+
+Every PR requires a human merge. Publication and deployment require their own
+authority. Configuration changes do not qualify a worker, provider or account.
 See [architecture](architecture.md), [factory routing](factory-routing.md),
 [native conformance](native-factory-conformance.md), and [release acceptance](plan.md#release-acceptance).

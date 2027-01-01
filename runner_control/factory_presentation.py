@@ -10,6 +10,7 @@ from django.utils.dateparse import parse_datetime
 from viberr_runner.factory_contract import FactoryContractError, validate_artifact
 from viberr_runner.native_contract import digest
 
+from .automatic_presentation import automatic_diagnostic, project_registrations
 from .factory_delivery import checked_factory_workspace
 from .factory_models import FactoryArtifact
 from .models import ContextSnapshot, PlanVersion, RunEvidence
@@ -141,12 +142,14 @@ def prepare_factory_runs(runs):
     publication = defaultdict(dict)
     evidence = defaultdict(list)
     latest_automatic = defaultdict(dict)
+    workspace_ids = {}
     for entry in selected_observations:
         payload = entry.payload if isinstance(entry.payload, dict) else {}
         if entry.kind in {"publication_observation", "verified_delivery"}:
             publication[entry.run_id][entry.kind] = payload
         if entry.kind in {"native_workspace"}:
             publication[entry.run_id]["candidate"] = payload
+            workspace_ids[entry.run_id] = str(entry.operation_id)
         if entry.kind in {"native_workspace", "native_validation"}:
             latest_automatic[entry.run_id][entry.kind] = payload
             evidence[entry.run_id].append(
@@ -156,6 +159,10 @@ def prepare_factory_runs(runs):
                     "payload": payload,
                 }
             )
+    registrations = project_registrations(
+        RunEvidence.objects.filter(run_id__in=identities),
+        (results.get("native_validation") for results in latest_automatic.values()),
+    )
     contexts = {
         str(entry.pk): entry
         for entry in ContextSnapshot.objects.filter(
@@ -171,8 +178,11 @@ def prepare_factory_runs(runs):
     for run in runs:
         run._factory_documents = grouped[run.pk]
         run._automatic_evidence = latest_automatic[run.pk]
+        run._automatic_workspace_id = workspace_ids.get(run.pk, "")
+        run._automatic_registrations = registrations
         run._publication_observation = publication[run.pk]
         context = contexts.get(run.context_reference)
+        run._automatic_intake_context = context
         plan = plans.get(run.plan_reference)
         run._factory_authority = authority_data(
             run, context, plan, publication[run.pk], evidence[run.pk]
@@ -259,9 +269,19 @@ def present_artifact(data, current_binding=None, *, specification_id="", intake_
     except FactoryContractError:
         return result
     payload = document["payload"]
+    if data["role"] == "intake":
+        payload["rationale"] = automatic_diagnostic(payload["rationale"])
+        payload["questions"] = [
+            automatic_diagnostic(question) for question in payload["questions"]
+        ]
     execution = document.get("execution", {})
     findings = payload.get("findings", []) if data["role"] in REVIEWERS else []
-    encoded = json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False)
+    encoded = json.dumps(
+        {key: value for key, value in payload.items() if key != "project_setup"},
+        sort_keys=True,
+        indent=2,
+        ensure_ascii=False,
+    )
     criteria = []
     items = payload.get("criteria", [])
     for index, criterion in enumerate(items if isinstance(items, list) else []):

@@ -1,7 +1,7 @@
 <section class="panel plan-section" aria-labelledby="role-evidence-heading">
   <h2 id="role-evidence-heading">{% if run.factory.intake_only %}Issue intake evidence{% else %}Factory rounds and evidence{% endif %}</h2>
   {% include "runner_control/_factory_summary.html" %}
-  {% if run.native_outcome == 'needs_info' or run.native_outcome == 'rejected' %}
+  {% if run.native_outcome == 'needs_info' and not run.automatic_checks or run.native_outcome == 'rejected' %}
     {% with intake=run.factory.intake_report %}
       {% if intake.rationale %}
         <h3>Intake decision</h3>

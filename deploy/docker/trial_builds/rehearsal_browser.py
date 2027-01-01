@@ -3,6 +3,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from socket import gethostbyname
 import sys
 from time import monotonic, sleep
@@ -53,11 +54,15 @@ def open_page(page, path, heading):
     expect(title).to_be_visible()
 
 
-def capture(page, name, viewport, *, full_page=True):
+def capture(page, name, viewport, *, element=None, full_page=True):
+    if not page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"):
+        raise RuntimeError("The rehearsal page overflows its viewport.")
     filename = f"{name}.png"
-    content = page.screenshot(
-        path=str(ARTIFACTS / filename), full_page=full_page, timeout=12000
-    )
+    options = {"path": str(ARTIFACTS / filename), "timeout": 12000}
+    if element is None:
+        content = page.screenshot(full_page=full_page, **options)
+    else:
+        content = element.screenshot(**options)
     return {
         "path": filename,
         "url": page.url,
@@ -76,12 +81,21 @@ def queue_captures(page, name, viewport, proof):
     expect(row.locator(".readiness-reason")).to_have_text(
         "Waiting for verified merge of #1."
     )
-    row.locator(".readiness-details > summary").click()
+    summary = row.locator(".readiness-details > summary")
+    summary.focus()
+    expect(summary).to_be_focused()
+    page.keyboard.press("Enter")
     details = row.locator(".readiness-detail-body")
     expect(details).to_contain_text("Prerequisites #1.")
-    expect(
-        details.get_by_role("link", name="Issue #1 · blocking prerequisite", exact=True)
-    ).to_have_attribute("href", "https://github.com/example/project/issues/1")
+    expect(details).to_contain_text("A human must merge the prerequisite pull request.")
+    blocker = details.get_by_role(
+        "link", name="Issue #1 · blocking prerequisite", exact=True
+    )
+    page.keyboard.press("Tab")
+    expect(blocker).to_be_focused()
+    expect(blocker).to_have_attribute(
+        "href", "https://github.com/example/project/issues/1"
+    )
     expect(details.get_by_role("button", name="Ignore", exact=True)).to_be_visible()
     expect(details.get_by_role("button")).to_have_count(1)
     style = page.request.get(f"{BASE}/static/work_queue/queue.css", timeout=5000)
@@ -108,6 +122,19 @@ def delivered_runs(proof):
     }
 
 
+def open_automatic_checks(page):
+    link = page.get_by_role("link", name="Automatic checks", exact=True)
+    link.focus()
+    expect(link).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page).to_have_url(re.compile(r"#automatic-checks$"))
+    evidence = page.get_by_role("region", name="Automatic checks", exact=True)
+    expect(
+        evidence.get_by_role("heading", name="Automatic checks", exact=True)
+    ).to_be_in_viewport()
+    return evidence
+
+
 def history_captures(page, name, viewport, proof):
     open_page(page, "/runner/runs/", "History")
     history = page.get_by_role("region", name="Run history table", exact=True)
@@ -121,6 +148,14 @@ def history_captures(page, name, viewport, proof):
     expect(merge).to_be_visible()
     merge.scroll_into_view_if_needed()
     captures.append(capture(page, f"history-merge-{name}", viewport, full_page=False))
+    inherited = (
+        open_automatic_checks(page)
+        .get_by_role("heading", name="Inherited intake checks", exact=True)
+        .locator("..")
+    )
+    expect(inherited).to_contain_text("required checks frozen by the original intake.")
+    expect(inherited.get_by_text("Observed setup", exact=True)).to_have_count(0)
+    expect(inherited.get_by_text("Reused downloads", exact=True)).to_have_count(0)
     open_page(page, f"/runner/runs/{runs[2]}/", "Implement the shared frame protocol")
     execution = page.locator("section:has(> #execution)")
     expect(execution.get_by_text("Validation passed", exact=False)).to_be_visible()
@@ -128,6 +163,35 @@ def history_captures(page, name, viewport, proof):
     execution.scroll_into_view_if_needed()
     captures.append(
         capture(page, f"history-protocol-{name}", viewport, full_page=False)
+    )
+    evidence = open_automatic_checks(page)
+    dependent_run = next(entry for entry in proof["runs"] if entry["id"] == runs[2])
+    candidate = dependent_run["factory_proof"]["build"]["head_sha"]
+    expect(evidence.get_by_text(candidate, exact=True)).to_be_visible()
+    expect(
+        evidence.get_by_role("heading", name="Intake setup", exact=True)
+    ).to_be_visible()
+    for label in ("Builder checks", "Independent verification"):
+        section = evidence.get_by_role("heading", name=label, exact=True).locator("..")
+        expect(section.get_by_text("Passed", exact=True)).to_be_visible()
+        expect(section.get_by_text("Observed setup", exact=True)).to_be_visible()
+        expect(
+            section.get_by_text("Reused downloads", exact=True)
+            .locator("..")
+            .locator("dd")
+        ).to_have_text("0")
+        expect(section.get_by_text("Tests 2", exact=False)).to_have_count(2)
+        expect(section.get_by_text("Observed outputs 1", exact=True)).to_have_count(1)
+        expect(section.get_by_text("Tests 0", exact=False)).to_have_count(0)
+    for token in (
+        "trial-rehearsal-writer",
+        "trial-rehearsal-runner",
+        "trial-rehearsal-operator",
+    ):
+        if token in page.content():
+            raise RuntimeError("The rehearsal exposed a credential fragment.")
+    captures.append(
+        capture(page, f"history-project-setup-{name}", viewport, element=evidence)
     )
     return captures
 

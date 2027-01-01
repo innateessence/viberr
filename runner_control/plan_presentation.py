@@ -31,7 +31,6 @@ from projects.models import Project
 from projects.validators import normalize_repository_url
 from viberr_executor.automatic_evidence import parse_report
 from viberr_executor.contracts import Rejected
-from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
 from viberr_runner.automatic import ENVIRONMENT_BLOCKED, MAX_INPUTS, MAX_PROPOSAL
 from viberr_runner.analysis_contract import (
     MAX_ANALYSIS_BLOB,
@@ -55,9 +54,18 @@ from viberr_runner.reference_docs import frozen_instruction_texts
 from viberr_runner.review_contract import git_sha
 from viberr_runner.token_budgets import subscription_limits, valid_policy
 from work_queue.models import QueueItem
-from work_queue.services import claimable_items
+from work_queue.services import automatic_attempt, claimable_items
 
-from .archived_validation import validate_saved_validation
+from .automatic_presentation import (
+    AUTOMATIC_METRICS,
+    AUTOMATIC_PRODUCT_OUTCOME_LABEL,
+    automatic_diagnostic,
+    project_evidence_status,
+    project_pass_details,
+    project_registrations,
+    project_setup_observation,
+)
+from .automatic_recovery import project_setup_claim
 from .configuration import (
     configuration_for_settings,
     shared_configuration,
@@ -93,13 +101,6 @@ AUTOMATIC_OUTCOME_LABELS = {
     ENVIRONMENT_BLOCKED: "Waiting for environment",
     "needs_input": "Needs input",
 }
-AUTOMATIC_METRICS = (
-    ("tests", "Tests"),
-    ("skipped", "Skipped"),
-    ("failures", "Failures"),
-    ("errors", "Errors"),
-    ("issues", "Issues"),
-)
 MIXED_RUNNER_WAITS = "Enabled runners report different waits."
 NO_ENABLED_RUNNER = "Native work is waiting for an enabled runner."
 CLAIM_TOKEN_TEXT = re.compile(
@@ -1292,16 +1293,18 @@ def present_run(run, *, redaction=None):
     )
     safe.triage_run = is_triage_run(run)
     safe.stage_label = run_stage_label(run)
-    policy = run.configuration_snapshot.get("execution_policy")
-    safe.automatic_checks = (
-        not safe.triage_run
-        and isinstance(policy, dict)
-        and policy.get("validation_profile") == AUTOMATIC_PROFILE_ID
+    safe.automatic_checks = not safe.triage_run and automatic_attempt(
+        run.configuration_snapshot
     )
-    safe.automatic_outcome = (
+    safe.automatic_blocker = (
         AUTOMATIC_OUTCOME_LABELS.get(run.native_outcome, "")
         if safe.automatic_checks
         else ""
+    )
+    safe.automatic_outcome = (
+        AUTOMATIC_PRODUCT_OUTCOME_LABEL
+        if safe.automatic_checks and run.native_outcome == "needs_info"
+        else safe.automatic_blocker
     )
     title = "Empty queue"
     if run.item_id:
@@ -1334,6 +1337,10 @@ def present_run(run, *, redaction=None):
         getattr(run, "_factory_authority", {}),
         execution_diagnostics(safe),
     ]
+    if safe.automatic_outcome:
+        for field in ("wait_reason", "error_summary"):
+            index = fields.index(field) + 1
+            payload[index] = automatic_diagnostic(payload[index])
     data, error = redaction.present(payload, run=run)
     safe.presentation_error = error
     safe.execution_diagnostics = data[-1] if data is not None else {}
@@ -1342,7 +1349,33 @@ def present_run(run, *, redaction=None):
         setattr(safe, field, data[index] if data is not None else empty)
     if data is not None and safe.automatic_checks:
         validation, workspace = automatic_evidence(run)
-        if independently_verified_candidate(run, validation, workspace):
+        versioned_automatic = project_setup_claim(run.configuration_snapshot)
+        if (
+            versioned_automatic
+            and safe.native_status.get("validation_status") == "passed"
+        ):
+            safe.native_status["validation_status"] = "not_started"
+        if isinstance(validation, dict) and "project_setup" in validation:
+            safe._project_check_status = project_evidence_status(
+                run,
+                validation,
+                workspace,
+                getattr(run, "_automatic_workspace_id", ""),
+                getattr(run, "_automatic_registrations", {}),
+            )
+            if safe._project_check_status == "current":
+                if (
+                    validation["purpose"] == "independent"
+                    or validation["state"] != "passed"
+                ):
+                    safe.native_status["validation_status"] = validation["state"]
+                elif safe.native_status.get("validation_status") == "passed":
+                    safe.native_status["validation_status"] = "not_started"
+            elif safe.native_status.get("validation_status") == "passed":
+                safe.native_status["validation_status"] = "not_started"
+        elif not versioned_automatic and independently_verified_candidate(
+            run, validation, workspace
+        ):
             safe.native_status["validation_status"] = "passed"
         elif current_missing_automatic_inputs(run, workspace):
             safe.native_status["validation_status"] = "failed"
@@ -1397,9 +1430,10 @@ def present_run(run, *, redaction=None):
 
 @sensitive_variables()
 def automatic_intake_plan(run, *, redaction):
-    for entry in visible_factory_documents(
+    documents = visible_factory_documents(
         run, getattr(run, "_factory_documents", ()), redaction=redaction
-    ):
+    )
+    for entry in reversed(documents):
         document = entry["document"]
         if (
             entry["role"] != "intake"
@@ -1408,6 +1442,34 @@ def automatic_intake_plan(run, *, redaction):
         ):
             continue
         intake = document["payload"]
+        if intake["verdict"] == "accept" and "project_setup" in intake:
+            baseline = intake["project_setup"]
+            context = getattr(run, "_automatic_intake_context", None)
+            if (
+                context is None
+                or context.run_id != run.pk
+                or context.digest != document["context_digest"]
+            ):
+                return {"intake_unavailable": True}
+            setup = baseline["setup"]
+            inherited = (
+                setup["manifest"]["run_id"] != str(run.pk)
+                or "project_setup_baseline" in run.configuration_snapshot
+                or "factory_generation" in context.document
+            )
+            return {
+                "intake": {
+                    "check_count": baseline["check_count"],
+                    "inherited": inherited,
+                    "observation": (
+                        {}
+                        if inherited
+                        else project_setup_observation(
+                            setup.get("project_setup_observation")
+                        )
+                    ),
+                }
+            }
         proposal = intake.get("automatic_checks")
         if intake["verdict"] != "accept" or proposal is None:
             return {}
@@ -1425,8 +1487,10 @@ def automatic_intake_plan(run, *, redaction):
             return {}
         tools, checks = safe
         return {
-            "tools": tools,
-            "checks": [{"cwd": cwd, "command": join(argv)} for cwd, argv in checks],
+            "planned": {
+                "tools": tools,
+                "checks": [{"cwd": cwd, "command": join(argv)} for cwd, argv in checks],
+            }
         }
     return {}
 
@@ -1466,7 +1530,7 @@ def superseded_automatic_evidence(run, validation, workspace):
 
 
 def independently_verified_candidate(run, validation, workspace):
-    current = (
+    return (
         validation
         and workspace
         and validation.get("purpose") == "independent"
@@ -1475,12 +1539,6 @@ def independently_verified_candidate(run, validation, workspace):
         and validation["tree_sha"] == workspace.get("workspace", {}).get("tree_sha")
         and not superseded_automatic_evidence(run, validation, workspace)
     )
-    if current and "project_setup" in validation:
-        try:
-            validate_saved_validation(run, validation, allow_expired_context=True)
-        except NativeContractError:
-            return False
-    return current
 
 
 def current_missing_automatic_inputs(run, workspace):
@@ -1507,45 +1565,100 @@ def current_missing_automatic_inputs(run, workspace):
 
 
 @sensitive_variables()
+def project_check_summary(run, payload, workspace, *, status, redaction):
+    if status != "current":
+        return {status: True}
+    earlier = None
+    if payload["purpose"] == "independent":
+        earlier = (
+            run.evidence.filter(
+                kind="native_validation",
+                payload__purpose="builder",
+                payload__source_digest=payload["source_digest"],
+                payload__tree_sha=payload["tree_sha"],
+                payload__project_setup__commit_sha=payload["project_setup"][
+                    "commit_sha"
+                ],
+            )
+            .values_list("payload", flat=True)
+            .last()
+        )
+    current = []
+    if (
+        earlier
+        and project_evidence_status(
+            run,
+            earlier,
+            workspace,
+            run._automatic_workspace_id,
+            project_registrations(run.evidence, [earlier]),
+        )
+        == "current"
+    ):
+        current.append(earlier)
+    current.append(payload)
+    safe, error = redaction.present(
+        [
+            payload["project_setup"]["commit_sha"],
+            *[
+                automatic_diagnostic(
+                    validation.get("automatic_blocker")
+                    or validation.get("project_diagnostic", "")
+                )
+                for validation in current
+            ],
+        ],
+        run=run,
+    )
+    if safe is None:
+        return {"unavailable": True, "reason": error}
+    candidate, *reasons = safe
+    return {
+        "candidate": candidate,
+        "passes": [
+            project_pass_details(validation, reason=reason)
+            for validation, reason in zip(current, reasons, strict=True)
+        ],
+        "independent_required": payload["purpose"] == "builder"
+        and payload["state"] == "passed",
+    }
+
+
+@sensitive_variables()
 def automatic_check_summary(run, safe_run, *, redaction):
     if not safe_run.automatic_checks:
         return {}
+    if safe_run.presentation_error:
+        return {"unavailable": True, "reason": safe_run.presentation_error}
     payload, latest_workspace = automatic_evidence(run)
+    intake = automatic_intake_plan(run, redaction=redaction)
     if isinstance(payload, dict) and "project_setup" in payload:
-        if latest_workspace and superseded_automatic_evidence(
-            run, payload, latest_workspace
-        ):
-            return {"superseded": True}
-        try:
-            validate_saved_validation(run, payload, allow_expired_context=True)
-        except (KeyError, TypeError, ValueError):
-            return {"unavailable": True}
-        reason, error = redaction.present(payload.get("automatic_blocker", ""), run=run)
-        builder = payload["purpose"] == "builder"
         return {
-            "state": payload["state"],
-            "purpose_label": (
-                "Builder checks" if builder else "Independent verification"
+            **intake,
+            **project_check_summary(
+                run,
+                payload,
+                latest_workspace,
+                status=getattr(safe_run, "_project_check_status", "unavailable"),
+                redaction=redaction,
             ),
-            "independent_required": builder and payload["state"] == "passed",
-            "reason": reason or error,
         }
     missing = current_missing_automatic_inputs(run, latest_workspace)
     if missing and not independently_verified_candidate(run, payload, latest_workspace):
         paths, error = redaction.present(missing, run=run)
         return {
+            **intake,
             "state": "failed",
             "purpose_label": "Verification pre-check",
             "reason": error or "The candidate is missing required verification inputs.",
             "missing_inputs": paths,
-            "planned": automatic_intake_plan(run, redaction=redaction),
         }
     report, blocker = (None, None)
     if isinstance(payload, dict):
         report = payload.get("automatic_checks")
         blocker = payload.get("automatic_blocker")
     if report is None and blocker is None:
-        return {"planned": automatic_intake_plan(run, redaction=redaction)}
+        return intake
     source_digest = payload.get("source_digest")
     automatic = payload.get("automatic")
     purpose = payload.get("purpose")
@@ -1567,10 +1680,10 @@ def automatic_check_summary(run, safe_run, *, redaction):
         ):
             reason, error = redaction.present(blocker, run=run)
             return {
+                **intake,
                 "state": state,
                 "purpose_label": label,
                 "reason": reason or error,
-                "planned": automatic_intake_plan(run, redaction=redaction),
             }
         return {"unavailable": True}
     if not isinstance(automatic, dict):
@@ -1608,12 +1721,67 @@ def present_evidence(entry, *, redaction):
     payload = entry.payload
     dedicated_details = {
         "native_termination": {"project_setup_blocker"},
-        "native_validation": {"automatic_checks", "automatic_blocker"},
+        "native_validation": {
+            "automatic_checks",
+            "automatic_blocker",
+            "project_diagnostic",
+        },
         "native_workspace": {"missing_automatic_inputs"},
     }.get(entry.kind)
     if dedicated_details and isinstance(payload, dict):
         payload = {
             key: value for key, value in payload.items() if key not in dedicated_details
+        }
+    if (
+        entry.kind == "native_validation"
+        and isinstance(payload, dict)
+        and "project_setup" in payload
+    ):
+        payload = {
+            key: value
+            for key, value in payload.items()
+            if key
+            not in {
+                "project_setup",
+                "project_verification",
+                "project_setup_observation",
+            }
+        }
+        if isinstance(payload.get("checks"), list):
+            checks = []
+            for check in payload["checks"]:
+                if isinstance(check, dict) and isinstance(check.get("receipt"), dict):
+                    receipt = {
+                        key: value
+                        for key, value in check["receipt"].items()
+                        if key != "project_failure_kind"
+                    }
+                    check = {**check, "receipt": receipt}
+                checks.append(check)
+            payload["checks"] = checks
+    if (
+        entry.kind == "native_intent"
+        and isinstance(payload, dict)
+        and isinstance(payload.get("data"), dict)
+    ):
+        data = payload["data"]
+        factory = data.get("factory")
+        if isinstance(factory, dict) and "setup_correction" in factory:
+            data = {
+                **data,
+                "factory": {
+                    key: value
+                    for key, value in factory.items()
+                    if key != "setup_correction"
+                },
+            }
+        payload = {
+            **payload,
+            "data": {
+                key: value
+                for key, value in data.items()
+                if key not in {"project_setup_certificate", "project_setup"}
+            },
         }
     data, error = redaction.present([entry.kind, payload], run=entry.run)
     safe.kind = data[0] if data is not None else "Content unavailable"

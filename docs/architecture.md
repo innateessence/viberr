@@ -86,61 +86,32 @@ the exact commit. The original source remains read-only. The worker verifies
 the original files and their executable bits in the copy after the check, so
 relative build outputs and subprocess caches stay outside the source export.
 
-Supplied build plans use two image-owned profiles in the same worker slot.
-Setup reads the source locks and downloads only pinned files from approved
-origins through runner mediation. The downloader has no repository commands.
-The worker rechecks regular file types, sizes and digests before publishing a
-bounded private cache generation. Validation requires the successful setup
-receipt for the same run, source and plan on the current worker boot. It stages
-verified cache bytes afresh and builds offline in the disposable candidate
-copy. See [Supplied build plans](docker-operations.md#supplied-build-plans).
+With **Automatic** checks, read-only intake inspects the pinned source, CI,
+tests and issue to choose setup commands, inputs and checks. A plan-only base
+can prove the setup is usable and record the files and tests its first candidate
+must add. Viberr freezes the required checks and verifier inputs before edits.
+Each project uses the same worker with the commands and paths that intake
+selects. See [environment preparation](environment-preparation.md).
 
-Projects can select **Automatic** validation. Read-only intake inspects the
-pinned source and proposes project checks, exact tool releases, input paths,
-and expected command evidence. A documented first build can identify required
-files that the candidate will add. The runner prepares requested tools in a
-credential-free worker slot before accepting intake. The image-owned resolver
-selects approved publisher paths, verifies package bytes and checks that the
-required JUnit launchers exist. The runner binds the receipt to the pinned
-source and worker boot, hashes input files and freezes the exact package pins
-and checks before opening the implementation branch. Task scope and acceptance
-criteria stay in separate intake fields. The baseline remains fixed through
-candidate repairs.
-The runner can reuse a verified baseline for another task in the same project,
-repository, and branch when the path inventory, declared input hashes, and worker policy
-match. Baselines with anticipated inputs stay scoped to their original run.
+A trusted downloader uses a short-lived runner grant for bounded reads from
+approved public HTTPS origins and paths. It checks publisher provenance and
+integrity for each input. Setup helpers, installers and check processes operate
+offline with read-only inputs and fresh writable storage. Model sessions use
+scoped source tools and the selected provider credential. Project commands run
+in separate operations without that credential or access to the control API.
 
-The implementation prompt gives the editing agent the frozen checks. The runner
-imports each builder export as a local Git checkpoint and sends it to the
-credential-free worker. Setup resolves inputs and downloads approved artifacts.
-The worker then exercises the frozen checks offline on a disposable copy. A
-failed check passes bounded worker diagnostics back to the builder through the
-existing repair allowance. The runner can also request a repair when it finds
-an accepted verification input missing from the committed export. Missing
-dependency inputs and unavailable tools remain setup blockers. A passing
-checkpoint triggers fresh setup and independent offline verification on the
-exact committed candidate. Review,
-private completion, and publication require the independent result. A pull
-request follow-up uses its existing single build and independent verification.
-Its claim carries the checks that the original published candidate passed, even
-when the original intake anticipated files added by that first build. Follow-up
-intake retains those commands and expected outputs. Setup resolves the original
-plan against the current candidate and checks updated dependency inputs.
-Projects with larger dependency closures can supply their artifact pins in a
-declared source manifest. Changed dependencies require a reconciled package
-closure. Mandatory outputs include JUnit results with executed tests and
-any declared lint or archive evidence. History records the discovery, verified
-results, or a precise **Waiting for environment**, **Waiting**, or **Needs input**
-reason. An unresolved check releases the claim after resource termination. Queue
-can offer one automatic retry on the same source and original runner profile
-when that profile's checks or the qualified worker's Automatic capabilities
-change. The claim checks the condition again and the runner checks the worker
-before starting an agent. A worker restart, new schedule window, or quota
-refill does not release that wait. When setup or issue requirements need a
-decision, review the saved reason and use **Retry after changes**. An edited
-issue must be reset for assessment before another implementation attempt.
-For a current assessment asking for input, **Reassess** returns the issue to
-the normal assessment queue and records the operator action.
+The runner imports each builder export as a local Git checkpoint. It reconstructs
+setup from the exact committed tree and revalidates the input bindings. Fresh
+independent verification repeats the frozen checks on that commit in a separate
+operation. Repairs and eligible follow-ups preserve the existing obligations
+and their verifier inputs. The worker seals observed evidence for checks and
+confirms process termination. The runner requires that evidence and any required
+review and visual proof before completion or publication. Existing platform
+requirements can hold delivery. [Review routing and platform evidence](factory-routing.md#platform-and-visual-evidence).
+
+The cache holds immutable verified downloads. Cold and warm setup both require
+current source authorization, publisher proof and matching bytes. Each operation
+receives new writable directories. [Automatic environment hold recovery](runner-recovery.md#automatic-environment-holds).
 
 Account login is explicit operator activity. The app binds browser login requests
 to one saved connection, version, browser session and the enrolled runner. The
@@ -186,9 +157,8 @@ PID and memory pressure, bounded logs and authenticated control. Restarting a
 worker invalidates its proof. Authentication files or a CLI version do not prove
 a working selected account/model.
 
-Trusted candidate validation uses fresh snapshots and image-owned commands.
-Dependency changes produce run-bound artifacts without replacing trusted tools.
-The native lifecycle checks ownership and source authority before dispatching
+Trusted candidate validation uses fresh snapshots and authenticated worker
+evidence. The native lifecycle checks ownership and source authority before dispatching
 candidate import and validation under the workspace lock. On restart it resumes
 the saved phase with the original operation identities and deadline. An
 ordinary repair starts a new attempt only after failed validation has a

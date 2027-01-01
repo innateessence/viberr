@@ -58,10 +58,9 @@ reserve reading may change. Use **Queue** for item-specific holds and to see all
 workflows when the eligibility panel reaches its display limit.
 
 Open **History** to check the profile, selection reason and stage connections
-saved with an earlier attempt. Older attempts may lack selection or connection
-evidence. **Health** shows the latest saved decision, its configuration and
-freshness, and worker storage. **Dashboard** links to attempts with failed checks
-or uncertain GitHub publication. Use the original attempt to reconcile an
+saved with an earlier attempt. **Health** shows the latest saved decision,
+its configuration and freshness, and worker storage. **Dashboard** links to
+attempts with failed checks or uncertain GitHub publication. Use the original attempt to reconcile an
 uncertain publication. Refreshing these views reads stored data.
 
 The synthetic previews show [mixed profiles on desktop](screenshots/shared-13/mixed-health-desktop.png),
@@ -83,13 +82,27 @@ now** queues a durable import and shows its result in **Queue** at `/queue/`.
 
 ### Queue readiness
 
-Use the **Readiness** filter to find Awaiting triage, Waiting, Needs input,
-Skipped, Stale, Ignored or Ready items. A row shows its current reason.
-Open **Readiness details** for current blockers, linked prerequisites from
-the saved assessment, questions and recent decisions. **Waiting** can indicate
-a prerequisite that still needs a verified merge. A **Ready** issue can face a temporary
-runner wait. The **Project setup** notice links to Projects when setup needs
-attention.
+Use the **Readiness** filter to find assessed issues and current waits.
+Open **Readiness details** for the reason, linked prerequisites and recent
+assessment decisions. An Automatic attempt may also show one of these labels.
+
+- **Needs product input** means intake paused on a product decision. Open
+  **History → Automatic checks → Intake questions**. For a GitHub issue,
+  answer in the issue and reset any stale assessment before retrying. For a
+  manual task, clarify the requirement and use **Retry task** when offered.
+- **Needs input** can mean a setup or check prerequisite is missing. Open
+  **History → Automatic checks** for the reported requirement and **Next
+  action**. Use **Retry after changes** when offered after addressing it.
+- **Waiting for environment** describes a missing environment capability.
+  **Waiting** can describe another requirement, such as a qualified renderer.
+  [Automatic environment hold recovery](runner-recovery.md#automatic-environment-holds).
+- **Waiting for dependency** means a prerequisite needs a verified human merge.
+
+For the exact candidate commit, **Automatic checks** shows **Builder checks**
+and **Independent verification**, including recorded setup, check results and
+known download reuse. **Inherited intake checks** lists the number of required
+checks frozen in the original intake. Its setup observations belong to that
+original attempt. Older results may lack download reuse figures.
 
 Edits make a prior assessment **Stale**. Open the row’s details and choose
 **Reset** to return that issue to Awaiting triage. **Reset stale issues (N)**
@@ -112,32 +125,30 @@ publication evidence. Projects, Queue and History reflow into labeled rows
 on narrow screens.
 
 In **Projects**, choose **Private**, confirm an approved Code Runner and enable
-**Fix issues** with supported checks. In **Contribute**, leave **Open and
+**Fix issues** with **Automatic** checks. In **Contribute**, leave **Open and
 maintain Viberr PRs** off for private fixes. In **History**, open a **Fixed
 privately** attempt to see the saved candidate and trusted check results.
-Text diffs appear redacted in the attempt and follow context and plan
-retention. The attempt reports when a diff is expired, withheld, oversized,
-binary or unavailable. Use the code area's scrollbars to inspect long lines.
 See the synthetic [desktop History](screenshots/shared-09/history-desktop.png)
 and [private fix on a phone](screenshots/shared-09/private-fix-phone.png).
 
 ### Inspect and publish a retained private fix
 
 In **History**, open **View private result** on a **Fixed privately** attempt.
-When the complete candidate was retained, enter the installation's
-`VIBERR_API_TOKEN` under **Retained candidate** and choose **Download bundle**.
-Open the app over HTTPS for remote access or use `http://127.0.0.1:7777/` on the
-Docker host. The browser sends the token in an authorization header for one action,
-clears the field and checks the SHA-256 digest before saving the download.
-Ordinary History remains accessible without entering the token.
+Operators can inspect the **Redacted diff** through the private network or
+authenticated proxy that protects the History UI. The preview can be
+unavailable because of expiry, redaction, size or binary changes.
+Use the code area's scrollbars to inspect long lines.
 
-The Git bundle preserves the exact candidate commit chain and includes binary
-changes. It can contain sensitive project contents. Store it in a private location
-and remove local copies when you finish. A bundle larger than 700 KiB is
-unavailable for retention. A candidate without verifiable evidence or withheld
-under the private-evidence rules may also have only a redacted preview.
-The bundle expires with the attempt's context and plan retention window. An
-expired or unavailable candidate cannot be requested for publication.
+When a complete candidate bundle is available, enter the installation's
+`VIBERR_API_TOKEN` under **Retained candidate** and choose **Download bundle**.
+Open the app over HTTPS or at `http://127.0.0.1:7777/` on the Docker host.
+The browser uses the token for one action, clears it and verifies the SHA-256
+digest before saving. The bundle preserves the exact commit chain and binary
+changes and can contain sensitive project contents. Store it privately.
+
+The preview and bundle follow the attempt's context and plan retention policy.
+Bundles larger than 700 KiB are unavailable. **Request PR** requires an
+unexpired, available bundle and current publication authority.
 
 Inspect the download in a disposable Docker tools container with networking
 disabled, a read-only filesystem and a bounded `/tmp` tmpfs. Copy the candidate
@@ -182,16 +193,16 @@ to reconcile an uncertain external write. A human reviews and merges the PR.
 
 In **Projects → Advanced settings**, choose **Automatic** for **Checks**. In
 **Build outputs**, enter up to three exact package paths, one per line. Use a
-`scratch/` or `source/` path such as `scratch/app-unsigned.apk` or
-`source/dist/site.zip`. Leave the list blank to keep retention off.
+`scratch/` or `source/` path such as `scratch/dist/site.zip`. Leave the list
+blank to keep retention off.
 
-The accepted Automatic checks determine what gets built. Only paths already
-declared as ZIP evidence (`kind: zip`) or file evidence with the ZIP
-header prefix (`kind: file`, `prefix: 504b0304`) are eligible. Viberr can
-retain fresh, verified packages that match those paths after successful
-independent checks, up to 64 MiB per run. Use unsigned APK, AAB and JAR
-packages or WHL and ZIP packages. Signed debug APKs are withheld. Keep
-signing material, secrets and caches out of packages.
+The accepted Automatic checks determine what gets built. Optional private
+artifact retention accepts `.apk`, `.aab`, `.jar`, `.whl` and `.zip` files.
+Eligible paths must already be declared as ZIP evidence (`kind: zip`) or
+file evidence with the ZIP header prefix (`kind: file`, `prefix: 504b0304`).
+Viberr can retain up to 64 MiB of fresh, verified packages per run after
+successful independent checks. Signed debug APKs are withheld.
+Keep signing material, secrets and caches out of packages.
 
 Retention requires a configured operator API token (`VIBERR_API_TOKEN`).
 The worker stages eligible packages for up to one hour. The runner can
@@ -230,20 +241,23 @@ directory with Queue and History screenshots. Set `VIBERR_CHECK_OUTPUT` to
 choose a fresh directory.
 
 The rehearsal checks repeated discovery, backfill, triage, scoped execution,
-Automatic checks, independent review and publication recovery. It downloads the
-saved private candidate using the operator API and verifies the bundle against
-an independent base checkout. The mode change alone starts no new attempt.
+Automatic checks and independent review. It drops responses at claim, model
+start, push, PR creation and completion, then checks that recovery preserves the
+original identities and performs effects once. It downloads the saved private
+candidate using the operator API and verifies the bundle against an independent
+base checkout. Explicit publication request is required after the mode change.
 Repeated explicit requests create one publication attempt, which revalidates and
 reviews the exact retained commit. The second issue waits through the private fix
 and any unmerged PR. A simulated human merge into the base releases it. The first
 candidate's checks run without existing GitHub CI. Any workflow it adds can
 serve later changes once a human merges it and it has been approved on the base.
 
-Both protocol suites read the same tab-separated `protocol/vectors.txt` file.
-During a real trial, an unclassified file format can block review even after
-Automatic checks pass. Inspect the changed paths and configure the affected
-paths for the appropriate web or native review in the project factory settings,
-with matching visual evidence for those requirements.
+The rehearsal tests the operator workflow with controlled responses. It leaves
+live discovery of unfamiliar setups unverified. The browser checks Queue and
+History at desktop and phone sizes, including keyboard access and redaction.
+A project with visual or platform changes still needs qualified evidence for
+its exact candidate before delivery.
+[Review routing](factory-routing.md#platform-and-visual-evidence).
 
 The following procedure applies to a real project only with separate
 authorization for the installation, provider execution and GitHub writes.
@@ -327,20 +341,18 @@ credential-free dependency setup and rejection of candidate tool overrides.
 
 ## Automatic project setup trials
 
-Automatic intake selects commands and required inputs from the source and
-issue. Viberr binds the required paths, existing verifier files and expected
-behavior before edits. It uses an approved publisher's metadata to verify
-downloaded bytes, then runs setup and project commands offline in fresh bounded
-storage. Follow each additional download request through the same source
-policy and integrity check. An input or executable still requires its own
-authorized source and evidence. See the [project setup contract](project-setup-contract.md).
+Choose **Automatic** for fixes. Intake chooses commands and inputs from the
+pinned repository and issue. The downloader can obtain each input only with
+a current scoped grant, approved public origin and path, and independent
+publisher integrity evidence. A warm run also verifies these conditions and
+the cached bytes. Project commands and verification run offline in fresh
+bounded storage, separate from model sessions and their credentials.
 
-The qualified worker reconstructs setup for each exact candidate. The
-independent pass uses distinct operations and fresh writable directories.
-It checks the frozen suites and the intended behavior on multiple bounded
-inputs. Existing platform and visual requirements still apply. A setup hold
-records the missing authority, evidence or resource instead of dispatching
-a weaker recipe.
+The runner freezes the required checks and verifier inputs before edits.
+The worker reconstructs setup for each exact candidate and repeats the checks
+in a separate independent operation. Existing platform, review and visual
+requirements still apply. See [environment preparation](environment-preparation.md)
+and the [project setup contract](project-setup-contract.md).
 
 ```sh
 bash deploy/docker/checks.sh trial-builds
@@ -355,6 +367,9 @@ The boundary check runs the offline regression portion. The explicit
 `trial-builds` command additionally exercises bounded publisher reads
 through the disposable runner connection. See the [trial drivers](../deploy/docker/trial_builds/README.md)
 for supplying two independently selected projects to an already frozen worker.
+Controlled trials cover the worker and protocol. Live blind discovery remains
+unverified pending a separately authorized trial without coaching. See
+[unfamiliar project test](automatic-environments-plan.md#unfamiliar-project-test).
 
 
 ## Troubleshooting
@@ -368,6 +383,7 @@ for supplying two independently selected projects to an already frozen worker.
 | Provider cannot connect | Check the selected subscription's **Manage** page or test the installed model list on the saved Ollama connection. Check that the runner has preflight access and the worker has recent qualification. [Connections](connections.md) |
 | Connection capacity is near the limit or full | In **Health**, check the observation and cleanup times. Check runner maintenance logs and completion acknowledgements. Keep pending connection records and replay receipts in place. [Runner recovery](runner-recovery.md) |
 | Connection recovery is blocked | Reconcile the original worker operation and verify any subscription login return before releasing its fence. After a worker restart, check its current boot qualification. [Runner recovery](runner-recovery.md) |
+| Automatic setup or verification is held | Open the Queue reason and the linked History attempt. Check the specific source permission, integrity evidence, resource or required verification. Retry only after resolving that reason and settling any uncertain operation. [Automatic environment holds](runner-recovery.md#automatic-environment-holds) |
 | Worker qualification is unavailable or required | Check `docker compose ps` and `docker compose logs --tail=100 worker runner`. Follow the current boot qualification procedure before allowing dispatch. [Qualification and readiness](#qualification-and-readiness) |
 | Scheduler progress is retrying, stale or unknown | Check `docker compose logs --tail=100 app postgres` and database readiness. Compare each workload’s last progress and completion time. A recent idle observation means the workload is responsive and waiting. |
 | Interrupted attempt or uncertain GitHub publication | Open the saved attempt from **Activity** or **History** and reconcile the original operation before retrying. [Runner recovery](runner-recovery.md) |
@@ -558,17 +574,17 @@ mediation. The worker owns execution control, coding CLIs, temporary PostgreSQL,
 candidate apps and browsers. Worker limits cover all of those processes together.
 Task UID 1000 and candidate app UID 10003 can reach only scoped mediation ports
 3128/3130; administration on runner port 8792 requires distinct control tokens.
-The agent can access its own selected subscription credentials. See the
-[runtime contract](architecture.md).
+The model process can access its selected subscription credentials. Automatic
+project setup and checks run in separate offline operations without those
+credentials. See the [runtime contract](architecture.md).
 
 ### Keep generated files out of source exports
 
-Run tools that accept output paths with `VIBERR_DEPENDENCY_DIR`,
-`VIBERR_BUILD_DIR` or `VIBERR_VALIDATION_DIR`, as appropriate. The fixed
-command-line validation checks run offline in disposable copies of the exact
-committed source. Tests can run a local build that writes files relative to
-its copy. The worker keeps `/work` read-only and fails validation if the copy
-loses an original file or changes its contents or executable mode.
+Automatic setup and checks use disposable source and scratch directories.
+Declare generated source intended for review through the setup handoff. Check
+outputs and dependency storage stay outside the builder's tracked source export.
+Existing fixed checks use their own disposable copies of the exact committed
+source. See [setup requests](environment-requests.md).
 
 Make intended source edits in `/work`, including changes to lockfiles or
 executable modes. New files there must be visible under both the base and
@@ -766,6 +782,11 @@ hashes, ownership and permissions. Treat backups as credentials. Record the
 reported backup UUID and volume. Verify the backup by [restoring into a
 separate project](#restore-into-a-separate-project) with processing disabled.
 
+Before switching versions of Automatic setup, reconcile active attempts with
+their original worker and runner images. Keep the matching images and quiescent
+backup for rollback. Review any hold reported for a saved check selection.
+[Recovery and archived evidence](runner-recovery.md#automatic-environment-holds).
+
 Connection journal compaction creates replay receipts in the private runner
 volume. Keep the complete runner volume in backups. For a rollback to a runner
 image predating connection compaction, use the matching quiescent backup and
@@ -893,6 +914,8 @@ The ordinary browser smoke previews forms without saving them.
 Export selected captures with explicit operator Docker copy and retain them with
 release evidence. The worker's model-free `qualify-roles` step separately runs the
 registered browser profile after boundary qualification and binds its captured
-archive to the current worker boot and immutable source/image identities. Missing
-or stale worker browser proof blocks visual reviewer roles. Browser artifacts
-are separate from private-state backups.
+archive to the current worker boot and immutable source/image identities.
+This qualifies the registered harness. Automatic projects requiring visual
+evidence still need a qualified setup for their own exact candidate. See
+[review routing](factory-routing.md#platform-and-visual-evidence).
+Browser artifacts are stored outside private-state backups.

@@ -402,6 +402,38 @@ class AutomaticRecoveryTests(TestCase):
         self.run.refresh_from_db()
         self.assertEqual(self.run.state, Run.State.COMPLETED)
 
+    def test_queue_and_history_explain_automatic_holds_with_existing_retry(self):
+        secret = "ghp_test_redaction_marker"
+        reason = f"The requested input is outside the approved paths. {secret}"
+        Run.objects.filter(pk=self.run.pk).update(error_summary=reason)
+        QueueItem.objects.filter(pk=self.item.pk).update(error_summary=reason)
+        queue = self.client.get(reverse("index"))
+        self.assertContains(queue, '#automatic-checks">Waiting for environment</a>')
+        self.assertContains(
+            queue, "The requested input is outside the approved paths. [redacted]"
+        )
+        self.assertNotContains(queue, secret)
+
+        detail_url = reverse("runner_plan_detail", args=[self.run.pk])
+        history = self.client.get(detail_url)
+        self.assertContains(history, "Review the environment requirement above.")
+        self.assertContains(
+            history, "The requested input is outside the approved paths. [redacted]"
+        )
+        self.assertContains(history, ">Retry after changes</button>", count=1)
+        self.assertNotContains(history, secret)
+        self.assertNotContains(history, "project_setup_blocker")
+        self.assertNotContains(history, "missing_acquisition_hosts")
+
+        question = "Should the registry return cached data?"
+        Run.objects.filter(pk=self.run.pk).update(
+            native_outcome="needs_input", error_summary=question
+        )
+        history = self.client.get(detail_url)
+        self.assertContains(history, question)
+        self.assertContains(history, "Review the reported requirement before retrying.")
+        self.assertNotContains(history, "Review the environment requirement above.")
+
     def test_archived_automatic_cannot_be_requeued_from_old_evidence(self):
         old_snapshot = {
             key: value

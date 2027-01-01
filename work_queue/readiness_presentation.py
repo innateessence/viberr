@@ -10,6 +10,10 @@ from django.urls import reverse
 
 from projects.models import ProjectMode, ValidationChecks
 from projects.validators import normalize_repository_url
+from runner_control.automatic_presentation import (
+    AUTOMATIC_PRODUCT_OUTCOME_LABEL,
+    automatic_diagnostic,
+)
 from runner_control.configuration import UNSUPPORTED_CHECKS_MESSAGE
 from runner_control.followup_services import followup_wait_reason
 from runner_control.models import Run
@@ -53,6 +57,7 @@ from .decisions import (
 from .models import QueueItem
 from .services import (
     REVIEW_WAIT_REASON,
+    automatic_attempt,
     automatic_retry_reason,
     automatic_wait_attempt,
     automatic_wait_can_retry,
@@ -73,6 +78,7 @@ def apply_work_statuses(items):
     )
     for item in items:
         run = runs.get(item.latest_run_id)
+        item.automatic_reason = ""
         item.automatic_wait = automatic_wait_attempt(item, run)
         item.automatic_retry = bool(
             item.automatic_wait and automatic_wait_can_retry(item, item.automatic_wait)
@@ -80,6 +86,20 @@ def apply_work_statuses(items):
         item.work_status, item.work_status_style = work_status(
             item, run, item.latest_run_id in published
         )
+
+
+def automatic_blocker_reason(item, run):
+    reason = automatic_diagnostic(
+        run.error_summary or item.error_summary or run.wait_reason
+    )
+    if reason:
+        return reason
+    return {
+        ENVIRONMENT_BLOCKED: "A required environment capability is unavailable.",
+        "needs_info": "Intake needs a product decision.",
+        "needs_input": "A project check or setup requirement needs input.",
+        "waiting": "Review the saved attempt for the blocker.",
+    }[run.native_outcome]
 
 
 def work_status(item, run, published):
@@ -109,10 +129,19 @@ def work_status(item, run, published):
         if run.stage == Run.Stage.WAITING:
             return "Waiting", "blocked"
         return "Working", "running"
-    if item.status == QueueItem.Status.FAILED and run:
-        outcome = AUTOMATIC_OUTCOME_LABELS.get(run.native_outcome)
+    if (
+        item.status == QueueItem.Status.FAILED
+        and run
+        and automatic_attempt(run.configuration_snapshot)
+    ):
+        outcome = (
+            AUTOMATIC_PRODUCT_OUTCOME_LABEL
+            if run.native_outcome == "needs_info"
+            else AUTOMATIC_OUTCOME_LABELS.get(run.native_outcome)
+        )
         if outcome:
             item.automatic_blocked = True
+            item.automatic_reason = automatic_blocker_reason(item, run)
             return outcome, "blocked"
     return item.get_status_display(), item.status
 
@@ -283,7 +312,7 @@ def queue_readiness_rows(
                 }[attempt.native_outcome]
                 rows[item.pk] = (
                     state,
-                    retry_hold or item.error_summary or attempt.error_summary,
+                    retry_hold or getattr(item, "automatic_reason", ""),
                     "",
                     "",
                 )
@@ -585,6 +614,7 @@ def finish_readiness_content(item, details, state):
             if state == "waiting" and details.get("blockers")
             else READINESS_LABELS[state]
         ),
+        verified_merge=state == "waiting" and bool(details.get("blockers")),
         reason=details.get("reason"),
         history=(
             [

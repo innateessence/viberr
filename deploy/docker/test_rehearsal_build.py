@@ -3,6 +3,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, call
+from uuid import uuid4
 
 from viberr_executor.artifacts import extract, pack
 from viberr_executor.contracts import canonical, digest
@@ -132,6 +133,44 @@ class RehearsalBuildTests(TestCase):
             ),
             worker,
         )
+
+    def test_lost_model_start_requires_status_recovery_without_another_start(self):
+        provider, _ = self.provider()
+        provider.instance, provider.boot = str(uuid4()), str(uuid4())
+        run_id, operation = str(uuid4()), str(uuid4())
+        provider.current_run = (run_id, 1, False)
+        source = pack({"triage.json": (0o644, canonical({"number": 1}))})
+        context = canonical(
+            {
+                "adapter": "codex",
+                "prompt": "Assess the selected issue.",
+                "factory_role": "reviewer-code",
+                "private_triage": True,
+            }
+        )
+        provider.prepare(
+            {
+                "profile_id": "factory-reviewer-code",
+                "phase": "agent",
+                "run_id": run_id,
+                "operation_id": operation,
+                "source_digest": provider.upload("source", source)["sha256"],
+                "context_digest": provider.upload("context", context)["sha256"],
+            }
+        )
+        with self.assertRaises(rehearsal_runner.ExecutorUnavailable):
+            provider.start(operation)
+        with self.assertRaisesRegex(RuntimeError, "status readback"):
+            provider.verify_model_recovery(operation)
+
+        self.assertEqual(provider.status(operation)["state"], "exited")
+        provider.verify_model_recovery(operation)
+
+        self.assertEqual(provider.start(operation)["state"], "exited")
+        self.assertEqual(provider.started, [operation])
+        self.assertEqual(provider.model_start_attempts[operation], 2)
+        with self.assertRaisesRegex(RuntimeError, "repeated a start request"):
+            provider.verify_model_recovery(operation)
 
     def test_provider_delegates_exact_offline_setup_and_rejects_other_scope(self):
         provider, worker = self.provider()
