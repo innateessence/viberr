@@ -1649,7 +1649,7 @@ def automatic_environment_candidates(runner, configurations):
             configured
             and automatic_project(configured[0])
             and automatic_environment_changed(
-                snapshot, configured[0].get("execution_policy"), environment
+                run, configured[0].get("execution_policy"), environment
             )
             and automatic_wait_can_retry(item, run)
         ):
@@ -1671,7 +1671,7 @@ def requeue_environment_claim(item, runner, snapshot, environment):
         or run.configuration_snapshot.get("runner_configuration_id")
         != snapshot.get("runner_configuration_id")
         or not automatic_environment_changed(
-            run.configuration_snapshot, snapshot.get("execution_policy"), environment
+            run, snapshot.get("execution_policy"), environment
         )
         or not automatic_wait_can_retry(item, run)
         or not reset_retry_item(item)

@@ -144,7 +144,7 @@ class BuildCache:
             ):
                 break
             if (
-                entry.name not in protected
+                entry not in protected
                 and CACHE_KEY.fullmatch(entry.name)
                 and immutable_blob(info)
             ):

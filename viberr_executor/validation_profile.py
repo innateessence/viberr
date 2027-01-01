@@ -69,6 +69,7 @@ def recipe_digest(profile_id: str = PROFILE_ID, version: int = 1) -> str:
         "project_verification.py",
         "project_acquisition.py",
         "slot_project_setup.py",
+        "build_cache.py",
         "build_downloads.py",
         "automatic_evidence.py",
         "slot_child.py",

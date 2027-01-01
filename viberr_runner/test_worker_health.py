@@ -6,7 +6,11 @@ from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 
-from .worker_health import WorkerHealth
+from .worker_health import (
+    PROJECT_SETUP_CAPABILITIES,
+    WorkerHealth,
+    project_setup_capabilities,
+)
 
 
 class WorkerHealthTests(TestCase):
@@ -48,7 +52,9 @@ class WorkerHealthTests(TestCase):
         capabilities.return_value["automatic_environment"] = "a" * 64
         self.assertEqual(WorkerHealth()()["automatic_environment"], "a" * 64)
         capabilities.return_value["project_setup_recipe_digest"] = "c" * 64
-        self.assertEqual(WorkerHealth()()["project_setup_recipe_digest"], "c" * 64)
+        report = WorkerHealth()()
+        self.assertEqual(report["project_setup_recipe_digest"], "c" * 64)
+        self.assertNotIn(PROJECT_SETUP_CAPABILITIES, report)
         capabilities.return_value["qualified"] = False
         unqualified = WorkerHealth()()
         self.assertEqual(unqualified["worker_qualification"], "unqualified")
@@ -84,3 +90,35 @@ main()
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Recoverable native queue supervisor", result.stdout)
+
+    @skipUnless(
+        find_spec("viberr_executor") is not None, "Executor SDK is not installed"
+    )
+    def test_project_capabilities_require_matching_registered_profiles(self):
+        from viberr_executor.compact_profiles import RUNTIME, profiles
+        from viberr_executor.validation_profile import AUTOMATIC_PROFILE_ID
+
+        image = "sha256:" + "a" * 64
+        installed, validation = profiles(image, "b" * 64)
+        recipe = validation.for_recipe(AUTOMATIC_PROFILE_ID)
+        registrations = [
+            {**profile.data(), "profile_digest": profile.digest}
+            for profile in installed
+        ]
+        capabilities = {
+            "runtime": RUNTIME,
+            "qualified": True,
+            "image_digest": image,
+            "validation_profile": validation.data(),
+            "profiles": registrations,
+        }
+        result = project_setup_capabilities(capabilities, recipe.digest)
+        self.assertEqual(
+            result["limits"], recipe.executor_profiles()[0].data()["limits"]
+        )
+        self.assertTrue(result["acquisition_hosts"])
+        self.assertIsNone(project_setup_capabilities(capabilities, "f" * 64))
+        capabilities["profiles"] = [
+            row for row in registrations if row["profile_id"] != "project-acquire"
+        ]
+        self.assertIsNone(project_setup_capabilities(capabilities, recipe.digest))

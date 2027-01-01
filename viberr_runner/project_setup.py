@@ -16,6 +16,7 @@ from viberr_executor.compact_profiles import (
 )
 from viberr_executor.contracts import (
     MAX_LOG,
+    Limits,
     Manifest,
     Profile,
     Rejected,
@@ -30,6 +31,7 @@ from viberr_executor.project_setup import (
     MAX_PRIOR_RECEIPTS,
     PROJECT_PROFILES,
     SCHEMA_VERSION,
+    SETUP_RESOURCE_LIMITS,
     bind_inputs,
     context_document,
     invokes_inline_verifier,
@@ -136,12 +138,13 @@ def project_operation_profiles(policy, capabilities):
         raise AutomaticEnvironmentError(
             "The qualified worker is missing the selected project setup profiles."
         )
-    expected_limits = {
-        "cpu": policy.cpu_limit,
-        "memory_mb": policy.memory_mb,
-        "pids": policy.pids_limit,
-        "workspace_mb": policy.workspace_mb,
-    }
+    expected_limits = (
+        None
+        if policy is None
+        else Limits(
+            policy.cpu_limit, policy.memory_mb, policy.pids_limit, policy.workspace_mb
+        )
+    )
     profiles = {}
     for mode, profile_id in PROJECT_PROFILES.items():
         records = [
@@ -167,7 +170,8 @@ def project_operation_profiles(policy, capabilities):
             or profile.phase != ("validation" if mode == "verify" else "setup")
             or profile.image != capabilities.get("image_digest")
             or profile.digest != row.get("profile_digest")
-            or profile.limits.__dict__ != expected_limits
+            or expected_limits is not None
+            and profile.limits != expected_limits
             or profile.backend_secret_env
             or profile.database_image
             or profile.argv != PROJECT_SETUP_LAUNCHERS[mode]
@@ -177,6 +181,7 @@ def project_operation_profiles(policy, capabilities):
             raise AutomaticEnvironmentError(
                 "The worker project setup profile differs from the frozen policy."
             )
+        expected_limits = profile.limits
         profiles[mode] = profile
     return profiles
 
@@ -1007,7 +1012,18 @@ def prepare_project_setup(
             try:
                 origins = acquisition_hosts(batch, allowed_hosts)
             except AcquisitionHold as exc:
-                raise AutomaticEnvironmentError(str(exc)) from None
+                try:
+                    requested = acquisition_hosts(batch, PACKAGE_ORIGINS.keys())
+                except AcquisitionHold:
+                    raise AutomaticChecksError(str(exc), "waiting") from None
+                raise AutomaticEnvironmentError(
+                    str(exc),
+                    blocker={
+                        "missing_acquisition_hosts": sorted(
+                            set(requested) - set(allowed_hosts)
+                        )
+                    },
+                ) from None
         document = context_document(
             request,
             mode=mode,
@@ -1051,7 +1067,27 @@ def prepare_project_setup(
                 and 0 < len(reason) <= 500
                 and reason.isprintable()
             ):
-                raise AutomaticEnvironmentError(reason)
+                resource = result.get("project_setup_resource_limit")
+                if (
+                    mode == "setup"
+                    and isinstance(resource, str)
+                    and resource in SETUP_RESOURCE_LIMITS
+                    and not result.get("export_error")
+                    and result.get("exit_code") != 0
+                    and conclusive_preparation_exit(
+                        result, operation, result.get("exit_code")
+                    )
+                ):
+                    raise AutomaticEnvironmentError(
+                        reason,
+                        blocker={
+                            "resource_limit": resource,
+                            "operation_id": operation["manifest"]["operation_id"],
+                            "receipt_digest": operation["receipt_digest"],
+                            "result_digest": _digest(result),
+                        },
+                    )
+                raise AutomaticChecksError(reason, "waiting")
             raise AutomaticChecksError(
                 "The worker held project setup. Inspect the redacted diagnostics.",
                 "waiting",

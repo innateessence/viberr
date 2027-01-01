@@ -37,6 +37,7 @@ MAX_BEHAVIOR_CASES = 8
 MAX_VERIFICATION_PROOF_BYTES = 48 * 1024
 CONTROL_REPLACEMENTS = ("missing", "inert")
 EMPTY_DOWNLOAD_BATCH = canonical([])
+SETUP_RESOURCE_LIMITS = ("memory_mb", "pids", "workspace_mb")
 PROJECT_PROFILES = {
     "acquire": "project-acquire",
     "setup": "project-setup",

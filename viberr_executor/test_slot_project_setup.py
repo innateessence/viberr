@@ -1,8 +1,14 @@
 """Setup continuation only accepts original sealed worker operations."""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
+import os
 from pathlib import Path
+import signal
+from threading import Event
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
@@ -12,9 +18,11 @@ from .build_plan import MAX_DOWNLOAD_BYTES
 from .compact_profiles import profiles
 from .compact_worker import CompactWorkerRuntime
 from .contracts import BuildWaiting, Manifest, Rejected, canonical, digest
+from .project_acquisition import PublisherInputs
 from .project_setup import PROJECT_PROFILES, context_document, parse_request
-from .project_setup_task import HANDOFF, PROVENANCE, SETUP_REPORT
+from .project_setup_task import HANDOFF, PROVENANCE, SETUP_REPORT, _setup
 from .slots import SlotRuntime
+from .test_project_acquisition import Response
 
 
 class ProjectSetupChainTests(TestCase):
@@ -183,6 +191,188 @@ class ProjectSetupChainTests(TestCase):
         with self.assertRaisesRegex(Rejected, "approved public paths"):
             self.prepare("acquire", hosts=["repo.maven.apache.org"])
 
+    def cache_input(self, operation, content):
+        incoming = self.worker.directory / "cache-fixture"
+        incoming.mkdir(exist_ok=True)
+        package = SimpleNamespace(sha256=digest(content), size=len(content))
+        (incoming / package.sha256).write_bytes(content)
+        cache = self.worker.project_setup.cache
+        cache.stage(incoming, {package.sha256: package}, set(), Event())
+        cache.publish(operation)
+        return cache.directory / operation / package.sha256
+
+    def test_only_sealed_exact_url_candidates_survive_restart(self):
+        operation = self.prepare("acquire")
+        content = b"first verified version"
+        blob = self.cache_input(operation, content)
+        row = {
+            **self.first,
+            "sha256": blob.name,
+            "size": len(content),
+            "provenance_digest": "a" * 64,
+        }
+        receipt = self.seal(operation, [row])
+        interrupted = self.cache_input(self.prepare("acquire"), b"unsealed version")
+        worker = self.worker
+        worker.close()
+        with (
+            patch.object(SlotRuntime, "reset"),
+            patch.object(
+                CompactWorkerRuntime,
+                "boundary",
+                return_value={"fixture": "project-setup"},
+            ),
+        ):
+            self.worker = CompactWorkerRuntime(
+                worker.directory, list(worker.profiles.values())
+            )
+            self.addCleanup(self.worker.close)
+            self.assertNotEqual(self.worker.boot, worker.boot)
+            with self.assertRaisesRegex(Rejected, "owning source and worker boot"):
+                self.prepare("setup", verified_inputs=[row], prior_receipts=[receipt])
+        self.assertTrue(blob.is_file())
+        self.assertFalse(interrupted.parent.exists())
+        self.worker.scratch = self.worker.directory / "scratch"
+        project_setup = self.worker.project_setup
+        project_setup.directory.mkdir(parents=True)
+        previous_mask = os.umask(0o077)
+        try:
+            candidates = project_setup.stage_cached_inputs(
+                [self.second, self.first], MAX_DOWNLOAD_BYTES, Event()
+            )
+        finally:
+            os.umask(previous_mask)
+        self.assertEqual(candidates, [None, "0"])
+        cached = project_setup.directory / "cached"
+        self.assertEqual(cached.stat().st_mode & 0o777, 0o711)
+        self.assertEqual(project_setup.cache.directory.stat().st_mode & 0o777, 0o700)
+        copy = cached / candidates[1]
+        self.assertEqual(copy.read_bytes(), content)
+        self.assertNotEqual(copy.stat().st_ino, blob.stat().st_ino)
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o444)
+
+    def test_projects_reuse_exact_versions_and_recheck_changed_publisher_bytes(self):
+        host, root = "nodejs.org", "/dist/"
+        metadata = root + "release-checksums"
+        first = root + "version-1.unknown-format"
+        second = root + "version-2.unknown-format"
+        bodies = {first: b"version one", second: b"version two"}
+        requests = []
+        generation_order = 0
+
+        @contextmanager
+        def respond(_endpoint, requested_host, path):
+            self.assertEqual(requested_host, host)
+            requests.append(path)
+            if path == root:
+                content = "".join(
+                    f'<a href="{item.removeprefix(root)}">download</a>'
+                    for item in (metadata, first, second)
+                ).encode()
+            elif path == metadata:
+                content = "".join(
+                    f"{digest(body)} {len(body)} {item.removeprefix(root)}\n"
+                    for item, body in bodies.items()
+                ).encode()
+            else:
+                content = bodies[path]
+            with Response(content) as response:
+                yield response
+
+        projects = {}
+        for path in (first, second):
+            source = pack({"README": (0o644, f"Requires {path}".encode())})
+            checksum = digest(source)
+            self.worker.upload("source", source, checksum)
+            projects[path] = str(uuid4()), checksum
+
+        def acquire(path, *, reused, cached):
+            nonlocal generation_order
+            self.run_id, self.source_digest = projects[path]
+            entry = {
+                "url": f"https://{host}{path}",
+                "metadata_url": f"https://{host}{metadata}",
+                "target": "tools/compiler",
+            }
+            self.request["downloads"] = [entry]
+            operation = self.prepare("acquire")
+            project_setup = self.worker.project_setup
+            cancel = Event()
+            with TemporaryDirectory(dir=self.worker.directory) as scratch:
+                self.worker.scratch = Path(scratch)
+                project_setup.directory.mkdir()
+                incoming = project_setup.directory / "incoming"
+                incoming.mkdir()
+                (name,) = project_setup.stage_cached_inputs(
+                    [entry], MAX_DOWNLOAD_BYTES, cancel
+                )
+                self.assertEqual(name is not None, cached)
+                candidate = project_setup.directory / "cached" / name if name else None
+                publisher = PublisherInputs(None, [host], 8192, respond=respond)
+                requests.clear()
+                row, proof = publisher.fetch(entry, incoming, candidate)
+                self.assertEqual(
+                    requests, [root, metadata] + ([] if reused else [path])
+                )
+                self.assertEqual(publisher.reused_inputs, int(reused))
+                expected = digest(bodies[path])
+                self.assertEqual(
+                    (row["sha256"], proof["checksum"]), (expected, expected)
+                )
+                self.assertEqual((incoming / row["sha256"]).read_bytes(), bodies[path])
+                package = SimpleNamespace(sha256=expected, size=row["size"])
+                project_setup.cache.stage(incoming, {expected: package}, set(), cancel)
+                project_setup.cache.publish(operation)
+                generation_order += 1
+                os.utime(
+                    project_setup.cache.directory / operation,
+                    ns=(generation_order, generation_order),
+                )
+                self.seal(operation, [row])
+
+        for path in (first, second):
+            acquire(path, reused=False, cached=False)
+        for path in (first, second):
+            acquire(path, reused=True, cached=True)
+        with self.assertRaisesRegex(Rejected, "approved public paths"):
+            self.prepare("acquire", hosts=[])
+
+        bodies[first] = b"version one rebuilt"
+        acquire(first, reused=False, cached=True)
+        acquire(first, reused=True, cached=True)
+        acquire(second, reused=True, cached=True)
+
+    def test_corrupted_cache_bytes_are_not_passed_to_the_downloader(self):
+        operation = self.prepare("acquire")
+        blob = self.cache_input(operation, b"correct")
+        self.seal(
+            operation,
+            [
+                {
+                    **self.first,
+                    "sha256": blob.name,
+                    "size": 7,
+                    "provenance_digest": "b" * 64,
+                }
+            ],
+        )
+        blob.chmod(0o600)
+        blob.write_bytes(b"tamper!")
+        blob.chmod(0o444)
+        self.worker.scratch = self.worker.directory / "scratch"
+        project_setup = self.worker.project_setup
+        project_setup.directory.mkdir(parents=True)
+        cancel = Event()
+        cancel.set()
+        with self.assertRaisesRegex(BuildWaiting, "stopped or expired"):
+            project_setup.stage_cached_inputs([self.first], MAX_DOWNLOAD_BYTES, cancel)
+        cancel.clear()
+        self.assertEqual(
+            project_setup.stage_cached_inputs([self.first], MAX_DOWNLOAD_BYTES, cancel),
+            [None],
+        )
+        self.assertEqual(list((project_setup.directory / "cached").iterdir()), [])
+
     def test_earlier_setup_step_cannot_produce_later_download_batch_output(self):
         self.request["setup"].insert(
             0,
@@ -194,6 +384,107 @@ class ProjectSetupChainTests(TestCase):
         )
         with self.assertRaisesRegex(Rejected, "one declared producer"):
             parse_request(self.request)
+
+    def test_failed_setup_only_seals_conclusive_resource_exhaustion(self):
+        self.request["downloads"] = []
+        self.request["setup"] = [
+            {"cwd": ".", "argv": ["sh", script], "outputs": []}
+            for script in ("prepare.sh", "build.sh")
+        ]
+        operation = self.prepare("setup")
+        record = self.worker.record(operation)
+        context = self.worker.artifacts / record["manifest"]["context_digest"]
+        root = self.worker.directory
+        report = self.worker.path(operation) / SETUP_REPORT
+        for code, events, blocks_before, blocks_after, expected in (
+            (1, (6, 7), 1, 1, "memory_mb"),
+            (1, (5, 8), 1, 1, "pids"),
+            (1, (5, 7), 1, 0, "workspace_mb"),
+            (1, (5, 7), 0, 0, None),
+            (1, (5, 7), 1, 1, None),
+            (1, (6, 8), 1, 1, None),
+            (-signal.SIGXFSZ, (5, 7), 1, 1, None),
+        ):
+            with (
+                self.subTest(
+                    code=code, events=events, blocks=(blocks_before, blocks_after)
+                ),
+                patch("viberr_executor.project_setup_task.os.getuid", return_value=0),
+                patch("viberr_executor.project_setup_task.ctypes.CDLL") as libc,
+                patch(
+                    "viberr_executor.project_setup_task._step",
+                    side_effect=[
+                        ({"exit_code": 0}, False),
+                        ({"exit_code": code}, False),
+                    ],
+                ),
+                patch(
+                    "viberr_executor.project_setup_task.limit_events",
+                    side_effect=[(5, 7), (5, 7), events],
+                ),
+                patch(
+                    "viberr_executor.project_setup_task.os.statvfs",
+                    side_effect=[
+                        SimpleNamespace(f_bavail=blocks)
+                        for blocks in (1, blocks_before, blocks_after)
+                    ],
+                ),
+            ):
+                libc.return_value.prctl.return_value = 0
+                status = _setup(report, root, context, MAX_DOWNLOAD_BYTES)
+                self.assertEqual(status, 1)
+                result = {"exit_code": status}
+                self.worker.project_setup.observe(record, result)
+                self.assertEqual(result.get("project_setup_resource_limit"), expected)
+                self.assertNotIn("resource_limit", result["project_setup"])
+                if blocks_after == 0:
+                    self.assertEqual(
+                        result["wait_reason"],
+                        "Offline project setup exhausted a worker resource limit.",
+                    )
+
+    def test_enospc_is_typed_only_for_a_trusted_workspace_write(self):
+        self.request["downloads"] = []
+        root = self.worker.directory
+        (root / "source").mkdir()
+        helper_step = {
+            "cwd": ".",
+            "argv": ["sh", "${SCRATCH}/prepare.sh"],
+            "outputs": [],
+            "helper": {"path": "scratch/prepare.sh", "text": "exit 0"},
+        }
+        for steps, writer, free_blocks, expected in (
+            ([helper_step], "_stage_helper", 0, "workspace_mb"),
+            ([helper_step], "_stage_helper", 1, None),
+            ([], "_handoff", 0, None),
+        ):
+            with self.subTest(writer=writer, free_blocks=free_blocks):
+                self.request["setup"] = steps
+                operation = self.prepare("setup")
+                record = self.worker.record(operation)
+                context = self.worker.artifacts / record["manifest"]["context_digest"]
+                report = self.worker.path(operation) / SETUP_REPORT
+                with (
+                    patch(
+                        "viberr_executor.project_setup_task.os.getuid", return_value=0
+                    ),
+                    patch("viberr_executor.project_setup_task.ctypes.CDLL") as libc,
+                    patch("viberr_executor.project_setup_task._seal_tools"),
+                    patch(
+                        "viberr_executor.project_setup_task.os.statvfs",
+                        return_value=SimpleNamespace(f_bavail=free_blocks),
+                    ),
+                    patch(
+                        f"viberr_executor.project_setup_task.{writer}",
+                        side_effect=OSError(errno.ENOSPC, "full"),
+                    ),
+                ):
+                    libc.return_value.prctl.return_value = 0
+                    status = _setup(report, root, context, MAX_DOWNLOAD_BYTES)
+                self.assertEqual(status, 1)
+                result = {"exit_code": status}
+                self.worker.project_setup.observe(record, result)
+                self.assertEqual(result.get("project_setup_resource_limit"), expected)
 
     def test_transfer_budget_counts_prior_corrected_requests(self):
         first = self.prepare("acquire")

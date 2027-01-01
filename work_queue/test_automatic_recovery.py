@@ -10,6 +10,7 @@ from projects.models import ProjectMode, ValidationChecks
 from runner_control.auth import token_digest
 from runner_control.automatic_recovery import (
     LEGACY_AUTOMATIC_HOLD,
+    PROJECT_SETUP_CAPABILITIES,
     PROJECT_SETUP_RECIPE,
     PROJECT_SETUP_VERSION,
     qualified_automatic_environment,
@@ -23,6 +24,7 @@ from runner_control.test_support import (
     claim_hints,
     provision_test_profile,
 )
+from viberr_executor.build_plan import PACKAGE_ORIGINS
 from viberr_runner.automatic import ENVIRONMENT_BLOCKED
 from viberr_runner.policy import default_execution_policy
 
@@ -48,9 +50,23 @@ class AutomaticRecoveryTests(TestCase):
             mode=ProjectMode.PRIVATE, validation_profile=ValidationChecks.AUTOMATIC
         )
         self.runner = RunnerIdentity.objects.create(name="recovery")
+        defaults = default_execution_policy()
+        self.hosts = sorted(PACKAGE_ORIGINS)
         self.policy = {
-            **default_execution_policy(),
+            **defaults,
             "validation_profile": ValidationChecks.AUTOMATIC,
+            "network_hosts": list(
+                dict.fromkeys([*defaults["network_hosts"], *self.hosts])
+            ),
+        }
+        self.capabilities = {
+            "limits": {
+                "cpu": self.policy["cpu_limit"],
+                "memory_mb": self.policy["memory_mb"],
+                "pids": self.policy["pids_limit"],
+                "workspace_mb": self.policy["workspace_mb"],
+            },
+            "acquisition_hosts": self.hosts[1:],
         }
         self.source = source_issue(title="Enable offline checks")
         import_issue(project=self.project, **self.source)
@@ -60,7 +76,7 @@ class AutomaticRecoveryTests(TestCase):
 
     def block(self, item, *, outcome=ENVIRONMENT_BLOCKED, environment="a" * 64):
         now = timezone.now()
-        reason = "No approved SDK package is available."
+        reason = "The project input is outside the approved public paths."
         QueueItem.objects.filter(pk=item.pk).update(
             status=QueueItem.Status.FAILED, finished_at=now, error_summary=reason
         )
@@ -79,17 +95,23 @@ class AutomaticRecoveryTests(TestCase):
                 "execution_policy": self.policy,
                 "project_setup_version": PROJECT_SETUP_VERSION,
                 PROJECT_SETUP_RECIPE: environment,
+                PROJECT_SETUP_CAPABILITIES: self.capabilities,
             },
             claim_digest=token_digest(str(item.claim_token)),
             source_snapshot=item.source_snapshot,
         )
         RunEvidence.objects.create(
-            run=run, operation_id=uuid4(), kind="native_termination", payload={}
+            run=run,
+            operation_id=uuid4(),
+            kind="native_termination",
+            payload={
+                "project_setup_blocker": {"missing_acquisition_hosts": self.hosts[:1]},
+            },
         )
         item.refresh_from_db()
         return run
 
-    def environment(self, digest, *, seconds_ago=0):
+    def environment(self, digest, *, seconds_ago=0, expanded=False, limits=None):
         report = {
             "worker_qualification": "qualified" if digest else "unavailable",
             "worker_qualification_checked_at": int(timezone.now().timestamp())
@@ -97,6 +119,12 @@ class AutomaticRecoveryTests(TestCase):
         }
         if digest:
             report[PROJECT_SETUP_RECIPE] = digest
+            report[PROJECT_SETUP_CAPABILITIES] = {
+                "limits": self.capabilities["limits"] if limits is None else limits,
+                "acquisition_hosts": (
+                    self.hosts if expanded else self.capabilities["acquisition_hosts"]
+                ),
+            }
         RunnerHealth.objects.update_or_create(
             runner=self.runner, defaults={"report": report}
         )
@@ -148,7 +176,7 @@ class AutomaticRecoveryTests(TestCase):
                 "execution_policy": document["projects"][0]["execution_policy"],
             }
         )
-        self.environment("b" * 64)
+        self.environment("b" * 64, expanded=True)
         offered = candidates(self.runner)["items"]
         self.assertEqual(offered[0]["profile_ids"], [profile.pk])
         hints = claim_hints(self.runner, item_id=self.item.pk)
@@ -164,16 +192,24 @@ class AutomaticRecoveryTests(TestCase):
             claim_run(runner=self.runner, run_id=uuid4(), **hints)
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)
-        self.environment("b" * 64)
-        fresh = claim_run(
-            runner=self.runner,
-            run_id=uuid4(),
-            **claim_hints(self.runner, item_id=self.item.pk),
-        )
+        self.environment("b" * 64, expanded=True)
+        run_id = uuid4()
+        hints = claim_hints(self.runner, item_id=self.item.pk)
+        fresh = claim_run(runner=self.runner, run_id=run_id, **hints)
+        recovered = claim_run(runner=self.runner, run_id=run_id, **hints)
+        self.assertEqual(recovered.pk, fresh.pk)
+        self.assertEqual(recovered.claim_digest, fresh.claim_digest)
+        self.assertEqual(Run.objects.filter(item=self.item).count(), 2)
         self.assertEqual(
             fresh.configuration_snapshot["runner_configuration_id"], profile.pk
         )
         self.assertEqual(fresh.configuration_snapshot[PROJECT_SETUP_RECIPE], "b" * 64)
+        self.assertEqual(
+            fresh.configuration_snapshot[PROJECT_SETUP_CAPABILITIES][
+                "acquisition_hosts"
+            ],
+            self.hosts,
+        )
         self.assertIs(fresh.configuration_snapshot["automatic_environment_retry"], True)
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, QueueItem.Status.RUNNING)
@@ -181,11 +217,16 @@ class AutomaticRecoveryTests(TestCase):
 
     def test_changed_qualified_environment_requeues_once_with_current_assessment(self):
         previous = self.item.assessment
-        for digest, age in (("", 0), ("a" * 64, 0), ("b" * 64, 120)):
-            self.environment(digest, seconds_ago=age)
+        for digest, age, expanded in (
+            ("b" * 64, 120, True),
+            ("a" * 64, 0, False),
+            ("", 0, False),
+            ("b" * 64, 0, False),
+        ):
+            self.environment(digest, seconds_ago=age, expanded=expanded)
             self.select()
             self.assertEqual(self.item.status, QueueItem.Status.FAILED)
-        self.environment("b" * 64)
+        self.environment("b" * 64, expanded=True)
         self.select()
         self.select()
         self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
@@ -210,13 +251,76 @@ class AutomaticRecoveryTests(TestCase):
                 "network_hosts": list(reversed(self.policy["network_hosts"])),
             }
         )
-        self.select(policy={**self.policy, "workspace_mb": 4096}, profile_id=2)
+        self.select(
+            policy={
+                **self.policy,
+                "network_hosts": [*self.policy["network_hosts"], "model.example.org"],
+            }
+        )
+        self.environment("b" * 64, expanded=True)
+        self.select(profile_id=2)
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)
         self.select(policy={**self.policy, "workspace_mb": 4096})
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+
+    def test_approval_of_an_acquisition_origin_changes_the_environment(self):
+        self.environment("a" * 64, expanded=True)
+        self.select(
+            policy={
+                **self.policy,
+                "network_hosts": [
+                    host
+                    for host in self.policy["network_hosts"]
+                    if host != self.hosts[0]
+                ],
+            }
+        )
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+        self.select()
         self.assertEqual(self.item.status, QueueItem.Status.QUEUED)
 
+    def test_reduced_acquisition_or_workspace_authority_cannot_release_the_hold(self):
+        self.environment("b" * 64, expanded=True)
+        self.select(
+            policy={
+                **self.policy,
+                "network_hosts": [
+                    host
+                    for host in self.policy["network_hosts"]
+                    if host != self.hosts[1]
+                ],
+            }
+        )
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+        workspace_mb = self.policy["workspace_mb"] // 2
+        self.environment(
+            "b" * 64,
+            expanded=True,
+            limits={**self.capabilities["limits"], "workspace_mb": workspace_mb},
+        )
+        self.select(policy={**self.policy, "workspace_mb": workspace_mb})
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+
+    def test_unproved_resource_hold_cannot_retry_after_verified_increase(self):
+        self.run.evidence.update(
+            payload={
+                "project_setup_blocker": {
+                    "resource_limit": "memory_mb",
+                    "operation_id": str(uuid4()),
+                    "receipt_digest": "c" * 64,
+                }
+            }
+        )
+        memory_mb = self.policy["memory_mb"] * 2
+        policy = {**self.policy, "memory_mb": memory_mb}
+        self.environment(
+            "d" * 64, limits={**self.capabilities["limits"], "memory_mb": memory_mb}
+        )
+        self.select(policy=policy)
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+
     def test_automatic_retry_holds_if_the_selection_or_offered_policy_is_fixed(self):
-        self.environment("b" * 64)
+        self.environment("b" * 64, expanded=True)
         fixed = {
             "runner_configuration_id": 1,
             "execution_policy": {
@@ -233,7 +337,9 @@ class AutomaticRecoveryTests(TestCase):
         with transaction.atomic():
             runner = lock_controller(self.runner)
             self.assertFalse(
-                requeue_environment_claim(self.item, runner, fixed, "b" * 64)
+                requeue_environment_claim(
+                    self.item, runner, fixed, qualified_automatic_environment(runner)
+                )
             )
 
         self.project.validation_profile = ValidationChecks.STDLIB
@@ -244,7 +350,9 @@ class AutomaticRecoveryTests(TestCase):
         with transaction.atomic():
             runner = lock_controller(self.runner)
             self.assertFalse(
-                requeue_environment_claim(self.item, runner, stale, "b" * 64)
+                requeue_environment_claim(
+                    self.item, runner, stale, qualified_automatic_environment(runner)
+                )
             )
         self.assertEqual(
             requeue_items(
@@ -267,8 +375,8 @@ class AutomaticRecoveryTests(TestCase):
                 "automatic_environment_retry": True,
             }
         )
-        self.environment("b" * 64)
-        self.select(policy={**self.policy, "workspace_mb": 8192})
+        self.environment("b" * 64, expanded=True)
+        self.select()
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)
         self.assertEqual(
             requeue_items(
@@ -284,7 +392,9 @@ class AutomaticRecoveryTests(TestCase):
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)
         response = self.client.get(reverse("index"))
         self.assertContains(response, '#automatic-checks">Needs input</a>')
-        self.assertContains(response, "No approved SDK package is available.")
+        self.assertContains(
+            response, "The project input is outside the approved public paths."
+        )
         self.assertContains(response, "Retry after changes")
         items = QueueItem.objects.filter(pk=self.item.pk)
         self.assertEqual(requeue_items(items, expected_run_id=self.run.pk), 1)
@@ -322,12 +432,31 @@ class AutomaticRecoveryTests(TestCase):
 
     def test_other_automatic_failure_cannot_fall_through_to_immediate_retry(self):
         Run.objects.filter(pk=self.run.pk).update(native_outcome="failed")
+        self.environment("b" * 64, expanded=True)
+        self.select()
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
         summary = requeue_items(
             QueueItem.objects.filter(pk=self.item.pk), return_summary=True
         )
         self.assertEqual(summary, {"requeued": 0, "pending": 0, "held": 1})
         self.run.refresh_from_db()
         self.assertEqual(self.run.state, Run.State.COMPLETED)
+
+    def test_old_compatible_hold_without_capability_evidence_requires_manual_retry(
+        self,
+    ):
+        snapshot = dict(self.run.configuration_snapshot)
+        snapshot.pop(PROJECT_SETUP_CAPABILITIES)
+        Run.objects.filter(pk=self.run.pk).update(configuration_snapshot=snapshot)
+        self.environment("b" * 64, expanded=True)
+        self.select()
+        self.assertEqual(self.item.status, QueueItem.Status.FAILED)
+        self.assertEqual(
+            requeue_items(
+                QueueItem.objects.filter(pk=self.item.pk), expected_run_id=self.run.pk
+            ),
+            1,
+        )
 
     def test_active_automatic_retry_waits_for_cancellation_before_any_reset(self):
         Run.objects.filter(pk=self.run.pk).update(
@@ -383,7 +512,7 @@ class AutomaticRecoveryTests(TestCase):
             project=self.project,
             **{**self.source, "body": "Updated criteria", "revision": "e" * 64},
         )
-        self.environment("b" * 64)
+        self.environment("b" * 64, expanded=True)
         self.select()
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)
         response = self.client.get(reverse("index"), {"readiness": "stale"})
@@ -430,7 +559,7 @@ class AutomaticRecoveryTests(TestCase):
                 action="ignore",
             )
         )
-        self.environment("b" * 64)
+        self.environment("b" * 64, expanded=True)
         self.select()
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)
         self.assertTrue(self.item.assessment["ignored"])
@@ -464,12 +593,13 @@ class AutomaticRecoveryTests(TestCase):
         self.assertTrue(self.item.assessment["ignored"])
 
     def test_requires_termination_and_no_publication_intent_or_results(self):
-        self.environment("b" * 64)
+        self.environment("b" * 64, expanded=True)
+        termination = self.run.evidence.get().payload
         self.run.evidence.all().delete()
         self.select()
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)
         self.run.evidence.create(
-            operation_id=uuid4(), kind="native_termination", payload={}
+            operation_id=uuid4(), kind="native_termination", payload=termination
         )
         for kind, payload in (
             ("native_intent", {"kind": "delivery"}),
@@ -491,6 +621,6 @@ class AutomaticRecoveryTests(TestCase):
 
     @override_settings(VIBERR_TRIAL_SCOPE="99:1002,1003")
     def test_trial_excludes_even_eligible_changed_environment(self):
-        self.environment("b" * 64)
+        self.environment("b" * 64, expanded=True)
         self.select()
         self.assertEqual(self.item.status, QueueItem.Status.FAILED)

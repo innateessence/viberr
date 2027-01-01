@@ -1,7 +1,13 @@
+import os
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import timedelta
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+from unittest import skipUnless
 from unittest.mock import patch
-from uuid import uuid4, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -18,23 +24,33 @@ from viberr_runner.factory_coverage import review_inputs_digest
 from viberr_runner.factory_delivery import expected_routing
 from viberr_runner.factory_roles import validate_issue_intake
 from viberr_runner.factory_visual import expected_visual_inputs
+from viberr_runner.native_validation import CandidateSource
+from viberr_runner.native_workspace import candidate_commit_message
 from viberr_runner.private_fix import (
     KIND,
     OUTCOME,
     operation_id as private_fix_operation,
 )
 from viberr_runner.project_validation import VERIFICATION_FIELDS
+from viberr_runner.retained_candidate import capture_candidate, encode_bundle
+from viberr_runner.test_retained_candidate import RetainedCandidateFixture
+from viberr_runner.workspaces import Workspace, git
 
-from .factory_native import artifact_record
+from .archived_validation import validate_saved_validation
+from .build_outputs import download_build_output, prepare_upload, store_build_output
 from .factory_delivery import validate_factory_workspace
 from .factory_models import FactoryArtifact
-from .models import Run
+from .factory_native import artifact_record
+from .models import RetainedFix, Run
 from .native_services import passing_workspace_validation
 from .publication_observations import observe_run
 from .private_fix_evidence import private_fix_summary
+from .retained_fixes import candidate_binding
 from .retained_selection import authorized_profiles
+from .retention import acknowledge, purge_run
 from .settings_models import RunnerSettings
 from .services import RunConflict, finish_run
+from .test_build_outputs import OPERATOR_TOKEN, OUTPUT_PATH, package_bytes
 from .test_factory_coverage import BatchedFactoryFixture
 from .test_factory_delivery import Provider
 from .test_factory_native import AutomaticFactoryFixture, project_health
@@ -124,7 +140,7 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
             },
         }
 
-    def result(self, intent_id, intent):
+    def result(self, intent_id, intent, *, build_outputs=None):
         data = intent["data"]
         binding = data["project_setup"]
         manifest = data["operations"][0]["manifest"]
@@ -184,7 +200,7 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
                 }
                 for index, check_digest in enumerate(self.baseline["check_digests"])
             ],
-            "build_outputs": [],
+            "build_outputs": build_outputs or [],
         }
         observed = self.observed(manifest["operation_id"], self.changed, self.changed)
         observed["result"]["started_at"] = observed["result"]["ended_at"]
@@ -235,6 +251,82 @@ class ProjectVerificationApiTests(AutomaticFactoryFixture, TestCase):
         )
         self.assertEqual(result.status_code, 200, result.content)
         return self.run.evidence.get(operation_id=result_id)
+
+    @override_settings(VIBERR_API_TOKEN=OPERATOR_TOKEN)
+    def test_archived_verification_keeps_history_and_retained_package_readable(self):
+        self.project.build_outputs = [OUTPUT_PATH]
+        self.project.save(update_fields=["build_outputs"])
+        self.run.configuration_snapshot["build_outputs"] = [OUTPUT_PATH]
+        self.run.save(update_fields=["configuration_snapshot"])
+        self.record_project_pass("builder")
+        intent_id, result_id = uuid4(), uuid4()
+        intent = self.intent("independent")
+        self.assertEqual(
+            self.artifact("native_intent", intent, intent_id).status_code, 200
+        )
+        content = package_bytes()
+        proof = self.result(
+            intent_id,
+            intent,
+            build_outputs=[
+                {"path": OUTPUT_PATH, "bytes": len(content), "sha256": digest(content)}
+            ],
+        )
+        response = self.artifact("native_validation", proof, result_id)
+        self.assertEqual(response.status_code, 200, response.content)
+        operation_id = UUID(proof["checks"][0]["receipt"]["operation_id"])
+        upload_args = (
+            self.runner,
+            self.run.pk,
+            self.claim,
+            result_id,
+            operation_id,
+            OUTPUT_PATH,
+            len(content),
+        )
+        binding = prepare_upload(*upload_args)
+        output_id = store_build_output(
+            self.runner, self.run.pk, self.claim, binding, OUTPUT_PATH, content
+        )
+
+        url = reverse("runner_plan_detail", args=[self.run.pk])
+        with (
+            patch(
+                "viberr_executor.validation_profile.recipe_digest",
+                return_value=contract.digest("next recipe"),
+            ),
+            patch.dict(os.environ, {"VIBERR_WORKER_MEMORY_LIMIT": "9g"}),
+        ):
+            self.assertEqual(self.artifact("native_validation", proof).status_code, 400)
+            with self.assertRaises(RunConflict):
+                prepare_upload(*upload_args)
+            with self.assertRaises(RunConflict):
+                store_build_output(
+                    self.runner, self.run.pk, self.claim, binding, OUTPUT_PATH, content
+                )
+            summary = self.client.get(url).context["automatic_check_summary"]
+            self.assertEqual(summary["state"], "passed")
+            _, downloaded = download_build_output(self.run.pk, output_id)
+            self.assertEqual(bytes(downloaded), content)
+
+            saved = self.run.evidence.filter(operation_id=result_id)
+            recorded = saved.get().payload
+            saved.update(
+                payload={
+                    **recorded,
+                    "profile": contract.profile_reference(self.profile),
+                }
+            )
+            summary = self.client.get(url).context["automatic_check_summary"]
+            self.assertTrue(summary["unavailable"])
+            self.assertIsNone(download_build_output(self.run.pk, output_id))
+            saved.update(payload=recorded)
+
+            intent["data"]["operations"][0]["manifest"]["limits"]["memory_mb"] += 1
+            self.run.evidence.filter(operation_id=intent_id).update(payload=intent)
+            summary = self.client.get(url).context["automatic_check_summary"]
+            self.assertTrue(summary["unavailable"])
+            self.assertIsNone(download_build_output(self.run.pk, output_id))
 
     def test_requires_two_fresh_passes_on_the_same_exact_candidate(self):
         early = self.artifact("native_intent", self.intent("independent"))
@@ -728,8 +820,8 @@ class PrivateProjectPreviewApiTests(AutomaticFactoryFixture, TestCase):
         health = project_health(self)
         self.assertEqual(health.status_code, 200, health.content)
 
-    def prepare_candidate(self, paths):
-        self.save_context(self.context_document(intake_only=True))
+    def prepare_candidate(self, paths, *, document=None, **candidate):
+        self.save_context(document or self.context_document(intake_only=True))
         intake = self.project_intake(include_junit=True)
         self.save_role_document(intake)
         plan = validate_issue_intake(
@@ -742,7 +834,7 @@ class PrivateProjectPreviewApiTests(AutomaticFactoryFixture, TestCase):
             intake_only=True,
         )
         self.plan = self.save_plan(plan)
-        self.complete_candidate(self.plan, paths=paths)
+        self.complete_candidate(self.plan, paths=paths, **candidate)
 
     def preview(self, validation):
         return self.artifact(
@@ -798,6 +890,178 @@ class PrivateProjectPreviewApiTests(AutomaticFactoryFixture, TestCase):
             ).exists()
         )
         self.assert_promotion_requires_a_reviewed_profile()
+
+    def test_archived_private_preview_expires_but_check_history_survives_purge(self):
+        self.prepare_candidate(["file.py"])
+        self.record_project_pass("builder")
+        validation = self.record_project_pass("independent")
+        self.assertEqual(self.preview(validation).status_code, 200)
+        termination = self.terminate()
+        completed = self.post(
+            "runner_finish",
+            {"claim_token": str(self.claim), "status": "succeeded", "outcome": OUTCOME},
+        )
+        self.assertEqual(completed.status_code, 200, completed.content)
+        self.run.refresh_from_db()
+        acknowledge(self.runner, self.run.pk, self.claim, self.run.finish_digest)
+        url = reverse("runner_plan_detail", args=[self.run.pk])
+        with patch(
+            "viberr_executor.validation_profile.recipe_digest",
+            return_value=contract.digest("next recipe"),
+        ):
+            summary = private_fix_summary(self.run)
+            self.assertEqual(summary["diff_status"], "available")
+            self.assertIn("+updated behavior", summary["diff"])
+            self.assertEqual(
+                summary["checks"], [{"id": "project-verify", "exit_code": 0}]
+            )
+
+            broken = deepcopy(termination.payload)
+            broken["operations"][0]["receipt_digest"] = "0" * 64
+            self.run.evidence.filter(pk=termination.pk).update(payload=broken)
+            self.assertEqual(
+                private_fix_summary(self.run)["diff_status"], "unavailable"
+            )
+            self.run.evidence.filter(pk=termination.pk).update(
+                payload=termination.payload
+            )
+
+            intent = self.run.evidence.get(operation_id=validation.payload["intent_id"])
+            self.run.evidence.filter(pk=intent.pk).update(
+                payload={**intent.payload, "attempt": 1}
+            )
+            self.assertEqual(
+                private_fix_summary(self.run)["diff_status"], "unavailable"
+            )
+            self.run.evidence.filter(pk=intent.pk).update(payload=intent.payload)
+
+            retention = purge_run(
+                self.run.pk, now=self.run.finished_at + timedelta(days=1000)
+            )
+            self.run.refresh_from_db()
+            self.assertIsNotNone(retention.documents_removed_at)
+            self.assertFalse(self.run.contexts.exists())
+            self.assertEqual(private_fix_summary(self.run)["diff_status"], "expired")
+            with self.assertRaises(contract.NativeContractError):
+                validate_saved_validation(self.run, validation.payload)
+            summary = self.client.get(url).context["automatic_check_summary"]
+            self.assertEqual(summary["state"], "passed")
+
+            workspace = self.run.evidence.filter(pk=self.workspace_entry.pk)
+            recorded = workspace.get().payload
+            workspace.update(payload={**recorded, "context_digest": "0" * 64})
+            summary = self.client.get(url).context["automatic_check_summary"]
+            self.assertTrue(summary["unavailable"])
+            workspace.update(payload=recorded)
+
+            retention.documents_removed_at = None
+            retention.save(update_fields=["documents_removed_at"])
+            summary = self.client.get(url).context["automatic_check_summary"]
+            self.assertTrue(summary["unavailable"])
+
+    @skipUnless(
+        shutil.which("git"), "Retained bundle coverage requires Docker Git tooling"
+    )
+    @override_settings(VIBERR_API_TOKEN=OPERATOR_TOKEN)
+    def test_archived_private_bundle_download_does_not_authorize_publication(self):
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            checkout = directory / "checkout"
+            git(["init", "--initial-branch=main", str(checkout)])
+            (checkout / "requirements.txt").write_text("example==1.0\n")
+            (checkout / "file.py").write_text("before\n")
+            RetainedCandidateFixture.commit(checkout, "Base")
+            base = CandidateSource.from_git(
+                checkout, git(["rev-parse", "HEAD"], checkout)
+            )
+            workspace = Workspace(
+                str(self.run.pk),
+                self.project.repository_url,
+                "main",
+                "main",
+                base.commit_sha,
+                self.item.branch_name,
+                directory,
+            )
+            git(["checkout", "-b", workspace.branch_name], checkout)
+            (checkout / "file.py").write_text("after\n")
+            RetainedCandidateFixture.commit(
+                checkout, candidate_commit_message(workspace, str(uuid4()))
+            )
+            head = CandidateSource.from_git(
+                checkout, git(["rev-parse", "HEAD"], checkout)
+            )
+            self.original, self.changed = base.archive, head.archive
+            document = self.context_document(intake_only=True)
+            document["repository"].update(
+                base_revision=base.commit_sha, base_tree_sha=base.tree_sha
+            )
+            self.prepare_candidate(
+                ["file.py"],
+                document=document,
+                tree_sha=head.tree_sha,
+                commit_sha=head.commit_sha,
+            )
+            self.record_project_pass("builder")
+            validation = self.record_project_pass("independent")
+            self.assertEqual(self.preview(validation).status_code, 200)
+            self.run.refresh_from_db()
+            binding = candidate_binding(self.run)
+            bundle = capture_candidate(workspace, binding)
+
+        uploaded = self.post(
+            "runner_retained_fix",
+            {
+                "claim_token": str(self.claim),
+                "binding": asdict(binding),
+                "bundle": encode_bundle(bundle),
+                "bundle_digest": digest(bundle),
+            },
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.content)
+        self.terminate()
+        completed = self.post(
+            "runner_finish",
+            {"claim_token": str(self.claim), "status": "succeeded", "outcome": OUTCOME},
+        )
+        self.assertEqual(completed.status_code, 200, completed.content)
+        self.run.refresh_from_db()
+        self.assert_promotion_requires_a_reviewed_profile()
+        detail = reverse("runner_plan_detail", args=[self.run.pk])
+        download = reverse("operator_retained_fix", args=[self.run.pk])
+        request = reverse("operator_retained_fix_request_pr", args=[self.run.pk])
+        operator = {"HTTP_AUTHORIZATION": f"Bearer {OPERATOR_TOKEN}"}
+        with patch(
+            "viberr_executor.validation_profile.recipe_digest",
+            return_value=contract.digest("next recipe"),
+        ):
+            self.assertEqual(self.client.get(download).status_code, 401)
+            response = self.client.get(download, **operator)
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.content, bundle)
+            self.assertEqual(response["X-Viberr-Bundle-Digest"], digest(bundle))
+            page = self.client.get(detail)
+            self.assertContains(page, "Download bundle")
+            self.assertNotContains(page, "Request PR</button>")
+            with patch("runner_control.retained_selection.check_provider") as provider:
+                self.assertEqual(
+                    self.client.generic("POST", request, **operator).status_code, 409
+                )
+                provider.assert_not_called()
+
+            retained = RetainedFix.objects.filter(original=self.run)
+            self.assertIsNone(retained.get().request_id)
+            retained.update(binding={**asdict(binding), "tree_sha": "0" * 40})
+            self.assertEqual(self.client.get(download, **operator).status_code, 404)
+            self.assertNotContains(self.client.get(detail), "Download bundle")
+            retained.update(binding=asdict(binding), bundle=b"corrupted bundle")
+            self.assertEqual(self.client.get(download, **operator).status_code, 404)
+            retained.update(bundle=bundle)
+            Run.objects.filter(pk=self.run.pk).update(
+                finished_at=self.run.finished_at - timedelta(days=1000)
+            )
+            self.assertEqual(self.client.get(download, **operator).status_code, 404)
+            self.assertNotContains(self.client.get(detail), "Download bundle")
 
     def assert_promotion_requires_a_reviewed_profile(self):
         profile = RunnerSettings.objects.get(pk=self.profile_id)

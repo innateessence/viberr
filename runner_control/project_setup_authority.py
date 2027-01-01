@@ -272,9 +272,17 @@ def project_passes(run, workspace_id):
 
 
 def project_builder_result(run, independent, *, operation_id=None):
-    from viberr_runner.project_validation import same_candidate
-
     from .native_services import validate_validation_binding
+
+    prior, result = project_builder_evidence(run, independent, operation_id)
+    contract.validate_intent(prior.payload)
+    contract.validate_native_artifact("native_validation", result.payload)
+    validate_validation_binding(run, result.payload)
+    return result.payload
+
+
+def project_builder_evidence(run, independent, operation_id):
+    from viberr_runner.project_validation import same_candidate
 
     data = independent["data"]
     entries = project_passes(run, data["workspace_id"])
@@ -307,10 +315,7 @@ def project_builder_result(run, independent, *, operation_id=None):
         raise RunConflict(
             "Independent project verification requires the same exact passing builder candidate and obligations."
         )
-    contract.validate_intent(previous)
-    contract.validate_native_artifact("native_validation", result.payload)
-    validate_validation_binding(run, result.payload)
-    return result.payload
+    return prior, result
 
 
 def validate_project_dispatch(run, value, ctx):

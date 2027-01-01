@@ -57,6 +57,7 @@ from viberr_runner.token_budgets import subscription_limits, valid_policy
 from work_queue.models import QueueItem
 from work_queue.services import claimable_items
 
+from .archived_validation import validate_saved_validation
 from .configuration import (
     configuration_for_settings,
     shared_configuration,
@@ -1465,7 +1466,7 @@ def superseded_automatic_evidence(run, validation, workspace):
 
 
 def independently_verified_candidate(run, validation, workspace):
-    return (
+    current = (
         validation
         and workspace
         and validation.get("purpose") == "independent"
@@ -1474,6 +1475,12 @@ def independently_verified_candidate(run, validation, workspace):
         and validation["tree_sha"] == workspace.get("workspace", {}).get("tree_sha")
         and not superseded_automatic_evidence(run, validation, workspace)
     )
+    if current and "project_setup" in validation:
+        try:
+            validate_saved_validation(run, validation, allow_expired_context=True)
+        except NativeContractError:
+            return False
+    return current
 
 
 def current_missing_automatic_inputs(run, workspace):
@@ -1510,7 +1517,7 @@ def automatic_check_summary(run, safe_run, *, redaction):
         ):
             return {"superseded": True}
         try:
-            validate_native_artifact("native_validation", payload)
+            validate_saved_validation(run, payload, allow_expired_context=True)
         except (KeyError, TypeError, ValueError):
             return {"unavailable": True}
         reason, error = redaction.present(payload.get("automatic_blocker", ""), run=run)
@@ -1600,6 +1607,7 @@ def present_evidence(entry, *, redaction):
     safe = copy(entry)
     payload = entry.payload
     dedicated_details = {
+        "native_termination": {"project_setup_blocker"},
         "native_validation": {"automatic_checks", "automatic_blocker"},
         "native_workspace": {"missing_automatic_inputs"},
     }.get(entry.kind)

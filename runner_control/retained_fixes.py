@@ -17,18 +17,27 @@ from viberr_runner.retained_candidate import RetainedCandidate, RetainedCandidat
 
 from .models import RetainedFix, Run, RunRetention
 from .native_services import authorize, context, lock_scope, require_termination, saved
-from .private_fix_evidence import bound_result
+from .private_fix_evidence import bound_result, completed_private_result
 from .retention import document_retention_days
 from .services import RunConflict, lock_controller, owned_run
 
 
 def candidate_binding(run):
+    receipt = _candidate_receipt(run)
+    workspace, checks = bound_result(run, receipt)
+    ctx = context(run, receipt["context_id"], receipt["context_digest"])
+    return _candidate_binding(run, ctx, workspace, checks)
+
+
+def _candidate_receipt(run):
     receipt = saved(run, operation_id(run.pk), KIND).payload
     contract.validate_native_artifact(KIND, receipt)
     if receipt["diff_status"] == "withheld":
         raise RunConflict("The private candidate was withheld.")
-    workspace, checks = bound_result(run, receipt)
-    ctx = context(run, receipt["context_id"], receipt["context_digest"])
+    return receipt
+
+
+def _candidate_binding(run, ctx, workspace, checks):
     repository = ctx.document["repository"]
     if workspace["base_revision"] != repository["base_revision"]:
         raise RunConflict("The private candidate base differs from the saved context.")
@@ -59,6 +68,14 @@ def fix_expired(original_run):
 
 
 def available_fix(original_run, *, lock=False):
+    return _available_fix(original_run, lock=lock, for_download=False)
+
+
+def downloadable_fix(original_run, *, lock=False):
+    return _available_fix(original_run, lock=lock, for_download=True)
+
+
+def _available_fix(original_run, *, lock, for_download):
     if (
         original_run.state != Run.State.COMPLETED
         or original_run.result_status != "succeeded"
@@ -77,9 +94,17 @@ def available_fix(original_run, *, lock=False):
     if fix is None or fix_expired(original_run):
         return None
     try:
-        if fix.binding != asdict(candidate_binding(original_run)):
+        if for_download:
+            ctx, workspace, checks = completed_private_result(
+                original_run, _candidate_receipt(original_run)
+            )
+            binding = _candidate_binding(original_run, ctx, workspace, checks)
+        else:
+            binding = candidate_binding(original_run)
+        if fix.binding != asdict(binding):
             return None
-        require_termination(original_run)
+        if not for_download:
+            require_termination(original_run)
     except (
         RunConflict,
         ValidationError,
